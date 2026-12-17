@@ -946,35 +946,61 @@ impl Conn {
             );
             profile
         } else if let Some(keys) = shared.keys.as_ref() {
-            let challenge: [u8; 4] = rand_bytes();
-            self.out.send(&login::EncryptionRequest {
-                server_id: String::new(),
-                public_key: RawBytes(keys.public_der().to_vec()),
-                challenge: RawBytes(challenge.to_vec()),
-                should_authenticate: true,
-            });
-            // The client asks the session server now; open our connection to it meanwhile.
-            let auth = Arc::clone(&self.shared.authenticator);
-            drop(tokio::task::spawn_blocking(move || auth.prepare()));
-            let key = match self.recv(ServerboundLogin::decode).await? {
-                ServerboundLogin::Key(key) => key,
-                other => return Err(unexpected_login(&other, "expected key")),
+            let should_verify = if shared.config.online_mode {
+                true
+            } else {
+                let auth = Arc::clone(&self.shared.authenticator);
+                let name = hello.name.clone();
+                let acquire = self.shared.auth_permits.acquire();
+                let _permit = match self.deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline, acquire)
+                        .await
+                        .map_err(|_| End::Timeout)?,
+                    None => acquire.await,
+                }
+                .map_err(|_| End::Closed(None))?;
+                tokio::task::spawn_blocking(move || auth.is_premium_username(&name))
+                    .await
+                    .unwrap_or(false)
             };
-            // RSA off the I/O threads, bounded in number and by the login deadline.
-            let rsa = Arc::clone(&shared);
-            let secret = crate::auth::off_io(&shared.rsa_permits, self.deadline, move || {
-                let keys = rsa.keys.as_ref().ok_or("key pair")?;
-                keys.decrypt_response(&key.shared_secret.0, &key.challenge.0, &challenge)
-            })
-            .await
-            .ok_or(End::Timeout)?
-            .map_err(Error::Invalid)?;
-            if let Source::Tcp { decoder, .. } = &mut self.source {
-                decoder.enable_encryption(&secret);
+            if should_verify {
+                let challenge: [u8; 4] = rand_bytes();
+                self.out.send(&login::EncryptionRequest {
+                    server_id: String::new(),
+                    public_key: RawBytes(keys.public_der().to_vec()),
+                    challenge: RawBytes(challenge.to_vec()),
+                    should_authenticate: true,
+                });
+                // The client asks the session server now; open our connection to it meanwhile.
+                let auth = Arc::clone(&self.shared.authenticator);
+                drop(tokio::task::spawn_blocking(move || auth.prepare()));
+                let key = match self.recv(ServerboundLogin::decode).await? {
+                    ServerboundLogin::Key(key) => key,
+                    other => return Err(unexpected_login(&other, "expected key")),
+                };
+                // RSA off the I/O threads, bounded in number and by the login deadline.
+                let rsa = Arc::clone(&shared);
+                let secret = crate::auth::off_io(&shared.rsa_permits, self.deadline, move || {
+                    let keys = rsa.keys.as_ref().ok_or("key pair")?;
+                    keys.decrypt_response(&key.shared_secret.0, &key.challenge.0, &challenge)
+                })
+                .await
+                .ok_or(End::Timeout)?
+                .map_err(Error::Invalid)?;
+                if let Source::Tcp { decoder, .. } = &mut self.source {
+                    decoder.enable_encryption(&secret);
+                }
+                self.out.control(Out::Encryption(secret));
+                let hash = server_hash("", &secret, keys.public_der());
+                self.authenticate(hello.name, hash).await?
+            } else {
+                log::debug!("{}: offline-mode login of {}", self.shown(), hello.name);
+                GameProfile {
+                    id: Uuid::offline(&hello.name),
+                    name: hello.name,
+                    properties: Vec::new(),
+                }
             }
-            self.out.control(Out::Encryption(secret));
-            let hash = server_hash("", &secret, keys.public_der());
-            self.authenticate(hello.name, hash).await?
         } else {
             log::debug!("{}: offline-mode login of {}", self.shown(), hello.name);
             GameProfile {

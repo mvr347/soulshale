@@ -1,0 +1,51 @@
+name: Build Windows (hybrid-auth)
+
+on:
+  push:
+    branches: [feat/hybrid-auth]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUSTUP_MAX_RETRIES: "10"
+
+jobs:
+  build-windows:
+    name: Build soulshale.exe (windows-x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - run: rustup toolchain install --profile minimal
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-about
+      - name: Extract Vanilla data
+        shell: bash
+        env:
+          SOULSHALE_CACHE_DIR: ${{ runner.temp }}/soulshale-cache
+        run: cargo xtask vanilla export "$RUNNER_TEMP/vanilla-data"
+      - name: Third-party licences
+        shell: bash
+        run: |
+          file="$(cygpath -m "$PWD/target/THIRD-PARTY-LICENSES")"
+          python scripts/release/third-party-licenses.py --crate soulshale --target x86_64-pc-windows-msvc --output "$file"
+          echo "SOULSHALE_THIRD_PARTY_LICENSES=$file" >> "$GITHUB_ENV"
+      - name: Build
+        shell: bash
+        env:
+          SOULSHALE_DATA_DIR: ${{ runner.temp }}/vanilla-data
+        run: |
+          cargo build --release --locked -p soulshale --target x86_64-pc-windows-msvc
+          mkdir -p bin
+          cp target/x86_64-pc-windows-msvc/release/soulshale.exe bin/soulshale.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: soulshale-windows-x86_64
+          path: bin/soulshale.exe
+          if-no-files-found: error

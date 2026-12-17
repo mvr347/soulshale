@@ -407,6 +407,11 @@ rules! {
             /// unsigned forwarding lets names look like selectors.
             reasonable_player_names: bool = "reasonable-player-names", Security,
                 restart = true, vanilla = false, balanced = true;
+            /// Hybrid mode: when `online-mode=false`, verify usernames registered with Mojang
+            /// through encryption and Mojang's session server while letting unregistered names
+            /// join offline.
+            hybrid_auth: bool = "hybrid-auth", Security,
+                restart = true, vanilla = false;
         }
         /// Remote administration: RCON (`enable-rcon`, `rcon.port`, `rcon.password`) and Query
         /// (`enable-query`, `query.port`) of `server.properties`, with the limits of SEC-24.

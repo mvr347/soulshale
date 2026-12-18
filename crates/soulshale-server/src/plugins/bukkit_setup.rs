@@ -265,6 +265,9 @@ pub(crate) fn prepare(plugins: &Path, rules: &BukkitRules) {
 
 /// Installs the pinned layer `archive` into `plugins/bukkit/`, as far as `rules` allow.
 fn install(plugins: &Path, rules: &BukkitRules, archive: Option<Archive>) {
+    if plugins.join("openbukkit").is_dir() {
+        return;
+    }
     let layer = plugins.join("bukkit");
     let Some(archive) = archive else {
         log::warn!(

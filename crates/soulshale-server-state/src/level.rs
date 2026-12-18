@@ -182,6 +182,16 @@ impl LevelState {
                 new.hardcore = setup.hardcore;
                 new
             });
+        if level_data.data_version > soulshale_data::version::DATA_VERSION {
+            log::error!(
+                "Refusing to load world '{}' (DataVersion {}) on a server built for DataVersion {}. \
+                 Loading a newer world would corrupt/regenerate chunks. Upgrade Soulshale or restore a matching backup.",
+                level_dir.display(),
+                level_data.data_version,
+                soulshale_data::version::DATA_VERSION
+            );
+            std::process::exit(1);
+        }
         level_data.add_brand(BRAND, true);
         level_data.game_type = setup.game_type;
         // Like `DedicatedServer.forceDifficulty`: `server.properties` decides.

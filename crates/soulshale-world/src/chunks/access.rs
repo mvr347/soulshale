@@ -281,7 +281,10 @@ impl Chunks {
         while index < self.post_process.len() {
             let pos = self.post_process[index];
             let ready = (-1..=1).all(|dz| {
-                (-1..=1).all(|dx| self.is_loaded_full(ChunkPos::new(pos.x + dx, pos.z + dz)))
+                (-1..=1).all(|dx| {
+                    let c = ChunkPos::new(pos.x + dx, pos.z + dz);
+                    self.is_loaded_full(c) && self.is_accessible(c)
+                })
             });
             if !ready {
                 index += 1;

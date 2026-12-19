@@ -27,7 +27,10 @@ impl Server {
         log::info!("{}", style::console(style::WARNING, "Stopping server"));
         self.global.operator.pregen.save(self.global.operator.dir());
         crate::operator::trim::stop(&self.global);
-        self.global.plugins.disable_all();
+        let global = std::sync::Arc::clone(&self.global);
+        global
+            .plugins
+            .disable_all(&mut super::lent::LentWorlds::new(&mut self));
         let message = crate::operator::restart::kick_message(&self.global).unwrap_or_else(|| {
             soulshale_protocol::text::Component::translatable(
                 "multiplayer.disconnect.server_shutdown",

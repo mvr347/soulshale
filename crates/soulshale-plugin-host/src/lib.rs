@@ -961,18 +961,24 @@ impl PluginHost {
     }
 
     /// Disables every plugin in reverse load order (shutdown) and drops their tasks.
-    pub fn disable_all(&self) {
+    pub fn disable_all(&self, worlds: &mut dyn GlobalWorlds) {
         let plugins = self
             .inner
             .plugins
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        if plugins
+            .iter()
+            .any(|p| p.enabled.load(Ordering::Acquire) && p.parent.is_none())
+        {
+            worlds.lend();
+        }
         for plugin in plugins.iter().rev() {
             if !plugin.enabled.load(Ordering::Acquire) || plugin.parent.is_some() {
                 continue;
             }
-            let mut ctx = context::CallCtx::new(None, plugin);
+            let mut ctx = context::CallCtx::lifecycle(worlds, plugin);
             log::info!("Disabling plugin {}", plugin.id());
             plugin.call("disable", || {
                 // SAFETY: validated entry; the context lives for the call.

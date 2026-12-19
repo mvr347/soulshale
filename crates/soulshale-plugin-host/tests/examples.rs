@@ -199,5 +199,5 @@ fn examples_and_conformance_load_through_abi_2() {
         calls > 2 * 200,
         "both phases call every function ({calls} calls)"
     );
-    host.disable_all();
+    host.disable_all(&mut NoWorlds);
 }

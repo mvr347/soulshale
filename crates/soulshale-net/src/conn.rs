@@ -176,6 +176,7 @@ mod playing;
 mod handshake_tap;
 mod ping;
 use ping::status_hook;
+mod hybrid;
 mod legacy_login;
 #[cfg(test)]
 use handshake_tap::handshake_protocol;
@@ -981,11 +982,7 @@ impl Conn {
         } else if shared.keys.is_some()
             && Self::verifies_name(Arc::clone(&shared), self.deadline, hello.name.clone()).await?
         {
-            if self.adapter.is_some() {
-                self.legacy_encrypted_login(hello.name).await?
-            } else {
-                self.encrypted_login(hello.name).await?
-            }
+            self.online_login(hello.name).await?
         } else {
             log::debug!("{}: offline-mode login of {}", self.shown(), hello.name);
             GameProfile {
@@ -1032,34 +1029,6 @@ impl Conn {
             self.shown()
         );
         Ok((profile, overridden))
-    }
-
-    /// Whether the name goes through encryption and the session server: always in online mode;
-    /// in hybrid mode (`online-mode=false`, `hybrid-auth=true`) only for names registered with
-    /// Mojang, the others join offline. The lookup runs off the I/O threads, bounded in number
-    /// and by the login deadline.
-    async fn verifies_name(
-        shared: Arc<Shared>,
-        deadline: Option<Instant>,
-        name: String,
-    ) -> Result<bool> {
-        if shared.config.online_mode {
-            return Ok(true);
-        }
-        let auth = Arc::clone(&shared.authenticator);
-        let acquire = shared.auth_permits.acquire();
-        let _permit = match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, acquire)
-                .await
-                .map_err(|_| End::Timeout)?,
-            None => acquire.await,
-        }
-        .map_err(|_| End::Closed(None))?;
-        Ok(
-            tokio::task::spawn_blocking(move || auth.is_premium_username(&name))
-                .await
-                .unwrap_or(false),
-        )
     }
 
     /// The online-mode login of 26.4 (`ServerLoginPacketListenerImpl.handleHello` to

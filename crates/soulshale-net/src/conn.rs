@@ -978,7 +978,9 @@ impl Conn {
                 profile.name
             );
             profile
-        } else if shared.keys.is_some() && Self::verifies_name(Arc::clone(&shared), self.deadline, hello.name.clone()).await? {
+        } else if shared.keys.is_some()
+            && Self::verifies_name(Arc::clone(&shared), self.deadline, hello.name.clone()).await?
+        {
             if self.adapter.is_some() {
                 self.legacy_encrypted_login(hello.name).await?
             } else {
@@ -1053,9 +1055,11 @@ impl Conn {
             None => acquire.await,
         }
         .map_err(|_| End::Closed(None))?;
-        Ok(tokio::task::spawn_blocking(move || auth.is_premium_username(&name))
-            .await
-            .unwrap_or(false))
+        Ok(
+            tokio::task::spawn_blocking(move || auth.is_premium_username(&name))
+                .await
+                .unwrap_or(false),
+        )
     }
 
     /// The online-mode login of 26.4 (`ServerLoginPacketListenerImpl.handleHello` to

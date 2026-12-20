@@ -190,7 +190,7 @@ impl LevelState {
                 level_data.data_version,
                 soulshale_data::version::DATA_VERSION
             );
-            std::process::exit(1);
+            soulshale_platform::process::exit(1);
         }
         level_data.add_brand(BRAND, true);
         level_data.game_type = setup.game_type;

@@ -176,6 +176,7 @@ mod playing;
 mod handshake_tap;
 mod ping;
 use ping::status_hook;
+mod hybrid;
 mod legacy_login;
 #[cfg(test)]
 use handshake_tap::handshake_protocol;
@@ -978,10 +979,10 @@ impl Conn {
                 profile.name
             );
             profile
-        } else if shared.keys.is_some() && self.adapter.is_some() {
-            self.legacy_encrypted_login(hello.name).await?
-        } else if shared.keys.is_some() {
-            self.encrypted_login(hello.name).await?
+        } else if shared.keys.is_some()
+            && Self::verifies_name(Arc::clone(&shared), self.deadline, hello.name.clone()).await?
+        {
+            self.online_login(hello.name).await?
         } else {
             log::debug!("{}: offline-mode login of {}", self.shown(), hello.name);
             GameProfile {

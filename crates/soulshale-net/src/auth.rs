@@ -148,12 +148,20 @@ pub trait Authenticator: Send + Sync + 'static {
     /// in the meantime. Called on a blocking thread; must not affect the result of
     /// [`Authenticator::authenticate`].
     fn prepare(&self) {}
+
+    /// Checks whether `name` is a registered Mojang/Minecraft account (for hybrid mode).
+    fn is_premium_username(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// How long an opened session server connection counts as warm: within this time after the
 /// last request [`SessionServer::prepare`] sends nothing (the pooled connection is still
 /// open, the native HTTP client's idle limit is 15 s).
 const WARM_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a username's premium-status lookup is cached.
+const USERNAME_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Mojang's session server.
 #[derive(Debug)]
@@ -162,6 +170,10 @@ pub struct SessionServer {
     client: soulshale_platform::http::Client,
     /// When the last request to the session server ended.
     last_used: std::sync::Mutex<Option<soulshale_platform::time::Instant>>,
+    /// Cached `lowercase_name -> (is_premium, expires_at)` for hybrid mode.
+    username_cache: std::sync::Mutex<
+        std::collections::HashMap<String, (bool, soulshale_platform::time::Instant)>,
+    >,
 }
 
 impl SessionServer {
@@ -176,6 +188,7 @@ impl SessionServer {
             base: "https://sessionserver.mojang.com/session/minecraft/hasJoined".into(),
             client,
             last_used: std::sync::Mutex::new(None),
+            username_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -232,6 +245,42 @@ impl Authenticator for SessionServer {
         }
         let _ = self.client.head(&self.base).call();
         self.touch();
+    }
+
+    fn is_premium_username(&self, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        let now = soulshale_platform::time::now();
+        {
+            let cache = self
+                .username_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(&(premium, expires)) = cache.get(&key)
+                && now < expires
+            {
+                return premium;
+            }
+        }
+        let url = format!("https://api.minecraftservices.com/minecraft/profile/lookup/name/{key}");
+        let Ok(resp) = self.client.get(&url).call() else {
+            return false;
+        };
+        let premium = match resp.status() {
+            200 => true,
+            204 | 404 => false,
+            _ => return false,
+        };
+        let mut cache = self
+            .username_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= 4096 {
+            cache.retain(|_, (_, exp)| *exp > now);
+        }
+        if let Some(expires) = now.checked_add(USERNAME_CACHE_TTL) {
+            cache.insert(key, (premium, expires));
+        }
+        premium
     }
 }
 

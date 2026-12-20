@@ -2243,6 +2243,16 @@
       "field_type": "text"
     },
     {
+      "name": "Security: Hybrid Auth",
+      "description": "Hybrid mode: when `online-mode=false`, verify usernames registered with Mojang through encryption and Mojang's session server while letting unregistered names join offline. default: soulshale.toml decides, else the profile (balanced profile: false). soulshale.toml: security.hybrid-auth.",
+      "env_variable": "SOULSHALE_SECURITY__HYBRID_AUTH",
+      "default_value": "default",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string|in:default,true,false",
+      "field_type": "text"
+    },
+    {
       "name": "Admin: RCON Bind",
       "description": "Address RCON listens on. Vanilla listens on `server-ip` (all interfaces when empty); Soulshale listens on the loopback interface unless this is changed. Empty = `server-ip` like Vanilla. Empty: soulshale.toml decides, else the profile (balanced profile: 127.0.0.1). soulshale.toml: admin.rcon-bind.",
       "env_variable": "SOULSHALE_ADMIN__RCON_BIND",

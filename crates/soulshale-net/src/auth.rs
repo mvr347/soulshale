@@ -280,7 +280,9 @@ impl Authenticator for SessionServer {
         if cache.len() >= 4096 {
             cache.retain(|_, (_, exp)| *exp > now);
         }
-        cache.insert(key, (premium, now + USERNAME_CACHE_TTL));
+        if let Some(expires) = now.checked_add(USERNAME_CACHE_TTL) {
+            cache.insert(key, (premium, expires));
+        }
         premium
     }
 }

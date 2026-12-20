@@ -261,10 +261,7 @@ impl Authenticator for SessionServer {
                 return premium;
             }
         }
-        let url = format!(
-            "https://api.minecraftservices.com/minecraft/profile/lookup/name/{}",
-            key
-        );
+        let url = format!("https://api.minecraftservices.com/minecraft/profile/lookup/name/{key}");
         let Ok(resp) = self.client.get(&url).call() else {
             return false;
         };

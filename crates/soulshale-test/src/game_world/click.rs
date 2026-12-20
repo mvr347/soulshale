@@ -2,6 +2,11 @@
 
 use super::{GameWorld, NoSink};
 use soulshale_base::BlockPos;
+use soulshale_base::Vec3;
+use soulshale_data::block::BlockState;
+use soulshale_game::player::{Actor, PlayerData};
+use soulshale_protocol::packets::play::serverbound::Hand;
+use soulshale_world::entity::{EntityId, Rotation};
 use std::sync::Arc;
 
 impl GameWorld {
@@ -10,35 +15,13 @@ impl GameWorld {
     /// [`ScenarioWorld::player_use`]; `true` when the `use_item` packet handler took the use
     /// of an `air` click.
     pub(super) fn click(&mut self, click: &crate::scenario::PlayerUse) -> Result<bool, String> {
-        use soulshale_game::player::play::{Actor, PlayContext};
-        use soulshale_protocol::packets::play::serverbound::{DigAction, Hand, UseItemOn};
+        use soulshale_game::player::PlayContext;
+        use soulshale_protocol::packets::play::serverbound::{DigAction, UseItemOn};
         let id = self.named(&click.entity)?;
         let op = self.ops.contains(&id);
-        let face: u8 = match click.face.as_str() {
-            "down" => 0,
-            "up" => 1,
-            "north" => 2,
-            "south" => 3,
-            "west" => 4,
-            "east" => 5,
-            other => return Err(format!("unknown face {other}")),
-        };
-        let stack = match &click.item {
-            Some(item) if item == "minecraft:air" => Some(soulshale_game::item::ItemStack::EMPTY),
-            Some(item) => {
-                let mut c = soulshale_nbt::Compound::new();
-                c.insert("id", soulshale_nbt::Tag::String(item.clone()));
-                c.insert("count", soulshale_nbt::Tag::Int(click.count));
-                if let Some(snbt) = &click.components {
-                    let components =
-                        soulshale_nbt::snbt::parse_compound(snbt).map_err(|e| e.to_string())?;
-                    c.insert("components", soulshale_nbt::Tag::Compound(components));
-                }
-                Some(soulshale_game::item_nbt::stack_from_nbt(&c))
-            }
-            None => None,
-        };
-        let data = soulshale_game::player::play::game_data().ok_or("no game data")?;
+        let face = click_face(&click.face)?;
+        let stack = click_stack(click)?;
+        let data = self.level.game_data_arc().cloned().ok_or("no game data")?;
         let (pos, rot, row, network_id, uuid, on_ground) = {
             let e = self
                 .level
@@ -49,10 +32,7 @@ impl GameWorld {
             (
                 e.pos(),
                 e.rot(),
-                self.level
-                    .entities
-                    .player_slot(id)
-                    .ok_or("no player data")?,
+                self.level.entities.player_row(id).ok_or("no player data")?,
                 e.network_id(),
                 e.uuid(),
                 e.flags()
@@ -65,72 +45,14 @@ impl GameWorld {
         let mut hit_block = None;
         let result = (|| {
             let player = players.get_mut(row).ok_or("no player data")?;
-            if let Some(food) = click.food {
-                player.survival.food.food_level = food;
-            }
-            if let Some(stack) = stack {
-                if click.offhand {
-                    player.inventory.offhand = stack;
-                } else {
-                    let slot = player.inventory.selected;
-                    player.inventory.set(slot, stack);
-                }
-            }
-            let actor = Actor {
-                entity: Some(id),
-                network_id: network_id.0,
-                uuid,
-                pos,
-                eye_height: if click.sneak { 1.27 } else { 1.62 },
-                y_rot: rot.y_rot,
-                x_rot: rot.x_rot,
-                on_ground,
-                sneaking: click.sneak,
-                game_mode: player.game_mode,
-                abilities: player.survival.abilities,
-                permission_level: if op { 4 } else { 0 },
-                eyes_in_water: false,
-                dig_speed: player
-                    .survival
-                    .effects
-                    .has_dig_speed()
-                    .then(|| player.survival.effects.dig_speed_amplification()),
-                mining_fatigue: player
-                    .survival
-                    .effects
-                    .amplifier(soulshale_game::effect::MobEffect::MINING_FATIGUE),
-                respawn_here: player
-                    .survival
-                    .respawn
-                    .as_ref()
-                    .filter(|r| r.dimension == "minecraft:overworld")
-                    .map(|r| r.pos),
-                leads_mobs: self.level.entities.all_leashes().any(|(_, h)| h == id),
-                ranges: {
-                    let ranges = soulshale_game::player::play::interaction_ranges(
-                        &player.inventory,
-                        player.game_mode,
-                    );
-                    // The recorder calls `ServerPlayerGameMode.useItemOn` itself, without the
-                    // packet handler's reach check: a clicked block is in reach.
-                    if click.air || click.attack {
-                        ranges
-                    } else {
-                        (10_000.0, ranges.1)
-                    }
-                },
-                own_mining: soulshale_game::player::play::own_mining(
-                    &player.survival.effects.modifiers,
-                ),
-                luck: player
-                    .survival
-                    .effects
-                    .attribute(soulshale_game::effect::attribute::Attribute::LUCK, 0.0)
-                    as f32,
-                dead: player.survival.is_dead_or_dying(),
-                vanished: player.vanished(),
-            };
-            let mut effects = soulshale_server::LevelEffects::default();
+            prepare_player(player, click, stack);
+            let actor = self.click_actor(
+                click,
+                op,
+                id,
+                player,
+                (pos, rot, network_id.0, uuid, on_ground),
+            );
             let spectators = soulshale_base::hash::FxHashSet::default();
             let aabb = self
                 .level
@@ -139,23 +61,22 @@ impl GameWorld {
                 .get(id)
                 .map(|e| e.aabb())
                 .ok_or("the player is gone")?;
+            // `isUnderSpawnProtection` of the recorded server, as on the server.
+            let protection = self.level.settings.spawn_protection.clone();
             let mut world = soulshale_server::WorldLevel {
                 level: &mut self.level,
-                effects: &mut effects,
                 spectators: &spectators,
                 actor: Some((id, aabb)),
                 dimension: "minecraft:overworld",
             };
             let mut drops = Vec::new();
             let mut swings = Vec::new();
-            let protected = |_: BlockPos| false;
+            let protected = |pos: BlockPos| protection.protects(id, pos);
             let hooks = soulshale_game::hooks::NoHooks;
             let mut ctx = PlayContext {
                 level: &mut world,
                 inventory: &mut player.inventory,
-                xp: Some(&mut player.survival.xp),
-                random: Some(&mut player.survival.random),
-                food: Some(&mut player.survival.food),
+                survival: Some(&mut player.survival),
                 recipe_book: Some(&mut player.recipe_book),
                 actor,
                 data: &data,
@@ -163,23 +84,13 @@ impl GameWorld {
                 drops: &mut drops,
                 swings: &mut swings,
                 hooks: &hooks,
-                stats: Some(&mut player.stats),
+                stats: Some(std::cell::RefCell::new(&mut player.stats)),
                 advancements: Some(&mut player.advancements),
-                cooldowns: Some(&mut player.survival.cooldowns),
-                attributes: None,
+                connection: None,
             };
             let at = click.pos;
-            let wire = soulshale_protocol::types::BlockPos {
-                x: at.x,
-                y: at.y,
-                z: at.z,
-            };
             if click.air {
-                let hand = if click.offhand {
-                    Hand::OffHand
-                } else {
-                    Hand::MainHand
-                };
+                let hand = click_hand(click);
                 return Ok(player
                     .connection
                     .play
@@ -194,21 +105,10 @@ impl GameWorld {
                     &NoSink,
                 );
             } else {
-                let [hx, hy, hz] = click.hit.unwrap_or(match face {
-                    0 => [0.5, 0.0, 0.5],
-                    1 => [0.5, 1.0, 0.5],
-                    2 => [0.5, 0.5, 0.0],
-                    3 => [0.5, 0.5, 1.0],
-                    4 => [0.0, 0.5, 0.5],
-                    _ => [1.0, 0.5, 0.5],
-                });
+                let [hx, hy, hz] = hit(click, face);
                 let packet = UseItemOn {
-                    hand: if click.offhand {
-                        Hand::OffHand
-                    } else {
-                        Hand::MainHand
-                    },
-                    pos: wire,
+                    hand: click_hand(click),
+                    pos: at,
                     face: i32::from(face),
                     cursor_x: hx as f32,
                     cursor_y: hy as f32,
@@ -228,13 +128,91 @@ impl GameWorld {
             Ok::<bool, String>(false)
         })();
         self.level.entities.restore_players(players);
-        soulshale_game::block::contact::push_up_deferred(&mut self.level);
+        soulshale_game::block::push_up_deferred(&mut self.level);
         let handled = result?;
-        soulshale_game::survival::sleep::run_block_uses(
-            &mut self.level,
-            &soulshale_game::hooks::NoHooks,
-        );
+        soulshale_game::survival::run_block_uses(&mut self.level, &soulshale_game::hooks::NoHooks);
         self.explosion_hurts();
+        self.click_entity_actions(id, start_using, hit_block, bind_fence);
+        self.entity_use_item_on(click, id, op, face);
+        self.apply_actions();
+        self.finish_removals();
+        self.spawn_drops();
+        Ok(handled)
+    }
+
+    /// The [`Actor`] of the clicking player `id` (`pos`, `rot`, network id, uuid, on ground).
+    fn click_actor(
+        &self,
+        click: &crate::scenario::PlayerUse,
+        op: bool,
+        id: EntityId,
+        player: &PlayerData,
+        (pos, rot, network_id, uuid, on_ground): (Vec3, Rotation, i32, u128, bool),
+    ) -> Actor {
+        Actor {
+            entity: Some(id),
+            first_tick: player.survival.first_tick(),
+            network_id,
+            uuid,
+            pos,
+            eye_height: if click.sneak { 1.27 } else { 1.62 },
+            y_rot: rot.y_rot,
+            x_rot: rot.x_rot,
+            on_ground,
+            sneaking: click.sneak,
+            game_mode: player.game_mode,
+            abilities: player.survival.abilities,
+            permission_level: if op { 4 } else { 0 },
+            eyes_in_water: false,
+            dig_speed: player
+                .survival
+                .effects
+                .has_dig_speed()
+                .then(|| player.survival.effects.dig_speed_amplification()),
+            mining_fatigue: player
+                .survival
+                .effects
+                .amplifier(soulshale_game::effect::MobEffect::MINING_FATIGUE),
+            respawn_here: player
+                .survival
+                .respawn
+                .as_ref()
+                .filter(|r| r.dimension == "minecraft:overworld")
+                .map(|r| r.pos),
+            leads_mobs: self.level.entities.all_leashes().any(|(_, h)| h == id),
+            ranges: {
+                let ranges = soulshale_game::player::interaction_ranges(
+                    self.level.game_data(),
+                    &player.inventory,
+                    player.game_mode,
+                );
+                // The recorder calls `ServerPlayerGameMode.useItemOn` itself, without the
+                // packet handler's reach check: a clicked block is in reach.
+                if click.air || click.attack {
+                    ranges
+                } else {
+                    (10_000.0, ranges.1)
+                }
+            },
+            own_mining: soulshale_game::player::own_mining(&player.survival.effects.modifiers),
+            luck: player
+                .survival
+                .effects
+                .attribute(soulshale_game::effect::attribute::Attribute::LUCK, 0.0)
+                as f32,
+            dead: player.survival.is_dead_or_dying(),
+        }
+    }
+
+    /// The entity actions of a click: the use that starts, the `hit_block` effects and the
+    /// leashes tied to a fence.
+    fn click_entity_actions(
+        &mut self,
+        id: EntityId,
+        start_using: Option<Hand>,
+        hit_block: Option<(BlockPos, BlockState)>,
+        bind_fence: Option<BlockPos>,
+    ) {
         // `EntityAction::StartUsing`: the consumable that could not be placed is used.
         if let Some(hand) = start_using {
             let network_ids = Arc::clone(&self.network_ids);
@@ -249,7 +227,7 @@ impl GameWorld {
                 else {
                     return;
                 };
-                soulshale_game::mob::attack::hit_block_effects(
+                soulshale_game::mob::hit_block_effects(
                     level,
                     ents,
                     env,
@@ -272,7 +250,7 @@ impl GameWorld {
         if let Some(fence) = bind_fence {
             let network_ids = Arc::clone(&self.network_ids);
             self.with_env(|level, ents, env, _| {
-                soulshale_game::mob::tame::bind_player_mobs(
+                soulshale_game::mob::bind_player_mobs(
                     ents,
                     Some(level),
                     env,
@@ -282,13 +260,17 @@ impl GameWorld {
                 );
             });
         }
-        // The entity side of `useItemOn` (`EntityAction::UseItemOn`): spawn eggs, leads,
-        // minecarts and rockets.
-        let hand = if click.offhand {
-            Hand::OffHand
-        } else {
-            Hand::MainHand
-        };
+    }
+
+    /// The entity side of `useItemOn` (`EntityAction::UseItemOn`).
+    fn entity_use_item_on(
+        &mut self,
+        click: &crate::scenario::PlayerUse,
+        id: EntityId,
+        op: bool,
+        face: u8,
+    ) {
+        let hand = click_hand(click);
         let held = self.level.entities.player(id).map(|p| {
             if click.offhand {
                 p.inventory.offhand.clone()
@@ -298,26 +280,19 @@ impl GameWorld {
         });
         if !click.attack
             && !click.air
-            && held.is_some_and(|s| soulshale_game::player::item_use::uses_entities_on_block(&s))
+            && held.is_some_and(|s| soulshale_game::player::uses_entities_on_block(&s))
         {
-            let [hx, hy, hz] = click.hit.unwrap_or(match face {
-                0 => [0.5, 0.0, 0.5],
-                1 => [0.5, 1.0, 0.5],
-                2 => [0.5, 0.5, 0.0],
-                3 => [0.5, 0.5, 1.0],
-                4 => [0.0, 0.5, 0.5],
-                _ => [1.0, 0.5, 0.5],
-            });
+            let [hx, hy, hz] = hit(click, face);
             let at = click.pos;
             let location = soulshale_base::Vec3::new(
                 f64::from(at.x) + f64::from(hx as f32),
                 f64::from(at.y) + f64::from(hy as f32),
                 f64::from(at.z) + f64::from(hz as f32),
             );
-            let direction = soulshale_game::player::play::direction_wrapped(i32::from(face));
+            let direction = soulshale_game::player::direction_wrapped(i32::from(face));
             let network_ids = Arc::clone(&self.network_ids);
             self.with_env(|level, ents, env, _| {
-                soulshale_game::player::item_use::use_item_on(
+                soulshale_game::player::use_item_on(
                     level,
                     ents,
                     env,
@@ -331,9 +306,79 @@ impl GameWorld {
                 );
             });
         }
-        self.apply_actions();
-        self.finish_removals();
-        self.spawn_drops();
-        Ok(handled)
+    }
+}
+
+/// The clicked face's index.
+fn click_face(face: &str) -> Result<u8, String> {
+    Ok(match face {
+        "down" => 0,
+        "up" => 1,
+        "north" => 2,
+        "south" => 3,
+        "west" => 4,
+        "east" => 5,
+        other => return Err(format!("unknown face {other}")),
+    })
+}
+
+/// The stack the click puts into the hand first, if any.
+fn click_stack(
+    click: &crate::scenario::PlayerUse,
+) -> Result<Option<soulshale_game::item::ItemStack>, String> {
+    Ok(match &click.item {
+        Some(item) if item == "minecraft:air" => Some(soulshale_game::item::ItemStack::EMPTY),
+        Some(item) => {
+            let mut c = soulshale_nbt::Compound::new();
+            c.insert("id", soulshale_nbt::Tag::String(item.clone()));
+            c.insert("count", soulshale_nbt::Tag::Int(click.count));
+            if let Some(snbt) = &click.components {
+                let components =
+                    soulshale_nbt::snbt::parse_compound(snbt).map_err(|e| e.to_string())?;
+                c.insert("components", soulshale_nbt::Tag::Compound(components));
+            }
+            Some(soulshale_item::item_nbt::stack_from_nbt(&c))
+        }
+        None => None,
+    })
+}
+
+/// The hit location relative to the block's corner (default: the centre of `face`).
+fn hit(click: &crate::scenario::PlayerUse, face: u8) -> [f64; 3] {
+    click.hit.unwrap_or(match face {
+        0 => [0.5, 0.0, 0.5],
+        1 => [0.5, 1.0, 0.5],
+        2 => [0.5, 0.5, 0.0],
+        3 => [0.5, 0.5, 1.0],
+        4 => [0.0, 0.5, 0.5],
+        _ => [1.0, 0.5, 0.5],
+    })
+}
+
+/// The hand of the click.
+fn click_hand(click: &crate::scenario::PlayerUse) -> Hand {
+    if click.offhand {
+        Hand::OffHand
+    } else {
+        Hand::MainHand
+    }
+}
+
+/// The scenario's food level and stack in the hand, before the click.
+fn prepare_player(
+    player: &mut PlayerData,
+    click: &crate::scenario::PlayerUse,
+    stack: Option<soulshale_game::item::ItemStack>,
+) {
+    if let Some(food) = click.food {
+        player.survival.food.food_level = food;
+    }
+    if let Some(stack) = stack {
+        if click.offhand {
+            player.inventory.offhand = stack;
+        } else {
+            let slot = player.inventory.selected;
+            player.inventory.set(slot, stack);
+        }
     }
 }

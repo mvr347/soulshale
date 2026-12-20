@@ -1,5 +1,9 @@
 //! Chunk compression of region files (Vanilla's `RegionFileVersion`): gzip, zlib (deflate),
 //! none and LZ4 in lz4-java's `LZ4BlockOutputStream` format.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "fixed-width fields of a file format: each length, index or hash is bounded to its field (or cut to it on purpose)"
+)]
 
 use std::io::{self, Read, Write};
 
@@ -155,9 +159,12 @@ pub fn zstd_decompress(data: &[u8]) -> io::Result<Vec<u8>> {
         return Err(too_large());
     }
     ZSTD_UNPACK.with_borrow_mut(|context| {
-        let decompressor = match context {
-            Some(decompressor) => decompressor,
-            None => context.insert(zstd::bulk::Decompressor::new()?),
+        let decompressor = if let Some(decoder) = context {
+            decoder
+        } else {
+            let mut decoder = zstd::bulk::Decompressor::new()?;
+            decoder.window_log_max(27)?;
+            context.insert(decoder)
         };
         let out = decompressor.decompress(data, size)?;
         if out.len() != size {

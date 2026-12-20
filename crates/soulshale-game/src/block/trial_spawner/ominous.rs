@@ -4,36 +4,32 @@ use super::super::sound_id;
 use super::super::spawner::center;
 use super::{find_mob, spawner_mut};
 use crate::item::ItemStack;
-use crate::level::{Level, SOUND_BLOCKS as SOUND};
-use crate::mob::physics;
+use crate::output::SOUND_BLOCKS as SOUND;
+use crate::physics;
+use crate::state::level::Level;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction, Vec3};
 use soulshale_config::GameMode;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::EntityId;
 
-/// `OminousItemSpawner`: drops its item (or shoots it down when it is a projectile) once its
-/// tick count reaches `spawn_item_after_ticks`, then dies.
-#[derive(Clone, Debug, PartialEq)]
-pub struct OminousItemSpawner {
-    pub item: ItemStack,
-    pub spawn_item_after_ticks: i64,
-    /// `tickCount`.
-    pub tick_count: i32,
-}
+pub use crate::state::block::trial_spawner::ominous::OminousItemSpawner;
 
 /// `TrialSpawnerStateData.getDispensingItems`: the `items_to_drop_when_ominous` table rolled
 /// once with the seed of the spawner's low resolution position, each stack weighted by its
 /// count.
 fn dispensing_items(level: &mut Level, pos: BlockPos) -> Vec<(ItemStack, i32)> {
+    let level_data = level.game_data_arc().cloned();
     if let Some(d) = spawner_mut(level, pos).and_then(|s| s.dispensing.clone()) {
         return d;
     }
-    let Some(table) = spawner_mut(level, pos).map(|s| s.active_config().items_to_drop_when_ominous)
-    else {
+    let Some(table) = spawner_mut(level, pos).map(|s| {
+        s.active_config(level_data.as_deref())
+            .items_to_drop_when_ominous
+    }) else {
         return Vec::new();
     };
-    let Some(data) = crate::player::play::game_data() else {
+    let Some(data) = level_data.as_deref() else {
         return Vec::new();
     };
     // `lowResolutionPosition`: the world seed plus the packed position divided by 30, 20, 30.
@@ -45,7 +41,7 @@ fn dispensing_items(level: &mut Level, pos: BlockPos) -> Vec<(ItemStack, i32)> {
     let seed = level.seed().wrapping_add(low.as_long());
     let mut rng = soulshale_base::random::LegacyRandom::new(seed);
     let mut drops = Vec::new();
-    data.random_items(&table, None, &mut rng, &mut drops);
+    data.random_items(level.game_data(), &table, None, &mut rng, &mut drops);
     if drops.is_empty() {
         return Vec::new();
     }
@@ -66,6 +62,7 @@ fn dispensing_items(level: &mut Level, pos: BlockPos) -> Vec<(ItemStack, i32)> {
 /// dispensing list (a level random draw); after the cooldown an item spawner appears above a
 /// random tracked mob or detected player.
 pub(super) fn spawn_ominous_item_spawner(level: &mut Level, pos: BlockPos) {
+    let level_data = level.game_data_arc().cloned();
     let items = dispensing_items(level, pos);
     let total: i32 = items.iter().map(|(_, w)| *w).sum();
     if total <= 0 {
@@ -91,24 +88,26 @@ pub(super) fn spawn_ominous_item_spawner(level: &mut Level, pos: BlockPos) {
         return;
     };
     // `new OminousItemSpawner`: the entity's random takes the next seed of the stream.
-    let _ = crate::mob::new_entity_seed();
+    let _ = crate::seeds::new_entity_seed(&level.seeds);
     let after = i64::from(level.random().next_int_between_inclusive(60, 120));
     let network_ids = std::sync::Arc::clone(level.network_ids_arc());
     let new = soulshale_world::entity::NewEntity::new(
         soulshale_data::entity::ids::OMINOUS_ITEM_SPAWNER,
         network_ids.next(),
-        crate::mob::new_uuid(),
+        crate::seeds::new_uuid(&level.seeds),
         at,
     );
     let id = level.entities.spawn_special(
         new,
-        crate::mob::boss::special::SpecialData::OminousItemSpawner(Box::new(OminousItemSpawner {
-            item,
-            spawn_item_after_ticks: after,
-            tick_count: 0,
-        })),
+        crate::state::mob::boss::special::SpecialData::OminousItemSpawner(Box::new(
+            OminousItemSpawner {
+                item,
+                spawn_item_after_ticks: after,
+                tick_count: 0,
+            },
+        )),
     );
-    if !level.spawned(id, soulshale_abi::events::spawn_reason::DEFAULT, 0) {
+    if !level.spawned(id, crate::hooks::codes::spawn_reason::DEFAULT, 0) {
         return;
     }
     let r = level.random();
@@ -121,8 +120,11 @@ pub(super) fn spawn_ominous_item_spawner(level: &mut Level, pos: BlockPos) {
         1.0,
         pitch,
     );
-    let ticks =
-        spawner_mut(level, pos).map_or(0, |s| s.ominous_config.get().ticks_between_item_spawners());
+    let ticks = spawner_mut(level, pos).map_or(0, |s| {
+        s.ominous_config
+            .get(level_data.as_deref())
+            .ticks_between_item_spawners()
+    });
     if let Some(s) = spawner_mut(level, pos) {
         s.cooldown_ends_at = game_time + ticks;
     }
@@ -157,7 +159,13 @@ fn position_to_spawn_item_spawner(level: &mut Level, pos: BlockPos) -> Option<Ve
     let mobs: Vec<EntityId> = mobs
         .iter()
         .filter_map(|(u, id)| id.or_else(|| find_mob(level, pos, *u)))
-        .filter(|&id| level.entities.mob(id).is_some_and(|m| m.is_alive()) && near(id))
+        .filter(|&id| {
+            level
+                .entities
+                .mob(id)
+                .is_some_and(crate::state::MobData::is_alive)
+                && near(id)
+        })
         .collect();
     let r = level.random();
     let eligible = if r.next_boolean() { mobs } else { players };
@@ -191,7 +199,7 @@ fn position_to_spawn_item_spawner(level: &mut Level, pos: BlockPos) -> Option<Ve
 /// warning sound 36 ticks before, then the item drops or flies down, level event 3021, the
 /// `entity_place` game event of the new entity, and the spawner dies (`entity_die`).
 pub fn tick_item_spawner(level: &mut Level, id: EntityId) {
-    use crate::mob::boss::special::SpecialData;
+    use crate::state::mob::boss::special::SpecialData;
     let Some(SpecialData::OminousItemSpawner(s)) = level.entities.special_mut(id) else {
         return;
     };
@@ -206,7 +214,7 @@ pub fn tick_item_spawner(level: &mut Level, id: EntityId) {
             None,
             block,
             sound_id("block.trial_spawner.about_to_spawn_item"),
-            crate::level::SOUND_NEUTRAL,
+            crate::output::SOUND_NEUTRAL,
             1.0,
             1.0,
         );
@@ -251,19 +259,19 @@ pub fn tick_item_spawner(level: &mut Level, id: EntityId) {
             None => super::super::drops::spawn_item_moving(level, pos, item, None, 0, None),
         };
         level.level_event(None, 3021, block, 1);
-        let events = crate::level::game_event::events();
+        let events = crate::game_events::events();
         level.game_event(
             events.entity_place,
             pos,
-            crate::level::game_event::GameEventContext::of(spawned),
+            crate::output::GameEventContext::of(spawned),
         );
     }
     // `kill`: removed, then `entity_die`.
-    let events = crate::level::game_event::events();
+    let events = crate::game_events::events();
     level.game_event(
         events.entity_die,
         pos,
-        crate::level::game_event::GameEventContext::of(Some(id)),
+        crate::output::GameEventContext::of(Some(id)),
     );
     level.entities.despawn(id);
 }
@@ -273,7 +281,7 @@ pub fn item_spawner_entity_data(out: &mut Vec<u8>, s: &OminousItemSpawner, all: 
     use soulshale_protocol::codec::Encode;
     if all {
         // `EntityDataSerializers.ITEM_STACK`.
-        crate::mob::boss::data::item(out, 8, 7, |o| s.item.encode(o));
+        crate::entity_data::item(out, 8, 7, |o| s.item.encode(o));
     }
 }
 
@@ -282,7 +290,7 @@ pub fn save_item_spawner(s: &OminousItemSpawner, out: &mut Compound) {
     if !s.item.is_empty() {
         out.insert(
             "item",
-            Tag::Compound(crate::item_nbt::stack_to_nbt(&s.item)),
+            Tag::Compound(soulshale_item::item_nbt::stack_to_nbt(&s.item)),
         );
     }
     out.insert(
@@ -297,7 +305,7 @@ pub fn load_item_spawner(tag: &Compound) -> OminousItemSpawner {
         item: tag
             .get("item")
             .and_then(Tag::as_compound)
-            .map_or(ItemStack::EMPTY, crate::item_nbt::stack_from_nbt),
+            .map_or(ItemStack::EMPTY, soulshale_item::item_nbt::stack_from_nbt),
         spawn_item_after_ticks: match tag.get("spawn_item_after_ticks") {
             Some(Tag::Long(v)) => *v,
             _ => 0,

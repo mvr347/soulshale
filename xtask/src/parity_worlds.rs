@@ -18,6 +18,7 @@
 //!    into the bulk store, Soulshale compares every tick and the first diverging tick gets a
 //!    full diff (`target/parity-worlds/<name>.md`, `summary.md`).
 
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -56,7 +57,7 @@ struct World {
     contents: String,
     licence: String,
     source: String,
-    world_path: Option<String>,
+    path: Option<String>,
     seed: i64,
     region: Option<[[i32; 3]; 2]>,
     ticks: Option<u32>,
@@ -71,6 +72,10 @@ struct World {
     snapshot_entities: bool,
     /// Where the scripted player stands (`player`; relative for schematics); `None` = the
     /// default spot, `Some(None)` = no player (`player = "none"`).
+    #[allow(
+        clippy::option_option,
+        reason = "three states from the manifest: default spot, no player, a given spot"
+    )]
     player: Option<Option<[f64; 3]>>,
     /// A command or data pack world (`commands`, #352): it runs on the server with all
     /// dimensions, with its data packs and command saved data, frames hold the scoreboard and
@@ -214,6 +219,13 @@ pub(crate) fn prepare_all(
         .iter()
         .filter(|w| only.is_empty() || only.contains(&w.name))
         .collect();
+    // An empty selection would pass without comparing anything (#1036).
+    if todo.is_empty() {
+        return Err(format!(
+            "no world to run: {} lists none",
+            manifest.display()
+        ));
+    }
 
     let (classpath, agent, work_dir) = crate::parity::recorder(root)?;
     let key = golden::Key::current(root)?;
@@ -334,7 +346,7 @@ fn read_manifest(path: &Path) -> Result<Vec<World>> {
             None => url
                 .rsplit('.')
                 .next()
-                .map(|x| x.to_ascii_lowercase())
+                .map(str::to_ascii_lowercase)
                 .filter(|x| ["litematic", "schem", "schematic", "nbt", "zip"].contains(&x.as_str()))
                 .map(|x| if x == "zip" { "world".to_owned() } else { x })
                 .ok_or(format!("world {name}: set format"))?,
@@ -363,12 +375,11 @@ fn read_manifest(path: &Path) -> Result<Vec<World>> {
         let json = |k: &str| -> Result<Vec<Value>> {
             e.get(k)
                 .and_then(toml::Value::as_array)
-                .map(|a| {
+                .map_or(Ok(Vec::new()), |a| {
                     a.iter()
                         .map(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
                         .collect()
                 })
-                .unwrap_or(Ok(Vec::new()))
         };
         let region = match e.get("region") {
             Some(r) => {
@@ -391,7 +402,7 @@ fn read_manifest(path: &Path) -> Result<Vec<World>> {
             contents: need("contents")?,
             licence: need("licence")?,
             source: s("source").unwrap_or_else(|| url.clone()),
-            world_path: s("world_path"),
+            path: s("world_path"),
             seed: e.get("seed").and_then(toml::Value::as_integer).unwrap_or(0),
             region,
             ticks: e
@@ -445,8 +456,8 @@ fn read_manifest(path: &Path) -> Result<Vec<World>> {
     }
     let mut names: Vec<&str> = worlds.iter().map(|w| w.name.as_str()).collect();
     names.sort_unstable();
-    if let Some(d) = names.windows(2).find(|p| p[0] == p[1]) {
-        return Err(format!("world {} is twice in the manifest", d[0]));
+    if let Some([d, _]) = names.windows(2).find(|p| p[0] == p[1]) {
+        return Err(format!("world {d} is twice in the manifest"));
     }
     Ok(worlds)
 }
@@ -540,7 +551,7 @@ fn world_prep(work_dir: &Path, classpath: &str, args: &[&Path]) -> Result<String
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// `<word> x y z [rest]` lines of WorldPrep's output.
+/// `<word> x y z [rest]` lines of `WorldPrep`'s output.
 fn positions<'a>(text: &'a str, word: &str) -> Vec<(BlockPos3, &'a str)> {
     text.lines()
         .filter_map(|l| {
@@ -589,32 +600,7 @@ fn prepare(
     ));
     let marker = prepared.join("prepared.json");
     if let Ok(text) = std::fs::read_to_string(&marker) {
-        let mut v: Value =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", marker.display()))?;
-        let pasted: Option<[BlockPos3; 2]> = serde_json::from_value(v["pasted"].clone()).ok();
-        // Preparations from before the buttons were listed: only the schematic is read again.
-        if let Some([origin, _]) = pasted
-            && v.get("buttons").is_none()
-        {
-            let scratch = prepared.join("buttons.nbt");
-            let text = world_prep(work_dir, classpath, &[&file, &scratch])?;
-            let _ = std::fs::remove_file(&scratch);
-            v["buttons"] = json!(buttons(&text, origin));
-            std::fs::write(&marker, v.to_string())
-                .map_err(|e| format!("{}: {e}", marker.display()))?;
-        }
-        let snapshot = PathBuf::from(v["snapshot"].as_str().unwrap_or_default());
-        let (level, scan) = scan_commands(w, &prepared, &snapshot, &mut v, work_dir, classpath)?;
-        std::fs::write(&marker, v.to_string()).map_err(|e| format!("{}: {e}", marker.display()))?;
-        return Ok(Prepared {
-            snapshot,
-            pasted,
-            levers: serde_json::from_value(v["levers"].clone()).unwrap_or_default(),
-            buttons: serde_json::from_value(v["buttons"].clone()).unwrap_or_default(),
-            focus: serde_json::from_value(v["focus"].clone()).ok(),
-            level,
-            scan,
-        });
+        return from_marker(w, &prepared, &marker, &text, &file, work_dir, classpath);
     }
     // Earlier preparations (other versions or files) go.
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -642,7 +628,7 @@ fn prepare(
         focus = Some([0, 1, 0]);
         commands.extend(forceload([0, 0], [0, 0]));
     } else if w.format == "world" {
-        unpack_world(&file, w.world_path.as_deref(), &world)?;
+        unpack_world(&file, w.path.as_deref(), &world)?;
         let text = world_prep(
             work_dir,
             classpath,
@@ -650,44 +636,17 @@ fn prepare(
         )?;
         focus = positions(&text, "focus").first().map(|p| p.0);
     } else {
-        let structure = world
-            .join("generated/minecraft/structure")
-            .join(format!("parity_{}.nbt", w.name));
-        let text = world_prep(work_dir, classpath, &[&file, &structure])?;
-        let size: Vec<i32> = text
-            .lines()
-            .find_map(|l| l.strip_prefix("size "))
-            .ok_or("WorldPrep printed no size")?
-            .split(' ')
-            .filter_map(|v| v.parse().ok())
-            .collect();
-        let [sx, sy, sz] = size[..] else {
-            return Err("WorldPrep printed a bad size".to_owned());
-        };
-        if sx < 1 || sy < 1 || sz < 1 || sy > 384 {
-            return Err(format!("the schematic's size {sx}x{sy}x{sz} does not fit"));
-        }
-        let origin = [ORIGIN[0], if sy > 320 { -64 } else { ORIGIN[1] }, ORIGIN[2]];
-        let max = [origin[0] + sx - 1, origin[1] + sy - 1, origin[2] + sz - 1];
-        pasted = Some([origin, max]);
-        levers = positions(&text, "lever")
-            .into_iter()
-            .map(|(p, state)| {
-                (
-                    [p[0] + origin[0], p[1] + origin[1], p[2] + origin[2]],
-                    state.to_owned(),
-                )
-            })
-            .collect();
-        buttons_at = buttons(&text, origin);
-        commands.extend(forceload(
-            [origin[0] >> 4, origin[2] >> 4],
-            [max[0] >> 4, max[2] >> 4],
-        ));
-        commands.push(format!(
-            "place template minecraft:parity_{} {} {} {}",
-            w.name, origin[0], origin[1], origin[2]
-        ));
+        let (bounds, schematic_buttons) = paste_schematic(
+            w,
+            &file,
+            &world,
+            work_dir,
+            classpath,
+            &mut commands,
+            &mut levers,
+        )?;
+        pasted = Some(bounds);
+        buttons_at = schematic_buttons;
     }
     if let Some([min, max]) = w.region {
         commands.extend(forceload(
@@ -751,7 +710,95 @@ fn prepare(
     })
 }
 
-/// The `button x y z` lines of WorldPrep's output, absolute for a paste at `origin`.
+/// A preparation found cached in `marker` (`text`), brought up to date.
+fn from_marker(
+    w: &World,
+    prepared: &Path,
+    marker: &Path,
+    text: &str,
+    file: &Path,
+    work_dir: &Path,
+    classpath: &str,
+) -> Result<Prepared> {
+    let mut v: Value =
+        serde_json::from_str(text).map_err(|e| format!("{}: {e}", marker.display()))?;
+    let pasted: Option<[BlockPos3; 2]> = serde_json::from_value(v["pasted"].clone()).ok();
+    // Preparations from before the buttons were listed: only the schematic is read again.
+    if let Some([origin, _]) = pasted
+        && v.get("buttons").is_none()
+    {
+        let scratch = prepared.join("buttons.nbt");
+        let text = world_prep(work_dir, classpath, &[file, &scratch])?;
+        let _ = std::fs::remove_file(&scratch);
+        v["buttons"] = json!(buttons(&text, origin));
+        std::fs::write(marker, v.to_string()).map_err(|e| format!("{}: {e}", marker.display()))?;
+    }
+    let snapshot = PathBuf::from(v["snapshot"].as_str().unwrap_or_default());
+    let (level, scan) = scan_commands(w, prepared, &snapshot, &mut v, work_dir, classpath)?;
+    std::fs::write(marker, v.to_string()).map_err(|e| format!("{}: {e}", marker.display()))?;
+    Ok(Prepared {
+        snapshot,
+        pasted,
+        levers: serde_json::from_value(v["levers"].clone()).unwrap_or_default(),
+        buttons: serde_json::from_value(v["buttons"].clone()).unwrap_or_default(),
+        focus: serde_json::from_value(v["focus"].clone()).ok(),
+        level,
+        scan,
+    })
+}
+
+/// Reads the schematic `file` and queues the commands that paste it into `world`: the
+/// pasted box and its buttons; its levers go to `levers`.
+fn paste_schematic(
+    w: &World,
+    file: &Path,
+    world: &Path,
+    work_dir: &Path,
+    classpath: &str,
+    commands: &mut Vec<String>,
+    levers: &mut Vec<(BlockPos3, String)>,
+) -> Result<([BlockPos3; 2], Vec<BlockPos3>)> {
+    let structure = world
+        .join("generated/minecraft/structure")
+        .join(format!("parity_{}.nbt", w.name));
+    let text = world_prep(work_dir, classpath, &[file, &structure])?;
+    let size: Vec<i32> = text
+        .lines()
+        .find_map(|l| l.strip_prefix("size "))
+        .ok_or("WorldPrep printed no size")?
+        .split(' ')
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let [sx, sy, sz] = size[..] else {
+        return Err("WorldPrep printed a bad size".to_owned());
+    };
+    if sx < 1 || sy < 1 || sz < 1 || sy > 384 {
+        return Err(format!("the schematic's size {sx}x{sy}x{sz} does not fit"));
+    }
+    let origin = [ORIGIN[0], if sy > 320 { -64 } else { ORIGIN[1] }, ORIGIN[2]];
+    let max = [origin[0] + sx - 1, origin[1] + sy - 1, origin[2] + sz - 1];
+    *levers = positions(&text, "lever")
+        .into_iter()
+        .map(|(p, state)| {
+            (
+                [p[0] + origin[0], p[1] + origin[1], p[2] + origin[2]],
+                state.to_owned(),
+            )
+        })
+        .collect();
+    let buttons_at = buttons(&text, origin);
+    commands.extend(forceload(
+        [origin[0] >> 4, origin[2] >> 4],
+        [max[0] >> 4, max[2] >> 4],
+    ));
+    commands.push(format!(
+        "place template minecraft:parity_{} {} {} {}",
+        w.name, origin[0], origin[1], origin[2]
+    ));
+    Ok(([origin, max], buttons_at))
+}
+
+/// The `button x y z` lines of `WorldPrep`'s output, absolute for a paste at `origin`.
 fn buttons(text: &str, origin: BlockPos3) -> Vec<BlockPos3> {
     positions(text, "button")
         .into_iter()
@@ -826,26 +873,25 @@ fn list_files(dir: &Path, suffix: &str, out: &mut Vec<PathBuf>) {
 fn unpack_pack(zip: &Path, pack_path: Option<&str>, to: &Path) -> Result<()> {
     let file = std::fs::File::open(zip).map_err(|e| format!("{}: {e}", zip.display()))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("{}: {e}", zip.display()))?;
-    let prefix = match pack_path {
-        Some(p) => format!("{}/", p.trim_end_matches('/')),
-        None => {
-            let mut best: Option<String> = None;
-            for i in 0..archive.len() {
-                let name = archive
-                    .by_index(i)
-                    .map_err(|e| e.to_string())?
-                    .name()
-                    .map_err(|e| e.to_string())?
-                    .into_owned();
-                if let Some(dir) = name.strip_suffix("pack.mcmeta")
-                    && (dir.is_empty() || dir.ends_with('/'))
-                    && best.as_ref().is_none_or(|b| dir.len() < b.len())
-                {
-                    best = Some(dir.to_owned());
-                }
+    let prefix = if let Some(p) = pack_path {
+        format!("{}/", p.trim_end_matches('/'))
+    } else {
+        let mut best: Option<String> = None;
+        for i in 0..archive.len() {
+            let name = archive
+                .by_index(i)
+                .map_err(|e| e.to_string())?
+                .name()
+                .map_err(|e| e.to_string())?
+                .into_owned();
+            if let Some(dir) = name.strip_suffix("pack.mcmeta")
+                && (dir.is_empty() || dir.ends_with('/'))
+                && best.as_ref().is_none_or(|b| dir.len() < b.len())
+            {
+                best = Some(dir.to_owned());
             }
-            best.ok_or(format!("{}: no pack.mcmeta", zip.display()))?
         }
+        best.ok_or(format!("{}: no pack.mcmeta", zip.display()))?
     };
     let prefix = if prefix == "/" { String::new() } else { prefix };
     for i in 0..archive.len() {
@@ -1107,26 +1153,25 @@ pub(crate) fn free_port() -> Result<u16> {
 fn unpack_world(zip: &Path, world_path: Option<&str>, to: &Path) -> Result<()> {
     let file = std::fs::File::open(zip).map_err(|e| format!("{}: {e}", zip.display()))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("{}: {e}", zip.display()))?;
-    let prefix = match world_path {
-        Some(p) => format!("{}/", p.trim_end_matches('/')),
-        None => {
-            let mut best: Option<String> = None;
-            for i in 0..archive.len() {
-                let name = archive
-                    .by_index(i)
-                    .map_err(|e| e.to_string())?
-                    .name()
-                    .map_err(|e| e.to_string())?
-                    .into_owned();
-                if let Some(dir) = name.strip_suffix("level.dat")
-                    && (dir.is_empty() || dir.ends_with('/'))
-                    && best.as_ref().is_none_or(|b| dir.len() < b.len())
-                {
-                    best = Some(dir.to_owned());
-                }
+    let prefix = if let Some(p) = world_path {
+        format!("{}/", p.trim_end_matches('/'))
+    } else {
+        let mut best: Option<String> = None;
+        for i in 0..archive.len() {
+            let name = archive
+                .by_index(i)
+                .map_err(|e| e.to_string())?
+                .name()
+                .map_err(|e| e.to_string())?
+                .into_owned();
+            if let Some(dir) = name.strip_suffix("level.dat")
+                && (dir.is_empty() || dir.ends_with('/'))
+                && best.as_ref().is_none_or(|b| dir.len() < b.len())
+            {
+                best = Some(dir.to_owned());
             }
-            best.ok_or(format!("{}: no level.dat", zip.display()))?
         }
+        best.ok_or(format!("{}: no level.dat", zip.display()))?
     };
     let prefix = if prefix == "/" { String::new() } else { prefix };
     for i in 0..archive.len() {
@@ -1229,7 +1274,10 @@ fn fuzz_scenario(
          parity worlds {}` (the sequence is the same on every run).\n\n{}\n",
         w.name,
         w.name,
-        log.iter().map(|l| format!("- {l}\n")).collect::<String>()
+        log.iter().fold(String::new(), |mut s, l| {
+            let _ = writeln!(s, "- {l}");
+            s
+        })
     );
     Some((name, s, text))
 }

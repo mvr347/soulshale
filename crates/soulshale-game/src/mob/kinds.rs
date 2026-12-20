@@ -8,10 +8,12 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, RidingActions};
+
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::{BlockState, ids};
-use soulshale_data::entity::{EntityTypeId, ids as entity_ids};
+use soulshale_data::entity::EntityTypeId;
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{Dimensions, EntityId};
 
@@ -22,171 +24,14 @@ use super::{
     Environment, ExplosionRequest, MobContext, MobData, Other, Tick, WorldAction, atan2_deg,
     combat, light_magic_value,
 };
-use crate::entities::Entities;
-use crate::level::Level;
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
-use crate::survival::rules::Rule;
-
-/// Declares every mob kind with its name, entity type and family.
-macro_rules! kinds {
-    ($($kind:ident $name:literal $id:ident $family:ident;)*) => {
-        /// The mob kinds with behaviour.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum Kind {
-            $($kind,)*
-        }
-
-        impl Kind {
-            /// All kinds.
-            pub const ALL: &[Kind] = &[$(Kind::$kind,)*];
-
-            /// The entity type.
-            pub fn type_id(self) -> EntityTypeId {
-                match self {
-                    $(Kind::$kind => entity_ids::$id,)*
-                }
-            }
-
-            /// The id without namespace (`zombie`).
-            pub fn name(self) -> &'static str {
-                match self {
-                    $(Kind::$kind => $name,)*
-                }
-            }
-
-            /// `entity.minecraft.<name>`.
-            pub fn translation_key(self) -> &'static str {
-                match self {
-                    $(Kind::$kind => concat!("entity.minecraft.", $name),)*
-                }
-            }
-
-            /// The family that implements the kind.
-            pub fn family(self) -> Family {
-                match self {
-                    $(Kind::$kind => Family::$family,)*
-                }
-            }
-
-            /// `minecraft:entity.<name>.<suffix>`: the default ambient, hurt and death sounds.
-            pub fn default_sound(self, sound: DefaultSound) -> &'static str {
-                match (self, sound) {
-                    $(
-                        (Kind::$kind, DefaultSound::Ambient) => concat!("minecraft:entity.", $name, ".ambient"),
-                        (Kind::$kind, DefaultSound::Hurt) => concat!("minecraft:entity.", $name, ".hurt"),
-                        (Kind::$kind, DefaultSound::Death) => concat!("minecraft:entity.", $name, ".death"),
-                    )*
-                }
-            }
-        }
-    };
-}
-
-kinds! {
-    Zombie "zombie" ZOMBIE Classic;
-    Skeleton "skeleton" SKELETON Classic;
-    Creeper "creeper" CREEPER Classic;
-    Spider "spider" SPIDER Classic;
-    Enderman "enderman" ENDERMAN Classic;
-    Cow "cow" COW Classic;
-    Pig "pig" PIG Classic;
-    Sheep "sheep" SHEEP Classic;
-    Chicken "chicken" CHICKEN Classic;
-    Husk "husk" HUSK Undead;
-    Drowned "drowned" DROWNED Undead;
-    ZombieVillager "zombie_villager" ZOMBIE_VILLAGER Undead;
-    ZombifiedPiglin "zombified_piglin" ZOMBIFIED_PIGLIN Undead;
-    Giant "giant" GIANT Undead;
-    Stray "stray" STRAY Undead;
-    Bogged "bogged" BOGGED Undead;
-    Parched "parched" PARCHED Undead;
-    WitherSkeleton "wither_skeleton" WITHER_SKELETON Undead;
-    CaveSpider "cave_spider" CAVE_SPIDER Undead;
-    Silverfish "silverfish" SILVERFISH Undead;
-    Endermite "endermite" ENDERMITE Undead;
-    Slime "slime" SLIME Undead;
-    MagmaCube "magma_cube" MAGMA_CUBE Undead;
-    SulfurCube "sulfur_cube" SULFUR_CUBE Undead;
-    Phantom "phantom" PHANTOM Undead;
-    Witch "witch" WITCH Illager;
-    Pillager "pillager" PILLAGER Illager;
-    Vindicator "vindicator" VINDICATOR Illager;
-    Evoker "evoker" EVOKER Illager;
-    Illusioner "illusioner" ILLUSIONER Illager;
-    Vex "vex" VEX Illager;
-    Ravager "ravager" RAVAGER Illager;
-    Ghast "ghast" GHAST Illager;
-    Blaze "blaze" BLAZE Illager;
-    Shulker "shulker" SHULKER Illager;
-    Piglin "piglin" PIGLIN Brainy;
-    PiglinBrute "piglin_brute" PIGLIN_BRUTE Brainy;
-    Hoglin "hoglin" HOGLIN Brainy;
-    Zoglin "zoglin" ZOGLIN Brainy;
-    Goat "goat" GOAT Brainy;
-    Axolotl "axolotl" AXOLOTL Brainy;
-    Frog "frog" FROG Brainy;
-    Tadpole "tadpole" TADPOLE Brainy;
-    Armadillo "armadillo" ARMADILLO Brainy;
-    Sniffer "sniffer" SNIFFER Brainy;
-    Camel "camel" CAMEL Mount;
-    CamelHusk "camel_husk" CAMEL_HUSK Mount;
-    HappyGhast "happy_ghast" HAPPY_GHAST Mount;
-    Nautilus "nautilus" NAUTILUS Mount;
-    ZombieNautilus "zombie_nautilus" ZOMBIE_NAUTILUS Mount;
-    Allay "allay" ALLAY Mount;
-    CopperGolem "copper_golem" COPPER_GOLEM Mount;
-    Breeze "breeze" BREEZE Mount;
-    Creaking "creaking" CREAKING Mount;
-    Horse "horse" HORSE Companion;
-    Donkey "donkey" DONKEY Companion;
-    Mule "mule" MULE Companion;
-    SkeletonHorse "skeleton_horse" SKELETON_HORSE Companion;
-    ZombieHorse "zombie_horse" ZOMBIE_HORSE Companion;
-    Llama "llama" LLAMA Companion;
-    TraderLlama "trader_llama" TRADER_LLAMA Companion;
-    Wolf "wolf" WOLF Companion;
-    Cat "cat" CAT Companion;
-    Ocelot "ocelot" OCELOT Companion;
-    Parrot "parrot" PARROT Companion;
-    Fox "fox" FOX Companion;
-    Panda "panda" PANDA Companion;
-    PolarBear "polar_bear" POLAR_BEAR Companion;
-    Rabbit "rabbit" RABBIT Companion;
-    Bee "bee" BEE Wildlife;
-    Turtle "turtle" TURTLE Wildlife;
-    Mooshroom "mooshroom" MOOSHROOM Wildlife;
-    Strider "strider" STRIDER Wildlife;
-    SnowGolem "snow_golem" SNOW_GOLEM Wildlife;
-    IronGolem "iron_golem" IRON_GOLEM Wildlife;
-    Bat "bat" BAT Wildlife;
-    Squid "squid" SQUID Wildlife;
-    GlowSquid "glow_squid" GLOW_SQUID Wildlife;
-    Dolphin "dolphin" DOLPHIN Wildlife;
-    Cod "cod" COD Wildlife;
-    Salmon "salmon" SALMON Wildlife;
-    Pufferfish "pufferfish" PUFFERFISH Wildlife;
-    TropicalFish "tropical_fish" TROPICAL_FISH Wildlife;
-    Guardian "guardian" GUARDIAN Boss;
-    ElderGuardian "elder_guardian" ELDER_GUARDIAN Boss;
-    Wither "wither" WITHER Boss;
-    EnderDragon "ender_dragon" ENDER_DRAGON Boss;
-    Warden "warden" WARDEN Boss;
-    ArmorStand "armor_stand" ARMOR_STAND Decor;
-    Mannequin "mannequin" MANNEQUIN Decor;
-    Villager "villager" VILLAGER Village;
-    WanderingTrader "wandering_trader" WANDERING_TRADER Village;
-}
-
-/// The default sounds of a kind (`minecraft:entity.<name>.<suffix>`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DefaultSound {
-    Ambient,
-    Hurt,
-    Death,
-}
+use crate::rules::Rule;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 
 pub use super::fam::Family;
+pub use crate::mob_kind::{DefaultSound, Kind};
 mod farm_sounds;
 use farm_sounds::farm_sound_set;
 mod enderman;
@@ -194,36 +39,8 @@ mod setup;
 pub use enderman::*;
 pub use setup::*;
 
-/// Farm animal climate of a biome (`spawns_warm/cold_variant_farm_animals`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FarmClimate {
-    #[default]
-    Temperate,
-    Warm,
-    Cold,
-}
-
+pub use crate::spawn_data::FarmClimate;
 impl Kind {
-    /// The kind of an entity type, `None` for types without mob behaviour yet.
-    pub fn of(t: EntityTypeId) -> Option<Kind> {
-        static BY_TYPE: std::sync::OnceLock<Vec<Option<Kind>>> = std::sync::OnceLock::new();
-        BY_TYPE
-            .get_or_init(|| {
-                let mut v = Vec::new();
-                for &k in Kind::ALL {
-                    let i = usize::from(k.type_id().0);
-                    if v.len() <= i {
-                        v.resize(i + 1, None);
-                    }
-                    v[i] = Some(k);
-                }
-                v
-            })
-            .get(usize::from(t.0))
-            .copied()
-            .flatten()
-    }
-
     fn classic(self) -> bool {
         self.family() == Family::Classic
     }
@@ -243,6 +60,7 @@ impl Kind {
             self,
             Kind::Zombie
                 | Kind::Husk
+                | Kind::Frostbite
                 | Kind::Drowned
                 | Kind::ZombieVillager
                 | Kind::ZombifiedPiglin
@@ -335,9 +153,10 @@ impl Kind {
     }
 
     /// `#burn_in_daylight` (the built-in lists without data packs).
-    pub fn burns_in_daylight(self) -> bool {
-        use crate::entity_tags::{bit, has};
-        if let Some(b) = has(self.type_id(), bit::BURN_IN_DAYLIGHT) {
+    pub fn burns_in_daylight(self, game_data: Option<&soulshale_gamedata::GameData>) -> bool {
+        use crate::tags::entity_known as has;
+        use soulshale_data::tags::entity_type as bit;
+        if let Some(b) = has(game_data, self.type_id(), bit::BURN_IN_DAYLIGHT) {
             return b;
         }
         if matches!(self, Kind::ZombieHorse | Kind::ZombieNautilus) {
@@ -350,9 +169,10 @@ impl Kind {
     }
 
     /// `#can_breathe_under_water` (the built-in lists without data packs).
-    pub fn breathes_underwater(self) -> bool {
-        use crate::entity_tags::{bit, has};
-        if let Some(b) = has(self.type_id(), bit::CAN_BREATHE_UNDER_WATER) {
+    pub fn breathes_underwater(self, game_data: Option<&soulshale_gamedata::GameData>) -> bool {
+        use crate::tags::entity_known as has;
+        use soulshale_data::tags::entity_type as bit;
+        if let Some(b) = has(game_data, self.type_id(), bit::CAN_BREATHE_UNDER_WATER) {
             return b;
         }
         if !self.classic() {
@@ -370,9 +190,10 @@ impl Kind {
     }
 
     /// `#fall_damage_immune` (the built-in lists without data packs).
-    pub fn fall_damage_immune(self) -> bool {
-        use crate::entity_tags::{bit, has};
-        if let Some(b) = has(self.type_id(), bit::FALL_DAMAGE_IMMUNE) {
+    pub fn fall_damage_immune(self, data: Option<&soulshale_gamedata::GameData>) -> bool {
+        use crate::tags::entity_known as has;
+        use soulshale_data::tags::entity_type as bit;
+        if let Some(b) = has(data, self.type_id(), bit::FALL_DAMAGE_IMMUNE) {
             return b;
         }
         if !self.classic() {
@@ -479,7 +300,9 @@ impl Kind {
 
     /// `Kind` by its id (`minecraft:zombie`).
     pub fn by_name(name: &str) -> Option<Kind> {
-        let name = name.strip_prefix("minecraft:").unwrap_or(name);
+        let ("minecraft", name) = soulshale_data::registry::split_identifier(name) else {
+            return None;
+        };
         Kind::ALL.iter().copied().find(|k| k.name() == name)
     }
 }
@@ -562,8 +385,12 @@ pub fn classic_sound_variant(kind: Kind) -> u8 {
 }
 
 /// The sound event of a pig, cow or chicken of its sound variant.
-pub fn farm_sound(m: &MobData, sound: DefaultSound) -> &'static str {
-    let set = farm_sound_set(m);
+pub fn farm_sound(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &MobData,
+    sound: DefaultSound,
+) -> &'static str {
+    let set = farm_sound_set(data, m);
     match sound {
         DefaultSound::Ambient => set[0],
         DefaultSound::Hurt => set[1],
@@ -572,16 +399,19 @@ pub fn farm_sound(m: &MobData, sound: DefaultSound) -> &'static str {
 }
 
 /// `playEatingSound` of a pig: the eat sound of its sound variant.
-pub fn pig_eat_sound(m: &MobData) -> &'static str {
-    farm_sound_set(m)[3]
+pub fn pig_eat_sound(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
+    farm_sound_set(data, m)[3]
 }
 
-pub fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
+pub fn ambient_sound(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+) -> Option<&'static str> {
     if !m.kind.classic() {
-        return fam::ambient_sound(m);
+        return fam::ambient_sound(data, m);
     }
     if matches!(m.kind, Kind::Pig | Kind::Cow | Kind::Chicken) {
-        return Some(farm_sound(m, DefaultSound::Ambient));
+        return Some(farm_sound(data, m, DefaultSound::Ambient));
     }
     if m.kind == Kind::Enderman && classic::enderman(m).creepy {
         return Some("minecraft:entity.enderman.scream");
@@ -589,25 +419,40 @@ pub fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
     m.kind.ambient_sound()
 }
 
+/// `getAmbientSound` of a mob outside its tick (`EntityType.spawn`'s `playAmbientSound`): a
+/// parrot draws its imitation chance from the level's `random`, the others are
+/// [`ambient_sound`].
+pub fn ambient_sound_with(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    difficulty: crate::rules::Difficulty,
+    random: &mut impl soulshale_base::random::RandomSource,
+) -> Option<&'static str> {
+    if m.kind == Kind::Parrot {
+        return Some(super::fam::companion::parrot::ambient(difficulty, random));
+    }
+    ambient_sound(data, m)
+}
+
 /// `getHurtSound` of a mob.
-pub fn hurt_sound(m: &MobData) -> &'static str {
+pub fn hurt_sound(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     if matches!(m.kind, Kind::Pig | Kind::Cow | Kind::Chicken) {
-        farm_sound(m, DefaultSound::Hurt)
+        farm_sound(data, m, DefaultSound::Hurt)
     } else if m.kind.classic() {
         m.kind.hurt_sound()
     } else {
-        fam::hurt_sound(m)
+        fam::hurt_sound(data, m)
     }
 }
 
 /// `getDeathSound` of a mob.
-pub fn death_sound(m: &MobData) -> &'static str {
+pub fn death_sound(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     if matches!(m.kind, Kind::Pig | Kind::Cow | Kind::Chicken) {
-        farm_sound(m, DefaultSound::Death)
+        farm_sound(data, m, DefaultSound::Death)
     } else if m.kind.classic() {
         m.kind.death_sound()
     } else {
-        fam::death_sound(m)
+        fam::death_sound(data, m)
     }
 }
 
@@ -736,8 +581,8 @@ pub fn play_sound(t: &mut Tick<'_, '_>, sound: &str, volume: f32, pitch: f32) {
     }
     let pos = t.pos();
     let source = t.mob_ref().sound_source();
-    let seed = crate::survival::sound_seed();
-    crate::survival::play_sound(t.env.out, None, pos, sound, source, volume, pitch, seed);
+    let seed = crate::output::sound_seed(&t.level.seeds);
+    crate::output::play_sound(t.env.out, None, pos, sound, source, volume, pitch, seed);
 }
 
 /// `playAmbientSound`.
@@ -768,7 +613,7 @@ pub fn play_ambient_sound(t: &mut Tick<'_, '_>) {
         combat::mob_sound(t.ents, t.env, id, sound);
         return;
     }
-    if let Some(sound) = ambient_sound(t.mob()) {
+    if let Some(sound) = ambient_sound(t.level.game_data(), t.mob()) {
         let id = t.id;
         combat::mob_sound(t.ents, t.env, id, sound);
     }
@@ -791,7 +636,7 @@ pub fn before_tick(t: &mut Tick<'_, '_>) {
             if dir > 0 && swell == 0 {
                 play_sound(t, "minecraft:entity.creeper.primed", 1.0, 0.5);
                 // `gameEvent(GameEvent.PRIME_FUSE)`.
-                let (event, pos) = (crate::level::game_event::events().prime_fuse, t.pos());
+                let (event, pos) = (crate::game_events::events().prime_fuse, t.pos());
                 super::living::post_game_event(t, event, pos, None);
             }
             let c = classic::creeper_mut(t.mob());
@@ -882,8 +727,8 @@ pub fn after_tick(t: &mut Tick<'_, '_>) {
         }
     }
     if t.mob_ref().kind == Kind::Zombie {
-        // `Zombie.tick`: the drowning conversion into a drowned.
-        fam::undead::zombies::drowning_tick(t);
+        // `Zombie.tick`: the drowning and freezing conversions.
+        fam::undead::zombies::conversion_tick(t);
     }
 }
 
@@ -901,24 +746,15 @@ fn lay_egg(t: &mut Tick<'_, '_>) {
     }
     let items = fam::brainy::gift_loot(t, "minecraft:gameplay/chicken_lay");
     if !items.is_empty() {
-        let uuid = t.core().uuid();
         for stack in items {
-            let item = crate::item::item_id(&stack).name();
-            if t.env.hooks.entity_drop_item(
-                crate::hooks::HookWorld::split(t.level, t.ents),
-                uuid,
-                "minecraft:chicken",
-                item,
-            ) {
-                super::equipment::spawn_at_location(t, stack, 0.0);
-            }
+            super::equipment::spawn_at_location(t, stack, 0.0);
         }
         let r = &mut t.mob().random;
         let pitch = (r.next_float() - r.next_float()) * 0.2 + 1.0;
         play_sound(t, "minecraft:entity.chicken.egg", 1.0, pitch);
-        let event = crate::level::game_event::events().entity_place;
+        let event = crate::game_events::events().entity_place;
         let pos = t.pos();
-        crate::survival::game_event(t.env.out, event, pos, Some(t.id));
+        crate::output::game_event(t.env.out, event, pos, Some(t.id));
     }
     let egg_time = t.mob().random.next_int_bounded(6000) + 6000;
     fam::classic::chicken_mut(t.mob()).egg_time = egg_time;
@@ -1002,7 +838,7 @@ pub fn ai_step(t: &mut Tick<'_, '_>) {
                     .get(v)
                     .is_some_and(|e| dims.width >= e.dims().width)
             {
-                crate::riding::stop_riding(t.ents, t.env, id);
+                Game::stop_riding(t.ents, t.env, id);
             }
         }
     }
@@ -1078,20 +914,26 @@ pub fn after_attack(t: &mut Tick<'_, '_>, target: EntityId) {
     }
     let diff = crate::level::difficulty::at(t.level, t.block_pos()).effective;
     if t.mob().random.next_float() < diff * 0.3 {
-        super::living::ignite_by(t.ents, target, 2 * diff as i32 * 20, Some(t.id));
+        super::living::ignite_by(
+            t.level.game_data(),
+            t.ents,
+            target,
+            2 * diff as i32 * 20,
+            Some(t.id),
+        );
     }
 }
 
 /// `#edible_for_sheep`.
-pub fn edible_for_sheep(state: BlockState) -> bool {
-    crate::block::place::tags::EDIBLE_FOR_SHEEP.has(state)
+pub fn edible_for_sheep(data: Option<&soulshale_gamedata::GameData>, state: BlockState) -> bool {
+    crate::block::place::tags::EDIBLE_FOR_SHEEP.has(data, state)
 }
 
 /// `EatBlockGoal.tick` at the bite: grass becomes dirt, tall grass disappears.
 pub fn eat_block(t: &mut Tick<'_, '_>) {
     let pos = t.block_pos();
     let griefing = t.env.rules.bool(Rule::MOB_GRIEFING);
-    if edible_for_sheep(t.level.block(pos)) {
+    if edible_for_sheep(t.level.game_data(), t.level.block(pos)) {
         if griefing && t.may_change_block(pos, BlockState::AIR) {
             t.cx.actions.push(WorldAction::DestroyBlock(pos, false));
         }
@@ -1110,7 +952,7 @@ pub fn eat_block(t: &mut Tick<'_, '_>) {
     }
     // `Sheep.ate`: `Mob.ate` (the eat game event), the wool grows back, babies grow up.
     let at = t.pos();
-    super::living::post_game_event(t, crate::level::game_event::events().eat, at, None);
+    super::living::post_game_event(t, crate::game_events::events().eat, at, None);
     // Bukkit's `SheepRegrowWoolEvent`: cancelled, the wool stays off.
     let regrow = !t.mob_ref().sheared
         || crate::gameplay_actions::allowed_split(
@@ -1364,11 +1206,23 @@ pub fn death_loot(m: &mut MobData, killed_by_player: bool) -> Vec<crate::item::I
     out
 }
 
+/// The malus table while the mob looks for a path (between `onPathfindingStart` and
+/// `onPathfindingDone`).
+pub fn pathfinding_malus(m: &MobData) -> &'static MalusTable {
+    if m.kind == Kind::Sniffer && (m.is_on_fire() || m.fluids.in_water()) {
+        fam::brainy::sniffer::MALUS_IN_WATER
+    } else {
+        mob_malus(m)
+    }
+}
+
 /// The path costs of a mob: its kind's, or those a creaking gets from its heart
 /// (`Creaking.setTransient`).
 pub fn mob_malus(m: &MobData) -> &'static MalusTable {
     if fam::mount::creaking::heart_bound(m) {
         fam::mount::creaking::HEART_BOUND_MALUS
+    } else if m.kind == Kind::Frog && fam::brainy::state(m).water_malus_cleared {
+        fam::brainy::frog::MALUS_WATER_CLEARED
     } else if m.follow_water_free {
         fam::companion::following_owner_malus(m.kind)
     } else {

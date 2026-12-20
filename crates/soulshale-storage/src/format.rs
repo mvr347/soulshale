@@ -16,25 +16,25 @@
 //! the originals are moved into a backup folder or deleted.
 //!
 //! An in-place conversion keeps a journal, `soulshale/convert` (#167): the target format, one
-//! line per verified file with the size and modification time its source had, and `committed`
+//! line per verified file with the SHA-256 hashes of both files, and `committed`
 //! once every file is verified. A conversion that stopped (killed, disk full, an unreadable
 //! chunk) is resumed by running it again: verified files whose source did not change since are
-//! kept, the others are converted again. A committed one is finished ([`finish_interrupted`])
+//! kept, conflicting copies block the conversion. A committed one is finished ([`finish_interrupted`])
 //! before the world is opened. Dimension folders that are not among the converted dimensions
 //! (those of a removed data pack) stop a conversion instead of being left behind.
 
-use std::fs;
+use soulshale_base::jcast;
+use soulshale_platform::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 
 use soulshale_base::ChunkPos;
 use soulshale_chunk::slots::WorldInfo;
 use soulshale_chunk::store::{ChunkCodec, RecordMeta, Stream};
 use soulshale_chunk::{
-    Biomes, BlockStates, ChunkStatus, LightNibbles, PalettedContainer, ProtoChunk, Section,
+    BlockBiomes, BlockStates, ChunkStatus, LightNibbles, PalettedContainer, ProtoChunk, Section,
     Strategy,
 };
 use soulshale_data::version::DATA_VERSION;
@@ -45,6 +45,10 @@ use crate::region::RecordRead;
 use crate::service::OpenFile;
 use crate::upgrade::{Upgrades, id_table_path, id_table_text};
 use crate::{AnvilCodec, files};
+
+mod light;
+
+pub use light::{LightChunk, MakeLight, OfflineLight};
 
 /// The format of a world's chunk, entity and POI files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -87,89 +91,8 @@ const STREAMS: [(Stream, &str); 3] = [
     (Stream::Poi, "poi"),
 ];
 
-/// `<level>/soulshale/convert`, the journal of an in-place conversion.
-fn journal_path(level_dir: &Path) -> PathBuf {
-    level_dir.join("soulshale").join("convert")
-}
-
-/// The journal of an in-place conversion.
-struct Journal {
-    to: WorldFormat,
-    /// Every file is verified: the conversion only has to be finished.
-    committed: bool,
-    /// Verified target files (relative to the server folder) with the size and modification
-    /// time of their source then.
-    verified: std::collections::HashMap<PathBuf, (u64, u128)>,
-}
-
-fn read_journal(level_dir: &Path) -> io::Result<Option<Journal>> {
-    let text = match fs::read_to_string(journal_path(level_dir)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut journal = Journal {
-        to: WorldFormat::Soulshale,
-        committed: false,
-        verified: Default::default(),
-    };
-    let mut to = None;
-    for line in text.lines() {
-        match line.split_once('\t') {
-            _ if line == "committed" => journal.committed = true,
-            _ if line.starts_with("to=") => {
-                to = match &line[3..] {
-                    "anvil" => Some(WorldFormat::Anvil),
-                    // `vanillite`: journals written before the rename (#480).
-                    "soulshale" | "vanillite" => Some(WorldFormat::Soulshale),
-                    _ => None,
-                };
-            }
-            Some((path, source)) => {
-                // A torn last line (a crash while it was appended) is ignored.
-                let mut parts = source.split('\t');
-                if let (Some(Ok(len)), Some(Ok(modified)), None) = (
-                    parts.next().map(str::parse::<u64>),
-                    parts.next().map(str::parse::<u128>),
-                    parts.next(),
-                ) {
-                    journal
-                        .verified
-                        .insert(PathBuf::from(path), (len, modified));
-                }
-            }
-            None => {}
-        }
-    }
-    let Some(to) = to else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: no target format", journal_path(level_dir).display()),
-        ));
-    };
-    journal.to = to;
-    Ok(Some(journal))
-}
-
-/// Appends a line to the journal and syncs it.
-fn append_journal(file: &Mutex<fs::File>, line: &str) -> io::Result<()> {
-    use std::io::Write;
-    let file = file
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    (&*file).write_all(format!("{line}\n").as_bytes())?;
-    file.sync_data()
-}
-
-/// Size and modification time (ns since the epoch) of a file.
-fn file_stamp(path: &Path) -> io::Result<(u64, u128)> {
-    let meta = fs::metadata(path)?;
-    let modified = meta
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    Ok((meta.len(), modified))
-}
+mod journal;
+use journal::{append_journal, journal_path, read_journal};
 
 /// What [`finish_interrupted`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,6 +139,7 @@ fn finish(
     to: WorldFormat,
     backup: Option<&Path>,
 ) -> io::Result<()> {
+    let originals = journal::originals(server_dir, level_dir, dimension_dirs, to)?;
     match to {
         WorldFormat::Soulshale => mark_own_format(level_dir)?,
         WorldFormat::Anvil => {
@@ -227,56 +151,70 @@ fn finish(
             sync_hint(level_dir, WorldFormat::Anvil)?;
         }
     }
-    let from = to.other();
+    files::sync_parent(&marker_path(level_dir))?;
+    for path in originals {
+        if let Some(backup) = backup {
+            let relative = path
+                .strip_prefix(server_dir)
+                .map_err(|_| journal::conflict(&path))?;
+            let moved = backup.join(relative);
+            if moved.try_exists()? {
+                return Err(journal::conflict(&moved));
+            }
+            moved.parent().map_or(Ok(()), fs::create_dir_all)?;
+            fs::rename(&path, &moved)?;
+            files::sync_parent(&moved)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+        files::sync_parent(&path)?;
+    }
     for dir in dimension_dirs {
-        for (_, folder) in STREAMS {
-            let folder = dir.join(folder);
-            let mut originals: Vec<PathBuf> = region_files(&folder, from)
-                .into_iter()
-                .map(|(path, _)| path)
-                .collect();
-            if from == WorldFormat::Anvil
-                && let Ok(entries) = fs::read_dir(&folder)
-            {
-                // External chunks (`c.<x>.<z>.mcc`).
-                originals.extend(
-                    entries
-                        .filter_map(Result::ok)
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.starts_with("c.") && n.ends_with(".mcc"))
-                        }),
-                );
-            }
-            for path in originals {
-                let result = match backup {
-                    Some(backup) => {
-                        let relative = path.strip_prefix(server_dir).unwrap_or(&path);
-                        let moved = backup.join(relative);
-                        moved
-                            .parent()
-                            .map_or(Ok(()), fs::create_dir_all)
-                            .and_then(|()| fs::rename(&path, &moved))
-                    }
-                    None => fs::remove_file(&path),
-                };
-                if let Err(e) = result {
-                    log::warn!("Couldn't remove the converted file {}: {e}", path.display());
-                }
-            }
+        let inventory = dir.join(crate::service::INVENTORY);
+        if inventory.try_exists()? {
+            fs::remove_file(&inventory)?;
+            files::sync_parent(&inventory)?;
         }
     }
-    match fs::remove_file(journal_path(level_dir)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+    let path = journal_path(level_dir);
+    fs::remove_file(&path)?;
+    files::sync_parent(&path)
+}
+
+/// Whether the dimension folder `dir` is a world of its own (it has its own world settings):
+/// one Paper 26 or Soulshale created there for a plugin (Multiverse), which is converted when
+/// it is opened, not with the default world.
+fn separate_world(dir: &Path) -> bool {
+    crate::saved_data_path(dir, "minecraft:world_gen_settings").is_file()
+}
+
+/// The dimension folders of the worlds `level_dirs` that are [`separate_world`]s and not among
+/// `dimensions`.
+fn separate_worlds(level_dirs: &[PathBuf], dimensions: &[WorldInfo]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for level in level_dirs {
+        let Ok(namespaces) = fs::read_dir(level.join("dimensions")) else {
+            continue;
+        };
+        for namespace in namespaces.filter_map(Result::ok) {
+            let Ok(paths) = fs::read_dir(namespace.path()) else {
+                continue;
+            };
+            found.extend(
+                paths
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|dir| separate_world(dir) && !dimensions.iter().any(|d| &d.dir == dir)),
+            );
+        }
     }
+    found
 }
 
 /// Dimension folders of the worlds `level_dirs` (`<level>/dimensions/<namespace>/<path>/`)
 /// with region files of `format` that are not among `dimensions`: dimensions of data packs that
-/// are no longer enabled, which a conversion cannot leave behind in the old format.
+/// are no longer enabled, which a conversion cannot leave behind in the old format (worlds of
+/// their own there are not the default world's: [`separate_world`]).
 fn unknown_dimensions(
     level_dirs: &[PathBuf],
     dimensions: &[WorldInfo],
@@ -294,6 +232,7 @@ fn unknown_dimensions(
             for dir in paths.filter_map(Result::ok).map(|e| e.path()) {
                 if dir.is_dir()
                     && !dimensions.iter().any(|d| d.dir == dir)
+                    && !separate_world(&dir)
                     && count_files(&dir, format) > 0
                 {
                     unknown.push(dir.display().to_string());
@@ -357,7 +296,7 @@ fn read_marker(level_dir: &Path) -> io::Result<Option<Marker>> {
             .find(|(k, _)| k.trim() == key)
             .map(|(_, v)| v.trim().trim_matches('"').to_owned())
     };
-    if value("format").as_deref() != Some("vwr") {
+    if value("format").as_deref() != Some("vwr") || value("version").is_some_and(|v| v != "1") {
         return Err(invalid_marker(level_dir, "unknown world format"));
     }
     let data_version = value("data-version")
@@ -414,6 +353,9 @@ pub fn older_data_versions(level_dir: &Path) -> io::Result<Vec<i32>> {
 /// every chunk.
 pub fn detect(level_dir: &Path, dimension_dirs: &[PathBuf]) -> io::Result<Option<WorldFormat>> {
     adopt_legacy_dir(level_dir)?;
+    if let Some(journal) = read_journal(level_dir)? {
+        return Ok(Some(journal.to.other()));
+    }
     if let Some(marker) = read_marker(level_dir)? {
         if marker.data_version > DATA_VERSION {
             return Err(io::Error::new(
@@ -431,61 +373,62 @@ pub fn detect(level_dir: &Path, dimension_dirs: &[PathBuf]) -> io::Result<Option
     if let Some(version) = lost_marker(level_dir, dimension_dirs)? {
         return Ok(Some(version));
     }
-    let anvil = level_dir.join("level.dat").exists()
+    let anvil = level_dir.join("level.dat").try_exists()?
         || dimension_dirs
             .iter()
             .any(|dir| count_files(dir, WorldFormat::Anvil) > 0);
     Ok(anvil.then_some(WorldFormat::Anvil))
 }
 
-/// An own-format world whose `soulshale/format` marker was deleted (with or without its
-/// folder): its `.vwr` files and no `.mca` file, and no conversion under way. Taken for
-/// Anvil it would be generated anew over its own files, so the marker is written again, with
-/// the newest id table that is left (else this version's) and a warning.
+/// Recover only versions identified by V1 terrain entries. No table is
+/// needed for this version; older versions still require their own tables.
 fn lost_marker(level_dir: &Path, dimension_dirs: &[PathBuf]) -> io::Result<Option<WorldFormat>> {
-    let own = dimension_dirs
-        .iter()
-        .any(|dir| count_files(dir, WorldFormat::Soulshale) > 0);
-    let anvil = dimension_dirs
-        .iter()
-        .any(|dir| count_files(dir, WorldFormat::Anvil) > 0);
-    if !own || anvil || journal_path(level_dir).exists() {
+    let mut found = false;
+    let mut older = std::collections::BTreeSet::new();
+    for dir in dimension_dirs {
+        found |= dir.join(crate::service::INVENTORY).try_exists()?;
+        for (stream, folder) in STREAMS {
+            for (path, _) in region_files(&dir.join(folder), WorldFormat::Soulshale)? {
+                found = true;
+                if stream != Stream::Chunk {
+                    continue;
+                }
+                let file = match crate::vwr::VwrFile::open(&path, false) {
+                    Ok(Some(file)) => file,
+                    Ok(None) => return Err(journal::conflict(&path)),
+                    Err(e) => {
+                        log::error!("{}: {e}; region locked", path.display());
+                        continue;
+                    }
+                };
+                for (_, meta) in file.metas() {
+                    let version = meta.data_version.cast_signed();
+                    if version <= 0 || version > DATA_VERSION {
+                        return Err(invalid_marker(level_dir, "unknown terrain data version"));
+                    }
+                    if version != DATA_VERSION {
+                        older.insert(version);
+                    }
+                }
+            }
+        }
+    }
+    if !found {
         return Ok(None);
     }
-    let tables: Vec<i32> = fs::read_dir(level_dir.join("soulshale"))
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            name.strip_prefix("ids-")?
-                .strip_suffix(".txt.zst")?
-                .parse::<i32>()
-                .ok()
-        })
-        .filter(|&v| v <= DATA_VERSION)
-        .collect();
-    match tables.iter().max() {
-        Some(&newest) if newest != DATA_VERSION => {
-            let mut older = tables.clone();
-            older.retain(|&v| v != newest);
-            older.sort_unstable();
-            write_marker_of(level_dir, newest, &older)?;
+    for &version in &older {
+        if !id_table_path(level_dir, version).try_exists()? {
+            return Err(invalid_marker(
+                level_dir,
+                &format!("missing id table for {version}"),
+            ));
         }
-        _ => mark_own_format(level_dir)?,
     }
+    write_id_table(level_dir)?;
+    write_marker(level_dir, &older.into_iter().collect::<Vec<_>>())?;
     log::warn!(
-        "{} is missing, but the world's chunks are in the own format (.vwr files): wrote it \
-         again{}. Do not delete the folder {}.",
-        marker_path(level_dir).display(),
-        if tables.is_empty() {
-            format!(
-                ", assuming the chunks were saved by this version (data version {DATA_VERSION})"
-            )
-        } else {
-            String::new()
-        },
-        level_dir.join("soulshale").display()
+        "Restored {} from VWR inventory",
+        marker_path(level_dir).display()
     );
     Ok(Some(WorldFormat::Soulshale))
 }
@@ -494,28 +437,53 @@ fn lost_marker(level_dir: &Path, dimension_dirs: &[PathBuf]) -> io::Result<Optio
 pub fn count_files(dimension_dir: &Path, format: WorldFormat) -> usize {
     STREAMS
         .iter()
-        .map(|(_, folder)| region_files(&dimension_dir.join(folder), format).len())
+        .map(|(_, folder)| {
+            region_files(&dimension_dir.join(folder), format).map_or(0, |files| files.len())
+        })
         .sum()
 }
 
 /// The region files `r.<x>.<z>.<ext>` of a folder with their region coordinates.
-fn region_files(dir: &Path, format: WorldFormat) -> Vec<(PathBuf, (i32, i32))> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+type RegionPath = (PathBuf, (i32, i32));
+
+fn region_files(dir: &Path, format: WorldFormat) -> io::Result<Vec<RegionPath>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
-    let mut files: Vec<(PathBuf, (i32, i32))> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let mut parts = name.split('.');
-            let (r, x, z, ext) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-            (r == "r" && ext == format.extension() && parts.next().is_none())
-                .then_some(())
-                .and_then(|()| Some((entry.path(), (x.parse().ok()?, z.parse().ok()?))))
-        })
-        .collect();
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let mut parts = name.split('.');
+        let (Some("r"), Some(x), Some(z), Some(ext), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        if ext != format.extension() {
+            continue;
+        }
+        let (Ok(x), Ok(z)) = (x.parse::<i32>(), z.parse::<i32>()) else {
+            continue;
+        };
+        if name != format!("r.{x}.{z}.{ext}")
+            || x.checked_mul(32).is_none()
+            || z.checked_mul(32).is_none()
+        {
+            return Err(journal::conflict(&path));
+        }
+        files.push((path, (x, z)));
+    }
     files.sort();
-    files
+    Ok(files)
 }
 
 /// Marks a world as an own-format world whose records all have this data version and writes
@@ -570,6 +538,7 @@ pub fn stamp_current(level_dir: &Path) -> io::Result<Option<i32>> {
         return Ok(None);
     };
     if marker.data_version == DATA_VERSION {
+        write_id_table(level_dir)?;
         return Ok(None);
     }
     let older = older_data_versions(level_dir)?;
@@ -610,6 +579,9 @@ pub struct ConvertSettings {
     /// Folder the original files are moved into after a verified conversion, keeping their
     /// path below the server folder; `None` deletes them.
     pub backup: Option<PathBuf>,
+    /// Lights chunks whose stored light is not trusted when Anvil is converted to the own
+    /// format ([`light`]); `None` keeps them as they are (lit when they load).
+    pub light: Option<OfflineLight>,
 }
 
 /// What a conversion did.
@@ -619,6 +591,8 @@ pub struct ConvertStats {
     pub files: u64,
     /// Chunks converted.
     pub chunks: u64,
+    /// Chunks lit during the conversion ([`ConvertSettings::light`]).
+    pub lit: u64,
     /// Entity and POI records converted.
     pub records: u64,
     /// Bytes of the source files.
@@ -631,6 +605,7 @@ impl ConvertStats {
     fn add(&mut self, other: ConvertStats) {
         self.files += other.files;
         self.chunks += other.chunks;
+        self.lit += other.lit;
         self.records += other.records;
         self.bytes_in += other.bytes_in;
         self.bytes_out += other.bytes_out;
@@ -638,6 +613,7 @@ impl ConvertStats {
 }
 
 /// One region file to convert.
+#[derive(Clone)]
 struct Job {
     dimension: usize,
     stream: Stream,
@@ -650,6 +626,8 @@ struct Job {
 struct Codecs {
     anvil: AnvilCodec,
     own: OwnCodec,
+    /// The light of chunks converted from Anvil to the own format.
+    light: Option<Box<LightChunk>>,
 }
 
 /// Converts the chunk, entity and POI files of a world in place into `to` (offline: the world
@@ -685,25 +663,33 @@ pub fn convert_world(
     }
     unknown_dimensions(&[level_dir.to_path_buf()], dimensions, from)?;
     let journal = read_journal(level_dir)?;
-    let verified = journal.map(|j| j.verified).unwrap_or_default();
-    let relative = |path: &Path| path.strip_prefix(server_dir).unwrap_or(path).to_path_buf();
+    if journal.is_none() {
+        for info in dimensions {
+            crate::service::check_groups(&info.dir)?;
+        }
+    }
+    let mut verified = journal.map(|j| j.verified).unwrap_or_default();
     let mut jobs = Vec::new();
     let mut resumed = 0;
     for (index, info) in dimensions.iter().enumerate() {
         for (stream, folder) in STREAMS {
             let dir = info.dir.join(folder);
-            let mut kept = Vec::new();
-            for (source, region) in region_files(&dir, from) {
+            for (source, region) in region_files(&dir, from)? {
                 let target = source.with_extension(to.extension());
-                // Verified by an interrupted run of this conversion, the source unchanged.
-                if target.exists()
-                    && verified
-                        .get(&relative(&target))
-                        .is_some_and(|stamp| file_stamp(&source).ok() == Some(*stamp))
-                {
-                    kept.push(target);
+                let relative = target
+                    .strip_prefix(server_dir)
+                    .map_err(|_| journal::conflict(&target))?;
+                if let Some((before, after)) = verified.remove(relative) {
+                    if journal::stamp(&source, region)? != before
+                        || journal::stamp(&target, region)? != after
+                    {
+                        return Err(journal::conflict(&target));
+                    }
                     resumed += 1;
                     continue;
+                }
+                if target.try_exists()? {
+                    return Err(journal::conflict(&target));
                 }
                 jobs.push(Job {
                     dimension: index,
@@ -713,29 +699,12 @@ pub fn convert_world(
                     target,
                 });
             }
-            // Other files of the target format in the folder are not part of the world:
-            // without a marker `.vwr` files are leftovers of an interrupted conversion; `.mca`
-            // files next to an own-format world may be Vanilla's (opened by mistake), so they
-            // stop the conversion instead of being overwritten, unless the journal has them.
-            for (path, _) in region_files(&dir, to) {
-                if kept.contains(&path) {
-                    continue;
-                }
-                if to == WorldFormat::Soulshale || verified.contains_key(&relative(&path)) {
-                    fs::remove_file(&path)?;
-                } else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!(
-                            "{} is not part of the own-format world; move it away first",
-                            path.display()
-                        ),
-                    ));
-                }
-            }
         }
     }
-    let started = Instant::now();
+    if !verified.is_empty() {
+        return Err(journal::conflict(level_dir));
+    }
+    let started = soulshale_platform::time::now();
     log::info!(
         "Converting {} region files of {} from {} to {}{}",
         jobs.len(),
@@ -754,34 +723,14 @@ pub fn convert_world(
     };
     let journal_file = {
         let path = journal_path(level_dir);
-        if !path.exists() {
+        if !path.try_exists()? {
             files::write_atomic(&path, format!("to={}\n", to.name()).as_bytes(), false)?;
+            files::sync_parent(&path)?;
         }
         Mutex::new(fs::OpenOptions::new().append(true).open(&path)?)
     };
     let journal = Some((&journal_file, server_dir));
-    let stats = match run_jobs(&jobs, dimensions, from, to, settings, &upgrades, journal) {
-        Ok(stats) => stats,
-        Err(e) => {
-            // Verified files stay for a resumed run; the failed and unfinished ones go.
-            let verified = read_journal(level_dir)?
-                .map(|j| j.verified)
-                .unwrap_or_default();
-            for job in &jobs {
-                if !verified.contains_key(&relative(&job.target)) {
-                    let _ = fs::remove_file(&job.target);
-                }
-            }
-            return Err(io::Error::new(
-                e.kind(),
-                format!(
-                    "{e}; the world stays in the {} format, running the conversion again \
-                     resumes it",
-                    from.name()
-                ),
-            ));
-        }
-    };
+    let stats = run_jobs(&jobs, dimensions, from, to, settings, &upgrades, journal)?;
     // The commit point: every file is verified.
     append_journal(&journal_file, "committed")?;
     drop(journal_file);
@@ -793,14 +742,19 @@ pub fn convert_world(
         settings.backup.as_deref(),
     )?;
     log::info!(
-        "Converted {} chunks and {} entity and POI records in {:.1} s: {:.1} MiB of {} became \
-         {:.1} MiB of {}{}",
+        "Converted {} chunks{} and {} entity and POI records in {:.1} s: {:.1} MiB of {} \
+         became {:.1} MiB of {}{}",
         stats.chunks,
+        if stats.lit > 0 {
+            format!(" ({} of them lit)", stats.lit)
+        } else {
+            String::new()
+        },
         stats.records,
         started.elapsed().as_secs_f64(),
-        stats.bytes_in as f64 / 1048576.0,
+        mib(stats.bytes_in),
         from.name(),
-        stats.bytes_out as f64 / 1048576.0,
+        mib(stats.bytes_out),
         to.name(),
         settings.backup.as_ref().map_or(String::new(), |b| format!(
             "; the original files are in {}",
@@ -836,14 +790,25 @@ pub fn export_world(
         }
     }
     unknown_dimensions(level_dirs, dimensions, from)?;
+    for info in dimensions {
+        crate::service::check_groups(&info.dir)?;
+    }
     for level in level_dirs {
-        copy_tree(level, &target.join(relative(level)), from)?;
+        if read_journal(level)?.is_some() {
+            return Err(journal::conflict(level));
+        }
+    }
+    // Worlds of their own in the default world's dimension folders stay out, as those in
+    // folders beside it.
+    let separate = separate_worlds(level_dirs, dimensions);
+    for level in level_dirs {
+        copy_tree(level, &target.join(relative(level)), from, &separate)?;
     }
     let mut jobs = Vec::new();
     for (index, info) in dimensions.iter().enumerate() {
         for (stream, folder) in STREAMS {
             let out = target.join(relative(&info.dir)).join(folder);
-            for (source, region) in region_files(&info.dir.join(folder), from) {
+            for (source, region) in region_files(&info.dir.join(folder), from)? {
                 fs::create_dir_all(&out)?;
                 let target = out.join(format!("r.{}.{}.{}", region.0, region.1, to.extension()));
                 jobs.push(Job {
@@ -860,7 +825,7 @@ pub fn export_world(
         (WorldFormat::Soulshale, Some(level)) => Upgrades::load(level)?,
         _ => Upgrades::none(),
     };
-    let started = Instant::now();
+    let started = soulshale_platform::time::now();
     let stats = run_jobs(&jobs, dimensions, from, to, settings, &upgrades, None)?;
     if to == WorldFormat::Soulshale
         && let Some(level) = level_dirs.first()
@@ -888,9 +853,10 @@ pub fn copy_to_anvil(
     upgrades: &std::sync::Arc<Upgrades>,
     settings: &ConvertSettings,
 ) -> io::Result<ConvertStats> {
+    crate::service::check_groups(dir)?;
     let mut jobs = Vec::new();
     for (stream, folder) in STREAMS {
-        for (source, region) in region_files(&dir.join(folder), WorldFormat::Soulshale) {
+        for (source, region) in region_files(&dir.join(folder), WorldFormat::Soulshale)? {
             jobs.push(Job {
                 dimension: 0,
                 stream,
@@ -926,11 +892,17 @@ pub fn upgrade_world(
     dimensions: &[WorldInfo],
     settings: &ConvertSettings,
 ) -> io::Result<ConvertStats> {
+    if read_journal(level_dir)?.is_some() {
+        return Err(journal::conflict(level_dir));
+    }
+    for info in dimensions {
+        crate::service::check_groups(&info.dir)?;
+    }
     stamp_current(level_dir)?;
     let upgrades = Upgrades::load(level_dir)?;
     let mut jobs = Vec::new();
     for (index, info) in dimensions.iter().enumerate() {
-        for (source, region) in region_files(&info.dir.join("region"), WorldFormat::Soulshale) {
+        for (source, region) in region_files(&info.dir.join("region"), WorldFormat::Soulshale)? {
             jobs.push(Job {
                 dimension: index,
                 stream: Stream::Chunk,
@@ -940,12 +912,17 @@ pub fn upgrade_world(
             });
         }
     }
-    let started = Instant::now();
+    let started = soulshale_platform::time::now();
     log::info!(
         "Upgrading {} region files of {} to data version {DATA_VERSION}",
         jobs.len(),
         level_dir.display()
     );
+    for job in &jobs {
+        if job.target.try_exists()? {
+            return Err(journal::conflict(&job.target));
+        }
+    }
     let stats = match run_jobs(
         &jobs,
         dimensions,
@@ -968,9 +945,15 @@ pub fn upgrade_world(
             let relative = job.source.strip_prefix(server_dir).unwrap_or(&job.source);
             let copy = backup.join(relative);
             copy.parent().map_or(Ok(()), fs::create_dir_all)?;
+            if copy.try_exists()? {
+                return Err(journal::conflict(&copy));
+            }
             fs::copy(&job.source, &copy)?;
+            fs::File::open(&copy)?.sync_all()?;
+            files::sync_parent(&copy)?;
         }
         fs::rename(&job.target, &job.source)?;
+        files::sync_parent(&job.source)?;
     }
     // The commit point: every record has this data version now.
     mark_own_format(level_dir)?;
@@ -987,8 +970,8 @@ pub fn upgrade_world(
 }
 
 /// Copies a folder without the region files of `format` (they are converted), the lock,
-/// temporary files and the own format's `soulshale/` folder.
-fn copy_tree(from: &Path, to: &Path, format: WorldFormat) -> io::Result<()> {
+/// temporary files, the own format's `soulshale/` folder and the folders `skip`.
+fn copy_tree(from: &Path, to: &Path, format: WorldFormat, skip: &[PathBuf]) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
@@ -1005,13 +988,15 @@ fn copy_tree(from: &Path, to: &Path, format: WorldFormat) -> io::Result<()> {
         if region_file
             || name == "session.lock"
             || name == HINT_FILE
+            || name == crate::service::INVENTORY
             || name.ends_with(".tmp")
             || (name == "soulshale" && path.join("format").exists())
+            || skip.contains(&path)
         {
             continue;
         }
         if entry.file_type()?.is_dir() {
-            copy_tree(&path, &to.join(&*name), format)?;
+            copy_tree(&path, &to.join(&*name), format, skip)?;
         } else {
             fs::copy(&path, to.join(&*name))?;
         }
@@ -1034,6 +1019,11 @@ fn run_jobs(
         .map(|info| Codecs {
             anvil: AnvilCodec::new(info, settings.anvil_compression),
             own: OwnCodec::new(info, settings.level).with_upgrades(upgrades.clone()),
+            light: settings
+                .light
+                .as_ref()
+                .filter(|_| from == WorldFormat::Anvil && to == WorldFormat::Soulshale)
+                .map(|light| (light.0)(info)),
         })
         .collect();
     let mut order: Vec<(u64, usize)> = jobs
@@ -1054,25 +1044,24 @@ fn run_jobs(
                         return;
                     };
                     let job = &jobs[index];
-                    let outcome = convert_file(job, &codecs[job.dimension], from, to, settings)
-                        .and_then(|stats| {
-                            // The source as it was converted: a resumed run keeps the file
-                            // only while the source is unchanged.
-                            if let Some((file, server_dir)) = journal {
-                                let (len, modified) = file_stamp(&job.source)?;
-                                let target =
-                                    job.target.strip_prefix(server_dir).unwrap_or(&job.target);
-                                append_journal(
-                                    file,
-                                    &format!("{}\t{len}\t{modified}", target.display()),
-                                )?;
-                            }
-                            Ok(stats)
-                        })
-                        .map_err(|e| {
-                            io::Error::new(e.kind(), format!("{}: {e}", job.source.display()))
-                        });
-                    let mut result = result.lock().unwrap_or_else(|e| e.into_inner());
+                    let outcome = match journal {
+                        Some((file, root)) => journal::staged(
+                            job,
+                            &codecs[job.dimension],
+                            from,
+                            to,
+                            settings,
+                            file,
+                            root,
+                        ),
+                        None => convert_file(job, &codecs[job.dimension], from, to, settings),
+                    }
+                    .map_err(|e| {
+                        io::Error::new(e.kind(), format!("{}: {e}", job.source.display()))
+                    });
+                    let mut result = result
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     match (&mut *result, outcome) {
                         (Ok(total), Ok(stats)) => total.add(stats),
                         (Ok(_), Err(e)) => *result = Err(e),
@@ -1087,7 +1076,39 @@ fn run_jobs(
             });
         }
     });
-    result.into_inner().unwrap_or_else(|e| e.into_inner())
+    result
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The slots of the 4 × 4 tile whose first slot is at `tx`, `tz`.
+fn tile_slots(tx: usize, tz: usize) -> impl Iterator<Item = usize> {
+    (0..16).map(move |i| tx + i % 4 + (tz + i / 4) * 32)
+}
+
+/// Writes a chunk into the converted file; `expected`: the digest its record must read back as.
+fn write_chunk(
+    codecs: &Codecs,
+    to: WorldFormat,
+    settings: &ConvertSettings,
+    target: &mut OpenFile,
+    chunk: &ProtoChunk,
+    expected: &mut Option<u64>,
+) -> io::Result<()> {
+    let pos = chunk.pos;
+    let at = |e: io::Error| io::Error::new(e.kind(), format!("chunk {}, {}: {e}", pos.x, pos.z));
+    *expected = Some(chunk_digest(&codecs.own, chunk));
+    let (meta, stored) = match to {
+        WorldFormat::Soulshale => {
+            let (meta, raw) = codecs.own.encode_raw(chunk);
+            (meta, zstd_compress(&raw, settings.level)?)
+        }
+        WorldFormat::Anvil => {
+            let (meta, stored) = codecs.anvil.encode(chunk).map_err(at)?;
+            (meta, stored.to_vec())
+        }
+    };
+    target.write(pos, meta, &stored).map_err(at)
 }
 
 /// Reads every record of a file, in 4 × 4 tile order.
@@ -1099,11 +1120,19 @@ fn read_all(
     let mut out = Vec::with_capacity(16);
     for tile in 0..64 {
         let (tx, tz) = ((tile % 8) * 4, (tile / 8) * 4);
-        let slots: Vec<usize> = (0..16).map(|i| tx + i % 4 + (tz + i / 4) * 32).collect();
+        let slots: Vec<usize> = tile_slots(tx, tz).collect();
         out.clear();
-        file.read_many(region, &slots, &[], &mut out);
-        for read in out.drain(..) {
-            each(read)?;
+        let mut remaining = &slots[..];
+        while !remaining.is_empty() {
+            let count = match file {
+                OpenFile::Own(vwr) => vwr.batch_len(remaining.iter().copied()),
+                OpenFile::Anvil(_) => remaining.len(),
+            };
+            file.read_many(region, &remaining[..count], &[], &mut out);
+            for read in out.drain(..) {
+                each(read)?;
+            }
+            remaining = &remaining[count..];
         }
     }
     Ok(())
@@ -1111,8 +1140,8 @@ fn read_all(
 
 fn pos_of(region: (i32, i32), slot: usize) -> ChunkPos {
     ChunkPos::new(
-        region.0 * 32 + (slot & 31) as i32,
-        region.1 * 32 + (slot / 32) as i32,
+        region.0 * 32 + jcast::len(slot & 31),
+        region.1 * 32 + jcast::len(slot / 32),
     )
 }
 
@@ -1128,6 +1157,7 @@ fn decode_chunk(
         WorldFormat::Anvil => codecs.anvil.decode(pos, meta, record),
         WorldFormat::Soulshale => codecs.own.decode(pos, meta, record),
     }
+    .map(|chunk| chunk.value)
 }
 
 /// The NBT of an entity or POI record of `format`.
@@ -1161,7 +1191,7 @@ fn chunk_digest(codec: &OwnCodec, chunk: &ProtoChunk) -> u64 {
     let mut chunk = chunk.clone();
     let c = &mut chunk.chunk;
     let mut blocks = [0; BlockStates::ENTRIES];
-    let mut biomes = [0; Biomes::ENTRIES];
+    let mut biomes = vec![0; BlockBiomes::ENTRIES];
     for index in 0..c.sections().len() {
         let section = &c.sections()[index];
         if section.blocks().single().is_some() && section.biomes().single().is_some() {
@@ -1212,60 +1242,103 @@ fn convert_file(
     settings: &ConvertSettings,
 ) -> io::Result<ConvertStats> {
     let Some(source) = OpenFile::open(from, &job.source, false)? else {
-        return Ok(ConvertStats::default());
+        return Err(journal::conflict(&job.source));
     };
-    let _ = fs::remove_file(&job.target);
+    if job.target.try_exists()? {
+        return Err(journal::conflict(&job.target));
+    }
     let mut target = OpenFile::open(to, &job.target, true)?
         .ok_or_else(|| io::Error::other("cannot create the file"))?;
+    if let OpenFile::Anvil(file) = &mut target {
+        file.order_writes();
+    }
     let mut stats = ConvertStats {
         files: 1,
         ..ConvertStats::default()
     };
     // Hash of the canonical form of every record written, by slot.
     let mut expected: Vec<Option<u64>> = vec![None; 1024];
-    read_all(&source, job.region, |read| {
-        let pos = pos_of(job.region, read.slot);
-        let Some(record) = read.record? else {
-            return Ok(());
-        };
-        let at =
-            |e: io::Error| io::Error::new(e.kind(), format!("chunk {}, {}: {e}", pos.x, pos.z));
-        if job.stream == Stream::Chunk {
-            let chunk = decode_chunk(codecs, from, pos, &read.meta, &record).map_err(at)?;
-            let (meta, raw) = codecs.own.encode_raw(&chunk);
-            expected[read.slot] = Some(chunk_digest(&codecs.own, &chunk));
-            let (meta, stored) = match to {
-                WorldFormat::Soulshale => (meta, zstd_compress(&raw, settings.level)?),
-                WorldFormat::Anvil => {
-                    let (meta, stored) = codecs.anvil.encode(&chunk).map_err(at)?;
-                    (meta, stored.to_vec())
+    if job.stream == Stream::Chunk
+        && let Some(light) = &codecs.light
+    {
+        let mut band = light::Band::new(codecs, &**light, &source, &job.source, job.region);
+        for row in 0..8 {
+            // A tile row and the rows next to it.
+            let z = job.region.1 * 32 + row * 4;
+            band.load_rows(z - 1, z + 5)?;
+            for slot in (0..8).flat_map(|tile| tile_slots(tile * 4, jcast::index(row) * 4)) {
+                let pos = pos_of(job.region, slot);
+                if let Some(chunk) = band.take(pos) {
+                    write_chunk(
+                        codecs,
+                        to,
+                        settings,
+                        &mut target,
+                        &chunk,
+                        &mut expected[slot],
+                    )?;
+                    stats.chunks += 1;
                 }
-            };
-            target.write(pos, meta, &stored).map_err(at)?;
-            stats.chunks += 1;
-        } else {
-            let nbt = decode_nbt(from, &record).map_err(at)?;
-            expected[read.slot] = Some(hash(&nbt));
-            let (meta, stored) = match to {
-                WorldFormat::Soulshale => (
-                    RecordMeta {
-                        raw_len: nbt.len() as u32,
-                        ..RecordMeta::default()
-                    },
-                    zstd_compress(&nbt, settings.level)?,
-                ),
-                WorldFormat::Anvil => {
-                    let mut stored = vec![settings.anvil_compression.id()];
-                    stored.extend_from_slice(&settings.anvil_compression.compress(&nbt)?);
-                    (RecordMeta::default(), stored)
-                }
-            };
-            target.write(pos, meta, &stored).map_err(at)?;
-            stats.records += 1;
+            }
         }
-        Ok(())
-    })?;
+        stats.lit = band.lit;
+    } else {
+        read_all(&source, job.region, |read| {
+            let pos = pos_of(job.region, read.slot);
+            let Some(record) = read.record? else {
+                return Ok(());
+            };
+            let at =
+                |e: io::Error| io::Error::new(e.kind(), format!("chunk {}, {}: {e}", pos.x, pos.z));
+            if job.stream == Stream::Chunk {
+                let chunk = decode_chunk(codecs, from, pos, &read.meta, &record).map_err(at)?;
+                write_chunk(
+                    codecs,
+                    to,
+                    settings,
+                    &mut target,
+                    &chunk,
+                    &mut expected[read.slot],
+                )?;
+                stats.chunks += 1;
+            } else {
+                if from == WorldFormat::Soulshale {
+                    if job.stream == Stream::Entities {
+                        codecs
+                            .own
+                            .decode_entities(pos, &read.meta, &record)
+                            .map_err(at)?;
+                    } else {
+                        codecs
+                            .own
+                            .decode_poi(pos, &read.meta, &record)
+                            .map_err(at)?;
+                    }
+                }
+                let nbt = decode_nbt(from, &record).map_err(at)?;
+                expected[read.slot] = Some(hash(&nbt));
+                let (meta, stored) = match to {
+                    WorldFormat::Soulshale => (
+                        RecordMeta {
+                            raw_len: u32::try_from(nbt.len()).unwrap_or(u32::MAX),
+                            ..RecordMeta::default()
+                        },
+                        zstd_compress(&nbt, settings.level)?,
+                    ),
+                    WorldFormat::Anvil => {
+                        let mut stored = vec![settings.anvil_compression.id()];
+                        stored.extend_from_slice(&settings.anvil_compression.compress(&nbt)?);
+                        (RecordMeta::default(), stored)
+                    }
+                };
+                target.write(pos, meta, &stored).map_err(at)?;
+                stats.records += 1;
+            }
+            Ok(())
+        })?;
+    }
     target.commit(true)?;
+    files::sync_parent(&job.target)?;
     drop(target);
     drop(source);
 
@@ -1307,6 +1380,12 @@ fn convert_file(
     stats.bytes_in = fs::metadata(&job.source)?.len();
     stats.bytes_out = fs::metadata(&job.target)?.len();
     Ok(stats)
+}
+
+/// Bytes in MiB for a log line.
+#[allow(clippy::cast_precision_loss, reason = "a rounded size for a log line")]
+fn mib(bytes: u64) -> f64 {
+    bytes as f64 / 1048576.0
 }
 
 #[cfg(test)]

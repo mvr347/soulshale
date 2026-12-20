@@ -4,9 +4,17 @@
 //! and glowing blocks, random batches of changes, and every light level must be the same.
 //!
 //! `SOULSHALE_LIGHT_ROUNDS` sets the number of random worlds (default 12).
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "test data: small values built for the test"
+)]
 
 mod common;
 
+use soulshale_base::jcast;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,7 +48,7 @@ impl Random {
     }
 
     fn below(&mut self, bound: i32) -> i32 {
-        (self.next() % bound as u64) as i32
+        jcast::l2i((self.next() % bound as u64).cast_signed())
     }
 }
 
@@ -50,7 +58,7 @@ fn state(name: &str, properties: &[(&str, &str)]) -> u16 {
         .default_state();
     for (property, value) in properties {
         state = state
-            .with(property, value)
+            .with_by_name(property, value)
             .unwrap_or_else(|| panic!("{name} has no {property}={value}"));
     }
     state.0
@@ -94,7 +102,7 @@ fn world(random: &mut Random, info: &WorldInfo, palette: &[u16]) -> Vec<Arc<Prot
                         // Caves and odd blocks inside the ground.
                         let block = match random.below(40) {
                             0..=5 => continue,
-                            6 => palette[random.below(palette.len() as i32) as usize],
+                            6 => palette[random.below(jcast::len(palette.len())) as usize],
                             _ => stone,
                         };
                         chunk.chunk.set_block(x, y, z, block);
@@ -103,7 +111,7 @@ fn world(random: &mut Random, info: &WorldInfo, palette: &[u16]) -> Vec<Arc<Prot
                     // highest section.
                     if random.below(12) == 0 {
                         let y = top + random.below(HEIGHT - top);
-                        let block = palette[random.below(palette.len() as i32) as usize];
+                        let block = palette[random.below(jcast::len(palette.len())) as usize];
                         chunk.chunk.set_block(x, y, z, block);
                     }
                 }
@@ -150,9 +158,9 @@ fn compare(seed: u64, ours: &[Arc<ProtoChunk>], theirs: &[Arc<ProtoChunk>]) {
                         x.get(cx, cy, cz),
                         y.get(cx, cy, cz),
                         "seed {seed}: {kind} light at {} {} {} (ours, reference), block {:?}",
-                        a.pos.x * 16 + cx as i32,
-                        (layer as i32 - 1) * 16 + cy as i32,
-                        a.pos.z * 16 + cz as i32,
+                        a.pos.x * 16 + cx.cast_signed(),
+                        (jcast::len(layer) - 1) * 16 + cy.cast_signed(),
+                        a.pos.z * 16 + cz.cast_signed(),
                         BlockState(a.chunk.sections()[layer - 1].block(cx, cy, cz))
                             .block()
                             .name(),
@@ -223,15 +231,15 @@ fn update_equals_recomputation() {
                         random.below(48) - 16,
                     )
                 };
-                let block = palette[random.below(palette.len() as i32) as usize];
+                let block = palette[random.below(jcast::len(palette.len())) as usize];
                 let chunk = ours
                     .iter_mut()
                     .find(|chunk| chunk.pos == pos.chunk())
                     .expect("chunk");
                 Arc::make_mut(chunk).chunk.set_block(
-                    (pos.x & 15) as u32,
+                    (pos.x & 15).cast_unsigned(),
                     pos.y,
-                    (pos.z & 15) as u32,
+                    (pos.z & 15).cast_unsigned(),
                     block,
                 );
                 changes.push(pos);
@@ -239,7 +247,7 @@ fn update_equals_recomputation() {
             let mut theirs = ours.clone();
             let start = cpu_time();
             reference(&engine, &mut theirs);
-            reference_time += cpu_time() - start;
+            reference_time += cpu_time().saturating_sub(start);
 
             let start = cpu_time();
             let light = engine.relight(&changes, &Neighbours::new(&mut ours));
@@ -249,7 +257,7 @@ fn update_equals_recomputation() {
                 (_, true) => 2,
                 (_, false) => 3,
             };
-            update_time[kind].0 += cpu_time() - start;
+            update_time[kind].0 += cpu_time().saturating_sub(start);
             update_time[kind].1 += 1;
             for (pos, light) in light {
                 let chunk = ours
@@ -274,4 +282,56 @@ fn update_equals_recomputation() {
         each(update_time[3]),
         each((reference_time, batches * 9)),
     );
+}
+
+/// A block that fills an empty section adds the sky layers below it. Vanilla creates them before
+/// the light propagates, from the data above as it was (`updateSectionStatus`,
+/// `SkyLightSectionStorage.createDataLayer`): a column under a roof lit from the side keeps its
+/// light below the new block instead of copying the block's dark cell (End light sweep).
+#[test]
+fn new_sky_layers_copy_the_light_before_the_change() {
+    common::install();
+    let info = WorldInfo {
+        min_y: 0,
+        height: HEIGHT as u32,
+        ..common::world_info(Path::new(""))
+    };
+    let stone = palette()[2];
+    let engine = BfsLightEngine::new(&info);
+    let mut ours = Vec::new();
+    for cz in -RADIUS..=RADIUS {
+        for cx in -RADIUS..=RADIUS {
+            let mut chunk = ProtoChunk::empty(ChunkPos::new(cx, cz), &info);
+            chunk.status = ChunkStatus::Full;
+            chunk.light_on = true;
+            for z in 0..16 {
+                for x in 0..16 {
+                    chunk.chunk.set_block(x, 0, z, stone);
+                    // A roof over the chunks up to z 0: the chunks at z 1 are open to the sky.
+                    if cz <= 0 {
+                        chunk.chunk.set_block(x, 72, z, stone);
+                    }
+                }
+            }
+            ours.push(Arc::new(chunk));
+        }
+    }
+    reference(&engine, &mut ours);
+    // The bottom of the empty section 3, in the last row under the roof.
+    let pos = BlockPos::new(8, 48, 15);
+    let chunk = ours
+        .iter_mut()
+        .find(|chunk| chunk.pos == pos.chunk())
+        .expect("chunk");
+    Arc::make_mut(chunk).chunk.set_block(8, 48, 15, stone);
+    let light = engine.relight(&[pos], &Neighbours::new(&mut ours));
+    let light = light
+        .into_iter()
+        .find(|(p, _)| *p == pos.chunk())
+        .map(|(_, light)| light)
+        .expect("light of the changed chunk");
+    // Section 2 (layer 3) is new; below the block, the light from the open chunk next to it.
+    for y in 32..48 {
+        assert_eq!(light.sky()[3].get(8, (y & 15) as u32, 15), 14, "y {y}");
+    }
 }

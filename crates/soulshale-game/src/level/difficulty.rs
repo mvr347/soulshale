@@ -8,8 +8,8 @@
 
 use soulshale_base::BlockPos;
 
-use crate::level::Level;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Level;
 
 /// `DifficultyInstance`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,6 +34,7 @@ impl DifficultyInstance {
     }
 
     /// `isHard`.
+    #[cfg(test)]
     pub fn is_hard(&self) -> bool {
         self.effective >= 3.0
     }

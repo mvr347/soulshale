@@ -4,7 +4,7 @@
 //! The map decoration table follows GeyserMC's `mappings/map_decorations.json` (MIT,
 //! Copyright (c) 2019-2026 GeyserMC).
 
-use std::time::{Duration, Instant};
+use soulshale_platform::time::{Duration, Instant};
 
 use soulshale_protocol::packets::play::clientbound as pcb;
 use soulshale_protocol::packets::play::serverbound as psb;
@@ -121,7 +121,7 @@ pub(super) struct MapCache {
     locked: bool,
     decorations: Vec<MapDecoration>,
     /// When a `map_info_request` was last answered with the whole map.
-    requested: Option<std::time::Instant>,
+    requested: Option<soulshale_platform::time::Instant>,
 }
 
 impl Default for MapCache {
@@ -206,7 +206,7 @@ impl Session {
 
     /// `map_item_data`: the colours go into the session's copy of the map; the changed
     /// rectangle and the decorations go to the client once it is in the world.
-    pub(super) fn java_map_data(&mut self, m: pcb::MapItemData) {
+    pub(super) fn java_map_data(&mut self, m: &pcb::MapItemData) {
         if !self.maps.contains_key(&m.map_id) && self.maps.len() >= MAX_MAPS {
             self.maps.clear();
         }
@@ -223,7 +223,11 @@ impl Session {
                         rotation: u8::try_from(d.rot & 15).unwrap_or(0),
                         x: d.x.to_ne_bytes()[0],
                         y: d.y.to_ne_bytes()[0],
-                        label: d.name.as_ref().map(|n| n.plain()).unwrap_or_default(),
+                        label: d
+                            .name
+                            .as_ref()
+                            .map(soulshale_protocol::text::Component::plain)
+                            .unwrap_or_default(),
                         color,
                     })
                 })
@@ -296,7 +300,7 @@ impl Session {
     /// session's copy, at most once a second per map (Java's updates keep it current).
     pub(super) fn map_info_request(&mut self, body: &[u8]) -> crate::io::Result<()> {
         let map_id = bp::read_map_info_request(body)?;
-        let now = std::time::Instant::now();
+        let now = soulshale_platform::time::now();
         if let Ok(map_id) = i32::try_from(map_id)
             && let Some(map) = self.maps.get_mut(&map_id)
             && map
@@ -378,8 +382,8 @@ mod tests {
     #[test]
     fn map_colors_follow_vanilla_brightness() {
         // GRASS (1) at LOW, NORMAL, HIGH; id 0 is transparent.
-        assert_eq!(map_pixel(4), 0xFF00_0000 | 89 << 16 | 125 << 8 | 39);
-        assert_eq!(map_pixel(6), 0xFF00_0000 | 127 << 16 | 178 << 8 | 56);
+        assert_eq!(map_pixel(4), 0xFF00_0000 | 0x59 << 16 | 0x7D << 8 | 0x27);
+        assert_eq!(map_pixel(6), 0xFF00_0000 | 0x7F << 16 | 0xB2 << 8 | 0x38);
         assert_eq!(map_pixel(0), 0);
         assert_eq!(map_pixel(3), 0);
         assert_eq!(decoration_image(-1), None);

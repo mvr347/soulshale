@@ -1,6 +1,7 @@
 //! `StructurePlaceSettings` and the random sources template placement reads.
 
 use soulshale_base::BlockPos;
+use soulshale_base::jcast;
 use soulshale_base::math::get_seed;
 use soulshale_base::random::{LegacyRandom, RandomSource};
 
@@ -124,6 +125,9 @@ pub struct StructurePlaceSettings<'p> {
     pub processors: Vec<&'p StructureProcessor>,
     pub known_shape: bool,
     pub finalize_entities: bool,
+    /// A palette chosen by its index instead of drawn ([`Self::random_palette`]); only plugins
+    /// set it (Bukkit's `Structure.place` with a palette).
+    pub palette: Option<usize>,
 }
 
 impl<'p> StructurePlaceSettings<'p> {
@@ -199,8 +203,11 @@ impl<'p> StructurePlaceSettings<'p> {
         if palettes.is_empty() {
             return None;
         }
+        if let Some(index) = self.palette {
+            return palettes.get(index);
+        }
         let size = i32::try_from(palettes.len()).ok()?;
         let index = self.random(pos, placement).next_int(size);
-        palettes.get(index as usize)
+        palettes.get(jcast::index(index))
     }
 }

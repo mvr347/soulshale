@@ -5,7 +5,7 @@
 //! group key must be unique across both sets. Performance knobs live under `performance.*`.
 
 use crate::rule::{
-    AutoOr, BackupFormat, DisabledOr, HardwareClass, HugePages, PluginRuntime,
+    AutoOr, BackupFormat, DisabledOr, ExtraData, HardwareClass, HugePages, PluginRuntime,
     RedstoneImplementation, StorageLayout, VanillaOr, WorldFormat,
 };
 use crate::rules;
@@ -23,10 +23,10 @@ rules! {
             /// Dimensions tick in parallel, each on its own thread (decision D2). Cross-dimension
             /// effects then apply at the end of the tick instead of immediately: an entity
             /// entering a portal from the overworld arrives one tick later, `execute in` other
-            /// dimensions runs at the end of the tick. `false` (the `vanilla` and `technical`
-            /// profiles) ticks the dimensions one after another in Vanilla's exact order.
+            /// dimensions runs at the end of the tick. `false` (the `vanilla` profile)
+            /// ticks the dimensions one after another in Vanilla's exact order.
             parallel_dimensions: bool = "parallel-dimensions", Performance, restart = true,
-                vanilla = false, paper = true, spigot = true, performance = true;
+                vanilla = false, balanced = true, spigot = true, performance = true;
         }
         /// Thread counts.
         threads: ThreadRules = "performance.threads" {
@@ -45,7 +45,10 @@ rules! {
             /// that wakes takes a core from a worker at once instead of waiting for the end of the
             /// worker's time slice. Workers still get every core nobody else wants, so
             /// generation runs as fast as before on a machine with spare cores. `false`: only
-            /// `compute-nice`. With less than two cores `compute-nice` applies anyway.
+            /// `compute-nice`. With less than two cores `compute-nice` applies anyway, and so it
+            /// does when the CPU budget is below the CPUs the server may run on (a CPU quota or
+            /// `performance.budget.cpu` on a larger machine): those cores are shared with other
+            /// processes, and idle-priority workers would lose them to every one of them.
             compute_idle: bool = "compute-idle", Setting, restart = true, vanilla = true;
             /// I/O threads of the network (connections, encryption, compression of outgoing
             /// packets). 0 = one per two cores, at least 2; 1 with less than two cores, so the
@@ -83,10 +86,10 @@ rules! {
         /// `performance.chunks.packet-recompression` 0; without a memory limit the free
         /// physical memory less an eighth is the limit.
         hardware: HardwareRules = "performance.hardware" {
-            /// Adapts the defaults to weak hardware. `false` (the `vanilla` and `technical`
-            /// profiles) keeps the profile's values; the log then only names the class.
+            /// Adapts the defaults to weak hardware. `false` (the `vanilla` profile)
+            /// keeps the profile's values; the log then only names the class.
             auto_adapt: bool = "auto-adapt", Performance, restart = true, vanilla = false,
-                paper = true, spigot = true, performance = true;
+                balanced = true, spigot = true, performance = true;
             /// The hardware class: "auto" measures it at startup; "weak", "normal" or "strong"
             /// skip the measurement.
             class: HardwareClass = "class", Setting, restart = true,
@@ -134,7 +137,11 @@ rules! {
             /// `server.properties` above 0) sleeps, at the earliest when it pauses, so no game
             /// time is lost: a paused server runs no ticks either. It stays awake while RCON,
             /// Query or the Bedrock frontend are on, and while plugins are loaded unless
-            /// `with-plugins` is set. The startup log says whether and when it sleeps.
+            /// `with-plugins` is set (plugins whose `plugin.toml` says `sleep-safe = true`, such
+            /// as the bundled trim, voice chat, tab-list and distant-terrain plugins, do not
+            /// count; Paper/Spigot plugins always do). A running backup, pregeneration or a
+            /// plugin's running job (a trim) holds the sleep back until it ended. The startup
+            /// log says whether and when it sleeps.
             after: DisabledOr<u32> = "after", Setting, range = [1, 86_400], restart = true,
                 vanilla = DisabledOr::Value(1800);
             /// Sleeps with plugins loaded too: for them a sleep is a stop and the wake a
@@ -157,6 +164,14 @@ rules! {
             /// other layout is moved into this one once at startup.
             layout: StorageLayout = "layout", Setting, restart = true,
                 vanilla = StorageLayout::Vanilla, spigot = StorageLayout::Spigot;
+            /// Where the data Vanilla has no place for is kept: when players played first and
+            /// last (plugins read it) and a plugin-set spawn of the Nether and the End.
+            /// `"soulshale"` keeps it in Soulshale's own keys, so a Vanilla world holds nothing
+            /// else; `"spigot"` and `"paper"` keep it where those servers do, so the world
+            /// moves there with it. Data in the other places is still read.
+            extra_data: ExtraData = "extra-data", Setting, restart = true,
+                vanilla = ExtraData::Soulshale, balanced = ExtraData::Paper,
+                spigot = ExtraData::Spigot;
             /// Format of the chunk, entity and POI files of new worlds: `"soulshale"`, the own
             /// format (about 1.75 × smaller than Anvil, loads and saves several times faster,
             /// `soulshale export` writes a Vanilla copy), or `"anvil"`, Vanilla's region files.
@@ -167,6 +182,14 @@ rules! {
             /// The new files are read back and compared before the old ones are removed; if
             /// that fails, the world stays as it is and the server starts with it.
             convert_world: bool = "convert-world", Setting, restart = true, vanilla = false;
+            /// Upgrades a world last saved by Minecraft 1.12 to 1.19 at startup, before it
+            /// loads, the way Vanilla's `--forceUpgrade` does. The world is upgraded into a copy;
+            /// only when every chunk converted, the original folder is renamed into
+            /// `<level>-before-upgrade-<data version>/` and the copy takes its place. What cannot
+            /// be converted safely refuses the start with a list of the chunks and changes
+            /// nothing. Off: such worlds are refused.
+            upgrade_old_worlds: bool = "upgrade-old-worlds", Setting, restart = true,
+                vanilla = true;
             /// After a conversion the original files are moved into
             /// `world-format-backup/<time>/` in the server folder instead of being deleted.
             keep_converted_files: bool = "keep-converted-files", Setting, restart = true,
@@ -236,8 +259,6 @@ rules! {
             /// compressed already, so higher levels gain little.
             compression_level: u8 = "compression-level", Performance, range = [0, 9],
                 vanilla = 1;
-            /// Leaves the forks of worlds (`/soulshale fork`) out of the backups.
-            skip_forks: bool = "skip-forks", Setting, vanilla = true;
         }
         /// Copies of the backups on S3-compatible storage (AWS S3, `MinIO`, Backblaze B2,
         /// Cloudflare R2), uploaded in the background after each backup. What the rotation
@@ -261,18 +282,6 @@ rules! {
             access_key: String = "access-key", Setting, secret = true, vanilla = String::new();
             /// Secret access key. Empty: the environment variable `AWS_SECRET_ACCESS_KEY`.
             secret_key: String = "secret-key", Setting, secret = true, vanilla = String::new();
-        }
-        /// Maintenance mode (`/soulshale maintenance`): only players with
-        /// `soulshale.command.maintenance.bypass` (operators of level 3 by default) may join.
-        maintenance: MaintenanceRules = "maintenance" {
-            /// Message of the day in the server list while maintenance mode is on (`§` colour
-            /// codes like `motd`).
-            motd: String = "motd", Setting,
-                vanilla = "§cMaintenance - back soon".to_owned();
-            /// Message of players refused or kicked while maintenance mode is on; the reason
-            /// given to `/soulshale maintenance` follows on its own line.
-            kick_message: String = "kick-message", Setting,
-                vanilla = "The server is under maintenance. Please come back later.".to_owned();
         }
         /// Restarts (`/soulshale restart`): a countdown, then the server saves and exits with
         /// `exit-code`, which a process manager (Docker, systemd, a panel) restarts.
@@ -320,58 +329,6 @@ rules! {
             /// pregenerates.
             idle_radius: u32 = "idle-radius", Setting, range = [16, 30_000_000], vanilla = 3000;
         }
-        /// Removing barely visited chunks (`/soulshale trim`); the undo store is `trim/`.
-        trim: TrimRules = "trim" {
-            /// Chunks players spent more seconds near are kept (Vanilla's `InhabitedTime`).
-            max_inhabited_seconds: u32 = "max-inhabited-seconds", Setting,
-                range = [0, 3600], vanilla = 10;
-            /// Chunks kept around respawn points, last and death positions, portals, lodestones.
-            protect_radius: u32 = "protect-radius", Setting, range = [0, 32], vanilla = 4;
-            /// Chunks kept around the world spawn (in the End around 0 0).
-            spawn_radius: u32 = "spawn-radius", Setting, range = [0, 64], vanilla = 16;
-            /// Days a trim stays in the undo store; 0 = until `/soulshale trim purge`.
-            keep_days: u32 = "keep-days", Setting, range = [0, 3650], vanilla = 14;
-            /// A named backup (`pre-trim`) before a world's first trim when backups are set up.
-            backup_first: bool = "backup-first", Setting, vanilla = true;
-        }
-        /// The block log (`/soulshale inspect`, `/soulshale blocklog lookup`, `/soulshale
-        /// rollback` and `restore`): who changed which block when, so that griefing can be
-        /// looked up and undone. Each world keeps its log in `<dimension folder>/blocklog/`,
-        /// compressed and only appended to, written in the background; the tick only notes the
-        /// changes. Off in the `vanilla` and `technical` profiles (no extra files), on in the
-        /// others: a change that was not logged cannot be rolled back later.
-        blocklog: BlockLogRules = "blocklog" {
-            /// Records block changes. Off: nothing is recorded and lookups find only what was
-            /// recorded before.
-            enabled: bool = "enabled", Setting, vanilla = false, paper = true, spigot = true;
-            /// Days entries are kept; older ones are deleted at the start and once a day.
-            /// 0 keeps them all.
-            keep_days: u32 = "keep-days", Setting, range = [0, 36_500], vanilla = 30;
-            /// MiB the log of one world may take on disk; the oldest entries go first.
-            /// 0: no limit.
-            max_size_mb: u32 = "max-size-mb", Setting, range = [0, 16_777_216], vanilla = 2048;
-            /// Records the blocks players break, place and change (doors, levers, buckets,
-            /// commands they run), with the blocks that fall off with them.
-            record_players: bool = "record-players", Setting, vanilla = true;
-            /// Records the items players put into and take out of containers.
-            record_containers: bool = "record-containers", Setting, vanilla = true;
-            /// Records sign texts players write.
-            record_signs: bool = "record-signs", Setting, vanilla = true;
-            /// Records the blocks explosions destroy (as `#tnt`, `#creeper`, ...).
-            record_explosions: bool = "record-explosions", Setting, vanilla = true;
-            /// Records fire spreading and burning blocks (as `#fire`).
-            record_fire: bool = "record-fire", Setting, vanilla = true;
-            /// Records water and lava flowing into air and away (as `#water`, `#lava`).
-            record_fluids: bool = "record-fluids", Setting, vanilla = true;
-            /// Records the blocks pistons move (as `#piston`).
-            record_pistons: bool = "record-pistons", Setting, vanilla = true;
-            /// Records the blocks mobs change (as `#enderman`, `#ravager`, ...).
-            record_entities: bool = "record-entities", Setting, vanilla = true;
-            /// Milliseconds per tick a rollback or restore may set blocks in a world; a large
-            /// one takes several ticks and the server keeps running meanwhile.
-            rollback_tick_millis: u32 = "rollback-tick-millis", Setting, range = [1, 1000],
-                vanilla = 20;
-        }
         /// The watchdog that detects a hanging server. The hard limit is `max-tick-time` in
         /// `server.properties`.
         watchdog: WatchdogRules = "watchdog" {
@@ -397,7 +354,9 @@ rules! {
             /// inventory, answers to the server's pings, the rest), averaged over
             /// `packet-rate-interval`; a client above it is kicked
             /// (`disconnect.exceeded_packet_rate`). Like Paper's packet limiter (Vanilla: no
-            /// limit). Chat, commands and plugin messages have tighter limits of their own.
+            /// limit). Chat, commands, tab completion and plugin messages have tighter limits of
+            /// their own; operators are exempt from those, like from Vanilla's chat and command
+            /// spam kick, so pasting a build with commands never kicks them.
             max_packet_rate: u32 = "max-packet-rate", Security, range = [20, 65_535],
                 restart = true, vanilla = 500;
             /// Seconds `max-packet-rate` is averaged over, so that bursts pass (a lag spike that
@@ -407,12 +366,15 @@ rules! {
             /// Packets of one playing client that may wait for the world (Vanilla: no limit).
             /// A client whose packets fill it is kicked (`disconnect.exceeded_packet_rate`);
             /// the default holds about a minute of a playing client's packets, so lag spikes
-            /// of the server never kick.
+            /// of the server never kick. An operator's packets wait instead (the server reads
+            /// them slower), so thousands of commands in a burst all run, in order.
             max_inbound_packets: u32 = "max-inbound-packets", Security,
                 range = [256, 1_000_000], restart = true, vanilla = 4096;
-            /// Connections that have not finished logging in, in total (Vanilla: no limit).
-            /// More are closed at once, so connections that never finish their login cannot
-            /// take the room of players. At most 8 of them per IP address (IPv6: per /64).
+            /// Connections that have not finished logging in, in total (Vanilla: no limit), so
+            /// connections that never finish their login cannot take the room of players. At
+            /// most 8 of them per IP address (IPv6: per /64). More wait unread for room (as
+            /// many as this limit, 8 per IP address) for up to 10 seconds; the rest are closed
+            /// at once.
             max_pending_connections: u32 = "max-pending-connections", Security,
                 range = [16, 100_000], restart = true, vanilla = 256;
             /// New connections per IP address (IPv6: per /64) within 10 seconds, server list
@@ -423,8 +385,8 @@ rules! {
                 range = [0, 100_000], restart = true, vanilla = 40;
             /// Bytes per second a client may send, counted after decompression, with bursts of
             /// eight seconds plus one largest packet (Vanilla: no limit). A client above it is
-            /// kicked (`disconnect.exceeded_packet_rate`). Playing clients send a few KiB per
-            /// second. 0 turns the limit off.
+            /// kicked (`disconnect.exceeded_packet_rate`); an operator is read slower instead.
+            /// Playing clients send a few KiB per second. 0 turns the limit off.
             max_inbound_bytes_per_second: u32 = "max-inbound-bytes-per-second", Security,
                 range = [0, 1_073_741_824], restart = true, vanilla = 1_048_576;
             /// Seconds a client's connection may accept no data the server sends before it is
@@ -438,18 +400,13 @@ rules! {
             /// `performance.chunks.trim-block-entities`). `false` closes the client's
             /// connection like Vanilla. Chat packets are always left out, like in Vanilla.
             degrade_oversized_packets: bool = "degrade-oversized-packets", Security,
-                restart = true, vanilla = false, paper = true, spigot = true;
+                restart = true, vanilla = false, balanced = true, spigot = true;
             /// Java player names at login may only use letters, digits, `_` and `.` (Paper);
             /// others are refused (`multiplayer.disconnect.invalid_player_data`). Vanilla
             /// accepts every printable ASCII character, which in offline mode or behind
             /// unsigned forwarding lets names look like selectors.
             reasonable_player_names: bool = "reasonable-player-names", Security,
-                restart = true, vanilla = false, paper = true;
-            /// Hybrid mode: when `online-mode=false`, verify usernames registered with Mojang
-            /// through encryption and Mojang's session server while letting unregistered names
-            /// join offline.
-            hybrid_auth: bool = "hybrid-auth", Security,
-                restart = true, vanilla = false;
+                restart = true, vanilla = false, balanced = true;
         }
         /// Remote administration: RCON (`enable-rcon`, `rcon.port`, `rcon.password`) and Query
         /// (`enable-query`, `query.port`) of `server.properties`, with the limits of SEC-24.
@@ -481,7 +438,13 @@ rules! {
                 range = [1, 10_000], restart = true, vanilla = 20;
             /// Query's full stat lists the server's plugins with their versions (Bukkit's
             /// `query-plugins`). Off: only the server's name and version.
-            query_plugins: bool = "query-plugins", Security, vanilla = false, paper = true;
+            query_plugins: bool = "query-plugins", Security, vanilla = false, balanced = true;
+            /// Path of a Unix socket for panels and automation (newline-delimited JSON:
+            /// commands with their feedback, state, save, backups, world export, the console
+            /// lines), relative to the server folder. The socket is only open to the server's
+            /// user and group. Empty: no socket. Unix only.
+            control_socket: String = "control-socket", Security, restart = true,
+                vanilla = String::new();
         }
         /// Limits of command parsing and tab completion (SEC-04, SEC-11).
         commands: CommandRules = "commands" {
@@ -517,28 +480,34 @@ rules! {
             /// Vanilla's version dump moves to `/minecraft:version`. Off, `/version` is
             /// Vanilla's command for operators. `/plugins` is always there.
             bukkit_commands: bool = "bukkit-commands", Setting, restart = true,
-                vanilla = false, paper = true, spigot = true;
+                vanilla = false, balanced = true, spigot = true;
             /// Commands refused for a broken signature count toward
             /// `command-spam-threshold-seconds` like any other command (Vanilla counts only
             /// the commands that pass the signature check).
             count_refused_commands: bool = "count-refused-commands", Security, restart = true,
-                vanilla = false, paper = true, spigot = true;
+                vanilla = false, balanced = true, spigot = true;
             /// Written books fill in the `nbt`, `score` and `selector` parts of their pages for
             /// every player who opens them, like Vanilla. Off, only players with permission
             /// level 2 or more get them filled in; for others the pages stay as written.
             book_resolution_for_everyone: bool = "book-resolution-for-everyone", Security,
-                restart = true, vanilla = true, paper = false;
+                restart = true, vanilla = true, balanced = false;
             /// A command that does not parse gets a single error message: the error and, on
             /// a second line, where it is in the command (Paper). Vanilla sends them as two
             /// messages.
             joined_parse_error: bool = "joined-parse-error", Setting, restart = true,
-                vanilla = false, paper = true;
+                vanilla = false, balanced = true;
             /// Bytes the target of `data modify` (an entity, a block or a command storage) may
             /// hold after a change that adds large values; a change beyond it is refused, so
             /// copying data into itself cannot double it again and again. 0 = no limit
             /// (Vanilla).
             max_data_bytes: u32 = "max-data-bytes", Limit, range = [0, 1_073_741_824],
-                restart = true, vanilla = 0, paper = 8_388_608, spigot = 8_388_608;
+                restart = true, vanilla = 0, balanced = 8_388_608, spigot = 8_388_608;
+            /// Commands nobody may run: players, operators, command blocks, functions and the
+            /// console. They are left out of the command tree players get, so they are not
+            /// suggested either. An entry is a command (`"stop"`, also `minecraft:stop`) or a
+            /// command with subcommands (`"soulshale pregen"`, also `/soul pregen`). Only the
+            /// `admin` source of the control socket (`admin.control-socket`) runs them.
+            blocked: Vec<String> = "blocked", Setting, restart = true, vanilla = Vec::new();
         }
         /// Survival: time and weather.
         survival: SurvivalRules = "performance.survival" {
@@ -546,7 +515,7 @@ rules! {
             /// Clients run the clocks themselves in between; a longer interval saves traffic
             /// with many players, the game time on the client may then lag behind a little.
             time_sync_interval: u32 = "time-sync-interval", Performance, range = [1, 1200],
-                vanilla = 20, paper = 60, performance = 60;
+                vanilla = 20, balanced = 60, performance = 60;
         }
         /// Redstone.
         redstone: RedstoneRules = "performance.redstone" {
@@ -574,20 +543,26 @@ rules! {
             /// single tester sees other players. Virtual connections need no authentication,
             /// so keep this at 0 outside test servers.
             test_bots: u8 = "test-bots", Setting, range = [0, 16], restart = true, vanilla = 0;
-            /// Records the players' sessions in the overworld for `cargo xtask parity replay`,
-            /// which plays them again in Vanilla and Soulshale and compares both tick by tick.
-            /// When the first player joins, the world is saved and the overworld's chunks are
-            /// copied (the overworld tick waits for the copy); then every tick the players'
-            /// serverbound play packets are written, until the last player has left. Chat,
-            /// commands, signs, books and plugin messages are left out, and players get
-            /// anonymous ids instead of their names, addresses and UUIDs. `/soulshale session
-            /// mark [<note>]` marks the running session for checking; `meta.json` also counts
-            /// what the players did (activity score), so busy sessions can be picked first. The
-            /// replay viewer (`replay-library`) plays recordings in game.
+            /// Records the players' sessions in every dimension for `cargo xtask parity
+            /// replay`, which plays them again in Vanilla and Soulshale and compares both tick
+            /// by tick. When the first player joins, every dimension is saved and its chunks are
+            /// copied (each dimension's tick waits for its copy); then every tick the players'
+            /// serverbound play packets and their changes of dimension are written, until the
+            /// last player has left. Chat,
+            /// commands other than the game commands of game masters, signs, books and plugin
+            /// messages are left out, and players get anonymous ids instead of their names,
+            /// addresses and UUIDs. Where a command of the console, RCON or the server, an own
+            /// or plugin command or a plugin may have changed the world or a player, the
+            /// recording notes it and writes a checkpoint right after it, and the replay
+            /// compares up to there and again from that checkpoint. `/soulshale session` exists only while this is on;
+            /// `/soulshale session mark [<note>]` marks the running session for checking;
+            /// `meta.json` also counts
+            /// what the players did (activity score), so busy sessions can be picked first.
             session_recording: bool = "session-recording", Setting, restart = true,
                 vanilla = false;
             /// Folder of the session recordings, relative to the server folder: one folder per
-            /// session (`<start time>/` with `world/`, `meta.json`, `packets.jsonl`).
+            /// session (`<start time>/` with `world/` (the overworld), `dimensions/` (the
+            /// others), `meta.json`, `packets.jsonl`).
             session_recording_dir: String = "session-recording-dir", Setting, restart = true,
                 vanilla = "recordings".to_owned();
             /// Minutes between two checkpoints of a running session recording: the
@@ -596,17 +571,12 @@ rules! {
             /// start a segment from each checkpoint. 0 turns them off.
             session_checkpoint_minutes: u32 = "session-checkpoint-minutes", Setting, range = [0, 1440],
                 restart = true, vanilla = 10;
-            /// The replay viewer (`/soulshale replay`): folder of the recording library,
-            /// relative to the server folder (one session recording per folder, as
-            /// `session-recording` writes them). A recording loads into the world `replay` and
-            /// plays tick by tick with its players as in-process players. All players of the
-            /// server watch in creative mode and cannot change any world; players with the
-            /// permission `soulshale.command.replay` (default: operator level 3) control it
-            /// with hotbar items and menus (recordings by source server, play, speed, seek,
-            /// follow a player), the others may follow a player and read the info. Empty turns
-            /// it off.
-            replay_library: String = "replay-library", Setting, restart = true,
-                vanilla = String::new();
+            /// Longest session recording in minutes: a session that reaches it ends, and a
+            /// new one starts at once with a fresh copy of the dimensions, so a server whose
+            /// players stay online for days still writes bounded recordings that can be
+            /// replayed and uploaded one by one. 0: a session runs until the last player left.
+            session_max_minutes: u32 = "session-max-minutes", Setting, range = [0, 10080],
+                restart = true, vanilla = 0;
         }
         /// Outgoing packets. The compression threshold stays `network-compression-threshold` in
         /// `server.properties`.
@@ -687,28 +657,30 @@ rules! {
             /// package loads. Set: only listed plugins load, each only with its pinned hash
             /// (also at a development reload); others are refused and named in the log.
             pins: String = "pins", Security, restart = true, vanilla = String::new();
-            /// Which build loads the plugins. The Linux release archives and the Docker image
-            /// run a static build, which cannot load libraries, and ship `soulshale-gnu` (built
-            /// from the same commit against glibc) next to it: `"auto"` starts `soulshale-gnu`
-            /// in its place when `plugins/` holds plugins (packages or Paper/Spigot jars),
-            /// `"gnu"` always, `"static"` never (plugins are then not loaded). Other builds load
-            /// plugins themselves and ignore this.
+            /// Which build loads the plugins. The Linux release downloads and the Docker image
+            /// run a static build, which cannot load libraries; it starts `soulshale-gnu` (built
+            /// from the same commit against glibc) next to it in its place: `"auto"` when
+            /// `plugins/` holds plugins (packages or Paper/Spigot jars), `"gnu"` always,
+            /// `"static"` never (plugins are then not loaded). The archives and the image ship
+            /// `soulshale-gnu`; the single Linux program downloads it from its own release. If
+            /// it cannot be had, the server does not start. Other builds load plugins
+            /// themselves and ignore this.
             runtime: PluginRuntime = "runtime", Setting, restart = true,
                 vanilla = PluginRuntime::Auto;
         }
         /// Paper and Spigot plugins (`plugins/*.jar` with a `plugin.yml` or
-        /// `paper-plugin.yml`). They run on the Bukkit layer (soulshale-bukkit), a native plugin
+        /// `paper-plugin.yml`). They run on the Open Bukkit Layer, a native plugin
         /// that hosts a Java virtual machine; without such jars nothing of it exists.
-        bukkit: BukkitRules = "plugins.bukkit" {
+        openbukkit: OpenBukkitRules = "plugins.openbukkit" {
             /// When `plugins/` holds Paper or Spigot plugins and the layer is not installed,
             /// download the layer release made for this Soulshale version into
-            /// `plugins/bukkit/` and, without a runtime of the Java release the layer needs or
-            /// newer, Eclipse Temurin of the newest Java release into `plugins/bukkit/runtime/`
+            /// `plugins/openbukkit/` and, without a runtime of the Java release the layer needs or
+            /// newer, Eclipse Temurin of the newest Java release into `plugins/openbukkit/runtime/`
             /// (both checked by SHA-256); a
             /// runtime there that is older than that is replaced. Off (offline servers): the log
             /// says what to download and where to put it.
             auto_setup: bool = "auto-setup", Setting, restart = true, vanilla = true;
-            /// When the installed layer (`plugins/bukkit/`) is older than the release made for
+            /// When the installed layer (`plugins/openbukkit/`) is older than the release made for
             /// this Soulshale version, replace it at startup with that release (checked by
             /// SHA-256; the Java runtime and the layer's `config.toml` stay). Off for a layer you
             /// installed or built yourself: it is then never replaced. Downloads also need
@@ -767,8 +739,8 @@ rules! {
         tunnel: TunnelRules = "tunnel" {
             /// Connect to the relay (`/soulshale tunnel on|off`).
             enabled: bool = "enabled", Setting, vanilla = false;
-            /// The relay's tunnel port (`host:port`): the default public relay, or your own
-            /// (see the `soulshale-relay` project).
+            /// The relay's tunnel port (`host:port`); the default is the public relay of the
+            /// Soulshale project.
             relay: String = "relay", Setting,
                 vanilla = String::from("tunnel.soulshale.org:25580");
             /// Own tunnel name (`/soulshale tunnel name <name>`): players join
@@ -781,44 +753,6 @@ rules! {
             /// with room and moves to the next when it fails. The id of one relay here keeps
             /// it on that relay. Empty = the best relay.
             relay_pin: String = "relay-pin", Setting, vanilla = String::new();
-        }
-        /// Proximity voice chat for players with the Simple Voice Chat mod, built in: no
-        /// server plugin needed. The server relays the players' audio over UDP without decoding
-        /// it. Off costs nothing. Stays off when a Bukkit plugin serves the mod's channels.
-        voice: VoiceRules = "voice" {
-            /// Run the voice chat.
-            enabled: bool = "enabled", Setting, restart = true, vanilla = false;
-            /// UDP port of the voice chat; -1 = the game port (UDP and TCP may share it). Not the
-            /// UDP port of Bedrock (`bedrock.port`, by default the game port on hosting panels):
-            /// then the voice chat stays off with a warning.
-            port: i32 = "port", Setting, range = [-1, 65535], restart = true, vanilla = 24454;
-            /// Address the voice chat binds to. Empty = `server-ip` (all addresses when that
-            /// is empty), `*` = all addresses.
-            bind_address: String = "bind-address", Setting, restart = true, vanilla = String::new();
-            /// The address clients send their voice to (`host`, `host:port`); empty = the address
-            /// they joined with and the voice chat port. Needed behind a proxy or NAT that maps
-            /// another port.
-            host: String = "host", Setting, restart = true, vanilla = String::new();
-            /// How far players are heard, in blocks.
-            max_distance: f64 = "max-distance", Setting, range = [1.0, 1000.0], restart = true,
-                vanilla = 48.0;
-            /// How far whispering players are heard, in blocks.
-            whisper_distance: f64 = "whisper-distance", Setting, range = [1.0, 1000.0],
-                restart = true, vanilla = 24.0;
-            /// Players may create and join groups.
-            groups: bool = "groups", Setting, restart = true, vanilla = true;
-            /// Opus mode of the clients: `voip`, `audio` or `restricted-lowdelay`.
-            codec: String = "codec", Setting, restart = true, vanilla = String::from("voip");
-            /// Largest voice packet a client sends, in bytes.
-            mtu: u32 = "mtu", Setting, range = [256, 10_000], restart = true, vanilla = 1024;
-            /// Milliseconds between keep-alives; a client silent for ten of them is dropped.
-            keep_alive: u32 = "keep-alive", Setting, range = [1000, 10_000], restart = true,
-                vanilla = 1000;
-            /// Clients may record the voice chat.
-            allow_recording: bool = "allow-recording", Setting, restart = true, vanilla = true;
-            /// Spectators are heard by the players around them (else they are silent).
-            spectator_interaction: bool = "spectator-interaction", Setting, restart = true,
-                vanilla = false;
         }
         /// Chat. Spam thresholds are `chat-spam-threshold-seconds` and
         /// `command-spam-threshold-seconds` in `server.properties`.

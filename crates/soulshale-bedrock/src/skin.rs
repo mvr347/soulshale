@@ -39,7 +39,7 @@ const SLIM_PATCH: &str = r#"{"geometry":{"default":"geometry.humanoid.customSlim
 /// the field must hold valid JSON.
 const HUMANOID_GEOMETRY: &str = include_str!("humanoid_geometry.json");
 
-/// Deepest JSON nesting a skin field may have (the client rejects deeper ones; serde_json's own
+/// Deepest JSON nesting a skin field may have (the client rejects deeper ones; `serde_json`'s own
 /// recursion limit is 128).
 const MAX_JSON_DEPTH: usize = 64;
 /// Largest geometry, resource patch and geometry version taken from a client: every viewer
@@ -75,7 +75,7 @@ const TEXTURE_HOST: &str = "https://textures.minecraft.net/texture/";
 pub(crate) enum JavaSkin {
     Loading,
     /// The load failed at this time.
-    Failed(std::time::Instant),
+    Failed(soulshale_platform::time::Instant),
     Loaded(std::sync::Arc<Skin>),
 }
 
@@ -106,19 +106,11 @@ pub fn fetch_java(url: &str, slim: bool) -> Option<Skin> {
     if !url.starts_with(TEXTURE_HOST) {
         return None;
     }
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(5)))
-        .build()
-        .new_agent();
-    let png = agent
-        .get(url)
-        .call()
-        .ok()?
-        .body_mut()
-        .with_config()
-        .limit(64 << 10)
-        .read_to_vec()
-        .ok()?;
+    let client = soulshale_platform::http::Client::new(&soulshale_platform::http::Config {
+        timeout: Some(std::time::Duration::from_secs(5)),
+        ..soulshale_platform::http::Config::default()
+    });
+    let png = client.get(url).call().ok()?.read_to_vec(64 << 10).ok()?;
     Skin::from_java_png(&png, slim, url.rsplit('/').next().unwrap_or("java"))
 }
 
@@ -259,7 +251,7 @@ impl Skin {
         io::write_bytes(out, &[]); // animation data
         io::write_str(out, ""); // cape id
         io::write_str(out, &self.id); // full id
-        out.push(if self.slim { 0 } else { 1 });
+        out.push(u8::from(!self.slim));
         out.extend_from_slice(&[0; 4]); // skin colour
         io::write_varu32(out, 0); // persona pieces
         io::write_varu32(out, 0); // piece tints

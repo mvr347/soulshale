@@ -49,7 +49,11 @@ pub fn ignite(t: &mut Tick<'_, '_>, imminent: bool) -> bool {
 /// its sound. False for a baby, a lit cube, an item it cannot swallow or the item it holds.
 pub fn swallow(t: &mut Tick<'_, '_>, stack: &ItemStack) -> bool {
     let m = t.mob_ref();
-    if m.kind != Kind::SulfurCube || m.baby || is_primed(m) || !swallowable(stack) {
+    if m.kind != Kind::SulfurCube
+        || m.baby
+        || is_primed(m)
+        || !swallowable(t.level.game_data(), stack)
+    {
         return false;
     }
     if has_body_item(m) && m.equipment.get(EquipmentSlot::Body).item == stack.item {
@@ -58,12 +62,13 @@ pub fn swallow(t: &mut Tick<'_, '_>, stack: &ItemStack) -> bool {
     let old = m.equipment.get(EquipmentSlot::Body).clone();
     let pos = t.pos();
     let height = f64::from(t.core().dims().height);
-    super::super::drop_item(t.env, pos + Vec3::new(0.0, height, 0.0), old);
+    let dropper = Some((t.core().uuid(), t.core().kind()));
+    super::super::drop_item(t.env, pos + Vec3::new(0.0, height, 0.0), old, dropper);
     let m = t.mob();
     m.equipment.set(EquipmentSlot::Body, stack.with_count(1));
     m.equipment.set_guaranteed_drop(EquipmentSlot::Body);
-    let seed = crate::survival::sound_seed();
-    crate::survival::play_sound(
+    let seed = crate::output::sound_seed(&t.level.seeds);
+    crate::output::play_sound(
         t.env.out,
         None,
         pos,

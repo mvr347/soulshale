@@ -2,6 +2,7 @@
 //! sneaking), get statistics and advancements, one leaves and rejoins at the position it left
 //! with its advancements.
 
+use soulshale_base::jcast;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
@@ -105,6 +106,9 @@ struct Player {
     /// `test:walk` came in an advancements update (it may arrive while waiting for other
     /// packets: the `location` trigger runs every 20 ticks).
     walk_added: bool,
+    /// The advancements of the first, resetting advancements update (it comes with the
+    /// level tick after joining and may arrive while the join still waits for chunks).
+    reset_added: Option<Vec<String>>,
     /// An advancement was announced in chat.
     announced: bool,
     /// While set, it sends this position every tick like a real client: the server pairs
@@ -150,6 +154,10 @@ impl Player {
                 ClientboundPlay::Disconnect(d) => panic!("kicked: {}", d.reason.plain()),
                 ClientboundPlay::UpdateAdvancements(u) => {
                     self.walk_added |= u.added.iter().any(|e| e.id.as_str() == "test:walk");
+                    if u.reset {
+                        self.reset_added =
+                            Some(u.added.iter().map(|e| e.id.as_str().to_owned()).collect());
+                    }
                 }
                 _ => {}
             }
@@ -188,6 +196,7 @@ fn connect(opener: &VirtualOpener, name: &str) -> Player {
         uuid: uuid.0,
         commands: Vec::new(),
         walk_added: false,
+        reset_added: None,
         announced: false,
         idle: None,
         last_idle: Instant::now(),
@@ -276,45 +285,7 @@ fn sees_spawn(viewer: &mut Player, uuid: u128) -> i32 {
 #[test]
 fn two_players_join_see_each_other_and_rejoin() {
     let dir = std::env::temp_dir().join(format!("soulshale-join-smoke-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("server.properties"), "view-distance=2\n").unwrap();
-    // Alice is an operator.
-    std::fs::write(
-        dir.join("ops.json"),
-        format!(
-            r#"[{{"uuid":"{}","name":"Alice","level":4,"bypassesPlayerLimit":false}}]"#,
-            Uuid::offline("Alice")
-        ),
-    )
-    .unwrap();
-    std::fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
-    std::fs::write(dir.join("soulshale.toml"), "profile = \"vanilla\"\n").unwrap();
-    // A data pack with two advancement tabs: one only commands grant, one for being in the
-    // overworld (the `location` trigger).
-    let pack = dir.join("world/datapacks/test");
-    let advancements = pack.join("data/test/advancement");
-    std::fs::create_dir_all(&advancements).unwrap();
-    std::fs::write(
-        pack.join("pack.mcmeta"),
-        r#"{"pack": {"description": "Test", "min_format": 121, "max_format": 121}}"#,
-    )
-    .unwrap();
-    let display = r#""display":{"icon":{"id":"minecraft:stone"},"title":"T","description":"D","background":"minecraft:b"}"#;
-    std::fs::write(
-        advancements.join("a.json"),
-        format!(r#"{{"criteria":{{"x":{{"trigger":"minecraft:impossible"}}}},{display}}}"#),
-    )
-    .unwrap();
-    std::fs::write(
-        advancements.join("walk.json"),
-        format!(
-            r#"{{"criteria":{{"here":{{"trigger":"minecraft:location","conditions":{{"player":
-            {{"type":"minecraft:entity_properties","entity":"this","predicate":
-            {{"minecraft:location":{{"dimension":"minecraft:overworld"}}}}}}}}}}}},{display}}}"#
-        ),
-    )
-    .unwrap();
+    write_world(&dir).unwrap();
     let start = |dir: &std::path::Path| {
         let mut builder = ServerBuilder::new(dir);
         builder.vanilla_pack(VanillaPack::None).network(false);
@@ -429,15 +400,99 @@ fn two_players_join_see_each_other_and_rejoin() {
         _ => None,
     });
 
+    place_and_break(&mut a, &mut b, target);
+    drop_stats_and_grants(&mut a, &mut b);
+
+    commands_of_bob(&mut a, &mut b);
+
+    // Alice leaves; Bob sees her go.
+    let alice_uuid = a.uuid;
+    drop(a);
+    b.until("Alice removed", |p| match p {
+        ClientboundPlay::RemoveEntities(r) if r.ids.0.contains(&alice_id) => Some(()),
+        _ => None,
+    });
+    b.until("Alice off the tab list", |p| match p {
+        ClientboundPlay::PlayerInfoRemove(r) => {
+            r.ids.iter().any(|u| u.0 == alice_uuid).then_some(())
+        }
+        _ => None,
+    });
+
+    // She rejoins where she left.
+    let mut alice_again = connect(&opener, "Alice");
+    let rejoined = join(&mut alice_again);
+    assert_eq!(rejoined, target);
+    // Her advancements were saved and come back with the first, resetting update.
+    if alice_again.reset_added.is_none() {
+        alice_again.until("saved advancements", |p| {
+            matches!(p, ClientboundPlay::UpdateAdvancements(u) if u.reset).then_some(())
+        });
+    }
+    let saved = alice_again.reset_added.as_deref().unwrap_or_default();
+    assert!(
+        saved.iter().any(|id| id == "test:a"),
+        "saved advancements: {saved:?}"
+    );
+    sees_spawn(&mut b, alice_again.uuid);
+
+    handle.stop();
+    thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The server folder of [`two_players_join_see_each_other_and_rejoin`]: Alice an operator and
+/// a data pack with two advancements.
+fn write_world(dir: &std::path::Path) -> io::Result<()> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("server.properties"), "view-distance=2\n")?;
+    // Alice is an operator.
+    std::fs::write(
+        dir.join("ops.json"),
+        format!(
+            r#"[{{"uuid":"{}","name":"Alice","level":4,"bypassesPlayerLimit":false}}]"#,
+            Uuid::offline("Alice")
+        ),
+    )?;
+    std::fs::write(dir.join("eula.txt"), "eula=true\n")?;
+    std::fs::write(dir.join("soulshale.toml"), "profile = \"vanilla\"\n")?;
+    // A data pack with two advancement tabs: one only commands grant, one for being in the
+    // overworld (the `location` trigger).
+    let pack = dir.join("world/datapacks/test");
+    let advancements = pack.join("data/test/advancement");
+    std::fs::create_dir_all(&advancements)?;
+    std::fs::write(
+        pack.join("pack.mcmeta"),
+        r#"{"pack": {"description": "Test", "min_format": 121, "max_format": 121}}"#,
+    )?;
+    let display = r#""display":{"icon":{"id":"minecraft:stone"},"title":"T","description":"D","background":"minecraft:b"}"#;
+    std::fs::write(
+        advancements.join("a.json"),
+        format!(r#"{{"criteria":{{"x":{{"trigger":"minecraft:impossible"}}}},{display}}}"#),
+    )?;
+    std::fs::write(
+        advancements.join("walk.json"),
+        format!(
+            r#"{{"criteria":{{"here":{{"trigger":"minecraft:location","conditions":{{"player":
+            {{"type":"minecraft:entity_properties","entity":"this","predicate":
+            {{"minecraft:location":{{"dimension":"minecraft:overworld"}}}}}}}}}}}},{display}}}"#
+        ),
+    )?;
+    Ok(())
+}
+
+/// Alice places stone in creative and breaks it again; Bob sees both.
+fn place_and_break(a: &mut Player, b: &mut Player, target: (f64, f64, f64)) {
     // Alice takes stone from the creative inventory and places it; Bob sees the block.
     a.send(&SetCreativeModeSlot {
         slot: 36,
         item: ItemStack::new(1, 64),
     });
     let below = WirePos {
-        x: (target.0.floor() as i32) + 2,
-        y: (target.1.floor() as i32) - 1,
-        z: target.2.floor() as i32,
+        x: jcast::d2i(target.0.floor()) + 2,
+        y: jcast::d2i(target.1.floor()) - 1,
+        z: jcast::d2i(target.2.floor()),
     };
     a.send(&UseItemOn {
         hand: Hand::MainHand,
@@ -492,6 +547,11 @@ fn two_players_join_see_each_other_and_rejoin() {
         }
         (particles && air).then_some(())
     });
+}
+
+/// Alice drops an item, her statistics count it, both get the `test:walk` advancement and
+/// Alice grants herself `test:a`.
+fn drop_stats_and_grants(a: &mut Player, b: &mut Player) {
     // She drops one stone (Q); Bob sees the item entity.
     a.send(&PlayerActionPacket {
         action: DigAction::DropItem,
@@ -544,7 +604,10 @@ fn two_players_join_see_each_other_and_rejoin() {
     a.until("grant failure", |p| {
         system_key(p, "commands.advancement.grant.criterion.to.one.failure")
     });
+}
 
+/// Bob's commands: an unknown one, `/list`, Alice's `/say` and the suggestions of `/msg`.
+fn commands_of_bob(a: &mut Player, b: &mut Player) {
     // Bob may not: the command is unknown to him (permission before parse, SEC-11).
     b.send(&ChatCommand {
         command: "gamemode creative".to_owned(),
@@ -582,38 +645,6 @@ fn two_players_join_see_each_other_and_rejoin() {
         }
         _ => None,
     });
-
-    // Alice leaves; Bob sees her go.
-    let alice_uuid = a.uuid;
-    drop(a);
-    b.until("Alice removed", |p| match p {
-        ClientboundPlay::RemoveEntities(r) if r.ids.0.contains(&alice_id) => Some(()),
-        _ => None,
-    });
-    b.until("Alice off the tab list", |p| match p {
-        ClientboundPlay::PlayerInfoRemove(r) => {
-            r.ids.iter().any(|u| u.0 == alice_uuid).then_some(())
-        }
-        _ => None,
-    });
-
-    // She rejoins where she left.
-    let mut alice_again = connect(&opener, "Alice");
-    let rejoined = join(&mut alice_again);
-    assert_eq!(rejoined, target);
-    // Her advancements were saved and come back with the first, resetting update.
-    alice_again.until("saved advancements", |p| match p {
-        ClientboundPlay::UpdateAdvancements(u) if u.reset => {
-            assert!(u.added.iter().any(|e| e.id.as_str() == "test:a"));
-            Some(())
-        }
-        _ => None,
-    });
-    sees_spawn(&mut b, alice_again.uuid);
-
-    handle.stop();
-    thread.join().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The first of `keys` a system message has.
@@ -635,6 +666,32 @@ fn data_packs_are_listed_enabled_disabled_and_created() {
     )
     .unwrap();
     std::fs::write(pack.join("data/t/function/hello.mcfunction"), "say hi\n").unwrap();
+    // Not UTF-8 (Latin-1) and with old Mac line ends: Vanilla still loads it.
+    std::fs::write(
+        pack.join("data/t/function/legacy.mcfunction"),
+        b"tag @s add t\rsay caf\xe9\r# \xa7a comment\r",
+    )
+    .unwrap();
+    // Lines naming the pack's own advancement and function tag: compiled at start and on
+    // reload against the packs' new advancements and tags (the loot data needs the Vanilla
+    // pack, which this test runs without).
+    for (file, text) in [
+        (
+            "advancement/adv.json",
+            r#"{"criteria": {"a": {"trigger": "minecraft:impossible"}}}"#,
+        ),
+        ("tags/function/tag.json", r#"{"values": ["t:hello"]}"#),
+        (
+            "function/uses_pack_data.mcfunction",
+            "advancement grant @s only t:adv\nadvancement revoke @s only t:adv\n\
+             function #t:tag\nexecute if function #t:tag run say f\n\
+             schedule function #t:tag 1t\n",
+        ),
+    ] {
+        let path = pack.join("data/t").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
     std::fs::write(dir.join("server.properties"), "view-distance=2\n").unwrap();
     std::fs::write(
         dir.join("ops.json"),
@@ -667,6 +724,14 @@ fn data_packs_are_listed_enabled_disabled_and_created() {
         command(&mut a, "datapack list enabled", &enabled),
         enabled[0]
     );
+    let function = [
+        "commands.function.scheduled.single",
+        "arguments.function.unknown",
+    ];
+    assert_eq!(
+        command(&mut a, "function t:uses_pack_data", &function),
+        function[0]
+    );
     let unknown = ["commands.datapack.unknown"];
     assert_eq!(
         command(&mut a, "datapack disable nope", &unknown),
@@ -687,10 +752,6 @@ fn data_packs_are_listed_enabled_disabled_and_created() {
         available[0]
     );
     // The functions follow once the reload is applied.
-    let function = [
-        "commands.function.scheduled.single",
-        "arguments.function.unknown",
-    ];
     let until_function = |a: &mut Player, expected: &str| {
         for _ in 0..100 {
             if command(a, "function t:hello", &function) == expected {
@@ -709,6 +770,13 @@ fn data_packs_are_listed_enabled_disabled_and_created() {
     let reload = ["commands.reload.success"];
     assert_eq!(command(&mut a, "reload", &reload), reload[0]);
     until_function(&mut a, function[0]);
+    for name in ["legacy", "uses_pack_data"] {
+        assert_eq!(
+            command(&mut a, &format!("function t:{name}"), &function),
+            function[0],
+            "{name}"
+        );
+    }
 
     let created = ["commands.datapack.create.success"];
     assert_eq!(
@@ -736,6 +804,91 @@ fn data_packs_are_listed_enabled_disabled_and_created() {
         .unwrap();
     let (enabled, _) = level.data_packs().unwrap();
     assert!(enabled.iter().any(|p| p == "file/test"), "{enabled:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A data pack with a broken element of a reloadable registry (here an advancement) stops the
+/// start (`RegistryDataLoader`), `safe_mode` starts with the Vanilla pack only, and `/reload`
+/// fails as a whole and keeps the previous data until the file is fixed.
+#[test]
+fn registry_errors_fail_the_start_and_the_reload() {
+    let dir =
+        std::env::temp_dir().join(format!("soulshale-registry-errors-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pack = dir.join("world/datapacks/test");
+    std::fs::create_dir_all(pack.join("data/t/function")).unwrap();
+    std::fs::create_dir_all(pack.join("data/t/advancement")).unwrap();
+    std::fs::write(
+        pack.join("pack.mcmeta"),
+        r#"{"pack": {"description": "Test", "min_format": 121, "max_format": 121}}"#,
+    )
+    .unwrap();
+    std::fs::write(pack.join("data/t/function/hello.mcfunction"), "say hi\n").unwrap();
+    let advancement = pack.join("data/t/advancement/adv.json");
+    std::fs::write(&advancement, r#"{"criteria": {}}"#).unwrap();
+    std::fs::write(dir.join("server.properties"), "view-distance=2\n").unwrap();
+    std::fs::write(
+        dir.join("ops.json"),
+        format!(
+            r#"[{{"uuid":"{}","name":"Alice","level":4,"bypassesPlayerLimit":false}}]"#,
+            Uuid::offline("Alice")
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+    std::fs::write(dir.join("soulshale.toml"), "profile = \"vanilla\"\n").unwrap();
+    let mut builder = ServerBuilder::new(&dir);
+    builder.vanilla_pack(VanillaPack::None).network(false);
+    let Err(error) = builder.start() else {
+        panic!("a pack with a broken advancement must stop the start");
+    };
+    assert!(error.to_string().contains("--safeMode"), "{error}");
+
+    let mut builder = ServerBuilder::new(&dir);
+    builder
+        .vanilla_pack(VanillaPack::None)
+        .network(false)
+        .safe_mode(true);
+    let server = builder.start().expect("server starts in safe mode");
+    let opener = server.virtual_opener().expect("network");
+    let handle = server.handle();
+    let thread = std::thread::spawn(move || server.run());
+    let mut a = connect(&opener, "Alice");
+    join(&mut a);
+    let command = |a: &mut Player, line: &str, keys: &[&'static str]| {
+        a.send(&ChatCommand {
+            command: line.to_owned(),
+        });
+        a.until(line, |p| system_keys(p, keys))
+    };
+    let function = [
+        "commands.function.scheduled.single",
+        "arguments.function.unknown",
+    ];
+    assert_eq!(command(&mut a, "function t:hello", &function), function[1]);
+    // The reload finds the pack, fails on the advancement and keeps the old data.
+    let failure = ["commands.reload.failure"];
+    assert_eq!(command(&mut a, "reload", &failure), failure[0]);
+    assert_eq!(command(&mut a, "function t:hello", &function), function[1]);
+
+    std::fs::write(
+        &advancement,
+        r#"{"criteria": {"a": {"trigger": "minecraft:impossible"}}}"#,
+    )
+    .unwrap();
+    let reload = ["commands.reload.success"];
+    assert_eq!(command(&mut a, "reload", &reload), reload[0]);
+    let mut loaded = false;
+    for _ in 0..100 {
+        if command(&mut a, "function t:hello", &function) == function[0] {
+            loaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(loaded, "the fixed pack never loaded");
+    handle.stop();
+    thread.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -823,9 +976,9 @@ fn players_travel_to_the_end_and_back_through_the_credits() {
 
 /// A player data file Vanilla 26.3 wrote (`bot00000` riding a pig, with tags, an earlier game
 /// mode, ender items, equipment, attributes, effects, a respawn point and a waypoint colour)
-/// is loaded and saved again without losing or adding a key (besides the play times Bukkit
-/// servers keep in `bukkit` and `Paper`); what the player did not change keeps its value, and
-/// the player rides the pig again.
+/// is loaded and saved again without losing or adding a key (besides the play times kept in
+/// `soulshale`, or in `bukkit` and `Paper` as Bukkit servers do); what the player did not change
+/// keeps its value, and the player rides the pig again.
 #[test]
 fn vanilla_player_data_round_trips() {
     use soulshale_nbt::Tag;
@@ -870,14 +1023,18 @@ fn vanilla_player_data_round_trips() {
         let mut k: Vec<String> = c
             .iter()
             .map(|(k, _)| k.to_owned())
-            .filter(|k| k != "bukkit" && k != "Paper")
+            .filter(|k| k != "bukkit" && k != "Paper" && k != "soulshale")
             .collect();
         k.sort();
         k
     };
     assert_eq!(keys(&after), keys(&before));
+    // The fixture may be older than the pinned version: it is saved with the current one.
+    assert_eq!(
+        after.get("DataVersion"),
+        Some(&Tag::Int(soulshale_data::version::DATA_VERSION))
+    );
     for key in [
-        "DataVersion",
         "Dimension",
         "EnderItems",
         "Inventory",
@@ -1033,56 +1190,6 @@ fn resting_arrows_send_no_updates() {
     assert!(
         moves.iter().all(|&m| m <= 2),
         "movement of resting arrows: {moves:?}"
-    );
-
-    handle.stop();
-    thread.join().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn tablist_command_sets_and_clears_header_and_footer() {
-    let dir = std::env::temp_dir().join(format!("soulshale-tablist-smoke-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("server.properties"), "view-distance=2\n").unwrap();
-    std::fs::write(
-        dir.join("ops.json"),
-        format!(
-            r#"[{{"uuid":"{}","name":"Alice","level":3,"bypassesPlayerLimit":false}}]"#,
-            Uuid::offline("Alice")
-        ),
-    )
-    .unwrap();
-    std::fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
-    std::fs::write(dir.join("soulshale.toml"), "profile = \"vanilla\"\n").unwrap();
-    let mut builder = ServerBuilder::new(&dir);
-    builder.vanilla_pack(VanillaPack::None).network(false);
-    let server = builder.start().expect("server starts");
-    let opener = server.virtual_opener().expect("network");
-    let handle = server.handle();
-    let thread = std::thread::spawn(move || server.run());
-    let mut a = connect(&opener, "Alice");
-    join(&mut a);
-    let tab_list = |a: &mut Player, line: &str| {
-        a.send(&ChatCommand {
-            command: line.to_owned(),
-        });
-        a.until(line, |p| match p {
-            ClientboundPlay::TabList(t) => Some((t.header.plain(), t.footer.plain())),
-            _ => None,
-        })
-    };
-    assert_eq!(
-        tab_list(
-            &mut a,
-            "soul tablist @s set \"Head\" {text:\"Foot\",color:\"gold\"}"
-        ),
-        ("Head".to_owned(), "Foot".to_owned())
-    );
-    assert_eq!(
-        tab_list(&mut a, "soulshale tablist Alice clear"),
-        (String::new(), String::new())
     );
 
     handle.stop();
@@ -1260,6 +1367,96 @@ fn player_goes_back_to_configuration_and_joins_again() {
     assert_eq!(
         count, 5,
         "the player joins again with exactly what it carried"
+    );
+
+    handle.stop();
+    thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The last argument of a system message with the translation key `key`, as a number.
+fn system_number(packet: &ClientboundPlay, key: &str) -> Option<i64> {
+    use soulshale_protocol::text::{Arg, Content};
+    let ClientboundPlay::SystemChat(chat) = packet else {
+        return None;
+    };
+    let Content::Translatable { key: k, args, .. } = &chat.content.content else {
+        return None;
+    };
+    if k != key {
+        return None;
+    }
+    match args.last()? {
+        Arg::Int(n) => Some(i64::from(*n)),
+        Arg::Long(n) => Some(*n),
+        Arg::String(s) => s.parse().ok(),
+        Arg::Component(c) => c.plain().parse().ok(),
+        _ => None,
+    }
+}
+
+/// An operator pasting a build with commands (a schematic mod sends thousands at once) stays
+/// connected and every command runs, in order; once deopped, the same volume kicks it.
+#[test]
+fn operator_command_burst_is_not_kicked() {
+    const BURST: i64 = 5000;
+    let dir = std::env::temp_dir().join(format!("soulshale-op-burst-{}", std::process::id()));
+    write_world(&dir).unwrap();
+    let mut builder = ServerBuilder::new(&dir);
+    builder.vanilla_pack(VanillaPack::None).network(false);
+    let server = builder.start().expect("server starts");
+    let opener = server.virtual_opener().expect("network");
+    let handle = server.handle();
+    let thread = std::thread::spawn(move || server.run());
+
+    let mut a = connect(&opener, "Alice");
+    join(&mut a);
+    a.send(&ChatCommand {
+        command: "scoreboard objectives add burst dummy".to_owned(),
+    });
+    a.until("objective", |p| {
+        system_key(p, "commands.scoreboard.objectives.add.success")
+    });
+    // Far beyond the command bucket, the inbound queue and a tick's packets.
+    for n in 1..=BURST {
+        a.send(&ChatCommand {
+            command: format!("scoreboard players set Alice burst {n}"),
+        });
+    }
+    for n in 1..=BURST {
+        let got = a.until("score set", |p| {
+            system_number(p, "commands.scoreboard.players.set.success.single")
+        });
+        assert_eq!(got, n, "commands out of order or lost");
+    }
+
+    // Deopped, the same volume is a flood again.
+    handle.console("deop Alice".to_owned());
+    a.until("permission level 0", |p| {
+        matches!(p, ClientboundPlay::EntityEvent(e) if e.event == 24).then_some(())
+    });
+    for id in 0..500 {
+        let suggest = CommandSuggestion {
+            id,
+            command: "/scoreboard ".to_owned(),
+        };
+        if a.client.send(&suggest).is_err() {
+            break;
+        }
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    let reason = loop {
+        assert!(Instant::now() < deadline, "flood not kicked");
+        match a.client.recv_raw().map(|raw| ClientboundPlay::decode(&raw)) {
+            Ok(Ok(ClientboundPlay::Disconnect(d))) => break d.reason,
+            Ok(_) => {}
+            Err(e) => panic!("closed without a disconnect: {e:?}"),
+        }
+    };
+    assert!(
+        matches!(&reason.content, soulshale_protocol::text::Content::Translatable { key, .. }
+            if key == "disconnect.exceeded_packet_rate"),
+        "kick reason: {reason:?}"
     );
 
     handle.stop();

@@ -23,7 +23,7 @@ const _: () = {
     shareable::<Chunks>();
 };
 
-impl ChunkView<'_> {
+impl<'a> ChunkView<'a> {
     /// [`Chunks::change_epoch`] of the chunks this views.
     #[inline]
     pub fn change_epoch(&self) -> u64 {
@@ -51,7 +51,20 @@ impl ChunkView<'_> {
     pub fn section_summary(&self, chunk: ChunkPos, section_y: i32) -> Option<SectionSummary> {
         self.holders
             .full_section(chunk, section_y)
-            .map(|section| section.summary())
+            .map(soulshale_chunk::Section::summary)
+    }
+
+    /// The block container of section `section_y` of the full chunk at `chunk`, `None` outside
+    /// full chunks and the build height. Equal containers hold equal blocks.
+    #[inline]
+    pub fn section_blocks(
+        &self,
+        chunk: ChunkPos,
+        section_y: i32,
+    ) -> Option<&'a soulshale_chunk::PalettedContainer<soulshale_chunk::BlockStates>> {
+        self.holders
+            .full_section(chunk, section_y)
+            .map(soulshale_chunk::Section::blocks)
     }
 
     /// Whether a block of section `section_y` of the full chunk at `chunk` may match `test`
@@ -80,7 +93,7 @@ impl ChunkView<'_> {
     /// Whether the chunk is loaded as a full chunk.
     #[inline]
     pub fn is_full(&self, pos: ChunkPos) -> bool {
-        self.holders.get(&pos).is_some_and(Holder::is_full)
+        self.holders.contains_key(&pos)
     }
 }
 
@@ -115,7 +128,10 @@ pub(super) fn full_blocks_in<const TRACK: bool>(
                 }
             };
             for y in min.y..=max.y {
-                f(chunk.and_then(|c| c.chunk.block((x & 15) as u32, y, (z & 15) as u32)));
+                f(chunk.and_then(|c| {
+                    c.chunk
+                        .block((x & 15).cast_unsigned(), y, (z & 15).cast_unsigned())
+                }));
             }
         }
     }

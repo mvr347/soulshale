@@ -21,6 +21,7 @@ Paper and Spigot plugins run too: see [Paper and Spigot plugins](#paper-and-spig
 | [Providers and services](plugins-providers.md) | Chunk generators, populators, the permission provider, services between plugins. |
 | [C plugins](plugins-c.md) | Writing a plugin in C (or any language with a C interface). |
 | [Coming from Paper](plugins-paper.md) | Paper's API and its counterparts here. |
+| [Build a host](plugins-host.md) | Running Soulshale plugins (and the Open Bukkit Layer) on another server: the host crate and its snapshot, the contract, tiers, the events to fire first, a JVM in your process, the conformance kit. |
 
 Examples, each about one topic, are in [`examples/`](../examples): `hello` (the smallest
 plugin), `commands`, `protect`, `shop-menu`, `world-edit`, `npc`, `generator`, `packets`,
@@ -41,7 +42,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # The SDK of the server version you build for (a release tag, or a path to a checkout).
-soulshale-plugin = { git = "https://github.com/hthoene/soulshale", tag = "v0.1.0-beta.25+mc26.3" }
+soulshale-plugin = { git = "https://github.com/hthoene/soulshale", tag = "v0.1.0-beta.34+mc26.4" }
 ```
 
 `src/lib.rs`:
@@ -84,7 +85,7 @@ startup (`plugins.enabled`). The API reference is the crate documentation:
 
 ## Packages and `plugin.toml`
 
-A package is a folder or a zip file with the extension `.vlp`, holding `plugin.toml` and the
+A package is a folder or a zip file with the extension `.soul`, holding `plugin.toml` and the
 library in `native/<target-triple>/` (one per platform, e.g.
 `native/x86_64-unknown-linux-gnu/libmy_plugin.so`). A folder may also hold the library next to
 `plugin.toml`, which suits development builds. Libraries for another platform are refused.
@@ -100,7 +101,16 @@ library in `native/<target-triple>/` (one per platform, e.g.
 | `threading` | no | `serialized` (default): never called on two threads at once. `concurrent`: the plugin is thread-safe and is called from several owners at once ([Concepts](plugins-concepts.md#threading)). |
 | `uses` | no | What the plugin uses (`files`, `network`, `admin`): shown to the admin, not enforced. |
 | `provides` | no | Slots the plugin may fill, e.g. `chunk-generator`. |
+| `sleep-safe` | no | `true`: the plugin keeps nothing running while nobody is online, so the server may sleep with it loaded (`performance.sleep`; the sleep stops it, the wake starts it again, its timers do not run meanwhile). Work in progress that a sleep would interrupt (a running job) holds the server awake with `soulshale_plugin::keep_awake(true)` until `keep_awake(false)` (`soulshale.lifecycle` 1.1). Default `false`: loaded, it keeps the server awake unless `performance.sleep.with-plugins` is set; plugins the Paper/Spigot layer hosts always do (their schedulers expect ticks). |
 | `description`, `authors`, `website` | no | Shown by `/version <plugin>` (`authors` is a list of names). |
+
+### Plugin data packs
+
+A package with `pack.mcmeta` at its root is a data pack too: its `data/` folder (functions,
+loot tables, recipes, advancements, structures, tags, ...) loads as the data pack
+`plugin/<id>` while the plugin is loaded. Like a new pack of the world's `datapacks` folder it
+is enabled at its first start and can be turned off with `/datapack disable "plugin/<id>"`;
+`/datapack list` shows it. Removing the plugin removes the pack at the next start.
 
 ## Development and operation
 
@@ -125,30 +135,30 @@ library in `native/<target-triple>/` (one per platform, e.g.
 ## Paper and Spigot plugins
 
 Bukkit, Spigot and Paper plugins (`plugins/*.jar` with a `plugin.yml` or `paper-plugin.yml`) run
-on the Bukkit layer [soulshale-bukkit](https://github.com/hthoene/soulshale-bukkit): an ordinary
-native plugin (`plugins/bukkit/`) that hosts a Java virtual machine. Put the jars into
+on the [Open Bukkit Layer](https://github.com/hthoene/open-bukkit-layer): an ordinary
+native plugin (`plugins/openbukkit/`) that hosts a Java virtual machine. Put the jars into
 `plugins/` and start the server:
 
 1. At startup the server finds the jars. If the layer is not installed it takes the layer
-   release pinned for this Soulshale version (`crates/soulshale-server/bukkit-layer.txt`):
-   `plugins/soulshale-bukkit-<version>-<target>.tar.gz` if it lies there, else a download from
+   release pinned for this Soulshale version (`crates/soulshale-plugin-bridge/openbukkit.txt`):
+   `plugins/openbukkit-<version>-<target>.tar.gz` if it lies there, else a download from
    the layer's GitHub releases into `plugins/.cache/`. The archive must match the pinned
-   SHA-256; it is unpacked into `plugins/bukkit/` (the layer's `config.toml` and downloaded
+   SHA-256; it is unpacked into `plugins/openbukkit/` (the layer's `config.toml` and downloaded
    libraries stay). Layer releases are built for Linux (x86_64, aarch64), Windows (x86_64) and
    macOS (aarch64, x86_64).
 2. If the layer would find no runtime of the Java release it needs or newer (`jvm.java-home` in
-   `plugins/bukkit/config.toml`, `plugins/bukkit/runtime/`, `JAVA_HOME`, `java` on the `PATH`),
+   `plugins/openbukkit/config.toml`, `plugins/openbukkit/runtime/`, `JAVA_HOME`, `java` on the `PATH`),
    Eclipse Temurin (JRE) of the newest Java release (Java 27; Java 26 on macOS x86_64, for which
    there is no newer build) for the machine is downloaded from Adoptium into
-   `plugins/bukkit/runtime/` (`.zip` on Windows, `.tar.gz` elsewhere), so plugins built for a
-   newer Java than the layer's run. A runtime in `plugins/bukkit/runtime/` that is older than
+   `plugins/openbukkit/runtime/` (`.zip` on Windows, `.tar.gz` elsewhere), so plugins built for a
+   newer Java than the layer's run. A runtime in `plugins/openbukkit/runtime/` that is older than
    that is replaced the same way at startup (unless `jvm.java-home` is set); a Java of your own
    (`JAVA_HOME`, `java` on the `PATH`, `jvm.java-home`) at least as new as the layer's Java
    release is used as it is. The layer names that release once, as `java` in its `plugin.toml`;
-   the pin of the layer (`crates/soulshale-server/bukkit-layer.txt`, line `java`) carries it, and
+   the pin of the layer (`crates/soulshale-plugin-bridge/openbukkit.txt`, line `java`) carries it, and
    the server jar reads it from there too.
    The release and its SHA-256 per platform are pinned for this Soulshale version
-   (`crates/soulshale-server/java-runtime.txt`, written by `scripts/java-runtime-pin.py`); an
+   (`crates/soulshale-plugin-bridge/java-runtime.txt`, written by `scripts/java-runtime-pin.py`); an
    archive with another hash is not unpacked. The downloads run one after another and the unpacking beside them: the runtime
    unpacks while the layer downloads, and Minecraft's data downloads while the plugins load.
    The log shows each download's size and, for long ones, its progress every few seconds.
@@ -156,26 +166,32 @@ native plugin (`plugins/bukkit/`) that hosts a Java virtual machine. Put the jar
 
 An installed layer that is older than the release pinned for this Soulshale version is
 replaced by that release at startup, the same way (archive checked by SHA-256; the Java runtime
-in `plugins/bukkit/runtime/`, the layer's `config.toml`, downloaded libraries and the plugins'
-own data stay). The log says from which version to which. `plugins.bukkit.auto-update = false`
+in `plugins/openbukkit/runtime/`, the layer's `config.toml`, downloaded libraries and the plugins'
+own data stay). The log says from which version to which. `plugins.openbukkit.auto-update = false`
 keeps the installed layer as it is (a layer you built or chose yourself); a newer or
 self-built version (not `<number>.<number>.<number>`) is never replaced.
 
-`plugins.bukkit.auto-setup = false` turns the downloads off (offline or air-gapped servers): the
+`plugins.openbukkit.auto-setup = false` turns the downloads off (offline or air-gapped servers): the
 log then names the archive with its SHA-256 and the folder for the runtime. Without Bukkit jars
 none of this runs.
 
 A single Bukkit jar in `plugins/` is enough to install and start the layer and with it a Java
 virtual machine that runs the jar with the server's rights. To allow only known jars, list their
-SHA-256 hashes in `plugins.bukkit.pins` (`"WorldEdit.jar=<sha256>,<sha256>"`; the name is only a
+SHA-256 hashes in `plugins.openbukkit.pins` (`"WorldEdit.jar=<sha256>,<sha256>"`; the name is only a
 label). The layer then starts only when every Bukkit jar in `plugins/` has a listed hash; the log
 names each other jar with its hash. The check runs at startup.
 
-The static Linux builds (release archives, Docker image) cannot load libraries. They ship
-`soulshale-gnu`, the same commit linked against glibc 2.28, and start it in their place when
-`plugins/` holds packages or Bukkit jars (`plugins.runtime`: `auto`, `gnu` or `static`). Both
-must come from the same build (checked with `soulshale version`); if `soulshale-gnu` is missing
-or another build, the server starts without plugins and says why.
+The static Linux builds (release archives, the release's single Linux program, Docker image)
+cannot load libraries. They start `soulshale-gnu`, the same commit linked against glibc 2.28, in
+their place when `plugins/` holds packages or Bukkit jars (`plugins.runtime`: `auto`, `gnu` or
+`static`). The archives and the image ship it next to `soulshale`. The single program
+(`soulshale-<version>-mc<mc>-linux-<arch>`) downloads it on the first start with plugins: the file
+`soulshale-<version>-mc<mc>-linux-<arch>-gnu` of exactly its own release, checked against the
+release's `SHA256SUMS`, saved next to it as `soulshale-gnu`. Both must come from the same build
+(checked with `soulshale version`); another build there is replaced the same way. If that is not
+possible (no internet access, a build of your own), the server does not start and the error names
+the file to download and where to put it; it never runs on without the plugins. Only
+`plugins.runtime = "static"` starts without them.
 
 ### Voice chat plugins
 
@@ -185,7 +201,8 @@ reachable from their clients: open it in the firewall and, in Docker, publish it
 example `-p 24454:24454/udp`).
 
 - Simple Voice Chat: UDP port `24454` by default (`port` in
-  `plugins/voicechat/voicechat-server.properties`).
+  `plugins/voicechat/voicechat-server.properties`). Soulshale's own native plugin for the same
+  mod is the [voice chat plugin](voice.md); use one of them, not both.
 - Plasmo Voice: by default the UDP port with the same number as the server's port.
 
 ### Reloading Paper and Spigot plugins

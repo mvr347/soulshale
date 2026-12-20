@@ -1,9 +1,11 @@
 //! Fluid state, currents and flying travel of living mobs.
 
+use crate::actions::{Game, VehicleActions};
+
 use super::super::physics::Blocks;
 use super::super::{Tick, kinds};
 use super::{move_relative, move_self, post_game_event};
-use crate::survival::blocks::fluid_contact;
+use crate::survival::blocks::fluid_contact_in;
 use soulshale_base::math::floor;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
@@ -20,41 +22,38 @@ pub(super) fn update_fluids(t: &mut Tick<'_, '_>) {
     let pushed = super::super::fam::pushed_by_fluid(t.mob_ref())
         && !(t.mob_ref().kind == super::super::Kind::Drowned
             && t.core().flags().contains(EntityFlags::SWIMMING));
-    let (contact, currents) = if pushed {
-        fluid_currents(t.level, t.env.facts, t.aabb(), eye)
-    } else {
-        (
-            fluid_contact(t.env.blocks, t.env.facts, t.aabb(), eye),
+    let aabb = t.aabb();
+    let (contact, currents) = match Game::fluid_interaction_box(t.ents, t.id, aabb) {
+        // A boat keeps all fluids off it.
+        None => Default::default(),
+        Some(b) if pushed => fluid_currents_in(t.level, t.env.facts, aabb.min_y, b, eye),
+        Some(b) => (
+            fluid_contact_in(t.env.blocks, t.env.facts, aabb.min_y, b, eye),
             Currents::default(),
-        )
+        ),
     };
     let first_tick = t.mob_ref().tick_count <= 1;
     let m = t.mob();
     let was_in_water = m.fluids.in_water();
+    let was_tracked = m.fluids.tracked();
     m.fluids = contact;
     if let Some(r) = &mut m.move_ctl.rabbit {
         r.in_water = contact.in_water();
     }
-    if contact.in_water() {
-        // `updateFluidInteraction`: water ends the fall (the fire goes out inside the
-        // blocks after the move, `EXTINGUISH`).
-        m.fall_distance = 0.0;
-        if !was_in_water && !first_tick {
-            water_splash_effect(t);
-        }
+    // 26.4 `updateFluidInteraction` no longer ends the fall: the fluid's fall distance
+    // multiplier does (`applyEffectsFromBlocks`).
+    if contact.in_water() && !was_in_water && !first_tick {
+        water_splash_effect(t);
     }
     if pushed {
-        if contact.in_water() {
-            apply_current(t, currents.water, 0.014);
-        }
-        if contact.in_lava() {
-            let scale = if t.level.settings.fast_lava {
-                0.007
-            } else {
-                0.002_333_333_333_333_333_5
-            };
-            apply_current(t, currents.lava, scale);
-        }
+        let scale = if t.level.settings.fast_lava {
+            0.007
+        } else {
+            0.002_333_333_333_333_333_5
+        };
+        let fluids = (contact.in_water(), contact.in_lava());
+        let v = currents.apply(t.velocity(), fluids, was_tracked, scale);
+        t.set_velocity(v);
     }
 }
 
@@ -100,7 +99,7 @@ fn water_splash_effect(t: &mut Tick<'_, '_>) {
     };
     kinds::play_sound(t, sound, speed, pitch);
     let pos = t.pos();
-    post_game_event(t, crate::level::game_event::events().splash, pos, None);
+    post_game_event(t, crate::game_events::events().splash, pos, None);
 }
 
 /// `Monster` (and hoglins) with the hostile swim and splash sounds.
@@ -112,24 +111,13 @@ pub(super) fn hostile_swimmer(kind: super::super::Kind) -> bool {
     ) && kind.is_monster()
 }
 
-/// The summed flows of the water and lava an entity touches
-/// (`EntityFluidInteraction.CurrentAccumulator`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Currents {
-    pub water: Current,
-    pub lava: Current,
-}
+pub use crate::state::motion::Currents;
 
-/// One fluid's accumulated current.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Current {
-    pub sum: Vec3,
-    pub count: u32,
-}
+pub use crate::state::motion::Current;
 
 /// `FluidState.getHeight`: full under the same fluid, else its own height.
-fn fluid_height(
-    level: &crate::level::Level,
+pub(crate) fn fluid_height(
+    level: &crate::state::Level,
     facts: &crate::survival::blocks::BlockFacts,
     pos: BlockPos,
     fluid: soulshale_data::fluid::FluidState,
@@ -143,17 +131,29 @@ fn fluid_height(
 }
 
 /// `EntityFluidInteraction.update` with the currents: the contact like
-/// [`fluid_contact`], and per fluid the flow of every block the box touches (scaled by the
+/// [`crate::survival::blocks::fluid_contact`], and per fluid the flow of every block the box touches (scaled by the
 /// height while it is below 0.4).
 pub fn fluid_currents(
-    level: &crate::level::Level,
+    level: &crate::state::Level,
     facts: &crate::survival::blocks::BlockFacts,
     aabb: Aabb,
     eye: Vec3,
 ) -> (crate::survival::blocks::FluidContact, Currents) {
+    let b = crate::survival::blocks::interaction_box(aabb);
+    fluid_currents_in(level, facts, aabb.min_y, b, eye)
+}
+
+/// [`fluid_currents`] in the fluid interaction box `b` of an entity whose bounding box starts
+/// at `min_y`.
+pub fn fluid_currents_in(
+    level: &crate::state::Level,
+    facts: &crate::survival::blocks::BlockFacts,
+    min_y: f64,
+    b: Aabb,
+    eye: Vec3,
+) -> (crate::survival::blocks::FluidContact, Currents) {
     let mut contact = crate::survival::blocks::FluidContact::default();
     let mut currents = Currents::default();
-    let b = aabb.inflate(-0.001, -0.001, -0.001);
     let ceil = |v: f64| soulshale_base::math::ceil(v);
     let (x0, y0, z0) = (floor(b.min_x), floor(b.min_y), floor(b.min_z));
     let (x1, y1, z1) = (ceil(b.max_x) - 1, ceil(b.max_y) - 1, ceil(b.max_z) - 1);
@@ -225,7 +225,7 @@ pub fn fluid_currents(
                     };
                     eye.y <= bottom + f64::from(camera)
                 };
-                let height = top - aabb.min_y;
+                let height = top - min_y;
                 let (running, current) = if water {
                     contact.water_height = contact.water_height.max(height);
                     contact.eye_in_water |= eyes;
@@ -257,6 +257,15 @@ pub fn fluid_flow(
     fluid: soulshale_data::fluid::FluidState,
     water: bool,
 ) -> Vec3 {
+    // `Direction` 3D data values: north 2, south 3, west 4, east 5.
+    const FACES: [(i32, i32, u8); 4] = [
+        (0, -1, 1 << 2),
+        (1, 0, 1 << 5),
+        (0, 1, 1 << 3),
+        (-1, 0, 1 << 4),
+    ];
+    // `Direction.Plane.HORIZONTAL`: north, east, south, west.
+    const HORIZONTAL: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
     let same = |f: soulshale_data::fluid::FluidState| {
         if water {
             facts.is_water(f)
@@ -267,8 +276,6 @@ pub fn fluid_flow(
     // `affectsFlow`: empty or the same fluid.
     let affects = |f: soulshale_data::fluid::FluidState| f.is_empty() || same(f);
     let own = fluid.info().own_height;
-    // `Direction.Plane.HORIZONTAL`: north, east, south, west.
-    const HORIZONTAL: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
     let (mut fx, mut fz) = (0.0_f64, 0.0_f64);
     for (dx, dz) in HORIZONTAL {
         let n = BlockPos::new(pos.x + dx, pos.y, pos.z + dz);
@@ -325,13 +332,6 @@ pub fn fluid_flow(
             }
             state.misc().sturdy_full & face_bit != 0
         };
-        // `Direction` 3D data values: north 2, south 3, west 4, east 5.
-        const FACES: [(i32, i32, u8); 4] = [
-            (0, -1, 1 << 2),
-            (1, 0, 1 << 5),
-            (0, 1, 1 << 3),
-            (-1, 0, 1 << 4),
-        ];
         for (dx, dz, bit) in FACES {
             let p = BlockPos::new(pos.x + dx, pos.y, pos.z + dz);
             let up = BlockPos::new(p.x, p.y + 1, p.z);
@@ -358,46 +358,70 @@ fn blocks_fluid_flow(state: BlockState) -> bool {
     state.has(soulshale_data::block::flags::SOLID)
 }
 
-/// `CurrentAccumulator.applyTo(entity, scale)` for a mob.
-fn apply_current(t: &mut Tick<'_, '_>, current: Current, scale: f64) {
-    if let Some(pushed) = current.push(t.velocity(), scale) {
-        t.set_velocity(pushed);
-    }
-}
-
 impl Current {
-    /// `CurrentAccumulator.applyTo(entity, scale)` for an entity that is no player: the
-    /// movement `old` plus the normalized summed flow, at least 0.0045 long when the entity
-    /// barely moves. `None` without a current.
-    pub fn push(self, old: Vec3, scale: f64) -> Option<Vec3> {
+    /// `CurrentAccumulator.getImpulse(entity, scale)` for an entity that is no player: the
+    /// normalized summed flow times `scale`, zero without a current.
+    pub fn impulse(self, scale: f64) -> Vec3 {
         if self.count == 0 || self.sum.length_sqr() < f64::from(1.0e-5_f32) {
-            return None;
+            return Vec3::ZERO;
         }
-        let mut impulse = self.sum.normalize() * scale;
-        if old.x.abs() < 0.003
-            && old.z.abs() < 0.003
-            && impulse.length() < 0.004_500_000_000_000_000_5
-        {
-            impulse = impulse.normalize() * 0.004_500_000_000_000_000_5;
-        }
-        Some(old + impulse)
+        self.sum.normalize() * scale
     }
 }
 
-/// `LivingEntity.travelFlying(input, waterSpeed, lavaSpeed, airSpeed)`: flying mobs without
-/// gravity (ghasts, phantoms, allays, happy ghasts).
-pub fn travel_flying(
-    t: &mut Tick<'_, '_>,
-    input: Vec3,
-    water_speed: f32,
-    lava_speed: f32,
-    air_speed: f32,
-) {
+impl Currents {
+    /// `EntityFluidInteraction.applyCurrentsTo` (26.4) for an entity that is no player and
+    /// touches water (`in_water`) or lava (`in_lava`): the impulses of both fluids summed
+    /// (lava with `lava_scale`) and added to `old` by [`apply_fluid_impulse`]. `old` unchanged
+    /// without a fluid tracker: it touches neither and `was_tracked` (the last update kept no
+    /// tracker, [`crate::survival::blocks::FluidContact::tracked`]) is false.
+    pub fn apply(
+        self,
+        old: Vec3,
+        (in_water, in_lava): (bool, bool),
+        was_tracked: bool,
+        lava_scale: f64,
+    ) -> Vec3 {
+        if !in_water && !in_lava && !was_tracked {
+            return old;
+        }
+        let mut impulse = Vec3::ZERO;
+        if in_water {
+            impulse = impulse + self.water.impulse(0.014);
+        }
+        if in_lava {
+            impulse = impulse + self.lava.impulse(lava_scale);
+        }
+        apply_fluid_impulse(old, impulse)
+    }
+}
+
+/// The end of `EntityFluidInteraction.applyCurrentsTo`: an impulse between 1e-5 and 0.0045
+/// long grows to 0.0045 when the entity would barely move sideways with it; then it is added
+/// to the movement `old` (always, so a `-0.0` of the movement becomes `0.0`).
+pub fn apply_fluid_impulse(old: Vec3, mut impulse: Vec3) -> Vec3 {
+    let x = old.x + impulse.x;
+    let z = old.z + impulse.z;
+    let length = impulse.length();
+    if x * x + z * z < 9.0e-6
+        && length > f64::from(1.0e-5_f32)
+        && length < 0.004_500_000_000_000_000_5
+    {
+        impulse = impulse.normalize() * 0.004_500_000_000_000_000_5;
+    }
+    old + impulse
+}
+
+/// `LivingEntity.travelFlying(input, fluidSpeed, airSpeed)`: flying mobs without gravity
+/// (ghasts, phantoms, allays, happy ghasts). In a fluid (`fluidInteraction.getDrag()`: the
+/// least drag of the fluids it touches, lava 0.5 before water 0.8) it moves with
+/// `fluid_speed`, in the air with `air_speed` and 91 % drag.
+pub fn travel_flying(t: &mut Tick<'_, '_>, input: Vec3, fluid_speed: f32, air_speed: f32) {
     let fluids = t.mob_ref().fluids;
-    let (speed, drag) = if fluids.in_water() {
-        (water_speed, f64::from(0.8_f32))
-    } else if fluids.in_lava() {
-        (lava_speed, 0.5)
+    let (speed, drag) = if fluids.in_lava() {
+        (fluid_speed, 0.5)
+    } else if fluids.in_water() {
+        (fluid_speed, f64::from(0.8_f32))
     } else {
         (air_speed, f64::from(0.91_f32))
     };

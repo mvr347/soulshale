@@ -1,11 +1,11 @@
-//! Compaction of one region file ([`ChunkStore::compact`], `/soulshale trim`): removed records
+//! Compaction of one region file ([`ChunkStore::compact`], trims): removed records
 //! leave free space inside a file that neither format gives back to the disk. The file is
 //! taken from the store like an IO thread takes it, its records are copied into a new file
 //! next to it, which is synced, read back and compared, and only then renamed over the old
 //! one. A crash leaves the old or the new file, both complete; ops that arrive meanwhile wait
 //! and run on the new file.
 
-use std::fs;
+use soulshale_platform::fs;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -34,6 +34,9 @@ impl StoreInner {
         region: (i32, i32),
     ) -> io::Result<(u64, u64)> {
         let fk = (stream, region.0, region.1);
+        if let Some(routes) = &self.routes {
+            routes.check(region)?;
+        }
         let shard = self.shard(fk);
         let held = {
             let mut state = lock(&shard.state);
@@ -49,7 +52,14 @@ impl StoreInner {
         };
         let was_open = held.is_some();
         let path = self.path(fk);
-        let result = rewrite(self.format, self.settings.sync, &path, region, held);
+        let result = rewrite(
+            self.format_for(fk),
+            self.settings.sync,
+            &path,
+            region,
+            held,
+            self.routes.is_some(),
+        );
         let mut state = lock(&shard.state);
         #[allow(
             clippy::expect_used,
@@ -106,6 +116,7 @@ fn rewrite(
     path: &Path,
     region: (i32, i32),
     held: Option<OpenFile>,
+    keep_empty: bool,
 ) -> Result<Rewritten, (Option<OpenFile>, io::Error)> {
     let old = match held {
         Some(old) => old,
@@ -123,10 +134,15 @@ fn rewrite(
         Err(e) => return Err((Some(old), e)),
     };
     let tmp = crate::files::with_suffix(path, ".compact.tmp");
-    let _ = fs::remove_file(&tmp);
-    if records.is_empty() {
+    if tmp.try_exists().unwrap_or(true) {
+        return Err((
+            Some(old),
+            io::Error::other(format!("{} already exists", tmp.display())),
+        ));
+    }
+    if records.is_empty() && !keep_empty {
         drop(old);
-        return match fs::remove_file(path).and_then(|()| sync_dir(path)) {
+        return match fs::remove_file(path).and_then(|()| crate::files::sync_parent(path)) {
             Ok(()) => Ok((None, before, 0)),
             Err(e) => Err((OpenFile::open(format, path, false).ok().flatten(), e)),
         };
@@ -137,7 +153,7 @@ fn rewrite(
     }
     // The new file is complete and durable: it replaces the old one.
     drop(old);
-    if let Err(e) = fs::rename(&tmp, path).and_then(|()| sync_dir(path)) {
+    if let Err(e) = fs::rename(&tmp, path).and_then(|()| crate::files::sync_parent(path)) {
         let _ = fs::remove_file(&tmp);
         return Err((OpenFile::open(format, path, false).ok().flatten(), e));
     }
@@ -169,6 +185,11 @@ fn read_all(file: &OpenFile, region: (i32, i32)) -> io::Result<Option<Vec<Stored
         })
         .collect();
     let mut read = Vec::with_capacity(wanted.len());
+    if let OpenFile::Own(file) = file
+        && file.batch_len(wanted.iter().copied()) < wanted.len()
+    {
+        return Ok(None);
+    }
     file.read_many(region, &wanted, &[], &mut read);
     let mut out = Vec::with_capacity(read.len());
     for r in read {
@@ -209,11 +230,12 @@ fn write_copy(format: WorldFormat, tmp: &Path, records: &[Stored]) -> io::Result
     drop(file);
     let check = OpenFile::open(format, tmp, false)?
         .ok_or_else(|| io::Error::other(format!("{} is gone", tmp.display())))?;
-    for (pos, _, bytes) in records {
+    for (pos, meta, bytes) in records {
         let mut read = Vec::with_capacity(1);
         check.read_many(pos.region(), &[region::slot(*pos)], &[], &mut read);
         let same = read
             .pop()
+            .filter(|r| format == WorldFormat::Anvil || r.meta == *meta)
             .and_then(|r| r.record.ok().flatten())
             .is_some_and(|got| got == *bytes);
         if !same {
@@ -223,16 +245,5 @@ fn write_copy(format: WorldFormat, tmp: &Path, records: &[Stored]) -> io::Result
             ));
         }
     }
-    Ok(())
-}
-
-/// Makes a rename or removal in the folder of `path` durable.
-fn sync_dir(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    if let Some(dir) = path.parent() {
-        fs::File::open(dir)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }

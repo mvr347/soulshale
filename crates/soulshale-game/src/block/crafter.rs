@@ -2,35 +2,19 @@
 //! disabled; a redstone pulse crafts one result and ejects it in front.
 
 use soulshale_base::{BlockPos, Direction};
+use soulshale_block::StateExt;
+use soulshale_data::block::property::{CRAFTING, ORIENTATION, TRIGGERED};
+use soulshale_data::block::values::FrontAndTop;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::BlockBehaviour;
 use crate::item::{self, ItemStack};
-use crate::level::{BlockEntity, Level};
 use crate::recipe::CraftingInput;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
-/// The data of a `CrafterBlockEntity`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Crafter {
-    /// The grid.
-    pub items: Box<[ItemStack]>,
-    /// `containerData` slots 0–8: 1 for a disabled slot.
-    pub disabled: [bool; 9],
-    /// `containerData` slot 9.
-    pub triggered: bool,
-    /// `craftingTicksRemaining`.
-    pub crafting_ticks: i32,
-    /// `CustomName`.
-    pub custom_name: Option<soulshale_protocol::text::Component>,
-    /// `LootTable` not rolled yet.
-    pub loot_table: Option<String>,
-    /// `LootTableSeed`.
-    pub loot_seed: i64,
-    /// `lock` (`LockCode`).
-    pub lock: Option<soulshale_nbt::Tag>,
-}
+pub use crate::state::block::crafter::Crafter;
 
 impl Default for Crafter {
     fn default() -> Self {
@@ -209,10 +193,10 @@ fn use_without_item(
         let title = c.custom_name.clone().unwrap_or_else(|| {
             soulshale_protocol::text::Component::translatable("container.crafter", vec![])
         });
-        level.request_menu(crate::menu::container::MenuRequest {
+        level.request_menu(crate::state::menu::container::MenuRequest {
             player: Some(ctx.player),
-            menu: crate::menu::container::MenuKind::Crafter,
-            storage: crate::menu::container::Storage::Block(pos),
+            menu: crate::state::menu::container::kind::MenuKind::Crafter,
+            storage: crate::state::menu::container::Storage::Block(pos),
             title,
             pos,
             block: ids::CRAFTER,
@@ -224,19 +208,13 @@ fn use_without_item(
 /// `CrafterBlock.neighborChanged`.
 fn neighbor_changed(level: &mut Level, state: BlockState, pos: BlockPos, _: BlockId, _: bool) {
     let signal = level.has_neighbor_signal(pos);
-    let triggered = state.flag("triggered");
+    let triggered = state.flag(TRIGGERED);
     if signal && !triggered {
         level.schedule_block_tick(pos, ids::CRAFTER, 4);
-        level.set_block(pos, state.set_flag("triggered", true), 2);
+        level.set_block(pos, state.set(TRIGGERED, true), 2);
         set_triggered(level, pos, true);
     } else if !signal && triggered {
-        level.set_block(
-            pos,
-            state
-                .set_flag("triggered", false)
-                .set_flag("crafting", false),
-            2,
-        );
+        level.set_block(pos, state.set(TRIGGERED, false).set(CRAFTING, false), 2);
         set_triggered(level, pos, false);
     }
 }
@@ -249,36 +227,31 @@ fn set_triggered(level: &mut Level, pos: BlockPos, triggered: bool) {
 
 /// `setPlacedBy`: a crafter placed powered crafts.
 pub fn set_placed_by(level: &mut Level, state: BlockState, pos: BlockPos) {
-    if state.is(ids::CRAFTER) && state.flag("triggered") {
+    if state.is(ids::CRAFTER) && state.flag(TRIGGERED) {
         level.schedule_block_tick(pos, ids::CRAFTER, 4);
     }
 }
 
 /// The block entity ticker (`serverTick`): the crafting state ends after 6 ticks.
+/// The countdown is no slot: it leaves the crafter unchanged for hoppers.
 pub fn server_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
-    let Some(BlockEntity::Crafter(c)) = level.block_entity_mut(pos) else {
+    let Some(BlockEntity::Crafter(c)) = level.block_entities.get_mut_unchanged(pos) else {
         return;
     };
     let remaining = c.crafting_ticks - 1;
     if remaining >= 0 {
         c.crafting_ticks = remaining;
         if remaining == 0 {
-            level.set_block_and_update(pos, state.set_flag("crafting", false));
+            level.set_block_and_update(pos, state.set(CRAFTING, false));
         }
     }
 }
 
 /// The front of the `orientation` property (`FrontAndTop.front()`).
 fn front(state: BlockState) -> Direction {
-    let value = state.value("orientation").unwrap_or("north_up");
-    match value.split('_').next().unwrap_or("north") {
-        "down" => Direction::Down,
-        "up" => Direction::Up,
-        "south" => Direction::South,
-        "west" => Direction::West,
-        "east" => Direction::East,
-        _ => Direction::North,
-    }
+    state
+        .get(ORIENTATION)
+        .map_or(Direction::North, FrontAndTop::front)
 }
 
 /// `tick`: `dispenseFrom`.
@@ -287,7 +260,7 @@ fn tick(level: &mut Level, state: BlockState, pos: BlockPos) {
         return;
     };
     let input = c.craft_input();
-    let Some(data) = crate::player::play::game_data() else {
+    let Some(data) = level.game_data() else {
         return;
     };
     let Some(recipe) = data
@@ -297,7 +270,7 @@ fn tick(level: &mut Level, state: BlockState, pos: BlockPos) {
         level.level_event(None, 1050, pos, 0);
         return;
     };
-    let mut result = data.recipes.assemble(recipe, &input);
+    let mut result = data.recipes.assemble(level.game_data(), recipe, &input);
     let recipe_id = data
         .recipes
         .crafting
@@ -306,7 +279,7 @@ fn tick(level: &mut Level, state: BlockState, pos: BlockPos) {
         .unwrap_or_default();
     // Bukkit's `CrafterCraftEvent`: a cancelled craft does nothing; plugins may change the
     // result.
-    if let Some(hooks) = level.hooks_for(soulshale_abi::events::event::CRAFTER_CRAFT) {
+    if let Some(hooks) = level.hooks_for(crate::hooks::EventKind::CrafterCraft) {
         let world = crate::hooks::HookWorld::of(level);
         match crate::inventory_events::crafter_craft(&*hooks, world, pos, &recipe_id, result) {
             Some(r) => result = r,
@@ -321,7 +294,7 @@ fn tick(level: &mut Level, state: BlockState, pos: BlockPos) {
     if let Some(BlockEntity::Crafter(c)) = level.block_entity_mut(pos) {
         c.crafting_ticks = 6;
     }
-    level.set_block(pos, state.set_flag("crafting", true), 2);
+    level.set_block(pos, state.set(CRAFTING, true), 2);
     // `onCraftedBySystem` → `onCraftedPostProcess`.
     crate::map::on_crafted(level, &mut result);
     dispense_item(level, pos, state, result, &recipe_id);
@@ -331,7 +304,7 @@ fn tick(level: &mut Level, state: BlockState, pos: BlockPos) {
         }
     }
     if let Some(BlockEntity::Crafter(c)) = level.block_entity_mut(pos) {
-        for stack in c.items.iter_mut() {
+        for stack in &mut c.items {
             if !stack.is_empty() {
                 stack.shrink(1);
             }
@@ -378,7 +351,7 @@ fn dispense_item(
         let container_max = if into_bookshelf {
             1
         } else {
-            crate::menu::CONTAINER_MAX
+            crate::state::menu::CONTAINER_MAX
         };
         if into_crafter || remaining.count > container_max.min(item::max_stack_size(&remaining)) {
             while !remaining.is_empty() {
@@ -423,7 +396,7 @@ fn dispense_item(
             for p in players {
                 level.trigger(
                     p,
-                    crate::advancements::trigger::Event::CrafterRecipeCrafted(
+                    crate::state::advancements::trigger::Event::CrafterRecipeCrafted(
                         recipe.to_owned(),
                         items.clone(),
                     ),

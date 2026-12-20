@@ -1,6 +1,7 @@
 //! `DensityFunction.CODEC` and the codecs of every density function type
 //! (`DensityFunctions.bootstrap`), reading `worldgen/density_function` JSON.
 
+use soulshale_base::jcast;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -11,6 +12,7 @@ use super::function::{
     ShiftKind, SimpleKind, TilingMode, UnaryOp,
 };
 use super::spline::{Multipoint, Spline};
+use super::upscale::{UpscaleAxis, UpscaleMode};
 use crate::Error;
 use crate::noise::NormalNoise;
 
@@ -22,12 +24,14 @@ const LOWER_BOUND_RANGE: (i32, i32) = (-4064, 4062);
 const DENSITY_FUNCTION_REGISTRY: &str = "minecraft:worldgen/density_function";
 const NOISE_REGISTRY: &str = "minecraft:worldgen/noise";
 
-/// `Identifier.parse`: ids without a namespace are in `minecraft`.
+/// `Identifier.parse`: ids without a namespace (or an empty one) are in `minecraft`. The rule of
+/// `soulshale_data::ident::qualify`, kept here because the build script compiles this module
+/// without `soulshale-data`.
 fn normalize_id(id: &str) -> String {
-    if id.contains(':') {
-        id.to_owned()
-    } else {
-        format!("minecraft:{id}")
+    match id.split_once(':') {
+        Some((namespace, _)) if !namespace.is_empty() => id.to_owned(),
+        Some((_, path)) => format!("minecraft:{path}"),
+        None => format!("minecraft:{id}"),
     }
 }
 
@@ -48,14 +52,16 @@ fn f64_field(map: &Map<String, Value>, name: &str) -> Result<f64, Error> {
 
 /// A `Codec.FLOAT` field.
 fn f32_field(map: &Map<String, Value>, name: &str) -> Result<f32, Error> {
-    Ok(f64_field(map, name)? as f32)
+    Ok(jcast::d2f(f64_field(map, name)?))
 }
 
 /// A `NOISE_VALUE_CODEC` field.
 fn noise_value(value: &Value, name: &str) -> Result<f32, Error> {
-    let value = value
-        .as_f64()
-        .ok_or_else(|| err(format!("{name} is not a number")))? as f32;
+    let value = jcast::d2f(
+        value
+            .as_f64()
+            .ok_or_else(|| err(format!("{name} is not a number")))?,
+    );
     if (-MAX_REASONABLE_NOISE_VALUE..=MAX_REASONABLE_NOISE_VALUE).contains(&value) {
         Ok(value)
     } else {
@@ -273,52 +279,8 @@ impl<'a> DensityParser<'a> {
                 shift_z: self.optional_function(map, "shift_z", 0.0)?,
             },
             "end_outer_islands" => Kind::EndIslands,
-            "distance_to_point" => {
-                let point = field(map, "point")?
-                    .as_array()
-                    .filter(|a| a.len() == 3)
-                    .ok_or_else(|| err("point must be a list of 3 ints"))?;
-                let mut coords = [0i32; 3];
-                for (c, v) in coords.iter_mut().zip(point) {
-                    *c = v
-                        .as_i64()
-                        .and_then(|v| i32::try_from(v).ok())
-                        .ok_or_else(|| err("point must be a list of 3 ints"))?;
-                }
-                let metric = match str_field(map, "metric")? {
-                    "euclidean" => DistanceMetric::Euclidean,
-                    "euclidean_squared" => DistanceMetric::EuclideanSquared,
-                    "manhattan" => DistanceMetric::Manhattan,
-                    "chebyshev" => DistanceMetric::Chebyshev,
-                    other => return Err(err(format!("unknown distance metric {other}"))),
-                };
-                Kind::DistanceToPoint {
-                    point: coords,
-                    metric,
-                }
-            }
-            "gradient" => {
-                let tiling = match map.get("tiling").map(|t| t.as_str()) {
-                    None => TilingMode::ClampToEdge,
-                    Some(Some("clamp_to_edge")) => TilingMode::ClampToEdge,
-                    Some(Some("repeat")) => TilingMode::Repeat,
-                    Some(Some("mirrored_repeat")) => TilingMode::MirroredRepeat,
-                    Some(other) => return Err(err(format!("unknown tiling {other:?}"))),
-                };
-                let from_coordinate = i32_field(map, "from_coordinate")?;
-                let to_coordinate = i32_field(map, "to_coordinate")?;
-                if from_coordinate == to_coordinate {
-                    return Err(err("from_coordinate cannot be equal to to_coordinate"));
-                }
-                Kind::Gradient {
-                    axis: axis(str_field(map, "axis")?)?,
-                    tiling,
-                    from_coordinate,
-                    to_coordinate,
-                    from_value: F32(noise_value(field(map, "from_value")?, "from_value")?),
-                    to_value: F32(noise_value(field(map, "to_value")?, "to_value")?),
-                }
-            }
+            "distance_to_point" => Self::distance_to_point(map)?,
+            "gradient" => Self::gradient(map)?,
             "shift" | "shift_a" | "shift_b" => Kind::Shift {
                 kind: match ty {
                     "shift" => ShiftKind::Shift,
@@ -337,20 +299,7 @@ impl<'a> DensityParser<'a> {
                 first: self.function_field(map, "first")?,
                 second: self.function_field(map, "second")?,
             },
-            "clamp" => {
-                let min = noise_value(field(map, "min")?, "min")?;
-                let max = noise_value(field(map, "max")?, "max")?;
-                if max < min {
-                    return Err(err(format!(
-                        "min ({min}) must be less than or equal to max ({max})"
-                    )));
-                }
-                Kind::Clamp {
-                    input: self.function_field(map, "input")?,
-                    min: F32(min),
-                    max: F32(max),
-                }
-            }
+            "clamp" => self.clamp(map)?,
             "range_choice" => Kind::RangeChoice {
                 input: self.function_field(map, "input")?,
                 min_inclusive: F32(noise_value(field(map, "min_inclusive")?, "min_inclusive")?),
@@ -361,54 +310,172 @@ impl<'a> DensityParser<'a> {
             "interval_select" => self.interval_select(map)?,
             "cache" => Kind::Cache(self.function_field(map, "input")?),
             "blend_density" => Kind::BlendDensity(self.function_field(map, "input")?),
-            "interpolated" => Kind::Interpolated {
-                input: self.function_field(map, "input")?,
-                cell_size_xz: positive_i32_field(map, "cell_size_xz")?,
-                cell_size_y: positive_i32_field(map, "cell_size_y")?,
-            },
+            "upscale" => self.upscale(map)?,
+            "domain_warp" => self.domain_warp(map)?,
             "slice" => Kind::Slice {
                 axis: axis(str_field(map, "axis")?)?,
                 coordinate: i32_field(map, "coordinate")?,
                 input: self.function_field(map, "input")?,
             },
-            "find_top_surface" => {
-                let lower_bound = i32_field(map, "lower_bound")?;
-                if !(LOWER_BOUND_RANGE.0..=LOWER_BOUND_RANGE.1).contains(&lower_bound) {
-                    return Err(err(format!("lower_bound {lower_bound} out of range")));
-                }
-                Kind::FindTopSurface {
-                    density: self.function_field(map, "density")?,
-                    upper_bound: self.function_field(map, "upper_bound")?,
-                    lower_bound,
-                    cell_height: positive_i32_field(map, "cell_height")?,
-                }
-            }
-            "old_blended_noise" => {
-                let scale = |name: &str| -> Result<F64, Error> {
-                    let v = f64_field(map, name)?;
-                    if (0.001..=1000.0).contains(&v) {
-                        Ok(F64(v))
-                    } else {
-                        Err(err(format!("{name} {v} is outside [0.001, 1000]")))
-                    }
-                };
-                let smear = f64_field(map, "smear_scale_multiplier")?;
-                if !(1.0..=8.0).contains(&smear) {
-                    return Err(err(format!(
-                        "smear_scale_multiplier {smear} is outside [1, 8]"
-                    )));
-                }
-                Kind::BlendedNoise {
-                    xz_scale: scale("xz_scale")?,
-                    y_scale: scale("y_scale")?,
-                    xz_factor: scale("xz_factor")?,
-                    y_factor: scale("y_factor")?,
-                    smear_scale_multiplier: F64(smear),
-                }
-            }
+            "find_top_surface" => self.find_top_surface(map)?,
+            "old_blended_noise" => Self::blended_noise(map)?,
             other => return Err(err(format!("unknown type {other}"))),
         };
         Ok(DensityFunction::new(kind))
+    }
+
+    /// `UpscaleFunction.CODEC`.
+    fn upscale(&mut self, map: &Map<String, Value>) -> Result<Kind, Error> {
+        let parse_axis = |name: &str| -> Result<UpscaleAxis, Error> {
+            let spec = field(map, name)?
+                .as_object()
+                .ok_or_else(|| err(format!("{name} must be an object")))?;
+            let mode = str_field(spec, "mode")?;
+            let mode = UpscaleMode::by_name(mode.strip_prefix("minecraft:").unwrap_or(mode))
+                .ok_or_else(|| err(format!("unknown upscale mode {mode}")))?;
+            let cell_size = i32_field(spec, "cell_size")?;
+            if !(1..=64).contains(&cell_size) {
+                return Err(err(format!("cell_size {cell_size} is outside [1, 64]")));
+            }
+            Ok(UpscaleAxis { mode, cell_size })
+        };
+        let axes = [parse_axis("x")?, parse_axis("y")?, parse_axis("z")?];
+        Ok(Kind::Upscale {
+            input: self.function_field(map, "input")?,
+            axes,
+        })
+    }
+
+    /// `DomainWarpFunction.CODEC` with its validation (at least one non-zero offset).
+    fn domain_warp(&mut self, map: &Map<String, Value>) -> Result<Kind, Error> {
+        let input = self.function_field(map, "input")?;
+        let mut offset = |name: &str| -> Result<DensityFunction, Error> {
+            match map.get(name) {
+                Some(_) => self.function_field(map, name),
+                None => Ok(DensityFunction::constant(0.0)),
+            }
+        };
+        let (offset_x, offset_y, offset_z) = (
+            offset("offset_x")?,
+            offset("offset_y")?,
+            offset("offset_z")?,
+        );
+        if offset_x.is_zero() && offset_y.is_zero() && offset_z.is_zero() {
+            return Err(err(
+                "At least one of offset_x, offset_y, or offset_z must be specified".to_owned(),
+            ));
+        }
+        Ok(Kind::DomainWarp {
+            input,
+            offset_x,
+            offset_y,
+            offset_z,
+        })
+    }
+
+    /// `DistanceToPointFunction.CODEC`.
+    fn distance_to_point(map: &Map<String, Value>) -> Result<Kind, Error> {
+        let point = field(map, "point")?
+            .as_array()
+            .filter(|a| a.len() == 3)
+            .ok_or_else(|| err("point must be a list of 3 ints"))?;
+        let mut coords = [0i32; 3];
+        for (c, v) in coords.iter_mut().zip(point) {
+            *c = v
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| err("point must be a list of 3 ints"))?;
+        }
+        let metric = match str_field(map, "metric")? {
+            "euclidean" => DistanceMetric::Euclidean,
+            "euclidean_squared" => DistanceMetric::EuclideanSquared,
+            "manhattan" => DistanceMetric::Manhattan,
+            "chebyshev" => DistanceMetric::Chebyshev,
+            other => return Err(err(format!("unknown distance metric {other}"))),
+        };
+        Ok(Kind::DistanceToPoint {
+            point: coords,
+            metric,
+        })
+    }
+
+    /// `GradientFunction.CODEC` with its validation.
+    fn gradient(map: &Map<String, Value>) -> Result<Kind, Error> {
+        let tiling = match map.get("tiling").map(|t| t.as_str()) {
+            None => TilingMode::ClampToEdge,
+            Some(Some("clamp_to_edge")) => TilingMode::ClampToEdge,
+            Some(Some("repeat")) => TilingMode::Repeat,
+            Some(Some("mirrored_repeat")) => TilingMode::MirroredRepeat,
+            Some(other) => return Err(err(format!("unknown tiling {other:?}"))),
+        };
+        let from_coordinate = i32_field(map, "from_coordinate")?;
+        let to_coordinate = i32_field(map, "to_coordinate")?;
+        if from_coordinate == to_coordinate {
+            return Err(err("from_coordinate cannot be equal to to_coordinate"));
+        }
+        Ok(Kind::Gradient {
+            axis: axis(str_field(map, "axis")?)?,
+            tiling,
+            from_coordinate,
+            to_coordinate,
+            from_value: F32(noise_value(field(map, "from_value")?, "from_value")?),
+            to_value: F32(noise_value(field(map, "to_value")?, "to_value")?),
+        })
+    }
+
+    /// `ClampFunction.CODEC` with its validation.
+    fn clamp(&mut self, map: &Map<String, Value>) -> Result<Kind, Error> {
+        let min = noise_value(field(map, "min")?, "min")?;
+        let max = noise_value(field(map, "max")?, "max")?;
+        if max < min {
+            return Err(err(format!(
+                "min ({min}) must be less than or equal to max ({max})"
+            )));
+        }
+        Ok(Kind::Clamp {
+            input: self.function_field(map, "input")?,
+            min: F32(min),
+            max: F32(max),
+        })
+    }
+
+    /// `FindTopSurfaceFunction.CODEC` with its validation.
+    fn find_top_surface(&mut self, map: &Map<String, Value>) -> Result<Kind, Error> {
+        let lower_bound = i32_field(map, "lower_bound")?;
+        if !(LOWER_BOUND_RANGE.0..=LOWER_BOUND_RANGE.1).contains(&lower_bound) {
+            return Err(err(format!("lower_bound {lower_bound} out of range")));
+        }
+        Ok(Kind::FindTopSurface {
+            density: self.function_field(map, "density")?,
+            upper_bound: self.function_field(map, "upper_bound")?,
+            lower_bound,
+            cell_height: positive_i32_field(map, "cell_height")?,
+        })
+    }
+
+    /// `BlendedNoise.CODEC` with its validation.
+    fn blended_noise(map: &Map<String, Value>) -> Result<Kind, Error> {
+        let scale = |name: &str| -> Result<F64, Error> {
+            let v = f64_field(map, name)?;
+            if (0.001..=1000.0).contains(&v) {
+                Ok(F64(v))
+            } else {
+                Err(err(format!("{name} {v} is outside [0.001, 1000]")))
+            }
+        };
+        let smear = f64_field(map, "smear_scale_multiplier")?;
+        if !(1.0..=8.0).contains(&smear) {
+            return Err(err(format!(
+                "smear_scale_multiplier {smear} is outside [1, 8]"
+            )));
+        }
+        Ok(Kind::BlendedNoise {
+            xz_scale: scale("xz_scale")?,
+            y_scale: scale("y_scale")?,
+            xz_factor: scale("xz_factor")?,
+            y_factor: scale("y_factor")?,
+            smear_scale_multiplier: F64(smear),
+        })
     }
 
     /// `IntervalSelectFunction.CODEC` with its validation.
@@ -455,7 +522,7 @@ impl<'a> DensityParser<'a> {
     /// `CubicSpline.codec(SplineFunction.Coordinate.CODEC)`.
     fn spline(&mut self, json: &Value) -> Result<Spline, Error> {
         if let Some(value) = json.as_f64() {
-            return Ok(Spline::Constant(F32(value as f32)));
+            return Ok(Spline::Constant(F32(jcast::d2f(value))));
         }
         let map = json
             .as_object()

@@ -1,38 +1,23 @@
 //! Wither skulls: the projectiles the wither shoots.
 
+use crate::actions::{ExperienceOrbActions, Game};
+
 use super::super::data;
 use super::super::special::{SpecialData, SpecialTick};
 use super::can_destroy;
 use crate::effect::{EffectInstance, MobEffect};
-use crate::entities::Entities;
 use crate::level::explosion::BlockResistance;
 use crate::mob::physics::{self, Blocks};
 use crate::mob::{ExplosionRequest, MobData, WorldAction, atan2_deg, combat, living};
-use crate::survival::damage::DamageSource;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Entities;
+use crate::state::damage::DamageSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::block::BlockState;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::{EntityId, Rotation};
 
-/// The kind data of a `wither_skull` (`WitherSkull`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Skull {
-    /// The shooter (`Projectile.owner`).
-    pub owner: Option<EntityId>,
-    /// The shooter's UUID as stored (`Owner`), when it was not resolved.
-    pub owner_uuid: Option<u128>,
-    /// `DATA_DANGEROUS`: the blue skull.
-    pub dangerous: bool,
-    /// `accelerationPower`.
-    pub acceleration_power: f64,
-    /// `leftOwner`.
-    pub left_owner: bool,
-    /// `hasBeenShot`: the `projectile_shoot` game event is posted.
-    pub has_been_shot: bool,
-    /// `tickCount`.
-    pub tick_count: i32,
-}
+pub use crate::state::mob::boss::wither::skull::Skull;
 
 /// `ProjectileUtil.rotateTowardsMovement(this, 0.2F)`.
 fn rotate_towards_movement(rot: &mut Rotation, v: Vec3) {
@@ -80,10 +65,11 @@ pub fn tick_skull(t: &mut SpecialTick<'_, '_>) {
     let aabb = e.aabb();
     skull.tick_count += 1;
     let block = BlockPos::containing(pos.x, pos.y, pos.z);
-    // `applyInertia`.
-    let in_water = crate::mob::is_water(t.level.block(block));
+    // `applyInertia`; `isInWater()`: water reaches into the box (where the last tick's
+    // `baseTick` saw it).
+    let in_water = Game::touching_water(t.level, &aabb);
     let inertia = if in_water {
-        0.8
+        f64::from(0.8_f32)
     } else if skull.dangerous {
         f64::from(0.73_f32)
     } else {
@@ -276,6 +262,7 @@ fn skull_hit_entity(t: &mut SpecialTick<'_, '_>, skull: &Skull, target: EntityId
                 .filter(|&o| t.ents.store.contains(o))
                 .or(Some(id));
             crate::effect::living::add_detached_by(
+                t.level.game_data(),
                 t.ents,
                 target,
                 effect,
@@ -313,13 +300,7 @@ pub fn skull_entity_data(out: &mut Vec<u8>, s: &Skull, all: bool) {
 /// The skull's NBT (`Projectile` and `AbstractHurtingProjectile` fields and `dangerous`).
 pub fn save_skull(s: &Skull, out: &mut Compound) {
     if let Some(uuid) = s.owner_uuid {
-        let ints = vec![
-            (uuid >> 96) as u32 as i32,
-            (uuid >> 64) as u32 as i32,
-            (uuid >> 32) as u32 as i32,
-            uuid as u32 as i32,
-        ];
-        out.insert("Owner", Tag::IntArray(ints));
+        out.insert("Owner", Tag::uuid(uuid));
     }
     if s.left_owner {
         out.insert("LeftOwner", true);
@@ -331,32 +312,17 @@ pub fn save_skull(s: &Skull, out: &mut Compound) {
 
 /// Reads a skull's NBT.
 pub fn load_skull(tag: &Compound) -> Skull {
-    let owner_uuid = match tag.get("Owner") {
-        Some(Tag::IntArray(a)) if a.len() == 4 => Some(
-            a.iter()
-                .fold(0u128, |acc, &v| (acc << 32) | u128::from(v as u32)),
-        ),
-        _ => None,
-    };
+    let owner_uuid = tag.get_uuid("Owner");
     Skull {
         owner: None,
         owner_uuid,
-        dangerous: tag
-            .get("dangerous")
-            .and_then(Tag::as_i64)
-            .is_some_and(|v| v != 0),
+        dangerous: tag.get_bool_or("dangerous", false),
         acceleration_power: match tag.get("acceleration_power") {
             Some(Tag::Double(d)) if d.is_finite() => *d,
             _ => 0.1,
         },
-        left_owner: tag
-            .get("LeftOwner")
-            .and_then(Tag::as_i64)
-            .is_some_and(|v| v != 0),
-        has_been_shot: tag
-            .get("HasBeenShot")
-            .and_then(Tag::as_i64)
-            .is_some_and(|v| v != 0),
+        left_owner: tag.get_bool_or("LeftOwner", false),
+        has_been_shot: tag.get_bool_or("HasBeenShot", false),
         tick_count: 0,
     }
 }

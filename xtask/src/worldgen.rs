@@ -123,17 +123,17 @@ fn run_sweep(root: &Path, args: &[&str], sweep: &Sweep) -> Result<()> {
                     value("--seed")?
                         .parse()
                         .map_err(|e| format!("--seed: {e}"))?,
-                )
+                );
             }
             "--seeds" => {
                 seeds = value("--seeds")?
                     .parse()
-                    .map_err(|e| format!("--seeds: {e}"))?
+                    .map_err(|e| format!("--seeds: {e}"))?;
             }
             "--size" => {
                 size = value("--size")?
                     .parse()
-                    .map_err(|e| format!("--size: {e}"))?
+                    .map_err(|e| format!("--size: {e}"))?;
             }
             "--world-seed" => explicit.push(
                 value("--world-seed")?
@@ -253,38 +253,57 @@ fn compare_areas(
         .map_or(1, |n| (n.get() / 4).max(1))
         .min(3)
         .min(jobs.len());
-    std::thread::scope(|s| {
-        let handles: Vec<_> = (0..jvms)
-            .map(|i| {
-                let part: Vec<&String> = jobs.iter().skip(i).step_by(jvms).collect();
-                let (classpath, vanilla, work_dir) = (&classpath, &vanilla, &work_dir);
-                s.spawn(move || {
-                    let mut java = Command::new(java_tool("java"));
-                    if let Some(packs) = packs {
-                        java.arg(format!("-Dsoulshale.datapacks={}", packs.display()));
-                    }
-                    run(java
-                        .current_dir(work_dir)
-                        .arg("-Xmx3G")
-                        .arg(format!(
-                            "-Dsoulshale.inline.dimension={}",
-                            root.join(INLINE_DIMENSION).display()
-                        ))
-                        .arg("-cp")
-                        .arg(classpath)
-                        .arg(format!("dev.soulshale.extractor.golden.{}", sweep.class))
-                        .arg(vanilla)
-                        .args(part))
+    let reference = |mode: &str| {
+        sweep.class == "WorldSweep"
+            && packs.is_none()
+            && std::env::var_os("SWEEP_REFERENCES").is_some()
+            && Command::new("python3")
+                .current_dir(root)
+                .args(["scripts/sweep-cache.py", mode])
+                .arg(&vanilla)
+                .arg(java_tool("java"))
+                .args([&classpath, INLINE_DIMENSION, &jvms.to_string()])
+                .args(jobs)
+                .status()
+                .is_ok_and(|s| s.success())
+    };
+    if reference("restore") {
+        println!("{name}: restored verified Vanilla reference for diagnosis");
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..jvms)
+                .map(|i| {
+                    let part: Vec<&String> = jobs.iter().skip(i).step_by(jvms).collect();
+                    let (classpath, vanilla, work_dir) = (&classpath, &vanilla, &work_dir);
+                    s.spawn(move || {
+                        let mut java = Command::new(java_tool("java"));
+                        if let Some(packs) = packs {
+                            java.arg(format!("-Dsoulshale.datapacks={}", packs.display()));
+                        }
+                        run(java
+                            .current_dir(work_dir)
+                            .arg("-Xmx3G")
+                            .arg(format!(
+                                "-Dsoulshale.inline.dimension={}",
+                                root.join(INLINE_DIMENSION).display()
+                            ))
+                            .arg("-cp")
+                            .arg(classpath)
+                            .arg(format!("dev.soulshale.extractor.golden.{}", sweep.class))
+                            .arg(vanilla)
+                            .args(part))
+                    })
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().map_err(|_| "sweep thread panicked".to_owned())?)
-            .collect::<Result<Vec<()>>>()
-    })?;
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().map_err(|_| "sweep thread panicked".to_owned())?)
+                .collect::<Result<Vec<()>>>()
+        })?;
+        reference("store");
+    }
     println!(
-        "{name}: Vanilla generated {} areas in {:.0} s",
+        "{name}: Vanilla reference for {} areas in {:.0} s",
         jobs.len(),
         started.elapsed().as_secs_f64()
     );

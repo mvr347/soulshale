@@ -15,13 +15,14 @@ use crate::survival::{WorldBlocks, WorldSurvival};
 pub fn player_vehicle_input(
     level: &Level,
     ents: &mut Entities,
-    env: &mut soulshale_game::survival::player::Env<'_>,
+    env: &mut soulshale_game::survival::Env<'_>,
     cx: &mut MobContext,
     player: EntityId,
     input: VehicleInput,
 ) {
     if let Some((pos, y_rot, x_rot, on_ground)) = input.moved {
-        riding::move_vehicle(level, ents, cx, player, pos, y_rot, x_rot, on_ground);
+        let target = (pos, y_rot, x_rot, on_ground, !input.too_fast_exempt);
+        riding::move_vehicle(level, ents, env, cx, player, target);
     }
     riding::paddle_boat(ents, player, input.paddles.0, input.paddles.1);
     if let Some(strength) = input.jump {
@@ -41,7 +42,7 @@ pub(super) fn stop_riding_in_walk(
     survival: &mut WorldSurvival,
     global: &Global,
     dimension: &str,
-    rules: &soulshale_game::survival::rules::GameRules,
+    rules: &soulshale_game::survival::GameRules,
     hooks: &crate::plugins::Hooks<'_>,
     ents: &mut Entities,
     id: EntityId,
@@ -52,11 +53,13 @@ pub(super) fn stop_riding_in_walk(
         let blocks = WorldBlocks(&level.chunks);
         let raining = |_| false;
         let mut no_gateway = |_| false;
-        let names = |name: &str, uuid| crate::scoreboard::display_name(global, name, uuid);
-        let teams = |holder: &str| crate::scoreboard::entity_team(global, holder);
+        let names = |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
+        let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
         let mut env = survival.env(
+            level.game_data(),
+            &level.seeds,
             &mut random,
-            &global.level,
+            &global.world.level,
             rules,
             &blocks,
             &raining,

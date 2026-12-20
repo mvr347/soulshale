@@ -20,6 +20,7 @@ pub mod state_provider;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use soulshale_base::BlockPos;
+use soulshale_base::jcast;
 use soulshale_base::random::DecorationRandom;
 use soulshale_chunk::BiomeId;
 use soulshale_data::block::BlockState;
@@ -28,8 +29,9 @@ use soulshale_datapack::LoadedPacks;
 use crate::Error;
 use crate::anchor::WorldGenerationContext;
 use crate::biome::BiomeRegistry;
-use crate::blocks::{BlockSet, qualify};
+use crate::blocks::BlockSet;
 use crate::random_state::RandomState;
+use soulshale_data::registry::{HolderSetRef, qualify};
 
 pub use placement::{PlacementContext, PlacementModifier};
 pub use predicate::BlockPredicate;
@@ -98,6 +100,7 @@ features! {
     "chorus_plant" => ChorusPlant(kinds::end::ChorusPlantFeature),
     "coral_claw" => CoralClaw(kinds::tree::coral::CoralClawFeature),
     "coral_tree" => CoralTree(kinds::tree::coral::CoralTreeFeature),
+    "crevasse" => Crevasse(kinds::terrain::CrevasseFeature),
     "delta_feature" => Delta(kinds::end::DeltaFeature),
     "disk" => Disk(kinds::terrain::DiskFeature),
     "end_gateway" => EndGateway(kinds::end::EndGatewayFeature),
@@ -115,7 +118,7 @@ features! {
     "huge_red_mushroom" => HugeRedMushroom(kinds::tree::mushroom::HugeRedMushroomFeature),
     "iceberg" => Iceberg(kinds::terrain::IcebergFeature),
     "lake" => Lake(kinds::terrain::LakeFeature),
-    "large_dripstone" => LargeDripstone(kinds::terrain::LargeDripstoneFeature),
+    "large_speleothem" => LargeDripstone(kinds::terrain::LargeDripstoneFeature),
     "monster_room" => MonsterRoom(kinds::terrain::MonsterRoomFeature),
     "multiface_growth" => MultifaceGrowth(kinds::vegetation::MultifaceGrowthFeature),
     "netherrack_replace_blobs" => ReplaceBlobs(kinds::terrain::ReplaceBlobsFeature),
@@ -193,7 +196,7 @@ impl FeatureRegistry {
 
     /// A named placed feature by registry name (namespace optional).
     pub fn placed_id(&self, name: &str) -> Option<PlacedFeatureId> {
-        self.placed_ids.get(&qualify(name)).copied()
+        self.placed_ids.get(&*qualify(name)).copied()
     }
 
     /// The inline placed feature `json` of a template pool's `feature_pool_element` (#501).
@@ -239,6 +242,7 @@ impl<'a> FeatureParser<'a> {
 
     /// Reads templates through `templates` (the cache of the generator) instead of an own
     /// cache.
+    #[must_use]
     pub fn with_templates(
         mut self,
         templates: &std::sync::Arc<crate::template::StructureTemplateManager>,
@@ -294,7 +298,7 @@ impl<'a> FeatureParser<'a> {
     /// A `Holder<Feature>`: a registry id or an inline definition.
     pub fn feature(&mut self, json: &Value) -> Result<FeatureId, Error> {
         if let Some(name) = json.as_str() {
-            let name = qualify(name);
+            let name = qualify(name).into_owned();
             if let Some(&id) = self.feature_ids.get(&name) {
                 return Ok(id);
             }
@@ -310,6 +314,10 @@ impl<'a> FeatureParser<'a> {
         Ok(self.push_feature(feature, None))
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     fn push_feature(&mut self, feature: Feature, name: Option<String>) -> FeatureId {
         self.registry.features.push(feature);
         self.registry.feature_names.push(name);
@@ -332,7 +340,7 @@ impl<'a> FeatureParser<'a> {
     /// A `Holder<PlacedFeature>`: a registry id or an inline definition.
     pub fn placed(&mut self, json: &Value) -> Result<PlacedFeatureId, Error> {
         if let Some(name) = json.as_str() {
-            let name = qualify(name);
+            let name = qualify(name).into_owned();
             if let Some(&id) = self.placed_ids.get(&name) {
                 return Ok(id);
             }
@@ -374,6 +382,10 @@ impl<'a> FeatureParser<'a> {
         }
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     fn push_placed(&mut self, placed: PlacedFeature) -> PlacedFeatureId {
         self.registry.placed.push(placed);
         PlacedFeatureId(self.registry.placed.len() as u32 - 1)
@@ -416,7 +428,7 @@ impl<'a> FeatureParser<'a> {
     /// A `Holder<BlockStateProvider>`: a registry id, a block state or an inline provider.
     pub fn state_provider(&mut self, json: &Value) -> Result<BlockStateProvider, Error> {
         if let Some(name) = json.as_str() {
-            let name = qualify(name);
+            let name = qualify(name).into_owned();
             if let Some(provider) = self.providers.get(&name) {
                 return Ok(provider.clone());
             }
@@ -439,7 +451,7 @@ impl<'a> FeatureParser<'a> {
 
     /// A block tag (`#` optional) resolved to a set.
     pub fn block_tag(&self, tag: &str) -> BlockSet {
-        BlockSet::from_tag(self.packs, &qualify(tag.trim_start_matches('#')))
+        BlockSet::from_tag(self.packs, tag)
     }
 
     /// A `HolderSet<Block>`: a block id, a list of ids or a `#tag`.
@@ -456,20 +468,20 @@ impl<'a> FeatureParser<'a> {
     /// The entry names of a `HolderSet` of a dynamic registry given by name, list or `#tag`.
     pub fn resolve_set(&self, json: &Value, registry: &str) -> Result<Vec<String>, Error> {
         match json {
-            Value::String(s) if s.starts_with('#') => {
-                let tag = qualify(&s[1..]);
-                self.packs
+            Value::String(s) => match HolderSetRef::parse(s) {
+                HolderSetRef::Tag(tag) => self
+                    .packs
                     .tags(registry)
-                    .and_then(|t| t.get(&tag))
+                    .and_then(|t| t.get(&*tag))
                     .cloned()
-                    .ok_or_else(|| Error::new(format!("unknown tag #{tag} of {registry}")))
-            }
-            Value::String(s) => Ok(vec![qualify(s)]),
+                    .ok_or_else(|| Error::new(format!("unknown tag #{tag} of {registry}"))),
+                HolderSetRef::Id(id) => Ok(vec![id.into_owned()]),
+            },
             Value::Array(items) => items
                 .iter()
                 .map(|i| {
                     i.as_str()
-                        .map(qualify)
+                        .map(|s| qualify(s).into_owned())
                         .ok_or_else(|| Error::new(format!("invalid holder set entry {i}")))
                 })
                 .collect(),
@@ -507,7 +519,7 @@ pub fn field<'v>(json: &'v Value, name: &str) -> Result<&'v Value, Error> {
 pub fn int_field(json: &Value, name: &str) -> Result<i32, Error> {
     field(json, name)?
         .as_i64()
-        .map(|v| v as i32)
+        .map(jcast::l2i)
         .ok_or_else(|| Error::new(format!("field {name} is not an integer")))
 }
 
@@ -515,14 +527,14 @@ pub fn int_field(json: &Value, name: &str) -> Result<i32, Error> {
 pub fn int_or(json: &Value, name: &str, default: i32) -> i32 {
     json.get(name)
         .and_then(Value::as_i64)
-        .map_or(default, |v| v as i32)
+        .map_or(default, jcast::l2i)
 }
 
 /// A required float field (`float` in Java).
 pub fn float_field(json: &Value, name: &str) -> Result<f32, Error> {
     field(json, name)?
         .as_f64()
-        .map(|v| v as f32)
+        .map(jcast::d2f)
         .ok_or_else(|| Error::new(format!("field {name} is not a number")))
 }
 
@@ -530,7 +542,7 @@ pub fn float_field(json: &Value, name: &str) -> Result<f32, Error> {
 pub fn float_or(json: &Value, name: &str, default: f32) -> f32 {
     json.get(name)
         .and_then(Value::as_f64)
-        .map_or(default, |v| v as f32)
+        .map_or(default, jcast::d2f)
 }
 
 /// An optional boolean field with a default.
@@ -726,13 +738,13 @@ impl FeatureSet {
         templates: &std::sync::Arc<crate::template::StructureTemplateManager>,
         flat: Option<&FlatFeatures>,
     ) -> Result<Self, Error> {
-        crate::behaviour::init(packs);
+        soulshale_block::init(packs);
         let mut parser = FeatureParser::new(packs, biomes, random_state).with_templates(templates);
         let mut biome_steps = vec![Vec::new(); biomes.all().len()];
         for biome in biomes.all() {
-            let steps = &biome.features;
+            let steps = biome.features(packs)?;
             let mut parsed = Vec::with_capacity(steps.len());
-            for step in steps {
+            for step in &steps {
                 parsed.push(
                     parser
                         .placed_list(step)
@@ -818,7 +830,7 @@ impl FeatureSet {
                 features
                     .iter()
                     .enumerate()
-                    .map(|(i, &f)| (f, i as i32))
+                    .map(|(i, &f)| (f, jcast::len(i)))
                     .collect()
             })
             .collect();
@@ -880,17 +892,28 @@ impl FeatureSet {
             seed => DecorationRandom::new(0).set_decoration_seed(seed, origin_x, origin_z),
         };
 
+        // `collectBiomesInPalette` of the 3×3 chunks: the palettes of their per-block biome
+        // sections; a chunk without them (its generation state came from storage) gives its
+        // noise biomes instead.
         let mut possible: Vec<BiomeId> = Vec::new();
+        let mut add = |biome: BiomeId| {
+            if self.possible_biomes.contains(&biome) && !possible.contains(&biome) {
+                possible.push(biome);
+            }
+        };
         for dz in -1..=1 {
             for dx in -1..=1 {
                 let chunk = level.chunk(BlockPos::new(origin_x + dx * 16, 0, origin_z + dz * 16));
+                if let Some(biomes) = chunk.palette_biomes() {
+                    for &biome in biomes {
+                        add(biome);
+                    }
+                    continue;
+                }
                 for section in chunk.biome_sections() {
                     section.biomes().for_each_count(|biome, count| {
-                        if count > 0
-                            && self.possible_biomes.contains(&biome)
-                            && !possible.contains(&biome)
-                        {
-                            possible.push(biome);
+                        if count > 0 {
+                            add(biome);
                         }
                     });
                 }
@@ -928,8 +951,8 @@ impl FeatureSet {
             indices.sort_unstable();
             indices.dedup();
             for &index in &indices {
-                let id = features[index as usize];
-                random.set_feature_seed(feature_seed, index, step as i32);
+                let id = features[jcast::index(index)];
+                random.set_feature_seed(feature_seed, index, jcast::len(step));
                 let mut ctx = FeatureContext {
                     level,
                     env: &self.env,

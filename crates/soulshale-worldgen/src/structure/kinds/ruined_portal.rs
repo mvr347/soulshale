@@ -1,5 +1,7 @@
 //! Ruined portals (`RuinedPortalStructure`, `RuinedPortalPiece`).
 
+use soulshale_base::jcast;
+use soulshale_data::block::property::PERSISTENT;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -12,7 +14,6 @@ use super::nether_fossil::ignore_structure_and_air;
 use soulshale_nbt::Compound;
 
 use crate::Error;
-use crate::behaviour;
 use crate::blocks::BlockSet;
 use crate::carver::providers::random_between_inclusive;
 use crate::feature::{WorldGenRegion, field, float_field};
@@ -24,7 +25,6 @@ use crate::structure::{
 };
 use crate::template::TemplateRef;
 use crate::template::rule::{BlockEntityModifier, PosRuleTest, ProcessorRule, RuleTest};
-use crate::template::transform::direction_name;
 use crate::template::{BoundingBox, Mirror, Rotation, StructureProcessor, StructureTemplate};
 
 /// `STRUCTURE_LOCATION_PORTALS`.
@@ -220,10 +220,10 @@ impl StructureType for RuinedPortalStructure {
         };
         let air_pocket = sample(random, setup.air_pocket_probability);
         let (name, template) = if random.next_float() < 0.05 {
-            let index = random.next_int_bounded(GIANT_PORTALS.len() as i32) as usize;
+            let index = jcast::index(random.next_int_bounded(jcast::len(GIANT_PORTALS.len())));
             (GIANT_PORTALS[index], self.giant_portals[index].get())
         } else {
-            let index = random.next_int_bounded(PORTALS.len() as i32) as usize;
+            let index = jcast::index(random.next_int_bounded(jcast::len(PORTALS.len())));
             (PORTALS[index], self.portals[index].get())
         };
         let rotation = Rotation::random(random);
@@ -536,7 +536,7 @@ impl RuinedPortalPiece {
         );
         let bb = self.template.base.bounding_box;
         let center = bb.center();
-        let max_distance = PROBABILITY_BY_DISTANCE.len() as i32;
+        let max_distance = jcast::len(PROBABILITY_BY_DISTANCE.len());
         let average_width = (bb.x_span() + bb.z_span()) / 2;
         let adjustment = random.next_int_bounded(1.max(8 - average_width / 2));
         let heightmap = self.vertical_placement.heightmap();
@@ -547,7 +547,7 @@ impl RuinedPortalPiece {
                 if adjusted >= max_distance {
                     continue;
                 }
-                let probability = PROBABILITY_BY_DISTANCE[adjusted as usize];
+                let probability = PROBABILITY_BY_DISTANCE[jcast::index(adjusted)];
                 if random.next_double() >= f64::from(probability) {
                     continue;
                 }
@@ -589,6 +589,10 @@ impl RuinedPortalPiece {
     }
 
     /// `maybeAddVines(random, level, pos)`.
+    #[allow(
+        clippy::unused_self,
+        reason = "Vanilla instance method, kept as a method of its type like in Java"
+    )]
     fn maybe_add_vines(
         &self,
         random: &mut impl RandomSource,
@@ -604,16 +608,21 @@ impl RuinedPortalPiece {
         if !level.block(neighbour).is_air() {
             return;
         }
-        if behaviour::is_collision_face_full(state, direction) {
+        if soulshale_block::is_collision_face_full(state, direction) {
             let vine = ids::VINE.default_state();
-            let vine = vine
-                .with(direction_name(direction.opposite()), "true")
-                .unwrap_or(vine);
+            let vine = vine.set(
+                soulshale_block::direction_property(direction.opposite()),
+                true,
+            );
             level.set_block_and_update(neighbour, vine);
         }
     }
 
     /// `maybeAddLeavesAbove(random, level, pos)`.
+    #[allow(
+        clippy::unused_self,
+        reason = "Vanilla instance method, kept as a method of its type like in Java"
+    )]
     fn maybe_add_leaves_above(
         &self,
         random: &mut impl RandomSource,
@@ -626,7 +635,7 @@ impl RuinedPortalPiece {
             && level.block(above).is_air()
         {
             let leaves = ids::JUNGLE_LEAVES.default_state();
-            let leaves = leaves.with("persistent", "true").unwrap_or(leaves);
+            let leaves = leaves.with(PERSISTENT, true).unwrap_or(leaves);
             level.set_block_and_update(above, leaves);
         }
     }

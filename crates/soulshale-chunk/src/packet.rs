@@ -3,9 +3,14 @@
 //! Vanilla: `ClientboundLevelChunkWithLightPacket`, `ClientboundLevelChunkPacketData`,
 //! `ClientboundLightUpdatePacket`, `ClientboundLightUpdatePacketData`. The functions write the
 //! packet body after the packet id; framing, the id and compression belong to the protocol layer.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "protocol lengths and counts of one chunk section stay far below the varint range"
+)]
 
 use crate::chunk::Chunk;
 use crate::light::{ChunkLight, LightNibbles, NIBBLE_BYTES};
+use crate::section::Section;
 use crate::wire::{self, write_varint};
 
 /// One bit per section or light section; 256 bits cover the tallest dimension plus borders.
@@ -69,7 +74,7 @@ pub fn encode_chunk_with_sections(
     x: i32,
     z: i32,
     chunk: &Chunk,
-    sections: &[std::sync::Arc<crate::section::Section>],
+    sections: &[std::sync::Arc<Section>],
     block_entities: &[BlockEntityWire<'_>],
 ) {
     debug_assert_eq!(sections.len(), chunk.sections().len());
@@ -111,8 +116,8 @@ pub fn encode_chunk_with_sections(
 /// Appends the body of `light_update`: VarInt position and light data.
 pub fn encode_light_update(out: &mut Vec<u8>, x: i32, z: i32, light: &ChunkLight) {
     out.reserve(10 + light_size_hint(light));
-    write_varint(out, x as u32);
-    write_varint(out, z as u32);
+    write_varint(out, x.cast_unsigned());
+    write_varint(out, z.cast_unsigned());
     encode_light_data(out, light);
 }
 
@@ -126,8 +131,8 @@ pub fn encode_light_update_filtered(
     sky: &SectionMask,
     block: &SectionMask,
 ) {
-    write_varint(out, x as u32);
-    write_varint(out, z as u32);
+    write_varint(out, x.cast_unsigned());
+    write_varint(out, z.cast_unsigned());
     let filter = |layers: &[LightNibbles], filter: &SectionMask| {
         let (data, empty) = masks(layers);
         let and = |m: SectionMask| SectionMask(std::array::from_fn(|i| m.0[i] & filter.0[i]));
@@ -277,7 +282,7 @@ mod tests {
         for expected in chunk.sections() {
             assert_eq!(&Section::read(&mut data).unwrap(), &**expected);
         }
-        assert!(data.is_empty());
+        assert_eq!(data, []);
         input = &input[size..];
         assert_eq!(read_varint(&mut input).unwrap(), 1);
         assert_eq!(read_u8(&mut input).unwrap(), 0x12);

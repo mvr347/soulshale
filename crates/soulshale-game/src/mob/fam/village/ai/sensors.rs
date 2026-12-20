@@ -37,7 +37,12 @@ pub fn sensor_requires(s: &Sensor) -> &'static [M] {
 /// `VillagerHostilesSensor.ACCEPTABLE_DISTANCE_FROM_HOSTILES`.
 fn hostile_distance(kind: Kind) -> Option<f32> {
     Some(match kind {
-        Kind::Drowned | Kind::Husk | Kind::Vex | Kind::Zombie | Kind::ZombieVillager => 8.0,
+        Kind::Drowned
+        | Kind::Husk
+        | Kind::Frostbite
+        | Kind::Vex
+        | Kind::Zombie
+        | Kind::ZombieVillager => 8.0,
         Kind::Evoker | Kind::Illusioner | Kind::Ravager => 12.0,
         Kind::Pillager => 15.0,
         Kind::Vindicator | Kind::Zoglin => 10.0,
@@ -77,7 +82,8 @@ pub fn sensor_tick(t: &mut Tick<'_, '_>, s: Sensor) {
             let prof = vs(t.mob_ref()).profession;
             let dim: std::sync::Arc<str> = t.env.dimension.into();
             let mut sites = Vec::new();
-            for x in -4..=4 {
+            // A profession without a secondary POI finds none: its scan reads nothing.
+            for x in (-4..=4).filter(|_| v::has_secondary_poi(prof)) {
                 for y in -2..=2 {
                     for z in -4..=4 {
                         let p = center.offset(x, y, z);

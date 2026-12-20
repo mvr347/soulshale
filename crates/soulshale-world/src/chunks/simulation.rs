@@ -6,7 +6,15 @@
 //! in the iteration order of this map, and the random ticks of all chunks share one LCG
 //! (`randValue`) and the level random. A different chunk order gives different random tick
 //! positions; the parity scenarios compare them tick by tick.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "Java's HashCommon.mix and fastutil table sizing, ported cast for cast"
+)]
 
+use soulshale_base::jcast;
 use std::collections::VecDeque;
 
 use soulshale_base::ChunkPos;
@@ -21,18 +29,9 @@ const BLOCK_TICKING: u8 = 32;
 /// `ChunkLevel.MAX_LEVEL + 1`: the source level of a chunk without simulation tickets.
 const NO_TICKET: u8 = 45;
 /// `ChunkPos.INVALID_CHUNK_POS`: the source node of `ChunkTracker`.
-const SOURCE: i64 = pack(1_875_066, 1_875_066);
+const SOURCE: i64 = ChunkPos::new(1_875_066, 1_875_066).as_long();
 /// `DynamicGraphMinFixedPoint.NO_COMPUTED_LEVEL`.
 const NO_COMPUTED: u8 = 255;
-
-/// `ChunkPos.pack`.
-const fn pack(x: i32, z: i32) -> i64 {
-    (x as i64 & 0xFFFF_FFFF) | ((z as i64 & 0xFFFF_FFFF) << 32)
-}
-
-fn unpack(key: i64) -> ChunkPos {
-    ChunkPos::new(key as i32, (key >> 32) as i32)
-}
 
 /// The simulation levels of one world.
 #[derive(Debug)]
@@ -67,12 +66,12 @@ impl SimulationLevels {
     /// The simulation level of a chunk (33 if none).
     #[inline]
     pub fn level(&self, pos: ChunkPos) -> u8 {
-        self.chunks.get(pack(pos.x, pos.z)).unwrap_or(UNTRACKED)
+        self.chunks.get(pos.as_long()).unwrap_or(UNTRACKED)
     }
 
     /// Every chunk below level 33 with its level, in Vanilla's iteration order.
     pub fn iter(&self) -> impl Iterator<Item = (ChunkPos, u8)> + '_ {
-        self.chunks.iter().map(|(k, v)| (unpack(k), v))
+        self.chunks.iter().map(|(k, v)| (ChunkPos::from_long(k), v))
     }
 
     /// Collects the chunks whose level rises above block ticking from now on
@@ -91,14 +90,13 @@ impl SimulationLevels {
     pub fn add_ticket(&mut self, pos: ChunkPos, level: u8) {
         let tickets = self.tickets.entry(pos).or_default();
         let old = lowest(tickets);
-        match tickets.iter_mut().find(|t| t.0 == level) {
-            // The same ticket again: Vanilla only resets its timeout.
-            Some(t) => t.1 += 1,
-            None => {
-                tickets.push((level, 1));
-                if level < old {
-                    self.update(pack(pos.x, pos.z), level, true);
-                }
+        // The same ticket again: Vanilla only resets its timeout.
+        if let Some(t) = tickets.iter_mut().find(|t| t.0 == level) {
+            t.1 += 1;
+        } else {
+            tickets.push((level, 1));
+            if level < old {
+                self.update(pos.as_long(), level, true);
             }
         }
     }
@@ -120,7 +118,7 @@ impl SimulationLevels {
         if tickets.is_empty() {
             self.tickets.remove(&pos);
         }
-        self.update(pack(pos.x, pos.z), new, false);
+        self.update(pos.as_long(), new, false);
     }
 
     /// `DynamicGraphMinFixedPoint.runUpdates(Integer.MAX_VALUE)`.
@@ -150,7 +148,7 @@ impl SimulationLevels {
 
     fn source_level(&self, node: i64) -> u8 {
         self.tickets
-            .get(&unpack(node))
+            .get(&ChunkPos::from_long(node))
             .map_or(NO_TICKET, |t| lowest(t))
     }
 
@@ -160,7 +158,7 @@ impl SimulationLevels {
 
     fn set_level(&mut self, node: i64, level: u8) {
         if self.track_cooled && level > BLOCK_TICKING && self.get_level(node) <= BLOCK_TICKING {
-            self.cooled.push(unpack(node));
+            self.cooled.push(ChunkPos::from_long(node));
         }
         if level >= UNTRACKED {
             self.chunks.remove(node);
@@ -248,10 +246,10 @@ impl SimulationLevels {
         if only_decrease && level >= LEVEL_COUNT - 2 {
             return;
         }
-        let pos = unpack(node);
+        let pos = ChunkPos::from_long(node);
         for dx in -1..=1 {
             for dz in -1..=1 {
-                let neighbor = pack(pos.x + dx, pos.z + dz);
+                let neighbor = ChunkPos::new(pos.x + dx, pos.z + dz).as_long();
                 if neighbor != node {
                     self.check_neighbor(node, neighbor, level, only_decrease);
                 }
@@ -262,10 +260,10 @@ impl SimulationLevels {
     /// `ChunkTracker.getComputedLevel`.
     fn computed_level(&self, node: i64, known_parent: i64, known_level: u8) -> u8 {
         let mut computed = known_level;
-        let pos = unpack(node);
+        let pos = ChunkPos::from_long(node);
         for dx in -1..=1 {
             for dz in -1..=1 {
-                let mut neighbor = pack(pos.x + dx, pos.z + dz);
+                let mut neighbor = ChunkPos::new(pos.x + dx, pos.z + dz).as_long();
                 if neighbor == node {
                     neighbor = SOURCE;
                 }
@@ -416,8 +414,8 @@ struct OpenHashMap {
 /// `HashCommon.mix`.
 fn mix(x: i64) -> i64 {
     let h = x.wrapping_mul(-7_046_029_254_386_353_131);
-    let h = h ^ ((h as u64) >> 32) as i64;
-    h ^ ((h as u64) >> 16) as i64
+    let h = h ^ (h.cast_unsigned() >> 32) as i64;
+    h ^ (h.cast_unsigned() >> 16) as i64
 }
 
 /// `HashCommon.arraySize`.
@@ -449,7 +447,7 @@ impl OpenHashMap {
 
     #[inline]
     fn slot(&self, k: i64) -> usize {
-        (mix(k) as i32 as usize) & self.mask
+        (jcast::l2i(mix(k)) as usize) & self.mask
     }
 
     /// `find`: `Ok(slot)` of the key or `Err(free slot)`.
@@ -549,7 +547,7 @@ impl OpenHashMap {
             while self.key[i] == 0 {
                 i -= 1;
             }
-            let mut pos = (mix(self.key[i]) as i32 as usize) & mask;
+            let mut pos = (jcast::l2i(mix(self.key[i])) as usize) & mask;
             while key[pos] != 0 {
                 pos = (pos + 1) & mask;
             }

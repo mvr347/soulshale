@@ -1,16 +1,23 @@
 //! Decorated pots (`DecoratedPotBlock`, `DecoratedPotBlockEntity`): sherds on four sides and
 //! one stack of items inside (`ContainerSingleItem`), wobbling when used.
 
+use crate::actions::{BlockNbt, Game};
+
 use soulshale_base::BlockPos;
+use soulshale_base::jcast;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::components::ids as components;
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, UseContext, sound_id};
 use crate::item::{self, ItemStack};
-use crate::level::block_entity::{load_component, save_component};
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{BlockEntity, Level, SOUND_BLOCKS};
+
+use crate::game_events::events;
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
+pub use soulshale_item::components::sherds_of;
 
 /// `DecoratedPotBlockEntity.EVENT_POT_WOBBLES`.
 const EVENT_WOBBLE: i32 = 1;
@@ -18,23 +25,12 @@ const EVENT_WOBBLE: i32 = 1;
 const WOBBLE_POSITIVE: i32 = 0;
 const WOBBLE_NEGATIVE: i32 = 1;
 
-/// The data of a `DecoratedPotBlockEntity`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct DecoratedPot {
-    /// `sherds` (a `minecraft:pot_decorations` value; `None` for no decorations).
-    pub sherds: Option<Box<[u8]>>,
-    /// The stack inside.
-    pub item: ItemStack,
-    /// `LootTable` not rolled yet.
-    pub loot_table: Option<String>,
-    /// `LootTableSeed`.
-    pub loot_seed: i64,
-}
+pub use crate::state::block::pot::DecoratedPot;
 
 impl DecoratedPot {
     /// `loadAdditional`.
     pub fn load(&mut self, nbt: &Compound) {
-        self.sherds = load_component(nbt, "sherds", components::POT_DECORATIONS)
+        self.sherds = Game::load_component(nbt, "sherds", components::POT_DECORATIONS)
             .filter(|v| !is_empty_decorations(v));
         self.loot_table = match nbt.get("LootTable") {
             Some(Tag::String(t)) => Some(t.clone()),
@@ -50,7 +46,7 @@ impl DecoratedPot {
     /// `saveAdditional` (the update tag is `saveCustomOnly`, the same).
     pub fn save(&self, out: &mut Compound) {
         if let Some(sherds) = &self.sherds {
-            save_component(out, "sherds", components::POT_DECORATIONS, sherds);
+            Game::save_component(out, "sherds", components::POT_DECORATIONS, sherds);
         }
         if let Some(table) = &self.loot_table {
             out.insert("LootTable", Tag::String(table.clone()));
@@ -97,27 +93,6 @@ impl DecoratedPot {
     /// front, right); sides without one are skipped.
     pub fn sherd_items(&self) -> Vec<ItemStack> {
         self.sherds.as_deref().map(sherds_of).unwrap_or_default()
-    }
-}
-
-/// The sherd items of a `minecraft:pot_decorations` value in the order a cracked pot drops
-/// them (left, back, front, right); sides without one are skipped.
-pub fn sherds_of(value: &[u8]) -> Vec<ItemStack> {
-    {
-        let mut r = soulshale_protocol::codec::Reader::new(value);
-        // back, left, right, front
-        let mut sides: [ItemStack; 4] = Default::default();
-        for side in &mut sides {
-            match ItemStack::decode_template_optional(&mut r) {
-                Ok(stack) => *side = stack,
-                Err(_) => return Vec::new(),
-            }
-        }
-        let [back, left, right, front] = sides;
-        [left, back, front, right]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect()
     }
 }
 
@@ -193,7 +168,7 @@ fn use_item_on(
         } else {
             pot.item.grow(1);
         }
-        pot.item.count as f32 / item::max_stack_size(&pot.item) as f32
+        jcast::i2f(pot.item.count) / jcast::i2f(item::max_stack_size(&pot.item))
     } else {
         0.0
     };
@@ -206,7 +181,7 @@ fn use_item_on(
         0.7 + 0.5 * pitch_bend,
     );
     level.send_particles(
-        crate::level::particles::simple("minecraft:dust_plume"),
+        crate::particles::simple("minecraft:dust_plume"),
         soulshale_base::Vec3::new(
             f64::from(pos.x) + 0.5,
             f64::from(pos.y) + 1.2,
@@ -216,8 +191,10 @@ fn use_item_on(
         soulshale_base::Vec3::ZERO,
         0.0,
     );
+    // `setChanged` (saved with the chunk) without `sendBlockUpdated`: clients learn the
+    // item when the chunk is sent again.
+    level.block_entities.touch(pos.chunk());
     super::container::set_changed(level, pos);
-    level.block_entity_changed(pos);
     level.game_event_block(
         events().block_change,
         pos,

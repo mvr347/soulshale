@@ -3,6 +3,428 @@
 The changes of each Soulshale release for players and server owners; the GitHub release of a
 version shows its section.
 
+## 0.1.0-beta.34
+
+### Downloads
+
+- New 32-bit x86 downloads support Linux with glibc 2.28 or later and Windows 10 or Server 2016
+  or later. Both require SSE2 and come without bundled plugins.
+- Applications can now run Soulshale as a native library on Linux, Windows and macOS. Each
+  `soulshale-embed` archive includes the C header. The library runs one server at a time
+  with plugins disabled.
+
+### Worlds
+
+- Saving a chunk before it starts ticking now preserves scheduled block and fluid updates.
+  This fixes cases where water stopped flowing over open air.
+- Save commands and backups now report failures when the server cannot write `level.dat`
+  or save chunks. Pending chunk writes remain queued for retry.
+- Imported dimensions now load terrain, entities and points of interest together even when a
+  dimension folder contains a complete world save. If both locations contain conflicting data,
+  the server stops before opening either one.
+- Region files with missing padding at the end now load without regenerating the affected chunks.
+- If the server cannot read a chunk, it blocks writes to that chunk to prevent regeneration
+  from overwriting the original data. It also detects conflicting Anvil and Soulshale files
+  for the same region.
+- Unreadable chunks no longer stall startup. They and any neighbouring chunks that depend on
+  them stay unloaded.
+- If the server cannot read a chunk needed for a player to join, it now disconnects the
+  player with a clear error and leaves the affected world and player data intact.
+- When resuming an interrupted world conversion, the server checks file contents before
+  removing the originals.
+- Fixed lighting gaps in newly generated chunks, including chunks saved and reloaded before
+  lighting finished.
+- When converting an Anvil world to the Soulshale format, the server now recalculates incomplete
+  lighting during conversion if all eight neighbouring chunks are complete. This saves work
+  when players first visit the area.
+
+### Fixes
+
+- Delayed movement packets now account for earlier jumps and collisions before the server checks
+  speed, reducing cases where players get teleported back.
+- Players keep sprinting across dimension changes, enter End portals on the right tick and
+  slide down honey blocks even when the client still shows them level with the top.
+- Projectiles thrown while jumping use the player's ground contact at the moment of the throw.
+  Players who die while moving drop their items where they died.
+- Slimes, magma cubes and sulfur cubes no longer jump too high after being knocked upwards.
+- Loot functions and recipe components preserve large whole numbers in item data.
+- Breaking a container now drops its contents even if a neighbouring block immediately takes
+  its place.
+- Newly generated End gateways now start with an age of zero.
+
+### Server settings and connections
+
+- The new per-world setting `movement.too-fast-exempt` skips the player and vehicle speed checks
+  for the listed names or UUIDs. The list is empty by default.
+- During a burst of logins, extra connections can wait up to 10 seconds for a free login slot.
+- Empty servers can now sleep with the bundled plugins loaded. A running trim or a pending undo
+  keeps the server awake. A paused trim stays paused after the server wakes up.
+- When a relay asks a tunnel to move, players transfer automatically and see a short loading
+  screen. Players on clients older than 1.20.5 need to rejoin.
+
+### Performance
+
+- Data packs with frequent nearby entity searches benefit from faster command selectors.
+  The server also prepares item, block and entity tags once when it loads or reloads data packs.
+- Data pack functions now run consecutive plain commands without queuing each line. Selectors
+  that only need a count can skip building a list of matching entities.
+- The server allocates fewer temporary buffers when processing damage.
+- Large pregeneration jobs switch from a spiral to 32 × 32 chunk regions so neighbouring chunks
+  stay in memory while they are needed.
+- The server only recompresses chunk packets when another player requests the chunk and a worker
+  is free. The default `performance.chunks.packet-recompression` level changes from 11 to 9.
+
+### Plugins
+
+- Scheduled plugin tasks can access player inventories across worlds.
+  Asynchronous tasks can now read the latest item stack after a player joins.
+  After a player reconnects, plugins can no longer use old inventory references to read
+  or change items in the new session.
+  Plugins can now distinguish empty slots from read failures in player inventories and ender
+  chests.
+- During player actions, plugins can update other players' inventories and teleport them
+  even when they are in another world.
+- Plugins can inspect the original slot contents before allowing a Creative mode inventory
+  change or item drop.
+- When a player picks a block or entity, plugins can update the player's inventory, including
+  the personal crafting grid and the item on the cursor.
+- Plugins can see who is viewing either half of a double chest during open and close events.
+- Custom trades retain their use counts when a player closes the trading window.
+- When a plugin makes a player drop an item, the server now removes it from the original slot
+  and spawns it in the world in one operation, including during right-click events.
+- If the server stops while returning items from a plugin's virtual inventory, it can resume
+  the return at the next login without giving the player the same items twice.
+- Asynchronous teleports now report failure to plugins if the destination chunk fails to load.
+- Fixed cross-world teleports initiated by plugins and block reads during physics events.
+- Tab completion works again for plugin commands. Plugins can use the sender's location
+  and suggest only players the sender can see.
+- Breaking a custom block now gives the drops and experience specified by plugins without
+  also dropping the underlying block, such as a note block.
+- Plugins can change player attributes while mining and check respawn locations during
+  interactions and block breaks. They can also set or clear another player's respawn point
+  during gameplay events.
+- Changing base damage in a plugin no longer counts it twice when recalculating damage.
+  Plugins can remove entities during mob death events without losing kill credit.
+- Plugins can read current player data during disconnects and game mode changes, and check
+  view and simulation distances when players take damage or die.
+- Plugins can update health, hunger and experience during movement, interaction and block
+  break events. Local teleports and status effects take effect immediately during movement
+  and right-click events.
+- Plugins can equip mobs before they appear, write persistent data during spawn events,
+  read it during removal and inspect entity attributes at death.
+- Plugins can make item displays glow when a mob takes damage in the same world.
+  Clearing a plugin's glow setting no longer removes a potion's glow.
+- Plugins can spawn temporary projectiles that disappear when the world reloads.
+- World editing plugins now load server biomes at startup and paste them at the selected
+  height. Copying, cutting, pasting and undoing edits preserve chest contents.
+  Cutting and pasting a selection now preserves armor stands and their equipment, even
+  after reloading a newly saved clipboard.
+- Editing one line of a sign preserves the text and formatting on the other lines.
+- Chests opened by plugins now show their default titles in the player's language.
+  Custom names stay unchanged.
+- The Java plugin layer now releases unused buffers and clears idle caches to reduce memory use.
+- Fixed a hang on Windows when plugins create worlds.
+- Plugins see world spawn changes immediately during gameplay events. Extra worlds retain
+  their updated spawn points after a restart.
+- Chunks kept loaded by plugins now have their entities and block entities ready when the
+  world opens. Invalid terrain generators are reported before the world opens.
+- The server now reports save failures to plugins and keeps extra worlds loaded if a write fails.
+- Copies of entities now retain their persistent plugin data.
+- World generation plugins can read existing block entities and write new ones to the correct
+  chunk without replacing unrelated container data.
+- Plugins can clear individual block and entity properties, check who ignited a creeper and
+  detect whether an empty server has paused or proxy forwarding is enabled.
+- Plugins can add custom brewing recipes. Brewing stands check these before the built-in recipes.
+- Fixed hand swings, wake-up animations and critical hit effects sent by plugins.
+- The tab list now refreshes server statistics every 10 seconds by default, up from once a minute.
+
+## 0.1.0-beta.33
+
+### Important
+
+- Native plugin packages now have the file extension `.soul` instead of `.vlp`. The server loads
+  only `.soul` files from `plugins/`: rename an installed `<name>.vlp` to `<name>.soul` (or
+  download the package of the new release). Plugin folders with `plugin.toml` load as before.
+- Release downloads no longer include the single zip with every platform; download the package
+  for your platform.
+
+### Fixes
+
+- Data packs that name a tag without a namespace (`#logs` instead of `#minecraft:logs`) load
+  again, like in Vanilla. Recipes, enchantments, bone meal features, dimension timelines and
+  item tags are all covered.
+- A recipe whose ingredient is an existing but empty item tag loads like in Vanilla and never
+  matches; only a missing tag stops the pack from loading.
+- Mobs look at a player's eyes at the right height when the player stands in scaffolding, and a
+  falling player crouches under a block like in Vanilla.
+- With the default profile, the Nether and the End no longer run one tick behind the Overworld
+  when dimensions tick in parallel (scheduled block and fluid ticks, mob timers).
+- A player sent back to the configuration phase is no longer kicked for sending too many packets.
+- Creating a world from a plugin no longer hangs the server for up to a minute.
+- Saving the world copes with file systems that lack some functions and leaves no temporary
+  files behind when a save fails; the current state is never lost.
+- The dragon fight no longer stalls the server while the End's arena is generated
+  (`performance.chunks.dragon-arena-in-background`, off in the `vanilla` profile).
+
+### Performance
+
+- The Vanilla data is kept in one file in the cache instead of thousands, so the server starts
+  much faster on SD cards and slow disks.
+- Biome sampling during world generation is faster, with identical results.
+
+### Browser server
+
+- Tab completes commands in the console.
+- A server with 512 MB uses its memory properly and no longer drops to view distance 2.
+
+### Plugins
+
+- Bundles the Open Bukkit Layer 0.1.37: plugins like Veinminer can change player attributes and
+  potion effects while a block is being mined, and more Paper plugin internals.
+- The distant terrain plugin reads 26.4 chunks, so Distant Horizons shows far terrain.
+
+## 0.1.0-beta.32
+
+### Important
+
+- A data pack with errors in its loot tables, predicates, item modifiers, recipes or
+  advancements now stops the server from starting, like in Vanilla 26.4; the log lists every
+  broken entry. `/reload` with such a pack keeps the old data. Start with
+  `soulshale run --safeMode` to load only the Vanilla data and fix or remove the pack.
+
+### Fixes
+
+- Mobs whose state changed while no player was near show the right state to players who come
+  by later (a bat that woke up no longer flies without flapping its wings).
+- Items and experience orbs touching several lava or fire blocks burn like in Vanilla.
+- Players break blocks at their place in the tick, as in Vanilla, so drops and nearby mobs
+  behave the same.
+- Boats, buckets, lily pads, frogspawn and spawn eggs used while crouching or swimming land
+  where Vanilla puts them.
+- Mob speeds and passenger heights use Vanilla's exact values.
+- Teleporting to another world is fast again on a busy machine.
+- The server thread no longer stalls on a busy machine while background threads hold a lock.
+
+### Plugins
+
+- Bundles the Open Bukkit Layer 0.1.36: many more Paper and CraftBukkit internals that popular
+  plugins use (plugin management, inventories and workstation menus, books, loot tables, block
+  states, entities, schedulers), EcoItems recipes in the crafting table, CommandAPI arguments,
+  and fixes for JourneyMap, ZNPCs and others.
+- Plugins that set the value of an experience orb, the owner or thrower of an item, or the
+  block of primed TNT when spawning it keep those values.
+
+### Performance
+
+- With 500 players spread out, ticks are shorter (light checks, mob spawning and chunk
+  grouping got cheaper).
+
+### Other
+
+- Worlds last saved by Minecraft 1.12 to 1.19 are now upgraded at startup by default
+  (`storage.upgrade-old-worlds = true`), the way Vanilla's `--forceUpgrade` does; the original
+  folder is kept as `<level>-before-upgrade-<data version>/`. Set the switch to `false` to have
+  such worlds refused as before.
+
+- The default profile `paper` is now called `balanced`: faster than Vanilla without changing
+  anything players notice. Its values stay the same. The profile `technical` was removed (it had
+  Vanilla's values). A `soulshale.toml` with `profile = "paper"` or `"technical"` is rewritten
+  to `"balanced"` or `"vanilla"` on the next start; `SOULSHALE_PROFILE` still accepts the old
+  names with a warning.
+- `/soulshale tablist`, `/soulshale maintenance` and `/soulshale fork` were removed; plugins
+  provide these. Their settings (`maintenance.*`, `backup.skip-forks`) are dropped from
+  `soulshale.toml` on the next start. A server that was in maintenance mode logs a warning and
+  lets everyone join. Fork folders stay untouched but no longer load (the log names them); a
+  player who was inside a fork joins at the spawn with their own inventory.
+- The voice chat for the Simple Voice Chat mod is now an optional plugin
+  (`soulshale-<version>-mc<minecraft>-voice.vlp` of the release, into `plugins/`) instead of a
+  part of the server. Players hear and talk as before. On the next start the `[voice]` section of
+  `soulshale.toml` moves once into `plugins/soulshale-voice/config.toml`, with the same port and
+  settings; `/soulshale voice` is now `/voice` ([voice chat](docs/voice.md)).
+- Trimming barely visited chunks moved out of the server into the plugin `soulshale-trim`
+  (package `<release>-trim.vlp`): the command is now `/trim` instead of `/soulshale trim`, and
+  the offline command `soulshale trim` was removed. A `[trim]` section of `soulshale.toml` moves
+  once into `plugins/soulshale-trim/config.toml`; an unfinished trim goes on and existing undo
+  stores stay usable once the plugin is installed. The server still does the removal itself:
+  only chunks that are not loaded, have no player near and were not saved since the scan.
+- New optional plugin for live server numbers in the tab list
+  (`soulshale-<version>-mc<minecraft>-tablist.vlp` of the release, into `plugins/`): the footer
+  of every player's list shows the server's RAM and CPU (optionally the tick time), updated every
+  minute ([tab-list numbers](docs/tablist.md)).
+
+## 0.1.0-beta.31
+
+Version 0.1.0-beta.30 was skipped: its release build stopped before publishing.
+
+### Fixes
+
+- Data packs whose functions grant or revoke the pack's own advancements load completely again;
+  such functions were dropped at startup since the 26.4 builds.
+- Data pack files that are not saved as UTF-8 load like in Vanilla, function files also split
+  lines at a lone carriage return, and files with invalid names are skipped with a warning.
+- Fall damage follows Minecraft 26.4: water on the way down cancels it, lava halves it, and
+  climbing, cobwebs, berry bushes and portals reset the fall height.
+- The Ender Dragon aims its fireballs and turns its head like in Vanilla.
+- Flowing water and lava, riding, vehicles, dying players, minecart pushes, explosion drops,
+  portal passengers and the floating kick behave like Vanilla in more cases.
+- Command output lists compound keys in the same order as Vanilla.
+- Worlds from before Minecraft 1.20 are never regenerated or saved over by accident.
+- Large `/fill`, `/clone` and `/place` commands and explosions no longer freeze a server with
+  thousands of mobs: the mobs' paths are checked once per command instead of once per block.
+- Starting a world on a fully loaded machine no longer waits on low-priority helper threads for
+  the spawn chunks.
+- Older Java clients see flowing water and lava correctly again.
+
+### Plugins
+
+- Plugins can change the world directly inside event handlers, like on Paper.
+- Calling a plugin event costs much less (about a third of the time before).
+- Plugins get more of the server: structure templates, more server and player events, slots
+  of any container, binary NBT and block entity data.
+- Bundles the Open Bukkit Layer 0.1.35.
+
+### Performance
+
+- Ticks with many players are faster again: chunk packets are recompressed only at the lowest
+  priority (with 500 players about 25 % shorter ticks and 14 % less memory in our tests).
+- Less per-tick bookkeeping on the world thread with many players; hoppers sleep at busy
+  blocks; points of interest are indexed per chunk column.
+- Shorter startup log: details moved to the debug level.
+
+### Other
+
+- Soulshale runs in a browser tab (experimental) and the core builds for WebAssembly and Windows.
+- Session recordings cover the Nether and the End.
+
+## 0.1.0-beta.29
+
+### Fixes
+
+- New players joining a busy machine no longer stall the world for many seconds: loading
+  advancements and rebuilding the terrain generator no longer hold a lock the world waits for.
+- Worlds upgraded from an older data version keep their scheduled water and lava ticks, so flowing
+  fluids carry on after an update.
+- Chunks, entities and points of interest upgraded from older versions are saved in the current
+  format once, instead of being converted again on every load; unknown entity data from mods is kept.
+- Cobwebs, sweet berry bushes and powder snow slow players like in Vanilla, so jumps in them no
+  longer cost extra hunger.
+- Landing players get the blocks below them resent like in Vanilla.
+- Equipping armour or gear by command, loot, dispenser or menu plays the equip sound and game event
+  like Vanilla, for players and mobs.
+- Open container menus update in the same tick as in Vanilla when a furnace or hopper changes them;
+  brewing stands show their bottles correctly.
+- Advancement triggers such as waxing copper check the block as it was when the trigger fired.
+- All game modes (Survival, Creative, Adventure, Spectator, Hardcore) are compared with Vanilla.
+
+### Plugins
+
+- Plugin worlds are named like on Paper (for example `worlds_scen`), settings in `bukkit.yml` and
+  `spigot.yml` move to the new name once, and plugin worlds stored in the folder layout used before
+  December 5 are taken over on first use.
+- Player events that fire while a player ticks (statistics, movement states, effects) see the
+  player in its world, so plugins can read position, health and inventory there.
+- When a server hangs, plugins can add a report to the watchdog's log, such as the Java thread dump.
+
+### Performance
+
+- Entity lanes are off by default; they rarely applied in real worlds and cost time on every tick.
+  A `soulshale.toml` that sets `entity-lanes` keeps its value.
+- Large `/fill` commands run faster, and finding chunks that are ready to send costs much less.
+- Servers with 128 MiB size their world generation caches to the memory budget.
+
+## 0.1.0-beta.28
+
+### Fixes
+
+- Windows: the server no longer stops without a report when a plugin creates worlds, such as
+  PlotSquared's plot world setup.
+- Mob AI and physics match Vanilla in 25 more cases, among them ghast fireballs, frogs, shulkers,
+  dolphins, allays, vexes, the ender dragon, the wither and items pushed by pistons into cobwebs.
+- Players and experience orbs standing at block edges use the block they stand on like Vanilla, for
+  friction, step sounds, fall damage and sprint particles.
+- Chat from a hidden sender is sent as disguised chat, and recipe unlocks on pickup, effect data and
+  hand drops reach clients like on Vanilla.
+- End crystal explosions started outside the entity tick run as in Vanilla.
+
+### Plugins
+
+- Open Bukkit Layer 0.1.34: LuckPerms stays enabled next to plugins such as PlotSquared, and entity
+  location and velocity lookups are faster.
+- Plugin code no longer runs while the server holds an internal lock, so plugins that call back
+  into the server from disable or from structure generation cannot deadlock it.
+- Plugin block writes without physics no longer run placement logic, and plugins can save an online
+  player's data.
+
+### Performance
+
+- Entities tick in ordered lanes on several cores, with tick links and points of interest kept in the
+  right lane.
+- Chunk packets are recompressed only while the compute pool is idle, world generation reuses its
+  work buffers, and light updates after block changes keep finished results.
+- The paper profile updates the locator bar every 5 ticks.
+
+## 0.1.0-beta.27
+
+### Fixes
+
+- Players are no longer disconnected with "Failed to decode packet" when an item with a hidden
+  tooltip is shown, such as the banner a raid captain wears.
+- Breaking blocks matches Vanilla: dig particles and sounds arrive on time and stop at full
+  progress, and an early finish after looking away breaks the block when Vanilla would.
+- Operators are no longer kicked for sending many commands at once, so schematics can be pasted
+  with commands.
+- Saved chunks, biome borders of worlds from before 26.4, recipe lists and the time sync match
+  Vanilla.
+- Many more packets reach clients in the same order and form as on Vanilla: events, attributes,
+  light updates, entity tracking and dimension changes.
+
+### Server
+
+- New servers show "A Soulshale Server" as their default message of the day.
+- An older Bukkit layer folder is moved away when the Open Bukkit Layer is installed, so only one
+  layer starts.
+- Every server thread has a fixed stack size, and a run that ended without a shutdown is noted
+  in the log on the next start.
+- Logins refused for another protocol version are logged with the client's version.
+
+## 0.1.0-beta.26
+
+### Minecraft 26.4
+
+- Soulshale runs Minecraft Java 26.4. Worlds from 26.3 are upgraded when they load; world
+  generation, biomes per block and the new blocks behave as in Vanilla 26.4.
+- Bedrock players join with Bedrock 26.70.
+
+### Gameplay
+
+- Mobs spawn and despawn across the whole view distance like in Vanilla, so nights have as many
+  monsters as they should.
+- Mob follow range bonuses are drawn in Vanilla's order, and raiders spawn facing and walking
+  through villages as in Vanilla.
+- Anti-Xray and the fast-break check are off in every profile by default.
+- A dig the client resumes after an abort is accepted.
+
+### Performance
+
+- A server woken from sleep no longer keeps one CPU core busy.
+- Less work while the server is idle: fewer idle threads and cheaper chunk scheduling.
+- Tracking and the locator bar cost less with many players close together.
+
+### Plugins
+
+- Open Bukkit Layer 0.1.32 runs on Minecraft 26.4. Plugins still see the Paper 26.3 API, so the
+  blocks and items new in 26.4 appear to them as air for now; the world keeps them.
+- Plugins can load an online player's saved data again.
+- Plugin generator worlds place structure pieces only with decorations and find their first spawn
+  from chunk 0, 0.
+
+### Server owners
+
+- Settings that only repeated a Vanilla game rule or server property are gone; use the Vanilla one.
+- The control socket offers command suggestions and coloured output and log lines.
+- Fatal errors on Windows leave a line in the log.
+- aarch64 Linux releases are built natively.
+
 ## 0.1.0-beta.25
 
 ### Plugins

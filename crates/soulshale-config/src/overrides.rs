@@ -86,8 +86,7 @@ pub(crate) fn property_vars(var: impl Fn(&str) -> Option<String>) -> Vec<(&'stat
 /// replaces the file's value (see [`property_vars`]).
 pub fn property_override(key: &str) -> Option<String> {
     let env = env_name(key);
-    std::env::var(&env)
-        .ok()
+    crate::variable(&env)
         .and_then(|value| property_vars(|name| (name == env).then(|| value.clone())).pop())
         .map(|(_, value)| value)
 }
@@ -142,7 +141,10 @@ pub(crate) fn apply_properties(
 
 /// The report for `SOULSHALE_PROFILE` when it selects another profile than the file.
 pub(crate) fn profile_override(env: Option<&str>, file: Option<&str>) -> Option<Override> {
-    let (value, file_value) = (Profile::parse(env?)?, Profile::parse(file?)?);
+    let (value, file_value) = (
+        Profile::parse_or_retired(env?)?,
+        Profile::parse_or_retired(file?)?,
+    );
     (value != file_value).then(|| Override {
         file: SOULSHALE_FILE,
         key: "profile".to_owned(),

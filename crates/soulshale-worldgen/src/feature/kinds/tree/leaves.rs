@@ -2,11 +2,12 @@
 //! (`TreeFeature.updateLeaves`) and the blocks at the tree's outer faces update their shapes
 //! (`StructureTemplate.updateShapeAtEdge`).
 
+use soulshale_base::jcast;
 use soulshale_base::{BlockPos, Direction};
 
 use super::{JavaHashSet, TREE_UPDATE_FLAGS, TreeBlocks};
-use crate::behaviour::{self, IntProperty};
 use crate::feature::region::WorldGenRegion;
+use soulshale_data::block::property::DISTANCE;
 
 /// `LeavesBlock.DECAY_DISTANCE`: the largest leaves distance.
 const MAX_DISTANCE: usize = 7;
@@ -50,12 +51,21 @@ impl BoundingBox {
             && pos.y <= self.max.y
     }
 
+    /// The offset of `pos` (inside the box) from the minimum corner.
+    pub fn local(&self, pos: BlockPos) -> (usize, usize, usize) {
+        (
+            jcast::index(pos.x - self.min.x),
+            jcast::index(pos.y - self.min.y),
+            jcast::index(pos.z - self.min.z),
+        )
+    }
+
     /// `getXSpan()`, `getYSpan()`, `getZSpan()`.
     fn spans(&self) -> [usize; 3] {
         [
-            (self.max.x - self.min.x + 1) as usize,
-            (self.max.y - self.min.y + 1) as usize,
-            (self.max.z - self.min.z + 1) as usize,
+            jcast::index(self.max.x - self.min.x + 1),
+            jcast::index(self.max.y - self.min.y + 1),
+            jcast::index(self.max.z - self.min.z + 1),
         ]
     }
 }
@@ -124,11 +134,11 @@ impl VoxelShape {
                         };
                         if !last_full && full {
                             let (x, y, z) = to_xyz(a, b, c);
-                            consumer(negative, x as i32, y as i32, z as i32);
+                            consumer(negative, jcast::len(x), jcast::len(y), jcast::len(z));
                         }
                         if last_full && !full {
                             let (x, y, z) = to_xyz(a, b, c - 1);
-                            consumer(positive, x as i32, y as i32, z as i32);
+                            consumer(positive, jcast::len(x), jcast::len(y), jcast::len(z));
                         }
                         last_full = full;
                     }
@@ -146,8 +156,8 @@ fn optional_distance(
     if blocks.prevents_nearby_leaf_decay.contains(state) {
         return Some(0);
     }
-    IntProperty::distance()
-        .get(state)
+    state
+        .get(DISTANCE)
         .and_then(|distance| usize::try_from(distance).ok())
 }
 
@@ -163,65 +173,49 @@ pub fn update_leaves(
     roots: &JavaHashSet,
 ) -> VoxelShape {
     let mut shape = VoxelShape::new(bounds.spans());
-    let local = |pos: BlockPos| {
-        (
-            (pos.x - bounds.min.x) as usize,
-            (pos.y - bounds.min.y) as usize,
-            (pos.z - bounds.min.z) as usize,
-        )
-    };
-    for pos in decorations.iter().chain(roots.iter()) {
-        if bounds.is_inside(pos) {
-            let (x, y, z) = local(pos);
-            shape.fill(x, y, z);
+    let local = |pos: BlockPos| bounds.local(pos);
+    for pos in logs.iter().chain(decorations.iter()).chain(roots.iter()) {
+        let (x, y, z) = local(pos);
+        shape.fill(x, y, z);
+    }
+    // A breadth-first walk from the logs: each leaf block gets the distance of the level that
+    // reaches it first. Like Vanilla's `LongArrayList`s, both levels are stacks.
+    let mut to_check: Vec<BlockPos> = logs.iter().collect();
+    let mut next: Vec<BlockPos> = Vec::new();
+    let mut distance = 0;
+    while !to_check.is_empty() || !next.is_empty() {
+        if to_check.is_empty() {
+            to_check.append(&mut next);
+            distance += 1;
         }
-    }
-    let mut to_check: [JavaHashSet; MAX_DISTANCE] = Default::default();
-    for pos in logs.iter() {
-        to_check[0].insert(pos);
-    }
-    let mut smallest = 0;
-    loop {
-        while smallest < MAX_DISTANCE {
-            let Some(pos) = to_check[smallest].pop_first() else {
-                break;
-            };
-            if !bounds.is_inside(pos) {
+        let Some(pos) = to_check.pop() else {
+            break;
+        };
+        let neighbour_distance = distance + 1;
+        for direction in Direction::ALL {
+            let neighbour = pos.relative(direction);
+            if !bounds.is_inside(neighbour) {
                 continue;
             }
-            if smallest != 0 {
-                let state = level.block(pos);
+            let (nx, ny, nz) = local(neighbour);
+            if shape.is_full(nx, ny, nz) {
+                continue;
+            }
+            let state = level.block(neighbour);
+            if optional_distance(blocks, state).is_some_and(|d| d >= neighbour_distance) {
                 level.set_block(
-                    pos,
-                    IntProperty::distance().set(state, smallest as i32),
+                    neighbour,
+                    state.set(DISTANCE, jcast::len(neighbour_distance)),
                     TREE_UPDATE_FLAGS,
                 );
-            }
-            let (x, y, z) = local(pos);
-            shape.fill(x, y, z);
-            for direction in Direction::ALL {
-                let neighbour = pos.relative(direction);
-                if !bounds.is_inside(neighbour) {
-                    continue;
-                }
-                let (nx, ny, nz) = local(neighbour);
-                if shape.is_full(nx, ny, nz) {
-                    continue;
-                }
-                if let Some(distance) = optional_distance(blocks, level.block(neighbour)) {
-                    let new_distance = distance.min(smallest + 1);
-                    if new_distance < MAX_DISTANCE {
-                        to_check[new_distance].insert(neighbour);
-                        smallest = smallest.min(new_distance);
-                    }
+                shape.fill(nx, ny, nz);
+                if neighbour_distance + 1 < MAX_DISTANCE {
+                    next.push(neighbour);
                 }
             }
         }
-        if smallest >= MAX_DISTANCE {
-            return shape;
-        }
-        smallest += 1;
     }
+    shape
 }
 
 /// `StructureTemplate.updateShapeAtEdge(level, updateMode, shape, x, y, z)`: updates the shapes
@@ -239,11 +233,11 @@ pub fn update_shape_at_edge(
         let state = level.block(pos);
         let neighbour = level.block(neighbour_pos);
         let new_state =
-            behaviour::update_shape(level, state, pos, direction, neighbour_pos, neighbour);
+            soulshale_block::update_shape(level, state, pos, direction, neighbour_pos, neighbour);
         if state != new_state {
             level.set_block(pos, new_state, flags);
         }
-        let new_neighbour = behaviour::update_shape(
+        let new_neighbour = soulshale_block::update_shape(
             level,
             neighbour,
             neighbour_pos,

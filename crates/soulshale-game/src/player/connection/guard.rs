@@ -2,7 +2,7 @@
 //! (`immobile-check`), and the throttle of item uses and drops (`throttle`). Both are off in
 //! the `vanilla` profile.
 
-use std::time::{Duration, Instant};
+use soulshale_platform::time::Duration;
 
 use soulshale_protocol::packets::play::serverbound::DigAction;
 use soulshale_protocol::sets::ServerboundPlay;
@@ -14,17 +14,7 @@ const USE_WINDOW: Duration = Duration::from_millis(30);
 /// Drops in one tick beyond which the player is disconnected.
 const DROPS_PER_TICK: u16 = 20;
 
-/// The interaction checks of one connection and their counts.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct InteractionGuard {
-    /// `anticheat.interaction.immobile-check`.
-    pub immobile_check: bool,
-    /// `anticheat.interaction.throttle`.
-    pub throttle: bool,
-    window: Option<Instant>,
-    uses: u8,
-    drops: u16,
-}
+pub use crate::state::player::connection::guard::InteractionGuard;
 
 /// What becomes of a packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +42,7 @@ impl InteractionGuard {
         }
         match packet {
             ServerboundPlay::UseItem(_) | ServerboundPlay::UseItemOn(_) => {
-                let now = Instant::now();
+                let now = soulshale_platform::time::now();
                 match self.window {
                     Some(start) if now.saturating_duration_since(start) < USE_WINDOW => {
                         if self.uses >= USES_PER_WINDOW {

@@ -21,8 +21,14 @@
 //! Values that do not fit the persistent codec (e.g. an inline painting variant, which Vanilla
 //! can send but not save) fail to convert; callers keep such values in their own form. Values
 //! read from NBT are checked with [`crate::components::validate`] before they are used.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "colour channels: Vanilla's (int) then (byte) casts, bit for bit"
+)]
 
-use soulshale_data::registry::{DATA_COMPONENT_TYPE, Registry};
+use soulshale_base::jcast;
+use soulshale_data::registry::{DATA_COMPONENT_TYPE, Registry, qualify};
 use soulshale_nbt::{Budget, Compound, List, Tag};
 
 use crate::codec::{Error, Reader, Result, write_varint};
@@ -53,7 +59,7 @@ fn snbt_or_compound(tag: &Tag) -> Result<Compound> {
 /// in [`soulshale_data::registry`] first.
 pub trait RegistryNames: Registries {
     /// The name of entry `id` of `registry`.
-    fn entry_name(&self, registry: &str, id: usize) -> Option<&str>;
+    fn entry_name(&self, registry: &str, id: usize) -> Option<std::borrow::Cow<'_, str>>;
     /// The id of entry `name` (a full identifier) of `registry`.
     fn entry_id(&self, registry: &str, name: &str) -> Option<usize>;
 }
@@ -124,7 +130,7 @@ pub fn type_name(type_id: u16) -> Option<&'static str> {
 
 /// The component type of a persistent key (namespace optional).
 pub fn type_by_name(name: &str) -> Option<u16> {
-    DATA_COMPONENT_TYPE.id(&normalize(name))
+    DATA_COMPONENT_TYPE.id(name)
 }
 
 // ---- schema ---------------------------------------------------------------------------------
@@ -153,8 +159,12 @@ enum S {
     Str,
     /// Identifier; string.
     Id,
-    /// One NBT tag on the wire (text components); the same tag.
+    /// One NBT tag on the wire; the same tag.
     Tag,
+    /// A text component: one NBT tag on the wire; the same tag, decoded and re-encoded by
+    /// `ComponentSerialization.CODEC` when read from NBT (plain text collapses to a string,
+    /// one-element lists to their element).
+    Text,
     /// One NBT compound on the wire; the same compound.
     Compound,
     /// [`S::Compound`] whose persistent form may also be an SNBT string
@@ -450,7 +460,7 @@ const ATTRIBUTE_MODIFIER: S = S::Record(&[
             &[
                 ("default", &[]),
                 ("hidden", &[]),
-                ("override", &[req("value", S::Tag)]),
+                ("override", &[req("value", S::Text)]),
             ],
         ),
         D::Fn(display_default),
@@ -478,14 +488,14 @@ const TRIM_MATERIAL: S = S::Holder(
     "minecraft:trim_material",
     Some(&S::Record(&[
         req("palette_id", S::Id),
-        req("description", S::Tag),
+        req("description", S::Text),
     ])),
 );
 const RESOLVABLE_INT: S = S::Either(&S::Int, &S::Id);
 const RESOLVABLE_FLOAT: S = S::Either(&S::Float, &S::Id);
 const SIGN_TEXT: S = S::Record(&[
-    req("messages", S::Fixed(4, &S::Tag)),
-    opt("filtered_messages", S::Fixed(4, &S::Tag)),
+    req("messages", S::Fixed(4, &S::Text)),
+    opt("filtered_messages", S::Fixed(4, &S::Text)),
     always("color", DYE, D::Str("black")),
     always("has_glowing_text", S::Bool, D::Bool(false)),
 ]);
@@ -504,7 +514,7 @@ const TRIM_PATTERN: S = S::Holder(
     "minecraft:trim_pattern",
     Some(&S::Record(&[
         req("asset_id", S::Id),
-        req("description", S::Tag),
+        req("description", S::Text),
         always("decal", S::Bool, D::Bool(false)),
     ])),
 );
@@ -553,9 +563,9 @@ fn schema(name: &str) -> Option<S> {
         "enchantment_glint_override" => const { S::Bool },
         "minimum_attack_charge" | "potion_duration_scale" => const { S::Float },
         "dyed_color" => const { S::Rgb },
-        "custom_name" | "item_name" => const { S::Tag },
+        "custom_name" | "item_name" => const { S::Text },
         "item_model" | "tooltip_style" | "note_block_sound" => const { S::Id },
-        "lore" => const { S::List(&S::Tag) },
+        "lore" => const { S::List(&S::Text) },
         "rarity" => const { S::Enum(&RARITY) },
         "enchantments" | "stored_enchantments" => {
             const { S::Map(&S::Reg("minecraft:enchantment"), &S::VarInt) }
@@ -575,6 +585,7 @@ fn schema(name: &str) -> Option<S> {
         "tooltip_display" => {
             const {
                 S::Record(&[
+                    def("split_lines", S::Bool, D::Bool(true)),
                     def("hide_tooltip", S::Bool, D::Bool(false)),
                     def(
                         "hidden_components",
@@ -608,7 +619,7 @@ fn schema(name: &str) -> Option<S> {
                 S::Record(&[
                     def("consume_seconds", S::Float, D::Float(1.6)),
                     def("animation", S::Enum(&ANIMATIONS), D::Str("eat")),
-                    def("sound", SOUND, D::Str("minecraft:entity.generic.eat")),
+                    opt("sound", SOUND),
                     def("has_consume_particles", S::Bool, D::Bool(true)),
                     def("on_consume_effects", CONSUME_EFFECTS, D::EmptyList),
                 ])
@@ -651,15 +662,19 @@ fn schema(name: &str) -> Option<S> {
                 ])
             }
         }
+        _ => return schema_more(name),
+    })
+}
+
+/// [`schema`] for the component types from `equippable` to `written_book_content`.
+#[inline]
+fn schema_more(name: &str) -> Option<S> {
+    Some(match name {
         "equippable" => {
             const {
                 S::Record(&[
                     req("slot", S::Enum(&SLOTS)),
-                    def(
-                        "equip_sound",
-                        SOUND,
-                        D::Str("minecraft:item.armor.equip_generic"),
-                    ),
+                    opt("equip_sound", SOUND),
                     opt("asset_id", S::Id),
                     opt("camera_overlay", S::Id),
                     opt("allowed_entities", S::HolderSet("minecraft:entity_type")),
@@ -668,11 +683,7 @@ fn schema(name: &str) -> Option<S> {
                     def("damage_on_hurt", S::Bool, D::Bool(true)),
                     def("equip_on_interact", S::Bool, D::Bool(false)),
                     def("can_be_sheared", S::Bool, D::Bool(false)),
-                    def(
-                        "shearing_sound",
-                        SOUND,
-                        D::Str("minecraft:item.shears.snip"),
-                    ),
+                    opt("shearing_sound", SOUND),
                 ])
             }
         }
@@ -771,7 +782,7 @@ fn schema(name: &str) -> Option<S> {
                     req("title", S::Filterable(&S::Str)),
                     req("author", S::Str),
                     def("generation", S::VarInt, D::Int(0)),
-                    def("pages", S::List(&S::Filterable(&S::Tag)), D::EmptyList),
+                    def("pages", S::List(&S::Filterable(&S::Text)), D::EmptyList),
                     def("resolved", S::Bool, D::Bool(false)),
                 ])
             }
@@ -780,6 +791,14 @@ fn schema(name: &str) -> Option<S> {
             const { S::Record(&[req("material", TRIM_MATERIAL), req("pattern", TRIM_PATTERN)]) }
         }
         "provides_trim_material" => const { TRIM_MATERIAL },
+        _ => return schema_rest(name),
+    })
+}
+
+/// [`schema`] for the component types from `entity_data` on.
+#[inline]
+fn schema_rest(name: &str) -> Option<S> {
+    Some(match name {
         "entity_data" => const { S::Typed("minecraft:entity_type") },
         "block_entity_data" => const { S::Typed("minecraft:block_entity_type") },
         "instrument" => {
@@ -791,7 +810,7 @@ fn schema(name: &str) -> Option<S> {
                         req("use_duration", S::Float),
                         req("range", S::Float),
                         def("durability_damage", S::VarInt, D::Int(0)),
-                        req("description", S::Tag),
+                        req("description", S::Text),
                     ])),
                 )
             }
@@ -902,21 +921,13 @@ fn schema(name: &str) -> Option<S> {
         // No stream codec: the persistent tag itself goes on the wire.
         "custom_data" | "bucket_entity_data" => const { S::CustomData },
         "intangible_projectile" | "lock" => const { S::Compound },
-        "map_decorations" | "debug_stick_state" | "recipes" | "container_loot" => const { S::Tag },
+        "map_decorations" | "debug_stick_state" | "recipes" | "container_loot"
+        | "dispense_behavior" => const { S::Tag },
         _ => return None,
     })
 }
 
 // ---- helpers --------------------------------------------------------------------------------
-
-/// `Identifier` parsing of a name: the namespace defaults to `minecraft`.
-fn normalize(name: &str) -> String {
-    if name.contains(':') {
-        name.to_owned()
-    } else {
-        format!("minecraft:{name}")
-    }
-}
 
 fn string(tag: &Tag) -> Result<&str> {
     tag.as_str().ok_or(Error::Invalid("expected string"))
@@ -966,7 +977,7 @@ fn double(tag: &Tag) -> Result<f64> {
         Tag::Byte(v) => Ok(f64::from(v)),
         Tag::Short(v) => Ok(f64::from(v)),
         Tag::Int(v) => Ok(f64::from(v)),
-        Tag::Long(v) => Ok(v as f64),
+        Tag::Long(v) => Ok(jcast::l2d(v)),
         _ => Err(Error::Invalid("expected number")),
     }
 }
@@ -977,7 +988,7 @@ fn float(tag: &Tag) -> Result<f32> {
     match *tag {
         Tag::Float(v) => Ok(v),
         // Narrowing rounds to nearest like Java's (float) cast.
-        _ => double(tag).map(|v| v as f32),
+        _ => double(tag).map(jcast::d2f),
     }
 }
 
@@ -1038,21 +1049,6 @@ fn list_len(r: &mut Reader<'_>) -> Result<usize> {
     r.len_prefix("list", MAX_ELEMENTS, 1)
 }
 
-/// Packs a block position like `BlockPos.asLong`.
-fn pack_pos(x: i32, y: i32, z: i32) -> i64 {
-    ((i64::from(x) & 0x3FF_FFFF).wrapping_shl(38))
-        | ((i64::from(z) & 0x3FF_FFFF).wrapping_shl(12))
-        | (i64::from(y) & 0xFFF)
-}
-
-/// Unpacks a block position like `BlockPos.of(long)`.
-fn unpack_pos(v: i64) -> [i32; 3] {
-    let part = |shl: u32, shr: u32| -> i32 {
-        i32::try_from(v.wrapping_shl(shl).wrapping_shr(shr)).unwrap_or_default()
-    };
-    [part(0, 38), part(52, 52), part(26, 38)]
-}
-
 // ---- conversion -----------------------------------------------------------------------------
 
 struct Conv<'n> {
@@ -1087,15 +1083,18 @@ impl<'n> Conv<'n> {
 
     fn entry_name(&self, registry: &str, id: usize) -> Result<String> {
         let name = match Registry::by_name(registry) {
-            Some(r) => u16::try_from(id).ok().and_then(|id| r.name(id)),
+            Some(r) => u16::try_from(id)
+                .ok()
+                .and_then(|id| r.name(id))
+                .map(Into::into),
             None => self.names.entry_name(registry, id),
         };
-        name.map(str::to_owned)
+        name.map(std::borrow::Cow::into_owned)
             .ok_or(Error::Invalid("unknown registry entry id"))
     }
 
     fn entry_id(&self, registry: &str, name: &str) -> Result<usize> {
-        let name = normalize(name);
+        let name = qualify(name);
         let id = match Registry::by_name(registry) {
             Some(r) => {
                 let id = r.id(&name).map(usize::from);

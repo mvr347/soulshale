@@ -62,6 +62,22 @@ impl HostingHost for HostCall<'_> {
     fn set_child_state(&self, child: PluginId, state: u32) -> Result<()> {
         self.inner.set_child_state(self.plugin, child, state)
     }
+
+    fn set_hang_report(&self, report: Option<&HangReport>) -> Result<()> {
+        let report = match report {
+            None => None,
+            Some(r) => {
+                if usize::try_from(r.size).unwrap_or(0) < size_of::<HangReport>() {
+                    return Err(Error::invalid("the hang report record is too small"));
+                }
+                Some((
+                    r.write,
+                    crate::user::UserData::contained(self.plugin, r.user, r.drop),
+                ))
+            }
+        };
+        crate::hang_report::set(self.plugin, report)
+    }
 }
 
 /// Checks and copies a hosting plugin's records of the plugins it hosts; `None` when one is
@@ -74,7 +90,7 @@ pub(crate) unsafe fn copy_hosted(records: &[HostedPlugin]) -> Option<Vec<crate::
     const LONG: usize = 4096;
     let text = |s: Str, limit: usize| -> Option<String> {
         // SAFETY: guaranteed by the caller.
-        let s = unsafe { crate::context::str_checked(s) }?;
+        let s = unsafe { s.to_str() }?;
         (s.len() <= limit).then(|| s.to_owned())
     };
     let mut entries = Vec::with_capacity(records.len());

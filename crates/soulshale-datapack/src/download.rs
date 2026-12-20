@@ -1,14 +1,15 @@
-//! Progress lines for the downloads of the first start (Mojang's server jar, the Bukkit layer,
+//! Progress lines for the downloads of the first start (Mojang's server jar, the Open Bukkit Layer,
 //! the Java runtime), so a slow download never looks like a hung server.
 
+use soulshale_platform::time::{Duration, Instant};
 use std::io::Read;
-use std::time::{Duration, Instant};
 
 /// Time between two progress lines of one download.
 const EVERY: Duration = Duration::from_secs(5);
 
-/// A reader that logs how far the download it reads has come: a line when it starts (with the
-/// size, if known), at most one every few seconds while it runs, and one when it ends.
+/// A reader that logs how far the download it reads has come: a debug line when it starts (with
+/// the size, if known), at most one every few seconds while it runs, and one when it ends (a
+/// debug line for a [`quiet`](Progress::quiet) download, whose caller logs the result).
 #[derive(Debug)]
 pub struct Progress<R> {
     inner: R,
@@ -18,6 +19,7 @@ pub struct Progress<R> {
     started: Instant,
     last: Instant,
     finished: bool,
+    end: log::Level,
 }
 
 impl<R: Read> Progress<R> {
@@ -26,10 +28,10 @@ impl<R: Read> Progress<R> {
     pub fn new(inner: R, what: impl Into<String>, total: Option<u64>) -> Progress<R> {
         let what = what.into();
         match total {
-            Some(total) => log::info!("Downloading {what} ({})", megabytes(total)),
-            None => log::info!("Downloading {what}"),
+            Some(total) => log::debug!("Downloading {what} ({})", megabytes(total)),
+            None => log::debug!("Downloading {what}"),
         }
-        let now = Instant::now();
+        let now = soulshale_platform::time::now();
         Progress {
             inner,
             what,
@@ -38,11 +40,19 @@ impl<R: Read> Progress<R> {
             started: now,
             last: now,
             finished: false,
+            end: log::Level::Info,
         }
     }
 
+    /// Logs the end of the download at debug level only: the caller's own line says it is done.
+    #[must_use]
+    pub fn quiet(mut self) -> Progress<R> {
+        self.end = log::Level::Debug;
+        self
+    }
+
     fn report(&mut self) {
-        let now = Instant::now();
+        let now = soulshale_platform::time::now();
         if now.duration_since(self.last) < EVERY {
             return;
         }
@@ -70,7 +80,8 @@ impl<R: Read> Progress<R> {
         }
         self.finished = true;
         let took = self.started.elapsed();
-        log::info!(
+        log::log!(
+            self.end,
             "Downloaded {} ({} in {:.1} s, {})",
             self.what,
             megabytes(self.done),

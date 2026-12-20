@@ -5,15 +5,15 @@ use soulshale_base::Aabb;
 use soulshale_world::entity::EntityId;
 
 use crate::item::ItemStack;
-use crate::level::Level;
 use crate::mob::missile::MissileKind;
+use crate::state::Level;
 
 /// The arrows and tridents in `reach` that the player `id` takes; each taken one goes to
 /// `taken` with the player (the caller sends `take` and removes it).
 pub fn take(
     level: &mut Level,
     reach: &Aabb,
-    player: &mut crate::player::PlayerData,
+    player: &mut crate::state::PlayerData,
     id: EntityId,
     taken: &mut Vec<(EntityId, EntityId)>,
 ) {
@@ -52,8 +52,8 @@ fn offered(level: &Level, p: EntityId) -> Option<ItemStack> {
 
 /// Fires `PLAYER_PICKUP_ARROW` for a projectile the player has room for; whether a handler
 /// cancelled it.
-fn cancelled(level: &Level, player: &crate::player::PlayerData, id: EntityId, p: EntityId) -> bool {
-    let kind = soulshale_abi::events::event::PLAYER_PICKUP_ARROW;
+fn cancelled(level: &Level, player: &crate::state::PlayerData, id: EntityId, p: EntityId) -> bool {
+    let kind = crate::hooks::EventKind::PlayerPickupArrow;
     let Some(hooks) = level.hooks_for(kind) else {
         return false;
     };
@@ -70,7 +70,7 @@ fn cancelled(level: &Level, player: &crate::player::PlayerData, id: EntityId, p:
     ) else {
         return false;
     };
-    crate::player::player_event(
+    crate::gameplay_events::player_event(
         &*hooks,
         crate::hooks::HookWorld::of(level),
         kind,

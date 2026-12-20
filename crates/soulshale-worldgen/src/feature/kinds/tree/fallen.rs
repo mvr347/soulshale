@@ -10,10 +10,10 @@ use super::{
     with_axis,
 };
 use crate::Error;
-use crate::behaviour::{self, SupportType};
 use crate::carver::providers::IntProvider;
 use crate::feature::region::WorldGenRegion;
 use crate::feature::{BlockStateProvider, FeatureContext, FeatureParser, FeatureType, field};
+use soulshale_block::SupportType;
 
 /// `minecraft:fallen_tree` (`FallenTreeFeature`).
 #[derive(Debug)]
@@ -82,13 +82,13 @@ impl FallenTreeFeature {
             if !self.blocks.valid_tree_pos(level, pos) {
                 return false;
             }
-            if !is_over_solid_ground(level, pos) {
+            if is_over_solid_ground(level, pos) {
+                gap_in_ground = 0;
+            } else {
                 gap_in_ground += 1;
                 if gap_in_ground > 2 {
                     return false;
                 }
-            } else {
-                gap_in_ground = 0;
             }
             pos = pos.relative(direction);
         }
@@ -161,7 +161,7 @@ impl FallenTreeFeature {
 
 /// `isOverSolidGround`: the block below has a sturdy top face.
 fn is_over_solid_ground(level: &WorldGenRegion<'_>, pos: BlockPos) -> bool {
-    behaviour::is_face_sturdy(
+    soulshale_block::is_face_sturdy(
         level.block(pos.offset(0, -1, 0)),
         Direction::Up,
         SupportType::Full,

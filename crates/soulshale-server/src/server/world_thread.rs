@@ -1,17 +1,37 @@
 //! The thread of a world in parallel mode: ticks on command, runs the world's tasks in between,
 //! and keeps a world whose tick panicked until the stop saves it.
 
+use soulshale_platform::thread::mailbox::{self, Receiver, Sender};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
-use super::{ServerMsg, StartError, WorldMsg, crash, lent};
+use super::{ServerMsg, StartError, crash, lent};
 use crate::budget::Budget;
 use crate::compute::Compute;
 use crate::global::Global;
 use crate::watchdog::Heartbeat;
-use crate::world::{ServerWorld, TickContext};
+use crate::world::{ServerWorld, TickContext, WorldTask};
+
+/// What the server sends a world thread.
+pub(super) enum WorldMsg {
+    Tick {
+        tick: u64,
+        /// The game time when the tick began ([`TickContext::packet_time`]).
+        packet_time: i64,
+        runs_normally: bool,
+        /// When the tick should end (clock nanoseconds).
+        deadline: u64,
+    },
+    Task(WorldTask),
+    /// Lends the world to the server thread for global plugin callbacks and waits until it is
+    /// given back ([`lent`]).
+    Lend(std::sync::mpsc::Sender<lent::LentWorld>),
+    /// Saves (chunks only with `save`) and ends the thread.
+    Stop {
+        save: bool,
+    },
+}
 
 pub(super) struct WorldThread {
     pub(super) sender: Sender<WorldMsg>,
@@ -27,7 +47,7 @@ pub(super) fn spawn_world_thread(
     server: Sender<ServerMsg>,
     heartbeat: Arc<Heartbeat>,
 ) -> Result<WorldThread, StartError> {
-    let (sender, receiver) = mpsc::channel::<WorldMsg>();
+    let (sender, receiver) = mailbox::channel::<WorldMsg>();
     let wake = sender.clone();
     world.set_chunk_waker(Arc::new(move || {
         let _ = wake.send(WorldMsg::Task(Box::new(ServerWorld::pump_chunks)));
@@ -38,12 +58,15 @@ pub(super) fn spawn_world_thread(
         let _ = idle.send(WorldMsg::Task(Box::new(|_| {})));
     }));
     let name = format!("World {}", world.dimension());
+    let crash_context = format!("Ticking world {}", world.dimension());
     let id = world.id();
+    let frame = Arc::clone(world.frame());
+    // Boxed and in an `Option`, so a lend can move it to the server thread and back cheaply.
+    let mut world = Some(Box::new(world));
     let thread_compute = compute.clone();
     let global = Arc::clone(global);
     let budget = Arc::clone(budget);
     let body = move || {
-        soulshale_game::player::play::set_thread_game_data(Arc::clone(global.game_cell()));
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             world_loop(
                 &mut world,
@@ -52,19 +75,22 @@ pub(super) fn spawn_world_thread(
                 &thread_compute,
                 &budget,
                 &global,
+                &frame,
                 &heartbeat,
             );
         }));
         if let Err(payload) = result {
             heartbeat.leave();
             crash::report(
-                global.operator.dir(),
-                &global.version,
-                &format!("Ticking world {}", world.dimension()),
+                frame.operator.dir(),
+                &global.edge.version,
+                &crash_context,
                 payload.as_ref(),
             );
             let _ = server.send(ServerMsg::WorldCrashed(id));
-            crashed_loop(&mut world, &receiver, &server, &global);
+            if let Some(world) = world.as_deref_mut() {
+                crashed_loop(world, &receiver, &server, &global);
+            }
         }
     };
     let handle = compute
@@ -74,21 +100,33 @@ pub(super) fn spawn_world_thread(
     Ok(WorldThread { sender, handle })
 }
 
-/// The loop of a world thread: ticks on command and runs the world's tasks in between.
+/// The loop of a world thread: ticks on command and runs the world's tasks in between. Ends
+/// when the world does not come back from a lend (the server unloaded it).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared state and frame are separate parameters"
+)]
 fn world_loop(
-    world: &mut ServerWorld,
+    slot: &mut Option<Box<ServerWorld>>,
     receiver: &Receiver<WorldMsg>,
     server: &Sender<ServerMsg>,
     compute: &Compute,
     budget: &Budget,
     global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
     heartbeat: &Heartbeat,
 ) {
     for msg in receiver {
-        heartbeat.enter(&global.clock);
+        heartbeat.enter(&global.ticking.clock);
+        let Some(world) = slot.as_deref_mut() else {
+            return;
+        };
+        // The level works with the server's current game data (a reload replaces it).
+        world.level_mut().set_game_data(Some(global.world.game()));
         match msg {
             WorldMsg::Tick {
                 tick,
+                packet_time,
                 runs_normally,
                 deadline,
             } => {
@@ -96,19 +134,28 @@ fn world_loop(
                 let mut ctx = TickContext::new(
                     world.id(),
                     tick,
+                    packet_time,
                     runs_normally,
                     deadline,
                     compute,
                     global,
+                    frame,
                     &mut outbox,
                 );
                 world.tick(&mut ctx);
                 let _ = server.send(ServerMsg::WorldTicked(world.id(), outbox));
             }
             WorldMsg::Task(task) => task(world),
-            WorldMsg::Lend(reply) => lent::lend(world, reply, || heartbeat.leave()),
+            WorldMsg::Lend(reply) => {
+                if let Some(lent) = slot.take() {
+                    *slot = lent::lend(lent, reply, || heartbeat.leave());
+                    if slot.is_none() {
+                        return;
+                    }
+                }
+            }
             WorldMsg::Stop { save } => {
-                world.stop(global, save);
+                world.stop(global, frame, save);
                 heartbeat.leave();
                 return;
             }
@@ -137,7 +184,7 @@ fn crashed_loop(
             // A dropped reply tells the server the world is not lent.
             WorldMsg::Task(_) | WorldMsg::Lend(_) => {}
             WorldMsg::Stop { save } => {
-                world.stop(global, save);
+                world.stop(global, &Arc::clone(world.frame()), save);
                 return;
             }
         }

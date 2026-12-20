@@ -9,6 +9,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, SpearActions};
+
 use soulshale_base::Vec3;
 use soulshale_data::entity::{EntityTypeId, ids};
 use soulshale_nbt::{Compound, Tag};
@@ -16,43 +18,12 @@ use soulshale_world::entity::{EntityId, EntityRef, NetworkIds, NewEntity, Rotati
 
 use super::fam::Family;
 use super::{MobContext, Tick};
-use crate::entities::Entities;
 use crate::item::ItemStack;
-use crate::level::Level;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 
-/// The projectile kinds of the store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MissileKind {
-    /// `SmallFireball` (blazes).
-    SmallFireball,
-    /// `LargeFireball` (ghasts).
-    Fireball,
-    ShulkerBullet,
-    EvokerFangs,
-    /// `ThrownSplashPotion` (witches).
-    SplashPotion,
-    /// `ThrownLingeringPotion`.
-    LingeringPotion,
-    LlamaSpit,
-    Snowball,
-    /// `ThrownEnderpearl` (players).
-    EnderPearl,
-    /// `ThrownEgg`.
-    Egg,
-    /// `ThrownExperienceBottle`.
-    ExperienceBottle,
-    /// `EyeOfEnder` (no `Projectile`, but it flies like one).
-    EyeOfEnder,
-    /// `FireworkRocketEntity`.
-    FireworkRocket,
-    /// `FishingHook`.
-    FishingBobber,
-    /// `ThrownTrident` (drowned).
-    Trident,
-    WindCharge,
-    BreezeWindCharge,
-}
+pub use crate::state::mob::missile::{MissileData, MissileKind};
 
 impl MissileKind {
     /// Whether its tick moves before `Projectile.tick` (`ThrowableProjectile`,
@@ -65,6 +36,7 @@ impl MissileKind {
                 | MissileKind::SplashPotion
                 | MissileKind::LingeringPotion
                 | MissileKind::Snowball
+                | MissileKind::IceBall
                 | MissileKind::EnderPearl
                 | MissileKind::Egg
                 | MissileKind::ExperienceBottle
@@ -73,7 +45,7 @@ impl MissileKind {
         )
     }
 
-    pub const ALL: [MissileKind; 17] = [
+    pub const ALL: [MissileKind; 18] = [
         MissileKind::SmallFireball,
         MissileKind::Fireball,
         MissileKind::ShulkerBullet,
@@ -82,6 +54,7 @@ impl MissileKind {
         MissileKind::LingeringPotion,
         MissileKind::LlamaSpit,
         MissileKind::Snowball,
+        MissileKind::IceBall,
         MissileKind::EnderPearl,
         MissileKind::Egg,
         MissileKind::ExperienceBottle,
@@ -104,6 +77,7 @@ impl MissileKind {
             MissileKind::LingeringPotion => ids::LINGERING_POTION,
             MissileKind::LlamaSpit => ids::LLAMA_SPIT,
             MissileKind::Snowball => ids::SNOWBALL,
+            MissileKind::IceBall => ids::ICE_BALL,
             MissileKind::EnderPearl => ids::ENDER_PEARL,
             MissileKind::Egg => ids::EGG,
             MissileKind::ExperienceBottle => ids::EXPERIENCE_BOTTLE,
@@ -121,6 +95,7 @@ impl MissileKind {
         matches!(
             self,
             MissileKind::Snowball
+                | MissileKind::IceBall
                 | MissileKind::EnderPearl
                 | MissileKind::Egg
                 | MissileKind::ExperienceBottle
@@ -145,6 +120,7 @@ impl MissileKind {
             | MissileKind::LingeringPotion => Family::Illager,
             MissileKind::LlamaSpit => Family::Companion,
             MissileKind::Snowball
+            | MissileKind::IceBall
             | MissileKind::EnderPearl
             | MissileKind::Egg
             | MissileKind::ExperienceBottle
@@ -163,60 +139,6 @@ pub fn is_missile_kind(t: EntityTypeId) -> bool {
     MissileKind::of(t).is_some() && !crate::effect::thrown::is_thrown_potion(t)
 }
 
-/// The data of a projectile. The fields beyond the common ones are used as each kind needs
-/// them; the owning family documents its use.
-#[derive(Clone, Debug)]
-pub struct MissileData {
-    pub kind: MissileKind,
-    /// The entity that shot it (`Projectile.owner`), when loaded; looked up again by
-    /// `owner_uuid` every tick ([`resolve_owner`]).
-    pub owner: Option<EntityId>,
-    /// The owner's UUID (`EntityReference`; kept when the owner is not loaded).
-    pub owner_uuid: Option<u128>,
-    /// `leftOwner`.
-    pub left_owner: bool,
-    /// Ticks lived (`tickCount` / `life`).
-    pub life: i32,
-    /// The item it shows or carries (snowball, potion, trident, fireball item).
-    pub item: ItemStack,
-    /// `AbstractHurtingProjectile.accelerationPower`.
-    pub acceleration: f64,
-    /// Explosion power of large fireballs (`ExplosionPower`).
-    pub explosion_power: i32,
-    /// The target of a shulker bullet or the attack target of fangs.
-    pub target: Option<EntityId>,
-    pub target_uuid: Option<u128>,
-    /// Kind specific integers (bullet flight steps and direction, fang warmup, trident
-    /// loyalty and return state).
-    pub ints: [i32; 4],
-    /// A kind specific vector (bullet target deltas).
-    pub vec: Vec3,
-    /// `inGround` of tridents.
-    pub in_ground: bool,
-    /// Removed during its tick; the world despawns it afterwards.
-    pub removed: bool,
-    /// `hasBeenShot`: the `PROJECTILE_SHOOT` game event was posted.
-    pub has_been_shot: bool,
-    /// The state of its own random ([`soulshale_base::random::LegacyRandom::state`]) for the
-    /// kinds that draw from it (ender pearls, shulker bullets); the shooter seeds it with
-    /// [`new_projectile_random`].
-    pub random_state: i64,
-    /// `AbstractArrow.pickup` of tridents: 0 disallowed, 1 allowed, 2 creative only.
-    pub pickup: u8,
-    /// The state of a fishing bobber.
-    pub bobber: Option<Box<crate::fishing::Bobber>>,
-    /// `Projectile.lastDeflectedBy`.
-    pub last_deflected: Option<EntityId>,
-    /// `AbstractArrow.shakeTime` of tridents: no pickup while above 0.
-    pub shake: u8,
-    /// `AbstractArrow.soundEvent` of tridents is `entity.arrow.hit` (after the first landing).
-    pub arrow_hit_sound: bool,
-    /// `ThrownTrident.ID_FOIL`: `hasFoil()` of the thrown item (never set again after a load).
-    pub foil: bool,
-    /// `AbstractArrow.baseDamage` of tridents (`damage`; the hit itself deals 8).
-    pub base_damage: f64,
-}
-
 impl MissileData {
     /// A new projectile of `kind` with defaults.
     pub fn new(kind: MissileKind) -> MissileData {
@@ -226,6 +148,8 @@ impl MissileData {
             owner_uuid: None,
             left_owner: false,
             life: 0,
+            touching_water: false,
+            fluid_tracked: false,
             has_been_shot: false,
             item: ItemStack::default(),
             acceleration: 0.1,
@@ -272,7 +196,7 @@ pub fn spawn_from(
     rot: Rotation,
     data: MissileData,
 ) -> EntityId {
-    let uuid = crate::mob::new_entity_uuid();
+    let uuid = crate::seeds::new_entity_uuid(&t.level.seeds);
     spawn_owned(t, uuid, pos, velocity, rot, data)
 }
 
@@ -286,8 +210,8 @@ pub fn margin(life: i32) -> f64 {
 /// The own random of a projectile a mob is about to shoot (`Entity.random`, seeded like every
 /// new entity): `Projectile.shoot` draws its spread from it. Spawn the projectile with
 /// [`spawn_shot`] then.
-pub fn new_projectile_random() -> soulshale_base::random::LegacyRandom {
-    soulshale_base::random::LegacyRandom::new(crate::mob::new_entity_seed())
+pub fn new_projectile_random(seeds: &crate::seeds::Seeds) -> soulshale_base::random::LegacyRandom {
+    soulshale_base::random::LegacyRandom::new(crate::seeds::new_entity_seed(seeds))
 }
 
 /// [`spawn_from`] for a projectile that took its seed in [`new_projectile_random`].
@@ -298,7 +222,14 @@ pub fn spawn_shot(
     rot: Rotation,
     data: MissileData,
 ) -> EntityId {
-    spawn_owned(t, crate::mob::new_uuid(), pos, velocity, rot, data)
+    spawn_owned(
+        t,
+        crate::seeds::new_uuid(&t.level.seeds),
+        pos,
+        velocity,
+        rot,
+        data,
+    )
 }
 
 fn spawn_owned(
@@ -331,7 +262,7 @@ fn spawn_owned(
         let parent = owner
             .and_then(|o| t.ents.store.get(o))
             .map_or(0, |e| e.uuid());
-        t.spawned(id, soulshale_abi::events::spawn_reason::DEFAULT, parent);
+        t.spawned(id, crate::hooks::codes::spawn_reason::DEFAULT, parent);
     } else {
         t.ents.launched(Some(t.level), id, owner);
     }
@@ -346,6 +277,7 @@ fn spawn_owned(
 /// launch (it is gone again).
 #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub fn spawn_from_rotation(
+    seeds: &crate::seeds::Seeds,
     ents: &mut Entities,
     network_ids: &NetworkIds,
     source: EntityId,
@@ -362,9 +294,9 @@ pub fn spawn_from_rotation(
             .contains(soulshale_world::entity::EntityFlags::ON_GROUND),
         e.uuid(),
     );
-    let known = crate::spear::known_movement(ents, source);
-    let mut own = new_projectile_random();
-    let projectile_uuid = crate::mob::new_uuid();
+    let known = Game::known_movement(ents, source);
+    let mut own = new_projectile_random(seeds);
+    let projectile_uuid = crate::seeds::new_uuid(seeds);
     let dir = direction_from_rotation(rot.x_rot, rot.y_rot, y_offset);
     let (velocity, shot_rot) = crate::mob::projectile::shoot(&mut own, dir, pow, uncertainty);
     let velocity = velocity + Vec3::new(known.x, if on_ground { 0.0 } else { known.y }, known.z);
@@ -409,20 +341,13 @@ pub fn eye_height(ents: &Entities, id: EntityId) -> f64 {
         return 0.0;
     };
     if ents.player(id).is_some() {
-        return crate::player::player_eye_height(ents, id);
+        return crate::player_size::player_eye_height(ents, id);
     }
     ents.mob(id)
         .map_or_else(|| f64::from(e.dims().height * 0.85), crate::mob::eye_height)
 }
 
-/// What one projectile tick works on.
-pub struct MissileTick<'a, 'e> {
-    pub level: &'a Level,
-    pub ents: &'a mut Entities,
-    pub env: &'a mut Env<'e>,
-    pub cx: &'a mut MobContext,
-    pub id: EntityId,
-}
+pub use crate::state::context::MissileTick;
 
 impl std::fmt::Debug for MissileTick<'_, '_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -520,24 +445,26 @@ pub fn resolve_owner(
         .or_else(|| ents.store.by_uuid(uuid))
 }
 
-/// What a projectile is about to hit, for [`hit_event`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum HitWhat {
-    /// An entity.
-    Entity(EntityId),
-    /// A block, at a point on it.
-    Block(soulshale_base::BlockPos, Vec3),
-}
+pub use crate::state::mob::missile::HitWhat;
 
 /// `Entity.deflection(projectile)`: a breeze (`#deflects_projectiles`) reverses every
 /// projectile but wind charges.
-pub fn deflects(ents: &Entities, target: EntityId, projectile: EntityTypeId) -> bool {
+pub fn deflects(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &Entities,
+    target: EntityId,
+    projectile: EntityTypeId,
+) -> bool {
     if projectile == ids::WIND_CHARGE || projectile == ids::BREEZE_WIND_CHARGE {
         return false;
     }
-    ents.store
-        .get(target)
-        .is_some_and(|e| crate::effect::entity_in_tag(e.kind(), "minecraft:deflects_projectiles"))
+    ents.store.get(target).is_some_and(|e| {
+        crate::status::entity_in_tag(
+            data,
+            e.kind(),
+            soulshale_data::tags::entity_type::DEFLECTS_PROJECTILES,
+        )
+    })
 }
 
 /// `Breeze.PROJECTILE_DEFLECTION`: the deflect sound at the breeze, then
@@ -552,6 +479,7 @@ pub fn reverse(
     random: &mut impl soulshale_base::random::RandomSource,
 ) -> (Vec3, Rotation) {
     crate::survival::play_entity_sound(
+        env.seeds,
         env.out,
         ents,
         None,
@@ -571,7 +499,7 @@ pub fn reverse(
     )
 }
 
-/// The plugins' hit event (`soulshale_abi::events::event::PROJECTILE_HIT`, Bukkit's
+/// The plugins' hit event (`crate::hooks::EventKind::ProjectileHit`, Bukkit's
 /// `preHitTargetOrDeflectSelf`) of `projectile`, shot by `shooter`: whether the hit happens
 /// (`false`: a plugin cancelled it and the projectile ignores it). Without listeners one
 /// branch.
@@ -582,7 +510,7 @@ pub fn hit_event(
     shooter: Option<EntityId>,
     hit: HitWhat,
 ) -> bool {
-    let Some(hooks) = ents.hooks_for(soulshale_abi::events::event::PROJECTILE_HIT) else {
+    let Some(hooks) = ents.hooks_for(crate::hooks::EventKind::ProjectileHit) else {
         return true;
     };
     let Some(e) = ents.store.get(projectile) else {
@@ -594,7 +522,7 @@ pub fn hit_event(
         entity_type: e.kind().name().to_owned(),
         source: shooter.map_or(0, uuid_of),
         to: crate::hooks::Place::at(e.pos()),
-        ..crate::hooks::Event::new(soulshale_abi::events::event::PROJECTILE_HIT)
+        ..crate::hooks::Event::new(crate::hooks::EventKind::ProjectileHit)
     };
     match hit {
         HitWhat::Entity(target) => {
@@ -675,7 +603,7 @@ pub fn hit_block_at_speed(
 /// for an entity hit (`block` = `None`), at the centre of the hit block with its state for a
 /// block hit. `owner` is the projectile's owner, which listeners still know once it is gone.
 pub fn land_event(
-    out: &mut Vec<crate::survival::Effect>,
+    out: &mut Vec<crate::output::Effect>,
     level: &Level,
     projectile: EntityId,
     owner: Option<EntityId>,
@@ -695,7 +623,7 @@ pub fn land_event(
         None => (at, GameEventContext::of(Some(projectile))),
     };
     let context = GameEventContext { owner, ..context };
-    out.push(crate::survival::Effect::GameEvent {
+    out.push(crate::output::Effect::GameEvent {
         event: events().projectile_land,
         pos,
         context,
@@ -720,38 +648,32 @@ pub fn shoot_after_move(t: &mut MissileTick<'_, '_>) {
 
 /// `Projectile.tick`'s first `PROJECTILE_SHOOT` (`hasBeenShot`), from the projectile with its
 /// owner as the source.
-pub fn shoot_event(out: &mut Vec<crate::survival::Effect>, pos: Vec3, owner: Option<EntityId>) {
-    crate::survival::game_event(
+pub fn shoot_event(out: &mut Vec<crate::output::Effect>, pos: Vec3, owner: Option<EntityId>) {
+    crate::output::game_event(
         out,
-        crate::level::game_event::events().projectile_shoot,
+        crate::game_events::events().projectile_shoot,
         pos,
         owner,
     );
 }
 
-/// The owner as a UUID array.
-fn uuid_ints(uuid: u128) -> Vec<i32> {
-    let v = vec![
-        (uuid >> 96) as i32,
-        (uuid >> 64) as i32,
-        (uuid >> 32) as i32,
-        uuid as i32,
-    ];
-    v
-}
-
 /// A projectile as entity NBT: the entity, the owner, the item, then the kind's own data.
 pub fn save(core: &EntityRef<'_>, d: &MissileData, owner: Option<u128>) -> Compound {
     let mut out = super::nbt::save_entity_base(core);
-    if let Some(o) = owner.or(d.owner_uuid) {
-        out.insert("Owner", uuid_ints(o));
+    // `EyeOfEnder` is no `Projectile`; `EvokerFangs` keep only their owner.
+    if let Some(o) = owner.or(d.owner_uuid)
+        && d.kind != MissileKind::EyeOfEnder
+    {
+        out.insert("Owner", Tag::uuid(o));
     }
-    if d.left_owner {
-        out.insert("LeftOwner", true);
+    if !matches!(d.kind, MissileKind::EyeOfEnder | MissileKind::EvokerFangs) {
+        if d.left_owner {
+            out.insert("LeftOwner", true);
+        }
+        out.insert("HasBeenShot", d.has_been_shot);
     }
-    out.insert("HasBeenShot", d.has_been_shot);
-    // Tridents keep theirs as `item` (`AbstractArrow`).
-    if !d.item.is_empty() && d.kind != MissileKind::Trident {
+    // Tridents keep theirs as `item` (`AbstractArrow`), rockets as `FireworksItem`.
+    if !d.item.is_empty() && !matches!(d.kind, MissileKind::Trident | MissileKind::FireworkRocket) {
         out.insert("Item", crate::inventory::stack_to_nbt(&d.item));
     }
     super::fam::missile_save(d, &mut out);
@@ -759,16 +681,70 @@ pub fn save(core: &EntityRef<'_>, d: &MissileData, owner: Option<u128>) -> Compo
 }
 
 /// A projectile from entity NBT; `None` for other types.
-pub fn load(tag: &Compound) -> Option<(super::nbt::LoadedEntity, MissileData)> {
+pub fn load(
+    seeds: &crate::seeds::Seeds,
+    data: Option<&soulshale_gamedata::GameData>,
+    tag: &Compound,
+) -> Option<(super::nbt::LoadedEntity, MissileData)> {
     let kind = MissileKind::of(super::nbt::type_of(tag)?)?;
     let e = super::nbt::load_entity_base(tag)?;
     let mut d = MissileData::new(kind);
-    d.owner_uuid = super::nbt::uuid_key_of(tag, "Owner");
-    d.left_owner = crate::mob::entity_nbt::get_bool(tag, "LeftOwner").unwrap_or(false);
-    d.has_been_shot = crate::mob::entity_nbt::get_bool(tag, "HasBeenShot").unwrap_or(false);
-    if let Some(Tag::Compound(c)) = tag.get("Item") {
-        d.item = crate::inventory::stack_from_nbt(c);
-    }
-    super::fam::missile_load(&mut d, tag);
+    read(seeds, data, &mut d, tag);
     Some((e, d))
+}
+
+/// What [`save`] writes, read into `d`.
+fn read(
+    seeds: &crate::seeds::Seeds,
+    data: Option<&soulshale_gamedata::GameData>,
+    d: &mut MissileData,
+    tag: &Compound,
+) {
+    d.owner_uuid = tag.get_uuid("Owner");
+    d.left_owner = tag.get_bool_or("LeftOwner", false);
+    d.has_been_shot = tag.get_bool_or("HasBeenShot", false);
+    d.item = match tag.get("Item") {
+        Some(Tag::Compound(c)) => crate::inventory::stack_from_nbt(c),
+        _ => default_item(d.kind).map_or_else(ItemStack::default, super::equipment::stack),
+    };
+    super::fam::missile_load(seeds, data, d, tag);
+}
+
+/// `getDefaultItem` of the kinds that read a missing `Item` as it (`ThrowableItemProjectile`,
+/// `EyeOfEnder`).
+fn default_item(kind: MissileKind) -> Option<&'static str> {
+    Some(match kind {
+        MissileKind::Snowball => "minecraft:snowball",
+        MissileKind::IceBall => "minecraft:ice_ball",
+        MissileKind::EnderPearl => "minecraft:ender_pearl",
+        MissileKind::Egg => "minecraft:egg",
+        MissileKind::ExperienceBottle => "minecraft:experience_bottle",
+        MissileKind::EyeOfEnder => "minecraft:ender_eye",
+        MissileKind::SplashPotion => "minecraft:splash_potion",
+        MissileKind::LingeringPotion => "minecraft:lingering_potion",
+        _ => return None,
+    })
+}
+
+/// `readAdditionalSaveData` into a live projectile (`/data merge`, plugins): what [`save`]
+/// writes. Its random, bobber, removal and deflection state, the fangs' life and spike flag
+/// stay, and the owner and the bullet's target while their UUIDs stay.
+pub fn apply(
+    seeds: &crate::seeds::Seeds,
+    data: Option<&soulshale_gamedata::GameData>,
+    d: &mut MissileData,
+    tag: &Compound,
+) {
+    let (owner, target) = (d.owner_uuid, d.target_uuid);
+    let fangs = (d.kind == MissileKind::EvokerFangs).then_some((d.ints[1], d.ints[2]));
+    read(seeds, data, d, tag);
+    if d.owner_uuid != owner {
+        d.owner = None;
+    }
+    if d.target_uuid != target {
+        d.target = None;
+    }
+    if let Some((life, spiked)) = fangs {
+        (d.ints[1], d.ints[2]) = (life, spiked);
+    }
 }

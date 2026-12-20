@@ -16,7 +16,9 @@ use soulshale_worldgen::template::transform::Rotation;
 use super::Editor;
 use super::templates::PlaceSettings;
 use crate::block::BlockBehaviour;
-use crate::level::{BlockEntity, Level, update};
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
+use crate::update;
 
 /// `STRUCTURE_OFFSET`: the structure starts one block up and one block south of the block.
 const STRUCTURE_OFFSET: BlockPos = BlockPos::new(0, 1, 1);
@@ -27,17 +29,7 @@ pub const PLACE_FLAGS: u32 = update::CLIENTS
     | update::SKIP_BLOCK_ENTITY_SIDEEFFECTS
     | update::SKIP_ON_PLACE;
 
-/// `TestInstanceBlockEntity.Status`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Status {
-    /// `cleared`.
-    #[default]
-    Cleared,
-    /// `running`.
-    Running,
-    /// `finished`.
-    Finished,
-}
+pub use crate::state::block::technical::test_instance::{Action, Data, Status, TestInstance};
 
 impl Status {
     const ALL: [Status; 3] = [Status::Cleared, Status::Running, Status::Finished];
@@ -81,23 +73,6 @@ pub fn rotation_by_id(id: u8) -> Rotation {
         .unwrap_or_default()
 }
 
-/// `TestInstanceBlockEntity.Data`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Data {
-    /// `test`: the id of a `minecraft:test_instance` entry.
-    pub test: Option<String>,
-    /// `size`: the untransformed structure size.
-    pub size: [i32; 3],
-    /// `rotation`: on top of the test's own.
-    pub rotation: Rotation,
-    /// `ignore_entities`.
-    pub ignore_entities: bool,
-    /// `status`.
-    pub status: Status,
-    /// `error_message`.
-    pub error_message: Option<Component>,
-}
-
 impl Data {
     /// The data of a `test_instance_block_action` packet.
     pub fn from_packet(data: TestInstanceData) -> Data {
@@ -112,6 +87,7 @@ impl Data {
     }
 
     /// `withStatus`: clears the error.
+    #[must_use]
     pub fn with_status(&self, status: Status) -> Data {
         Data {
             status,
@@ -121,6 +97,7 @@ impl Data {
     }
 
     /// `withError`: finished with an error.
+    #[must_use]
     pub fn with_error(&self, error: Component) -> Data {
         Data {
             status: Status::Finished,
@@ -164,10 +141,7 @@ impl Data {
             Tag::String(r) => Rotation::ALL.into_iter().find(|x| rotation_name(*x) == r)?,
             _ => return None,
         };
-        let ignore_entities = match c.get("ignore_entities")? {
-            Tag::Byte(b) => *b != 0,
-            _ => return None,
-        };
+        let ignore_entities = c.get("ignore_entities")?.as_bool()?;
         let status = match c.get("status")? {
             Tag::String(s) => Status::by_name(s)?,
             _ => return None,
@@ -186,15 +160,6 @@ impl Data {
             error_message: c.get("error_message").map(Component::from_nbt),
         })
     }
-}
-
-/// `TestInstanceBlockEntity`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct TestInstance {
-    /// `data`.
-    pub data: Data,
-    /// `errorMarkers`: positions and texts of failed assertions.
-    pub errors: Vec<(BlockPos, Component)>,
 }
 
 /// What the block needs of its test definition (`GameTestInstance`); the default when the
@@ -228,6 +193,7 @@ impl BlockBox {
     }
 
     /// `inflatedBy(amount)`.
+    #[must_use]
     pub fn inflated(self, amount: i32) -> BlockBox {
         BlockBox {
             min: BlockPos::new(
@@ -610,19 +576,6 @@ pub fn save_test(
     Some(id)
 }
 
-/// A `test_instance_block_action` of a player, handled by the server's game tests.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Action {
-    /// The player's UUID.
-    pub player: u128,
-    /// The test instance block.
-    pub pos: BlockPos,
-    /// Init, query, set, reset, save, export, run.
-    pub action: u8,
-    /// The block's data as the player edited it.
-    pub data: Data,
-}
-
 /// The actions of `test_instance_block_action`.
 pub mod action {
     /// `INIT`: the status of the test the screen shows.
@@ -647,7 +600,7 @@ pub(super) fn fill(_block: BlockId, _b: &mut BlockBehaviour) {}
 /// `handleTestInstanceBlockAction`: operators in creative act on a test instance block; the
 /// server's game tests do the rest (they know the test registry).
 pub fn handle(level: &mut Level, packet: TestInstanceBlockAction, editor: &Editor<'_>) {
-    let pos = BlockPos::new(packet.pos.x, packet.pos.y, packet.pos.z);
+    let pos = packet.pos;
     if !editor.allowed || get(level, pos).is_none() {
         return;
     }

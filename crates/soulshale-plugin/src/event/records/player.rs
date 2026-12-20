@@ -13,13 +13,14 @@ use crate::event::Event;
 #[derive(Debug)]
 pub struct PlayerJoinEvent<'a> {
     raw: &'a mut abi::events::PlayerJoinEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for PlayerJoinEvent<'a> {
     type Raw = abi::events::PlayerJoinEvent;
 
-    fn wrap(raw: &'a mut abi::events::PlayerJoinEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::PlayerJoinEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -44,8 +45,7 @@ impl<'a> PlayerJoinEvent<'a> {
 
     ///  Its name.
     pub fn name(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.name) }
+        self.lent.str(self.raw.name)
     }
 
     ///  Its world.
@@ -55,13 +55,12 @@ impl<'a> PlayerJoinEvent<'a> {
 
     ///  The join or leave message as a JSON text component (empty for none).
     pub fn message(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.message) }
+        self.lent.str(self.raw.message)
     }
 
     ///  Replaces the message; an empty text shows none.
     pub fn set_message(&mut self, text: &crate::Text) {
-        crate::event::set_text(self.raw.message_out, text);
+        self.lent.set_text(self.raw.message_out, text);
     }
 }
 
@@ -71,13 +70,14 @@ impl<'a> PlayerJoinEvent<'a> {
 #[derive(Debug)]
 pub struct LoginEvent<'a> {
     raw: &'a mut abi::events::LoginEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for LoginEvent<'a> {
     type Raw = abi::events::LoginEvent;
 
-    fn wrap(raw: &'a mut abi::events::LoginEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::LoginEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -102,14 +102,12 @@ impl<'a> LoginEvent<'a> {
 
     ///  Its name.
     pub fn name(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.name) }
+        self.lent.str(self.raw.name)
     }
 
     ///  Its IP address.
     pub fn address(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.address) }
+        self.lent.str(self.raw.address)
     }
 
     ///  Why the server refused it, one of `login_reason` (`ALLOWED` when not).
@@ -119,20 +117,18 @@ impl<'a> LoginEvent<'a> {
 
     ///  The refusal message as a JSON text component; empty when not refused.
     pub fn message(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.message) }
+        self.lent.str(self.raw.message)
     }
 
     ///  Replaces the refusal message.
     pub fn set_message(&mut self, text: &crate::Text) {
-        crate::event::set_text(self.raw.message_out, text);
+        self.lent.set_text(self.raw.message_out, text);
     }
 
     ///  Since 1.18. The address and port the client connected to, from its handshake
     ///  (e.g. `mc.example.org:25565`); empty when unknown.
     pub fn hostname(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.hostname) }
+        self.lent.str(self.raw.hostname)
     }
 }
 
@@ -142,13 +138,14 @@ impl<'a> LoginEvent<'a> {
 #[derive(Debug)]
 pub struct PlayerTextEvent<'a> {
     raw: &'a mut abi::events::PlayerTextEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for PlayerTextEvent<'a> {
     type Raw = abi::events::PlayerTextEvent;
 
-    fn wrap(raw: &'a mut abi::events::PlayerTextEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::PlayerTextEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -173,21 +170,19 @@ impl<'a> PlayerTextEvent<'a> {
 
     ///  Its name.
     pub fn name(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.name) }
+        self.lent.str(self.raw.name)
     }
 
     ///  The message, or the command line without `/`.
     pub fn text(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.text) }
+        self.lent.str(self.raw.text)
     }
 
     ///  Replaces the text: for chat what the players see (the message stays signed, the
     ///  new text is sent as its unsigned content; `chat_format::CHAT_LINE` replaces the
     ///  whole line), for commands the command line that runs (plain).
     pub fn set_text(&mut self, text: &crate::Text) {
-        crate::event::set_text(self.raw.text_out, text);
+        self.lent.set_text(self.raw.text_out, text);
     }
 }
 
@@ -197,13 +192,14 @@ impl<'a> PlayerTextEvent<'a> {
 #[derive(Debug)]
 pub struct PlayersMovedEvent<'a> {
     raw: &'a mut abi::events::PlayersMovedEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for PlayersMovedEvent<'a> {
     type Raw = abi::events::PlayersMovedEvent;
 
-    fn wrap(raw: &'a mut abi::events::PlayersMovedEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::PlayersMovedEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -228,8 +224,7 @@ impl<'a> PlayersMovedEvent<'a> {
 
     ///  The moves.
     pub fn moves(&self) -> &'a [abi::events::PlayerMove] {
-        // SAFETY: the host's list is valid during the handler.
-        unsafe { crate::event::slice(self.raw.moves) }
+        self.lent.items(self.raw.moves)
     }
 }
 
@@ -244,7 +239,7 @@ pub struct PlayerMoveEvent<'a> {
 impl<'a> Event<'a> for PlayerMoveEvent<'a> {
     type Raw = abi::events::PlayerMoveEvent;
 
-    fn wrap(raw: &'a mut abi::events::PlayerMoveEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::PlayerMoveEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -301,7 +296,7 @@ pub struct PlayerTeleportEvent<'a> {
 impl<'a> Event<'a> for PlayerTeleportEvent<'a> {
     type Raw = abi::events::PlayerTeleportEvent;
 
-    fn wrap(raw: &'a mut abi::events::PlayerTeleportEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::PlayerTeleportEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -357,7 +352,7 @@ pub struct InteractEvent<'a> {
 impl<'a> Event<'a> for InteractEvent<'a> {
     type Raw = abi::events::InteractEvent;
 
-    fn wrap(raw: &'a mut abi::events::InteractEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::InteractEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -439,7 +434,7 @@ pub struct InteractEntityEvent<'a> {
 impl<'a> Event<'a> for InteractEntityEvent<'a> {
     type Raw = abi::events::InteractEntityEvent;
 
-    fn wrap(raw: &'a mut abi::events::InteractEntityEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::InteractEntityEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -495,7 +490,7 @@ pub struct PlayerItemEvent<'a> {
 impl<'a> Event<'a> for PlayerItemEvent<'a> {
     type Raw = abi::events::PlayerItemEvent;
 
-    fn wrap(raw: &'a mut abi::events::PlayerItemEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::PlayerItemEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -547,7 +542,7 @@ pub struct PlayerToggleEvent<'a> {
 impl<'a> Event<'a> for PlayerToggleEvent<'a> {
     type Raw = abi::events::PlayerToggleEvent;
 
-    fn wrap(raw: &'a mut abi::events::PlayerToggleEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::PlayerToggleEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -588,7 +583,7 @@ pub struct ItemHeldEvent<'a> {
 impl<'a> Event<'a> for ItemHeldEvent<'a> {
     type Raw = abi::events::ItemHeldEvent;
 
-    fn wrap(raw: &'a mut abi::events::ItemHeldEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::ItemHeldEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -629,13 +624,14 @@ impl<'a> ItemHeldEvent<'a> {
 #[derive(Debug)]
 pub struct KickEvent<'a> {
     raw: &'a mut abi::events::KickEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for KickEvent<'a> {
     type Raw = abi::events::KickEvent;
 
-    fn wrap(raw: &'a mut abi::events::KickEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::KickEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -660,13 +656,12 @@ impl<'a> KickEvent<'a> {
 
     ///  The reason as a JSON text component.
     pub fn reason(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.reason) }
+        self.lent.str(self.raw.reason)
     }
 
     ///  Replaces the reason.
     pub fn set_reason(&mut self, text: &crate::Text) {
-        crate::event::set_text(self.raw.reason_out, text);
+        self.lent.set_text(self.raw.reason_out, text);
     }
 }
 
@@ -676,13 +671,14 @@ impl<'a> KickEvent<'a> {
 #[derive(Debug)]
 pub struct StatisticEvent<'a> {
     raw: &'a mut abi::events::StatisticEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for StatisticEvent<'a> {
     type Raw = abi::events::StatisticEvent;
 
-    fn wrap(raw: &'a mut abi::events::StatisticEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::StatisticEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -708,8 +704,7 @@ impl<'a> StatisticEvent<'a> {
     ///  The statistic as scoreboard criteria name it, e.g.
     ///  `minecraft.custom:minecraft.jump`.
     pub fn statistic(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.statistic) }
+        self.lent.str(self.raw.statistic)
     }
 
     ///  The new value.
@@ -734,7 +729,7 @@ pub struct ResourcePackEvent<'a> {
 impl<'a> Event<'a> for ResourcePackEvent<'a> {
     type Raw = abi::events::ResourcePackEvent;
 
-    fn wrap(raw: &'a mut abi::events::ResourcePackEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::ResourcePackEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -780,7 +775,7 @@ pub struct SwapHandsEvent<'a> {
 impl<'a> Event<'a> for SwapHandsEvent<'a> {
     type Raw = abi::events::SwapHandsEvent;
 
-    fn wrap(raw: &'a mut abi::events::SwapHandsEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::SwapHandsEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -826,7 +821,7 @@ pub struct ExpChangeEvent<'a> {
 impl<'a> Event<'a> for ExpChangeEvent<'a> {
     type Raw = abi::events::ExpChangeEvent;
 
-    fn wrap(raw: &'a mut abi::events::ExpChangeEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::ExpChangeEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -877,7 +872,7 @@ pub struct LaunchProjectileEvent<'a> {
 impl<'a> Event<'a> for LaunchProjectileEvent<'a> {
     type Raw = abi::events::LaunchProjectileEvent;
 
-    fn wrap(raw: &'a mut abi::events::LaunchProjectileEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::LaunchProjectileEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -918,7 +913,7 @@ pub struct FishEvent<'a> {
 impl<'a> Event<'a> for FishEvent<'a> {
     type Raw = abi::events::FishEvent;
 
-    fn wrap(raw: &'a mut abi::events::FishEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::FishEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -990,7 +985,7 @@ pub struct PlayerBlockEvent<'a> {
 impl<'a> Event<'a> for PlayerBlockEvent<'a> {
     type Raw = abi::events::PlayerBlockEvent;
 
-    fn wrap(raw: &'a mut abi::events::PlayerBlockEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::PlayerBlockEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -1043,6 +1038,26 @@ impl<'a> PlayerBlockEvent<'a> {
     pub fn item(&self) -> crate::event::ItemRef<'a> {
         crate::event::ItemRef::new(self.raw.item)
     }
+
+    ///  Since 1.34. `BLOCK_BREAK`: experience to drop, changeable.
+    pub fn experience(&self) -> i32 {
+        self.raw.experience
+    }
+
+    /// Changes `experience`.
+    pub fn set_experience(&mut self, value: i32) {
+        self.raw.experience = value;
+    }
+
+    ///  Since 1.34. `BLOCK_BREAK`: drop items and fire `BLOCK_DROP`, changeable.
+    pub fn drop_items(&self) -> bool {
+        self.raw.drop_items != 0
+    }
+
+    /// Changes `drop_items`.
+    pub fn set_drop_items(&mut self, value: bool) {
+        self.raw.drop_items = abi::Bool::from(value);
+    }
 }
 
 ///  `PLAYER_DEATH`.
@@ -1051,13 +1066,14 @@ impl<'a> PlayerBlockEvent<'a> {
 #[derive(Debug)]
 pub struct PlayerDeathEvent<'a> {
     raw: &'a mut abi::events::PlayerDeathEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for PlayerDeathEvent<'a> {
     type Raw = abi::events::PlayerDeathEvent;
 
-    fn wrap(raw: &'a mut abi::events::PlayerDeathEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::PlayerDeathEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -1097,13 +1113,12 @@ impl<'a> PlayerDeathEvent<'a> {
 
     ///  The death message as a JSON text component; empty when none is shown.
     pub fn message(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.message) }
+        self.lent.str(self.raw.message)
     }
 
     ///  Replaces the death message; an empty text shows none.
     pub fn set_message(&mut self, text: &crate::Text) {
-        crate::event::set_text(self.raw.message_out, text);
+        self.lent.set_text(self.raw.message_out, text);
     }
 
     ///  Whether the player keeps its inventory and experience; changeable.
@@ -1128,7 +1143,7 @@ pub struct PlayerWorldEvent<'a> {
 impl<'a> Event<'a> for PlayerWorldEvent<'a> {
     type Raw = abi::events::PlayerWorldEvent;
 
-    fn wrap(raw: &'a mut abi::events::PlayerWorldEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::PlayerWorldEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -1174,7 +1189,7 @@ pub struct GameModeEvent<'a> {
 impl<'a> Event<'a> for GameModeEvent<'a> {
     type Raw = abi::events::GameModeEvent;
 
-    fn wrap(raw: &'a mut abi::events::GameModeEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::GameModeEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -1215,13 +1230,14 @@ impl<'a> GameModeEvent<'a> {
 #[derive(Debug)]
 pub struct AdvancementEvent<'a> {
     raw: &'a mut abi::events::AdvancementEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for AdvancementEvent<'a> {
     type Raw = abi::events::AdvancementEvent;
 
-    fn wrap(raw: &'a mut abi::events::AdvancementEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::AdvancementEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -1246,21 +1262,19 @@ impl<'a> AdvancementEvent<'a> {
 
     ///  The advancement, e.g. `minecraft:story/mine_stone`.
     pub fn advancement(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.advancement) }
+        self.lent.str(self.raw.advancement)
     }
 
     ///  Since 1.18. `PLAYER_ADVANCEMENT_DONE`: the chat announcement as a JSON text
     ///  component; empty when none is shown.
     pub fn message(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.message) }
+        self.lent.str(self.raw.message)
     }
 
     ///  Since 1.18. `PLAYER_ADVANCEMENT_DONE`: replaces the announcement; an empty text
     ///  shows none (null for the other kinds).
     pub fn set_message(&mut self, text: &crate::Text) {
-        crate::event::set_text(self.raw.message_out, text);
+        self.lent.set_text(self.raw.message_out, text);
     }
 }
 
@@ -1270,13 +1284,14 @@ impl<'a> AdvancementEvent<'a> {
 #[derive(Debug)]
 pub struct PluginMessageEvent<'a> {
     raw: &'a mut abi::events::PluginMessageEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for PluginMessageEvent<'a> {
     type Raw = abi::events::PluginMessageEvent;
 
-    fn wrap(raw: &'a mut abi::events::PluginMessageEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::PluginMessageEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -1301,17 +1316,11 @@ impl<'a> PluginMessageEvent<'a> {
 
     ///  The channel, e.g. `myplugin:sync`.
     pub fn channel(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.channel) }
+        self.lent.str(self.raw.channel)
     }
 
     ///  The payload.
     pub fn data(&self) -> &'a [u8] {
-        let b = self.raw.data;
-        if b.len == 0 || b.ptr.is_null() {
-            return &[];
-        }
-        // SAFETY: the host's bytes are valid during the handler.
-        unsafe { std::slice::from_raw_parts(b.ptr, b.len) }
+        self.lent.bytes(self.raw.data)
     }
 }

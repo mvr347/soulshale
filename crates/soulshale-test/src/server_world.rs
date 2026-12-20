@@ -16,34 +16,33 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
 use soulshale_base::random::LegacyRandom;
-use soulshale_base::{BlockPos, Vec3};
-use soulshale_chunk::slots::{
-    ChunkGenerator, ChunkGeneratorProvider, ChunkStore, ChunkStoreProvider, FlatGenerator,
-    MemoryStore, WorldInfo,
-};
+use soulshale_base::{BlockPos, ChunkPos, Vec3};
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_data::entity::ids;
 use soulshale_game::level::{Level, update};
 use soulshale_game::mob::Environment;
-use soulshale_game::survival::rules::Difficulty;
+use soulshale_game::survival::Difficulty;
 use soulshale_server::{Server, ServerBuilder, WorldId};
 use soulshale_world::chunks::Visibility;
 use soulshale_world::entity::EntityId;
 
 use crate::game_world::{
-    FLAT_SEA_LEVEL, PARITY_SHUFFLE_SEED, entity_detail, inside, install, observe_ticks, spawn_mob,
+    FLAT_SEA_LEVEL, entity_detail, inside, install, observe_ticks, parity_seeds, spawn_mob,
 };
 use crate::scenario::{EntitySpec, OVERWORLD, WorldSpec};
 use crate::trace::{EntityObs, TickObs};
-use crate::world::{Execution, ScenarioWorld};
+use crate::world::{Execution, ScenarioWorld, SectionRead};
 
 mod folder;
+mod stores;
+#[cfg(test)]
+mod tests;
 
-use folder::{install_datapack, install_level};
+use folder::{install_datapack, install_level, install_snapshot_data, server_dir};
+use stores::{MemoryStores, PackDimensions, ScenarioGenerators};
 
 const NETHER: &str = "minecraft:the_nether";
 const END: &str = "minecraft:the_end";
@@ -78,7 +77,7 @@ impl Capture {
     }
 }
 
-impl soulshale_game::player::sink::PacketSink for Capture {
+impl soulshale_game::player::PacketSink for Capture {
     fn send_body(&self, body: Vec<u8>) -> bool {
         self.push(body)
     }
@@ -91,106 +90,6 @@ impl soulshale_game::player::sink::PacketSink for Capture {
     }
     fn latency_ms(&self) -> u32 {
         0
-    }
-}
-
-/// Dimension keys with their flat layers (block, height), bottom first.
-type PackDimensions = Vec<(String, Vec<(String, u32)>)>;
-
-/// The flat layers of each dimension: the scenario's overworld, the recorder's Nether and End
-/// (`ParityServer.NETHER_LAYERS`, `END_LAYERS`), the data pack's own.
-struct ScenarioGenerators {
-    overworld: Vec<(String, u32)>,
-    /// The flat layers of the scenario data pack's dimensions, by dimension key.
-    pack_dimensions: PackDimensions,
-    /// The server's own generators, for the End of `"end": "normal"` and the overworld of a
-    /// snapshot.
-    built_in: Option<Box<dyn ChunkGeneratorProvider>>,
-    normal_end: bool,
-    /// A snapshot world: its missing chunks come from the normal overworld generator, like the
-    /// recorder's (`world.snapshot`).
-    normal_overworld: bool,
-}
-
-impl std::fmt::Debug for ScenarioGenerators {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ScenarioGenerators")
-            .field("overworld", &self.overworld)
-            .field("pack_dimensions", &self.pack_dimensions)
-            .finish_non_exhaustive()
-    }
-}
-
-impl ChunkGeneratorProvider for ScenarioGenerators {
-    fn create(&self, world: &WorldInfo) -> Result<Arc<dyn ChunkGenerator>, String> {
-        if let Some(normal) = &self.built_in
-            && ((self.normal_end && world.dimension == END)
-                || (self.normal_overworld && world.dimension == OVERWORLD))
-        {
-            return normal.create(world);
-        }
-        let nether = [("minecraft:bedrock", 1), ("minecraft:netherrack", 3)];
-        let end = [("minecraft:bedrock", 1), ("minecraft:end_stone", 3)];
-        let layers: Vec<(&str, u32)> = match world.dimension.as_str() {
-            NETHER => nether.to_vec(),
-            END => end.to_vec(),
-            other if self.pack_dimensions.iter().any(|(d, _)| d == other) => self
-                .pack_dimensions
-                .iter()
-                .filter(|(d, _)| d == other)
-                .flat_map(|(_, layers)| layers.iter().map(|(b, h)| (b.as_str(), *h)))
-                .collect(),
-            _ => self
-                .overworld
-                .iter()
-                .map(|(b, h)| (b.as_str(), *h))
-                .collect(),
-        };
-        let mut states = Vec::new();
-        for (block, height) in layers {
-            let state = BlockId::by_name(block)
-                .ok_or_else(|| format!("unknown layer block `{block}`"))?
-                .default_state();
-            states.extend(std::iter::repeat_n(state.0, height as usize));
-        }
-        // The recorder's flat Nether and End have their own biome (`ParityServer`).
-        let biome = match world.dimension.as_str() {
-            NETHER => Some("minecraft:nether_wastes"),
-            END => Some("minecraft:the_end"),
-            _ => None,
-        };
-        let mut info = world.clone();
-        if let Some(i) = biome
-            .and_then(|b| world.biomes.iter().position(|id| id == b))
-            .and_then(|i| u16::try_from(i).ok())
-        {
-            info.default_biome = i;
-        }
-        Ok(Arc::new(FlatGenerator::new(&info, &states)))
-    }
-}
-
-/// Chunks in memory; the overworld's start with the records of a snapshot around the forced
-/// chunks (`world.snapshot`, with its entities for `world.entities`).
-#[derive(Debug)]
-struct MemoryStores {
-    snapshot: Option<(PathBuf, Vec<soulshale_base::ChunkPos>, bool)>,
-}
-
-impl ChunkStoreProvider for MemoryStores {
-    fn create(
-        &self,
-        world: &WorldInfo,
-        dimension: soulshale_chunk::store::DimensionId,
-    ) -> std::io::Result<Arc<dyn ChunkStore>> {
-        let store = MemoryStore::default();
-        if let Some((dir, forced, entities)) = &self.snapshot
-            && world.dimension == OVERWORLD
-        {
-            crate::game_world::preload_snapshot(&store, dir, forced, *entities, dimension)
-                .map_err(std::io::Error::other)?;
-        }
-        Ok(Arc::new(store))
     }
 }
 
@@ -210,6 +109,16 @@ pub struct ServerWorld {
     /// What the scenario players' clients receive (`"client_view"`), by name.
     captures: Vec<(String, Arc<Capture>)>,
     clients: crate::client_view::ClientViews,
+    /// The scenario players' packet streams (`"client_packets"`) and the lines of the last
+    /// frame.
+    wires: (crate::packet_stream::Wires, Vec<String>),
+    /// The scenario players' class packets (`"client_classes"`) and the lines of the last
+    /// frame.
+    classes: (crate::packet_class::Streams, Vec<String>),
+    /// Whether the server's tick count is still to be set to 0 at frame 0
+    /// (`"client_packets"`, like the recorder): the game time sync every 20 ticks then comes
+    /// in the same ticks on both sides.
+    pin_tick_count: bool,
     /// The block clicks of this tick by player: the recorder calls `gameMode.useItemOn`
     /// directly, so the two `block_update`s `handleUseItemOn` answers the packet with (the
     /// clicked block and its neighbour on the face) are not in its client view.
@@ -217,12 +126,15 @@ pub struct ServerWorld {
     /// The packet-level players (`"client": true`) by name, and whether their client
     /// reported the world loaded.
     client_players: Vec<(String, bool)>,
+    /// Packets wait in the scenario players' queues (handled before the next action that is
+    /// no packet, or in the next tick).
+    queued: bool,
 }
 
 /// A sink for packets nobody reads.
 struct Discard;
 
-impl soulshale_game::player::sink::PacketSink for Discard {
+impl soulshale_game::player::PacketSink for Discard {
     fn send_body(&self, _: Vec<u8>) -> bool {
         true
     }
@@ -257,6 +169,7 @@ fn is_uuid(holder: &str) -> bool {
 fn world_id(server: &Server, dimension: &str) -> Result<WorldId, String> {
     server
         .global()
+        .world
         .dimensions
         .world(dimension)
         .ok_or_else(|| format!("unknown dimension {dimension}"))
@@ -268,10 +181,9 @@ impl ServerWorld {
         Self::with_scheduler(spec, Box::new(soulshale_server::InlineScheduler))
     }
 
-    /// The tiled rounds of the selected world's entity phase, their entity ticks and their
-    /// escapes.
-    pub fn zone_rounds(&mut self) -> (u64, u64, u64) {
-        self.server.world(self.selected).entity_zones()
+    /// [`crate::world::WorldFactory`] of scenarios across dimensions.
+    pub fn factory(spec: &WorldSpec, _execution: Execution) -> Box<dyn ScenarioWorld> {
+        Box::new(Self::new(spec).unwrap_or_else(|e| panic!("{e}")))
     }
 
     /// [`ServerWorld::new`] with the server's jobs on `scheduler` instead of inline (the
@@ -282,53 +194,11 @@ impl ServerWorld {
     ) -> Result<Self, String> {
         crate::assert_vanilla_environment();
         install();
-        soulshale_game::mob::set_parity_shuffle_seed(Some(PARITY_SHUFFLE_SEED));
         if spec.observe_light {
             return Err("scenarios across dimensions observe no light".to_owned());
         }
-        if spec.weather != "clear" {
-            return Err("scenarios across dimensions have clear weather".to_owned());
-        }
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "soulshale-dimensions-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let io = |e: std::io::Error| e.to_string();
-        std::fs::write(dir.join("eula.txt"), "eula=true\n").map_err(io)?;
-        // Scenarios run the `vanilla` profile, not the default, unless they name another (the
-        // fluid fuzzer's profile runs, #372); the harness steps the dimensions one after
-        // another in every profile. A snapshot's chunks are Anvil records.
-        let mut toml = format!("profile = \"{}\"\n", spec.profile);
-        if spec.snapshot.is_some() {
-            toml.push_str("\n[storage]\nworld-format = \"anvil\"\n");
-        }
-        if spec.profile != "vanilla" {
-            toml.push_str("\n[performance.tick]\nparallel-dimensions = false\n");
-        }
-        toml.push_str(&spec.config);
-        std::fs::write(dir.join("soulshale.toml"), toml).map_err(io)?;
-        std::fs::write(
-            dir.join("server.properties"),
-            format!(
-                "level-seed={}\nview-distance={VIEW_DISTANCE}\nsimulation-distance={VIEW_DISTANCE}\n\
-                 online-mode=false\nmax-tick-time=-1\npause-when-empty-seconds=0\n\
-                 spawn-protection=0\ngamemode=survival\ngenerate-structures={}\n",
-                spec.seed,
-                spec.snapshot.is_none()
-            ),
-        )
-        .map_err(io)?;
-        let cache = std::env::var_os("SOULSHALE_CACHE").map_or_else(
-            || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/vanilla-cache"),
-            PathBuf::from,
-        );
-        let cache = std::fs::canonicalize(&cache).unwrap_or(cache);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&cache, dir.join("cache")).map_err(io)?;
+        let (rain, thunder) = weather(&spec.weather)?;
+        let dir = server_dir(spec)?;
         let pack_dimensions = match &spec.datapack {
             Some(name) => install_datapack(&dir.join("world"), name)?,
             None => Vec::new(),
@@ -336,21 +206,16 @@ impl ServerWorld {
         if let Some(level) = &spec.level {
             install_level(level, &dir.join("world"))?;
         }
+        install_snapshot_data(spec, &dir.join("world"))?;
         let mut builder = ServerBuilder::new(&dir);
         builder
             .vanilla_pack(soulshale_server::VanillaPack::Download)
             .network(false)
-            .harness();
+            .harness()
+            .parity_seeds(parity_seeds());
         builder
             .scheduler(scheduler)
-            .and_then(|b| {
-                b.chunk_storage(Box::new(MemoryStores {
-                    snapshot: spec
-                        .snapshot
-                        .clone()
-                        .map(|dir| (dir, spec.forced.clone(), spec.snapshot_entities)),
-                }))
-            })
+            .and_then(|b| b.chunk_storage(Box::new(MemoryStores::of(spec))))
             .map_err(|e| e.to_string())?;
         let overworld = spec.layers.clone();
         let (normal_end, normal_overworld) = (spec.normal_end, spec.snapshot.is_some());
@@ -376,7 +241,14 @@ impl ServerWorld {
                 }))
                 .map_err(|e| e.to_string())?;
         }
-        let server = builder.start().map_err(|e| e.to_string())?;
+        let mut server = builder.start().map_err(|e| e.to_string())?;
+        // The recorder's flat world (`isFlatWorld`) and the sea levels of its generators: flat
+        // ones -63, the normal overworld of a snapshot 63, the normal End 0.
+        server.set_generator_info(!normal_overworld, |dimension| match dimension {
+            OVERWORLD if normal_overworld => 63,
+            END if normal_end => 0,
+            _ => -63,
+        });
         if spec.profile == "vanilla" {
             crate::assert_vanilla_profile(server.config().profile);
         } else if server.config().profile.to_string() != spec.profile {
@@ -399,43 +271,23 @@ impl ServerWorld {
             clients: crate::client_view::ClientViews::with_attributes(spec.client_attributes)
                 .with_combat(spec.client_combat)
                 .with_effects(spec.client_effects)
-                .with_waypoints(spec.client_waypoints),
+                .with_particles(spec.client_particles)
+                .with_waypoints(spec.client_waypoints)
+                .with_recipes(spec.client_recipes),
+            wires: Default::default(),
+            classes: Default::default(),
+            pin_tick_count: spec.client_packets,
             use_echoes: Vec::new(),
             client_players: Vec::new(),
+            queued: false,
         };
-        // The recorder's rules (`ScenarioRecorder.rules`).
-        let mut rules: Vec<(String, String)> = [
-            ("random_tick_speed", "0"),
-            ("spawn_mobs", "false"),
-            ("advance_time", "false"),
-            ("advance_weather", "false"),
-        ]
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-        .collect();
-        for (k, v) in &spec.rules {
-            rules.retain(|(name, _)| name != k);
-            rules.push((k.clone(), v.clone()));
-        }
-        for (k, v) in rules {
-            world.server.command(&format!("gamerule {k} {v}"));
-        }
+        world.server.set_game_time(spec.game_time);
+        world.apply_rules(spec);
         // The recorder's difficulty (`ScenarioRecorder.timeAndDifficulty`); the time of day
         // is set after the warm-up, whose ticks would advance the clock.
         world
             .server
             .command(&format!("difficulty {}", spec.difficulty));
-        if crate::entity_island() {
-            let worlds: Vec<WorldId> = world.server.global().dimensions.worlds().collect();
-            for id in worlds {
-                world
-                    .server
-                    .world(id)
-                    .level_mut()
-                    .entities
-                    .set_partitioned(true);
-            }
-        }
         let overworld = world_id(&world.server, OVERWORLD)?;
         let predecorated = if spec.snapshot.is_some() && world.selected == overworld {
             crate::snapshot::predecorate(world.server.world(overworld).level_mut(), &spec.forced)?
@@ -466,22 +318,115 @@ impl ServerWorld {
         for ticket in predecorated {
             level.chunks.remove_ticket(ticket);
         }
+        world.settle(spec, &areas)?;
+        world.restart_entity_ids(spec);
+        // The warm-up ran the custom spawners; they start fresh like the recorder's.
+        world.server.world(overworld).fresh_custom_spawners();
+        // The dragon fight scans for players 20 ticks after the warm-up, like the recorder's.
+        if spec.dimensions {
+            let worlds: Vec<WorldId> = world.server.global().world.dimensions.worlds().collect();
+            for id in worlds {
+                world.server.world(id).fresh_dragon_fight();
+            }
+        }
+        // Discard warm-up time, preserving the recorded origin of AI cooldowns.
+        world.server.set_game_time(spec.game_time);
+        // The recorder's weather (`ScenarioRecorder.timeAndDifficulty`), after the warm-up.
+        world.server.set_weather(rain, thunder);
+        world.seed_levels(false);
+        if let Some(time) = spec.time {
+            world.server.command(&format!("time set {time}"));
+            // The entities that come next see the new day at once (`level.getDayTime`), not
+            // the one of the last warm-up tick's environment.
+            let worlds: Vec<WorldId> = world.server.global().world.dimensions.worlds().collect();
+            for id in worlds {
+                world.server.world(id).level_mut().entities.day_time = time.rem_euclid(24_000);
+            }
+        }
+        world.level_mut().set_entity_seed(!spec.seed);
+        Ok(world)
+    }
+
+    /// Like the recorder after its settle: a snapshot's world without its entities drops what
+    /// chunk generation spawned in it (a mineshaft's chest minecart), and the scenario's
+    /// entities take the ids after the highest one left (`ScenarioEntities`, `continueIds`).
+    /// Ids taken during the preparation would shift the parity of `tickCount + id` that
+    /// items and mobs tick on.
+    fn restart_entity_ids(&mut self, spec: &WorldSpec) {
+        if spec.snapshot.is_some() && !spec.snapshot_entities {
+            let level = self.server.world(self.selected).level_mut();
+            let spawned: Vec<EntityId> = level.entities.store.ids().collect();
+            for id in spawned {
+                level.entities.despawn(id);
+            }
+            level.tick_entity_manager();
+        }
+        let worlds: Vec<WorldId> = self.server.global().world.dimensions.worlds().collect();
+        let highest = worlds
+            .iter()
+            .filter_map(|&id| {
+                let store = &self.server.world_ref(id).level().entities.store;
+                store.columns().network_id.iter().map(|n| n.0).max()
+            })
+            .max()
+            .unwrap_or(0);
+        self.server
+            .world_ref(self.selected)
+            .level()
+            .network_ids()
+            .continue_after(highest);
+    }
+
+    /// The recorder's rules (`ScenarioRecorder.rules`), then the scenario's.
+    fn apply_rules(&mut self, spec: &WorldSpec) {
+        let mut rules: Vec<(String, String)> = [
+            ("random_tick_speed", "0"),
+            ("spawn_mobs", "false"),
+            ("advance_time", "false"),
+            ("advance_weather", "false"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+        for (k, v) in &spec.rules {
+            rules.retain(|(name, _)| name != k);
+            rules.push((k.clone(), v.clone()));
+        }
+        for (k, v) in rules {
+            self.server.command(&format!("gamerule {k} {v}"));
+        }
+    }
+
+    /// Steps the server until the chunks of `areas` tick with their entities (at most
+    /// `SETTLE_LIMIT` steps).
+    fn settle(
+        &mut self,
+        spec: &WorldSpec,
+        areas: &[(WorldId, Vec<ChunkPos>)],
+    ) -> Result<(), String> {
         let mut settled = false;
+        // In a snapshot the recorder starts the chunks ticking once everything is loaded, by
+        // x, then z (`ScenarioRecorder.settle`).
+        let ordered = spec.snapshot.is_some();
+        for (id, _) in areas {
+            let level = self.server.world(*id).level_mut();
+            level.set_defer_ticking(ordered);
+        }
         for _ in 0..SETTLE_LIMIT {
             if spec.snapshot.is_some() {
                 // A snapshot loads without game ticks (`ScenarioRecorder.settle`): its scheduled
                 // ticks keep their delays, and the data packs' functions first run in tick 1.
-                for (id, _) in &areas {
-                    let level = world.server.world(*id).level_mut();
+                for (id, _) in areas {
+                    let level = self.server.world(*id).level_mut();
                     level.tick_chunk_runtime();
-                    level.tick_entity_manager();
+                    level.load_pending_entities();
                     level.post_process();
                 }
             } else {
-                world.server.step();
+                self.server.step();
             }
             settled = areas.iter().all(|(id, chunks)| {
-                let level = world.server.world_ref(*id).level();
+                let level = self.server.world_ref(*id).level();
                 chunks.iter().all(|&pos| {
                     level.chunks.visibility(pos) == Visibility::Ticking
                         && level.is_block_ticking(pos)
@@ -492,10 +437,17 @@ impl ServerWorld {
                 break;
             }
         }
+        if ordered {
+            for (id, _) in areas {
+                let level = self.server.world(*id).level_mut();
+                level.chunks.set_defer_ticking(false);
+                level.start_ticking_in_order();
+            }
+        }
         if !settled {
             let mut why = String::new();
-            for (id, chunks) in &areas {
-                let level = world.server.world_ref(*id).level();
+            for (id, chunks) in areas {
+                let level = self.server.world_ref(*id).level();
                 for &pos in chunks {
                     let state = (
                         level.chunks.visibility(pos),
@@ -510,33 +462,14 @@ impl ServerWorld {
             }
             return Err(format!("the scenario regions do not become ticking: {why}"));
         }
-        // The warm-up ran the custom spawners; they start fresh like the recorder's.
-        world.server.world(overworld).fresh_custom_spawners();
-        // The scenario starts at game time 0 like the recorder's.
-        world.server.set_game_time(0);
-        world.seed_levels(false);
-        if let Some(time) = spec.time {
-            world.server.command(&format!("time set {time}"));
-            // The entities that come next see the new day at once (`level.getDayTime`), not
-            // the one of the last warm-up tick's environment.
-            let worlds: Vec<WorldId> = world.server.global().dimensions.worlds().collect();
-            for id in worlds {
-                world.server.world(id).level_mut().entities.day_time = time.rem_euclid(24_000);
-            }
-        }
-        Ok(world)
-    }
-
-    /// [`crate::world::WorldFactory`] of scenarios across dimensions.
-    pub fn factory(spec: &WorldSpec, _execution: Execution) -> Box<dyn ScenarioWorld> {
-        Box::new(Self::new(spec).unwrap_or_else(|e| panic!("{e}")))
+        Ok(())
     }
 
     /// The level random of every world (and with `rand_value` the LCG of random tick
     /// positions) starts from the world seed (`ScenarioRecorder.seedLevels`).
     fn seed_levels(&mut self, rand_value: bool) {
         let seed = self.spec.seed;
-        let worlds: Vec<WorldId> = self.server.global().dimensions.worlds().collect();
+        let worlds: Vec<WorldId> = self.server.global().world.dimensions.worlds().collect();
         for id in worlds {
             let level = self.server.world(id).level_mut();
             *level.random() = LegacyRandom::new(seed);
@@ -551,21 +484,27 @@ impl ServerWorld {
     /// became visible since the last tick have their entities before the next one (Soulshale
     /// would load them at the end of that tick).
     fn settle_chunks(&mut self) {
-        let worlds: Vec<WorldId> = self.server.global().dimensions.worlds().collect();
+        let ordered = self.spec.snapshot.is_some();
+        let worlds: Vec<WorldId> = self.server.global().world.dimensions.worlds().collect();
         for id in worlds {
             let level = self.server.world(id).level_mut();
+            level.set_defer_ticking(ordered);
             for _ in 0..SETTLE_LIMIT {
                 level.tick_chunk_runtime();
-                level.tick_entity_manager();
+                level.load_pending_entities();
                 level.post_process();
                 if level.chunks.is_idle() {
                     break;
                 }
             }
+            if ordered {
+                level.chunks.set_defer_ticking(false);
+                level.start_ticking_in_order();
+            }
         }
     }
 
-    fn level(&self) -> &Level {
+    pub(crate) fn level(&self) -> &Level {
         self.server.world_ref(self.selected).level()
     }
 
@@ -588,7 +527,7 @@ impl ServerWorld {
             .find(|(_, n)| n == name)
             .map(|(u, _)| *u)
             .ok_or_else(|| format!("no scenario entity `{name}`"))?;
-        let worlds: Vec<WorldId> = self.server.global().dimensions.worlds().collect();
+        let worlds: Vec<WorldId> = self.server.global().world.dimensions.worlds().collect();
         for id in worlds {
             let index = id.0;
             if let Some(id) = self
@@ -607,36 +546,61 @@ impl ServerWorld {
 
     fn add_player(&mut self, spec: &EntitySpec, index: usize) -> Result<(), String> {
         let uuid = spec.uuid(index);
-        let tx = if self.spec.client_view {
-            let capture = Arc::new(Capture::default());
-            self.captures
-                .push((spec.name.clone(), Arc::clone(&capture)));
-            self.server.join_into_sink(&spec.name, uuid, capture)
-        } else {
-            self.server.join_without_network(&spec.name, uuid)
+        let sink: Option<Arc<dyn soulshale_game::player::PacketSink>> =
+            if self.spec.client_view || !self.spec.client_classes.is_empty() {
+                let capture = Arc::new(Capture::default());
+                self.captures
+                    .push((spec.name.clone(), Arc::clone(&capture)));
+                Some(capture as _)
+            } else {
+                None
+            };
+        let view = u8::try_from(self.spec.view_distance).unwrap_or(2);
+        let (tx, world) = match &spec.dimension {
+            // Its saved data puts it there (`ScenarioEntities.player`).
+            Some(dimension) => (
+                self.server.join_in_dimension(
+                    &spec.name,
+                    uuid,
+                    sink,
+                    view,
+                    (dimension, spec.pos, spec.rot),
+                ),
+                world_id(&self.server, dimension)?,
+            ),
+            // A new player where it stands: the recorder's joins without `PrepareSpawnTask`
+            // and moves at once, so no chunks load around the world spawn (their
+            // post-processing would draw from the level random after the seed).
+            None => (
+                self.server.join_new_at(
+                    &spec.name,
+                    uuid,
+                    sink,
+                    view,
+                    (OVERWORLD, spec.pos, spec.rot),
+                ),
+                WorldId(0),
+            ),
         };
         self.players.push((spec.name.clone(), tx));
         if spec.client {
             self.client_players.push((spec.name.clone(), false));
         }
         self.names.push((uuid, spec.name.clone()));
-        let overworld = self.server.world(WorldId(0)).level_mut();
+        let overworld = self.server.world(world).level_mut();
         let id = overworld
             .entities
             .player_by_uuid(uuid)
             .ok_or("the scenario player did not join")?;
         let pos = Vec3::new(spec.pos[0], spec.pos[1], spec.pos[2]);
-        // `snapTo` with head and body facing the yaw; the server moves the player (it has no
-        // client).
-        soulshale_game::player::movement::teleport_within_world(
-            &mut overworld.entities,
-            id,
-            pos,
-            spec.rot[0],
-            spec.rot[1],
-            0,
-        );
+        // `snapTo` with head and body facing the yaw: the player moves without a teleport
+        // packet (the join's teleport ids stay Vanilla's).
+        if let Some(p) = overworld.entities.player_mut(id) {
+            p.connection.movement.reset_position(pos);
+            p.survival.teleported();
+        }
         if let Some(mut e) = overworld.entities.store.get_mut(id) {
+            e.set_pos(pos);
             e.set_rot(soulshale_world::entity::Rotation {
                 y_rot: spec.rot[0],
                 x_rot: spec.rot[1],
@@ -653,7 +617,7 @@ impl ServerWorld {
                 .entities
                 .store
                 .get(id)
-                .map(|e| soulshale_game::player::movement::Body {
+                .map(|e| soulshale_game::player::Body {
                     pos: e.pos(),
                     velocity: e.velocity(),
                     y_rot: e.rot().y_rot,
@@ -666,6 +630,13 @@ impl ServerWorld {
         if let Some(p) = overworld.entities.player_mut(id) {
             // A client player moves by its packets.
             p.survival.simulate_movement = !spec.client;
+            // The recorder's player joins in the world's game mode (creative) and is then set
+            // to the scenario's (`setGameMode`, `previousPlayerGameType`): a creative one
+            // keeps no previous mode.
+            let mode = spec.game_mode()?;
+            soulshale_game::player::set_game_mode(p, mode, false, || {});
+            p.previous_game_mode = (mode != soulshale_config::GameMode::Creative)
+                .then_some(soulshale_config::GameMode::Creative);
             for (slot, item, count) in &spec.inventory {
                 let item = soulshale_data::item::ItemId::by_name(item)
                     .ok_or_else(|| format!("unknown item {item}"))?;
@@ -687,18 +658,24 @@ impl ServerWorld {
             // `Entity` constructor; the `LivingEntity` constructor then draws the yaw.
             p.survival.random = soulshale_base::random::LegacyRandom::new(spec.seed);
             soulshale_base::random::RandomSource::next_float(&mut p.survival.random);
-            // The same random for the throws (`own_random`), as `GameWorld` seeds it.
-            p.survival.own_random = p.survival.random.state();
+            if let Some(state) = spec.random_state {
+                p.survival.random = LegacyRandom::from_state(state);
+            }
         }
         // `getChunkSource().move(player)` after the recorder's `snapTo`: the view and the
         // tickets follow the player before the settle of the first tick.
-        self.server.move_player(WorldId(0), id);
+        self.server.move_player(world, id);
         // The recorder's players are on embedded channels, not memory connections, and join
         // where they stand: their chunks go out in batches within the quota (9 first, then
         // the client's rate), nearest to them first.
-        let overworld = self.server.world(WorldId(0)).level_mut();
+        let overworld = self.server.world(world).level_mut();
         if let Some(player) = overworld.entities.player_mut(id) {
             player.connection.chunks.send_in_batches();
+        }
+        self.server.set_listed_game_mode(uuid, spec.game_mode()?);
+        // `PlayerList.op` right after the recorder's join.
+        if spec.op {
+            self.server.op_player(uuid, &spec.name);
         }
         Ok(())
     }
@@ -719,14 +696,17 @@ impl ServerWorld {
 
     /// The network id of the entity `uuid` in any world.
     fn network_id_of(&self, uuid: u128) -> Option<i32> {
-        self.server.global().dimensions.worlds().find_map(|id| {
-            let store = &self.server.world_ref(id).level().entities.store;
-            store.parts().iter().find_map(|p| {
-                let columns = p.columns();
+        self.server
+            .global()
+            .world
+            .dimensions
+            .worlds()
+            .find_map(|id| {
+                let store = &self.server.world_ref(id).level().entities.store;
+                let columns = store.columns();
                 let row = columns.uuid.iter().position(|&u| u == uuid)?;
                 columns.network_id.get(row).map(|n| n.0)
             })
-        })
     }
 
     /// The network id and UUID of a packet target: a scenario entity, `uuid:<hex>` or `none`
@@ -751,21 +731,33 @@ impl ServerWorld {
     /// Queues a packet the client of the scenario player `name` sends by itself (it does not
     /// mark the player loaded); the server handles it in its next tick.
     fn push(
-        &self,
+        &mut self,
         name: &str,
         packet: soulshale_protocol::sets::ServerboundPlay,
     ) -> Result<(), String> {
+        use soulshale_protocol::{Inbound, Offer};
         let tx = self
             .players
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, tx)| tx)
             .ok_or("no packet queue")?;
-        if tx.try_send(soulshale_protocol::Inbound { seq: 0, packet }) {
-            Ok(())
-        } else {
-            Err(format!("the packet of `{name}` was dropped"))
+        match tx.offer(Inbound { seq: 0, packet }) {
+            Offer::Queued => {}
+            Offer::Closed => return Err(format!("packet queue of `{name}` closed")),
+            Offer::Full(inbound) => {
+                // A recording can fill a whole batch in addition to the harness's automatic
+                // teleport and chunk acknowledgements. Drain in order without ticking the world.
+                self.server.handle_packets_now();
+                if !tx.try_send(inbound) {
+                    return Err(format!(
+                        "packet queue of `{name}` still unavailable after draining"
+                    ));
+                }
+            }
         }
+        self.queued = true;
+        Ok(())
     }
 
     /// Queues a packet of the scenario player `name`; the server handles it in its next tick.
@@ -786,17 +778,7 @@ impl ServerWorld {
         {
             p.connection.movement.mark_client_loaded();
         }
-        let tx = self
-            .players
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, tx)| tx)
-            .ok_or("no packet queue")?;
-        if tx.try_send(soulshale_protocol::Inbound { seq: 0, packet }) {
-            Ok(())
-        } else {
-            Err(format!("the packet of `{name}` was dropped"))
-        }
+        self.push(name, packet)
     }
 }
 
@@ -832,8 +814,6 @@ impl ServerWorld {
 
 impl Drop for ServerWorld {
     fn drop(&mut self) {
-        // The next scenario on this thread reads its own game data again.
-        soulshale_game::player::play::unbind_game_data(self.server.global().game_cell());
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -847,6 +827,19 @@ impl ScenarioWorld for ServerWorld {
     fn is_loaded(&self, pos: BlockPos) -> bool {
         let level = self.level();
         level.is_loaded(pos) && level.chunks.chunk_now(pos.chunk())
+    }
+
+    fn section_blocks(&self, chunk: ChunkPos, section_y: i32) -> SectionRead<'_> {
+        let level = self.level();
+        let corner = BlockPos::new(chunk.x << 4, 0, chunk.z << 4);
+        if !self.is_loaded(corner) {
+            return SectionRead::Unloaded;
+        }
+        // `block` reads through the same view: `None` outside the build height.
+        match level.view().chunks().section_blocks(chunk, section_y) {
+            Some(blocks) => SectionRead::Blocks(blocks),
+            None => SectionRead::Unknown,
+        }
     }
 
     fn set_block_raw(&mut self, pos: BlockPos, state: BlockState) {
@@ -864,6 +857,7 @@ impl ScenarioWorld for ServerWorld {
 
     fn step(&mut self) {
         self.settle_chunks();
+        self.queued = false;
         self.server.step();
     }
 
@@ -916,11 +910,11 @@ impl ScenarioWorld for ServerWorld {
         let dimension = self
             .server
             .global()
+            .world
             .dimensions
             .name_or_overworld(self.selected);
         let ents = &level.entities;
-        let mut scratch = soulshale_world::entity::FlatScratch::default();
-        let core = ents.store.flat_rows(&mut scratch).core;
+        let core = ents.store.columns();
         let name_of = |id: EntityId| ents.store.get(id).and_then(|e| self.name_of(e.uuid()));
         for row in 0..core.id.len() {
             let pos = core.pos[row];
@@ -950,12 +944,14 @@ impl ScenarioWorld for ServerWorld {
                     && name_of(id).is_some_and(|n| self.client_players.iter().any(|(c, _)| *c == n))
             };
             let mut detail = entity_detail(
+                Some(&*self.server.global().world.game()),
                 ents,
                 core.id[row],
                 &name_of,
                 &is_client,
                 self.spec.player_state,
                 self.spec.sleep_state,
+                self.spec.player_rng,
             );
             if dimension != OVERWORLD {
                 detail
@@ -980,13 +976,18 @@ impl ScenarioWorld for ServerWorld {
     /// Players (through the join), every level random reseeded with the world seed, then the
     /// other entities in the overworld.
     fn add_entities(&mut self, entities: &[EntitySpec], entity_seed: i64) -> Result<(), String> {
+        self.level_mut().seeds.parity_mut().set_entity_stream(None);
         for (i, spec) in entities.iter().enumerate() {
-            if spec.is_player() {
+            if spec.is_player() && spec.join.is_none() {
                 self.add_player(spec, i)?;
             }
         }
         self.seed_levels(true);
-        let inputs = soulshale_game::level::attributes::LevelEnvironment {
+        if let Some(state) = self.spec.overworld_random_state {
+            let id = world_id(&self.server, OVERWORLD)?;
+            *self.server.world(id).level_mut().random() = LegacyRandom::from_state(state);
+        }
+        let inputs = soulshale_game::level::LevelEnvironment {
             dimension_type: "minecraft:overworld".to_owned(),
             clock_ticks: vec![self.spec.time.unwrap_or(0); 8],
             weather: Some((0.0, 0.0)),
@@ -995,7 +996,7 @@ impl ScenarioWorld for ServerWorld {
             sea_level: FLAT_SEA_LEVEL,
             ..Environment::default()
         };
-        env.set_attributes(&inputs);
+        env.set_attributes(Some(&*self.server.global().world.game()), &inputs);
         let difficulty = match self.spec.difficulty.as_str() {
             "peaceful" => Difficulty::Peaceful,
             "easy" => Difficulty::Easy,
@@ -1016,6 +1017,10 @@ impl ScenarioWorld for ServerWorld {
         }
         self.level_mut().set_entity_seed(entity_seed);
         Ok(())
+    }
+
+    fn join(&mut self, spec: &EntitySpec, index: usize) -> Result<(), String> {
+        self.add_player(spec, index)
     }
 
     fn level_rng(&mut self) -> Option<i64> {
@@ -1053,7 +1058,9 @@ impl ScenarioWorld for ServerWorld {
         for i in 0..self.client_players.len() {
             if !std::mem::replace(&mut self.client_players[i].1, true) {
                 let name = self.client_players[i].0.clone();
-                self.push(&name, ServerboundPlay::PlayerLoaded(PlayerLoaded))?;
+                // The recorder handles `player_loaded` at once, before the tick's commands (a
+                // player whose client has not loaded takes no damage).
+                self.send(&name, ServerboundPlay::PlayerLoaded(PlayerLoaded))?;
             }
         }
         Ok(())
@@ -1064,7 +1071,8 @@ impl ScenarioWorld for ServerWorld {
         use soulshale_protocol::packets::play::serverbound::ClientTickEnd;
         use soulshale_protocol::sets::ServerboundPlay;
         if self.spec.client_tick_end {
-            for (name, _) in &self.client_players {
+            let names: Vec<String> = self.client_players.iter().map(|(n, _)| n.clone()).collect();
+            for name in &names {
                 self.push(name, ServerboundPlay::ClientTickEnd(ClientTickEnd))?;
             }
         }
@@ -1115,11 +1123,55 @@ impl ScenarioWorld for ServerWorld {
                 )?;
             }
         }
+        if std::mem::take(&mut self.pin_tick_count) {
+            self.server.set_tick_count(0);
+        }
+        if self.spec.client_packets {
+            self.wires.1 = self.wires.0.frame(packets.iter().map(|(n, p)| {
+                (
+                    n.as_str(),
+                    p.iter()
+                        .map(|b| crate::packet_stream::Recorded::Raw(b))
+                        .collect(),
+                )
+            }));
+        }
+        let classes = &self.spec.client_classes;
+        if !classes.is_empty() {
+            self.classes.1 = self.classes.0.frame(packets.iter().map(|(n, p)| {
+                (
+                    n.as_str(),
+                    p.iter()
+                        .filter(|b| classes.records(b))
+                        .map(Vec::as_slice)
+                        .collect(),
+                )
+            }));
+        }
+        if !self.spec.client_view {
+            return Ok(Vec::new());
+        }
         Ok(self.clients.frame(
             packets
                 .iter()
                 .map(|(n, p)| (n.as_str(), p.iter().map(Vec::as_slice).collect())),
         ))
+    }
+
+    fn client_wire(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.wires.1)
+    }
+
+    fn client_classes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.classes.1)
+    }
+
+    /// In every world, as Vanilla handles a packet when it arrives.
+    fn handle_pending_packets(&mut self) -> Result<(), String> {
+        if std::mem::take(&mut self.queued) {
+            self.server.handle_packets_now();
+        }
+        Ok(())
     }
 
     /// As the server at the origin of the overworld, before the tick.
@@ -1153,7 +1205,7 @@ impl ScenarioWorld for ServerWorld {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let target = match (&op.target, &op.mode) {
-            (Some(t), _) | (None, UseMode::Attack(t)) => Some(self.network_id(t)?),
+            (Some(t), _) | (None, UseMode::Attack(t)) => Some(self.packet_target(t)?.0),
             _ => None,
         };
         let level = self.server.world(self.selected_player).level_mut();
@@ -1196,7 +1248,7 @@ impl ScenarioWorld for ServerWorld {
                     soulshale_protocol::packets::play::serverbound::Interact {
                         entity_id,
                         hand: Hand::MainHand,
-                        location: Default::default(),
+                        location: soulshale_protocol::types::LpVec3::default(),
                         using_secondary_action: false,
                     },
                 ),
@@ -1250,15 +1302,14 @@ impl ScenarioWorld for ServerWorld {
         let packet = if click.attack {
             ServerboundPlay::PlayerAction(PlayerActionPacket {
                 action: DigAction::StartDestroyBlock,
-                pos: soulshale_protocol::types::BlockPos {
-                    x: click.pos.x,
-                    y: click.pos.y,
-                    z: click.pos.z,
-                },
+                pos: click.pos,
                 direction: face,
                 sequence: 0,
             })
         } else {
+            // The recorder calls ServerPlayerGameMode.useItemOn directly, even
+            // while a teleport is pending. Keep the movement state untouched.
+            p.connection.play.direct_block_use = true;
             // The face's centre unless `hit` says otherwise.
             let [x, y, z] = click.hit.unwrap_or(match face {
                 0 => [0.5, 0.0, 0.5],
@@ -1274,11 +1325,7 @@ impl ScenarioWorld for ServerWorld {
                 } else {
                     Hand::MainHand
                 },
-                pos: soulshale_protocol::types::BlockPos {
-                    x: click.pos.x,
-                    y: click.pos.y,
-                    z: click.pos.z,
-                },
+                pos: click.pos,
                 face: i32::from(face),
                 cursor_x: x as f32,
                 cursor_y: y as f32,
@@ -1382,7 +1429,17 @@ fn scenario_stack(
         let components = soulshale_nbt::snbt::parse_compound(snbt).map_err(|e| e.to_string())?;
         c.insert("components", soulshale_nbt::Tag::Compound(components));
     }
-    Ok(soulshale_game::item_nbt::stack_from_nbt(&c))
+    Ok(soulshale_item::item_nbt::stack_from_nbt(&c))
+}
+
+/// Rain and thunder of the scenario's `weather`.
+fn weather(weather: &str) -> Result<(bool, bool), String> {
+    match weather {
+        "clear" => Ok((false, false)),
+        "rain" => Ok((true, false)),
+        "thunder" => Ok((true, true)),
+        w => Err(format!("unknown weather `{w}`")),
+    }
 }
 
 /// The scenario world of a scenario: across dimensions on the server, else the headless

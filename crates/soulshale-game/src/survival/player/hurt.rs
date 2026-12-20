@@ -1,15 +1,22 @@
 //! Damage taken by a player: invulnerability, the hurt pipeline, armour, blocking and kill credit.
 
+use crate::actions::{EffectActions, Game, MobActions, MobCombat};
+
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
 
 /// `Player.isInvulnerableTo` with `ServerPlayer`'s additions (a client that has not loaded the
-/// world takes no damage).
+/// world takes no damage; a player changing dimension only takes ender pearl damage, even from
+/// `/kill`).
 pub(super) fn is_invulnerable_to(player: &PlayerData, env: &Env<'_>, kind: DamageKind) -> bool {
-    if !player.connection.movement.has_client_loaded() {
+    let movement = &player.connection.movement;
+    if !movement.has_client_loaded() {
         return true;
     }
     let t = env.types;
+    if movement.is_changing_dimension() && t.get(kind).id != "minecraft:ender_pearl" {
+        return true;
+    }
     let rules = env.rules;
     if t.is(kind, tag::IS_DROWNING) {
         !rules.bool(Rule::DROWNING_DAMAGE)
@@ -47,8 +54,8 @@ pub fn hurt(
 
 /// Whether the plugins' damage or death events need the UUIDs of a player's attackers.
 pub fn wants_attackers(hooks: &dyn crate::hooks::GameHooks) -> bool {
-    hooks.wants(soulshale_abi::events::event::ENTITY_DAMAGE)
-        || hooks.wants(soulshale_abi::events::event::PLAYER_DEATH)
+    hooks.wants(crate::hooks::EventKind::EntityDamage)
+        || hooks.wants(crate::hooks::EventKind::PlayerDeath)
 }
 
 /// [`hurt`] with the armour effectiveness of the source's weapon (Breach, see
@@ -73,7 +80,11 @@ pub fn hurt_with(
         }
         let (hooks, types, world) = (env.hooks, env.types, env.hook_world);
         lend_world(env, entity, player, |lent| {
-            hurt.ask(hooks, types, lent.unwrap_or(world));
+            hurt.ask(
+                hooks,
+                types,
+                lent.unwrap_or(crate::hooks::DamageWorld::Read(world)),
+            );
         });
     }
 }
@@ -168,7 +179,7 @@ impl PlayerHurt {
                         return Some(false);
                     };
                     self.stage = HurtStage::Damage(Some(damage));
-                    if env.hooks.wants(soulshale_abi::events::event::ENTITY_DAMAGE) {
+                    if env.hooks.wants(crate::hooks::EventKind::EntityDamage) {
                         self.protection = protection_preview(entity, player, env, &source);
                         return None;
                     }
@@ -177,6 +188,9 @@ impl PlayerHurt {
                     let Some(damage) = damage else {
                         return Some(false);
                     };
+                    if entity.as_ref().uuid() != self.uuid || player.survival.is_dead_or_dying() {
+                        return Some(false);
+                    }
                     let names = std::mem::take(&mut self.names);
                     let Some((tail, took_full)) = hurt_apply(
                         entity,
@@ -198,10 +212,8 @@ impl PlayerHurt {
                         return Some(hurt_tail(entity, player, env, source, tail));
                     }
                     let (hand, protectable) = totem::protection(player, env, source.kind);
-                    let ask = protectable
-                        && env
-                            .hooks
-                            .wants(soulshale_abi::events::event::ENTITY_RESURRECT);
+                    let ask =
+                        protectable && env.hooks.wants(crate::hooks::EventKind::EntityResurrect);
                     self.stage = HurtStage::Totem {
                         tail,
                         took_full,
@@ -227,7 +239,7 @@ impl PlayerHurt {
                     }
                     let death = Box::new(die_start(entity, player, env));
                     self.stage = HurtStage::Death { tail, death };
-                    if env.hooks.wants(soulshale_abi::events::event::PLAYER_DEATH) {
+                    if env.hooks.wants(crate::hooks::EventKind::PlayerDeath) {
                         return None;
                     }
                 }
@@ -252,8 +264,8 @@ impl PlayerHurt {
     pub fn ask(
         &mut self,
         hooks: &dyn crate::hooks::GameHooks,
-        types: &crate::survival::damage::DamageTypes,
-        world: crate::hooks::HookWorld<'_>,
+        types: &crate::state::damage::DamageTypes,
+        world: crate::hooks::DamageWorld<'_>,
     ) {
         let damage_type = &types.get(self.source.kind).id;
         let (uuid, (attacker, direct)) = (self.uuid, self.attackers);
@@ -274,19 +286,20 @@ impl PlayerHurt {
                 }
             }
             HurtStage::Totem { hand, revive, .. } => {
-                let saved = hooks.entity_resurrect(world, uuid, "minecraft:player", hand.is_none());
+                let saved =
+                    hooks.entity_resurrect(world.read(), uuid, "minecraft:player", hand.is_none());
                 if !saved {
                     *hand = None;
                 }
                 *revive = saved && hand.is_none();
             }
             HurtStage::Death { death, .. } => {
-                hooks.player_death(world, uuid, damage_type, attacker, &mut death.death);
+                hooks.player_death(world.read(), uuid, damage_type, attacker, &mut death.death);
             }
             HurtStage::Drops { drops, .. } => {
                 if let Some(ev) = &mut drops.event {
                     ev.other = attacker.unwrap_or(0);
-                    hooks.event(world, ev);
+                    hooks.event(world.read(), ev);
                 }
             }
             HurtStage::Start(_) | HurtStage::Done => {}
@@ -319,7 +332,7 @@ fn hurt_start(
         && player
             .survival
             .effects
-            .has(crate::effect::MobEffect::FIRE_RESISTANCE)
+            .has(soulshale_item::effect::MobEffect::FIRE_RESISTANCE)
     {
         return None;
     }
@@ -333,6 +346,53 @@ fn hurt_start(
         }
     }
     Some(damage)
+}
+
+/// `dealDefaultKnockback` of a hurt player: away from the source position.
+#[inline]
+fn deal_default_knockback(
+    entity: &mut EntityMut<'_>,
+    player: &mut PlayerData,
+    env: &mut Env<'_>,
+    source: DamageSource,
+    cause_uuid: Option<u128>,
+    (id, pos, blocked): (EntityId, Vec3, bool),
+) {
+    // `dealDefaultKnockback`: away from the source position.
+    let (xd, zd) = source.knockback_direction(pos);
+    let on_ground = entity.as_ref().flags().contains(EntityFlags::ON_GROUND);
+    let resistance = knockback_resistance(player);
+    let velocity = entity.as_ref().velocity();
+    let v = Game::knockback(
+        velocity,
+        on_ground,
+        f64::from(0.4_f32),
+        xd,
+        zd,
+        resistance,
+        // `this.random`: the player's own.
+        &mut player.survival.random,
+    )
+    .and_then(|v| {
+        use crate::gameplay_actions::{action, player_knockback, wants};
+        if !wants(env.hooks, action::KNOCKBACK) {
+            return Some(v);
+        }
+        let uuid = entity.as_ref().uuid();
+        let power = f64::from(0.4_f32) * (1.0 - resistance);
+        event_world(env, entity, player, |hooks, world| {
+            let by = (source.cause, cause_uuid);
+            player_knockback(hooks, world, uuid, by, power, velocity, v)
+        })
+    });
+    if let Some(v) = v {
+        // `needsSync`: the viewers get the motion.
+        entity.set_velocity(v);
+        entity.set_flags(EntityFlags::HAS_IMPULSE, true);
+    }
+    if !blocked {
+        body::indicate_damage(entity, &mut player.survival, env, id, (xd, zd));
+    }
 }
 
 /// `hurtServer` after the plugins' damage event up to the death check: what the end needs
@@ -431,8 +491,8 @@ fn hurt_apply(
         // the damage event (an item that broke has no component left: the damage event).
         if let Some(sound) = block_sound {
             let pitch = 0.8 + env.random.next_float() * 0.4;
-            let seed = crate::survival::sound_seed();
-            crate::survival::play_sound(
+            let seed = crate::output::sound_seed(env.seeds);
+            crate::output::play_sound(
                 env.out,
                 None,
                 pos,
@@ -473,42 +533,9 @@ fn hurt_apply(
         }
         let fully_blocked = blocked && damage <= 0.0;
         if !types.is(kind, tag::NO_KNOCKBACK) && !fully_blocked {
-            // `dealDefaultKnockback`: away from the source position.
-            let (xd, zd) = source.knockback_direction(pos);
-            let on_ground = entity.as_ref().flags().contains(EntityFlags::ON_GROUND);
-            let resistance = knockback_resistance(player);
-            let velocity = entity.as_ref().velocity();
-            let v = crate::mob::combat::knockback(
-                velocity,
-                on_ground,
-                f64::from(0.4_f32),
-                xd,
-                zd,
-                resistance,
-                // `this.random`: the player's own.
-                &mut player.survival.random,
-            )
-            .and_then(|v| {
-                crate::gameplay_actions::player_knockback(
-                    env.hooks,
-                    env.hook_world,
-                    entity.as_ref().uuid(),
-                    (source.cause, cause_uuid),
-                    f64::from(0.4_f32) * (1.0 - resistance),
-                    velocity,
-                    v,
-                )
-            });
-            if let Some(v) = v {
-                // `needsSync`: the viewers get the motion.
-                entity.set_velocity(v);
-                entity.set_flags(EntityFlags::HAS_IMPULSE, true);
-            }
-            if !blocked {
-                body::indicate_damage(entity, &mut player.survival, env, id, (xd, zd));
-            }
+            deal_default_knockback(entity, player, env, source, cause_uuid, (id, pos, blocked));
         }
-        velocity::hurt_marked(entity, &player.survival, env, before);
+        velocity::hurt_marked(entity, player, env, before);
     }
     Some((
         HurtTail {
@@ -537,10 +564,11 @@ fn hurt_tail(
     if !player.survival.effects.is_empty() && (!blocked || damage > 0.0) {
         // `onMobHurt` of the effects (Infested), unless the hit was blocked completely.
         let e = entity.as_ref();
-        let look = crate::effect::living::view_vector(e.rot().x_rot, e.rot().y_rot);
+        let look = Game::effect_view_vector(e.rot().x_rot, e.rot().y_rot);
         let height = e.dims().height;
         let s = &mut player.survival;
-        crate::effect::living::on_hurt(
+        Game::on_hurt(
+            env.seeds,
             &s.effects,
             &mut s.random,
             env.random,
@@ -555,7 +583,7 @@ fn hurt_tail(
     if source.cause.is_some()
         || player
             .advancements
-            .listens(crate::advancements::trigger::TriggerKind::ENTITY_HURT_PLAYER)
+            .listens(crate::state::advancements::trigger::TriggerKind::ENTITY_HURT_PLAYER)
     {
         player
             .advancements
@@ -643,32 +671,31 @@ fn actually_hurt(
         combat_packets(env, entity.as_ref().id(), change);
         let health = s.health - remaining;
         set_health(entity, s, health);
+        if let Some(recorded) = &mut player.connection.recorded {
+            recorded
+                .damage
+                .push((types.get(kind).id.clone(), remaining));
+        }
         if let Some(v) = damage_stat(remaining) {
             player.stats.award(custom::DAMAGE_TAKEN, v);
             fire_stats(entity, player, env);
         }
-        crate::survival::game_event(
+        crate::output::game_event(
             env.out,
-            crate::level::game_event::events().entity_damage,
+            crate::game_events::events().entity_damage,
             entity.as_ref().pos(),
             Some(entity.as_ref().id()),
         );
     }
 }
 
-/// The armour and armour toughness of a player's equipment (`getArmorValue`,
-/// `ARMOR_TOUGHNESS`).
+/// The armour and armour toughness of a player (`getArmorValue`, `ARMOR_TOUGHNESS`): the
+/// attribute values with the modifiers its equipment had at the last `detectEquipmentUpdates`,
+/// so armour put on or taken off this tick counts from the player's next tick on.
 pub fn armor_values(player: &PlayerData) -> (f32, f32) {
-    let mut armor = Vec::new();
-    let mut toughness = Vec::new();
-    for slot in crate::player::encode::EQUIPMENT_SLOTS {
-        let stack = player.inventory.equipment(slot);
-        crate::item::attribute_modifiers(stack, slot, "minecraft:armor", &mut armor);
-        crate::item::attribute_modifiers(stack, slot, "minecraft:armor_toughness", &mut toughness);
-    }
     (
-        crate::item::attribute_value(0.0, &armor, 0.0, 30.0) as f32,
-        crate::item::attribute_value(0.0, &toughness, 0.0, 20.0) as f32,
+        Game::player_data_attribute(player, "minecraft:armor", 0.0, 0.0, 30.0).floor() as f32,
+        Game::player_data_attribute(player, "minecraft:armor_toughness", 0.0, 0.0, 20.0) as f32,
     )
 }
 
@@ -676,13 +703,17 @@ pub fn armor_values(player: &PlayerData) -> (f32, f32) {
 /// delay) takes what its damage reductions resolve for the angle of the hit, loses durability
 /// and is put on cool-down by a weapon that disables blocking. Returns the blocked damage
 /// and, while the item in use still has the component after the hit, its block sound.
+#[allow(
+    clippy::option_option,
+    reason = "None: absent; Some(None): present but empty, like Vanilla's optional of an optional"
+)]
 fn apply_item_blocking(
     entity: &mut EntityMut<'_>,
     player: &mut PlayerData,
     env: &mut Env<'_>,
     source: &DamageSource,
     damage: f32,
-) -> (f32, Option<Option<crate::consumable::Sound>>) {
+) -> (f32, Option<Option<soulshale_item::consumable::Sound>>) {
     use soulshale_protocol::packets::play::serverbound::Hand;
     if damage <= 0.0 {
         return (0.0, None);
@@ -712,7 +743,7 @@ fn apply_item_blocking(
     let angle = match source.position {
         Some(at) => {
             // `calculateViewVector(0, yHeadRot)`; `Math.acos` gives NaN past ±1, as in Vanilla.
-            let view = crate::mob::view_vector(0.0, entity.as_ref().rot().y_head_rot);
+            let view = Game::mob_view_vector(0.0, entity.as_ref().rot().y_head_rot);
             let to = Vec3::new(at.x - pos.x, 0.0, at.z - pos.z).normalize();
             soulshale_base::jmath::acos(to.dot(view))
         }
@@ -727,26 +758,10 @@ fn apply_item_blocking(
     let points = blocks.item_damage(blocked);
     if points > 0 {
         let creative = player.game_mode == GameMode::Creative;
-        let owner = crate::gameplay_events::wants_item(env.hooks).then(|| {
-            crate::gameplay_events::ItemOwner::player(
-                env.hooks,
-                env.hook_world,
-                entity.as_ref().uuid(),
-            )
-        });
-        let points = crate::durability::change_by(&stack, points, creative, env.random, owner);
-        if points != 0
-            && let Some(s) = player.inventory.get_mut(index)
-        {
-            let d = crate::item::damage(s) + points;
-            let broke = crate::gameplay_events::apply_damage(owner, s, |s| {
-                crate::advancements::view::apply_damage(
-                    Some(&mut player.advancements),
-                    Some(&mut player.stats),
-                    s,
-                    d,
-                )
-            });
+        let points = item_damage(entity, player, env, &stack, points, creative);
+        if points != 0 {
+            let d = crate::item::damage(player.inventory.get(index)) + points;
+            let broke = apply_item_damage(entity, player, env, index, d);
             if broke {
                 // `onEquippedItemBroken`: the shield's break event (sound and particles).
                 let slot = if index == crate::inventory::OFFHAND {
@@ -780,7 +795,7 @@ fn apply_item_blocking(
             // `blockedByItem`: a hit that was not fully blocked pushes the defender back.
             let on_ground = entity.as_ref().flags().contains(EntityFlags::ON_GROUND);
             let resistance = knockback_resistance(player);
-            let v = crate::mob::combat::knockback(
+            let v = Game::knockback(
                 entity.as_ref().velocity(),
                 on_ground,
                 0.5,
@@ -803,18 +818,18 @@ fn apply_item_blocking(
             // `stopUsingItem`: the item (still in hand) vibrates.
             player.survival.using_item = None;
             player.survival.stabbed = Vec::new();
-            if crate::consumable::use_vibrations(&stack) {
-                crate::survival::game_event(
+            if soulshale_item::consumable::use_vibrations(&stack) {
+                crate::output::game_event(
                     env.out,
-                    crate::level::game_event::events().item_interact_finish,
+                    crate::game_events::events().item_interact_finish,
                     pos,
                     Some(entity.as_ref().id()),
                 );
             }
             entity.mark_data_dirty();
             if let Some(sound) = &blocks.disabled_sound {
-                let seed = crate::survival::sound_seed();
-                crate::survival::play_sound(
+                let seed = crate::output::sound_seed(env.seeds);
+                crate::output::play_sound(
                     env.out,
                     None,
                     pos,

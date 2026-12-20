@@ -66,8 +66,12 @@ impl CommandsHost for HostCall<'_> {
         let player = player.to_u128();
         let operator = server.is_operator(player);
         Ok(crate::permissions::has_permission(
-            self.inner, player, node, operator,
+            self.inner, player, node, operator, None,
         ))
+    }
+
+    fn remove(&self, name: &str) -> Result<bool> {
+        Ok(self.inner.commands.remove(self.plugin.local, name))
     }
 }
 

@@ -18,7 +18,7 @@ pub struct EntityDamageEvent<'a> {
 impl<'a> Event<'a> for EntityDamageEvent<'a> {
     type Raw = abi::events::EntityDamageEvent;
 
-    fn wrap(raw: &'a mut abi::events::EntityDamageEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::EntityDamageEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -97,7 +97,7 @@ pub struct EntityDeathEvent<'a> {
 impl<'a> Event<'a> for EntityDeathEvent<'a> {
     type Raw = abi::events::EntityDeathEvent;
 
-    fn wrap(raw: &'a mut abi::events::EntityDeathEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::EntityDeathEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -153,7 +153,7 @@ pub struct EntitySpawnEvent<'a> {
 impl<'a> Event<'a> for EntitySpawnEvent<'a> {
     type Raw = abi::events::EntitySpawnEvent;
 
-    fn wrap(raw: &'a mut abi::events::EntitySpawnEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::EntitySpawnEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -204,13 +204,14 @@ impl<'a> EntitySpawnEvent<'a> {
 #[derive(Debug)]
 pub struct EntityDropsEvent<'a> {
     raw: &'a mut abi::events::EntityDropsEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for EntityDropsEvent<'a> {
     type Raw = abi::events::EntityDropsEvent;
 
-    fn wrap(raw: &'a mut abi::events::EntityDropsEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::EntityDropsEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -255,13 +256,12 @@ impl<'a> EntityDropsEvent<'a> {
 
     ///  The drops (a player's: its inventory).
     pub fn drops(&self) -> Vec<crate::event::ItemRef<'a>> {
-        // SAFETY: the host's list is valid during the handler.
-        unsafe { crate::event::slice(self.raw.drops) }.iter().map(|&h| crate::event::ItemRef::new(h)).collect()
+        self.lent.items(self.raw.drops).iter().map(|&h| crate::event::ItemRef::new(h)).collect()
     }
 
     ///  Replaces the drops (none for no drops).
     pub fn set_drops(&mut self, items: &[abi::ItemStack]) {
-        crate::event::set_items(self.raw.drops_out, items);
+        self.lent.set_items(self.raw.drops_out, items);
     }
 
     ///  The experience; changeable.
@@ -286,7 +286,7 @@ pub struct EntityTargetEvent<'a> {
 impl<'a> Event<'a> for EntityTargetEvent<'a> {
     type Raw = abi::events::EntityTargetEvent;
 
-    fn wrap(raw: &'a mut abi::events::EntityTargetEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::EntityTargetEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -327,13 +327,14 @@ impl<'a> EntityTargetEvent<'a> {
 #[derive(Debug)]
 pub struct ExplodeEvent<'a> {
     raw: &'a mut abi::events::ExplodeEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for ExplodeEvent<'a> {
     type Raw = abi::events::ExplodeEvent;
 
-    fn wrap(raw: &'a mut abi::events::ExplodeEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::ExplodeEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -398,15 +399,13 @@ impl<'a> ExplodeEvent<'a> {
 
     ///  The blocks (not air) it would blow up.
     pub fn blocks(&self) -> &'a [abi::BlockPos] {
-        // SAFETY: the host's list is valid during the handler.
-        unsafe { crate::event::slice(self.raw.blocks) }
+        self.lent.items(self.raw.blocks)
     }
 
     ///  One byte per entry of `blocks`, 1 at the start: a handler sets an entry to 0 to
     ///  keep that block.
     pub fn destroy(&mut self) -> &mut [u8] {
-        // SAFETY: the host's list is valid during the handler and only this view uses it.
-        unsafe { crate::event::slice_mut(self.raw.destroy) }
+        self.lent.items_mut(self.raw.destroy)
     }
 }
 
@@ -421,7 +420,7 @@ pub struct PickupEvent<'a> {
 impl<'a> Event<'a> for PickupEvent<'a> {
     type Raw = abi::events::PickupEvent;
 
-    fn wrap(raw: &'a mut abi::events::PickupEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::PickupEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -472,7 +471,7 @@ pub struct TameEvent<'a> {
 impl<'a> Event<'a> for TameEvent<'a> {
     type Raw = abi::events::TameEvent;
 
-    fn wrap(raw: &'a mut abi::events::TameEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::TameEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -513,7 +512,7 @@ pub struct BreedEvent<'a> {
 impl<'a> Event<'a> for BreedEvent<'a> {
     type Raw = abi::events::BreedEvent;
 
-    fn wrap(raw: &'a mut abi::events::BreedEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::BreedEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -574,7 +573,7 @@ pub struct PortalEvent<'a> {
 impl<'a> Event<'a> for PortalEvent<'a> {
     type Raw = abi::events::PortalEvent;
 
-    fn wrap(raw: &'a mut abi::events::PortalEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::PortalEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -630,7 +629,7 @@ pub struct TransformEvent<'a> {
 impl<'a> Event<'a> for TransformEvent<'a> {
     type Raw = abi::events::TransformEvent;
 
-    fn wrap(raw: &'a mut abi::events::TransformEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::TransformEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -686,7 +685,7 @@ pub struct EntityEvent<'a> {
 impl<'a> Event<'a> for EntityEvent<'a> {
     type Raw = abi::events::EntityEvent;
 
-    fn wrap(raw: &'a mut abi::events::EntityEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::EntityEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -722,13 +721,14 @@ impl<'a> EntityEvent<'a> {
 #[derive(Debug)]
 pub struct SheepDyeEvent<'a> {
     raw: &'a mut abi::events::SheepDyeEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for SheepDyeEvent<'a> {
     type Raw = abi::events::SheepDyeEvent;
 
-    fn wrap(raw: &'a mut abi::events::SheepDyeEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::SheepDyeEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -758,8 +758,7 @@ impl<'a> SheepDyeEvent<'a> {
 
     ///  The dye colour, e.g. `lime`.
     pub fn color(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.color) }
+        self.lent.str(self.raw.color)
     }
 }
 
@@ -774,7 +773,7 @@ pub struct EntityDropItemEvent<'a> {
 impl<'a> Event<'a> for EntityDropItemEvent<'a> {
     type Raw = abi::events::EntityDropItemEvent;
 
-    fn wrap(raw: &'a mut abi::events::EntityDropItemEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::EntityDropItemEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -807,6 +806,12 @@ impl<'a> EntityDropItemEvent<'a> {
     pub fn item(&self) -> abi::Key {
         self.raw.item
     }
+
+    ///  Since 1.32. The item entity, made but not yet in the world (Bukkit's
+    ///  `getItemDrop`; its stack is the drop); cancelled, it goes again.
+    pub fn drop(&self) -> abi::Uuid {
+        self.raw.drop
+    }
 }
 
 ///  `ENTITY_ATTRIBUTE_CHANGE` (not for the transient modifiers of effects and
@@ -816,13 +821,14 @@ impl<'a> EntityDropItemEvent<'a> {
 #[derive(Debug)]
 pub struct AttributeChangeEvent<'a> {
     raw: &'a mut abi::events::AttributeChangeEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for AttributeChangeEvent<'a> {
     type Raw = abi::events::AttributeChangeEvent;
 
-    fn wrap(raw: &'a mut abi::events::AttributeChangeEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::AttributeChangeEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -862,8 +868,7 @@ impl<'a> AttributeChangeEvent<'a> {
 
     ///  The modifier id (empty for the base value).
     pub fn modifier(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.modifier) }
+        self.lent.str(self.raw.modifier)
     }
 
     ///  The new base value or the modifier's amount.
@@ -888,7 +893,7 @@ pub struct RegainHealthEvent<'a> {
 impl<'a> Event<'a> for RegainHealthEvent<'a> {
     type Raw = abi::events::RegainHealthEvent;
 
-    fn wrap(raw: &'a mut abi::events::RegainHealthEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::RegainHealthEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -949,7 +954,7 @@ pub struct CombustEvent<'a> {
 impl<'a> Event<'a> for CombustEvent<'a> {
     type Raw = abi::events::CombustEvent;
 
-    fn wrap(raw: &'a mut abi::events::CombustEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::CombustEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -1015,7 +1020,7 @@ pub struct ShootBowEvent<'a> {
 impl<'a> Event<'a> for ShootBowEvent<'a> {
     type Raw = abi::events::ShootBowEvent;
 
-    fn wrap(raw: &'a mut abi::events::ShootBowEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::ShootBowEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -1086,7 +1091,7 @@ pub struct ChangeBlockEvent<'a> {
 impl<'a> Event<'a> for ChangeBlockEvent<'a> {
     type Raw = abi::events::ChangeBlockEvent;
 
-    fn wrap(raw: &'a mut abi::events::ChangeBlockEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::ChangeBlockEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -1142,7 +1147,7 @@ pub struct ProjectileLaunchEvent<'a> {
 impl<'a> Event<'a> for ProjectileLaunchEvent<'a> {
     type Raw = abi::events::ProjectileLaunchEvent;
 
-    fn wrap(raw: &'a mut abi::events::ProjectileLaunchEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::ProjectileLaunchEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -1188,7 +1193,7 @@ pub struct ProjectileHitEvent<'a> {
 impl<'a> Event<'a> for ProjectileHitEvent<'a> {
     type Raw = abi::events::ProjectileHitEvent;
 
-    fn wrap(raw: &'a mut abi::events::ProjectileHitEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::ProjectileHitEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -1240,17 +1245,18 @@ impl<'a> ProjectileHitEvent<'a> {
 
 ///  `POTION_SPLASH`. Since 1.3.
 ///
-/// The record of [`PotionSplash`](super::super::PotionSplash).
+/// The record of [`PotionSplash`](super::super::PotionSplash), [`AreaEffectCloudApply`](super::super::AreaEffectCloudApply).
 #[derive(Debug)]
 pub struct PotionSplashEvent<'a> {
     raw: &'a mut abi::events::PotionSplashEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for PotionSplashEvent<'a> {
     type Raw = abi::events::PotionSplashEvent;
 
-    fn wrap(raw: &'a mut abi::events::PotionSplashEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::PotionSplashEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -1280,14 +1286,12 @@ impl<'a> PotionSplashEvent<'a> {
 
     ///  The entities in reach.
     pub fn entities(&self) -> &'a [abi::Uuid] {
-        // SAFETY: the host's list is valid during the handler.
-        unsafe { crate::event::slice(self.raw.entities) }
+        self.lent.items(self.raw.entities)
     }
 
     ///  Their intensities (0 to 1) in the order of `entities`; changeable (0 leaves the
     ///  entity out).
     pub fn intensities(&mut self) -> &mut [f64] {
-        // SAFETY: the host's list is valid during the handler and only this view uses it.
-        unsafe { crate::event::slice_mut(self.raw.intensities) }
+        self.lent.items_mut(self.raw.intensities)
     }
 }

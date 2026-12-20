@@ -13,13 +13,14 @@ use crate::event::Event;
 #[derive(Debug)]
 pub struct BlockDropEvent<'a> {
     raw: &'a mut abi::events::BlockDropEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for BlockDropEvent<'a> {
     type Raw = abi::events::BlockDropEvent;
 
-    fn wrap(raw: &'a mut abi::events::BlockDropEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::BlockDropEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -59,13 +60,12 @@ impl<'a> BlockDropEvent<'a> {
 
     ///  The drops.
     pub fn drops(&self) -> Vec<crate::event::ItemRef<'a>> {
-        // SAFETY: the host's list is valid during the handler.
-        unsafe { crate::event::slice(self.raw.drops) }.iter().map(|&h| crate::event::ItemRef::new(h)).collect()
+        self.lent.items(self.raw.drops).iter().map(|&h| crate::event::ItemRef::new(h)).collect()
     }
 
     ///  Replaces the drops.
     pub fn set_drops(&mut self, items: &[abi::ItemStack]) {
-        crate::event::set_items(self.raw.drops_out, items);
+        self.lent.set_items(self.raw.drops_out, items);
     }
 
     ///  The experience; changeable.
@@ -76,6 +76,11 @@ impl<'a> BlockDropEvent<'a> {
     /// Changes `experience`.
     pub fn set_experience(&mut self, value: i32) {
         self.raw.experience = value;
+    }
+
+    ///  Since 1.34. The block entity before a player removed it, as SNBT, or empty.
+    pub fn block_entity(&self) -> &'a str {
+        self.lent.str(self.raw.block_entity)
     }
 }
 
@@ -91,7 +96,7 @@ pub struct BlockChangeEvent<'a> {
 impl<'a> Event<'a> for BlockChangeEvent<'a> {
     type Raw = abi::events::BlockChangeEvent;
 
-    fn wrap(raw: &'a mut abi::events::BlockChangeEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::BlockChangeEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -143,7 +148,7 @@ pub struct FluidFlowEvent<'a> {
 impl<'a> Event<'a> for FluidFlowEvent<'a> {
     type Raw = abi::events::FluidFlowEvent;
 
-    fn wrap(raw: &'a mut abi::events::FluidFlowEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::FluidFlowEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -199,7 +204,7 @@ pub struct IgniteEvent<'a> {
 impl<'a> Event<'a> for IgniteEvent<'a> {
     type Raw = abi::events::IgniteEvent;
 
-    fn wrap(raw: &'a mut abi::events::IgniteEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::IgniteEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -255,7 +260,7 @@ pub struct StructureGrowEvent<'a> {
 impl<'a> Event<'a> for StructureGrowEvent<'a> {
     type Raw = abi::events::StructureGrowEvent;
 
-    fn wrap(raw: &'a mut abi::events::StructureGrowEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::StructureGrowEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -301,13 +306,14 @@ impl<'a> StructureGrowEvent<'a> {
 #[derive(Debug)]
 pub struct PistonEvent<'a> {
     raw: &'a mut abi::events::PistonEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for PistonEvent<'a> {
     type Raw = abi::events::PistonEvent;
 
-    fn wrap(raw: &'a mut abi::events::PistonEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::PistonEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -352,14 +358,12 @@ impl<'a> PistonEvent<'a> {
 
     ///  The blocks it moves.
     pub fn moved(&self) -> &'a [abi::BlockPos] {
-        // SAFETY: the host's list is valid during the handler.
-        unsafe { crate::event::slice(self.raw.moved) }
+        self.lent.items(self.raw.moved)
     }
 
     ///  The blocks it breaks.
     pub fn broken(&self) -> &'a [abi::BlockPos] {
-        // SAFETY: the host's list is valid during the handler.
-        unsafe { crate::event::slice(self.raw.broken) }
+        self.lent.items(self.raw.broken)
     }
 }
 
@@ -369,13 +373,14 @@ impl<'a> PistonEvent<'a> {
 #[derive(Debug)]
 pub struct SignChangeEvent<'a> {
     raw: &'a mut abi::events::SignChangeEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for SignChangeEvent<'a> {
     type Raw = abi::events::SignChangeEvent;
 
-    fn wrap(raw: &'a mut abi::events::SignChangeEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::SignChangeEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -415,13 +420,12 @@ impl<'a> SignChangeEvent<'a> {
 
     ///  The four lines as plain text.
     pub fn lines(&self) -> Vec<&'a str> {
-        // SAFETY: the host's list is valid during the handler.
-        unsafe { crate::event::strs(self.raw.lines) }
+        self.lent.strs(self.raw.lines)
     }
 
     ///  Replaces the lines: a JSON array of four texts (strings or components).
     pub fn set_lines(&mut self, text: &crate::Text) {
-        crate::event::set_text(self.raw.lines_out, text);
+        self.lent.set_text(self.raw.lines_out, text);
     }
 }
 
@@ -436,7 +440,7 @@ pub struct DispenseEvent<'a> {
 impl<'a> Event<'a> for DispenseEvent<'a> {
     type Raw = abi::events::DispenseEvent;
 
-    fn wrap(raw: &'a mut abi::events::DispenseEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::DispenseEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -487,7 +491,7 @@ pub struct BlockGameEvent<'a> {
 impl<'a> Event<'a> for BlockGameEvent<'a> {
     type Raw = abi::events::BlockGameEvent;
 
-    fn wrap(raw: &'a mut abi::events::BlockGameEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::BlockGameEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 

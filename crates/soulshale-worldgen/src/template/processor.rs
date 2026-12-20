@@ -1,6 +1,9 @@
 //! Structure processors (`StructureProcessor`, registry `worldgen/structure_processor`) and
 //! processor lists (`StructureProcessorList`, registry `worldgen/processor_list`).
 
+use soulshale_base::{Direction, jcast};
+use soulshale_data::block::property::{FACING, HALF};
+use soulshale_data::block::values::Half;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -17,10 +20,11 @@ use super::structure::{StructureBlockInfo, is_shape_full_block};
 use super::{parse_state_string, qualified_str};
 use crate::Error;
 use crate::blocks::parse_block_state;
-use crate::blocks::{BlockSet, parse_block_set, qualify};
+use crate::blocks::{BlockSet, parse_block_set};
 use crate::carver::providers::IntProvider;
 use crate::feature::field;
 use crate::feature::region::WorldGenRegion;
+use soulshale_data::registry::qualify;
 
 /// A structure processor: changes or drops the blocks of a template before they are placed.
 #[derive(Clone, Debug)]
@@ -309,14 +313,16 @@ impl StructureProcessor {
         let mut capped_random = LegacyRandom::new(level.seed())
             .fork_positional()
             .at(position.x, position.y, position.z);
-        let max_to_replace = limit.sample(&mut capped_random).min(processed.len() as i32);
+        let max_to_replace = limit
+            .sample(&mut capped_random)
+            .min(jcast::len(processed.len()));
         if max_to_replace < 1 {
             return;
         }
         // `Util.toShuffledList(IntStream.range(0, size), random)`.
         let mut indices: Vec<usize> = (0..processed.len()).collect();
         for i in (2..=indices.len()).rev() {
-            let swap_to = capped_random.next_int_bounded(i as i32) as usize;
+            let swap_to = jcast::index(capped_random.next_int_bounded(jcast::len(i)));
             indices.swap(i - 1, swap_to);
         }
         let mut replaced = 0;
@@ -363,7 +369,7 @@ impl BlockAge<'_> {
             ids::MOSSY_STONE_BRICKS.default_state(),
             random_facing_stairs(self.random, ids::MOSSY_STONE_BRICK_STAIRS),
         ];
-        Some(self.pick(&non_mossy, &mossy))
+        Some(self.pick(non_mossy, mossy))
     }
 
     fn stairs(self, state: BlockState) -> Option<BlockState> {
@@ -378,7 +384,7 @@ impl BlockAge<'_> {
             with_properties_of(ids::MOSSY_STONE_BRICK_STAIRS, state),
             ids::MOSSY_STONE_BRICK_SLAB.default_state(),
         ];
-        Some(self.pick(&non_mossy, &mossy))
+        Some(self.pick(non_mossy, mossy))
     }
 
     fn slab(self, state: BlockState) -> Option<BlockState> {
@@ -396,25 +402,30 @@ impl BlockAge<'_> {
     }
 
     /// `getRandomBlock(random, nonMossyBlocks, mossyBlocks)`.
-    fn pick(self, non_mossy: &[BlockState; 2], mossy: &[BlockState; 2]) -> BlockState {
+    fn pick(self, non_mossy: [BlockState; 2], mossy: [BlockState; 2]) -> BlockState {
         let blocks = if self.random.next_float() < self.mossiness {
             mossy
         } else {
             non_mossy
         };
-        blocks[self.random.next_int(2) as usize]
+        blocks[jcast::index(self.random.next_int(2))]
     }
 }
 
 /// `BlockAgeProcessor.getRandomFacingStairs`: a random horizontal facing, then a random half.
 fn random_facing_stairs(random: &mut dyn TemplateRandom, stairs: BlockId) -> BlockState {
-    const FACINGS: [&str; 4] = ["north", "east", "south", "west"];
-    const HALVES: [&str; 2] = ["top", "bottom"];
+    const FACINGS: [Direction; 4] = [
+        Direction::North,
+        Direction::East,
+        Direction::South,
+        Direction::West,
+    ];
+    const HALVES: [Half; 2] = [Half::Top, Half::Bottom];
     let state = stairs.default_state();
-    let facing = FACINGS[random.next_int(4) as usize];
-    let state = state.with("facing", facing).unwrap_or(state);
-    let half = HALVES[random.next_int(2) as usize];
-    state.with("half", half).unwrap_or(state)
+    let facing = FACINGS[jcast::index(random.next_int(4))];
+    let state = state.set(FACING, facing);
+    let half = HALVES[jcast::index(random.next_int(2))];
+    state.set(HALF, half)
 }
 
 /// `Block.withPropertiesOf(source)`: the block's default state with every property of `source`
@@ -423,7 +434,7 @@ pub fn with_properties_of(block: BlockId, source: BlockState) -> BlockState {
     source
         .properties()
         .fold(block.default_state(), |state, (name, value)| {
-            state.with(name, value).unwrap_or(state)
+            state.with_by_name(name, value).unwrap_or(state)
         })
 }
 
@@ -460,8 +471,8 @@ fn blackstone_replace(info: StructureBlockInfo) -> StructureBlockInfo {
     let old = info.state;
     let mut state = replacement.default_state();
     for property in ["facing", "half", "type"] {
-        if let Some(value) = old.value(property) {
-            state = state.with(property, value).unwrap_or(state);
+        if let Some(value) = old.value_by_name(property) {
+            state = state.with_by_name(property, value).unwrap_or(state);
         }
     }
     StructureBlockInfo { state, ..info }
@@ -486,7 +497,7 @@ impl ProcessorLists {
         let Some(name) = json.as_str() else {
             return Ok(Arc::new(parse_direct(packs, json)?));
         };
-        let name = qualify(name);
+        let name = qualify(name).into_owned();
         if let Some(list) = self.named.get(&name) {
             return Ok(Arc::clone(list));
         }

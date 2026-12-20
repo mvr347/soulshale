@@ -14,27 +14,21 @@
 //! Mutations go through [`EntityMut`] so that the bounding box, the section index and the
 //! dirty flags stay consistent with the columns.
 
-mod cells;
 mod dense;
 mod locator;
-mod row_order;
 mod sections;
 mod store;
 mod tick_order;
-mod zone;
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use soulshale_base::{Aabb, BlockPos, SectionPos, Vec3};
 use soulshale_data::entity::{EntityTypeId, ids};
 
-pub use cells::pair_mut;
 pub use dense::Dense;
-pub use row_order::RowOrder;
 pub use sections::{EntityClass, KindSet, SectionIndex};
-pub use store::{CELL_SHIFT, CorePart, EntityStore, FlatRows, FlatScratch, Loc};
+pub use store::{EntityStore, Loc};
 pub use tick_order::TickCursor;
-pub use zone::{ZONE_LEASE, ZONE_MARGIN};
 
 soulshale_base::define_slot_key!(
     /// A generational entity id within one world. Stale ids fail lookups; plugin handles map to
@@ -57,9 +51,21 @@ impl NetworkIds {
         NetworkIds(AtomicI32::new(0))
     }
 
+    /// A counter whose next id is `id`: an entity made again under the id it had (a plugin's
+    /// fake entity whose data changed).
+    pub const fn starting_at(id: i32) -> NetworkIds {
+        NetworkIds(AtomicI32::new(id.wrapping_sub(1)))
+    }
+
     /// The next id (`incrementAndGet`, wrapping like Java).
     pub fn next(&self) -> NetworkId {
         NetworkId(self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1))
+    }
+
+    /// Makes `last` the last id handed out, so the next is `last + 1` (`ENTITY_COUNTER.set`):
+    /// a scenario's entities count on from the ids its prepared world keeps.
+    pub fn continue_after(&self, last: i32) {
+        self.0.store(last, Ordering::Relaxed);
     }
 
     /// The first of `count` consecutive ids (an entity with parts: the ender dragon's parts are
@@ -125,6 +131,17 @@ impl EntityFlags {
     /// A plugin locked the ticks it froze (Paper's `lockFreezeTicks`): powder snow neither
     /// adds to nor thaws them.
     pub const FREEZE_LOCKED: EntityFlags = EntityFlags(1 << 27);
+    /// Attribute changes wait for the entity's next update by the tracker
+    /// (`ServerEntity.sendDirtyEntityData` runs with its movement and data); the tracker
+    /// reports when it came ([`crate::tracking::TrackerOutput::attributes_due`]).
+    pub const ATTRIBUTES_DIRTY: EntityFlags = EntityFlags(1 << 28);
+    /// A mob's movement speed attribute instance exists (`updateFrozenEffectMovementSpeedPenalty`
+    /// creates it in the first `aiStep`): pairing sends it from then on.
+    pub const SPEED_INSTANCE: EntityFlags = EntityFlags(1 << 29);
+    /// `verticalCollision` of the last move (set for item entities, whose tracker reads it).
+    pub const VERTICAL_COLLISION: EntityFlags = EntityFlags(1 << 30);
+    /// `horizontalCollision` of the last move (set for item entities, whose tracker reads it).
+    pub const HORIZONTAL_COLLISION: EntityFlags = EntityFlags(1 << 31);
 
     /// Shared flag `FLAG_ONFIRE`.
     pub const ON_FIRE: EntityFlags = EntityFlags(1 << 8);
@@ -300,6 +317,9 @@ pub struct CoreColumns {
     pub pose: Vec<Pose>,
     /// Current section.
     pub section: Vec<SectionPos>,
+    /// Where the entity was last seen in its section's list: a hint that spares moves within
+    /// the section a search of the list (checked before use, refreshed when it is stale).
+    pub section_slot: Vec<u32>,
     /// The place in the world's tick order ([`NO_SEQ`] while not ticking): entities tick in
     /// ascending `tick_seq`, the order Vanilla's `EntityTickList` adds them in.
     pub tick_seq: Vec<u64>,
@@ -309,6 +329,17 @@ pub struct CoreColumns {
 pub const NO_SEQ: u64 = u64::MAX;
 
 impl CoreColumns {
+    /// `getYHeadRot` as clients get it: only living entities have a head, the others send 0
+    /// (`Entity.getYHeadRot`).
+    #[inline]
+    pub fn head_rot(&self, row: usize) -> f32 {
+        if self.kind[row].is_living() {
+            self.rot[row].y_head_rot
+        } else {
+            0.0
+        }
+    }
+
     fn swap_remove(&mut self, row: usize) {
         self.id.swap_remove(row);
         self.network_id.swap_remove(row);
@@ -324,6 +355,7 @@ impl CoreColumns {
         self.flags.swap_remove(row);
         self.pose.swap_remove(row);
         self.section.swap_remove(row);
+        self.section_slot.swap_remove(row);
         self.tick_seq.swap_remove(row);
     }
 
@@ -342,6 +374,7 @@ impl CoreColumns {
         self.flags.shrink_to_fit();
         self.pose.shrink_to_fit();
         self.section.shrink_to_fit();
+        self.section_slot.shrink_to_fit();
         self.tick_seq.shrink_to_fit();
     }
 
@@ -349,46 +382,6 @@ impl CoreColumns {
     #[inline]
     pub fn len(&self) -> usize {
         self.id.len()
-    }
-
-    fn clear(&mut self) {
-        self.id.clear();
-        self.network_id.clear();
-        self.uuid.clear();
-        self.kind.clear();
-        self.kind_row.clear();
-        self.pos.clear();
-        self.old_pos.clear();
-        self.velocity.clear();
-        self.rot.clear();
-        self.dims.clear();
-        self.aabb.clear();
-        self.flags.clear();
-        self.pose.clear();
-        self.section.clear();
-        self.tick_seq.clear();
-    }
-
-    /// Appends row `row` of `other` (no-op for a row out of range).
-    fn push_row_of(&mut self, other: &CoreColumns, row: usize) {
-        if row >= other.len() {
-            return;
-        }
-        self.id.push(other.id[row]);
-        self.network_id.push(other.network_id[row]);
-        self.uuid.push(other.uuid[row]);
-        self.kind.push(other.kind[row]);
-        self.kind_row.push(other.kind_row[row]);
-        self.pos.push(other.pos[row]);
-        self.old_pos.push(other.old_pos[row]);
-        self.velocity.push(other.velocity[row]);
-        self.rot.push(other.rot[row]);
-        self.dims.push(other.dims[row]);
-        self.aabb.push(other.aabb[row]);
-        self.flags.push(other.flags[row]);
-        self.pose.push(other.pose[row]);
-        self.section.push(other.section[row]);
-        self.tick_seq.push(other.tick_seq[row]);
     }
 
     /// Whether there are no rows.
@@ -443,6 +436,18 @@ pub struct Removed {
     pub kind: EntityTypeId,
     /// Its row in the kind store; the caller removes that row.
     pub kind_row: u32,
+}
+
+/// An entity that entered or left the level (Vanilla's `ServerLevel.EntityCallbacks`
+/// `onTrackingStart` / `onTrackingEnd`), in the order it happened: the store logs every
+/// spawn and despawn until [`EntityStore::clear_changes`], so the tracker pairs only what
+/// changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LevelChange {
+    /// The entity was added.
+    Entered(EntityId),
+    /// The entity was removed.
+    Left(Removed),
 }
 
 /// Read access to one entity's core fields.
@@ -549,17 +554,10 @@ impl EntityRef<'_> {
 #[derive(Debug)]
 pub struct EntityMut<'a> {
     store: &'a mut EntityStore,
-    part: usize,
     row: usize,
 }
 
 impl EntityMut<'_> {
-    /// The partition the entity lives in.
-    #[inline]
-    pub fn part(&self) -> usize {
-        self.part
-    }
-
     /// Exchanges the store this entity lives in with `other`, to lend the whole store to a
     /// reader for a moment (a plugin hook in the middle of the entity's tick). Swap back
     /// before the entity is used again.
@@ -569,14 +567,14 @@ impl EntityMut<'_> {
 
     #[inline]
     fn core(&mut self) -> &mut CoreColumns {
-        &mut self.store.parts[self.part].core
+        &mut self.store.core
     }
 
     /// Read access.
     #[inline]
     pub fn as_ref(&self) -> EntityRef<'_> {
         EntityRef {
-            core: &self.store.parts[self.part].core,
+            core: &self.store.core,
             row: self.row,
         }
     }
@@ -585,7 +583,7 @@ impl EntityMut<'_> {
     /// section index.
     pub fn set_pos(&mut self, pos: Vec3) {
         let row = self.row;
-        let core = &mut self.store.parts[self.part].core;
+        let core = &mut self.store.core;
         core.pos[row] = pos;
         let aabb = core.dims[row].bounding_box(pos);
         core.aabb[row] = aabb;
@@ -593,13 +591,15 @@ impl EntityMut<'_> {
         let old = core.section[row];
         let id = core.id[row];
         if section == old {
-            self.store.sections.set_box(section, id, aabb);
+            let slot = &mut core.section_slot[row];
+            self.store.sections.set_box(section, id, aabb, slot);
         } else {
             core.section[row] = section;
             let kind = core.kind[row];
             let class = class_of(kind);
             self.store.sections.remove(old, class, id);
-            self.store.sections.insert(section, class, kind, id, aabb);
+            let slot = self.store.sections.insert(section, class, kind, id, aabb);
+            self.store.core.section_slot[row] = slot;
             // `onMove`: ticking follows the status of the new section.
             let ticking = &self.store.ticking_chunks;
             let was = ticking.contains(&(old.x, old.z));
@@ -637,12 +637,13 @@ impl EntityMut<'_> {
     /// Sets the bounding box size (`refreshDimensions`) and recomputes the box.
     pub fn set_dims(&mut self, dims: Dimensions) {
         let row = self.row;
-        let core = &mut self.store.parts[self.part].core;
+        let core = &mut self.store.core;
         core.dims[row] = dims;
         let aabb = dims.bounding_box(core.pos[row]);
         core.aabb[row] = aabb;
         let (section, id) = (core.section[row], core.id[row]);
-        self.store.sections.set_box(section, id, aabb);
+        let slot = &mut core.section_slot[row];
+        self.store.sections.set_box(section, id, aabb, slot);
     }
 
     /// Sets a bounding box that is not centred on the position (`setBoundingBox` of
@@ -651,10 +652,11 @@ impl EntityMut<'_> {
     #[inline]
     pub fn set_aabb(&mut self, aabb: Aabb) {
         let row = self.row;
-        let core = &mut self.store.parts[self.part].core;
+        let core = &mut self.store.core;
         core.aabb[row] = aabb;
         let (section, id) = (core.section[row], core.id[row]);
-        self.store.sections.set_box(section, id, aabb);
+        let slot = &mut core.section_slot[row];
+        self.store.sections.set_box(section, id, aabb, slot);
     }
 
     /// Sets or clears flags. Changing a shared flag marks the synched data dirty.

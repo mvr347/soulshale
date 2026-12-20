@@ -13,8 +13,6 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
-use soulshale_base::BlockPos;
-
 /// `nodeAdjacency`: bit `j` of entry `i` links node `i` to node `j`.
 const ADJACENCY: [u32; 24] = [
     6146, 8197, 8202, 16404, 32808, 32848, 65696, 131_392, 131_712, 263_424, 526_848, 525_313,
@@ -22,13 +20,7 @@ const ADJACENCY: [u32; 24] = [
     15_216_640, 13_688_832, 11_763_712, 8_257_536,
 ];
 
-/// A graph node (`Node`): a block position.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Node {
-    pub x: i32,
-    pub y: i32,
-    pub z: i32,
-}
+pub use crate::state::mob::boss::dragon::path::{Graph, Node, Path};
 
 impl Node {
     pub const fn new(x: i32, y: i32, z: i32) -> Node {
@@ -56,13 +48,6 @@ impl Node {
     }
 }
 
-/// A path through the graph (`Path`): its nodes and the index of the next one.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Path {
-    pub nodes: Vec<Node>,
-    pub next: usize,
-}
-
 impl Path {
     /// `advance`.
     pub fn advance(&mut self) {
@@ -78,12 +63,6 @@ impl Path {
     pub fn next_node(&self) -> Node {
         self.nodes[self.next.min(self.nodes.len().saturating_sub(1))]
     }
-}
-
-/// The 24 nodes, computed once from the terrain (`findClosestNode`'s lazy setup).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Graph {
-    pub nodes: [Node; 24],
 }
 
 /// The search state of one node (`Node.f/g/h/closed/cameFrom/heapIdx`).
@@ -349,11 +328,6 @@ impl Heap {
         self.heap[idx] = node;
         s[node].heap_idx = idx as i32;
     }
-}
-
-/// A block position as a node.
-pub fn node_of(pos: BlockPos) -> Node {
-    Node::new(pos.x, pos.y, pos.z)
 }
 
 #[cfg(test)]

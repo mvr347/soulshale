@@ -1,15 +1,18 @@
 //! What breaking blocks drops (`Block.dropResources`, `Entity.spawnAtLocation`) and how item
 //! entities enter the level (`new ItemEntity` + `addFreshEntity`).
 
+use crate::actions::{BlockNbt, Game};
+
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_world::entity::EntityId;
 
 use crate::item::ItemStack;
-use crate::item_entity::ItemData;
-use crate::level::Level;
 use crate::loot::BlockLootContext;
+use crate::loot::RollLoot as _;
+use crate::state::Level;
+use crate::state::item_entity::ItemData;
 
 /// `Block.dropResources(state, level, pos, blockEntity, breaker, tool)` without a tool: the
 /// block's loot at `pos`, if the `doTileDrops` game rule allows. Player breaks evaluate the
@@ -32,7 +35,8 @@ pub fn drop_resources_by(
     breaker: Option<EntityId>,
     source: Option<BlockPos>,
 ) {
-    let Some(data) = crate::player::play::game_data() else {
+    let level_data = level.game_data_arc().cloned();
+    let Some(data) = level_data.as_deref() else {
         return;
     };
     let tool = ItemStack::EMPTY;
@@ -52,35 +56,34 @@ pub fn drop_resources_by(
         state,
         &tool,
         breaker,
-        &data,
+        data,
         &mut random,
         &mut stacks,
     );
     level.restore_random(random);
     if let Some(source) = source
-        && let Some(ev) = super::hook_events::fire(
-            level,
-            soulshale_abi::events::event::BLOCK_BREAK_BLOCK,
-            || crate::hooks::Event {
-                pos,
-                state: Some(state),
-                from: crate::hooks::Place {
-                    pos: [
-                        f64::from(source.x),
-                        f64::from(source.y),
-                        f64::from(source.z),
-                    ],
-                    ..crate::hooks::Place::default()
-                },
-                item: crate::hooks::items_snbt(&stacks),
-                ..crate::hooks::Event::default()
-            },
-        )
+        && let Some(ev) =
+            super::hook_events::fire(level, crate::hooks::EventKind::BlockBreakBlock, |base| {
+                crate::hooks::Event {
+                    pos,
+                    state: Some(state),
+                    from: crate::hooks::Place {
+                        pos: [
+                            f64::from(source.x),
+                            f64::from(source.y),
+                            f64::from(source.z),
+                        ],
+                        ..crate::hooks::Place::default()
+                    },
+                    item: crate::hooks::items_snbt(&stacks),
+                    ..base
+                }
+            })
         && let Some(drops) = crate::hooks::drops_out(&ev)
     {
         stacks = drops;
     }
-    if let Some(hooks) = level.hooks_for(soulshale_abi::events::event::BLOCK_DROP) {
+    if let Some(hooks) = level.hooks_for(crate::hooks::EventKind::BlockDrop) {
         let player = breaker
             .filter(|&b| level.entities.player(b).is_some())
             .and_then(|b| level.entities.store.get(b).map(|e| e.uuid()))
@@ -115,17 +118,14 @@ pub fn block_loot(
     state: BlockState,
     tool: &ItemStack,
     breaker: Option<EntityId>,
-    data: &crate::player::play::GameData,
+    data: &soulshale_gamedata::GameData,
     random: &mut dyn crate::loot::LootRandom,
     out: &mut Vec<ItemStack>,
 ) {
     let entity = level.block_entity(pos);
     let kept = level.block_entities.kept_components(pos);
-    let components = |id: u16| {
-        entity.and_then(|e| crate::level::block_entity::collect_component_with(e, kept, id))
-    };
-    let block_entity_nbt =
-        || entity.map(|e| crate::level::block_entity::save_full(e, kept, state, pos));
+    let components = |id: u16| entity.and_then(|e| Game::collect_component_with(e, kept, id));
+    let block_entity_nbt = || entity.map(|e| Game::save_full(e, kept, state, pos));
     let enchantment_level = |name: &str| data.enchantment_level(tool, name);
     let item_in_tag = |item: u16, tag: &str| data.item_in_tag(item, tag);
     let world = crate::loot::LevelLootWorld::of(level, &level.entities, breaker);
@@ -150,12 +150,12 @@ pub fn block_loot(
     data.loot.roll_block(level, pos, &loot, random, out);
 }
 
-/// `spawnDestroyParticles`: `LevelEvent.PARTICLES_DESTROY_BLOCK` (none for fire; the straw bed
-/// sends its particles without the break sound).
+/// `spawnDestroyParticles`: `LevelEvent.PARTICLES_DESTROY_BLOCK` (the straw bed sends its
+/// particles without the break sound).
 pub fn destroy_particles(level: &mut Level, pos: BlockPos, state: BlockState) {
     if state.block() == soulshale_data::block::ids::STRAW_BED {
         level.level_event(None, 2014, pos, i32::from(state.0));
-    } else if !super::is_fire(state) {
+    } else {
         level.level_event(None, 2001, pos, i32::from(state.0));
     }
 }
@@ -173,6 +173,7 @@ pub fn break_naturally(
     experience: bool,
     effects: bool,
 ) -> bool {
+    let level_data = level.game_data_arc().cloned();
     let state = level.block(pos);
     if state.is_air() {
         return false;
@@ -181,7 +182,7 @@ pub fn break_naturally(
         destroy_particles(level, pos, state);
     }
     if drop
-        && let Some(data) = crate::player::play::game_data()
+        && let Some(data) = level_data.as_deref()
         && let Some(loot) = loot_state(level, pos, state)
     {
         let mut stacks = Vec::new();
@@ -192,7 +193,7 @@ pub fn break_naturally(
             loot,
             tool,
             breaker,
-            &data,
+            data,
             &mut random,
             &mut stacks,
         );
@@ -203,14 +204,10 @@ pub fn break_naturally(
         super::break_hooks::spawn_after_break(level, state, pos, tool, experience);
     }
     let fluid = level.fluid(pos);
-    let destroyed = level.set_block(pos, fluid.block_state(), crate::level::update::ALL);
+    let destroyed = level.set_block(pos, fluid.block_state(), crate::update::ALL);
     if destroyed {
-        let context = crate::level::game_event::GameEventContext::with_state(breaker, state);
-        level.game_event_block(
-            crate::level::game_event::events().block_destroy,
-            pos,
-            context,
-        );
+        let context = crate::output::GameEventContext::with_state(breaker, state);
+        level.game_event_block(crate::game_events::events().block_destroy, pos, context);
     }
     destroyed
 }
@@ -239,7 +236,7 @@ pub fn block_drop_event(
         state: Some(state),
         item: crate::hooks::items_snbt(stacks.iter()),
         value: i64::from(experience),
-        ..crate::hooks::Event::new(soulshale_abi::events::event::BLOCK_DROP)
+        ..crate::hooks::Event::new(crate::hooks::EventKind::BlockDrop)
     };
     hooks.event(world, &mut ev);
     if ev.cancelled {
@@ -259,7 +256,7 @@ fn loot_state(level: &Level, pos: BlockPos, state: BlockState) -> Option<BlockSt
         return Some(state);
     }
     match level.block_entity(pos) {
-        Some(crate::level::block_entity::BlockEntity::MovingPiston(piston)) => {
+        Some(crate::state::level::block_entity::BlockEntity::MovingPiston(piston)) => {
             Some(piston.moved_state)
         }
         _ => None,
@@ -277,7 +274,8 @@ pub fn explosion_loot(
     source: Option<EntityId>,
     out: &mut Vec<ItemStack>,
 ) {
-    let Some(data) = crate::player::play::game_data() else {
+    let level_data = level.game_data_arc().cloned();
+    let Some(data) = level_data.as_deref() else {
         return;
     };
     let tool = ItemStack::EMPTY;
@@ -289,12 +287,12 @@ pub fn explosion_loot(
     let components = |id: u16| {
         entity
             .as_ref()
-            .and_then(|e| crate::level::block_entity::collect_component_with(e, kept.as_ref(), id))
+            .and_then(|e| Game::collect_component_with(e, kept.as_ref(), id))
     };
     let block_entity_nbt = || {
         entity
             .as_ref()
-            .map(|e| crate::level::block_entity::save_full(e, None, state, pos))
+            .map(|e| Game::save_full(e, None, state, pos))
     };
     let item_in_tag = |item: u16, tag: &str| data.item_in_tag(item, tag);
     let mut random = std::mem::replace(level.random(), LegacyRandom::new(0));
@@ -323,9 +321,67 @@ pub fn explosion_loot(
     *level.random() = random;
 }
 
+/// Item spawns belonging to one player break, before the drop event. No capture is
+/// installed on the world, so independent writes and neighbour drops cannot join it.
+#[derive(Default)]
+pub(crate) struct BreakDrops {
+    pub(crate) suppressed: bool,
+    pub(crate) snapshot: String,
+    notify: bool,
+    pub(crate) stacks: Vec<ItemStack>,
+    motion: Vec<(Vec3, Option<Vec3>, i16)>,
+}
+
+impl BreakDrops {
+    pub(crate) fn new(notify: bool, suppressed: bool) -> Self {
+        Self {
+            suppressed,
+            notify,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn capturing(&self) -> bool {
+        self.notify || self.suppressed
+    }
+
+    pub(crate) fn spawn(
+        &mut self,
+        level: &mut Level,
+        at: Vec3,
+        stack: ItemStack,
+        velocity: Option<Vec3>,
+        delay: i16,
+    ) {
+        if self.suppressed {
+            return;
+        }
+        if self.notify {
+            self.motion.push((at, velocity, delay));
+            self.stacks.push(stack);
+        } else {
+            spawn_item_moving(level, at, stack, velocity, delay, None);
+        }
+    }
+
+    pub(crate) fn release(self, level: &mut Level, pos: BlockPos) {
+        for (i, stack) in self.stacks.into_iter().enumerate() {
+            if let Some(&(at, velocity, delay)) = self.motion.get(i) {
+                spawn_item_moving(level, at, stack, velocity, delay, None);
+            } else {
+                pop_resource(level, pos, stack);
+            }
+        }
+    }
+}
+
 /// `Block.popResource(level, pos, stack)`: the stack as an item entity around the block's
 /// centre.
 pub fn pop_resource(level: &mut Level, pos: BlockPos, stack: ItemStack) {
+    pop_into(level, pos, stack, &mut BreakDrops::default());
+}
+
+pub(crate) fn pop_into(level: &mut Level, pos: BlockPos, stack: ItemStack, drops: &mut BreakDrops) {
     let half_height = 0.125;
     let x = f64::from(pos.x) + 0.5 + (level.random().next_double() * 0.5 - 0.25);
     let y = f64::from(pos.y) + 0.5 + (level.random().next_double() * 0.5 - 0.25) - half_height;
@@ -335,7 +391,7 @@ pub fn pop_resource(level: &mut Level, pos: BlockPos, stack: ItemStack) {
     if stack.is_empty() || !level.settings.block_drops {
         return;
     }
-    spawn_item_moving(level, Vec3::new(x, y, z), stack, None, 10, None);
+    drops.spawn(level, Vec3::new(x, y, z), stack, None, 10);
 }
 
 /// `spawnAtLocation(level, block)`: the item of `block` as an item entity at `pos`.
@@ -375,7 +431,7 @@ pub fn spawn_item_moving(
     }
     // The `ItemEntity` constructor draws `bobOffs`, the yaw and the motion from the item's own
     // random (seeded from the entity seed stream).
-    let (uuid, y_rot, motion, item_random) = crate::mob::new_item_entity();
+    let (uuid, y_rot, motion, item_random) = crate::seeds::new_item_entity(&level.seeds);
     let velocity = velocity.unwrap_or(motion);
     add_item(
         level,
@@ -400,7 +456,7 @@ pub fn spawn_item_with_motion(
     if stack.is_empty() {
         return None;
     }
-    let new = crate::mob::new_item_entity_with_motion();
+    let new = crate::seeds::new_item_entity_with_motion(&level.seeds);
     add_item(level, new, pos, stack, velocity, pickup_delay, None)
 }
 
@@ -424,6 +480,6 @@ fn add_item(
         ItemData::new(stack, pickup_delay, thrower, item_random),
     );
     level
-        .spawned(id, soulshale_abi::events::spawn_reason::DEFAULT, 0)
+        .spawned(id, crate::hooks::codes::spawn_reason::DEFAULT, 0)
         .then_some(id)
 }

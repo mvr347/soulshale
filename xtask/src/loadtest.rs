@@ -1,7 +1,7 @@
 //! `cargo xtask loadtest`: scaling benchmark with `tools/loadbot`.
 //!
-//! The server under test runs alone on the benchmark server soulshale-bench (#186;
-//! `soulshale@30901`, or the Paper reference `paper-loadtest` on 30900), only during the run.
+//! The server under test runs alone on the benchmark server during the run.
+//! It uses `soulshale@30901` or the Paper reference `paper-loadtest` on 30900.
 //! The bots run there too, on the CPUs the server's hardware profile leaves free
 //! (`soulshale-bench bots`), so the network between here and there plays no part. Per step of
 //! the player ramp the run records server MSPT, RSS, CPU and network throughput (from
@@ -15,7 +15,18 @@
 //! CPUs, CPU quota and memory limit), and every result records the test server's hardware
 //! (`hardware`) and the host load during the run (`load`), so numbers stay comparable when the
 //! machine changes and runs on an overloaded host are marked unreliable.
+//!
+//! A run fails loudly when it measured nothing comparable (#1036): bots that do not join the
+//! first step (a protocol mismatch with the server, refused logins, a crashed load bot), and,
+//! with the gate on, a gate that cannot compare (no earlier reliable run with these settings,
+//! an overloaded host, the history unreadable) or a step the earlier runs reached and this one
+//! did not. `--no-gate` is the explicit way to run without the comparison.
+//!
+//! Every step also asks the server a console command (`tick query`) and records how long the
+//! answer took (`command`); a Soulshale step whose answer took more than [`COMMAND_MAX_S`] or
+//! never came fails the run, gate or not: admin commands have to stay usable under any load.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -26,18 +37,25 @@ use serde_json::{Value, json};
 
 use crate::Result;
 pub(crate) use load::{load_sample, load_window};
+pub(crate) use lock::{LOCK_HELD, Lock, overview as lock_overview};
+use target_run::{prepare_and_ramp, run_settings, stop_target};
+pub(crate) use validity::{BOTS_SATURATED_PERCENT, max_players_under, step_invalid};
 
 mod bots;
 mod charts;
+mod chunk_work;
 mod load;
+mod lock;
+mod monitor;
+mod mspt;
+mod target_run;
+mod validity;
 #[allow(
     unused_imports,
     reason = "re-exports the split-off items to the sibling modules"
 )]
 pub use charts::*;
 
-/// SSH host of the benchmark server; override with `SOULSHALE_BENCH_HOST`.
-const BENCH_HOST: &str = "soulshale-bench";
 const RESULTS: &str = "/opt/soulshale/bench/results";
 /// Where `soulshale@30901` saves its players (`--fresh-players`).
 const PLAYERS: &str = "/opt/soulshale/30901/world/players";
@@ -54,6 +72,11 @@ pub(crate) const LIMITS: &str = "4c8g";
 const OVERLOAD_PER_CPU: f64 = 1.0;
 /// A run is unreliable when the hypervisor gave more than this share of the CPU time away.
 const MAX_STEAL_PERCENT: f64 = 5.0;
+/// The longest a console command may take to answer under load: it runs before the next tick,
+/// so even a tick of a few hundred milliseconds leaves it far below this.
+const COMMAND_MAX_S: f64 = 5.0;
+/// How long a step waits for the answer of its console command.
+const COMMAND_TIMEOUT_S: u32 = 30;
 
 /// A server (or proxy) under test on the test server; the references take turns on 30900.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +128,8 @@ pub(crate) struct Options {
     pub(crate) movements: Vec<String>,
     /// Join rate and concurrent logins per step (`None`: the run's join rate).
     pub(crate) rates: Vec<Option<(f64, usize)>>,
+    /// Keep the individual ticks and cgroup counters of each hold window.
+    pub(crate) tick_samples: bool,
     pub(crate) hold: Duration,
     /// Wait between reaching a step and its measurement window.
     pub(crate) settle: Duration,
@@ -152,6 +177,7 @@ fn parse(args: &[&str]) -> Result<Options> {
         steps: DEFAULT_STEPS.to_vec(),
         movements: Vec::new(),
         rates: Vec::new(),
+        tick_samples: false,
         hold: Duration::from_secs(60),
         settle: Duration::ZERO,
         join_rate: 20.0,
@@ -207,7 +233,7 @@ fn parse(args: &[&str]) -> Result<Options> {
                 o.view_distance = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
             }
             "--release" => o.profile = "release",
-            "--limits" => o.limits = value()?.to_owned(),
+            "--limits" => value()?.clone_into(&mut o.limits),
             "--fresh-players" => o.fresh_players = true,
             "--fresh-world" => o.fresh_world = true,
             "--binary" => o.binary = Some(PathBuf::from(value()?)),
@@ -259,7 +285,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
         return report(files);
     }
     let o = parse(args)?;
-    let host = bench_host();
+    let host = bench_host()?;
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let mut build = vec!["build", "--locked", "--profile", o.profile, "-p", "loadbot"];
     if o.deploy && o.binary.is_none() && o.targets.contains(&Target::Soulshale) {
@@ -316,68 +342,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
             Ok(())
         };
         let limits = reset.and_then(|()| bench_json(&host, &["limit", target.name(), &o.limits]));
-        let result = limits
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|_| {
-                if target == Target::Soulshale && o.fresh_players {
-                    ssh(
-                        &host,
-                        &format!("systemctl stop {} && rm -rf {PLAYERS}", target.unit()),
-                    )
-                } else {
-                    Ok(())
-                }
-            })
-            .and_then(|()| {
-                if with_plugins {
-                    install_plugins(&host, &plugins)
-                } else {
-                    Ok(())
-                }
-            })
-            .and_then(|()| {
-                if target == Target::Folia {
-                    bench_cmd(
-                        &host,
-                        &["folia-threads", &folia_threads(&limits).to_string()],
-                    )
-                    .map(drop)
-                } else {
-                    Ok(())
-                }
-            })
-            .and_then(|()| deploy_or_restart(target, &o, &host, &bin_dir))
-            .and_then(|()| Session::open(&host, target, &o, &[]))
-            .and_then(|mut session| {
-                let steps = ramp(&o, &mut session);
-                session.close();
-                steps
-            });
-        // The instance is offline mode: never leave it running.
-        let stop = match target {
-            Target::Soulshale => format!("systemctl disable --now {}", target.unit()),
-            _ => format!("systemctl stop {}", target.unit()),
-        };
-        if let Err(e) = ssh(&host, &stop) {
-            eprintln!("warning: cannot stop {}: {e}", target.unit());
-        }
-        if with_plugins {
-            let names: Vec<&str> = plugins.iter().map(|p| p.name.as_str()).collect();
-            if let Err(e) = ssh(
-                &host,
-                &format!("cd {PLUGINS} && rm -rf -- {}", names.join(" ")),
-            ) {
-                eprintln!("warning: cannot remove the plugins from {PLUGINS}: {e}");
-            }
-        }
-        // Always written for Soulshale (at least the profile): a drop-in left behind would
-        // override the rule profile of every later start of the instance, `xtask bench` too.
-        if target == Target::Soulshale
-            && let Err(e) = clear_rules(&host)
-        {
-            eprintln!("warning: cannot remove {RULES_DROPIN}: {e}");
-        }
+        let result = prepare_and_ramp(&host, target, &o, &limits, &plugins, with_plugins, &bin_dir);
+        stop_target(&host, target, &plugins, with_plugins);
         let steps = match result {
             Ok(steps) => steps,
             Err(e) => {
@@ -385,6 +351,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
                 continue;
             }
         };
+        let joined = first_step_joined(&steps, o.steps.first().copied().unwrap_or(0));
+        if let Err(e) = &joined {
+            println!("   {e}");
+            failures.push(format!("{}: {e}", target.name()));
+        }
         let load = load_window(&before, &load_sample(&host), &hw);
         let mut run = json!({
             "server": target.name(),
@@ -401,7 +372,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
             "hardware": hw,
             "limits": limits.clone().unwrap_or_default(),
             "load": load,
-            "max_players_under_50ms": max_players_under(&steps, 50.0),
+            "max_players_under_50ms": max_players_under(&steps, 50.0, hw["bots"]["cpus"].as_f64()),
             "steps": steps,
         });
         if load["unreliable"] == true {
@@ -410,42 +381,39 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
                 load["host_load"], hw["host_cpus"]
             );
         }
-        // Runs that only walk randomly keep the settings of the runs before movement modes.
-        if o.movements.iter().any(|m| m != "random") {
-            run["settings"]["movement"] = json!(o.movements);
+        // Soulshale's commands answer within a few ticks at every step; the references are
+        // only measured.
+        if target == Target::Soulshale {
+            let slow = slow_commands(&run);
+            for problem in &slow {
+                println!("   {problem}");
+            }
+            failures.extend(slow);
         }
-        if target == Target::Folia {
-            run["settings"]["folia_tick_threads"] = json!(folia_threads(&limits));
-        }
-        if with_plugins {
-            run["settings"]["plugins"] = plugins.iter().map(|p| p.info.clone()).collect();
-        }
-        if let (Target::Soulshale, Some(binary)) = (target, &o.binary) {
-            run["settings"]["binary"] = json!(binary.display().to_string());
-        }
-        // Runs with rules set are experiments: they neither gate nor become a baseline.
-        let with_rules = target == Target::Soulshale && !o.rules.is_empty();
-        if with_rules {
-            run["settings"]["rules"] = json!(
-                o.rules
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .collect::<Vec<_>>()
-            );
-        }
+        let with_rules = run_settings(&mut run, &o, target, &limits, &plugins, with_plugins);
         let file = out_dir.join(format!("{}.json", target.name()));
         let text = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
         crate::write(&file, &text)?;
         println!("wrote {}", file.display());
-        if o.gate && !with_rules {
-            match gate(&host, &run) {
+        if o.gate && !with_rules && joined.is_ok() {
+            match gate(&host, &run, &planned(&o)) {
                 Ok(problems) => failures.extend(problems),
-                Err(e) => eprintln!("warning: regression gate skipped: {e}"),
+                Err(e) => failures.push(format!(
+                    "{}: regression gate: {e} (--no-gate runs without it)",
+                    target.name()
+                )),
             }
         }
         // Runs with rules, plugins or another binary stay out of the history the gate
-        // compares with.
-        if !dirty && !with_rules && !with_plugins && o.binary.is_none() && target != Target::Folia {
+        // compares with, and so do runs whose bots did not join.
+        if !dirty
+            && std::env::var_os("SOULSHALE_DIAGNOSE").is_none()
+            && !with_rules
+            && !with_plugins
+            && o.binary.is_none()
+            && target != Target::Folia
+            && joined.is_ok()
+        {
             store(
                 &host,
                 &run,
@@ -499,6 +467,8 @@ pub(crate) enum Sample {
     /// RSS KiB, CPU ticks, net rx bytes, net tx bytes, then from `/proc/<pid>/io` read
     /// syscalls, bytes read from storage and bytes written to storage (0 from older monitors).
     Stats(f64, [u64; 7]),
+    /// Cumulative cgroup `nr_periods`, `nr_throttled` and `throttled_usec`.
+    CpuStat(f64, [u64; 3]),
     /// A tick in nanoseconds (Soulshale).
     Tick(f64, u64),
     /// `/tick query` P50, P95, P99 and mean in milliseconds (Paper and Vanilla,
@@ -663,9 +633,9 @@ fn set_rules(host: &str, rules: &[(String, String)]) -> Result<()> {
         script = format!("install -d {dir} && printf '[Service]\\n");
         for (key, value) in rules {
             let name = key.to_uppercase().replace('.', "__").replace('-', "_");
-            script.push_str(&format!("Environment=SOULSHALE_{name}={value}\\n"));
+            let _ = write!(script, "Environment=SOULSHALE_{name}={value}\\n");
         }
-        script.push_str(&format!("' > {RULES_DROPIN}"));
+        let _ = write!(script, "' > {RULES_DROPIN}");
     }
     ssh(host, &format!("{script} && systemctl daemon-reload"))
 }
@@ -677,7 +647,7 @@ pub(crate) fn clear_rules(host: &str) -> Result<()> {
 
 fn deploy_or_restart(target: Target, o: &Options, host: &str, bin_dir: &Path) -> Result<()> {
     if target == Target::Soulshale {
-        // The rule profile is explicit (#319: the binary's default is paper); a
+        // The rule profile is explicit (#319: the binary's default is balanced); a
         // `--rule profile=<name>` comes later and wins.
         let mut rules = vec![("profile".to_owned(), "vanilla".to_owned())];
         rules.extend(o.rules.iter().cloned());
@@ -702,52 +672,14 @@ fn deploy_or_restart(target: Target, o: &Options, host: &str, bin_dir: &Path) ->
     wait_for_port(host, target.port(), Duration::from_secs(180))
 }
 
-/// The test server's benchmark lock: `xtask loadtest` and `xtask bench` restart the benchmark
-/// instances (30900, 30901), so only one run may use them at a time. Held while this lives.
-pub(crate) struct Lock(Child);
-
-impl Lock {
-    /// Waits for the lock; `owner` is shown to runs that wait for it.
-    pub(crate) fn take(host: &str, owner: &str) -> Result<Self> {
-        Self::take_with(host, "soulshale-bench lock", owner)
-    }
-
-    /// Waits for a lock of the same protocol taken by the remote command `lock` (for example
-    /// `soulshale-lock` on soulshale-test2).
-    pub(crate) fn take_with(host: &str, lock: &str, owner: &str) -> Result<Self> {
-        let mut child = Command::new("ssh")
-            .args([host, &format!("{lock} '{}'", owner.replace('\'', ""))])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("ssh: {e}"))?;
-        let out = child.stdout.take().ok_or("no ssh output")?;
-        for line in BufReader::new(out).lines().map_while(std::io::Result::ok) {
-            if let Some(holder) = line.strip_prefix("busy") {
-                println!("waiting for the lock on {host} (held by{holder})");
-            } else if line == "locked" {
-                return Ok(Self(child));
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        Err(format!("cannot take the lock on {host}"))
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// The server monitor and the load bots of one run against a started server.
 pub(crate) struct Session {
     pub(crate) target: Target,
+    /// The benchmark server.
+    host: String,
     start: Instant,
     pub(crate) data: Arc<Mutex<Collected>>,
+    pub(crate) phases: Vec<Value>,
     monitor: Child,
     bot: Child,
     bot_in: ChildStdin,
@@ -766,13 +698,14 @@ impl Session {
         }));
         let mut monitor = Command::new("ssh")
             .args([host, "soulshale-loadtest-monitor", &target.unit()])
+            .args(o.tick_samples.then_some("cpu-stat"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| format!("ssh: {e}"))?;
         let monitor_out = monitor.stdout.take().ok_or("no monitor output")?;
         let d = Arc::clone(&data);
-        std::thread::spawn(move || read_monitor(monitor_out, start, &d));
+        std::thread::spawn(move || monitor::read_monitor(monitor_out, start, &d));
 
         // `soulshale-bench bots` runs the installed loadbot against 127.0.0.1 on the CPUs the
         // server does not use; stdin and stdout go through SSH.
@@ -808,8 +741,10 @@ impl Session {
         let bot_in = bot.stdin.take().ok_or("no loadbot input")?;
         Ok(Self {
             target,
+            host: host.to_owned(),
             start,
             data,
+            phases: Vec::new(),
             monitor,
             bot,
             bot_in,
@@ -853,6 +788,12 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
     for ((&n, spec), rate) in o.steps.iter().zip(&o.movements).zip(&o.rates) {
         if spec != movement {
             movement = spec;
+            // Hops are `/tp` commands of the bots: they must be op.
+            if spec.starts_with("hop:")
+                && !matches!(session.target, Target::Velocity | Target::SoulshaleProxy)
+            {
+                crate::bench::commands(&session.host, session.target, &["op @a".to_owned()])?;
+            }
             session.bot(&format!("movement {spec}"))?;
         }
         if let Some((per_s, logins)) = rate {
@@ -860,14 +801,30 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
         }
         session.bot(&format!("target {n}"))?;
         let ramp_start = session.now();
-        session.wait_online(n)?;
+        let ramp_complete = session.wait_online(n)?;
         let ramp_end = session.now();
         std::thread::sleep(o.settle);
         let hold_start = session.now();
+        let work_start = chunk_work::now(&session.host, session.target);
         std::thread::sleep(o.hold);
         let hold_end = session.now();
-        let mut step = session.window(n, ramp_start, hold_start, hold_end)?;
+        let work_end = chunk_work::now(&session.host, session.target);
+        let mut step = {
+            let d = session.data.lock().map_err(|_| "poisoned")?;
+            let step = aggregate(&d, session.target, n, ramp_start, hold_start, hold_end);
+            if o.tick_samples {
+                session
+                    .phases
+                    .push(mspt::phase(&d, hold_start, hold_end, spec, &step["mspt"]));
+            }
+            step
+        };
+        if let (Some(a), Some(b)) = (work_start, work_end) {
+            step["server"]["chunk_work"] = chunk_work::step(&a, &b);
+        }
+        step["command"] = command_latency(&session.host, session.target);
         step["movement"] = json!(spec);
+        step["ramp_complete"] = json!(ramp_complete);
         step["ramp_s"] = round(Some(ramp_end - ramp_start));
         // The most bots online at any time of the step: what a step that broke off reached
         // (its hold window may have none left).
@@ -887,7 +844,8 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
         let players = step["players"].as_u64().unwrap_or(0);
         println!(
             "   {players:>5}/{n:<5} players: MSPT p50 {} p95 {} p99 {} ms, RSS {} MiB, CPU {} %, \
-             out {} MB/s, join p50 {} ms, {}: {} chunks/s, disk read {} MB/s, {} teleports",
+             out {} MB/s, join p50 {} ms, {}: {} chunks/s, disk read {} MB/s, {} teleports, \
+             command {} s",
             show(&step["mspt"]["p50"]),
             show(&step["mspt"]["p95"]),
             show(&step["mspt"]["p99"]),
@@ -899,6 +857,7 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
             show(&step["bots"]["chunks_per_s"]),
             show(&step["server"]["disk_read_mbps"]),
             step["bots"]["teleports"],
+            show(&step["command"]["seconds"]),
         );
         let alive = step["server"]["rss_mib"].as_f64().unwrap_or(0.0) > 0.0;
         let reached = players * 100 >= n * 95;
@@ -929,82 +888,52 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
     Ok(steps)
 }
 
-fn read_monitor(out: impl std::io::Read, start: Instant, data: &Mutex<Collected>) {
-    for line in BufReader::new(out).lines().map_while(std::io::Result::ok) {
-        let t = start.elapsed().as_secs_f64();
-        let mut words = line.split_whitespace();
-        let kind = words.next();
-        let Ok(mut d) = data.lock() else { return };
-        match kind {
-            Some("H") => d.clock_ticks = words.next().and_then(|w| w.parse().ok()).unwrap_or(100),
-            Some("S") => {
-                let v: Vec<u64> = words.filter_map(|w| w.parse().ok()).collect();
-                match v[..] {
-                    [rss, cpu, rx, tx] => {
-                        d.server.push(Sample::Stats(t, [rss, cpu, rx, tx, 0, 0, 0]));
-                    }
-                    [rss, cpu, rx, tx, syscr, read, write] => d
-                        .server
-                        .push(Sample::Stats(t, [rss, cpu, rx, tx, syscr, read, write])),
-                    _ => {}
-                }
-            }
-            Some("T") => {
-                if let Some(ns) = words.next().and_then(|w| w.parse().ok()) {
-                    d.server.push(Sample::Tick(t, ns));
-                }
-            }
-            Some("Q") => {
-                // "... Percentiles: P50: 1.2ms P95: 3.4ms P99: 5.6ms. Sample: 100"
-                let p = |key: &str| {
-                    line.split(key)
-                        .nth(1)
-                        .and_then(|r| r.split("ms").next())
-                        .and_then(|v| v.trim().parse::<f64>().ok())
-                };
-                if let (Some(a), Some(b), Some(c)) = (p("P50:"), p("P95:"), p("P99:")) {
-                    let mean = p("Average time per tick:").unwrap_or(f64::NAN);
-                    d.server.push(Sample::Query(t, [a, b, c, mean]));
-                }
-            }
-            Some("F") => {
-                let after = |key: &str| {
-                    line.split(key)
-                        .nth(1)
-                        .and_then(|r| r.split_whitespace().next())
-                        .and_then(|v| v.trim_end_matches('%').replace(',', "").parse::<f64>().ok())
-                };
-                let parts: Vec<&str> = line.split(" MSPT").collect();
-                let worst = parts.split_last().and_then(|(_, before)| {
-                    before
-                        .iter()
-                        .filter_map(|part| {
-                            part.rsplit(' ')
-                                .next()?
-                                .replace(',', "")
-                                .parse::<f64>()
-                                .ok()
-                        })
-                        .reduce(f64::max)
-                });
-                if let (Some(low), Some(median)) =
-                    (after("Lowest Region TPS:"), after("Median Region TPS:"))
-                {
-                    d.server.push(Sample::Regions(
-                        t,
-                        [
-                            low,
-                            median,
-                            worst.unwrap_or(0.0),
-                            after("Utilisation:").unwrap_or(f64::NAN),
-                            after("Total regions:").unwrap_or(f64::NAN),
-                        ],
-                    ));
-                }
-            }
-            _ => {}
-        }
+/// How long the server took to answer a console command (`tick query`) under the step's load:
+/// `{seconds}`, or `{error}` when it did not answer within [`COMMAND_TIMEOUT_S`]. Soulshale's
+/// through its console (the answer's log line), the references' through RCON; the proxies and
+/// Pumpkin are not asked.
+fn command_latency(host: &str, target: Target) -> Value {
+    let regex = match target {
+        Target::Paper | Target::Vanilla | Target::Folia => "-",
+        // The translation key, or its English text when the server has the language data.
+        Target::Soulshale => "commands.tick.status|commands.tick.query|Target tick rate: ",
+        Target::Velocity | Target::SoulshaleProxy => return Value::Null,
+    };
+    let timeout = COMMAND_TIMEOUT_S.to_string();
+    match bench_json(
+        host,
+        &["timed", target.name(), &timeout, regex, "tick", "query"],
+    ) {
+        Ok(v) => json!({ "seconds": round(v["seconds"].as_f64()) }),
+        Err(e) => json!({ "error": e }),
     }
+}
+
+/// The steps of `run` whose console command took longer than [`COMMAND_MAX_S`] or got no
+/// answer: admin commands have to stay usable under any load.
+fn slow_commands(run: &Value) -> Vec<String> {
+    let server = run["server"].as_str().unwrap_or_default();
+    let empty = Vec::new();
+    run["steps"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter_map(|step| {
+            let command = &step["command"];
+            let problem = match command["seconds"].as_f64() {
+                Some(s) if s <= COMMAND_MAX_S => return None,
+                Some(s) => format!("took {s} s (at most {COMMAND_MAX_S} s)"),
+                None => format!(
+                    "got no answer: {}",
+                    command["error"].as_str().unwrap_or("not measured")
+                ),
+            };
+            Some(format!(
+                "{server} at {} players: the console command `tick query` {problem}",
+                step["target"]
+            ))
+        })
+        .collect()
 }
 
 /// The metrics of one step: server values over the hold window, join latencies over the
@@ -1033,89 +962,7 @@ fn aggregate(
     };
     let rss_kib = stats.iter().map(|s| s.1[0]).max().unwrap_or(0);
 
-    let mspt = match target {
-        Target::Soulshale => {
-            let mut ticks: Vec<f64> = d
-                .server
-                .iter()
-                .filter_map(|s| match s {
-                    Sample::Tick(t, ns) if inside(*t) => Some(*ns as f64 / 1e6),
-                    _ => None,
-                })
-                .collect();
-            ticks.sort_by(f64::total_cmp);
-            json!({
-                "source": "tick log",
-                "ticks": ticks.len(),
-                "mean": round(mean(&ticks)),
-                "p50": round(pct(&ticks, 50.0)),
-                "p95": round(pct(&ticks, 95.0)),
-                "p99": round(pct(&ticks, 99.0)),
-                "max": round(ticks.last().copied()),
-            })
-        }
-        Target::Paper | Target::Vanilla => {
-            let windows: Vec<[f64; 4]> = d
-                .server
-                .iter()
-                .filter_map(|s| match s {
-                    Sample::Query(t, v) if inside(*t) => Some(*v),
-                    _ => None,
-                })
-                .collect();
-            let col = |i: usize| -> Vec<f64> {
-                windows
-                    .iter()
-                    .map(|w| w[i])
-                    .filter(|v| v.is_finite())
-                    .collect()
-            };
-            json!({
-                "source": "/tick query, mean of 100-tick windows",
-                "windows": windows.len(),
-                "mean": round(mean(&col(3))),
-                "p50": round(mean(&col(0))),
-                "p95": round(mean(&col(1))),
-                "p99": round(mean(&col(2))),
-                "max": round(col(2).into_iter().reduce(f64::max)),
-            })
-        }
-        Target::Folia => {
-            let windows: Vec<[f64; 5]> = d
-                .server
-                .iter()
-                .filter_map(|s| match s {
-                    Sample::Regions(t, v) if inside(*t) => Some(*v),
-                    _ => None,
-                })
-                .collect();
-            let col = |i: usize| -> Vec<f64> {
-                let mut v: Vec<f64> = windows
-                    .iter()
-                    .map(|w| w[i])
-                    .filter(|v| v.is_finite())
-                    .collect();
-                v.sort_by(f64::total_cmp);
-                v
-            };
-            let worst = col(2);
-            json!({
-                "source": "/tps every 5 s: MSPT of the busiest region",
-                "windows": windows.len(),
-                "mean": round(mean(&worst)),
-                "p50": round(pct(&worst, 50.0)),
-                "p95": round(pct(&worst, 95.0)),
-                "p99": round(pct(&worst, 99.0)),
-                "max": round(worst.last().copied()),
-                "lowest_region_tps": round(mean(&col(0))),
-                "median_region_tps": round(mean(&col(1))),
-                "utilisation_percent": round(mean(&col(3))),
-                "regions": round(mean(&col(4))),
-            })
-        }
-        // Proxies do not tick.
-        _ => json!({ "source": "none" }),
-    };
+    let mspt = mspt::mspt(d, target, from, to);
 
     let reports: Vec<&(f64, Value)> = d.bots.iter().filter(|(t, _)| inside(*t)).collect();
     let samples = |key: &str, after: f64| -> Vec<f64> {
@@ -1133,6 +980,7 @@ fn aggregate(
     let full_view = samples("full_view_ms", ramp_start);
     let chunk_wait = samples("chunk_ms", from);
     let near_wait = samples("near_chunk_ms", from);
+    let hop_wait = samples("hop_ms", from);
     let rtt = samples("rtt_ms", from);
     let last = reports.last().map(|r| r.1.clone()).unwrap_or_default();
     // Peak and mean of the bots online in the window (a crashing server drops them all).
@@ -1224,11 +1072,35 @@ fn aggregate(
                 let checked = delta("near_checked");
                 (checked > 0).then(|| delta("near_missing") as f64 * 100.0 / checked as f64)
             }),
+            // Wasted sends the client sees: chunks sent twice, chunks forgotten within a second
+            // of their arrival, and far chunks that came before a missing near one; shares of
+            // the chunks received.
+            "chunks_duplicate_percent": share(delta("chunks_duplicate"), delta("chunks")),
+            "chunks_short_lived_percent": share(delta("chunks_short_lived"), delta("chunks")),
+            "chunks_out_of_order_percent": share(delta("chunks_out_of_order"), delta("chunks")),
+            // Chunks that were of use: neither sent twice nor gone again within a second.
+            "useful_chunks_per_s": round(bot_rate("chunks", false).map(|rate| {
+                let received = delta("chunks");
+                let wasted = delta("chunks_duplicate") + delta("chunks_short_lived");
+                if received == 0 {
+                    rate
+                } else {
+                    rate * received.saturating_sub(wasted) as f64 / received as f64
+                }
+            })),
+            // From a hop (a teleport) until every chunk within 2 of the bot arrived.
+            "hop_ms_p50": round(pct(&hop_wait, 50.0)),
+            "hop_ms_p95": round(pct(&hop_wait, 95.0)),
             "failed": field("failed"),
             "disconnected": field("disconnected"),
         },
         "errors": errors,
     })
+}
+
+/// `part` in percent of `all`; `None` when `all` is 0.
+fn share(part: u64, all: u64) -> Value {
+    round((all > 0).then(|| part as f64 * 100.0 / all as f64))
 }
 
 pub(crate) fn mean(v: &[f64]) -> Option<f64> {
@@ -1250,18 +1122,80 @@ pub(crate) fn show(v: &Value) -> String {
         .map_or_else(|| "-".to_owned(), |v| format!("{v}"))
 }
 
-pub(crate) fn max_players_under(steps: &[Value], ms: f64) -> u64 {
-    steps
+/// Whether the bots joined: the first step (`first` players) must be reached, else the run
+/// measured nothing comparable (protocol mismatch, refused logins, a crashed load bot).
+fn first_step_joined(steps: &[Value], first: u64) -> Result<()> {
+    let Some(step) = steps.first() else {
+        return Err("no step ran".to_owned());
+    };
+    let peak = step["peak_players"]
+        .as_u64()
+        .or_else(|| step["players"].as_u64())
+        .unwrap_or(0);
+    if peak * 100 >= first * 95 {
+        return Ok(());
+    }
+    let why = if peak == 0 {
+        "no bot joined (protocol version of the bots and the server, refused logins?)"
+    } else {
+        "the first step was not reached"
+    };
+    let ended = step["bots_ended"]
+        .as_str()
+        .map(|s| format!(", the load bot ended ({s})"))
+        .unwrap_or_default();
+    Err(format!(
+        "{why}: {peak} of {first} bots online{ended}; nothing comparable was measured"
+    ))
+}
+
+/// The planned steps of the run: players and movement.
+fn planned(o: &Options) -> Vec<(u64, String)> {
+    o.steps
         .iter()
-        .filter(|s| s["mspt"]["p95"].as_f64().is_some_and(|p| p < ms))
-        .filter_map(|s| s["players"].as_u64())
-        .max()
-        .unwrap_or(0)
+        .copied()
+        .zip(o.movements.iter().cloned())
+        .collect()
+}
+
+/// Whether a step reached its target (95 % of the players online).
+fn reached(step: &Value) -> bool {
+    let target = step["target"].as_u64().unwrap_or(u64::MAX);
+    step["players"].as_u64().unwrap_or(0).saturating_mul(100) >= target.saturating_mul(95)
+}
+
+/// The planned steps (`planned`) every earlier run of `history` reached but `run` did not:
+/// a ramp that ends earlier than before regressed even though its last step is not compared.
+fn steps_lost(run: &Value, history: &[Value], planned: &[(u64, String)]) -> Vec<String> {
+    let empty = Vec::new();
+    let steps = |r: &Value| r["steps"].as_array().cloned().unwrap_or_default();
+    let mut lost = Vec::new();
+    for (target, spec) in planned {
+        let matches = |s: &Value| s["target"].as_u64() == Some(*target) && movement(s) == spec;
+        let reached_now = run["steps"]
+            .as_array()
+            .unwrap_or(&empty)
+            .iter()
+            .any(|s| matches(s) && reached(s));
+        let reached_before = history
+            .iter()
+            .all(|h| steps(h).iter().any(|s| matches(s) && reached(s)));
+        if !reached_now && reached_before {
+            lost.push(format!(
+                "{} at {target} players ({spec}): step not reached, the last {} runs reached it",
+                run["server"].as_str().unwrap_or_default(),
+                history.len()
+            ));
+        }
+    }
+    lost
 }
 
 /// Compares p95 MSPT and RSS per player of every step with the median of the last runs of
-/// the same server and settings; returns the regressions.
-fn gate(host: &str, run: &Value) -> Result<Vec<String>> {
+/// the same server and settings, and the steps reached (`planned`: the run's steps); returns
+/// the regressions. `Err` when it cannot compare: no earlier reliable run with these settings,
+/// an overloaded host or an unreadable history.
+fn gate(host: &str, run: &Value, planned: &[(u64, String)]) -> Result<Vec<String>> {
     let server = run["server"].as_str().unwrap_or_default();
     let listing = command_output(Command::new("ssh").args([
         host,
@@ -1283,16 +1217,26 @@ fn gate(host: &str, run: &Value) -> Result<Vec<String>> {
         .collect();
     let history = &history[history.len().saturating_sub(GATE_HISTORY)..];
     if run["load"]["unreliable"] == true {
-        println!("   regression gate: skipped, the host was overloaded during the run");
-        return Ok(Vec::new());
+        return Err("the host was overloaded during the run, its numbers are not compared".into());
     }
     if history.is_empty() {
-        println!("   regression gate: no earlier {server} runs with these settings");
-        return Ok(Vec::new());
+        return Err(format!(
+            "no earlier reliable {server} run with these settings, hardware and limits to \
+             compare with (a clean run is kept as the baseline for the next one)"
+        ));
     }
-    let mut problems = Vec::new();
+    let mut problems = steps_lost(run, history, planned);
     let empty = Vec::new();
+    let bot_cpus = run["hardware"]["bots"]["cpus"].as_f64();
     for step in run["steps"].as_array().unwrap_or(&empty) {
+        // A step that measured the load bots is no result of the server: not compared, said.
+        if let Some(why) = step_invalid(step, bot_cpus) {
+            println!(
+                "   WARNING {server} at {} players: not compared, it measured the load bots: {why}",
+                step["target"]
+            );
+            continue;
+        }
         for (what, path) in [
             ("MSPT p95", ["mspt", "p95"]),
             ("RSS per player", ["server", "rss_per_player_kib"]),
@@ -1304,6 +1248,7 @@ fn gate(host: &str, run: &Value) -> Result<Vec<String>> {
                 .iter()
                 .flat_map(|h| h["steps"].as_array().cloned().unwrap_or_default())
                 .filter(|s| s["target"] == step["target"] && movement(s) == movement(step))
+                .filter(|s| step_invalid(s, bot_cpus).is_none())
                 .filter_map(|s| s[path[0]][path[1]].as_f64())
                 .collect();
             past.sort_by(f64::total_cmp);
@@ -1370,9 +1315,9 @@ fn wait_for_port(host: &str, port: u16, timeout: Duration) -> Result<()> {
     .map_err(|_| format!("{host}:{port} did not open within {secs} s"))
 }
 
-/// SSH host of the benchmark server: `SOULSHALE_BENCH_HOST`, else soulshale-bench.
-pub(crate) fn bench_host() -> String {
-    std::env::var("SOULSHALE_BENCH_HOST").unwrap_or_else(|_| BENCH_HOST.to_owned())
+pub(crate) fn bench_host() -> Result<String> {
+    std::env::var("SOULSHALE_BENCH_HOST")
+        .map_err(|_| "set SOULSHALE_BENCH_HOST to the benchmark SSH host".into())
 }
 
 /// Installs a binary from here as /opt/soulshale/bench/bin/<name> on the benchmark server.
@@ -1457,5 +1402,37 @@ pub(crate) fn command_output(cmd: &mut Command) -> Result<String> {
             "{cmd:?} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(target: u64, players: u64) -> Value {
+        json!({"target": target, "players": players, "peak_players": players, "movement": "random"})
+    }
+
+    #[test]
+    fn bots_that_do_not_join_fail_the_run() {
+        assert!(first_step_joined(&[], 50).is_err());
+        let none = first_step_joined(&[step(50, 0)], 50).unwrap_err();
+        assert!(none.contains("no bot joined"), "{none}");
+        assert!(first_step_joined(&[step(50, 20)], 50).is_err());
+        assert!(first_step_joined(&[step(50, 50), step(100, 10)], 50).is_ok());
+    }
+
+    #[test]
+    fn a_step_the_history_reached_is_a_regression() {
+        let planned = vec![(50, "random".to_owned()), (100, "random".to_owned())];
+        let before = json!({"steps": [step(50, 50), step(100, 100)]});
+        let now = json!({"server": "soulshale", "steps": [step(50, 50), step(100, 40)]});
+        let lost = steps_lost(&now, &[before.clone(), before.clone()], &planned);
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        let partial = json!({"steps": [step(50, 50), step(100, 60)]});
+        assert_eq!(
+            steps_lost(&now, &[before, partial], &planned),
+            Vec::<String>::new()
+        );
     }
 }

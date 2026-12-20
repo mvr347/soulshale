@@ -2,8 +2,8 @@
 
 use soulshale_world::entity::EntityId;
 
-use crate::entities::Entities;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::context::Env;
 
 /// `Entity.getTeam`: the scoreboard team of a player (its name holds the score) or of another
 /// entity (its UUID).
@@ -72,8 +72,12 @@ fn illager_considers_ally(ents: &Entities, env: &Env<'_>, id: EntityId, other: E
         return true;
     }
     let friend = ents.mob(other).is_some_and(|o| {
-        crate::entity_tags::has(o.kind.type_id(), crate::entity_tags::bit::ILLAGER_FRIENDS)
-            .unwrap_or_else(|| crate::mob::fam::illager::is_illager(o.kind))
+        crate::tags::entity_known(
+            env.data,
+            o.kind.type_id(),
+            soulshale_data::tags::entity_type::ILLAGER_FRIENDS,
+        )
+        .unwrap_or_else(|| crate::mob::fam::illager::is_illager(o.kind))
     });
     friend && team_of(ents, env, id).is_none() && team_of(ents, env, other).is_none()
 }
@@ -111,7 +115,7 @@ pub fn can_harm_player(
     attacker: EntityId,
     target: EntityId,
 ) -> bool {
-    if !env.rules.bool(crate::survival::rules::Rule::PVP) {
+    if !env.rules.bool(crate::rules::Rule::PVP) {
         return false;
     }
     let Some(team) = team_of(ents, env, attacker) else {

@@ -3,12 +3,16 @@
 
 use soulshale_base::BlockPos;
 use soulshale_base::random::RandomSource;
+use soulshale_data::block::property::TILT;
+use soulshale_data::block::values::Tilt;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_world::entity::EntityId;
 
 use super::{BlockBehaviour, sound_id};
-use crate::level::game_event::events;
-use crate::level::{Level, SOUND_BLOCKS, update};
+use crate::game_events::events;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::update;
 
 pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
     if block == ids::BIG_DRIPLEAF {
@@ -19,26 +23,18 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
 }
 
 /// `DELAY_UNTIL_NEXT_TILT_STATE`.
-fn delay(tilt: &str) -> Option<i32> {
+fn delay(tilt: Tilt) -> Option<i32> {
     match tilt {
-        "unstable" | "partial" => Some(10),
-        "full" => Some(100),
-        _ => None,
+        Tilt::Unstable | Tilt::Partial => Some(10),
+        Tilt::Full => Some(100),
+        Tilt::None => None,
     }
 }
 
 /// `BigDripleafBlock.entityInside`: an entity standing on the leaf (`canEntityTilt`) makes it
 /// unstable.
 fn entity_inside(level: &mut Level, state: BlockState, pos: BlockPos, entity: EntityId) {
-    if state.value("tilt") != Some("none") || level.has_neighbor_signal(pos) {
-        return;
-    }
-    // A vanished player does not tilt it.
-    if level
-        .entities
-        .player(entity)
-        .is_some_and(crate::player::PlayerData::vanished)
-    {
+    if state.get(TILT) != Some(Tilt::None) || level.has_neighbor_signal(pos) {
         return;
     }
     let Some(e) = level.entities.store.get(entity) else {
@@ -48,7 +44,7 @@ fn entity_inside(level: &mut Level, state: BlockState, pos: BlockPos, entity: En
         .flags()
         .contains(soulshale_world::entity::EntityFlags::ON_GROUND);
     if on_ground && e.pos().y > f64::from(pos.y) + f64::from(0.6875_f32) {
-        set_tilt_and_schedule(level, state, pos, "unstable", None);
+        set_tilt_and_schedule(level, state, pos, Tilt::Unstable, None);
     }
 }
 
@@ -59,10 +55,10 @@ fn tick(level: &mut Level, state: BlockState, pos: BlockPos) {
         return;
     }
     let down = sound_id("block.big_dripleaf.tilt_down");
-    match state.value("tilt") {
-        Some("unstable") => set_tilt_and_schedule(level, state, pos, "partial", Some(down)),
-        Some("partial") => set_tilt_and_schedule(level, state, pos, "full", Some(down)),
-        Some("full") => reset_tilt(level, state, pos),
+    match state.get(TILT) {
+        Some(Tilt::Unstable) => set_tilt_and_schedule(level, state, pos, Tilt::Partial, Some(down)),
+        Some(Tilt::Partial) => set_tilt_and_schedule(level, state, pos, Tilt::Full, Some(down)),
+        Some(Tilt::Full) => reset_tilt(level, state, pos),
         _ => {}
     }
 }
@@ -79,7 +75,7 @@ fn set_tilt_and_schedule(
     level: &mut Level,
     state: BlockState,
     pos: BlockPos,
-    tilt: &str,
+    tilt: Tilt,
     sound: Option<u16>,
 ) {
     set_tilt(level, state, pos, tilt);
@@ -102,25 +98,25 @@ pub(super) fn projectile_hit(
         level,
         state,
         pos,
-        "full",
+        Tilt::Full,
         Some(sound_id("block.big_dripleaf.tilt_down")),
     );
 }
 
 /// `resetTilt`.
 fn reset_tilt(level: &mut Level, state: BlockState, pos: BlockPos) {
-    set_tilt(level, state, pos, "none");
-    if state.value("tilt") != Some("none") {
+    set_tilt(level, state, pos, Tilt::None);
+    if state.get(TILT) != Some(Tilt::None) {
         play_tilt_sound(level, pos, sound_id("block.big_dripleaf.tilt_up"));
     }
 }
 
 /// `setTilt`: every tilt but `unstable` makes a vibration when it changes.
-fn set_tilt(level: &mut Level, state: BlockState, pos: BlockPos, tilt: &str) {
-    let previous = state.value("tilt");
-    let new = state.with("tilt", tilt).unwrap_or(state);
+fn set_tilt(level: &mut Level, state: BlockState, pos: BlockPos, tilt: Tilt) {
+    let previous = state.get(TILT);
+    let new = state.set(TILT, tilt);
     level.set_block(pos, new, update::CLIENTS);
-    if tilt != "unstable" && previous != Some(tilt) {
+    if tilt != Tilt::Unstable && previous != Some(tilt) {
         level.game_event_at(None, events().block_change, pos);
     }
 }

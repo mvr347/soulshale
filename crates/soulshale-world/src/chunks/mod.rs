@@ -3,6 +3,12 @@
 //! (`soulshale_game::player::chunks`); players keep their chunks loaded with tickets
 //! ([`Chunks::player_ticket_level`]).
 //!
+//! [`Chunks`] owns the full chunks and everything the game observes: tickets and levels,
+//! visibility, ticking, block and light changes, saving. The chunks below full, their loading
+//! and generation and the light updates belong to the chunk system ([`system`]), which the
+//! world runs at fixed points of its tick with itself as the system's port
+//! ([`system::LivePort`]); a chunk changes owner when it becomes full and when it unloads.
+//!
 //! [`Chunks`] is owned by the world's thread. Everything slow runs as background jobs on the
 //! [`Executor`] (the compute pool): decoding and encoding chunk records with the world's
 //! [`ChunkCodec`], generation steps through `chunk-generator`, light through `light-engine`.
@@ -19,7 +25,8 @@
 //! the world tick from the tick's remaining time ([`Chunks::autosave_step`]), at least
 //! `min_chunks_per_tick` per tick, encoded on the pool in jobs of about 1 ms, and committed once
 //! all are submitted. Chunks that unload are saved at once and committed within the commit
-//! interval.
+//! interval. A chunk's owner captures it; from then on its snapshot belongs to the save pipeline
+//! ([`save_pipeline`]: encoding, submitting, commits) until the store took its records.
 //!
 //! Scheduling follows Vanilla's generation pyramid: a chunk's level decides the status it must
 //! reach; a step runs once every chunk in its requirement radius has the required status.
@@ -39,7 +46,6 @@
 //! Full chunks carry their scheduled block and fluid ticks in the world's [`LevelTicks`] while
 //! they are live; they go back into the chunk when it is saved or unloaded. Simulation tickets
 //! (Vanilla's `SimulationChunkTracker`) decide which chunks tick.
-
 mod cold;
 mod finished;
 mod guard;
@@ -48,57 +54,73 @@ mod idle;
 pub mod levels;
 mod light_change;
 mod order;
+mod port;
 mod promote;
 mod random_ticking;
+mod ready;
+#[cfg(test)]
+mod refused_tests;
 mod save;
+mod save_pipeline;
 mod scheduled;
+mod settings;
 pub mod simulation;
 mod spawn_counter;
 #[cfg(test)]
+mod stall_tests;
+#[cfg(test)]
 mod step_tests;
+mod system;
 mod view;
+mod waste;
 pub use view::ChunkView;
 use view::full_blocks_in;
+pub use waste::{ChunkWaste, RELOAD_WINDOW_TICKS};
 mod access;
 mod checkpoint;
 mod completion;
 mod reads;
-mod step;
 mod stored;
 mod tickets;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 use cold::{Slot, ThawLog};
 use holders::Holders;
 pub use light_change::LightChange;
-use light_change::note_light;
-use order::{NOT_URGENT, job_priority, urgency};
+use order::{NOT_URGENT, job_priority};
+pub use ready::ReadyChanges;
+pub use settings::{ChunkSettings, PREGEN_GROUP_SIDE, PlayerArea, SaveSettings};
+use soulshale_platform::time::Duration;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+pub use system::GroupStats;
+
+use soulshale_platform::thread::mailbox;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
 
 use soulshale_base::hash::{FxHashMap, FxHashSet};
 use soulshale_base::{BlockPos, ChunkPos};
-use soulshale_chunk::light::{ChunkLight, LightNibbles};
 use soulshale_chunk::slots::{
-    ChunkCodec, ChunkGenerator, ChunkStore, Completion, CompletionTarget, DimensionId, LightEngine,
-    Neighbours, Priority, RecordKey, RecordMeta, StoreOp, StoreResult, Token, WorldInfo,
+    ChunkCodec, ChunkGenerator, ChunkStore, Completion, CompletionTarget, Decoded, DimensionId,
+    LightEngine, StoreResult, WorldInfo,
 };
-use soulshale_chunk::{
-    BlockStateId, ChunkStatus, ColdCodec, ColdPacking, ProtoChunk, SectionSummary,
-};
+use soulshale_chunk::{BlockStateId, ChunkStatus, ColdPacking, ProtoChunk, SectionSummary};
 
 pub use levels::{
     BLOCK_TICKING_LEVEL, ENTITY_TICKING_LEVEL, FULL_LEVEL, LevelChange, MAX_LEVEL,
-    MAX_TICKET_LEVEL, TicketLevels, required_status,
+    MAX_TICKET_LEVEL, TicketArea, TicketLevels, TicketShape, required_status,
 };
 use levels::{generation_ticket_level, visibility_of_level};
 
 use simulation::SimulationLevels;
+
+/// How long a synchronous load ([`Chunks::run_blocking`]) waits without any progress (no job
+/// finished, none dispatched, none run by the waiting thread) before it fails with an error:
+/// well below the watchdog's limit, so a lost job shows as a failed load instead of a hang.
+const STALL_LIMIT: Duration = Duration::from_secs(20);
 
 /// The source level of a player in the natural spawn counter: `FixedPlayerDistanceChunkTracker`
 /// keeps chunks up to 8 from a player, the simulation map keeps levels below 33.
@@ -114,14 +136,30 @@ pub trait Executor: Send + Sync {
     /// Queues a job; lower `priority` runs first.
     fn spawn(&self, priority: u32, job: Box<dyn FnOnce() + Send>);
 
+    /// Queues a job a player waits for: a step or load of a chunk in an urgent area
+    /// ([`Chunks::set_urgent`]: a join's spawn, a traveller's destination). An executor whose
+    /// workers run below the tick threads' OS priority may also run it at the normal priority,
+    /// so it does not wait for cores that other processes keep busy.
+    fn spawn_awaited(&self, priority: u32, job: Box<dyn FnOnce() + Send>) {
+        self.spawn(priority, job);
+    }
+
     /// The owner thread starts (`true`) or stops (`false`) waiting for jobs (a synchronous
     /// load): an executor that holds background work back during ticks must run it now.
     fn blocked(&self, _blocked: bool) {}
 
-    /// Runs one job queued while an owner waits ([`Executor::blocked`]) on the calling (waiting)
-    /// thread, if a worker has not taken it yet; `false` when there is none.
+    /// Runs one queued job that no worker has started yet on the calling thread, which waits
+    /// for jobs ([`Executor::blocked`]): a waiting owner never depends on workers of a lower
+    /// priority getting a core. `false` when there is none.
     fn help(&self) -> bool {
         false
+    }
+
+    /// How many jobs run at once (the workers): the chunk system bundles the generation steps
+    /// of an area into one job only while at least this many are queued or running, so no
+    /// worker waits for a bundle another one works through.
+    fn parallelism(&self) -> usize {
+        1
     }
 }
 
@@ -149,7 +187,9 @@ struct WakeState {
 /// The jobs' end of the result channel: sends and wakes the owner once per pump.
 #[derive(Clone)]
 struct DoneSender {
-    tx: Sender<Done>,
+    /// A mailbox: the world thread waits in it during synchronous loads, and the workers (at
+    /// the idle priority) that send must not hold a lock it takes.
+    tx: mailbox::Sender<Done>,
     wake: Arc<WakeState>,
 }
 
@@ -165,9 +205,9 @@ impl WakeState {
 }
 
 impl DoneSender {
-    fn send(&self, done: Done) {
+    fn send(&self, done: impl Into<Done>) {
         // A dropped runtime does not want results any more.
-        if self.tx.send(done).is_ok() {
+        if self.tx.send(done.into()).is_ok() {
             self.wake.wake();
         }
     }
@@ -194,103 +234,21 @@ impl fmt::Debug for ChunkSlots {
     }
 }
 
-/// Tuning of the chunk runtime.
-#[derive(Clone, Copy, Debug)]
-pub struct ChunkSettings {
-    /// Server view distance in chunks (2..=32): players load and see chunks this far.
-    pub view_distance: i32,
-    /// Ticks a chunk stays loaded after no ticket needs it any more.
-    pub unload_delay: u64,
-    /// Background jobs (loads, generation steps, light) in flight at once.
-    pub max_jobs: usize,
-    /// Simulation distance in chunks (2..=32): chunks this far from a player tick.
-    pub simulation_distance: i32,
-    /// Chunks whose light is updated in one job after block changes; the rest waits for the
-    /// next job.
-    pub max_relights: usize,
-    /// Saving.
-    pub save: SaveSettings,
-    /// Every ticket's full chunks are loaded before [`Chunks::add_ticket`] returns, like the
-    /// synchronous `getChunk` with which Vanilla loads the destination of a teleport. Only
-    /// for the parity harness (the exact Vanilla order): it blocks the tick.
-    pub blocking_tickets: bool,
-    /// Features steps follow Vanilla's order ([`Chunks::decorates_before`],
-    /// `performance.chunks.vanilla-feature-order`).
-    pub vanilla_feature_order: bool,
-    /// Packs loaded chunks that do not tick (#298, `performance.memory.cold-chunks`); `None`
-    /// keeps every chunk unpacked.
-    pub cold_chunks: Option<ColdCodec>,
-    /// Ticks a chunk is cold before it is packed (`performance.memory.cold-after`).
-    pub cold_after: u64,
-}
-
-/// Tuning of saving (`storage.*`).
-#[derive(Clone, Copy, Debug)]
-pub struct SaveSettings {
-    /// This world's dimension in record keys.
-    pub dimension: DimensionId,
-    /// Most time of one tick spent capturing chunks of a save round; only the tick's remaining
-    /// time is used (`storage.autosave.tick-budget`).
-    pub tick_budget: Duration,
-    /// Chunks captured per tick even when the tick has no time left, so a round ends
-    /// (`storage.autosave.min-chunks-per-tick`).
-    pub min_chunks_per_tick: usize,
-    /// Ticks after which saves of unloaded chunks are committed (`storage.commit-interval`).
-    pub commit_interval: u64,
-    /// Bytes of saves waiting for IO above which no more saves are queued: chunks stay loaded
-    /// and rounds pause (`storage.max-pending-writes`).
-    pub max_backlog: usize,
-    /// Bytes of unloaded chunks waiting to be encoded above which their encode jobs run before
-    /// generation: otherwise generation that never catches up (explorers on one core) starves
-    /// them, and every unloaded chunk stays in memory whole (#324).
-    pub max_unsaved_unloaded: usize,
-}
-
-impl Default for SaveSettings {
-    fn default() -> Self {
-        SaveSettings {
-            dimension: DimensionId(0),
-            tick_budget: Duration::from_micros(500),
-            min_chunks_per_tick: 16,
-            commit_interval: 30 * 20,
-            max_backlog: 64 << 20,
-            max_unsaved_unloaded: 32 << 20,
-        }
-    }
-}
-
-/// Runs once a save round is committed.
-pub type SavedCallback = Box<dyn FnOnce() + Send + Sync>;
-
-impl Default for ChunkSettings {
-    fn default() -> Self {
-        ChunkSettings {
-            view_distance: 10,
-            unload_delay: 100,
-            max_jobs: 64,
-            simulation_distance: 10,
-            max_relights: 1024,
-            save: SaveSettings::default(),
-            blocking_tickets: false,
-            vanilla_feature_order: true,
-            cold_chunks: None,
-            cold_after: 30 * 20,
-        }
-    }
-}
+/// Receives the save round's result once its commit finishes.
+pub type SavedCallback = Box<dyn FnOnce(bool) + Send + Sync>;
 
 /// A ticket keeping chunks loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TicketId(u64);
 
-/// One chunk slot of the map.
+/// A full chunk of the world: live, or waiting for its level to ask for a full chunk
+/// ([`Holder::unpromoted`]). The chunks below full belong to the chunk system
+/// ([`system::ProtoHolder`]).
 #[derive(Debug, Default)]
 struct Holder {
-    /// The chunk; empty while it loads, packed while it is cold (#298).
+    /// The chunk; packed while it is cold (#298).
     chunk: Slot,
     level: u8,
-    /// A job writes this chunk (load, generation step).
-    busy: bool,
     /// Blocks (everything but entities) changed since the last save; set through
     /// [`Holder::touch`].
     dirty: bool,
@@ -298,30 +256,17 @@ struct Holder {
     entities_dirty: bool,
     /// The chunk has an entities record in the store (an empty list deletes it).
     entities_stored: bool,
+    /// The stored entities were upgraded by the data fixers when the chunk loaded. Like
+    /// Vanilla, which reads an entities record only once its chunk is visible, the upgraded
+    /// record is written once the game writes the chunk's entities back
+    /// ([`Chunks::set_stored_entities`]), not for a chunk whose entities never load.
+    entities_upgraded: bool,
+    /// A player was sent the chunk since it was loaded ([`Chunks::note_sent`]).
+    sent: bool,
     /// The POI changed since the last save; set through [`Holder::touch_poi`].
     poi_dirty: bool,
-    /// The load request while the chunk is read.
-    loading: Option<Token>,
     /// Tick from which an unneeded chunk may be unloaded.
     unload_at: Option<u64>,
-    /// Queued for a scheduling check.
-    queued: bool,
-    /// The order within its level it was queued with ([`Chunks::set_focus`]).
-    rank: u8,
-    /// Whether it was queued within an urgent area ([`Chunks::set_urgent`]).
-    urgent: bool,
-    /// Whether it was queued with its next step running inline ([`Holder::inline_next`]).
-    queued_inline: bool,
-    /// The [`ChunkStatus::reach`] of the next step it was queued with ([`urgency`]).
-    queued_reach: u8,
-    /// Set while a queued generation step of this chunk is not needed any more (its level left
-    /// [`MAX_LEVEL`]); the step is then skipped when it starts.
-    unneeded: Option<Arc<AtomicBool>>,
-    /// The step whose missing neighbours were last added as dependencies.
-    planned: Option<ChunkStatus>,
-    /// Where the last check of the planned step stopped in its scan of the neighbours (index
-    /// into the square around the chunk): the next check resumes there.
-    scan_from: u16,
     /// The chunk's stored entities are live (`ChunkLoadStatus.LOADED`); set by the entity
     /// storage at the end of the level tick, required for scheduled ticks.
     entities_loaded: bool,
@@ -331,19 +276,15 @@ struct Holder {
     /// Mirrors `Chunks::visibility` containing this position (the chunk is accessible), so
     /// [`Chunks::accessible_block`] needs one map lookup.
     accessible: bool,
-    /// Mirrors `chunk` being a full chunk ([`Holder::sync_full`] after every change of it), so
-    /// the ticking checks of the eight neighbours read the holder only, not the chunk.
-    full: bool,
     /// The tick from which the chunk counts as cold (#298): it became cold or was unpacked.
     warm_since: u64,
     /// A job packs the chunk.
     packing: bool,
+    /// How many of the eight chunks around it have a holder; kept by [`Holders::insert`] and
+    /// [`Holders::remove`], so [`neighbours_full`] needs no neighbour lookups.
+    neighbours: u8,
     /// The last purge a tracked read of the chunk ran in ([`Holders::stamp`], #432).
     read: holders::ReadStamp,
-    /// The stored status of a loaded chunk whose stored light was not trusted (`isLightOn`
-    /// 0): it runs the light steps again, but keeps and saves its stored status like Vanilla,
-    /// which only lights it again, and its spawn step does not spawn the original mobs again.
-    relit_from: Option<ChunkStatus>,
     /// A stored full chunk loaded while its level asks for less: Vanilla keeps it a proto chunk
     /// until its level asks for a full chunk (the FULL step, `protoChunkToFullChunk`), and only
     /// then its block entities, ticks and post-processing go live (#499). [`Chunks::promote`]
@@ -352,37 +293,6 @@ struct Holder {
 }
 
 impl Holder {
-    /// Whether the next step runs inline on the world thread (spawn and full): it needs no
-    /// job slot and frees the chunks waiting for this one.
-    fn inline_next(&self) -> bool {
-        matches!(self.status(), Some(ChunkStatus::Light | ChunkStatus::Spawn))
-    }
-
-    /// The [`ChunkStatus::reach`] of the next step (a load: the first one).
-    fn next_reach(&self) -> u8 {
-        self.status()
-            .and_then(ChunkStatus::next)
-            .unwrap_or(ChunkStatus::Empty)
-            .reach()
-    }
-
-    fn status(&self) -> Option<ChunkStatus> {
-        self.chunk.status()
-    }
-
-    /// Follows a change of the chunk or its status in [`Holder::full`].
-    #[inline]
-    fn sync_full(&mut self) {
-        self.full = self.status() == Some(ChunkStatus::Full);
-    }
-
-    /// Whether the chunk is full, from the mirror.
-    #[inline]
-    fn is_full(&self) -> bool {
-        debug_assert_eq!(self.full, self.status() == Some(ChunkStatus::Full));
-        self.full
-    }
-
     /// Marks the chunk changed; the first change since the last save queues it for the next
     /// save round.
     fn touch(&mut self, pos: ChunkPos, changed: &mut Vec<ChunkPos>) {
@@ -418,15 +328,6 @@ impl Holder {
     fn unsaved(&self) -> bool {
         self.dirty || self.entities_dirty || self.poi_dirty
     }
-}
-
-/// The newest encode job (its token) whose record of each kind a chunk's pending snapshots
-/// submitted: a job that runs after a newer one skips the records that one already wrote.
-#[derive(Default)]
-struct Submitted {
-    blocks: AtomicU64,
-    entities: AtomicU64,
-    poi: AtomicU64,
 }
 
 /// A full chunk taken by [`Chunks::checkpoint`]: the shared chunk and what a save writes into it.
@@ -509,56 +410,19 @@ struct Snapshot {
     poi: bool,
 }
 
-/// A load waiting for the store: the chunk and the entities record.
-#[derive(Default)]
-struct PendingLoad {
-    pos: ChunkPos,
-    chunk: Option<StoreResult>,
-    entities: Option<StoreResult>,
-    poi: Option<StoreResult>,
-}
-
 /// The stored entities and POI of a loaded chunk.
-type LoadedRecords = (
-    io::Result<Option<Vec<Arc<[u8]>>>>,
-    io::Result<Option<Arc<[u8]>>>,
+pub(super) type LoadedRecords = (
+    io::Result<Option<Decoded<Vec<Arc<[u8]>>>>>,
+    io::Result<Option<Decoded<Option<Arc<[u8]>>>>>,
 );
 
 /// A chunk read between ticks with its stored entities, waiting for the next tick.
-type LoadedChunk = (ChunkPos, Box<ProtoChunk>, LoadedRecords);
+pub(super) type LoadedChunk = (ChunkPos, Decoded<Box<ProtoChunk>>, LoadedRecords);
 
 /// A finished background job.
 enum Done {
-    /// A chunk was read (`None`: never saved) with its stored entities and POI (`None`: no
-    /// record).
-    Loaded(ChunkPos, io::Result<Option<Box<ProtoChunk>>>, LoadedRecords),
-    Stepped {
-        status: ChunkStatus,
-        targets: Vec<ProtoChunk>,
-        written: Vec<Arc<ProtoChunk>>,
-        /// The blocks of written chunks at `InitializeLight` or later whose change can change
-        /// light, found on the worker that wrote them.
-        relight: Vec<(ChunkPos, Vec<BlockPos>)>,
-        /// What went into the sections of finished chunks ([`finished`]).
-        patches: Vec<finished::Patch>,
-    },
-    /// A light step: the chunks with only the light it computed (no stored light), so light
-    /// that changed while it ran does not come back.
-    Lit {
-        targets: Vec<ProtoChunk>,
-        neighbours: Vec<Arc<ProtoChunk>>,
-    },
-    /// A generation step that was not needed any more when it started: nothing changed.
-    Skipped {
-        target: ChunkPos,
-        written: Vec<ChunkPos>,
-    },
-    /// A light update: the changed blocks per chunk, the chunks it read and the new light.
-    Relit {
-        changes: Vec<(ChunkPos, Vec<BlockPos>)>,
-        read: Vec<Arc<ProtoChunk>>,
-        light: Vec<(ChunkPos, ChunkLight)>,
-    },
+    /// A job of the chunk system.
+    System(system::SystemDone),
     /// A cold chunk was packed (`None`: too little to gain), from `chunk` as it was.
     Packed {
         chunk: Arc<ProtoChunk>,
@@ -575,16 +439,10 @@ enum Done {
     },
 }
 
-/// What a scheduling check of one chunk found.
-enum Check {
-    /// Nothing more to do.
-    Done,
-    /// Waits for this chunk to make progress.
-    Blocked(ChunkPos),
-    /// A job started or a step ran inline.
-    Progress,
-    /// The job budget is used up.
-    Full,
+impl From<system::SystemDone> for Done {
+    fn from(done: system::SystemDone) -> Self {
+        Done::System(done)
+    }
 }
 
 /// The chunk runtime of one world.
@@ -595,85 +453,39 @@ pub struct Chunks {
     holders: Holders,
     /// Levels of the tickets, up to [`MAX_TICKET_LEVEL`].
     levels: TicketLevels,
-    tickets: FxHashMap<TicketId, (ChunkPos, u8)>,
+    tickets: FxHashMap<TicketId, (ChunkPos, u8, TicketShape, tickets::Source)>,
+    /// Only the pregeneration tickets, including the steps their full chunks depend on.
+    /// This index never changes a chunk's level or keeps one loaded.
+    pregen: TicketLevels,
+    player_tickets: usize,
+    /// The shape of the players' load tickets ([`ChunkSettings::player_area`] at the view
+    /// distance).
+    player_shape: TicketShape,
     /// Levels of the generation tickets, up to [`MAX_LEVEL`]; a chunk's level is the lower of both.
     generation: TicketLevels,
     /// The generation ticket of each chunk with a ticket that is being generated.
     generation_tickets: FxHashMap<ChunkPos, u8>,
     next_ticket: u64,
     level_changes: Vec<LevelChange>,
-    /// Chunks to check: those whose next step runs inline first (`false` sorts first), then
-    /// the most urgent (lowest [`urgency`] of the next step), then the lowest level, then by
-    /// rank (nearest to a focus).
-    check: BTreeSet<(bool, u8, u8, u8, ChunkPos)>,
-    /// Points the players' views move towards ([`Chunks::set_focus`]).
-    focus: Vec<ChunkPos>,
-    /// Centres and reaches of the areas whose work goes first ([`Chunks::set_urgent`]).
-    urgent: Vec<(ChunkPos, u8)>,
-    /// Chunks parked on a neighbour.
-    waiters: FxHashMap<ChunkPos, Vec<ChunkPos>>,
-    in_flight: usize,
     /// What runs while no job is in flight ([`idle`]).
     idle: idle::Idle,
+    /// The chunks below full: loading, generation and light ([`system`]). Taken out while it
+    /// runs with the world as its [`system::LivePort`].
+    system: Option<Box<system::ChunkSystem>>,
     done_tx: DoneSender,
-    done_rx: Mutex<Receiver<Done>>,
-    /// This world's inbox for store results.
-    inbox_tx: CompletionTarget,
+    done_rx: Mutex<mailbox::Receiver<Done>>,
+    /// This world's inbox for store results (of the chunk system's loads and of saves).
     inbox: Mutex<Receiver<Completion>>,
-    next_token: u64,
-    /// Loads waiting for the store, by token.
-    loads: FxHashMap<Token, PendingLoad>,
-    /// Snapshots being encoded; a load of such a chunk takes this version. Once submitted,
-    /// the store answers loads from the pending write.
-    encoding: FxHashMap<ChunkPos, (Arc<ProtoChunk>, Arc<Submitted>)>,
-    /// Held by encode jobs while they check [`Submitted`] and submit.
-    submit_order: Arc<Mutex<()>>,
-    /// Encode jobs whose records are not submitted yet.
-    encode_jobs: usize,
-    /// Heap bytes of the unloaded chunks in `encoding` (their only copy).
-    unloaded_encoding_bytes: usize,
-    /// Unloaded chunks whose records could not be encoded: saved again with the next round.
-    unsaved_unloaded: Vec<Snapshot>,
-    /// Encode jobs of the save round whose records are not submitted yet.
-    round_jobs: usize,
+    /// Encoding, submitting and committing saves.
+    save: save_pipeline::SavePipeline,
     /// Chunks changed since they were last captured, in change order.
     changed: Vec<ChunkPos>,
-    /// Chunks handed to storage with changed blocks since [`Chunks::track_saved`] ran.
-    saved: Option<Vec<ChunkPos>>,
-    /// The running save round.
-    round: Option<SaveRound>,
-    /// Number of the last commit started.
-    commits: u64,
-    /// Callbacks waiting for a commit, by commit number.
-    commit_waiters: Vec<(u64, SavedCallback)>,
-    /// A commit is running.
-    committing: bool,
-    /// Records were submitted since the last commit started.
-    uncommitted: bool,
-    /// Tick of the last commit.
-    last_commit: u64,
-    /// Inside [`Chunks::pump`]: nothing becomes full and no loaded full chunk goes live.
-    between_ticks: bool,
-    /// Loaded full chunks that arrived between ticks; they go live in the next tick.
-    loaded_between_ticks: Vec<LoadedChunk>,
     /// Chunk versions the world thread replaced or let go, freed by a job
     /// ([`Chunks::free_dead`]): freeing them is no work for the world thread.
     dead: Dead,
-    /// Chunks whose next step (spawn, full) waits for the next tick.
-    due_next_tick: FxHashSet<ChunkPos>,
-    /// Chunks that started waiting for the next tick (`due_next_tick`, `loaded_between_ticks`)
-    /// since the last [`Chunks::take_due`].
-    due_new: Vec<ChunkPos>,
-    /// Inside [`Chunks::promote_between_ticks`]: the chunks that may go live.
-    promote_now: FxHashSet<ChunkPos>,
     unload_candidates: FxHashSet<ChunkPos>,
-    /// Changed blocks whose light is still to update, per chunk.
+    /// Changed blocks whose light is still to update, per chunk ([`system::LivePort::relight_queue`]).
     relight: FxHashMap<ChunkPos, Vec<BlockPos>>,
-    /// The chunks whose changes the light update in flight handles (none: no update in
-    /// flight). The next one starts when it is applied, so every update reads the light the one
-    /// before left. Light updates do not count against the job budget of loading and
-    /// generation.
-    relighting: FxHashSet<ChunkPos>,
     /// Sections whose sky and block light changed, per full chunk.
     light_changes: FxHashMap<ChunkPos, LightChange>,
     /// The last [`LightChange::stamp`] given out.
@@ -694,16 +506,26 @@ pub struct Chunks {
     game_time: i64,
     /// The level's sub-tick counter (`nextSubTickCount`).
     sub_tick: i64,
-    /// Live chunks with post-processing marks not handled yet.
-    post_process: Vec<ChunkPos>,
+    /// Live chunks with post-processing marks not handled yet, with the neighbour (index in
+    /// the 3 x 3 area) that was not full at their last check: it is checked first, so a chunk
+    /// still waiting costs one lookup.
+    post_process: Vec<(ChunkPos, u8)>,
     /// Live chunks whose stored ticks wait for the chunk to tick (`startTickingChunk`).
     unpack_ticks: Vec<ChunkPos>,
     /// Whether a chunk became full or a level changed since [`Self::unpack_ticks`] was checked.
     ticking_changed: bool,
+    /// Moves on with every change that can change [`Chunks::is_block_ticking`] of a chunk
+    /// ([`Chunks::ticking_epoch`]).
+    ticking_epoch: u64,
+    /// Test harnesses ([`Chunks::set_defer_ticking`]): chunks start ticking only through
+    /// [`Chunks::ticking_starts`].
+    defer_ticking: bool,
     /// Chunks that passed the spawn step since the last [`Self::take_generated`].
     generated: Vec<ChunkPos>,
     /// Chunks that became live since the last [`Chunks::take_promoted`].
     promoted: Vec<ChunkPos>,
+    /// Chunks that may have become ready to send since [`Chunks::take_ready_changes`].
+    ready: ready::ReadyLog,
     /// Chunks whose generation finished since the start of the last [`Chunks::tick`]
     /// ([`Chunks::generated_now`]).
     generated_full: Vec<ChunkPos>,
@@ -734,6 +556,15 @@ pub struct Chunks {
     sync_loads: SyncLoads,
     /// The world is prepared on its own thread before it ticks ([`Chunks::set_off_tick`]).
     off_tick: bool,
+    /// How long a synchronous load may wait without any progress before it gives up
+    /// ([`STALL_LIMIT`]).
+    stall_limit: Duration,
+    /// Synchronous loads now come before the entity manager of the current or next tick
+    /// ([`Chunks::set_sync_loads_in_tick`]).
+    sync_loads_in_tick: bool,
+    /// Chunk work for nothing the world counts; the chunk system counts its own
+    /// ([`Chunks::waste`]).
+    waste: ChunkWaste,
     /// Chunks that may be packed from a tick on (#298), in tick order.
     cold_queue: VecDeque<(u64, ChunkPos)>,
     /// The cold chunks unpacked since the last tick.
@@ -748,6 +579,31 @@ pub struct SyncLoads {
     pub count: u64,
     /// How long they waited together.
     pub waited: Duration,
+}
+
+/// Light updates after block changes, counted since the world started: the changed chunks
+/// whose light was computed, and those whose computed light was thrown away and queued again
+/// because a chunk it writes changed its light (or got busy) while it ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Relights {
+    /// Changed chunks whose light was computed.
+    pub computed: u64,
+    /// Changed chunks whose computed light was thrown away and computed again later.
+    pub discarded: u64,
+    /// The time the light computations took together.
+    pub time: Duration,
+}
+
+impl Relights {
+    /// What was counted since `start`.
+    #[must_use]
+    pub fn since(self, start: Relights) -> Relights {
+        Relights {
+            computed: self.computed.saturating_sub(start.computed),
+            discarded: self.discarded.saturating_sub(start.discarded),
+            time: self.time.saturating_sub(start.time),
+        }
+    }
 }
 
 /// What the entities of a chunk do (Vanilla's `Visibility`, from the chunk's full status).
@@ -770,13 +626,12 @@ pub struct VisibilityChange {
     pub old: Visibility,
     /// Now.
     pub new: Visibility,
-}
-
-/// A save round: chunks changed before it started, captured from the ticks' remaining time.
-#[derive(Default)]
-struct SaveRound {
-    pending: std::collections::VecDeque<ChunkPos>,
-    waiters: Vec<SavedCallback>,
+    /// It happened in a synchronous load (`getChunk` on the server thread) before a tick's
+    /// entity manager ran, in the tick or in the tasks before it
+    /// ([`Chunks::set_sync_loads_in_tick`]), not in the chunk system's own work between ticks:
+    /// Vanilla's entity deserialization for it runs on the server's task queue after that tick,
+    /// so the entity manager of the tick after adds them.
+    pub in_tick: bool,
 }
 
 impl fmt::Debug for Chunks {
@@ -784,7 +639,10 @@ impl fmt::Debug for Chunks {
         f.debug_struct("Chunks")
             .field("dimension", &self.info.dimension)
             .field("holders", &self.holders.len())
-            .field("in_flight", &self.in_flight)
+            .field(
+                "in_flight",
+                &self.system.as_ref().map_or(0, |s| s.in_flight),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -792,61 +650,59 @@ impl fmt::Debug for Chunks {
 impl Chunks {
     /// The chunk runtime of a world.
     pub fn new(info: WorldInfo, settings: ChunkSettings, slots: ChunkSlots) -> Self {
-        let (done_tx, done_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mailbox::channel();
         let wake = Arc::<WakeState>::default();
         // Store results wake the owner like job results, batched by the same pending flag.
         let inbox_wake = Arc::clone(&wake);
         let (inbox_tx, inbox) = CompletionTarget::with_waker(Arc::new(move || inbox_wake.wake()));
+        let settings = ChunkSettings {
+            view_distance: settings.view_distance.clamp(2, 32),
+            simulation_distance: settings.simulation_distance.clamp(2, 32),
+            ..settings
+        };
+        let done_tx = DoneSender { tx: done_tx, wake };
+        // Store tokens of loads and saves come from one source.
+        let tokens = Arc::<AtomicU64>::default();
+        let system = system::ChunkSystem::new(
+            info.clone(),
+            settings,
+            slots.clone(),
+            done_tx.clone(),
+            inbox_tx.clone(),
+            Arc::clone(&tokens),
+        );
+        let save = save_pipeline::SavePipeline::new(
+            info.dimension.clone(),
+            settings.save,
+            slots.clone(),
+            done_tx.clone(),
+            inbox_tx,
+            tokens,
+        );
         Chunks {
             info,
-            settings: ChunkSettings {
-                view_distance: settings.view_distance.clamp(2, 32),
-                simulation_distance: settings.simulation_distance.clamp(2, 32),
-                ..settings
-            },
+            settings,
             slots,
             holders: Holders::new(),
             levels: TicketLevels::with_max(MAX_TICKET_LEVEL),
             tickets: FxHashMap::default(),
+            pregen: TicketLevels::default(),
+            player_tickets: 0,
+            player_shape: player_shape(&settings),
             generation: TicketLevels::default(),
             generation_tickets: FxHashMap::default(),
             next_ticket: 0,
             level_changes: Vec::new(),
-            check: BTreeSet::new(),
-            focus: Vec::new(),
-            urgent: Vec::new(),
-            waiters: FxHashMap::default(),
-            in_flight: 0,
             idle: idle::Idle::default(),
-            done_tx: DoneSender { tx: done_tx, wake },
+            system: Some(Box::new(system)),
+            done_tx,
             done_rx: Mutex::new(done_rx),
-            inbox_tx,
             inbox: Mutex::new(inbox),
-            next_token: 0,
-            loads: FxHashMap::default(),
-            encoding: FxHashMap::default(),
-            unsaved_unloaded: Vec::new(),
-            submit_order: Arc::default(),
-            encode_jobs: 0,
-            unloaded_encoding_bytes: 0,
-            round_jobs: 0,
+            save,
             changed: Vec::new(),
-            saved: None,
-            round: None,
-            commits: 0,
-            commit_waiters: Vec::new(),
-            committing: false,
-            uncommitted: false,
-            last_commit: 0,
-            between_ticks: false,
-            loaded_between_ticks: Vec::new(),
             dead: Dead::default(),
-            due_next_tick: FxHashSet::default(),
-            due_new: Vec::new(),
-            promote_now: FxHashSet::default(),
             unload_candidates: FxHashSet::default(),
             relight: FxHashMap::default(),
-            relighting: FxHashSet::default(),
             light_changes: FxHashMap::default(),
             light_stamp: 0,
             block_changes: Vec::new(),
@@ -867,8 +723,11 @@ impl Chunks {
             post_process: Vec::new(),
             unpack_ticks: Vec::new(),
             ticking_changed: false,
+            ticking_epoch: 0,
+            defer_ticking: false,
             generated: Vec::new(),
             promoted: Vec::new(),
+            ready: ready::ReadyLog::default(),
             generated_full: Vec::new(),
             no_save: false,
             visibility: FxHashMap::default(),
@@ -878,6 +737,9 @@ impl Chunks {
             unread: AtomicUsize::new(0),
             sync_loads: SyncLoads::default(),
             off_tick: false,
+            stall_limit: STALL_LIMIT,
+            sync_loads_in_tick: false,
+            waste: ChunkWaste::default(),
             cold_queue: VecDeque::new(),
             thaw_log: ThawLog::default(),
         }
@@ -889,25 +751,42 @@ impl Chunks {
         let _ = self.done_tx.wake.waker.set(waker);
     }
 
+    /// Runs `f` with the chunk system and the world as its port ([`system::LivePort`]).
+    /// `None` only if the system runs already (a port method never calls back into it).
+    fn with_system<R>(
+        &mut self,
+        f: impl FnOnce(&mut system::ChunkSystem, &mut Self) -> R,
+    ) -> Option<R> {
+        let mut system = self.system.take()?;
+        let result = f(&mut system, self);
+        self.system = Some(system);
+        Some(result)
+    }
+
     /// Applies finished jobs and starts the next steps between ticks. Chunks only make progress
     /// towards full here: steps to [`ChunkStatus::Spawn`] and [`ChunkStatus::Full`] and loaded
     /// full chunks wait for the next [`Chunks::tick`], so the live world only changes in ticks
     /// (light of full chunks excepted, it is sent with the next tick's light changes).
     pub fn pump(&mut self) {
         self.done_tx.wake.pending.store(false, Ordering::Release);
-        self.between_ticks = true;
-        for _ in 0..1024 {
-            let progress = self.drain_done() | self.dispatch();
-            if !progress {
-                break;
+        self.with_system(|system, world| {
+            system.set_between_ticks(true);
+            for _ in 0..1024 {
+                let progress = world.drain_done(system) | system.dispatch(world);
+                if !progress {
+                    break;
+                }
             }
-        }
-        self.between_ticks = false;
+            system.set_between_ticks(false);
+        });
         self.free_dead();
     }
 
     /// Hands the chunk versions let go since the last call to a job that frees them.
     fn free_dead(&mut self) {
+        if let Some(system) = &mut self.system {
+            system.free_dead();
+        }
         if self.dead.chunks.is_empty() && self.dead.other.is_empty() {
             return;
         }
@@ -921,7 +800,9 @@ impl Chunks {
     /// to `out` (their spawn or full step, or a loaded full chunk): the candidates for
     /// [`Chunks::promote_between_ticks`].
     pub fn take_due(&mut self, out: &mut Vec<ChunkPos>) {
-        out.append(&mut self.due_new);
+        if let Some(system) = &mut self.system {
+            system.take_due(out);
+        }
     }
 
     /// Lets those of `chunks` that wait for the next tick to go live go live now, between
@@ -934,31 +815,11 @@ impl Chunks {
     /// [`Chunks::take_visibility_changes`]; returns whether any went live.
     pub fn promote_between_ticks(&mut self, chunks: &[ChunkPos]) -> bool {
         let before = self.promoted.len();
-        self.between_ticks = true;
-        self.promote_now.extend(chunks.iter().copied());
-        for (pos, chunk, entities) in std::mem::take(&mut self.loaded_between_ticks) {
-            if self.promote_now.contains(&pos) {
-                self.apply_loaded(pos, Ok(Some(chunk)), entities);
-            } else {
-                self.loaded_between_ticks.push((pos, chunk, entities));
-            }
-        }
-        for pos in chunks {
-            if self.due_next_tick.remove(pos) {
-                self.enqueue(*pos);
-            }
-        }
-        for _ in 0..1024 {
-            if !self.dispatch() {
-                break;
-            }
-        }
-        self.promote_now.clear();
-        self.between_ticks = false;
+        self.with_system(|system, world| system.promote_between_ticks(chunks, world));
         if self.promoted.len() == before {
             return false;
         }
-        self.check_visibility();
+        self.check_visibility(false);
         true
     }
 
@@ -970,12 +831,24 @@ impl Chunks {
     /// Chunks whose light is recomputed per tick (config reload).
     pub fn set_max_relights(&mut self, max: usize) {
         self.settings.max_relights = max;
+        if let Some(system) = &mut self.system {
+            system.settings_mut().max_relights = max;
+        }
     }
 
     /// Changes the view distance ([`Chunks::player_ticket_level`]); the caller moves the
     /// players' tickets.
     pub fn set_view_distance(&mut self, distance: i32) {
         self.settings.view_distance = distance.clamp(2, 32);
+        self.player_shape = player_shape(&self.settings);
+    }
+
+    /// Changes the shape of the players' load tickets
+    /// ([`ChunkSettings::player_area`], [`Chunks::add_player_ticket`]); the caller moves the
+    /// players' tickets.
+    pub fn set_player_area(&mut self, area: PlayerArea) {
+        self.settings.player_area = area;
+        self.player_shape = player_shape(&self.settings);
     }
 
     /// Sets the simulation distance (2 to 32 chunks) for the simulation tickets added from now
@@ -990,19 +863,32 @@ impl Chunks {
         &self.settings
     }
 
-    /// Number of chunks in the map (all statuses).
+    /// Number of chunks in memory (all statuses).
     pub fn loaded(&self) -> usize {
-        self.holders.len()
+        self.holders.len() + self.system.as_ref().map_or(0, |s| s.protos.len())
     }
 
     /// Number of full chunks (`/soulshale status`).
     pub fn full(&self) -> usize {
-        self.holders.values().filter(|h| h.is_full()).count()
+        self.holders.len()
     }
 
     /// Whether the world generator's tables are in memory (`/soulshale memory`).
     pub fn generator_in_memory(&self) -> bool {
         self.slots.generator.tables_in_memory()
+    }
+
+    /// The generator's jobs running now and the heap bytes of the chunk copies they work on
+    /// (`/soulshale memory`).
+    pub fn generator_jobs(&self) -> (usize, usize) {
+        self.slots.generator.jobs_in_flight()
+    }
+
+    /// The generation steps that ran grouped so far (#1348, benchmarks).
+    pub fn group_stats(&self) -> GroupStats {
+        self.system
+            .as_ref()
+            .map_or_else(GroupStats::default, |s| s.groups.stats())
     }
 
     /// Heap bytes of the loaded chunks' block, light and heightmap data (`/soulshale
@@ -1012,7 +898,22 @@ impl Chunks {
             .values()
             .map(|h| size_of::<Holder>() + h.chunk.heap_bytes())
             .sum::<usize>()
-            + self.unloaded_encoding_bytes
+            + self.system.as_ref().map_or(0, |s| s.memory_bytes())
+            + self.save.unloaded_bytes()
+    }
+
+    /// Heap bytes of what the loaded chunks carry besides blocks, light and heightmaps: for
+    /// storage (stored tags, ticks) and for their generation (the generator's state, noise
+    /// biomes); `/soulshale memory`, walks every chunk, only on demand.
+    pub fn carried_memory_bytes(&self) -> (usize, usize) {
+        let (s, g) = self
+            .system
+            .as_ref()
+            .map_or((0, 0), |s| s.carried_memory_bytes());
+        self.holders
+            .values()
+            .map(|h| h.chunk.carried_heap_bytes())
+            .fold((s, g), |(s, g), (hs, hg)| (s + hs, g + hg))
     }
 
     // --- Tickets -------------------------------------------------------------------------
@@ -1059,29 +960,25 @@ impl Chunks {
     fn tick_runtime(&mut self, start_ticking: bool) {
         self.tick += 1;
         self.generated_full.clear();
-        // Everything waiting goes live now.
-        self.due_new.clear();
-        for (pos, chunk, entities) in std::mem::take(&mut self.loaded_between_ticks) {
-            self.apply_loaded(pos, Ok(Some(chunk)), entities);
-        }
-        for pos in std::mem::take(&mut self.due_next_tick) {
-            self.enqueue(pos);
-        }
-        for _ in 0..1024 {
-            let mut progress = self.drain_done();
-            self.apply_level_changes();
-            progress |= self.dispatch();
-            if !progress {
-                break;
+        self.with_system(|system, world| {
+            // Everything waiting goes live now.
+            system.start_tick(world);
+            for _ in 0..1024 {
+                let mut progress = world.drain_done(system);
+                world.apply_level_changes(system);
+                progress |= system.dispatch(world);
+                if !progress {
+                    break;
+                }
             }
-        }
-        if start_ticking {
-            self.start_ticking();
-        }
-        // What changed since the last tick ended (tasks between ticks).
-        self.start_relights();
-        self.unload();
-        self.check_visibility();
+            if start_ticking {
+                world.start_ticking();
+            }
+            // What changed since the last tick ended (tasks between ticks).
+            system.start_relights(world);
+            world.unload(system);
+        });
+        self.check_visibility(false);
         self.note_cooled();
         self.run_cold();
         self.trim_when_idle();
@@ -1100,13 +997,17 @@ impl Chunks {
     fn current_visibility(&self, pos: ChunkPos) -> Visibility {
         self.holders
             .get(&pos)
-            .filter(|h| h.status() == Some(ChunkStatus::Full))
             .map_or(Visibility::Hidden, |h| visibility_of_level(h.level))
     }
 
-    /// Records the visibility changes of the chunks touched this tick, in touch order.
-    fn check_visibility(&mut self) {
-        let check = std::mem::take(&mut self.visibility_check);
+    /// Records the visibility changes of the chunks touched this tick
+    /// ([`VisibilityChange::in_tick`]), by x, then z: the entities of chunks that become entity
+    /// ticking together start ticking in that order. Vanilla changes the chunks' full status in
+    /// the order of an identity hash set (`DistanceManager.chunksToUpdateFutures`), which
+    /// changes from run to run; the parity recorder fixes it to this order.
+    fn check_visibility(&mut self, in_tick: bool) {
+        let mut check = std::mem::take(&mut self.visibility_check);
+        check.sort_unstable_by_key(|p| (p.x, p.z));
         for &pos in &check {
             let new = self.current_visibility(pos);
             let old = if new == Visibility::Hidden {
@@ -1119,8 +1020,12 @@ impl Chunks {
                 holder.accessible = new != Visibility::Hidden;
             }
             if old != new {
-                self.visibility_changes
-                    .push(VisibilityChange { pos, old, new });
+                self.visibility_changes.push(VisibilityChange {
+                    pos,
+                    old,
+                    new,
+                    in_tick,
+                });
             }
             self.note_cold(pos);
         }
@@ -1137,21 +1042,20 @@ impl Chunks {
 
     /// Whether no job, load, save or unload is pending: the chunks are as their tickets say.
     pub fn is_idle(&self) -> bool {
-        self.in_flight == 0
-            && self.encode_jobs == 0
-            && !(self.ticking_changed && !self.unpack_ticks.is_empty())
-            && self.check.is_empty()
+        self.system.as_ref().is_none_or(|s| s.is_idle())
+            && self.save.is_idle()
+            && (self.defer_ticking || !self.ticking_changed || self.unpack_ticks.is_empty())
             && self.unload_candidates.is_empty()
             && self.visibility_changes.is_empty()
     }
 
     /// The chunks whose ticket level asks for a full chunk that is not full yet
     /// (`ChunkLoadCounter.pendingChunks`); ticket changes count from the next [`Chunks::tick`].
+    /// Chunks stalled on refused records stop counting once no further progress is possible.
     pub fn pending_full(&self) -> usize {
-        self.holders
-            .values()
-            .filter(|h| h.level <= FULL_LEVEL && h.status() != Some(ChunkStatus::Full))
-            .count()
+        self.system
+            .as_ref()
+            .map_or(0, |s| s.pending_full(!self.level_changes.is_empty()))
     }
 
     /// Whether a chunk is accessible as a full chunk (`hasChunk`: level up to full).
@@ -1164,159 +1068,6 @@ impl Chunks {
         self.simulation.level(pos) <= ENTITY_TICKING_LEVEL
     }
 
-    fn dispatch(&mut self) -> bool {
-        let mut progress = false;
-        while let Some(&(job, urgency, level, rank, pos)) = self.check.first() {
-            // Spawn and full steps (first in the queue) need no job slot: they must not wait
-            // until the generation of the whole area is through, or every chunk of a new area
-            // would become full in the same tick.
-            if job && self.in_flight >= self.settings.max_jobs {
-                break;
-            }
-            self.check.remove(&(job, urgency, level, rank, pos));
-            if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
-                holder.queued = false;
-            }
-            match self.check_chunk(pos) {
-                Check::Done => {}
-                Check::Progress => progress = true,
-                Check::Blocked(on) => self.waiters.entry(on).or_default().push(pos),
-                Check::Full => {
-                    self.enqueue(pos);
-                    break;
-                }
-            }
-        }
-        progress
-    }
-
-    /// Advances a chunk by one step if it can.
-    fn check_chunk(&mut self, pos: ChunkPos) -> Check {
-        let Some(holder) = self.holders.get(&pos) else {
-            return Check::Done;
-        };
-        let Some(required) = required_status(holder.level) else {
-            return Check::Done;
-        };
-        if holder.busy {
-            return Check::Blocked(pos);
-        }
-        let Some(status) = holder.status() else {
-            return self.start_load(pos);
-        };
-        let next = status.next().filter(|_| status < required);
-        // The first check of a step adds every missing neighbour it needs, so they load
-        // together; later checks stop at the first one not ready.
-        let plan = holder.planned != next;
-        let unpromoted = holder.unpromoted && required == ChunkStatus::Full;
-        let Some(next) = next else {
-            self.set_generation_ticket(pos, None);
-            if unpromoted {
-                if self.between_ticks && !self.promote_now.contains(&pos) {
-                    if self.due_next_tick.insert(pos) {
-                        self.due_new.push(pos);
-                    }
-                    return Check::Done;
-                }
-                self.promote(pos);
-                self.wake(pos);
-                return Check::Progress;
-            }
-            return Check::Done;
-        };
-        if self.between_ticks
-            && matches!(next, ChunkStatus::Spawn | ChunkStatus::Full)
-            && !self.promote_now.contains(&pos)
-        {
-            if self.due_next_tick.insert(pos) {
-                self.due_new.push(pos);
-            }
-            return Check::Done;
-        }
-        // Requirements by radius. A later check resumes at the neighbour the last one was
-        // blocked on and wraps around, so every neighbour is still checked once before the
-        // step runs, but a chunk woken by each of its neighbours in turn does not scan the
-        // whole square every time.
-        let radius = next.requirement_radius() as i32;
-        let side = 2 * radius + 1;
-        let cells = (side * side) as usize;
-        let resume = if plan {
-            0
-        } else {
-            usize::from(holder.scan_from).min(cells)
-        };
-        let mut needs = [None; 16];
-        for (distance, need) in needs.iter_mut().enumerate().take(radius as usize + 1) {
-            *need = next.direct_requirement_at(distance as u32);
-        }
-        let mut blocked = None;
-        for i in (resume..cells).chain(0..resume) {
-            let (dz, dx) = (i as i32 / side - radius, i as i32 % side - radius);
-            if dx == 0 && dz == 0 {
-                continue;
-            }
-            let distance = dx.unsigned_abs().max(dz.unsigned_abs());
-            let Some(needed) = needs[distance as usize] else {
-                continue;
-            };
-            let other = ChunkPos::new(pos.x + dx, pos.z + dz);
-            let other_holder = self.holders.get(&other);
-            if other_holder
-                .and_then(Holder::status)
-                .is_some_and(|status| status >= needed)
-            {
-                continue;
-            }
-            match other_holder {
-                None => self.add_dependency(pos, other),
-                // Kept only by a generation ticket that is gone: this chunk's own
-                // ticket keeps it.
-                Some(other) if required_status(other.level) < Some(needed) => {
-                    self.add_generation_ticket(pos);
-                }
-                Some(_) => {}
-            }
-            if !plan {
-                if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
-                    holder.scan_from = i as u16;
-                }
-                return Check::Blocked(other);
-            }
-            blocked.get_or_insert((i, other));
-        }
-        if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
-            holder.planned = Some(next);
-            holder.scan_from = blocked.map_or(0, |(i, _)| i as u16);
-        }
-        let blocked = blocked.map(|(_, other)| other);
-        if let Some(other) = blocked {
-            return Check::Blocked(other);
-        }
-        if next == ChunkStatus::Features
-            && self.settings.vanilla_feature_order
-            && let Some(other) = self.decorates_before(pos)
-        {
-            // It may wait on this chunk after a level change swapped their order: it checks
-            // again with the current order.
-            self.enqueue(other);
-            return Check::Blocked(other);
-        }
-        let write = next.write_radius() as i32;
-        for dz in -write..=write {
-            for dx in -write..=write {
-                let other = ChunkPos::new(pos.x + dx, pos.z + dz);
-                if self.holders.get(&other).is_some_and(|h| h.busy) {
-                    return Check::Blocked(other);
-                }
-            }
-        }
-        if guard::stopped(&*self.slots.generator, next) {
-            return Check::Done;
-        }
-        self.run_step(pos, next, radius, write);
-        Check::Progress
-    }
-
     /// Gives a chunk with a ticket that is being generated its generation ticket: it keeps the
     /// chunks its steps need while no ticket reaches them. Chunks without a ticket are needed
     /// only within such a pyramid, which already reaches everything they need.
@@ -1326,94 +1077,68 @@ impl Chunks {
             self.set_generation_ticket(pos, generation_ticket_level(ticket));
         }
     }
-
-    /// Adds the holder of a chunk that a step of `of` needs but no ticket reaches.
-    fn add_dependency(&mut self, of: ChunkPos, pos: ChunkPos) {
-        self.add_generation_ticket(of);
-        let level = self.levels.level(pos).min(self.generation.level(pos));
-        if level > MAX_LEVEL {
-            return;
-        }
-        self.holders.map_mut().insert(
-            pos,
-            Holder {
-                level,
-                accessible: self.visibility.contains_key(&pos),
-                ..Holder::default()
-            },
-        );
-        self.enqueue(pos);
-    }
-
-    fn start_load(&mut self, pos: ChunkPos) -> Check {
-        if self.in_flight >= self.settings.max_jobs {
-            return Check::Full;
-        }
-        let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
-            return Check::Done;
-        };
-        if let Some(encoding) = self.encoding.get(&pos) {
-            // A save being encoded answers the load.
-            holder.chunk = Slot::Live(Arc::clone(&encoding.0));
-            holder.sync_full();
-            holder.entities_stored = true;
-            holder.touch(pos, &mut self.changed);
-            holder.touch_entities(pos, &mut self.changed);
-            self.promote(pos);
-            self.wake(pos);
-            return Check::Progress;
-        }
-        holder.busy = true;
-        self.in_flight += 1;
-        self.next_token += 1;
-        let token = Token(self.next_token);
-        holder.loading = Some(token);
-        let priority = Priority::View(holder.level);
-        self.loads.insert(
-            token,
-            PendingLoad {
-                pos,
-                ..PendingLoad::default()
-            },
-        );
-        let dimension = self.settings.save.dimension;
-        self.slots.store.submit(
-            token,
-            vec![
-                StoreOp::Get(RecordKey::chunk(dimension, pos)),
-                StoreOp::Get(RecordKey::entities(dimension, pos)),
-                StoreOp::Get(RecordKey::poi(dimension, pos)),
-            ],
-            priority,
-            self.inbox_tx.clone(),
-        );
-        Check::Progress
-    }
 }
 
 /// [`Chunks::is_block_ticking`] over the fields, for use while the tick queues are borrowed.
+/// The shape of the players' load tickets: the one place that decides which chunks around a
+/// player are loaded fully and how far they tick ([`ChunkSettings::player_area`]).
+fn player_shape(settings: &ChunkSettings) -> TicketShape {
+    match settings.player_area {
+        PlayerArea::Square => TicketShape::Square,
+        PlayerArea::Circle { rings } => TicketShape::Area(Arc::new(TicketArea::view(
+            settings.view_distance,
+            i32::from(rings),
+        ))),
+    }
+}
+
 fn tick_check(
     holders: &FxHashMap<ChunkPos, Holder>,
     simulation: &SimulationLevels,
     pos: ChunkPos,
 ) -> bool {
     simulation.level(pos) <= BLOCK_TICKING_LEVEL
-        && holders
-            .get(&pos)
-            .is_some_and(|h| h.entities_loaded && h.level <= BLOCK_TICKING_LEVEL && h.is_full())
-        && neighbours_full(holders, pos)
+        && holders.get(&pos).is_some_and(|h| {
+            h.entities_loaded
+                && h.level <= BLOCK_TICKING_LEVEL
+                && holder_neighbours_full(holders, h, pos)
+        })
 }
 
 /// Whether the eight chunks around `pos` are full (`ChunkMap.prepareTickingChunk` waits for
 /// the 3 × 3 area at `FULL` before a chunk ticks). A ticking chunk's neighbours are within the
 /// accessible level, so a block change next to it never has to load a chunk synchronously.
 fn neighbours_full(holders: &FxHashMap<ChunkPos, Holder>, pos: ChunkPos) -> bool {
+    match holders.get(&pos) {
+        Some(holder) => holder_neighbours_full(holders, holder, pos),
+        None => look_up_neighbours(holders, pos),
+    }
+}
+
+/// [`neighbours_full`] of the chunk of `holder` at `pos`, from its neighbour count.
+#[inline]
+fn holder_neighbours_full(
+    holders: &FxHashMap<ChunkPos, Holder>,
+    holder: &Holder,
+    pos: ChunkPos,
+) -> bool {
+    let full = holder.neighbours == 8;
+    debug_assert_eq!(
+        full,
+        look_up_neighbours(holders, pos),
+        "{pos:?}: the neighbour count is off"
+    );
+    full
+}
+
+/// [`neighbours_full`] by looking every neighbour up.
+fn look_up_neighbours(holders: &FxHashMap<ChunkPos, Holder>, pos: ChunkPos) -> bool {
     (-1..=1).all(|dz| {
         (-1..=1).all(|dx| {
             (dx == 0 && dz == 0)
                 || holders
                     .get(&ChunkPos::new(pos.x + dx, pos.z + dz))
-                    .is_some_and(Holder::is_full)
+                    .is_some()
         })
     })
 }

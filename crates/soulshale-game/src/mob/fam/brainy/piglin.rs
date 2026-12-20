@@ -4,8 +4,11 @@
 //! hunts, retreats, celebrations, riding baby hoglins, crossbows and spears, and the
 //! zombification outside the Nether.
 
+use crate::actions::{CrossbowActions, Game, RidingActions, SpearActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::block::property::LIT;
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_world::entity::EntityId;
 
@@ -20,10 +23,10 @@ pub use behaviors::*;
 )]
 pub use brains::*;
 
-use super::{
-    SpawnContext, SpawnReason, convert_to, make_sound, nbt_bool, nbt_int, spec, state, state_mut,
-};
+use super::{SpawnContext, SpawnReason, convert_to, make_sound, nbt_int, spec, state, state_mut};
+use crate::entity_data::DataWriter;
 use crate::item::{EquipmentSlot, ItemStack};
+use crate::loot::RollLoot as _;
 use crate::mob::animal::Interaction;
 use crate::mob::brain::behavior::{self as bh, Spec, for_manhattan};
 use crate::mob::brain::{
@@ -33,9 +36,8 @@ use crate::mob::equipment::{self, PickupRules};
 use crate::mob::fam::Interact;
 use crate::mob::path::{MalusTable, PathType};
 use crate::mob::{Kind, MobData, Tick, randompos};
-use crate::player::encode::DataWriter;
-use crate::survival::Effect;
-use crate::survival::rules::{Difficulty, Rule};
+use crate::output::Effect;
+use crate::rules::{Difficulty, Rule};
 
 /// `AbstractPiglin`'s fire maluses.
 pub const MALUS: &MalusTable = &[(PathType::FireInNeighbor, 16.0), (PathType::Fire, -1.0)];
@@ -63,47 +65,7 @@ pub const BRUTE_SENSOR_MEMORIES: &[M] = &[
     M::NearbyAdultPiglins,
 ];
 
-/// The piglin behaviours.
-#[derive(Clone, Copy, Debug)]
-pub enum Behavior {
-    StopHoldingItemIfNoLongerAdmiring,
-    StartAdmiringItemIfSeen {
-        duration: i32,
-    },
-    StartCelebratingIfTargetDead {
-        duration: i32,
-    },
-    StartHuntingHoglin,
-    RememberIfHoglinWasKilled,
-    StopAdmiringIfItemTooFarAway {
-        distance: i32,
-    },
-    StopAdmiringIfTired {
-        max: i32,
-        disable: i32,
-    },
-    /// `babySometimesRideBabyHoglin`: `CopyMemoryWithExpiry` with its ticker.
-    BabyRideBabyHoglin {
-        ticks: i32,
-    },
-    /// `CrossbowAttack`: state 0 uncharged, 1 charging, 2 charged, 3 ready.
-    CrossbowAttack {
-        state: u8,
-        delay: i32,
-    },
-    SpearApproach {
-        speed: f64,
-        distance_sqr: f32,
-    },
-    SpearAttack {
-        charge: f64,
-        reposition: f64,
-        radius_sqr: f32,
-    },
-    SpearRetreat {
-        speed: f64,
-    },
-}
+pub use crate::state::mob::fam::brainy::piglin::Behavior;
 
 fn p(b: Behavior) -> Spec {
     spec(super::Behavior::Piglin(b))
@@ -134,18 +96,24 @@ pub fn player_holding_loved(t: &Tick<'_, '_>, id: EntityId) -> bool {
     t.ents.player(id).is_some_and(|p| {
         [EquipmentSlot::MainHand, EquipmentSlot::OffHand]
             .iter()
-            .any(|&s| is_loved(p.inventory.equipment(s)))
+            .any(|&s| is_loved(t.level.game_data(), p.inventory.equipment(s)))
     })
 }
 
 /// `PiglinAi.isLovedItem`.
-pub fn is_loved(stack: &ItemStack) -> bool {
-    !stack.is_empty() && super::item_in_tag(stack.item, "minecraft:piglin_loved")
+pub fn is_loved(data: Option<&soulshale_gamedata::GameData>, stack: &ItemStack) -> bool {
+    !stack.is_empty()
+        && super::item_in_tag(data, stack.item, soulshale_data::tags::item::PIGLIN_LOVED)
 }
 
 /// [`is_loved`] with the piglin's own interest items (Paper's `interestItems`).
-pub fn loved_by(m: &MobData, stack: &ItemStack) -> bool {
-    is_loved(stack) || (!stack.is_empty() && super::state(m).interest_items.contains(&stack.item))
+pub fn loved_by(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &MobData,
+    stack: &ItemStack,
+) -> bool {
+    is_loved(data, stack)
+        || (!stack.is_empty() && super::state(m).interest_items.contains(&stack.item))
 }
 
 /// `PiglinAi.isBarterCurrency` with the piglin's own barter items (Paper's
@@ -164,7 +132,6 @@ pub fn init(m: &mut MobData) {
     m.brain = Some(Box::new(Brain::new(spec, &mut m.random)));
     m.can_pick_up_loot = true;
     m.nav.can_open_doors = true;
-    m.nav.can_float = true;
     if m.kind == Kind::Piglin {
         state_mut(m).inventory = vec![ItemStack::default(); 8];
     }
@@ -177,7 +144,11 @@ pub(crate) fn apply_baby_speed(m: &mut MobData) {
 }
 
 /// `finalizeSpawn`.
-pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+pub fn finalize_spawn(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+) {
     if m.kind == Kind::PiglinBrute {
         // `PiglinBruteAi.initMemories`: home is the spawn position.
         let dimension = ctx.level.map_or_else(
@@ -234,7 +205,7 @@ pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
             }
         }
     }
-    equipment::populate_default_enchantments(m, ctx.special_multiplier);
+    equipment::populate_default_enchantments(data, m, ctx.special_multiplier);
     apply_baby_speed(m);
 }
 
@@ -269,7 +240,7 @@ fn doesnt_see_loved_holder(t: &mut Tick<'_, '_>) -> bool {
 fn not_holding_loved_in_off_hand(t: &mut Tick<'_, '_>) -> bool {
     let m = t.mob_ref();
     let off = m.equipment.get(EquipmentSlot::OffHand);
-    off.is_empty() || !loved_by(m, off)
+    off.is_empty() || !loved_by(t.level.game_data(), m, off)
 }
 
 /// `isNearZombified`: a visible zombified piglin or zoglin within 6 blocks.
@@ -376,7 +347,12 @@ fn wears_safe_armor(t: &Tick<'_, '_>, id: EntityId) -> bool {
         .iter()
         .any(|&s| {
             let st = p.inventory.equipment(s);
-            !st.is_empty() && super::item_in_tag(st.item, "minecraft:piglin_safe_armor")
+            !st.is_empty()
+                && super::item_in_tag(
+                    t.level.game_data(),
+                    st.item,
+                    soulshale_data::tags::item::PIGLIN_SAFE_ARMOR,
+                )
         })
     })
 }
@@ -391,7 +367,7 @@ fn nearest_repellent(t: &Tick<'_, '_>) -> Option<BlockPos> {
         let state = t.level.block(p);
         let mut ok = tags.piglin_repellents.contains(state);
         if ok && state.block().name() == "minecraft:soul_campfire" {
-            ok = state.value("lit") == Some("true");
+            ok = state.get(LIT) == Some(true);
         }
         if ok {
             found = Some(p);
@@ -460,7 +436,7 @@ pub fn specific_sensor(t: &mut Tick<'_, '_>) {
             let spectator = t
                 .ents
                 .player(id)
-                .is_some_and(crate::player::PlayerData::unseen);
+                .is_some_and(crate::state::PlayerData::unseen);
             if holding.is_none() && !spectator && player_holding_loved(t, id) {
                 holding = Some(id);
             }
@@ -546,7 +522,7 @@ pub fn update_activity(t: &mut Tick<'_, '_>) {
         if !brain_ref(t).has(M::RideTarget) && is_baby_riding_baby(t) {
             // `stopRiding`: off at the dismount location.
             let me = t.id;
-            crate::riding::stop_riding(t.ents, t.env, me);
+            Game::stop_riding(t.ents, t.env, me);
         }
         if !brain_ref(t).has(M::CelebrateLocation) {
             brain::brain(t).erase(M::Dancing);
@@ -581,12 +557,17 @@ pub fn update_activity(t: &mut Tick<'_, '_>) {
             Kind::ZombifiedPiglin,
             true,
             true,
-            soulshale_abi::events::transform_reason::PIGLIN_ZOMBIFIED,
+            crate::hooks::codes::transform_reason::PIGLIN_ZOMBIFIED,
         ) && let Some(m) = t.ents.mob_mut(z)
         {
             crate::effect::living::add_to_mob(
+                t.level.game_data(),
                 m,
-                crate::effect::EffectInstance::new(crate::effect::MobEffect::NAUSEA, 200, 0),
+                soulshale_item::effect::EffectInstance::new(
+                    soulshale_item::effect::MobEffect::NAUSEA,
+                    200,
+                    0,
+                ),
             );
         }
     }
@@ -677,9 +658,9 @@ fn set_anger_target(t: &mut Tick<'_, '_>, target: EntityId) {
 /// it, with `only_if_seen`) get angry at it, or with `universal_anger` at the nearest
 /// targetable player they see. Runs outside any mob's tick.
 pub fn anger_nearby_piglins(
-    level: &crate::level::Level,
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    level: &crate::state::Level,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     cx: &mut crate::mob::MobContext,
     player: EntityId,
     only_if_seen: bool,
@@ -913,14 +894,24 @@ pub fn wants_to_pick_up(t: &Tick<'_, '_>, stack: &ItemStack) -> bool {
     if !t.env.rules.bool(Rule::MOB_GRIEFING) || !m.can_pick_up_loot {
         return false;
     }
-    wants_item(m, stack)
+    wants_item(t.level.game_data(), m, stack)
 }
 
-fn wants_item(m: &MobData, stack: &ItemStack) -> bool {
-    if m.baby && super::item_in_tag(stack.item, "minecraft:ignored_by_piglin_babies") {
+fn wants_item(data: Option<&soulshale_gamedata::GameData>, m: &MobData, stack: &ItemStack) -> bool {
+    if m.baby
+        && super::item_in_tag(
+            data,
+            stack.item,
+            soulshale_data::tags::item::IGNORED_BY_PIGLIN_BABIES,
+        )
+    {
         return false;
     }
-    if super::item_in_tag(stack.item, "minecraft:piglin_repellents") {
+    if super::item_in_tag(
+        data,
+        stack.item,
+        soulshale_data::tags::item::PIGLIN_REPELLENTS,
+    ) {
         return false;
     }
     let b = m.brain.as_deref();
@@ -928,7 +919,7 @@ fn wants_item(m: &MobData, stack: &ItemStack) -> bool {
         return false;
     }
     let off = m.equipment.get(EquipmentSlot::OffHand);
-    let not_holding_loved = off.is_empty() || !loved_by(m, off);
+    let not_holding_loved = off.is_empty() || !loved_by(data, m, off);
     if is_barter_currency(m, stack) {
         return not_holding_loved;
     }
@@ -936,22 +927,28 @@ fn wants_item(m: &MobData, stack: &ItemStack) -> bool {
     if super::is_item(stack, "minecraft:gold_nugget") {
         return space;
     }
-    if super::item_in_tag(stack.item, "minecraft:piglin_food") {
+    if super::item_in_tag(data, stack.item, soulshale_data::tags::item::PIGLIN_FOOD) {
         return !b.is_some_and(|b| b.has(M::AteRecently)) && space;
     }
-    if !loved_by(m, stack) {
+    if !loved_by(data, m, stack) {
         let slot = crate::item::mob_equipment_slot(stack);
-        return can_replace(m, stack, m.equipment.get(slot), slot);
+        return can_replace(data, m, stack, m.equipment.get(slot), slot);
     }
     not_holding_loved && space
 }
 
 /// `Piglin.canReplaceCurrentItem`: loved items and the preferred weapons first.
-fn can_replace(m: &MobData, new: &ItemStack, current: &ItemStack, slot: EquipmentSlot) -> bool {
-    let preferred = (!m.baby).then_some("minecraft:piglin_preferred_weapons");
+fn can_replace(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &MobData,
+    new: &ItemStack,
+    current: &ItemStack,
+    slot: EquipmentSlot,
+) -> bool {
+    let preferred = (!m.baby).then_some(soulshale_data::tags::item::PIGLIN_PREFERRED_WEAPONS);
     let wanted = |s: &ItemStack| {
-        loved_by(m, s)
-            || preferred.is_some_and(|tag| !s.is_empty() && super::item_in_tag(s.item, tag))
+        loved_by(data, m, s)
+            || preferred.is_some_and(|tag| !s.is_empty() && super::item_in_tag(data, s.item, tag))
     };
     let (n, c) = (wanted(new), wanted(current));
     if n && !c {
@@ -960,13 +957,13 @@ fn can_replace(m: &MobData, new: &ItemStack, current: &ItemStack, slot: Equipmen
     if !n && c {
         return false;
     }
-    equipment::can_replace_current_item(m, new, current, slot, preferred)
+    equipment::can_replace_current_item(data, m, new, current, slot, preferred)
 }
 
 /// The piglin's looting (`Mob.aiStep` with `Piglin.pickUpItem`).
 pub fn pick_up_items(t: &mut Tick<'_, '_>) {
     let rules = PickupRules {
-        wants: |m, s| wants_item(m, s),
+        wants: |d, m, s| wants_item(d, m, s),
         preferred_weapon: None,
     };
     let griefing = t.env.rules.bool(Rule::MOB_GRIEFING);
@@ -990,17 +987,20 @@ fn pick_up_item(t: &mut Tick<'_, '_>, item: EntityId) -> bool {
         equipment::take(t, item, 1);
         stack.with_count(1)
     };
-    if loved_by(t.mob_ref(), &taken) {
+    if loved_by(t.level.game_data(), t.mob_ref(), &taken) {
         brain::brain(t).erase(M::TimeTryingToReachAdmireItem);
         hold_in_off_hand(t, taken);
         admire(t);
-    } else if super::item_in_tag(taken.item, "minecraft:piglin_food")
-        && !brain_ref(t).has(M::AteRecently)
+    } else if super::item_in_tag(
+        t.level.game_data(),
+        taken.item,
+        soulshale_data::tags::item::PIGLIN_FOOD,
+    ) && !brain_ref(t).has(M::AteRecently)
     {
         brain::brain(t).set_with_expiry(M::AteRecently, MemValue::Bool(true), 200);
     } else {
         let rules = PickupRules {
-            wants: |_, _| true,
+            wants: |_, _, _| true,
             preferred_weapon: None,
         };
         let equipped = equipment::equip_item_if_possible(t, &taken, &rules);
@@ -1051,13 +1051,15 @@ fn throw_items(t: &mut Tick<'_, '_>, items: Vec<ItemStack>, target: Vec3) {
         }
         // `BehaviorUtils.throwItem`.
         let p = t.pos();
-        let start = Vec3::new(p.x, t.eye_y() - 0.3, p.z);
+        let start = Vec3::new(p.x, t.eye_y() - f64::from(0.3_f32), p.z);
         let aim = Vec3::new(target.x, target.y + 1.0, target.z);
         let d = Vec3::new(aim.x - p.x, aim.y - p.y, aim.z - p.z).normalize();
         let v = f64::from(0.3_f32);
         let velocity = Vec3::new(d.x * v, d.y * v, d.z * v);
-        let (uuid, y_rot, _, item_random) = crate::mob::new_item_entity();
+        let (uuid, y_rot, _, item_random) = crate::seeds::new_item_entity(&t.level.seeds);
+        let dropper = Some((t.core().uuid(), t.core().kind()));
         t.env.out.push(Effect::DropItem {
+            dropper,
             random: item_random,
             uuid,
             pos: start,
@@ -1083,11 +1085,11 @@ fn throw_items_to_player_or_random(t: &mut Tick<'_, '_>, items: Vec<ItemStack>) 
 
 /// The bartering loot (`gameplay/piglin_bartering`).
 fn barter_items(t: &mut Tick<'_, '_>) -> Vec<ItemStack> {
-    let Some(data) = crate::player::play::game_data() else {
+    let Some(data) = t.level.game_data() else {
         return Vec::new();
     };
     let table = "minecraft:gameplay/piglin_bartering";
-    let Some(this) = crate::mob::attack::facts(t.ents, t.id) else {
+    let Some(this) = crate::mob::attack::facts(t.level.game_data(), t.ents, t.id) else {
         return Vec::new();
     };
     let none_level = |_: &str| 0;
@@ -1098,7 +1100,7 @@ fn barter_items(t: &mut Tick<'_, '_>) -> Vec<ItemStack> {
         last_damage_player: None,
         source: None,
         types: t.env.types,
-        tags: &*data,
+        tags: data,
         attacker_enchantment_level: &none_level,
         ids: crate::loot::LootEntities::default(),
     };
@@ -1136,25 +1138,14 @@ fn stop_holding_off_hand(t: &mut Tick<'_, '_>, bartering: bool) {
         .set(EquipmentSlot::OffHand, ItemStack::default());
     equipment::broadcast(t);
     let rules = PickupRules {
-        wants: |_, _| true,
+        wants: |_, _, _| true,
         preferred_weapon: None,
     };
-    if !t.mob_ref().baby {
-        let currency = is_barter_currency(t.mob_ref(), &stack);
-        if bartering && currency {
-            let items = barter_items(t);
-            throw_items_to_player_or_random(t, items);
-        } else if !currency {
-            let equipped = equipment::equip_item_if_possible(t, &stack, &rules);
-            if equipped.is_empty() {
-                put_in_inventory(t, stack);
-            }
-        }
-    } else {
+    if t.mob_ref().baby {
         let equipped = equipment::equip_item_if_possible(t, &stack, &rules);
         if equipped.is_empty() {
             let main = t.mob_ref().equipment.get(EquipmentSlot::MainHand).clone();
-            if loved_by(t.mob_ref(), &main) {
+            if loved_by(t.level.game_data(), t.mob_ref(), &main) {
                 put_in_inventory(t, main);
             } else {
                 throw_items_to_player_or_random(t, vec![main]);
@@ -1164,6 +1155,17 @@ fn stop_holding_off_hand(t: &mut Tick<'_, '_>, bartering: bool) {
             m.equipment.set_guaranteed_drop(EquipmentSlot::MainHand);
             m.persistent = true;
             equipment::broadcast(t);
+        }
+    } else {
+        let currency = is_barter_currency(t.mob_ref(), &stack);
+        if bartering && currency {
+            let items = barter_items(t);
+            throw_items_to_player_or_random(t, items);
+        } else if !currency {
+            let equipped = equipment::equip_item_if_possible(t, &stack, &rules);
+            if equipped.is_empty() {
+                put_in_inventory(t, stack);
+            }
         }
     }
 }
@@ -1227,7 +1229,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
 /// the target of the brain (`AbstractPiglin.getTarget`).
 pub fn shoot_crossbow(t: &mut Tick<'_, '_>, _target: EntityId, _power: f32) {
     let target = brain_ref(t).entity(M::AttackTarget);
-    crate::crossbow::mob_shoot(t, target, crate::crossbow::MOB_ARROW_POWER);
+    Game::mob_shoot(t, target, crate::state::crossbow::MOB_ARROW_POWER);
     // `onCrossbowAttackPerformed`.
     t.mob().no_action_time = 0;
 }
@@ -1235,7 +1237,7 @@ pub fn shoot_crossbow(t: &mut Tick<'_, '_>, _target: EntityId, _power: f32) {
 /// `CrossbowItem.onUseTick` after `used` ticks of the crossbow.
 fn crossbow_use_tick(t: &mut Tick<'_, '_>, used: i32) {
     let mut flags = state(t.mob_ref()).crossbow_sounds;
-    crate::crossbow::mob_use_tick(t, &mut flags, used);
+    Game::crossbow_mob_use_tick(t, &mut flags, used);
     if t.exists() {
         state_mut(t.mob()).crossbow_sounds = flags;
     }
@@ -1249,8 +1251,8 @@ pub fn before_tick(t: &mut Tick<'_, '_>) {
         // `onUseTick` sees the ticks used before this one.
         let used = m.using_item - 1;
         // `ItemStack.onUseTick`: a kinetic weapon damages, other items tick themselves.
-        if crate::spear::mob_holds_kinetic(t.mob_ref()) {
-            crate::spear::mob_use_tick(t, used);
+        if Game::mob_holds_kinetic(t.mob_ref()) {
+            Game::spear_mob_use_tick(t, used);
         } else {
             crossbow_use_tick(t, used);
         }
@@ -1258,7 +1260,7 @@ pub fn before_tick(t: &mut Tick<'_, '_>) {
 }
 
 fn holds_spear(t: &Tick<'_, '_>) -> bool {
-    crate::spear::mob_holds_kinetic(t.mob_ref())
+    Game::mob_holds_kinetic(t.mob_ref())
 }
 
 fn spear_target(t: &Tick<'_, '_>) -> Option<EntityId> {
@@ -1300,13 +1302,13 @@ pub fn save(m: &MobData, out: &mut Compound) {
 }
 
 pub fn load(m: &mut MobData, tag: &Compound) {
-    m.can_pick_up_loot = nbt_bool(tag, "CanPickUpLoot", true);
-    let baby = nbt_bool(tag, "IsBaby", false);
+    m.can_pick_up_loot = tag.get_bool_or("CanPickUpLoot", true);
+    let baby = tag.get_bool_or("IsBaby", false);
     {
         let s = state_mut(m);
-        s.immune_to_zombification = nbt_bool(tag, "IsImmuneToZombification", false);
+        s.immune_to_zombification = tag.get_bool_or("IsImmuneToZombification", false);
         s.time_in_overworld = nbt_int(tag, "TimeInOverworld", 0);
-        s.cannot_hunt = nbt_bool(tag, "CannotHunt", false);
+        s.cannot_hunt = tag.get_bool_or("CannotHunt", false);
         s.inventory = vec![ItemStack::default(); 8];
     }
     if m.kind == Kind::Piglin {

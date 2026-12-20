@@ -27,12 +27,12 @@ impl ServerWorld {
     /// `ENTITY_PORTAL_EXIT` (Bukkit's `EntityPortalExitEvent`) of the entity saved as `nbt`
     /// coming out of a portal: plugins may move the landing within this world.
     pub(super) fn portal_exit(&self, nbt: &Compound, landing: &mut Landing) {
-        let slot = soulshale_abi::events::event::ENTITY_PORTAL_EXIT;
+        let slot = soulshale_game::hooks::EventKind::EntityPortalExit;
         let Some(hooks) = self.level.hooks_for(slot) else {
             return;
         };
         let mut ev = soulshale_game::hooks::Event {
-            entity: soulshale_game::mob::nbt::uuid_of(nbt).unwrap_or(0),
+            entity: soulshale_game::mob::uuid_of(nbt).unwrap_or(0),
             to: soulshale_game::hooks::Place::looking(landing.pos, landing.y_rot, landing.x_rot),
             ..soulshale_game::hooks::Event::new(slot)
         };
@@ -47,9 +47,13 @@ impl ServerWorld {
 /// `MinecraftServer.findRespawnDimension` and the pitch of the world's respawn data: the
 /// dimension of `/setworldspawn` if it is loaded, else the overworld.
 pub(super) fn respawn_dimension(global: &Global) -> (WorldId, f32) {
-    global.level.spawn().map_or((OVERWORLD, 0.0), |s| {
+    global.world.level.spawn().map_or((OVERWORLD, 0.0), |s| {
         (
-            global.dimensions.world(&s.dimension).unwrap_or(OVERWORLD),
+            global
+                .world
+                .dimensions
+                .world(&s.dimension)
+                .unwrap_or(OVERWORLD),
             s.pitch,
         )
     })

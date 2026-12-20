@@ -33,8 +33,7 @@ impl PreLogins {
         for i in 0..THREADS {
             let (waiting, passed, plugins) =
                 (Arc::clone(&waiting), passed.clone(), plugins.clone());
-            let spawned = std::thread::Builder::new()
-                .name(format!("soulshale-login-{i}"))
+            let spawned = soulshale_platform::thread::named(format!("soulshale-login-{i}"))
                 .spawn(move || run(&waiting, &passed, &plugins));
             if let Err(e) = spawned {
                 log::error!("Couldn't start a login thread: {e}");
@@ -81,6 +80,7 @@ impl Server {
         let max = self.config.server.security.max_joins_per_tick;
         let pre = self
             .global
+            .plugin
             .plugins
             .wants(soulshale_abi::events::event::PLAYER_PRE_LOGIN);
         let mut verified = 0;
@@ -98,7 +98,7 @@ impl Server {
             };
             if pre && !from_threads {
                 if self.pre_logins.is_none() {
-                    self.pre_logins = PreLogins::start(&self.global.plugins);
+                    self.pre_logins = PreLogins::start(&self.global.plugin.plugins);
                 }
                 if let Some(p) = &self.pre_logins {
                     match p.to_check.send(check) {
@@ -121,20 +121,24 @@ impl Server {
     /// `ServerLoginPacketListenerImpl.verifyLoginAndFinishConnectionSetup`: refuses the login
     /// (a login disconnect) or lets it finish; `PLAYER_LOGIN` plugins may change the result.
     fn verify_login(&mut self, check: LoginCheck) {
-        crate::systems::GameSystems::prefetch_advancements(&self.global, &self.compute);
-        let uuid = crate::operator::vanish::on_login(&self.global, &check);
+        crate::progress::prefetch_advancements(&self.global, &self.compute);
+        // A proxy admin is an operator while it plays (not saved in `ops.json`).
+        let uuid = check.profile.id.0;
+        let admin = check.proxy.is_some_and(|s| s.admin);
+        self.global.roster.access.set_proxy_admin(uuid, admin);
         let connection = check.connection.clone();
         let ip = check.address.ip().to_string();
         let (reason, refusal) = self.can_player_login(uuid, &ip, check.memory);
         let decided = if self
             .global
+            .plugin
             .plugins
             .wants(soulshale_abi::events::event::PLAYER_LOGIN)
         {
             let name = check.profile.name.clone();
             let host = crate::plugins::virtual_host(&check);
             let who = (uuid, name.as_str());
-            crate::plugins::login(&self.global, who, (&ip, &host), reason, refusal.clone())
+            crate::plugins::login(&*self.frame, who, (&ip, &host), reason, refusal.clone())
         } else {
             refusal.clone()
         };

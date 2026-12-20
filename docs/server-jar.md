@@ -23,9 +23,16 @@ first start it unpacks the program for the machine it runs on into
 SHA-256 and starts it in
 the server folder with the jar's arguments (`nogui` is left out: Soulshale has no window). Later
 starts use the unpacked program; a jar of another release unpacks its own and removes the old
-one. The console works as with the program itself: commands and the panel's `stop` reach the
-server, and stopping the Java process (SIGTERM, Ctrl-C) stops the server cleanly, saving the
-worlds. The Java process ends with the server's exit code.
+one. The console works as with the program itself. Started in a terminal or Windows console
+window (not in a container or panel), the server takes over that console: the first start asks
+for the [Minecraft EULA](https://aka.ms/MinecraftEULA) (type `yes`), commands get the line editor
+with history and Tab completion, colours show, Ctrl-C or closing the window stops the server
+cleanly, and on Windows a window opened just for the server stays open after a failed start until
+Enter is pressed. In a panel, container or service the jar passes the console on line by line:
+commands and the panel's `stop` reach the server, nothing ever waits for an answer (accept the
+EULA in `eula.txt` or with `SOULSHALE_EULA=true`), and stopping the Java process (SIGTERM,
+Ctrl-C) stops the server cleanly, saving the worlds. The Java process ends with the server's exit
+code.
 
 Things to know:
 
@@ -37,7 +44,7 @@ Things to know:
 - **Any Java works** for the start (Java 8 or newer). Paper and Spigot plugins run on the Bukkit
   layer inside the server, which needs a newer Java: when the Java that starts the jar is new
   enough, the layer uses it and nothing is downloaded (the console says so). Otherwise the server
-  downloads a Java runtime into `plugins/bukkit/runtime/` (`plugins.bukkit.auto-setup`); on a
+  downloads a Java runtime into `plugins/openbukkit/runtime/` (`plugins.openbukkit.auto-setup`); on a
   host that blocks downloads, choose a newer Java in the panel instead. Which Java the layer
   needs comes with the layer release, see [plugins](plugins.md).
 - **The host must allow running programs** in the server folder. If it does not (a folder

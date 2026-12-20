@@ -5,24 +5,14 @@ use soulshale_base::{BlockPos, Vec3};
 use soulshale_world::entity::EntityId;
 
 use super::{Cond, G, Goal as FamGoal, MeleeKind, SpawnContext, common, fam, guard, st, st_mut};
-use crate::level::Level;
 use crate::mob::common::{CommonGoal, TargetFilter};
 use crate::mob::fam::SpawnReason;
 use crate::mob::goals::{TargetState, flag, reduced};
 use crate::mob::kinds::Kind;
 use crate::mob::{MobData, Tick};
+use crate::state::Level;
 
-/// The polar bear goals.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// `PanicGoal` (any cause for cubs, environmental for adults).
-    Panic { pos: Vec3 },
-    /// `PolarBearAttackPlayersGoal`: adults near cubs attack players within half the range.
-    AttackPlayers {
-        state: TargetState,
-        found: Option<EntityId>,
-    },
-}
+pub use crate::state::mob::fam::companion::polar_bear::Goal;
 
 pub fn flags(g: &Goal) -> u8 {
     match g {
@@ -169,7 +159,7 @@ fn alert_adults(t: &mut Tick<'_, '_>, by: EntityId) {
                 id,
                 None,
                 Some(by),
-                soulshale_abi::events::target_reason::RETALIATE,
+                crate::hooks::codes::target_reason::RETALIATE,
             )
             && let Some(m) = t.ents.mob_mut(id)
         {
@@ -181,7 +171,7 @@ fn alert_adults(t: &mut Tick<'_, '_>, by: EntityId) {
 
 /// The bear's strike ends its standing.
 pub fn do_hurt_target(t: &mut Tick<'_, '_>, target: EntityId) -> Option<bool> {
-    let r = crate::mob::combat::base_mob_attack(t, target);
+    let r = crate::mob::combat::base_mob_attack(t.level.game_data(), t, target);
     set_standing(t, false);
     Some(r)
 }
@@ -211,13 +201,11 @@ pub fn can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
                 return false;
             };
             let panics = if baby {
-                t.env
-                    .types
-                    .is(k, crate::survival::damage::tag::PANIC_CAUSES)
+                t.env.types.is(k, crate::state::damage::tag::PANIC_CAUSES)
             } else {
                 t.env
                     .types
-                    .is(k, crate::survival::damage::tag::PANIC_ENVIRONMENTAL_CAUSES)
+                    .is(k, crate::state::damage::tag::PANIC_ENVIRONMENTAL_CAUSES)
             };
             if !panics {
                 return false;

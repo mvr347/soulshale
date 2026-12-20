@@ -6,6 +6,7 @@ use soulshale_base::{BlockPos, Vec3};
 use soulshale_world::entity::EntityId;
 
 use super::{spec, state, state_mut};
+use crate::entity_data::DataWriter;
 use crate::mob::animal::Interaction;
 use crate::mob::brain::behavior::{self as bh, Shape, Spec};
 use crate::mob::brain::memory::MemoryStatus as S;
@@ -16,11 +17,17 @@ use crate::mob::brain::{
 use crate::mob::fam::Interact;
 use crate::mob::path::{MalusTable, PathType};
 use crate::mob::{MobData, Tick, nav, randompos};
-use crate::player::encode::DataWriter;
 
 /// Water, powder snow and damaging blocks are off limits.
 pub const MALUS: &MalusTable = &[
     (PathType::Water, -1.0),
+    (PathType::OnTopOfPowderSnow, -1.0),
+    (PathType::DamageCautious, -1.0),
+];
+
+/// `onPathfindingStart`: a sniffer in water or on fire may path through water.
+pub const MALUS_IN_WATER: &MalusTable = &[
+    (PathType::Water, 0.0),
     (PathType::OnTopOfPowderSnow, -1.0),
     (PathType::DamageCautious, -1.0),
 ];
@@ -34,16 +41,7 @@ pub const SEARCHING: u8 = 4;
 pub const DIGGING: u8 = 5;
 pub const RISING: u8 = 6;
 
-/// The sniffer behaviours.
-#[derive(Clone, Copy, Debug)]
-pub enum Behavior {
-    Digging,
-    FeelingHappy,
-    FinishedDigging,
-    Scenting,
-    Searching,
-    Sniffing,
-}
+pub use crate::state::mob::fam::brainy::sniffer::Behavior;
 
 fn sn(b: Behavior, min: i32, max: i32) -> Spec {
     let mut s = spec(super::Behavior::Sniffer(b));
@@ -149,7 +147,7 @@ fn sniffer_state(m: &MobData) -> u8 {
 pub fn transition_to(t: &mut Tick<'_, '_>, s: u8) {
     match s {
         FEELING_HAPPY => {
-            crate::mob::kinds::play_sound(t, "minecraft:entity.sniffer.happy", 1.0, 1.0)
+            crate::mob::kinds::play_sound(t, "minecraft:entity.sniffer.happy", 1.0, 1.0);
         }
         SCENTING => {
             let pitch = if t.mob_ref().baby { 1.3 } else { 1.0 };
@@ -162,7 +160,7 @@ pub fn transition_to(t: &mut Tick<'_, '_>, s: u8) {
             super::entity_event(t, 63);
         }
         RISING => {
-            crate::mob::kinds::play_sound(t, "minecraft:entity.sniffer.digging_stop", 1.0, 1.0)
+            crate::mob::kinds::play_sound(t, "minecraft:entity.sniffer.digging_stop", 1.0, 1.0);
         }
         _ => {}
     }
@@ -346,17 +344,20 @@ pub fn before_tick(t: &mut Tick<'_, '_>) {
             f64::from(head.z) + 0.5,
         );
         let id = t.id;
-        let event = crate::level::game_event::events().entity_action;
-        crate::survival::game_event(t.env.out, event, centre, Some(id));
+        let event = crate::game_events::events().entity_action;
+        crate::output::game_event(t.env.out, event, centre, Some(id));
     }
     if sniffer_state(t.mob_ref()) == DIGGING
         && state(t.mob_ref()).drop_seed_at_tick == t.mob_ref().tick_count
     {
         let head = head_block(t);
         let items = super::gift_loot(t, "minecraft:gameplay/sniffer_digging");
+        let dropper = Some((t.core().uuid(), t.core().kind()));
         for stack in items {
-            let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
-            t.env.out.push(crate::survival::Effect::DropItem {
+            let (uuid, y_rot, velocity, item_random) =
+                crate::seeds::new_item_entity(&t.level.seeds);
+            t.env.out.push(crate::output::Effect::DropItem {
+                dropper,
                 random: item_random,
                 uuid,
                 pos: Vec3::new(f64::from(head.x), f64::from(head.y), f64::from(head.z)),
@@ -389,9 +390,10 @@ pub fn spawn_child_from_breeding(t: &mut Tick<'_, '_>, partner: EntityId) {
     let r = &mut t.mob().random;
     let pitch = (r.next_float() - r.next_float()) * 0.2 + 0.5;
     crate::mob::kinds::play_sound(t, "minecraft:entity.sniffer.egg_plop", 1.0, pitch);
-    let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
+    let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(&t.level.seeds);
     let pos = t.pos();
-    t.env.out.push(crate::survival::Effect::DropItem {
+    t.env.out.push(crate::output::Effect::DropItem {
+        dropper: None,
         random: item_random,
         uuid,
         pos,
@@ -409,11 +411,16 @@ pub fn can_mate(m: &MobData) -> bool {
 
 /// `mobInteract`: feeding with the eating sound.
 pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
-    let food = crate::mob::animal::is_food(crate::mob::Kind::Sniffer, ix.stack.item);
+    let food = crate::mob::animal::is_food(
+        ix.level.game_data(),
+        crate::mob::Kind::Sniffer,
+        ix.stack.item,
+    );
     let r = crate::mob::animal::animal_interact_pub(ix);
     if r.consumes() && food && ix.ents.store.get(ix.target).is_some() {
         let pitch = 0.8 + ix.env.random.next_float() * 0.4;
         crate::survival::play_entity_sound(
+            &ix.level.seeds,
             ix.env.out,
             ix.ents,
             None,
@@ -432,7 +439,7 @@ pub fn encode(w: &mut DataWriter<'_>, m: &MobData) {
     crate::mob::fam::companion::encode_ageable(w, m);
     w.varint(
         18,
-        crate::player::encode::serializer::SNIFFER_STATE,
+        crate::entity_data::serializer::SNIFFER_STATE,
         i32::from(sniffer_state(m)),
         0,
     );

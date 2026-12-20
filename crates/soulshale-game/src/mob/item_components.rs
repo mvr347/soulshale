@@ -2,18 +2,25 @@
 //! the item's entity components (`applyImplicitComponents` of the entity classes: variants,
 //! sound variants, collars, colours) and then its `entity_data` (`updateCustomEntityTag`).
 
+use crate::actions::{ArmorStand, DecorationActions, Game};
+
 use soulshale_nbt::Tag;
 use soulshale_world::entity::EntityId;
 
-use crate::entities::Entities;
 use crate::item::ItemStack;
 use crate::mob::{Kind, MobData};
+use crate::state::Entities;
 
 /// `appendDefaultStackConfig` after the mob was created and `finalizeSpawn` ran: its
 /// components, then the `entity_data` of the item.
-pub fn apply_spawn_item(ents: &mut Entities, id: EntityId, stack: &ItemStack) {
+pub fn apply_spawn_item(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    id: EntityId,
+    stack: &ItemStack,
+) {
     apply_components(ents, id, stack);
-    crate::decoration::stand::apply_entity_data_component(ents, id, stack);
+    Game::apply_entity_data_component(data, ents, id, stack);
 }
 
 /// `Entity.applyComponentsFromItemStack` of a mob (the custom name is set by the callers):
@@ -22,7 +29,8 @@ pub fn apply_components(ents: &mut Entities, id: EntityId, stack: &ItemStack) {
     // `Entity.applyImplicitComponents`: `custom_data` of any entity.
     if let Some(t) = soulshale_protocol::components_nbt::type_by_name("minecraft:custom_data")
         && let Some(wire) = stack.component(t)
-        && let Some(soulshale_nbt::Tag::Compound(data)) = crate::item_nbt::component_to_nbt(t, wire)
+        && let Some(soulshale_nbt::Tag::Compound(data)) =
+            soulshale_item::item_nbt::component_to_nbt(t, wire)
     {
         ents.set_custom_data(id, Some(data));
     }
@@ -118,7 +126,7 @@ fn set(m: &mut MobData, name: &str, cid: u16, wire: &[u8]) {
     let index = |names: &[&str]| {
         use soulshale_protocol::components::Registries;
         let installed = soulshale_protocol::item::InstalledRegistries
-            .size(&format!("minecraft:{registry}"))
+            .size(&soulshale_data::registry::qualify(&registry))
             .filter(|n| *n > 0);
         match installed {
             Some(n) => usize::try_from(id).ok().filter(|i| *i < n).map(|_| id),
@@ -207,9 +215,9 @@ fn set(m: &mut MobData, name: &str, cid: u16, wire: &[u8]) {
         }
         // `setVillagerData(getVillagerData().withType(variant))`, `setVillagerDataFinalized`.
         "villager/variant" => {
-            let Some(ty) = entry_name(cid, wire).and_then(|n| {
-                soulshale_data::registry::VILLAGER_TYPE.id(&format!("minecraft:{n}"))
-            }) else {
+            let Some(ty) =
+                entry_name(cid, wire).and_then(|n| soulshale_data::registry::VILLAGER_TYPE.id(&n))
+            else {
                 return;
             };
             if m.kind == Kind::ZombieVillager {
@@ -235,14 +243,14 @@ pub fn entity_component(ents: &Entities, id: EntityId, cid: u16) -> Option<Box<[
         return ents
             .mob(id)
             .and_then(|m| m.custom_name.as_deref())
-            .or_else(|| crate::decoration::custom_name(ents, id))
+            .or_else(|| Game::custom_name(ents, id))
             .or_else(|| ents.boat(id).and_then(|b| b.custom_name.as_deref()))
             .or_else(|| ents.minecart(id).and_then(|m| m.custom_name.as_deref()))
             .map(Box::from);
     }
     if soulshale_protocol::components_nbt::type_by_name("minecraft:custom_data") == Some(cid) {
         let data = ents.custom_data(id)?;
-        return crate::item_nbt::component_from_nbt(cid, &Tag::Compound(data.clone()));
+        return soulshale_item::item_nbt::component_from_nbt(cid, &Tag::Compound(data.clone()));
     }
     let m = ents.mob(id)?;
     let name = soulshale_data::registry::DATA_COMPONENT_TYPE.name(cid)?;

@@ -12,21 +12,23 @@
 use soulshale_base::hash::FxHashMap;
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, ChunkPos, Vec3};
-use std::sync::{Arc, OnceLock};
 
+use crate::spawn_data::INSTALLED;
+pub(crate) use crate::spawn_data::biome_at;
+pub use crate::spawn_data::{BiomeSpawns, SpawnEntry};
 use soulshale_chunk::HeightmapKind;
 use soulshale_data::entity::EntityTypeId;
 use soulshale_world::entity::EntityId;
 
 use super::fam::{ExtraMob, GroupData, SpawnReason};
-use super::kinds::{FarmClimate, Kind};
+use super::kinds::Kind;
 
 use super::nearby::{CloseForSpawning, NearbyPlayers, RADIUS, chunk_center_distance_sqr};
 use super::physics;
 use super::{Environment, MobData};
-use crate::level::Level;
 use crate::level::tiles::TilePos;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Level;
 mod distance;
 mod reach;
 
@@ -37,97 +39,7 @@ pub use adding::*;
 pub use natural::*;
 pub use rules::*;
 
-/// `MobCategory` without `MISC`, in Vanilla's order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Category {
-    Monster,
-    Creature,
-    Ambient,
-    Axolotls,
-    UndergroundWaterCreature,
-    WaterCreature,
-    WaterAmbient,
-}
-
-impl Category {
-    pub const ALL: [Category; 7] = [
-        Category::Monster,
-        Category::Creature,
-        Category::Ambient,
-        Category::Axolotls,
-        Category::UndergroundWaterCreature,
-        Category::WaterCreature,
-        Category::WaterAmbient,
-    ];
-
-    /// The category of an entity type, `None` for `misc`.
-    pub fn of(t: EntityTypeId) -> Option<Category> {
-        Category::by_name(t.info().category)
-    }
-
-    /// The category by its name in data packs (`monster`, `creature`, …).
-    pub fn by_name(name: &str) -> Option<Category> {
-        Some(match name {
-            "monster" => Category::Monster,
-            "creature" => Category::Creature,
-            "ambient" => Category::Ambient,
-            "axolotls" => Category::Axolotls,
-            "underground_water_creature" => Category::UndergroundWaterCreature,
-            "water_creature" => Category::WaterCreature,
-            "water_ambient" => Category::WaterAmbient,
-            _ => return None,
-        })
-    }
-
-    /// The name in data packs, as [`Category::by_name`] takes it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Category::Monster => "monster",
-            Category::Creature => "creature",
-            Category::Ambient => "ambient",
-            Category::Axolotls => "axolotls",
-            Category::UndergroundWaterCreature => "underground_water_creature",
-            Category::WaterCreature => "water_creature",
-            Category::WaterAmbient => "water_ambient",
-        }
-    }
-
-    /// The position in [`Category::ALL`].
-    pub fn index(self) -> usize {
-        self as usize
-    }
-
-    /// `getMaxInstancesPerChunk`.
-    pub fn max_per_chunk(self) -> i32 {
-        match self {
-            Category::Monster => 70,
-            Category::Creature => 10,
-            Category::Ambient => 15,
-            Category::Axolotls | Category::UndergroundWaterCreature | Category::WaterCreature => 5,
-            Category::WaterAmbient => 20,
-        }
-    }
-
-    /// `isFriendly`.
-    pub fn is_friendly(self) -> bool {
-        self != Category::Monster
-    }
-
-    /// `isPersistent`.
-    pub fn is_persistent(self) -> bool {
-        self == Category::Creature
-    }
-
-    /// `getDespawnDistance`.
-    pub fn despawn_distance(self) -> i32 {
-        if self == Category::WaterAmbient {
-            64
-        } else {
-            128
-        }
-    }
-}
-
+pub use crate::spawn_data::Category;
 /// Deviations from Vanilla's spawn numbers (`performance.spawning`). The default is Vanilla.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpawnLimits {
@@ -161,95 +73,9 @@ impl SpawnLimits {
     }
 }
 
-/// One `SpawnerData` of a biome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpawnEntry {
-    pub type_id: EntityTypeId,
-    pub weight: i32,
-    pub min: i32,
-    pub max: i32,
-    /// `count` is a `ConstantInt` (a plain number): sampling it draws nothing.
-    pub constant: bool,
-}
+pub use crate::spawn_data::SpawnTable;
 
-impl SpawnEntry {
-    /// `count().sample(random)`.
-    pub fn sample_count(&self, random: &mut impl RandomSource) -> i32 {
-        if self.constant {
-            self.min
-        } else {
-            random.next_int_between_inclusive(self.min, self.max)
-        }
-    }
-}
-
-/// The spawn settings of one biome.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct BiomeSpawns {
-    /// The biome id (`minecraft:plains`).
-    pub name: Box<str>,
-    /// The biome tags that contain the biome (`minecraft:is_forest`), sorted.
-    pub tags: Vec<Box<str>>,
-    pub by_category: [Vec<SpawnEntry>; 7],
-    /// `spawn_costs` (`MobSpawnCost`): charge and energy budget by entity type.
-    pub spawn_costs: Vec<(EntityTypeId, f64, f64)>,
-    /// `creature_world_gen_spawn_probability`.
-    pub creature_probability: f32,
-    pub climate: FarmClimate,
-    /// The base temperature of the biome.
-    pub temperature: f32,
-    /// `minecraft:gameplay/can_pillager_patrol_spawn`.
-    pub patrol_spawn: bool,
-    /// `minecraft:gameplay/snow_golem_melts` where the biome sets it (else the dimension's).
-    pub snow_golem_melts: Option<bool>,
-    /// `minecraft:gameplay/increased_fire_burnout` where the biome sets it.
-    pub increased_fire_burnout: Option<bool>,
-    /// `minecraft:gameplay/piglins_zombify` where the biome sets it (else the dimension's).
-    pub piglins_zombify: Option<bool>,
-}
-
-impl BiomeSpawns {
-    /// `biome.is(tag)`, with or without the `minecraft:` namespace.
-    pub fn is(&self, tag: &str) -> bool {
-        let tag = tag.strip_prefix('#').unwrap_or(tag);
-        if tag.contains(':') {
-            self.tags.binary_search_by(|t| (**t).cmp(tag)).is_ok()
-        } else {
-            let full = format!("minecraft:{tag}");
-            self.tags.binary_search_by(|t| (**t).cmp(&*full)).is_ok()
-        }
-    }
-
-    /// The spawn cost of an entity type (`getMobSpawnCost`).
-    pub fn spawn_cost(&self, t: EntityTypeId) -> Option<(f64, f64)> {
-        self.spawn_costs
-            .iter()
-            .find(|c| c.0 == t)
-            .map(|&(_, charge, budget)| (charge, budget))
-    }
-}
-
-/// The spawn settings of every biome, by protocol id, and the structures' spawn overrides.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SpawnTable {
-    pub biomes: Vec<BiomeSpawns>,
-    /// `Structure.spawnOverrides` by structure id and category.
-    pub structures: FxHashMap<Box<str>, [Option<StructureOverride>; 7]>,
-    /// Per category whether any structure overrides its spawns, and whether any of those
-    /// overrides lists mobs; worked out on first use (a table is not changed once spawning
-    /// uses it).
-    overridden: std::sync::OnceLock<[(bool, bool); 7]>,
-    /// Per category how far its attempts walk ([`SpawnTable::walk`]).
-    walk: std::sync::OnceLock<[i32; 7]>,
-}
-
-/// `StructureSpawnOverride`: the spawns inside a structure (its pieces or its whole box).
-#[derive(Clone, Debug, PartialEq)]
-pub struct StructureOverride {
-    /// `bounding_box: piece` (else `full`).
-    pub piece: bool,
-    pub spawns: Vec<SpawnEntry>,
-}
+pub use crate::spawn_data::StructureOverride;
 
 impl SpawnTable {
     /// A table of the biomes' spawn settings and the structures' spawn overrides.
@@ -262,7 +88,25 @@ impl SpawnTable {
             structures,
             overridden: std::sync::OnceLock::new(),
             walk: std::sync::OnceLock::new(),
+            costed: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Whether any biome gives `t` a spawn cost: else no biome needs to be looked up for it.
+    fn costs_anywhere(&self, t: EntityTypeId) -> bool {
+        self.costed
+            .get_or_init(|| {
+                let mut types: Vec<EntityTypeId> = self
+                    .biomes
+                    .iter()
+                    .flat_map(|b| b.spawn_costs.iter().map(|c| c.0))
+                    .collect();
+                types.sort_unstable();
+                types.dedup();
+                types
+            })
+            .binary_search(&t)
+            .is_ok()
     }
 
     /// How far the attempts of `category` walk ([`reach::walk_of`]), over the biomes' lists,
@@ -312,25 +156,11 @@ impl SpawnTable {
     fn override_spawns(&self, category: Category) -> bool {
         self.overrides(category).1
     }
-
-    /// The spawn settings of a biome by protocol id.
-    pub fn biome(&self, id: u16) -> Option<&BiomeSpawns> {
-        self.biomes.get(usize::from(id))
-    }
 }
-
-/// The spawn table of the loaded data packs for code without a world's table at hand (spawn
-/// rules that check the biome); data packs are frozen for the process.
-pub(crate) static INSTALLED: OnceLock<Arc<SpawnTable>> = OnceLock::new();
 
 /// Installs the process' spawn table (later calls are ignored).
 pub fn install_table(table: std::sync::Arc<SpawnTable>) {
     let _ = INSTALLED.set(table);
-}
-
-/// The spawn settings of the biome at `pos`, `None` without data packs.
-pub fn biome_at(level: &Level, pos: BlockPos) -> Option<&'static BiomeSpawns> {
-    INSTALLED.get()?.biome(level.biome(pos))
 }
 
 /// `WeightedList.getRandom`.
@@ -362,7 +192,7 @@ pub struct SpawnInput<'a> {
     pub limits: SpawnLimits,
     /// The `spawn_mobs` rule and the clock for lightning (`tickThunder` runs in every spawning
     /// chunk, whether mobs spawn or not).
-    pub thunder: crate::lightning::StrikeInput,
+    pub thunder: crate::state::lightning::StrikeInput,
     /// The categories whose natural spawn round is this tick, by [`Category::index`]
     /// ([`due_categories`]). None: only the shuffled chunks and their thunder.
     pub due: [bool; 7],
@@ -730,7 +560,7 @@ impl Round for WorldRound<'_> {
 
     #[inline]
     fn entity_seed(&mut self) -> i64 {
-        crate::mob::new_entity_seed()
+        self.level.seeds.entity_seed()
     }
 
     #[inline]
@@ -854,13 +684,17 @@ impl Round for TileRound<'_> {
     }
 }
 
-/// The spawn cost of a type at a position (`getRoughBiome(pos).getMobSpawnCost(type)`).
+/// The spawn cost of a type at a position (`getRoughBiome(pos).getMobSpawnCost(type)`); the
+/// biome is only read for types that some biome gives a cost.
 fn spawn_cost(
     level: &Level,
     table: &SpawnTable,
     t: EntityTypeId,
     pos: BlockPos,
 ) -> Option<(f64, f64)> {
+    if !table.costs_anywhere(t) {
+        return None;
+    }
     table
         .biome(rough_biome(level, pos))
         .and_then(|b| b.spawn_cost(t))
@@ -965,7 +799,7 @@ pub fn spawn_for_chunk_generation(
                         let kind = Kind::of(entry.type_id);
                         let y_rot = random.next_float() * 360.0;
                         if let Some(kind) = kind {
-                            let seed = crate::mob::new_entity_seed();
+                            let seed = crate::seeds::new_entity_seed(&level.seeds);
                             let mut mob = MobData::new(kind, seed);
                             if mob_check_spawn_rules(level, env, &mob, block)
                                 && check_spawn_obstruction(level, env, &mob, at)
@@ -1013,47 +847,40 @@ pub fn spawn_for_chunk_generation(
     }
 }
 
-/// Spawns a mob by command (`/summon`): loaded facing south (`Rotation` defaults to zero),
-/// then `finalizeSpawn` with `COMMAND` when `finalize` (`/summon` without NBT). `reason` is the
-/// plugins' `soulshale_abi::events::spawn_reason` (`COMMAND`, or `PLUGIN` for `entity_spawn`); a
-/// plugin may cancel the spawn (the returned mob is then gone).
-pub fn summon(
-    level: &mut Level,
-    table: Option<&SpawnTable>,
-    kind: Kind,
-    pos: Vec3,
-    difficulty: Difficulty,
-    reason: u32,
-    finalize_spawn: bool,
-) -> EntityId {
-    summon_seeded(
-        level,
-        table,
-        kind,
-        pos,
-        difficulty,
-        reason,
-        finalize_spawn,
-        None,
-    )
+/// A finalized mob and its riders before insertion into a level.
+#[derive(Debug)]
+pub struct PreparedMob {
+    pub data: MobData,
+    extra: Vec<ExtraMob>,
 }
 
-/// [`summon`] of a mob whose constructor already took its seed from the entity seed stream
-/// (`seed`), else it takes the next one.
-#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
-pub fn summon_seeded(
+impl PreparedMob {
+    /// Insert once, applying the caller's data before the event and pairing.
+    pub fn spawn(
+        self,
+        level: &mut Level,
+        pos: Vec3,
+        reason: u32,
+        loaded: impl FnOnce(&mut Level, EntityId),
+    ) -> EntityId {
+        add_mob_with_code(level, self.data, pos, 0.0, self.extra, reason, loaded)
+    }
+}
+
+/// Construct a mob whose constructor already took its seed from the entity seed stream
+/// (`seed`), else take the next one.
+pub fn prepare_mob(
     level: &mut Level,
     table: Option<&SpawnTable>,
     kind: Kind,
     pos: Vec3,
     difficulty: Difficulty,
-    reason: u32,
     finalize_spawn: bool,
     seed: Option<i64>,
-) -> EntityId {
-    let seed = seed.unwrap_or_else(crate::mob::new_entity_seed);
+) -> PreparedMob {
+    let seed = seed.unwrap_or_else(|| level.seeds.entity_seed());
     if kind == Kind::EnderDragon {
-        crate::mob::boss::dragon::part_seeds();
+        crate::mob::boss::dragon::part_seeds(&level.seeds);
     }
     let mut mob = MobData::new(kind, seed);
     let block = BlockPos::containing(pos.x, pos.y, pos.z);
@@ -1077,7 +904,7 @@ pub fn summon_seeded(
     };
     // `EntityType.loadEntityRecursive` of `{id}` reads no `Rotation`: yaw, head and body 0;
     // `snapTo` keeps it (no draw from the level random).
-    add_mob_with_code(level, mob, pos, 0.0, extra, reason)
+    PreparedMob { data: mob, extra }
 }
 
 /// `CatSpawner`'s state.
@@ -1198,7 +1025,7 @@ fn spawn_cat(
     pos: BlockPos,
     in_hut: bool,
 ) {
-    let seed = crate::mob::new_entity_seed();
+    let seed = crate::seeds::new_entity_seed(&level.seeds);
     let mut cat = MobData::new(Kind::Cat, seed);
     let extra = with_level_random(level, |level, random| {
         finalize(
@@ -1216,22 +1043,20 @@ fn spawn_cat(
     if in_hut {
         cat.persistent = true;
     }
-    // `snapTo(BlockPos)`: the bottom centre.
+    // `snapTo(BlockPos, 0, 0)`: the bottom centre, yaw 0; the head keeps the constructor's yaw.
     let at = Vec3::new(
         f64::from(pos.x) + 0.5,
         f64::from(pos.y),
         f64::from(pos.z) + 0.5,
     );
-    add_mob_with(level, cat, at, 0.0, extra, SpawnReason::Event);
+    let look = (0.0, (crate::mob::constructor_y_rot(seed), 0.0));
+    add_mob_looking(level, cat, at, look, extra, SpawnReason::Event);
 }
 
-/// Counts the mobs per kind (for `/soulshale` style statistics and tests).
-pub fn count_by_kind(level: &Level) -> FxHashMap<Kind, usize> {
-    let mut out = FxHashMap::default();
-    for (_, m) in level.entities.all_mobs() {
-        *out.entry(m.kind).or_insert(0) += 1;
-    }
-    out
+/// Retire the loaded packs after the server and its workers have stopped.
+#[cfg(feature = "embedding")]
+pub fn retire() {
+    INSTALLED.clear();
 }
 
 #[cfg(test)]

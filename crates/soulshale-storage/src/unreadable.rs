@@ -1,5 +1,4 @@
-//! Keeps records that cannot be decoded (#142). The world generates such a chunk again and
-//! later saves it over the old record, so the original bytes are copied aside first:
+//! Keeps records that cannot be decoded (#142). The chunk stays unloaded. Keep the original bytes for diagnosis:
 //! `<dimension>/unreadable/<stream>.<x>.<z>.<content hash>.bin`, exactly as stored (Anvil: the
 //! compression byte and the compressed NBT; own format: the zstd frame). Records the region
 //! file itself cannot read (a bad length, a failed checksum) are kept the same way by the file,
@@ -11,18 +10,16 @@ use std::sync::Arc;
 
 use soulshale_base::ChunkPos;
 use soulshale_chunk::ProtoChunk;
-use soulshale_chunk::store::{ChunkCodec, RecordMeta};
+use soulshale_chunk::store::{ChunkCodec, Decoded, RecordMeta, TooOldRecord};
 
 use crate::files;
 
 /// Copies the bytes of a record that the region file in `folder` (`<dimension>/region`,
-/// `entities` or `poi`) cannot read into `<dimension>/unreadable/`, before the chunk is
-/// generated again and saved over it.
+/// `entities` or `poi`) cannot read into `<dimension>/unreadable/`, for diagnosis.
 pub fn keep_raw(folder: &Path, pos: ChunkPos, bytes: &[u8]) {
     let stream = match folder.file_name().and_then(|n| n.to_str()) {
-        Some("region") => "chunk",
+        Some("region") | None => "chunk",
         Some(name) => name,
-        None => "chunk",
     };
     let dir = folder.parent().unwrap_or(folder).join("unreadable");
     write_kept(&dir, stream, pos, bytes, "raw");
@@ -59,13 +56,23 @@ fn write_kept(dir: &Path, stream: &str, pos: ChunkPos, bytes: &[u8], extension: 
 #[derive(Debug)]
 pub struct KeepUnreadable<C> {
     inner: C,
+    blocked: Option<Arc<crate::service::Blocked>>,
     dir: PathBuf,
 }
 
 impl<C: ChunkCodec> KeepUnreadable<C> {
     /// `inner` with unreadable records kept in `dir` (created when needed).
     pub fn new(inner: C, dir: PathBuf) -> Self {
-        KeepUnreadable { inner, dir }
+        KeepUnreadable {
+            inner,
+            dir,
+            blocked: None,
+        }
+    }
+
+    pub(crate) fn guard(mut self, blocked: Arc<crate::service::Blocked>) -> Self {
+        self.blocked = Some(blocked);
+        self
     }
 
     /// Runs `decode`; a panic in it is an error too, so its record is kept as well.
@@ -83,7 +90,15 @@ impl<C: ChunkCodec> KeepUnreadable<C> {
                     format!("chunk {pos:?}: the {stream} record cannot be decoded"),
                 ))
             });
-        if result.is_err() {
+        if let Err(e) = &result
+            && let Some(blocked) = &self.blocked
+        {
+            blocked.chunk(pos, e);
+        }
+        // A record too old to upgrade stays where it is: its chunk is never saved over it.
+        if let Err(e) = &result
+            && TooOldRecord::of(e).is_none()
+        {
             write_kept(&self.dir, stream, pos, bytes, "bin");
         }
         result
@@ -91,7 +106,12 @@ impl<C: ChunkCodec> KeepUnreadable<C> {
 }
 
 impl<C: ChunkCodec> ChunkCodec for KeepUnreadable<C> {
-    fn decode(&self, pos: ChunkPos, meta: &RecordMeta, bytes: &[u8]) -> io::Result<ProtoChunk> {
+    fn decode(
+        &self,
+        pos: ChunkPos,
+        meta: &RecordMeta,
+        bytes: &[u8],
+    ) -> io::Result<Decoded<ProtoChunk>> {
         self.keep("chunk", pos, bytes, || self.inner.decode(pos, meta, bytes))
     }
 
@@ -104,7 +124,7 @@ impl<C: ChunkCodec> ChunkCodec for KeepUnreadable<C> {
         pos: ChunkPos,
         meta: &RecordMeta,
         bytes: &[u8],
-    ) -> io::Result<Vec<Arc<[u8]>>> {
+    ) -> io::Result<Decoded<Vec<Arc<[u8]>>>> {
         self.keep("entities", pos, bytes, || {
             self.inner.decode_entities(pos, meta, bytes)
         })
@@ -119,7 +139,7 @@ impl<C: ChunkCodec> ChunkCodec for KeepUnreadable<C> {
         pos: ChunkPos,
         meta: &RecordMeta,
         bytes: &[u8],
-    ) -> io::Result<Option<Arc<[u8]>>> {
+    ) -> io::Result<Decoded<Option<Arc<[u8]>>>> {
         self.keep("poi", pos, bytes, || {
             self.inner.decode_poi(pos, meta, bytes)
         })
@@ -146,14 +166,14 @@ mod tests {
         let chunks = golden();
         let anvil = codec(&chunks);
         let dir = std::env::temp_dir().join(format!("soulshale-unreadable-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = soulshale_platform::fs::remove_dir_all(&dir);
         let keeping = KeepUnreadable::new(OwnCodec::new(anvil.info(), DEFAULT_LEVEL), dir.clone());
         let pos = ChunkPos::new(-8, -15);
         let bytes = b"not a zstd frame";
         assert!(keeping.decode(pos, &RecordMeta::default(), bytes).is_err());
         // Read again (the chunk loads again): no second copy.
         assert!(keeping.decode(pos, &RecordMeta::default(), bytes).is_err());
-        let kept: Vec<_> = std::fs::read_dir(&dir)
+        let kept: Vec<_> = soulshale_platform::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().path())
             .collect();
@@ -163,7 +183,7 @@ mod tests {
             name.starts_with("chunk.-8.-15.") && name.ends_with(".bin"),
             "{name}"
         );
-        assert_eq!(std::fs::read(&kept[0]).unwrap(), bytes);
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(soulshale_platform::fs::read(&kept[0]).unwrap(), bytes);
+        soulshale_platform::fs::remove_dir_all(dir).unwrap();
     }
 }

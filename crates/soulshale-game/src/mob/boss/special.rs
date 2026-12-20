@@ -8,20 +8,12 @@ use soulshale_nbt::Compound;
 use soulshale_world::entity::EntityId;
 
 use super::{dragon, wither};
-use crate::entities::Entities;
-use crate::level::Level;
 use crate::mob::MobContext;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 
-/// The kind data of a special entity.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SpecialData {
-    WitherSkull(Box<wither::Skull>),
-    EndCrystal(Box<dragon::Crystal>),
-    DragonFireball(Box<dragon::Fireball>),
-    ThrownPotion(Box<crate::effect::thrown::ThrownPotion>),
-    OminousItemSpawner(Box<crate::block::trial_spawner::OminousItemSpawner>),
-}
+pub use crate::state::mob::boss::special::SpecialData;
 
 /// Whether entities of `kind` carry [`SpecialData`].
 pub fn is_special_kind(kind: EntityTypeId) -> bool {
@@ -32,27 +24,13 @@ pub fn is_special_kind(kind: EntityTypeId) -> bool {
         || kind == ids::OMINOUS_ITEM_SPAWNER
 }
 
-/// What one special entity tick works on (like [`crate::mob::Tick`]).
-pub struct SpecialTick<'a, 'e> {
-    pub level: &'a Level,
-    pub ents: &'a mut Entities,
-    pub env: &'a mut Env<'e>,
-    pub cx: &'a mut MobContext,
-    pub id: EntityId,
-}
+pub use crate::state::context::SpecialTick;
 
 impl std::fmt::Debug for SpecialTick<'_, '_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpecialTick")
             .field("id", &self.id)
             .finish_non_exhaustive()
-    }
-}
-
-impl SpecialTick<'_, '_> {
-    /// The ticking entity's data.
-    pub fn data(&mut self) -> Option<&mut SpecialData> {
-        self.ents.special_mut(self.id)
     }
 }
 
@@ -98,7 +76,7 @@ pub fn spawn_owner(data: &SpecialData) -> Option<EntityId> {
 pub fn entity_data(out: &mut Vec<u8>, data: &SpecialData, all: bool) {
     match data {
         SpecialData::EndCrystal(_) | SpecialData::DragonFireball(_) => {
-            dragon::crystal::entity_data(out, data, all)
+            dragon::crystal::entity_data(out, data, all);
         }
         SpecialData::WitherSkull(s) => wither::skull_entity_data(out, s, all),
         SpecialData::ThrownPotion(p) => crate::effect::thrown::entity_data(out, p, all),
@@ -114,7 +92,7 @@ pub fn hurt(
     env: &mut Env<'_>,
     cx: &mut MobContext,
     id: EntityId,
-    source: &crate::survival::damage::DamageSource,
+    source: &crate::state::damage::DamageSource,
     amount: f32,
 ) -> bool {
     match ents.special(id) {
@@ -161,4 +139,41 @@ pub fn load(kind: EntityTypeId, tag: &Compound) -> Option<SpecialData> {
     } else {
         dragon::crystal::load(kind, tag)
     }
+}
+
+/// `readAdditionalSaveData` into the live data of a special entity of `kind` (`/data merge`,
+/// plugins): what [`save`] writes, as [`load`] reads it. The tick count, the crystal's
+/// animation and removal, and the owner while its UUID stays, remain.
+pub fn apply(data: &mut SpecialData, kind: EntityTypeId, tag: &Compound) {
+    let Some(mut new) = load(kind, tag) else {
+        return;
+    };
+    let keep =
+        |owner: &mut Option<EntityId>, uuid: Option<u128>, old: Option<EntityId>, old_uuid| {
+            if uuid == old_uuid {
+                *owner = old;
+            }
+        };
+    match (&mut new, &*data) {
+        (SpecialData::WitherSkull(n), SpecialData::WitherSkull(o)) => {
+            keep(&mut n.owner, n.owner_uuid, o.owner, o.owner_uuid);
+            n.tick_count = o.tick_count;
+        }
+        (SpecialData::EndCrystal(n), SpecialData::EndCrystal(o)) => {
+            (n.time, n.removed) = (o.time, o.removed);
+        }
+        (SpecialData::DragonFireball(n), SpecialData::DragonFireball(o)) => {
+            keep(&mut n.owner, n.owner_uuid, o.owner, o.owner_uuid);
+            n.tick_count = o.tick_count;
+        }
+        (SpecialData::ThrownPotion(n), SpecialData::ThrownPotion(o)) => {
+            keep(&mut n.owner, n.owner_uuid, o.owner, o.owner_uuid);
+            n.tick_count = o.tick_count;
+        }
+        (SpecialData::OminousItemSpawner(n), SpecialData::OminousItemSpawner(o)) => {
+            n.tick_count = o.tick_count;
+        }
+        _ => return,
+    }
+    *data = new;
 }

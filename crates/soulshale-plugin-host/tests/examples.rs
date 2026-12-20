@@ -1,4 +1,4 @@
-//! Builds the 2.0 example plugins (`examples/*`), the C example (when a C compiler is there)
+//! Builds the example plugins (`examples/*`), the C example (when a C compiler is there)
 //! and the conformance plugin as real libraries and loads them all into one host: every
 //! example registers its handlers, commands, permissions, providers and services through the
 //! C ABI, its commands reach the Brigadier tree, and `enable` runs. The conformance plugin
@@ -14,8 +14,27 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use soulshale_command::Dispatcher;
-use soulshale_plugin_host::{NoWorlds, PluginHost, Settings, loader};
+#[path = "examples/trim.rs"]
+mod trim;
+
+use soulshale_plugin_host::{
+    NoWorlds, PacketInterest, PacketProtocol, PluginHost, Protocol, Settings, loader,
+};
+
+/// A protocol with a few play packets, for the packet listeners of the examples.
+struct TestProtocol;
+
+impl PacketProtocol for TestProtocol {
+    fn version(&self) -> i32 {
+        0
+    }
+
+    fn names(&self, _state: u32, _direction: u32) -> &'static [&'static str] {
+        &["minecraft:ping", "minecraft:pong", "minecraft:chat"]
+    }
+
+    fn interest(&self, _wanted: &[PacketInterest]) {}
+}
 
 /// The Rust examples: (folder, package, library).
 const EXAMPLES: [&str; 10] = [
@@ -94,7 +113,7 @@ fn build_c(out: &Path) -> Option<PathBuf> {
     let status = Command::new("cc")
         .args(["-shared", "-fPIC", "-O1", "-I"])
         .arg(root().join("crates/soulshale-abi/include"))
-        .arg(format!("-DSS_TARGET=\"{}\"", loader::TARGET))
+        .arg(format!("-DSOUL_TARGET=\"{}\"", loader::TARGET))
         .arg("-o")
         .arg(&library)
         .arg(folder.join("hello.c"))
@@ -103,15 +122,30 @@ fn build_c(out: &Path) -> Option<PathBuf> {
     status.success().then_some(library)
 }
 
+/// A bundled plugin lets an empty server sleep (`performance.sleep`): it declares `sleep-safe`
+/// and holds nothing awake while it idles.
+fn assert_sleep_safe(host: &PluginHost) {
+    assert_eq!(
+        host.plugins_keeping_awake(),
+        Vec::<String>::new(),
+        "the plugin is sleep-safe"
+    );
+    assert!(
+        !host.holds_awake(),
+        "the idle plugin holds the server awake"
+    );
+}
+
 #[test]
-fn examples_and_conformance_load_through_abi_2() {
+fn examples_and_conformance_load_through_the_abi() {
     let mut packages: Vec<String> = EXAMPLES
         .iter()
         .map(|e| format!("soulshale-example-{e}"))
         .collect();
     packages.push("soulshale-conformance".to_owned());
     build(&packages);
-    let dir = std::env::temp_dir().join(format!("soulshale-v2-examples-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("soulshale-plugin-examples-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let plugins = dir.join("plugins");
     let mut ids = Vec::new();
@@ -149,6 +183,8 @@ fn examples_and_conformance_load_through_abi_2() {
             skip: Vec::new(),
             data_version: 1,
             server_jar: None,
+            packet_protocol: Some(Protocol(std::sync::Arc::new(TestProtocol))),
+            ..Settings::default()
         },
     );
     let mut loaded = host.plugins();
@@ -156,8 +192,7 @@ fn examples_and_conformance_load_through_abi_2() {
     ids.sort();
     assert_eq!(loaded, ids, "every plugin loads");
 
-    let mut dispatcher = Dispatcher::<u32>::new();
-    host.register_commands(&mut dispatcher, |n| n);
+    let trees = host.command_trees();
     for command in [
         "hello",
         "warp",
@@ -169,13 +204,20 @@ fn examples_and_conformance_load_through_abi_2() {
         "packetstats",
     ] {
         assert!(
-            dispatcher.find(&[command]).is_some(),
+            trees.iter().any(|t| t.root.name == command),
             "/{command} is in the tree"
         );
     }
     host.enable_all(&mut NoWorlds);
+    // Plugins that do not declare `sleep-safe` keep an empty server awake (`performance.sleep`).
+    assert!(
+        host.plugins_keeping_awake()
+            .iter()
+            .any(|p| p == "conformance"),
+        "the conformance plugin keeps the server awake"
+    );
 
-    // A handler the conformance plugin added in `enable` (events 2.14) gets the event.
+    // A handler the conformance plugin added in `enable` (events 1.14) gets the event.
     host.player_chat(None, 1, "Alex", "hi");
 
     let results = std::fs::read_to_string(&results).expect("the conformance plugin ran");
@@ -185,6 +227,29 @@ fn examples_and_conformance_load_through_abi_2() {
             "{line}: late subscription"
         );
     }
+    // Refused registrations leave their data to the plugin: the host never calls its `drop`.
+    for name in [
+        "events.subscribe",
+        "network.subscribe",
+        "network.subscribe_transactions",
+        "scheduler.schedule",
+        "chunks.request",
+        "ai.add_goal",
+        "ai.add_context_goal",
+        "data.modify_registry",
+        "worldgen.transform",
+    ] {
+        let prefix = format!("refused {name} ");
+        let line = results.lines().find(|l| l.starts_with(&prefix));
+        assert!(
+            line.is_some_and(|l| l != format!("{prefix}0")),
+            "{name}: refused ({line:?})"
+        );
+    }
+    assert!(
+        results.lines().any(|l| l == "refused host-drops 0"),
+        "the host dropped the data of a refused registration"
+    );
     let mut calls = 0;
     for line in results.lines() {
         let mut parts = line.rsplitn(2, ' ');
@@ -199,5 +264,145 @@ fn examples_and_conformance_load_through_abi_2() {
         calls > 2 * 200,
         "both phases call every function ({calls} calls)"
     );
+    let report = std::fs::read_to_string(dir.join("conformance-report.txt"))
+        .expect("the conformance plugin wrote its report");
+    assert!(
+        report.lines().any(|l| l.starts_with("soulshale.players")),
+        "the report lists the interfaces:\n{report}"
+    );
     host.disable_all(&mut NoWorlds);
+}
+
+/// The voice chat plugin (`plugins/soulshale-voice`) loads through the ABI, starts its voice
+/// chat and handles voice plugin messages without a single plugin intervention: servers whose
+/// sessions are recorded for replays run it.
+#[test]
+fn voice_plugin_runs_without_interventions() {
+    build(&["soulshale-voice".to_owned()]);
+    let dir = std::env::temp_dir().join(format!("soulshale-plugin-voice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let plugins = dir.join("plugins");
+    let folder = root().join("plugins/soulshale-voice");
+    let library = target()
+        .join("debug")
+        .join(loader::library_file(&library_name(&folder)));
+    let id = install(&plugins, &folder, &library);
+    // Any free port on the loopback address, not the default one of a real server.
+    std::fs::write(
+        plugins.join(&id).join("config.toml"),
+        "port = 0\nbind-address = \"127.0.0.1\"\n",
+    )
+    .unwrap();
+    let host = PluginHost::load(
+        &plugins,
+        Settings {
+            enabled: true,
+            skip_crashed: false,
+            data_version: 1,
+            ..Settings::default()
+        },
+    );
+    assert_eq!(host.plugins(), [id]);
+    assert!(host.command_trees().iter().any(|t| t.root.name == "voice"));
+    host.enable_all(&mut NoWorlds);
+    assert_sleep_safe(&host);
+    assert!(host.wants_channel("voicechat:request_secret"));
+    host.plugin_message(1, "voicechat:request_secret", &20i32.to_be_bytes());
+    host.plugin_message(1, "voicechat:update_state", &[1]);
+    host.disable_all(&mut NoWorlds);
+    assert_eq!(host.interventions(), 0, "the voice chat intervened");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tab-list numbers plugin (`plugins/soulshale-tablist`) loads through the ABI, starts its
+/// timer and stops it again without a single plugin intervention: the public server records
+/// its sessions for replays while it runs.
+#[test]
+fn tablist_plugin_runs_without_interventions() {
+    build(&["soulshale-tablist".to_owned()]);
+    let dir = std::env::temp_dir().join(format!("soulshale-plugin-tablist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let plugins = dir.join("plugins");
+    let folder = root().join("plugins/soulshale-tablist");
+    let library = target()
+        .join("debug")
+        .join(loader::library_file(&library_name(&folder)));
+    let id = install(&plugins, &folder, &library);
+    let host = PluginHost::load(
+        &plugins,
+        Settings {
+            enabled: true,
+            skip_crashed: false,
+            data_version: 1,
+            ..Settings::default()
+        },
+    );
+    assert_eq!(host.plugins(), [id]);
+    host.enable_all(&mut NoWorlds);
+    assert_sleep_safe(&host);
+    host.disable_all(&mut NoWorlds);
+    assert_eq!(host.interventions(), 0, "the tab-list plugin intervened");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The distant terrain plugin (`plugins/soulshale-distant`) loads through the ABI, starts its
+/// worker, answers a Distant Horizons client's session settings, level key question and
+/// terrain request, and stops again without a single plugin intervention: it only reads
+/// chunks, so servers that record their sessions for replays can run it.
+#[test]
+fn distant_plugin_runs_without_interventions() {
+    build(&["soulshale-distant".to_owned()]);
+    let dir = std::env::temp_dir().join(format!("soulshale-plugin-distant-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let plugins = dir.join("plugins");
+    let folder = root().join("plugins/soulshale-distant");
+    let library = target()
+        .join("debug")
+        .join(loader::library_file(&library_name(&folder)));
+    let id = install(&plugins, &folder, &library);
+    let host = PluginHost::load(
+        &plugins,
+        Settings {
+            enabled: true,
+            skip_crashed: false,
+            data_version: 1,
+            ..Settings::default()
+        },
+    );
+    assert_eq!(host.plugins(), [id]);
+    host.enable_all(&mut NoWorlds);
+    assert_sleep_safe(&host);
+    let channel = "distant_horizons:msg";
+    assert!(host.wants_channel(channel));
+    let message = |id: u16, body: &[u8]| {
+        let mut out = vec![0, 17];
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    };
+    // The client's session settings (39 bytes), its dimension's level key and a section.
+    let mut config = vec![0u8];
+    for v in [4096i32, 0, 0, 0, 20] {
+        config.extend_from_slice(&v.to_be_bytes());
+    }
+    config.push(1);
+    config.extend_from_slice(&256i32.to_be_bytes());
+    config.push(1);
+    for v in [4096i32, 50, 500] {
+        config.extend_from_slice(&v.to_be_bytes());
+    }
+    host.plugin_message(1, channel, &message(4, &config));
+    host.plugin_message(1, channel, &message(3, b"\0\x13minecraft:overworld"));
+    let mut request = 1i32.to_be_bytes().to_vec();
+    request.extend_from_slice(b"\0\x01x");
+    request.extend_from_slice(&6i64.to_be_bytes());
+    request.push(0);
+    host.plugin_message(1, channel, &message(7, &request));
+    host.disable_all(&mut NoWorlds);
+    assert_eq!(
+        host.interventions(),
+        0,
+        "the distant terrain plugin intervened"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

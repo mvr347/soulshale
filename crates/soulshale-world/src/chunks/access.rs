@@ -1,16 +1,18 @@
 //! Block access, block changes, post-processing and light changes.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "section-relative coordinates are below 16"
+)]
 
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
+use soulshale_base::jcast;
 
 impl Chunks {
     /// A full chunk.
     #[inline]
     pub fn chunk(&self, pos: ChunkPos) -> Option<&Arc<ProtoChunk>> {
-        self.holders
-            .get(&pos)
-            .filter(|h| h.is_full())
-            .and_then(|h| h.chunk.as_ref())
+        self.holders.get(&pos).and_then(|h| h.chunk.as_ref())
     }
 
     /// Prefetch hint ahead of a loop over chunks, in stages a few chunks apart: stage 0 starts
@@ -36,8 +38,7 @@ impl Chunks {
     pub fn inhabited_time(&self, pos: ChunkPos) -> Option<i64> {
         let holder = self.holders.get(&pos)?;
         let chunk = holder.chunk.meta()?;
-        (chunk.status == ChunkStatus::Full)
-            .then(|| chunk.inhabited_time.saturating_add(holder.inhabited))
+        Some(chunk.inhabited_time.saturating_add(holder.inhabited))
     }
 
     /// `ChunkAccess.incrementInhabitedTime` of a full chunk. Like Vanilla it does not mark the
@@ -113,14 +114,16 @@ impl Chunks {
         if !holder.accessible {
             return None;
         }
-        let chunk = holder.chunk.as_ref().filter(|_| holder.is_full())?;
+        let chunk = holder.chunk.as_ref()?;
         if holder.level <= FULL_LEVEL {
             self.holders.stamp(holder);
             self.note_read(chunk_pos);
         }
-        chunk
-            .chunk
-            .block((pos.x & 15) as u32, pos.y, (pos.z & 15) as u32)
+        chunk.chunk.block(
+            (pos.x & 15).cast_unsigned(),
+            pos.y,
+            (pos.z & 15).cast_unsigned(),
+        )
     }
 
     /// [`Chunks::accessible_block`] of all 4096 blocks of a section, in section index order
@@ -138,7 +141,7 @@ impl Chunks {
         if !holder.accessible {
             return false;
         }
-        let Some(chunk) = holder.chunk.as_ref().filter(|_| holder.is_full()) else {
+        let Some(chunk) = holder.chunk.as_ref() else {
             return false;
         };
         let index = usize::try_from(section_y - (chunk.chunk.min_y() >> 4))
@@ -186,17 +189,11 @@ impl Chunks {
     pub fn set_block(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
         let chunk_pos = pos.chunk();
         let holder = self.holders.map_mut().get_mut(&chunk_pos)?;
-        if holder.busy {
-            return None;
-        }
         let chunk = holder.chunk.as_mut()?;
-        if chunk.status != ChunkStatus::Full {
-            return None;
-        }
         let old = Arc::make_mut(chunk).chunk.set_block(
-            (pos.x & 15) as u32,
+            (pos.x & 15).cast_unsigned(),
             pos.y,
-            (pos.z & 15) as u32,
+            (pos.z & 15).cast_unsigned(),
             state,
         )?;
         holder.touch(chunk_pos, &mut self.changed);
@@ -221,15 +218,9 @@ impl Chunks {
         let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
             return false;
         };
-        if holder.busy {
-            return false;
-        }
         let Some(chunk) = holder.chunk.as_mut() else {
             return false;
         };
-        if chunk.status != ChunkStatus::Full {
-            return false;
-        }
         let chunk = &mut Arc::make_mut(chunk).chunk;
         let mut any = false;
         for index in 0..4096usize {
@@ -238,13 +229,17 @@ impl Chunks {
             };
             let (x, y, z) = (
                 (index & 15) as u32,
-                (section_y << 4) | (index >> 8) as i32,
+                (section_y << 4) | jcast::len(index >> 8),
                 ((index >> 4) & 15) as u32,
             );
             let Some(old) = chunk.set_block(x, y, z, state) else {
                 continue;
             };
-            let block = BlockPos::new((pos.x << 4) | x as i32, y, (pos.z << 4) | z as i32);
+            let block = BlockPos::new(
+                (pos.x << 4) | x.cast_signed(),
+                y,
+                (pos.z << 4) | z.cast_signed(),
+            );
             self.block_changes.push(block);
             if self.slots.light.changes_light(old, state) {
                 self.relight.entry(pos).or_default().push(block);
@@ -274,31 +269,68 @@ impl Chunks {
         out.append(&mut self.block_changes);
     }
 
-    /// Live chunks whose post-processing marks can be handled now (their 3 × 3 area is full),
-    /// with the marks; the marks are removed from the chunks.
+    /// Live chunks whose post-processing marks can be handled now, with the marks; the marks
+    /// are removed from the chunks. Vanilla runs `LevelChunk.postProcessGeneration` in
+    /// `ChunkMap.prepareTickingChunk`: only once the chunk's level reaches block ticking and
+    /// its 3 × 3 area is full. A full chunk at the border of the loaded area (level 33) keeps
+    /// its marks even if its neighbours are loaded full, and generation's water does not flow
+    /// nor do its leaves schedule ticks before it ticks.
     pub fn take_post_processing(&mut self, out: &mut Vec<(ChunkPos, Vec<BlockPos>)>) {
+        if self.defer_ticking {
+            return;
+        }
         let mut index = 0;
         while index < self.post_process.len() {
-            let pos = self.post_process[index];
-            let ready = (-1..=1).all(|dz| {
-                (-1..=1).all(|dx| {
-                    let c = ChunkPos::new(pos.x + dx, pos.z + dz);
-                    self.is_loaded_full(c) && self.is_accessible(c)
-                })
-            });
-            if !ready {
+            let (pos, hint) = self.post_process[index];
+            match self.holders.get(&pos) {
+                None => {
+                    self.post_process.swap_remove(index);
+                    continue;
+                }
+                Some(h) if h.level > BLOCK_TICKING_LEVEL => {
+                    index += 1;
+                    continue;
+                }
+                Some(_) => {}
+            }
+            let at =
+                |i: u8| ChunkPos::new(pos.x + i32::from(i % 3) - 1, pos.z + i32::from(i / 3) - 1);
+            let not_full = if self.is_loaded_full(at(hint)) {
+                (0..9).find(|&i| i != hint && !self.is_loaded_full(at(i)))
+            } else {
+                Some(hint)
+            };
+            if let Some(i) = not_full {
+                self.post_process[index].1 = i;
                 index += 1;
                 continue;
             }
             self.post_process.swap_remove(index);
-            if let Some(holder) = self.holders.map_mut().get_mut(&pos)
-                && let Some(chunk) = holder.chunk.as_mut()
-            {
-                let marks = std::mem::take(&mut Arc::make_mut(chunk).post_processing);
-                holder.touch(pos, &mut self.changed);
-                out.push((pos, marks));
-            }
+            out.push((pos, self.take_marks(pos)));
         }
+    }
+
+    /// The post-processing marks of one of [`Chunks::ticking_starts`] (none if it has none),
+    /// removed from the chunk.
+    pub fn take_post_processing_of(&mut self, pos: ChunkPos) -> Vec<BlockPos> {
+        let Some(index) = self.post_process.iter().position(|&(p, _)| p == pos) else {
+            return Vec::new();
+        };
+        self.post_process.swap_remove(index);
+        self.take_marks(pos)
+    }
+
+    fn take_marks(&mut self, pos: ChunkPos) -> Vec<BlockPos> {
+        let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
+            return Vec::new();
+        };
+        let Some(chunk) = holder.chunk.as_mut() else {
+            return Vec::new();
+        };
+        let marks = std::mem::take(&mut Arc::make_mut(chunk).post_processing);
+        holder.touch(pos, &mut self.changed);
+        self.ready.changed(pos);
+        marks
     }
 
     /// Changes a full chunk in place (`/fillbiome`'s `fillBiomesFromNoise`): the chunk is saved
@@ -309,15 +341,8 @@ impl Chunks {
         f: impl FnOnce(&mut ProtoChunk) -> R,
     ) -> Option<R> {
         let holder = self.holders.map_mut().get_mut(&pos)?;
-        if holder.busy {
-            return None;
-        }
         let chunk = holder.chunk.as_mut()?;
-        if chunk.status != ChunkStatus::Full {
-            return None;
-        }
         let result = f(Arc::make_mut(chunk));
-        holder.sync_full();
         holder.dirty = true;
         // The packet cache drops chunks with block changes.
         self.block_changes
@@ -347,91 +372,23 @@ impl Chunks {
     /// Recomputes the light around changed chunks now and applies the results that are done:
     /// with an inline executor, all of them (scenario worlds observe settled light).
     pub fn flush_light(&mut self) {
-        // Relights still to apply would hold back new ones of the same centres.
-        self.drain_done();
-        self.start_relights();
-        self.drain_done();
+        self.with_system(|system, world| {
+            // Relights still to apply would hold back new ones of the same centres.
+            world.drain_done(system);
+            system.start_relights(world);
+            world.drain_done(system);
+        });
     }
 
     /// Starts the light recomputation around the chunks changed in a tick, at its end: the
     /// results are applied between ticks ([`Chunks::pump`]) or by the next [`Chunks::tick`],
     /// so the next tick sees the new light. Vanilla's light thread works the same way: the tick
     /// loop starts it while it waits for the next tick (`ServerChunkCache.pollTask`).
+    ///
+    /// Synchronous loads from now on count as in the next tick
+    /// ([`Chunks::set_sync_loads_in_tick`]).
     pub fn end_tick(&mut self) {
-        self.start_relights();
-    }
-
-    /// Starts the light update for the blocks changed since the last one, as one job: at most
-    /// `max_relights` chunks, the rest follows when it is applied. A chunk waits while a job
-    /// writes one of the chunks its light can reach.
-    pub(super) fn start_relights(&mut self) {
-        if !self.relighting.is_empty() || self.relight.is_empty() {
-            return;
-        }
-        let max = self.settings.max_relights.max(1);
-        let mut changes = Vec::new();
-        let mut read: Vec<Arc<ProtoChunk>> = Vec::new();
-        let mut in_read = FxHashSet::default();
-        let pending: Vec<ChunkPos> = self.relight.keys().copied().collect();
-        for center in pending {
-            if changes.len() >= max {
-                break;
-            }
-            if self
-                .holders
-                .get(&center)
-                .and_then(Holder::status)
-                .is_none_or(|status| status < ChunkStatus::InitializeLight)
-            {
-                // Unloaded: its light was saved as it was.
-                self.relight.remove(&center);
-                self.wake(center);
-                continue;
-            }
-            let around = (-1..=1)
-                .flat_map(|dz| (-1..=1).map(move |dx| ChunkPos::new(center.x + dx, center.z + dz)));
-            let around: Vec<(ChunkPos, &Holder)> = around
-                .filter_map(|pos| Some((pos, self.holders.get(&pos)?)))
-                .filter(|(_, holder)| holder.chunk.is_some())
-                .collect();
-            // A job writes the chunks around it or reads their blocks for its light: wait.
-            // Light steps further away only add light their own blocks give (`Done::Lit`).
-            if around.iter().any(|(_, holder)| holder.busy) {
-                continue;
-            }
-            for (pos, holder) in around {
-                if let Some(chunk) = holder.chunk.as_ref()
-                    && in_read.insert(pos)
-                {
-                    read.push(Arc::clone(chunk));
-                }
-            }
-            if let Some(blocks) = self.relight.remove(&center) {
-                changes.push((center, blocks));
-            }
-        }
-        if changes.is_empty() {
-            return;
-        }
-        self.relighting
-            .extend(changes.iter().map(|(center, _)| *center));
-        let light = Arc::clone(&self.slots.light);
-        let tx = self.done_tx.clone();
-        self.slots.executor.spawn(
-            0,
-            Box::new(move || {
-                let mut read = read;
-                let blocks: Vec<BlockPos> = changes
-                    .iter()
-                    .flat_map(|(_, blocks)| blocks.iter().copied())
-                    .collect();
-                let light = light.relight(&blocks, &Neighbours::new(&mut read));
-                tx.send(Done::Relit {
-                    changes,
-                    read,
-                    light,
-                });
-            }),
-        );
+        self.sync_loads_in_tick = true;
+        self.with_system(system::ChunkSystem::start_relights);
     }
 }

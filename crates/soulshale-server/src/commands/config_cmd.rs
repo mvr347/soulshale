@@ -11,9 +11,9 @@
 use soulshale_command::SuggestionsBuilder;
 use soulshale_command::error::CommandError;
 use soulshale_command::{Arg as ErrArg, Parsed};
+use soulshale_command_exec::syntax::{CommandId, SoulshaleOp, suggest};
 use soulshale_config::edit::{self, KeyPath, Source};
 use soulshale_config::{Config, SOULSHALE_FILE, toml};
-use soulshale_game::commands::{CommandId, SoulshaleOp, suggest};
 use soulshale_protocol::text::style;
 use soulshale_protocol::text::{ClickEvent, Component};
 
@@ -41,9 +41,9 @@ pub(super) fn run(
     op: SoulshaleOp,
     parsed: &Parsed<CommandId>,
     source: &CommandSource,
-    global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
 ) -> Result<i32, CommandError> {
-    let handle = global.handle.get().ok_or_else(not_running)?;
+    let handle = frame.handle.get().ok_or_else(not_running)?;
     let arg = |name: &str| parsed.args.string(name).map_or("", String::as_str).trim();
     let task: Task = match op {
         SoulshaleOp::ConfigList => {
@@ -59,7 +59,7 @@ pub(super) fn run(
             let source = source.clone();
             handle.run_global(move |s: &mut Server| {
                 for line in set(s, &path, &value) {
-                    source.send_system(&source.global, line);
+                    source.send_system(&source.global(), line);
                 }
             });
             return Ok(1);
@@ -72,7 +72,7 @@ pub(super) fn run(
             let source = source.clone();
             handle.run_global(move |s: &mut Server| {
                 for line in reset(s, &path) {
-                    source.send_system(&source.global, line);
+                    source.send_system(&source.global(), line);
                 }
             });
             return Ok(1);
@@ -86,7 +86,7 @@ pub(super) fn run(
     let source = source.clone();
     handle.run_global(move |s: &mut Server| {
         for line in task(s) {
-            source.send_system(&source.global, line);
+            source.send_system(&source.global(), line);
         }
     });
     Ok(1)
@@ -96,6 +96,7 @@ pub(super) fn run(
 fn dimensions(server: &Server) -> Vec<String> {
     server
         .global_arc()
+        .world
         .dimensions
         .names()
         .map(str::to_owned)
@@ -117,11 +118,7 @@ fn failure(text: impl Into<String>) -> CommandError {
 
 /// Folders the server writes into and deletes from: like secrets, changed from the console
 /// only (not in game, not over RCON).
-const FOLDER_KEYS: &[&str] = &[
-    "backup.directory",
-    "debug.session-recording-dir",
-    "debug.replay-library",
-];
+const FOLDER_KEYS: &[&str] = &["backup.directory", "debug.session-recording-dir"];
 
 /// Whether a key may only be changed from the console.
 fn console_only_key(path: &KeyPath) -> bool {
@@ -394,11 +391,7 @@ fn normalize(section: &str) -> (String, Option<String>) {
         },
         None => rest.split_once('.').unwrap_or((rest, "")),
     };
-    let dimension = if dimension.contains(':') {
-        dimension.to_owned()
-    } else {
-        format!("minecraft:{dimension}")
-    };
+    let dimension = soulshale_data::registry::qualify(dimension).into_owned();
     let mut canonical = world_section(&dimension);
     let tail = tail.trim_start_matches('.');
     if !tail.is_empty() {
@@ -537,7 +530,7 @@ pub(super) fn edit_file(
         ]
     };
     let file = server.dir().join(SOULSHALE_FILE);
-    let text = std::fs::read_to_string(&file).map_err(|e| fail(e.to_string()))?;
+    let text = soulshale_platform::fs::read_to_string(&file).map_err(|e| fail(e.to_string()))?;
     let Some(edited) = change(&text).map_err(fail)? else {
         return Ok(None);
     };
@@ -645,7 +638,7 @@ fn reset(server: &mut Server, path: &KeyPath) -> Vec<Component> {
 /// Every key to complete: `profile`, every rule and every world rule of the loaded worlds.
 fn completions(global: &Global) -> Vec<String> {
     let mut keys: Vec<String> = top_keys().iter().map(KeyPath::display).collect();
-    for dimension in global.dimensions.names() {
+    for dimension in global.world.dimensions.names() {
         keys.extend(world_keys(dimension).iter().map(KeyPath::display));
     }
     keys
@@ -707,7 +700,7 @@ fn suggest_keys(builder: &mut SuggestionsBuilder<'_>, candidates: &[String]) {
 }
 
 /// The suggestions of the `soulshale.config.*` providers.
-pub(super) fn suggest(provider: &str, global: &Global, builder: &mut SuggestionsBuilder<'_>) {
+pub(crate) fn suggest(provider: &str, global: &Global, builder: &mut SuggestionsBuilder<'_>) {
     let keys = completions(global);
     if provider == suggest::SOULSHALE_CONFIG_SECTION {
         suggest_keys(builder, &sections(&keys));

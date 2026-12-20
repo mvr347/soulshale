@@ -34,6 +34,12 @@
 //!   the players' clients got during the tick (see [`crate::client_view`]). The recorder
 //!   writes the raw packets instead (`"packets":{"<player>":["<id + body hex>", ...]}`);
 //!   parsing normalizes them.
+//! - Classes (scenarios with `"client_classes"`): `"classes":["<player> <packet>:<id + body
+//!   hex>", ...]`, the packets of the scenario's classes in order (see
+//!   [`crate::packet_class`]). The recorder writes them per player (`"classes":{"<player>":
+//!   ["<id + body hex>", ...]}`); parsing turns them into lines.
+//! - Wire (scenarios with `"client_packets": true`): `"wire":{"<player>":["<id + body hex>",
+//!   ...]}`, every packet in order (see [`crate::packet_stream`]).
 //! - Block entities (scenarios with `"block_entities": true`, #244): `"block_entities":
 //!   ["x,y,z <nbt>", ...]`, sorted, the block entities of the region with the canonical text of
 //!   their full saved data ([`canonical_nbt`]).
@@ -46,10 +52,15 @@
 //!   results it reported (`CommandResultCallback`).
 //! - Light (scenarios with `"light": true`): `"light":[count,level,...]` in every frame, run-length
 //!   pairs over the region in y, z, x order; a level is `sky << 4 | block` as a client sees it.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "statistics, timings and test data: counts and durations stay far below 2^52 and the target ranges"
+)]
 
 mod blocks;
 mod parse;
 
+use soulshale_base::jcast;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -106,7 +117,7 @@ impl EntityObs {
     pub fn float_bits(v: &Value) -> Option<f32> {
         v.as_i64()
             .and_then(|b| i32::try_from(b).ok())
-            .map(|b| f32::from_bits(b as u32))
+            .map(|b| f32::from_bits(b.cast_unsigned()))
     }
 
     /// The differences of `actual` from this (expected) observation of the same entity.
@@ -171,7 +182,17 @@ pub struct Frame {
     pub feedback: Vec<String>,
     /// `score ...` and `storage ...` lines, sorted (`"scores"` scenarios).
     pub scores: Vec<String>,
+    /// Every packet the players' clients got during the tick, in order
+    /// (`"client_packets"` scenarios, see [`crate::packet_stream`]); compared by
+    /// [`crate::packet_stream::check`] only, not by [`Trace::diff`] or [`Trace::checksum`].
+    pub wire: Vec<String>,
+    /// The packets of the scenario's classes the players' clients got during the tick, each
+    /// player's in order (`"client_classes"` scenarios, see [`crate::packet_class`]).
+    pub classes: Vec<String>,
 }
+
+/// A recorded wire packet: its bytes, or the digest text of a digested one.
+type WirePacket<'a> = Result<Vec<u8>, &'a str>;
 
 /// A recorded scenario run.
 #[derive(Clone, Debug)]
@@ -185,6 +206,10 @@ pub struct Trace {
     pub blessed_for: Option<String>,
     /// The players' clients of recorded raw packets.
     clients: crate::client_view::ClientViews,
+    /// The players' packet streams (`"wire"`, `"client_packets"` scenarios).
+    wires: crate::packet_stream::Wires,
+    /// The players' class packets (`"classes"`, `"client_classes"` scenarios).
+    classes: crate::packet_class::Streams,
 }
 
 impl Trace {
@@ -200,16 +225,20 @@ impl Trace {
             clients: crate::client_view::ClientViews::with_attributes(true)
                 .with_combat(true)
                 .with_effects(true)
-                .with_waypoints(true),
+                .with_particles(true)
+                .with_waypoints(true)
+                .with_recipes(true),
+            wires: crate::packet_stream::Wires::default(),
+            classes: crate::packet_class::Streams::default(),
         }
     }
 
     /// Size of the region in x, y and z.
     pub fn size(&self) -> [usize; 3] {
         [
-            (self.max.x - self.min.x + 1).max(0) as usize,
-            (self.max.y - self.min.y + 1).max(0) as usize,
-            (self.max.z - self.min.z + 1).max(0) as usize,
+            jcast::index((self.max.x - self.min.x + 1).max(0)),
+            jcast::index((self.max.y - self.min.y + 1).max(0)),
+            jcast::index((self.max.z - self.min.z + 1).max(0)),
         ]
     }
 
@@ -217,9 +246,9 @@ impl Trace {
     pub fn pos_of(&self, i: usize) -> BlockPos {
         let [sx, _, sz] = self.size();
         BlockPos::new(
-            self.min.x + (i % sx) as i32,
-            self.min.y + (i / (sx * sz)) as i32,
-            self.min.z + (i / sx % sz) as i32,
+            self.min.x + jcast::len(i % sx),
+            self.min.y + jcast::len(i / (sx * sz)),
+            self.min.z + jcast::len(i / sx % sz),
         )
     }
 
@@ -242,6 +271,8 @@ impl Trace {
     /// A frame of the trace from its JSON object; `last` holds the blocks of the frame before.
     fn frame_of(&mut self, f: &Value, last: &Blocks) -> Result<Frame, String> {
         let view = self.view_of(f)?;
+        let wire = self.wire_of(f)?;
+        let classes = self.classes_of(f)?;
         let trace = &*self;
         let volume: usize = trace.size().iter().product();
         let tick = f
@@ -310,16 +341,17 @@ impl Trace {
             light,
             level_rng: f.get("level_rng").and_then(Value::as_i64),
             view,
+            wire,
+            classes,
             block_entities: {
                 let mut list = f
                     .get("block_entities")
                     .and_then(Value::as_array)
-                    .map(|a| {
+                    .map_or(Some(Vec::new()), |a| {
                         a.iter()
                             .map(|e| e.as_str().map(str::to_owned))
                             .collect::<Option<Vec<_>>>()
                     })
-                    .unwrap_or(Some(Vec::new()))
                     .ok_or("block entities are strings")?;
                 list.sort_unstable();
                 list
@@ -327,23 +359,21 @@ impl Trace {
             feedback: f
                 .get("feedback")
                 .and_then(Value::as_array)
-                .map(|a| {
+                .map_or(Some(Vec::new()), |a| {
                     a.iter()
-                        .map(|e| e.as_str().map(str::to_owned))
+                        .map(|e| e.as_str().map(|e| canonical_feedback(e.to_owned())))
                         .collect::<Option<Vec<_>>>()
                 })
-                .unwrap_or(Some(Vec::new()))
                 .ok_or("feedback lines are strings")?,
             scores: {
                 let mut list = f
                     .get("scores")
                     .and_then(Value::as_array)
-                    .map(|a| {
+                    .map_or(Some(Vec::new()), |a| {
                         a.iter()
                             .map(|e| e.as_str().map(str::to_owned))
                             .collect::<Option<Vec<_>>>()
                     })
-                    .unwrap_or(Some(Vec::new()))
                     .ok_or("scores are strings")?;
                 list.sort_unstable();
                 list
@@ -384,6 +414,74 @@ impl Trace {
         ))
     }
 
+    /// The class packet lines of a frame: written by [`Trace::to_json`], or the recorder's
+    /// packets per player (see [`crate::packet_class`]).
+    fn classes_of(&mut self, f: &Value) -> Result<Vec<String>, String> {
+        match f.get("classes") {
+            None => Ok(Vec::new()),
+            Some(Value::Array(lines)) => lines
+                .iter()
+                .map(|l| l.as_str().map(str::to_owned))
+                .collect::<Option<_>>()
+                .ok_or_else(|| "class lines are strings".to_owned()),
+            Some(Value::Object(players)) => {
+                let mut raw: Vec<(&str, Vec<Vec<u8>>)> = Vec::new();
+                for (name, packets) in players {
+                    let packets = packets
+                        .as_array()
+                        .ok_or("class packets per player are arrays")?
+                        .iter()
+                        .map(|p| p.as_str().and_then(unhex))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or("class packets are hex strings")?;
+                    raw.push((name, packets));
+                }
+                Ok(self.classes.frame(
+                    raw.iter()
+                        .map(|(n, p)| (*n, p.iter().map(Vec::as_slice).collect())),
+                ))
+            }
+            Some(_) => Err("classes are lines or packets per player".to_owned()),
+        }
+    }
+
+    /// The packet stream lines of a frame's recorded `"wire"` (see [`crate::packet_stream`]).
+    fn wire_of(&mut self, f: &Value) -> Result<Vec<String>, String> {
+        use crate::packet_stream::Recorded;
+        let Some(players) = f.get("wire").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+        // Per player its packets: raw bytes, or the digest text of a digested packet.
+        let mut raw: Vec<(&str, Vec<WirePacket<'_>>)> = Vec::new();
+        for (name, packets) in players {
+            let packets = packets
+                .as_array()
+                .ok_or("wire packets per player are arrays")?
+                .iter()
+                .map(|p| {
+                    let p = p.as_str().ok_or("wire packets are strings")?;
+                    Ok(if p.contains('#') {
+                        Err(p)
+                    } else {
+                        Ok(unhex(p).ok_or("wire packets are hex")?)
+                    })
+                })
+                .collect::<Result<Vec<_>, &str>>()?;
+            raw.push((name, packets));
+        }
+        Ok(self.wires.frame(raw.iter().map(|(n, p)| {
+            (
+                *n,
+                p.iter()
+                    .map(|p| match p {
+                        Ok(b) => Recorded::Raw(b),
+                        Err(d) => Recorded::Digest(d),
+                    })
+                    .collect(),
+            )
+        })))
+    }
+
     /// A streamed trace (`ScenarioRecorder --stream`) from its header line, without frames.
     pub fn stream_header(line: &str) -> Result<Self, String> {
         let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
@@ -422,11 +520,13 @@ impl Trace {
         for list in [&frame.block_ticks, &frame.fluid_ticks] {
             h.add(list.len() as u64);
             for t in list {
-                h.add(u64::from(t.pos.x as u32) << 32 | u64::from(t.pos.z as u32));
-                h.add(u64::from(t.pos.y as u32));
+                h.add(
+                    u64::from(t.pos.x.cast_unsigned()) << 32 | u64::from(t.pos.z.cast_unsigned()),
+                );
+                h.add(u64::from(t.pos.y.cast_unsigned()));
                 h.add(fnv(t.kind.as_bytes()));
-                h.add(t.delay as u64);
-                h.add(i64::from(t.priority) as u64);
+                h.add(t.delay.cast_unsigned());
+                h.add(i64::from(t.priority).cast_unsigned());
             }
         }
         let mut keys: Vec<_> = frame.entities.iter().map(EntityObs::key).collect();
@@ -445,7 +545,7 @@ impl Trace {
             w[..chunk.len()].copy_from_slice(chunk);
             h.add(u64::from_le_bytes(w));
         }
-        h.add(frame.level_rng.map_or(u64::MAX, |r| r as u64));
+        h.add(frame.level_rng.map_or(u64::MAX, i64::cast_unsigned));
         h.add(u64::from(frame.level_rng.is_some()));
         for e in &frame.view {
             h.add(fnv(e.as_bytes()));
@@ -476,10 +576,16 @@ impl Trace {
     pub fn index_of(&self, p: BlockPos) -> Option<usize> {
         let [sx, sy, sz] = self.size();
         let (x, y, z) = (p.x - self.min.x, p.y - self.min.y, p.z - self.min.z);
-        if x < 0 || y < 0 || z < 0 || x as usize >= sx || y as usize >= sy || z as usize >= sz {
+        if x < 0
+            || y < 0
+            || z < 0
+            || jcast::index(x) >= sx
+            || jcast::index(y) >= sy
+            || jcast::index(z) >= sz
+        {
             return None;
         }
-        Some((y as usize * sz + z as usize) * sx + x as usize)
+        Some((jcast::index(y) * sz + jcast::index(z)) * sx + jcast::index(x))
     }
 
     /// The trace in the recorder's format.
@@ -541,8 +647,8 @@ impl Trace {
             write_ticks(&mut s, &f.fluid_ticks);
             s.push_str(",\"entities\":[");
             for (i, e) in f.entities.iter().enumerate() {
-                let p = e.pos.map(|v| v.to_bits() as i64);
-                let m = e.motion.map(|v| v.to_bits() as i64);
+                let p = e.pos.map(|v| v.to_bits().cast_signed());
+                let m = e.motion.map(|v| v.to_bits().cast_signed());
                 let _ = write!(
                     s,
                     "{}[\"{}\",{},{},{},{},{},{}",
@@ -579,6 +685,9 @@ impl Trace {
             }
             if !f.view.is_empty() {
                 let _ = write!(s, ",\"view\":{}", Value::from(f.view.clone()));
+            }
+            if !f.classes.is_empty() {
+                let _ = write!(s, ",\"classes\":{}", Value::from(f.classes.clone()));
             }
             if !f.block_entities.is_empty() {
                 let _ = write!(
@@ -669,6 +778,9 @@ impl Trace {
             if e.view != a.view {
                 view_diff(t, &e.view, &a.view, &mut out);
             }
+            if e.classes != a.classes {
+                classes_diff(t, &e.classes, &a.classes, &mut out);
+            }
             if e.block_entities != a.block_entities {
                 block_entity_diff(t, &e.block_entities, &a.block_entities, &mut out);
             }
@@ -714,6 +826,45 @@ impl Trace {
 }
 
 /// JSON text with the object keys sorted, whatever order the map keeps.
+/// The first class packet of each player that differs in a frame: its packet's name first, so
+/// divergences of one kind share their signature.
+fn classes_diff(t: u32, expected: &[String], actual: &[String], out: &mut Vec<String>) {
+    let player = |l: &String| {
+        l.split_once(' ')
+            .map_or(String::new(), |(p, _)| p.to_owned())
+    };
+    let mut players: Vec<String> = expected.iter().chain(actual).map(player).collect();
+    players.sort_unstable();
+    players.dedup();
+    for p in players {
+        let of = |lines: &[String]| -> Vec<String> {
+            lines.iter().filter(|l| player(l) == p).cloned().collect()
+        };
+        let (e, a) = (of(expected), of(actual));
+        let i = e.iter().zip(&a).take_while(|(x, y)| x == y).count();
+        if i == e.len() && i == a.len() {
+            continue;
+        }
+        let packet = |lines: &[String]| {
+            lines.get(i).map_or_else(
+                || ("nothing".to_owned(), "nothing".to_owned()),
+                |l| {
+                    let line = l.split_once(' ').map_or(l.as_str(), |(_, r)| r);
+                    let name = line.split(':').next().unwrap_or(line).to_owned();
+                    (name, line.chars().take(120).collect())
+                },
+            )
+        };
+        let ((an, al), (en, el)) = (packet(&a), packet(&e));
+        out.push(format!(
+            "tick {t} client packets: {an} to {p} (packet {i} of {} in the tick), expected \
+             {en} (of {}): `{al}`, expected `{el}`",
+            a.len(),
+            e.len()
+        ));
+    }
+}
+
 /// The client view events of a frame that only one side has.
 fn view_diff(t: u32, expected: &[String], actual: &[String], out: &mut Vec<String>) {
     let mut missing: Vec<&String> = expected.iter().collect();
@@ -778,6 +929,56 @@ fn feedback_diff(t: u32, expected: &[String], actual: &[String], out: &mut Vec<S
     }
 }
 
+/// A feedback line with the component patches of its item hovers (`show_item`) in key order,
+/// on both sides: Vanilla writes a patch in the order its components were set and enchantments
+/// in hash order (`ItemEnchantments` is an `Object2IntOpenHashMap` of identity-hashed holders,
+/// another order each run); neither reaches players. Other lines stay as they are.
+pub fn canonical_feedback(line: String) -> String {
+    let Some(json) = line.strip_prefix("msg ") else {
+        return line;
+    };
+    if !json.contains("\"show_item\"") {
+        return line;
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(json) else {
+        return line;
+    };
+    sort_item_components(&mut value);
+    format!("msg {value}")
+}
+
+/// Sorts the keys of every `show_item` hover's `components` in `value`.
+fn sort_item_components(value: &mut Value) {
+    match value {
+        Value::Object(o) => {
+            if o.get("action").and_then(Value::as_str) == Some("show_item")
+                && let Some(c) = o.get_mut("components")
+            {
+                sort_keys(c);
+            }
+            for (_, v) in o.iter_mut() {
+                sort_item_components(v);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(sort_item_components),
+        _ => {}
+    }
+}
+
+/// Sorts the keys of every object in `value`.
+fn sort_keys(value: &mut Value) {
+    match value {
+        Value::Object(o) => {
+            o.sort_keys();
+            for (_, v) in o.iter_mut() {
+                sort_keys(v);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(sort_keys),
+        _ => {}
+    }
+}
+
 fn block_entity_diff(t: u32, expected: &[String], actual: &[String], out: &mut Vec<String>) {
     let split = |e: &String| {
         let (pos, nbt) = e.split_once(' ').unwrap_or((e.as_str(), ""));
@@ -791,7 +992,7 @@ fn block_entity_diff(t: u32, expected: &[String], actual: &[String], out: &mut V
                 "tick {t} block entity {pos}: missing, expected {e}"
             )),
             Some(a) if a != e => {
-                out.push(format!("tick {t} block entity {pos}: {a}, expected {e}"))
+                out.push(format!("tick {t} block entity {pos}: {a}, expected {e}"));
             }
             Some(_) => {}
         }
@@ -884,7 +1085,7 @@ pub fn canonical_nbt(out: &mut String, tag: &soulshale_nbt::Tag) {
         }
         Tag::Float(v) => {
             if v.round_ties_even() == *v && v.abs() < 1.0e6 && v.to_bits() != 0x8000_0000 {
-                let _ = write!(out, "{}.0f", *v as i64);
+                let _ = write!(out, "{}.0f", jcast::f2l(*v));
             } else {
                 let _ = write!(out, "f:{:x}", v.to_bits());
             }
@@ -892,7 +1093,7 @@ pub fn canonical_nbt(out: &mut String, tag: &soulshale_nbt::Tag) {
         Tag::Double(v) => {
             if v.round_ties_even() == *v && v.abs() < 1.0e6 && v.to_bits() != 0x8000_0000_0000_0000
             {
-                let _ = write!(out, "{}.0d", *v as i64);
+                let _ = write!(out, "{}.0d", jcast::d2l(*v));
             } else {
                 let _ = write!(out, "d:{:x}", v.to_bits());
             }
@@ -902,7 +1103,7 @@ pub fn canonical_nbt(out: &mut String, tag: &soulshale_nbt::Tag) {
 }
 
 /// Bytes of a hex string.
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
@@ -1026,7 +1227,7 @@ fn entities(v: Option<&Value>) -> Result<Vec<EntityObs>, String> {
             let bits = |i: usize| {
                 e.get(i)
                     .and_then(Value::as_i64)
-                    .map(|b| f64::from_bits(b as u64))
+                    .map(|b| f64::from_bits(b.cast_unsigned()))
                     .ok_or_else(|| format!("bad entity {e}"))
             };
             Ok(EntityObs {

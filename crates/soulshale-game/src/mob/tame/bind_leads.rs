@@ -13,7 +13,7 @@ pub fn use_lead_on_fence(
     player: EntityId,
     pos: BlockPos,
 ) -> bool {
-    if !is_knot_block(level.block(pos)) {
+    if !is_knot_block(env.data, level.block(pos)) {
         return false;
     }
     bind_player_mobs(ents, Some(level), env, level.network_ids(), player, pos)
@@ -90,7 +90,7 @@ pub fn binds_player_mobs(ents: &Entities, player: EntityId, pos: BlockPos) -> bo
 /// `LeadItem.bindPlayerMobs`: whether any mob got tied (`SUCCESS_SERVER`, else `PASS`).
 pub fn bind_player_mobs(
     ents: &mut Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     env: &mut Env<'_>,
     network_ids: &NetworkIds,
     player: EntityId,
@@ -106,12 +106,12 @@ pub fn bind_player_mobs(
     if mine.is_empty() {
         return false;
     }
-    let uuid = crate::mob::new_entity_uuid();
+    let uuid = crate::seeds::new_entity_uuid(env.seeds);
     let knots = ents.knot_count();
     let knot = knot_at(ents, network_ids, pos, uuid);
     if ents.knot_count() > knots
         && (!crate::gameplay_actions::knot_placed(ents, knot, player, pos)
-            || !ents.spawned(level, knot, soulshale_abi::events::spawn_reason::DEFAULT, 0))
+            || !ents.spawned(level, knot, crate::hooks::codes::spawn_reason::DEFAULT, 0))
     {
         return false;
     }
@@ -121,9 +121,9 @@ pub fn bind_player_mobs(
         }
     }
     entity_sound(ents, env, knot, "minecraft:item.lead.tied");
-    crate::survival::game_event(
+    crate::output::game_event(
         env.out,
-        crate::level::game_event::events().block_attach,
+        crate::game_events::events().block_attach,
         center,
         Some(player),
     );

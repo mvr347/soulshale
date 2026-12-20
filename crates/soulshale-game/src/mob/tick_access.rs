@@ -17,12 +17,7 @@ impl Tick<'_, '_> {
         let ents = &mut *self.ents;
         ents.store
             .loc(self.id)
-            .and_then(|loc| {
-                ents.parts
-                    .get_mut(loc.part as usize)?
-                    .mobs
-                    .get_mut(loc.kind_row)
-            })
+            .and_then(|loc| ents.kinds.mobs.get_mut(loc.kind_row))
             .expect("the ticking mob is in the mob store")
     }
 
@@ -36,7 +31,7 @@ impl Tick<'_, '_> {
         let ents = &*self.ents;
         ents.store
             .loc(self.id)
-            .and_then(|loc| ents.parts.get(loc.part as usize)?.mobs.get(loc.kind_row))
+            .and_then(|loc| ents.kinds.mobs.get(loc.kind_row))
             .expect("the ticking mob is in the mob store")
     }
 
@@ -53,7 +48,7 @@ impl Tick<'_, '_> {
     /// The mob whose navigation and move control the ticking mob uses (`Mob.getNavigation`,
     /// `getMoveControl`): the mob vehicle it steers, down the chain, else itself.
     pub fn nav_owner(&self) -> EntityId {
-        nav_owner(self.ents, self.id)
+        nav_owner(self.level.game_data(), self.ents, self.id)
     }
 
     /// `getNavigation()`: the navigation of [`Self::nav_owner`].
@@ -125,6 +120,7 @@ impl Tick<'_, '_> {
     }
 
     /// Whether the ticking mob still exists.
+    #[inline]
     pub fn exists(&self) -> bool {
         self.ents.mob(self.id).is_some()
     }
@@ -134,6 +130,7 @@ impl Tick<'_, '_> {
         clippy::expect_used,
         reason = "the ticking mob stays in the store for its whole tick; callers check `exists` first"
     )]
+    #[inline]
     pub fn core(&self) -> EntityRef<'_> {
         self.ents
             .store
@@ -146,6 +143,7 @@ impl Tick<'_, '_> {
         clippy::expect_used,
         reason = "the ticking mob stays in the store for its whole tick; callers check `exists` first"
     )]
+    #[inline]
     pub fn core_mut(&mut self) -> EntityMut<'_> {
         self.ents
             .store
@@ -153,18 +151,22 @@ impl Tick<'_, '_> {
             .expect("the ticking mob is in the store")
     }
 
+    #[inline]
     pub fn pos(&self) -> Vec3 {
         self.core().pos()
     }
 
+    #[inline]
     pub fn velocity(&self) -> Vec3 {
         self.core().velocity()
     }
 
+    #[inline]
     pub fn set_velocity(&mut self, v: Vec3) {
         self.core_mut().set_velocity(v);
     }
 
+    #[inline]
     pub fn on_ground(&self) -> bool {
         self.core().flags().contains(EntityFlags::ON_GROUND)
     }
@@ -227,7 +229,7 @@ impl Tick<'_, '_> {
                 soulshale_world::entity::Pose::Sleeping => 0.2,
                 _ => 1.62,
             };
-            let unscaled = crate::player::dimensions(pose).height;
+            let unscaled = crate::player_size::dimensions(pose).height;
             let scale = if unscaled > 0.0 {
                 e.dims().height / unscaled
             } else {
@@ -244,8 +246,18 @@ impl Tick<'_, '_> {
         })
     }
 
-    /// The light level dependent value at the mob's eyes (`getLightLevelDependentMagicValue`).
+    /// The light level dependent value at the mob's eyes (`getLightLevelDependentMagicValue`);
+    /// always 1 for blazes, vexes, magma cubes and sulfur cubes, which override it.
     pub fn light_magic_value(&self) -> f32 {
+        if matches!(
+            self.mob_ref().kind,
+            super::Kind::Blaze
+                | super::Kind::Vex
+                | super::Kind::MagmaCube
+                | super::Kind::SulfurCube
+        ) {
+            return 1.0;
+        }
         let p = self.pos();
         let pos = BlockPos::containing(p.x, self.eye_y(), p.z);
         if !self.level.is_loaded(pos) {

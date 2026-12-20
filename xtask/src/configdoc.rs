@@ -49,7 +49,7 @@ pub fn render() -> String {
          Soulshale reads two files from the server directory, both created with every key on \
          the first start:\n\n\
          - [`server.properties`](#serverproperties): Vanilla's keys with Vanilla's meaning and \
-         defaults. Unknown keys are kept.\n\
+         defaults, except `motd` (`A Soulshale Server`). Unknown keys are kept.\n\
          - [`soulshale.toml`](#soulshaletoml): everything Soulshale-specific: the `profile` and \
          the rules below. Every rule is written commented out with its documentation; \
          uncomment a key to override the profile. Started in the folder of a Paper, Spigot or \
@@ -76,15 +76,21 @@ pub fn render() -> String {
          [Minecraft EULA](https://aka.ms/MinecraftEULA). `SOULSHALE_LOG` sets the log level \
          (`error` to `trace`, default `info`). The console shows colours (time and thread dim, \
          WARN yellow, ERROR red, the start, plugins, logins and the stop marked like the \
-         commands, `§` colour codes of chat, plugin messages and command output) on a terminal \
-         and in Pterodactyl's console, otherwise plain text; `logs/latest.log` is always plain. \
+         commands, `§` colour codes of chat, plugin messages and command output, and the ANSI \
+         colours plugins print themselves) on a terminal and in Pterodactyl's console, \
+         otherwise plain text; `logs/latest.log` is always plain. Other control characters in \
+         messages show as escapes (`\\u{1b}[2K`) instead of acting on the terminal; the \
+         carriage returns of Windows line ends are left out. \
          `SOULSHALE_COLOR=always` or `never` overrides that, `NO_COLOR` or `TERM=dumb` turns \
          colours off, `FORCE_COLOR` or `CLICOLOR_FORCE` on (a panel that reads a pipe).\n\n\
          ## Profiles\n\n\
          `profile` in `soulshale.toml` presets every rule; single keys override it. The \
-         default is `paper`; set `profile = \"vanilla\"` for the most exact Vanilla behaviour. \
-         A `soulshale.toml` without `profile` (written before `paper` became the default) gets \
-         `profile = \"vanilla\"` written into it once, so the server keeps its behaviour.\n\n\
+         default is `balanced`; set `profile = \"vanilla\"` for the most exact Vanilla behaviour. \
+         A `soulshale.toml` without `profile` (written before a non-Vanilla default existed) \
+         gets `profile = \"vanilla\"` written into it once, so the server keeps its behaviour. \
+         Retired profile names are rewritten once on start: `paper` to `balanced` (renamed, \
+         same values), `technical` to `vanilla` (it had Vanilla's values); \
+         `SOULSHALE_PROFILE` still accepts them with a warning.\n\n\
          | Profile | What |\n|---|---|\n",
     );
     for profile in Profile::ALL {
@@ -93,16 +99,19 @@ pub fn render() -> String {
                 "Vanilla behaviour, tick for tick: the most exact Vanilla behaviour. Deviates only \
                  to close security holes."
             }
-            Profile::Technical => "Vanilla plus what technical players need.",
-            Profile::Paper => {
-                "Paper's defaults: behaves like a default Paper server (the default)."
+            Profile::Balanced => {
+                "The default: faster than Vanilla without changing anything players notice. \
+                 Redstone, farms and plugins keep working; known exploits (TNT, rail and carpet \
+                 duplication, ...) are off."
             }
             Profile::Spigot => "Spigot's defaults, including Spigot's world folder layout.",
             Profile::Performance => {
-                "`paper` plus Soulshale's strongest optimisations that change Vanilla behaviour \
+                "`balanced` plus Soulshale's strongest optimisations that change Vanilla behaviour \
                  only a little (activation range, merge radii, spawn intervals and despawn \
-                 tuning, simulation distance 8, overload protection). Rules it does not set take \
-                 the `paper` value."
+                 tuning, simulation distance 8, overload protection, only the chunks of the \
+                 client's view circle loaded fully: farms and redstone in the corners of the \
+                 simulation distance stop while the player is away). Rules it does not set take \
+                 the `balanced` value."
             }
             Profile::Crowd => {
                 "`performance` plus crowd mode (`performance.crowd`) for thousands of players in \
@@ -132,7 +141,7 @@ pub fn render() -> String {
                 .collect::<Vec<_>>()
                 .join(", "),
         };
-        let default = defaults.get(info.key).map(String::as_str).unwrap_or("");
+        let default = defaults.get(info.key).map_or("", String::as_str);
         let default = if default.is_empty() {
             "(empty)".to_owned()
         } else {
@@ -217,10 +226,9 @@ fn rules<R: RuleSet>(out: &mut String) {
         }
         let mut description = cell(info.doc);
         let ty = match info.value.ty {
-            ValueType::Bool => "",
+            ValueType::Bool | ValueType::Text => "",
             ValueType::Integer => "Integer",
             ValueType::Number => "Number",
-            ValueType::Text => "",
         };
         if !info.value.choices.is_empty() {
             let choices = info

@@ -25,13 +25,15 @@ use std::cell::Cell;
 
 use soulshale_base::hash::{FxHashMap, FxHashSet};
 use soulshale_base::{BlockPos, Direction};
+use soulshale_block::{HORIZONTAL, PosExt, StateExt, clockwise, counter_clockwise};
 use soulshale_data::block::{BlockId, BlockState, ids};
-use soulshale_worldgen::behaviour::{HORIZONTAL, PosExt, StateExt, clockwise, counter_clockwise};
 
 use super::wire;
 use crate::block::{Behaviours, drops};
-use crate::level::signal::{wire_power, with_power};
-use crate::level::{Level, update};
+use crate::signal::wire_power;
+use crate::signal::with_power;
+use crate::state::level::Level;
+use crate::update;
 
 /// Replaces the placement, removal and neighbour behaviour of redstone wire with this one.
 pub fn install(behaviours: &mut Behaviours) {
@@ -117,6 +119,11 @@ thread_local! {
 
 impl Network {
     /// The node at `pos`, added with its current power if it is new.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "redstone power, levels, map bytes and frequencies are small bounded values (0..=255)"
+    )]
     fn node(&mut self, level: &Level, pos: BlockPos) -> usize {
         if let Some(&i) = self.index.get(&pos) {
             return i as usize;
@@ -167,6 +174,11 @@ fn update_network(level: &mut Level, pos: BlockPos, removed: Option<i32>) {
     NETWORK.set(Some(net));
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "redstone power, levels, map bytes and frequencies are small bounded values (0..=255)"
+)]
 fn run(level: &mut Level, net: &mut Network, pos: BlockPos, removed: Option<i32>) {
     if let Some(power) = removed {
         net.index.insert(pos, 0);

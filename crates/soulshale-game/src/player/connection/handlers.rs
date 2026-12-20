@@ -23,7 +23,7 @@ impl Connection {
     pub(super) fn technical(
         &self,
         play: &mut PlayContext<'_>,
-        f: impl FnOnce(&mut crate::level::Level, &technical::Editor<'_>),
+        f: impl FnOnce(&mut crate::state::Level, &technical::Editor<'_>),
     ) {
         let actor = &play.actor;
         let editor = technical::Editor {
@@ -52,7 +52,7 @@ impl Connection {
     /// `handlePlayerAction`.
     pub(super) fn handle_player_action(
         &mut self,
-        p: soulshale_protocol::packets::play::serverbound::PlayerActionPacket,
+        p: &soulshale_protocol::packets::play::serverbound::PlayerActionPacket,
         play: &mut PlayContext<'_>,
     ) {
         let spectator = play.actor.game_mode == soulshale_config::GameMode::Spectator;
@@ -60,19 +60,27 @@ impl Connection {
             DigAction::SwapItemWithOffhand => {
                 // Bukkit's `PlayerSwapHandItemsEvent`: cancelled, the hands stay.
                 if !spectator
-                    && !super::super::player_event(
-                        play.hooks,
-                        play.hook_world(),
-                        soulshale_abi::events::event::PLAYER_SWAP_HANDS,
-                        play.actor.uuid,
-                        |e| {
+                    && !play
+                        .player_event(crate::hooks::EventKind::PlayerSwapHands, |play, e| {
                             e.item = crate::hooks::item_snbt(play.inventory.selected_item());
                             e.other_item = crate::hooks::item_snbt(&play.inventory.offhand);
-                        },
-                    )
-                    .is_some_and(|e| e.cancelled)
+                        })
+                        .is_some_and(|e| e.cancelled)
                 {
+                    let main = play.inventory.selected_item().clone();
+                    let off = play.inventory.offhand.clone();
                     play.inventory.swap_hands();
+                    // The item uses queued before see the hands unswapped.
+                    let slot = play.inventory.selected;
+                    for action in &mut self.entity_actions {
+                        action.hands_swapped(slot);
+                    }
+                    // `setItemInHand` of the offhand, then of the main hand: each runs
+                    // `onEquipItem` (a shield put into the offhand plays its equip sound,
+                    // seeded by the player's random).
+                    let on_equip = super::super::play::on_equip_item;
+                    on_equip(play, crate::item::EquipmentSlot::OffHand, &off, &main);
+                    on_equip(play, crate::item::EquipmentSlot::MainHand, &main, &off);
                     if self.entity_actions.len() < 16 {
                         self.entity_actions.push(EntityAction::StopUsing {
                             main_hand_only: false,
@@ -92,7 +100,22 @@ impl Connection {
             }
             DigAction::ReleaseUseItem => {
                 if self.entity_actions.len() < 16 {
-                    self.entity_actions.push(EntityAction::ReleaseUseItem);
+                    let a = &play.actor;
+                    self.entity_actions.push(EntityAction::ReleaseUseItem {
+                        held: super::HeldAt::new(play.inventory.selected),
+                        known_movement: self.movement.known_movement,
+                        pos: a.pos,
+                        rot: (a.y_rot, a.x_rot),
+                        on_ground: a.on_ground,
+                    });
+                }
+            }
+            // `ServerPlayer.cancelUsingItem`: stops using without the release effect.
+            DigAction::CancelUseItem => {
+                if self.entity_actions.len() < 16 {
+                    self.entity_actions.push(EntityAction::StopUsing {
+                        main_hand_only: false,
+                    });
                 }
             }
             DigAction::Stab => {
@@ -104,12 +127,7 @@ impl Connection {
             | DigAction::ChangeDestroyDirection
             | DigAction::AbortDestroyBlock
             | DigAction::StopDestroyBlock => {
-                let pos = BlockPos::new(p.pos.x, p.pos.y, p.pos.z);
-                if self.inspector.on {
-                    let asks = p.action == DigAction::StartDestroyBlock;
-                    self.inspect_click(play, pos, None, p.sequence, asks);
-                    return;
-                }
+                let pos = p.pos;
                 self.play.handle_action(
                     play,
                     p.action,
@@ -130,7 +148,7 @@ impl Connection {
     /// `handleContainerClick` for the open container menu.
     fn container_menu_click(
         &mut self,
-        p: soulshale_protocol::packets::play::serverbound::ContainerClick,
+        p: &soulshale_protocol::packets::play::serverbound::ContainerClick,
         play: &mut PlayContext<'_>,
     ) {
         let sink = self.sink.as_ref();
@@ -139,8 +157,7 @@ impl Connection {
             level,
             inventory,
             drops,
-            xp,
-            random,
+            survival,
             hooks,
             ..
         } = play;
@@ -164,36 +181,66 @@ impl Connection {
         let ctx = ClickContext {
             infinite: actor.game_mode == soulshale_config::GameMode::Creative,
         };
-        crate::menu::container::with_view(
-            inventory,
-            level,
-            actor.pos,
-            xp.as_deref_mut(),
-            random.as_deref_mut(),
-            |view| {
-                if !crate::menu::is_valid_slot_index(view, p.slot) {
-                    log::debug!("A player clicked invalid slot index {}", p.slot);
-                    return;
-                }
-                // Plugins may cancel the click: nothing changes, the client is corrected.
-                if !view.click_events(hooks, actor.uuid, p.slot, p.button, p.input) {
-                    crate::menu::send_all(view, sink);
-                    return;
-                }
-                let full_resync = p.state_id != view.menu.state.state_id();
-                view.menu.state.suppress_remote = true;
-                crate::menu::container::click(view, p.slot, p.button, p.input, ctx, drops);
-                view.craft_prepare_event(hooks, actor.uuid);
-                view.flush_result_updates(sink);
-                crate::menu::receive_predictions(&mut view.menu.state, &p.changed, &p.carried);
-                view.menu.state.suppress_remote = false;
-                if full_resync {
-                    crate::menu::broadcast_full_state(view, sink);
-                } else {
-                    crate::menu::broadcast_changes(view, sink);
-                }
-            },
-        );
+        let (xp, random) = survival
+            .as_deref_mut()
+            .map(|s| (&mut s.xp, &mut s.random))
+            .unzip();
+        crate::menu::container::with_view(inventory, level, actor.pos, xp, random, |view| {
+            if !crate::menu::is_valid_slot_index(view, p.slot) {
+                log::debug!("A player clicked invalid slot index {}", p.slot);
+                return;
+            }
+            if view.menu.shared.is_some()
+                && crate::menu::shared_click::park(
+                    view, hooks, actor.uuid, p.slot, p.button, p.input,
+                )
+            {
+                return;
+            }
+            // Plugins may cancel the click: nothing changes, the client is corrected.
+            let writes = view.level.plugin_writes();
+            if !view.click_events(
+                Some(play.data),
+                hooks,
+                actor.uuid,
+                p.slot,
+                p.button,
+                p.input,
+            ) {
+                crate::menu::send_all(view, sink);
+                return;
+            }
+            // Their handlers may have changed the world under the click (the menu's
+            // block entity replaced or gone, its contents dropped): the click runs only on
+            // a menu that is still valid, else it is skipped and the client corrected (the
+            // menu closes with the next `stillValid`). The click itself reads the slots
+            // live, never a copy from before the event.
+            if !view.still_valid_after(writes, actor.entity, &in_range, &|b| {
+                actor.within_entity_range(b, 4.0)
+            }) {
+                crate::menu::send_all(view, sink);
+                return;
+            }
+            let full_resync = p.state_id != view.menu.state.state_id();
+            view.menu.state.suppress_remote = true;
+            crate::menu::container::click(
+                Some(play.data),
+                view,
+                p.slot,
+                p.button,
+                p.input,
+                ctx,
+                drops,
+            );
+            view.flush_result_updates(sink);
+            crate::menu::receive_predictions(&mut view.menu.state, &p.changed, &p.carried);
+            view.menu.state.suppress_remote = false;
+            if full_resync {
+                crate::menu::broadcast_full_state(view, sink);
+            } else {
+                crate::menu::broadcast_changes(view, sink);
+            }
+        });
     }
 
     /// `handleContainerButtonClick`.
@@ -217,8 +264,7 @@ impl Connection {
         let PlayContext {
             level,
             inventory,
-            xp,
-            random,
+            survival,
             drops,
             ..
         } = play;
@@ -233,24 +279,25 @@ impl Connection {
             return;
         }
         let may_build = actor.game_mode != soulshale_config::GameMode::Adventure;
-        crate::menu::container::with_view(
-            inventory,
-            level,
-            actor.pos,
-            xp.as_deref_mut(),
-            random.as_deref_mut(),
-            |view| {
-                view.menu.may_build = may_build;
-                // `player.hasInfiniteMaterials()` as of now, not of the last slot click.
-                view.menu.state.creative = actor.game_mode == soulshale_config::GameMode::Creative;
-                if view.button(button, drops) {
-                    crate::menu::broadcast_changes(view, sink);
-                }
-            },
-        );
+        let (xp, random) = survival
+            .as_deref_mut()
+            .map(|s| (&mut s.xp, &mut s.random))
+            .unzip();
+        crate::menu::container::with_view(inventory, level, actor.pos, xp, random, |view| {
+            view.menu.may_build = may_build;
+            // `player.hasInfiniteMaterials()` as of now, not of the last slot click.
+            view.menu.state.creative = actor.game_mode == soulshale_config::GameMode::Creative;
+            if view.button(Some(play.data), button, drops) {
+                crate::menu::broadcast_changes(view, sink);
+            }
+        });
     }
 
     /// `handleContainerSlotStateChanged`: a crafter slot is enabled or disabled.
+    #[allow(
+        clippy::unused_self,
+        reason = "Vanilla instance method, kept as a method of its type like in Java"
+    )]
     pub(super) fn container_slot_state(
         &mut self,
         slot: i32,
@@ -279,37 +326,51 @@ impl Connection {
         });
     }
 
-    /// `handleSetBeaconPacket`: the powers of the open beacon menu.
+    /// `handleSetBeaconPacket`: the powers of the open beacon menu; powers the beacon cannot
+    /// give or a missing payment kick the player.
+    #[allow(
+        clippy::unused_self,
+        reason = "Vanilla instance method, kept as a method of its type like in Java"
+    )]
     pub(super) fn set_beacon(
         &mut self,
         primary: Option<i32>,
         secondary: Option<i32>,
         play: &mut PlayContext<'_>,
-    ) {
+    ) -> Result<(), Kick> {
         let actor = play.actor;
         let PlayContext {
             level, inventory, ..
         } = play;
         let Some(level) = level.level_mut() else {
-            return;
+            return Ok(());
         };
         if inventory
             .container
             .as_ref()
             .is_none_or(|m| m.kind != crate::menu::container::MenuKind::Beacon)
         {
-            return;
+            return Ok(());
         }
         let in_range = |pos| actor.within_block_range(pos, 4.0);
         if !crate::menu::container::still_valid(inventory, level, actor.entity, &in_range, &|b| {
             actor.within_entity_range(b, 4.0)
         }) {
             log::debug!("A player interacted with an invalid menu");
-            return;
+            return Ok(());
         }
-        crate::menu::container::with_view(inventory, level, actor.pos, None, None, |view| {
-            view.update_beacon(primary, secondary);
-        });
+        let updated =
+            crate::menu::container::with_view(inventory, level, actor.pos, None, None, |view| {
+                view.update_beacon(primary, secondary)
+            });
+        if updated == Some(false) {
+            log::warn!("A player tried to set invalid beacon effects");
+            return Err(Kick(Box::new(Component::translatable(
+                "multiplayer.disconnect.generic",
+                vec![],
+            ))));
+        }
+        Ok(())
     }
 
     /// `handleSelectTrade`: the offer picked in the open merchant menu.
@@ -338,20 +399,23 @@ impl Connection {
         }
         crate::menu::container::with_view(inventory, level, actor.pos, None, None, |view| {
             view.menu.state.creative = actor.game_mode == soulshale_config::GameMode::Creative;
-            view.merchant_select(item);
+            view.merchant_select(Some(play.data), item);
             view.flush_result_updates(sink);
             crate::menu::broadcast_changes(view, sink);
         });
     }
 
     /// `handleRenameItem`: the anvil's name field.
+    #[allow(
+        clippy::unused_self,
+        reason = "Vanilla instance method, kept as a method of its type like in Java"
+    )]
     pub(super) fn rename_item(&mut self, name: &str, play: &mut PlayContext<'_>) {
         let actor = play.actor;
         let PlayContext {
             level,
             inventory,
-            xp,
-            random,
+            survival,
             ..
         } = play;
         let Some(level) = level.level_mut() else {
@@ -371,23 +435,20 @@ impl Connection {
             log::debug!("A player interacted with an invalid menu");
             return;
         }
-        crate::menu::container::with_view(
-            inventory,
-            level,
-            actor.pos,
-            xp.as_deref_mut(),
-            random.as_deref_mut(),
-            |view| {
-                view.menu.state.creative = actor.game_mode == soulshale_config::GameMode::Creative;
-                view.rename(name);
-            },
-        );
+        let (xp, random) = survival
+            .as_deref_mut()
+            .map(|s| (&mut s.xp, &mut s.random))
+            .unzip();
+        crate::menu::container::with_view(inventory, level, actor.pos, xp, random, |view| {
+            view.menu.state.creative = actor.game_mode == soulshale_config::GameMode::Creative;
+            view.rename(Some(play.data), name);
+        });
     }
 
     /// `handleContainerClick`: clicks go to the open menu with that id.
     pub(super) fn container_click(
         &mut self,
-        p: soulshale_protocol::packets::play::serverbound::ContainerClick,
+        p: &soulshale_protocol::packets::play::serverbound::ContainerClick,
         play: &mut PlayContext<'_>,
     ) {
         if let Some(open) = &play.inventory.container {
@@ -422,6 +483,7 @@ impl Connection {
         // Plugins may cancel the click: nothing changes, the client is corrected.
         let world = play.level.hook_world();
         if !play.inventory.click_events(
+            Some(play.data),
             play.hooks,
             world,
             play.actor.uuid,
@@ -438,12 +500,12 @@ impl Connection {
         };
         play.inventory.menu.suppress_remote = true;
         play.inventory
-            .click(p.slot, p.button, p.input, ctx, play.drops);
+            .click(Some(play.data), p.slot, p.button, p.input, ctx, play.drops);
         super::super::play::flush_equips(play);
         let sounds = std::mem::take(&mut play.inventory.menu.sounds);
         play_bundle_sounds(play, sounds);
         play.inventory
-            .craft_prepare_event(play.hooks, play.actor.uuid);
+            .craft_prepare_event(Some(play.data), play.hooks, play.actor.uuid);
         play.inventory.flush_result_updates(sink);
         play.inventory.receive_predictions(&p.changed, &p.carried);
         play.inventory.menu.suppress_remote = false;
@@ -455,13 +517,12 @@ impl Connection {
     }
 
     /// `handlePickItemFromBlock` (middle click).
-    pub(super) fn pick_item_from_block(
+    pub(in crate::player) fn pick_item_from_block(
         &mut self,
-        pos: soulshale_protocol::types::BlockPos,
+        pos: BlockPos,
         include_data: bool,
         play: &mut PlayContext<'_>,
     ) {
-        let pos = BlockPos::new(pos.x, pos.y, pos.z);
         if !play.actor.within_block_range(pos, 1.0) || !play.level.is_loaded(pos) {
             return;
         }
@@ -478,7 +539,19 @@ impl Connection {
             }
             None => crate::item::ItemStack::new(item, 1),
         };
-        play.inventory.pick_item(stack, infinite);
+        let slots = play.inventory.pick_slots(&stack);
+        let Some((target, source)) = crate::player::pick_event(
+            play.hooks,
+            play.actor.uuid,
+            crate::player::Picked::Block(pos),
+            &stack,
+            include_data,
+            slots,
+            |event| play.lend_event(event),
+        ) else {
+            return;
+        };
+        play.inventory.pick_item_at(stack, infinite, target, source);
         let slot = i32::try_from(play.inventory.selected).unwrap_or(0);
         self.sink.send(&SetHeldSlot { slot });
         play.inventory.broadcast_changes(self.sink.as_ref());
@@ -487,10 +560,10 @@ impl Connection {
     /// `unpackAndApplyLastSeen`: a broken acknowledgement kicks the player.
     pub(super) fn apply_last_seen(
         &self,
-        update: &LastSeenUpdate,
+        update: LastSeenUpdate,
         chat: ChatContext<'_>,
     ) -> Result<Vec<MessageSignature>, Kick> {
-        let applied = self.chat.inbox().last_seen.apply_update(update);
+        let applied = self.chat.inbox().last_seen.apply_update(&update);
         applied.map_err(|e| {
             log::error!(
                 "Failed to validate message acknowledgements from {}: {e}",

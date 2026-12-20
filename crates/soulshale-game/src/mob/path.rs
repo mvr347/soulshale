@@ -10,7 +10,6 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
-use soulshale_base::hash::FxHashMap;
 use soulshale_base::math::floor;
 use soulshale_base::random::LegacyRandom;
 use soulshale_base::{Aabb, BlockPos, Vec3};
@@ -24,47 +23,23 @@ mod walk;
 pub use block_types::*;
 pub use swim_fly::*;
 
-/// `PathType` with its default malus.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum PathType {
-    Blocked,
-    Open,
-    Walkable,
-    WalkableDoor,
-    Trapdoor,
-    PowderSnow,
-    OnTopOfPowderSnow,
-    Fence,
-    Lava,
-    Water,
-    WaterBorder,
-    Rail,
-    UnpassableRail,
-    FireInNeighbor,
-    Fire,
-    DamagingInNeighbor,
-    Damaging,
-    DoorOpen,
-    DoorWoodClosed,
-    DoorIronClosed,
-    Breach,
-    Leaves,
-    StickyHoney,
-    Cocoa,
-    DamageCautious,
-    OnTopOfTrapdoor,
-    BigMobsCloseToDanger,
-}
+pub use crate::state::mob::path::{
+    Evaluator, MalusTable, Path, PathFinder, PathMob, PathNode, PathType, Search,
+};
+use crate::state::mob::path::{Node, NodeIndex, StateCache, StateSlot, StaticSlot, WorldCache};
 
 impl PathType {
     /// `getMalus()`: the default cost.
     pub fn malus(self) -> f32 {
-        use PathType::*;
+        use PathType::{
+            BigMobsCloseToDanger, Blocked, Breach, Damaging, DamagingInNeighbor, DoorIronClosed,
+            DoorWoodClosed, Fence, Fire, FireInNeighbor, Lava, Leaves, PowderSnow, Sticky,
+            UnpassableRail, Water, WaterBorder,
+        };
         match self {
             Blocked | PowderSnow | Fence | Lava | UnpassableRail | Damaging | DoorWoodClosed
             | DoorIronClosed | Leaves => -1.0,
-            Water | WaterBorder | FireInNeighbor | DamagingInNeighbor | StickyHoney => 8.0,
+            Water | WaterBorder | FireInNeighbor | DamagingInNeighbor | Sticky => 8.0,
             Fire => 16.0,
             Breach | BigMobsCloseToDanger => 4.0,
             _ => 0.0,
@@ -73,13 +48,18 @@ impl PathType {
 
     fn from_u8(v: u8) -> PathType {
         // Only values written by `state_type` are stored.
-        use PathType::*;
+        use PathType::{
+            AvoidInAir, BigMobsCloseToDanger, Blocked, Breach, DamageCautious, Damaging,
+            DamagingInNeighbor, DoorIronClosed, DoorOpen, DoorWoodClosed, DropDown, Fence, Fire,
+            FireInNeighbor, Lava, Leaves, OnTopOfDropDown, OnTopOfPowderSnow, Open, PowderSnow,
+            Rail, Sticky, UnpassableRail, Walkable, WalkableDoor, Water, WaterBorder,
+        };
         const ALL: [PathType; 27] = [
             Blocked,
             Open,
             Walkable,
             WalkableDoor,
-            Trapdoor,
+            DropDown,
             PowderSnow,
             OnTopOfPowderSnow,
             Fence,
@@ -97,64 +77,15 @@ impl PathType {
             DoorIronClosed,
             Breach,
             Leaves,
-            StickyHoney,
-            Cocoa,
+            Sticky,
+            AvoidInAir,
             DamageCautious,
-            OnTopOfTrapdoor,
+            OnTopOfDropDown,
             BigMobsCloseToDanger,
         ];
         ALL.get(usize::from(v)).copied().unwrap_or(Blocked)
     }
 }
-
-/// The node evaluator of a search (`NodeEvaluator` subclasses).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Evaluator {
-    /// `WalkNodeEvaluator`.
-    #[default]
-    Walk,
-    /// `SwimNodeEvaluator(allowBreaching)`.
-    Swim { breaching: bool },
-    /// `FlyNodeEvaluator`.
-    Fly,
-    /// `AmphibiousNodeEvaluator(prefersShallowSwimming)`; `frog` is the frog's evaluator
-    /// (`#frog_prefer_jump_to` blocks count as open, the start in water is the box bottom).
-    Amphibious { prefers_shallow: bool, frog: bool },
-}
-
-/// What the path finder needs to know about the mob.
-#[derive(Clone, Copy, Debug)]
-pub struct PathMob {
-    /// The node evaluator.
-    pub evaluator: Evaluator,
-    /// `canWalkOverFences`.
-    pub can_walk_over_fences: bool,
-    /// `canStandOnFluid(lava)` (striders).
-    pub stands_on_lava: bool,
-    /// `level.getSeaLevel()` (shallow swimming).
-    pub sea_level: i32,
-    pub pos: Vec3,
-    pub aabb: Aabb,
-    pub width: f32,
-    pub height: f32,
-    pub on_ground: bool,
-    pub max_up_step: f32,
-    pub max_fall_distance: i32,
-    /// `isInFloatableFluid` (water).
-    pub in_water: bool,
-    pub can_float: bool,
-    pub can_open_doors: bool,
-    pub can_pass_doors: bool,
-    /// The creaking heart a creaking keeps near (`Creaking.HomeNodeEvaluator`): blocks more
-    /// than 32 blocks from it are blocked unless the mob is even farther.
-    pub home: Option<BlockPos>,
-    /// The warden's path finder: the step cost between nodes ignores Y
-    /// (`Node.distanceToXZ` in its `PathFinder.distance`).
-    pub xz_distance: bool,
-}
-
-/// The malus overrides a mob kind sets: `(type, cost)`.
-pub type MalusTable = [(PathType, f32)];
 
 impl PathMob {
     fn block_pos(&self) -> BlockPos {
@@ -197,30 +128,11 @@ pub fn malus_of(table: &MalusTable, t: PathType) -> f32 {
         .map_or_else(|| t.malus(), |&(_, v)| v)
 }
 
-/// A node of a computed path.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PathNode {
-    pub x: i32,
-    pub y: i32,
-    pub z: i32,
-    pub kind: PathType,
-}
-
 impl PathNode {
     /// The node's block position.
     pub fn pos(&self) -> BlockPos {
         BlockPos::new(self.x, self.y, self.z)
     }
-}
-
-/// `Path`: the nodes, the next node to walk to and the target.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Path {
-    pub nodes: Vec<PathNode>,
-    pub next: usize,
-    pub target: BlockPos,
-    pub dist_to_target: f32,
-    pub reached: bool,
 }
 
 impl Path {
@@ -253,22 +165,6 @@ impl Path {
     pub fn same_nodes(&self, other: &Path) -> bool {
         self.nodes == other.nodes
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Node {
-    x: i32,
-    y: i32,
-    z: i32,
-    heap_idx: i32,
-    g: f32,
-    h: f32,
-    f: f32,
-    came_from: u32,
-    closed: bool,
-    walked: f32,
-    cost_malus: f32,
-    kind: PathType,
 }
 
 const NONE: u32 = u32::MAX;
@@ -313,34 +209,6 @@ impl Node {
 
 fn key(x: i32, y: i32, z: i32) -> i64 {
     BlockPos::new(x, y, z).as_long()
-}
-
-/// The reusable state of a path search (`PathFinder` + `WalkNodeEvaluator`). One per world;
-/// a search leaves nothing behind but its result.
-#[derive(Debug, Default)]
-pub struct PathFinder {
-    nodes: Vec<Node>,
-    index: NodeIndex,
-    heap: Vec<u32>,
-    types: FxHashMap<i64, PathType>,
-    collisions: FxHashMap<[u64; 6], bool>,
-    boxes: Vec<Aabb>,
-    /// The block states the running search has read.
-    states: StateCache,
-    /// Facts of positions kept across searches while the world's blocks stay the same.
-    world: WorldCache,
-    /// Nodes visited by searches since the last [`Self::take_visited`] (for budgets).
-    visited: u64,
-}
-
-/// The nodes of a search by position (`PathFinder.nodes`): open addressing with a stamp per
-/// slot, so a new search starts without clearing the table.
-#[derive(Debug, Default)]
-struct NodeIndex {
-    /// Position key, stamp of the search that wrote it, node.
-    slots: Vec<(i64, u32, u32)>,
-    stamp: u32,
-    len: usize,
 }
 
 impl NodeIndex {
@@ -399,36 +267,6 @@ impl NodeIndex {
     }
 }
 
-/// The block states one search has read, by position. A search asks for most blocks many
-/// times (every walkable block looks at its 26 neighbours); the world does not change while
-/// it runs. Vanilla's `PathTypeCache` plays this part.
-#[derive(Debug, Default)]
-struct StateCache {
-    slots: Vec<std::cell::Cell<StateSlot>>,
-    /// `getPathTypeStatic` by position: a walking search asks for most positions several
-    /// times (each node checks the blocks of the mob's whole box, and every result looks at
-    /// up to 24 neighbours).
-    statics: Vec<std::cell::Cell<StaticSlot>>,
-    /// `getCachedPathType` (the type of the mob's whole box) by position, in place of a map.
-    mob_types: Vec<std::cell::Cell<StaticSlot>>,
-    /// The running search; slots of earlier searches do not count.
-    stamp: u32,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct StateSlot {
-    pos: BlockPos,
-    stamp: u32,
-    state: u16,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct StaticSlot {
-    pos: BlockPos,
-    stamp: u32,
-    kind: u8,
-}
-
 impl StateCache {
     /// Slots, a power of two (`PathTypeCache.SIZE`).
     const SIZE: usize = 4096;
@@ -476,28 +314,6 @@ impl StateCache {
             self.stamp = 1;
         }
     }
-}
-
-/// Facts of positions that depend only on the world's blocks (`getPathTypeStatic` and what
-/// `getFloorLevel` reads), kept across searches as long as the blocks cannot have changed: the
-/// key is the blocks' [`Blocks::read_epoch`], which moves on with every change to a chunk or a
-/// block. Many mobs search through the same area in one tick; each position is computed once
-/// per key instead of once per search, with the same result. In sections of 16³ positions, at
-/// most [`WorldCache::SECTIONS`] of them (positions beyond are computed per search as before).
-#[derive(Debug, Default)]
-struct WorldCache {
-    /// The read epoch and the world's minimum y the facts belong to.
-    key: Option<(u64, u64, i32)>,
-    /// Per position of an assigned section: the static path type + 1 in the low byte, the
-    /// floor facts ([`PathFinder::floor_facts`]) in the high byte; 0 = not computed.
-    cells: Vec<u16>,
-    /// Open addressing table: section key and section number + 1 (0 = empty slot).
-    table: Vec<(i64, u32)>,
-    /// Per section number: whether a block in it may alarm [`check_neighbour_blocks`]
-    /// (0 = not known yet, 1 = none can, 2 = one may).
-    alarms: Vec<u8>,
-    /// Sections assigned under the current key.
-    used: u32,
 }
 
 impl WorldCache {
@@ -643,13 +459,18 @@ impl Blocks for SearchBlocks<'_> {
     }
 
     #[inline]
-    fn border(&self) -> Option<&crate::level::border::WorldBorder> {
+    fn border(&self) -> Option<&crate::state::level::border::WorldBorder> {
         self.inner.border()
     }
 
     #[inline]
     fn read_epoch(&self) -> Option<(u64, u64)> {
         self.inner.read_epoch()
+    }
+
+    #[inline]
+    fn fluid_shapes(&self) -> Option<&crate::level::fluid_shapes::FluidShapes> {
+        self.inner.fluid_shapes()
     }
 
     #[inline]
@@ -674,16 +495,6 @@ struct Target {
     best_h: f32,
     best: u32,
     reached: bool,
-}
-
-/// The parameters of one search besides the mob.
-#[derive(Clone, Copy, Debug)]
-pub struct Search<'a> {
-    pub max_path_length: f32,
-    pub reach_range: i32,
-    pub max_visited_nodes: i32,
-    pub malus: &'a MalusTable,
-    pub min_y: i32,
 }
 
 struct Eval<'a> {
@@ -831,6 +642,7 @@ impl PathFinder {
     /// level's read view, as Vanilla's `PathNavigationRegion`), never the tick view.
     pub fn find_path(
         &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
         blocks: &dyn Blocks,
         mob: &PathMob,
         targets: &[BlockPos],
@@ -853,6 +665,7 @@ impl PathFinder {
                 last: std::cell::Cell::new((0, 0)),
             };
             let path = self.find_path_in(
+                game_data,
                 &cached,
                 Some(&states),
                 Some(&view),
@@ -864,7 +677,16 @@ impl PathFinder {
             world.used = view.used.get();
             path
         } else {
-            self.find_path_in(&cached, Some(&states), None, mob, targets, search, random)
+            self.find_path_in(
+                game_data,
+                &cached,
+                Some(&states),
+                None,
+                mob,
+                targets,
+                search,
+                random,
+            )
         };
         self.world = world;
         self.states = states;
@@ -874,6 +696,7 @@ impl PathFinder {
     #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
     fn find_path_in(
         &mut self,
+        data: Option<&soulshale_gamedata::GameData>,
         blocks: &dyn Blocks,
         statics: Option<&StateCache>,
         world: Option<&WorldView<'_>>,
@@ -900,12 +723,12 @@ impl PathFinder {
             entity_depth: w,
         };
         let from = match mob.evaluator {
-            Evaluator::Walk => self.start(&eval),
+            Evaluator::Walk => self.start(data, &eval),
             Evaluator::Swim { .. } => {
                 let b = mob.aabb;
                 Some(self.node(floor(b.min_x), floor(b.min_y + 0.5), floor(b.min_z)))
             }
-            Evaluator::Fly => Some(self.fly_start(&eval, random)),
+            Evaluator::Fly => Some(self.fly_start(data, &eval, random)),
             Evaluator::Amphibious { frog, .. } => {
                 if mob.in_water {
                     let b = mob.aabb;
@@ -914,9 +737,9 @@ impl PathFinder {
                     } else {
                         floor(b.min_y + 0.5)
                     };
-                    Some(self.start_node(&eval, floor(b.min_x), y, floor(b.min_z)))
+                    Some(self.start_node(data, &eval, floor(b.min_x), y, floor(b.min_z)))
                 } else {
-                    self.start(&eval)
+                    self.start(data, &eval)
                 }
             }
         }?;
@@ -932,7 +755,7 @@ impl PathFinder {
                 reached: false,
             })
             .collect();
-        let path = self.search(&eval, from, &mut tgts);
+        let path = self.search(data, &eval, from, &mut tgts);
         Some(path)
     }
 
@@ -949,7 +772,13 @@ impl PathFinder {
         best
     }
 
-    fn search(&mut self, eval: &Eval<'_>, from: u32, targets: &mut [Target]) -> Path {
+    fn search(
+        &mut self,
+        data: Option<&soulshale_gamedata::GameData>,
+        eval: &Eval<'_>,
+        from: u32,
+        targets: &mut [Target],
+    ) -> Path {
         let max_len = eval.search.max_path_length;
         let h = self.best_h(from, targets);
         {
@@ -989,7 +818,7 @@ impl PathFinder {
             if self.n(current).distance_to(fx, fy, fz) >= max_len {
                 continue;
             }
-            let count_n = self.neighbors(eval, &mut neighbors, current);
+            let count_n = self.neighbors(data, eval, &mut neighbors, current);
             for &neighbor in neighbors.iter().take(count_n) {
                 let (cx, cy, cz) = {
                     let c = self.n(current);

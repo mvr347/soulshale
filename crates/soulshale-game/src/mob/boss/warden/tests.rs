@@ -3,9 +3,10 @@
 
 use soulshale_base::random::LegacyRandom;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_block::StateExt;
+use soulshale_data::block::property::BLOOM;
 use soulshale_data::block::{BlockState, ids};
 use soulshale_world::entity::{EntityId, Pose, Rotation};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::ai::{self, Behavior as B};
 use super::*;
@@ -59,6 +60,8 @@ fn with_tick<R>(level: &mut Level, id: EntityId, f: impl FnOnce(&mut Tick<'_, '_
             hooks: &crate::hooks::NoHooks,
             hook_world: crate::hooks::HookWorld::NONE,
             types: &types,
+            data: None,
+            seeds: &crate::seeds::Seeds::default(),
             facts: &facts,
             blocks: &blocks,
             rules: &rules,
@@ -75,7 +78,7 @@ fn with_tick<R>(level: &mut Level, id: EntityId, f: impl FnOnce(&mut Tick<'_, '_
             entity_team: &|_| None,
             random: &mut random,
             out: &mut out,
-            inside_ahead: &[],
+            ahead: &[],
             lend: None,
         };
         let mut t = Tick {
@@ -132,6 +135,9 @@ fn sonic_boom_deals_ten_damage_after_its_charge_and_cools_down() {
 fn the_warden_listener_follows_the_warden_and_hears_block_events() {
     let mut level = flat_level();
     let warden = spawn(&mut level, Kind::Warden, 0.5, 0.5);
+    // `onTrackingStart`: registered when it entered, before its first tick.
+    level.register_entered_listeners();
+    assert_eq!(level.game_event_listeners().len(), 1);
     with_tick(&mut level, warden, after_tick);
     assert_eq!(level.game_event_listeners().len(), 1);
     let pos = BlockPos::new(4, -60, 0);
@@ -206,7 +212,7 @@ fn a_catalyst_takes_the_experience_of_a_death_and_spreads_sculk() {
         Vec3::new(3.5, -60.0, 0.5),
         30
     ));
-    assert_eq!(level.block(catalyst).value("bloom"), Some("true"));
+    assert_eq!(level.block(catalyst).get(BLOOM), Some(true));
     let Some(BlockEntity::SculkCatalyst(c)) = level.block_entity(catalyst) else {
         panic!("catalyst");
     };
@@ -215,7 +221,7 @@ fn a_catalyst_takes_the_experience_of_a_death_and_spreads_sculk() {
         tick(&mut level);
     }
     // The bloom ended and sculk replaced the grass around the death.
-    assert_eq!(level.block(catalyst).value("bloom"), Some("false"));
+    assert_eq!(level.block(catalyst).get(BLOOM), Some(false));
     let mut sculk = 0;
     for x in -8..=12 {
         for z in -8..=8 {

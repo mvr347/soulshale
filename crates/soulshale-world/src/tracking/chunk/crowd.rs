@@ -240,7 +240,7 @@ impl Crowd {
                 base: core.pos[row],
                 y_rot: pack_degrees(rot.y_rot),
                 x_rot: pack_degrees(rot.x_rot),
-                y_head_rot: pack_degrees(rot.y_head_rot),
+                y_head_rot: pack_degrees(core.head_rot(row)),
             });
         }
         let Some(stream) = stream.as_mut() else {
@@ -293,7 +293,9 @@ impl Crowd {
                 velocity: sync.movement,
                 y_rot: unpack_degrees(sync.y_rot),
                 x_rot: unpack_degrees(sync.x_rot),
+                y_head_rot: unpack_degrees(sync.y_head_rot),
                 on_ground,
+                step: None,
             };
             out.push(id, network_id, update, span);
             out.push(id, network_id, EntityUpdate::HeadRot(sync.y_head_rot), span);
@@ -308,7 +310,7 @@ impl Crowd {
         let rot = core.rot[row];
         let y_rot = pack_degrees(rot.y_rot);
         let x_rot = pack_degrees(rot.x_rot);
-        let y_head_rot = pack_degrees(rot.y_head_rot);
+        let y_head_rot = pack_degrees(core.head_rot(row));
         let pos_changed = (pos - stream.base).length_sqr() >= MIN_MOVE_SQR;
         if !self.stream.is_empty() {
             let rot_changed = y_rot != stream.y_rot || x_rot != stream.x_rot;
@@ -336,19 +338,23 @@ impl Crowd {
                     y_rot,
                     x_rot,
                     on_ground,
+                    step: None,
                 }),
                 Some(((dx, dy), dz)) => Some(EntityUpdate::Pos {
                     dx,
                     dy,
                     dz,
                     on_ground,
+                    step: None,
                 }),
                 None => Some(EntityUpdate::Sync {
                     pos,
                     velocity: core.velocity[row],
                     y_rot: rot.y_rot,
                     x_rot: rot.x_rot,
+                    y_head_rot: core.head_rot(row),
                     on_ground,
+                    step: None,
                 }),
             };
             let head =
@@ -373,7 +379,9 @@ impl Crowd {
                 velocity: core.velocity[row],
                 y_rot: unpack_degrees(y_rot),
                 x_rot: unpack_degrees(x_rot),
+                y_head_rot: unpack_degrees(y_head_rot),
                 on_ground,
+                step: None,
             };
             out.push(id, network_id, update, span);
             out.push(id, network_id, EntityUpdate::HeadRot(y_head_rot), span);

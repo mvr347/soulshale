@@ -6,7 +6,7 @@ use soulshale_protocol::SharedPacket;
 use soulshale_world::entity::EntityId;
 
 use super::controls;
-use crate::level::Level;
+use crate::state::Level;
 
 /// `getMoveSimulationType() == SERVER_AND_CLIENT` (items, falling blocks, TNT, experience
 /// orbs, projectiles) or `!type.hasUpdateInterval()` (area effect clouds, cushions, end
@@ -98,8 +98,7 @@ pub fn send_teleport_transition(
         let range = f64::from(kind.info().tracking_range.saturating_mul(16));
         level
             .output()
-            .nearby_packets
-            .push((old_pos, range, SharedPacket::of(&absolute)));
+            .push_nearby((old_pos, range, SharedPacket::of(&absolute)));
     }
 }
 

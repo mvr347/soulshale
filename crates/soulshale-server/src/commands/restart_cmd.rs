@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use soulshale_command::Parsed;
 use soulshale_command::error::CommandError;
-use soulshale_game::commands::{CommandId, SoulshaleOp};
+use soulshale_command_exec::syntax::{CommandId, SoulshaleOp};
 use soulshale_net::handover;
 use soulshale_protocol::text::style;
 use soulshale_protocol::text::{ClickEvent, Component};
@@ -13,7 +13,6 @@ use soulshale_protocol::text::{ClickEvent, Component};
 use super::admin_cmd::{on_server, reply};
 use super::soulshale_cmd::{t, value};
 use super::source::CommandSource;
-use crate::global::Global;
 use crate::operator::restart;
 use crate::server::Server;
 
@@ -22,13 +21,13 @@ pub(super) fn run(
     op: SoulshaleOp,
     parsed: &Parsed<CommandId>,
     source: &CommandSource,
-    global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
 ) -> Result<i32, CommandError> {
     let seconds = parsed.args.int("seconds").copied();
     let reason = parsed.args.string("reason").cloned().unwrap_or_default();
     match op {
-        SoulshaleOp::RestartCancel => on_server(global, source, |server, source| {
-            let line = match restart::cancel(server.global()) {
+        SoulshaleOp::RestartCancel => on_server(frame, source, |server, source| {
+            let line = match restart::cancel(server.global(), server.frame()) {
                 Some(_) => {
                     style::success(t("restart.cancelled", "The restart was cancelled", vec![]))
                 }
@@ -36,8 +35,8 @@ pub(super) fn run(
             };
             reply(source, line);
         }),
-        SoulshaleOp::RestartUpdate => update(seconds, reason, source, global),
-        _ => on_server(global, source, move |server, source| {
+        SoulshaleOp::RestartUpdate => update(seconds, reason, source, frame),
+        _ => on_server(frame, source, move |server, source| {
             schedule(server, source, seconds, &reason, None);
         }),
     }
@@ -61,7 +60,7 @@ fn schedule(
         Some(checked) if reason.is_empty() => format!("Update to {}", checked.version),
         _ => reason.to_owned(),
     };
-    if !restart::schedule(server.global(), seconds, &reason) {
+    if !restart::schedule(server.global(), server.frame(), seconds, &reason) {
         reply(
             source,
             style::error(t(
@@ -94,20 +93,21 @@ fn schedule(
     .append(Component::text("\n"))
     .append(players_line(
         config.keep_players,
+        &server.global().host,
         update.is_none_or(|c| c.takes_players),
     ));
     reply(source, line);
 }
 
 /// Whether the players stay connected through the restart.
-fn players_line(keep_players: bool, takes_players: bool) -> Component {
+fn players_line(keep_players: bool, host: &crate::Host, takes_players: bool) -> Component {
     if !keep_players {
         style::warning(t(
             "restart.players.off",
             "The players are disconnected (restart.keep-players is off)",
             vec![],
         ))
-    } else if !handover::SUPPORTED {
+    } else if !host.hands_over() {
         style::warning(t(
             "restart.players.unsupported",
             "The players are disconnected: keeping them connected needs Linux",
@@ -134,11 +134,12 @@ fn update(
     seconds: Option<i32>,
     reason: String,
     source: &CommandSource,
-    global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
 ) -> Result<i32, CommandError> {
-    on_server(global, source, move |server, source| {
+    on_server(frame, source, move |server, source| {
         let keep = server.config().server.restart.keep_players;
-        let program = handover::program().filter(|_| keep && handover::SUPPORTED);
+        let host = &server.global().host;
+        let program = host.program.clone().filter(|_| keep && host.hands_over());
         let Some(program) = program else {
             reply(
                 source,
@@ -162,9 +163,8 @@ fn update(
             )),
         );
         let (handle, owner, path) = (server.handle(), source.clone(), shown.clone());
-        let spawned = std::thread::Builder::new()
-            .name("Update check".to_owned())
-            .spawn(move || {
+        let spawned =
+            soulshale_platform::thread::named("Update check".to_owned()).spawn(move || {
                 let checked = handover::check(&new);
                 handle.run_global(move |server| match checked {
                     Ok(checked) => schedule(server, &owner, seconds, &reason, Some(&checked)),

@@ -39,6 +39,12 @@
 //!   source got and their results (see [`crate::trace`]). Default `false`.
 //! - `level_rng`: frames also hold the state of the level random (always with entities).
 //!   Scenarios with random ticks set it: the random draws must match call by call.
+//! - `player_rng`: frames also hold the state of each client player's own random
+//!   (`Entity.random`: sprint particles, sounds, thrown items) as `prng`, and its food
+//!   exhaustion as `exh` (it shows a stray exhaustion source in the tick it adds, not when a
+//!   saturation point drops later). Default `false`; session replays set it.
+//! - `follow_moves`: the run fails when a client player's position in Vanilla's trace stays
+//!   off its recorded moves ([`crate::follow`]). Default `false`; session replays set it.
 //!
 //! Random ticks: the level random is reseeded with the world seed after the setup, and the LCG
 //! of random tick positions (`Level.randValue`) starts at the seed's low 32 bits.
@@ -50,7 +56,10 @@
 //!   ticket loads its chunks at once, like Vanilla's synchronous loads of a teleport. Then
 //!   `dimension` is the dimension of the region (default the overworld), `views` are more
 //!   regions whose entities the frames hold (`[{"dimension": ..., "region": [min, max]}]`,
-//!   their chunks forced like the region's), entities outside the overworld have their
+//!   their chunks forced like the region's), `view_distance` the server's view distance and
+//!   the one the players' clients ask for (default 2; the simulation distance stays 2, so the
+//!   chunks between load with ticking entities that only `checkDespawn` visits), entities
+//!   outside the overworld have their
 //!   `dim` in their detail, and a block op works in its `dimension` (default the overworld).
 //!   Scenario entities start in the overworld; the level random of every dimension starts
 //!   from the world seed.
@@ -61,13 +70,29 @@
 //!   got: motion, hurt animation, damage events, animations, teleports and rotations.
 //! - `client_effects`: with `client_view`, the view also holds the sounds and hand swings
 //!   the players got.
+//! - `client_recipes`: with `client_view`, the view also holds the recipe book packets the
+//!   players got (`recipe_book_add` and the others, as sent).
+//! - `client_particles`: with `client_view`, the view also holds the particles
+//!   (`level_particles`) and block events (`block_event`: lids, note blocks, bells, pot
+//!   wobbles) the players got.
 //! - `client_waypoints`: with `client_view`, the view also holds the locator bar packets the
 //!   players got (`waypoint`).
+//! - `client_packets`: with `client_view`, the view also holds every packet the players got,
+//!   in order and byte for byte (see [`crate::packet_stream`]).
+//! - `client_classes`: with `dimensions`, frames also hold the packets of these classes
+//!   (`["dig"]`) the players got, in order and byte for byte, without the rest of their
+//!   stream (see [`crate::packet_class`]).
 //! - `client_view`: with `dimensions`, frames also hold what the players' clients received
 //!   (`"events"` instead of `true`: also their level and entity events)
 //!   during the tick, normalized (`view`, see [`crate::client_view`]): entities added and
 //!   removed, boss bars, login and respawn (dimension changes), block changes in view, game
 //!   events, abilities and inventory slots. Default `false`.
+//! - `server` (session replays): the recorded server's `spawn_protection` around `spawn`
+//!   (`[x, y, z]`, only while it had `operators`), `allow_flight`,
+//!   `max_chained_neighbor_updates` and `entity_broadcast_range_percentage`, set alike on both
+//!   servers.
+//! - `hardcore`: with `dimensions`, the world is a hardcore world (`hardcore=true`: hard
+//!   difficulty, a death respawns as a spectator).
 //! - `end`: with `dimensions`, `"normal"` generates the End like a new Vanilla world (the
 //!   main island with its spikes and crystals) instead of flat; the dragon fight starts once a
 //!   player is there. Default `"flat"`.
@@ -206,10 +231,13 @@
 //!   instead of flat layers (a relative path is in `scenarios/`). Its chunks load from there; missing chunks are generated from the
 //!   seed by the normal overworld generator without structures on both sides. The snapshot's
 //!   entities are not loaded, and entities that chunk generation spawns are removed before
-//!   frame 0: their randoms and network ids cannot match between the two servers. With
+//!   frame 0 (a chest minecart without dropping its loot): their randoms and network ids
+//!   cannot match between the two servers. The scenario's entities take the ids after the
+//!   highest one left (from 1 when nothing is), as `ItemEntity.tick` and mobs read them. With
 //!   `world.entities: true` (the parity world corpus, #244) the snapshot's `entities/` load
 //!   with its chunks (their randoms from their UUIDs, see `entity_seed`) and nothing is
-//!   removed.
+//!   removed. The saved data of each recorded dimension (`data/`: the dragon fight, the
+//!   border, ...) loads on both servers.
 //! - `world.generated: true`: the region's chunks are not in the snapshot; both servers
 //!   generate them during the run. Vanilla post-processes such chunks in the order its worker
 //!   threads finish them, which varies from run to run (#388, #396: the same leaf ticks in up
@@ -229,24 +257,38 @@
 //!   holder that is an entity UUID is written `@uuid`: new entities' UUIDs are random on both
 //!   sides) and `storage <id> <nbt>` (canonical, like block entities). Default `false`.
 //! - Players: `"game_mode"` (`survival` default, `creative`, `adventure`, `spectator`),
-//!   `"join": tick` to join before the actions of that tick instead of at the start, and
-//!   `"op": true` for an operator (`PlayerList.op`).
+//!   `"join": tick` to join before the actions of that tick instead of at the start,
+//!   `"op": true` for an operator (`PlayerList.op`), and with `dimensions` `"dimension"` to
+//!   join in another dimension, like a player that left there (Soulshale joins it with saved
+//!   data of that dimension, Vanilla creates it in that level like `PrepareSpawnTask`).
 //! - `"client_tick_end": false`: the harness sends no `client_tick_end` after each tick; the
 //!   recorded ones are among the `packet` actions, where the client sent them.
 //! - `target` of a `packet` action may also be `uuid:<32 hex digits>` (an entity of the
 //!   snapshot) or `none`; a target that does not exist is the id -1 (an unknown entity). For
-//!   `spectator_action` the target's UUID replaces the body.
+//!   `teleport_to_entity` the target's UUID replaces the body, for `spectator_action` its
+//!   optional id (`none`: no entity).
 
+use soulshale_base::jcast;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use serde_json::Value;
 use soulshale_base::{BlockPos, ChunkPos};
 
+mod server;
+pub use server::ServerSpec;
+
 /// The traced state of a position in a chunk that is not accessible.
 pub const UNLOADED: &str = "<unloaded>";
 
 use crate::golden;
+
+mod parsing;
+use parsing::{
+    chunk_op, features, flag, layers, packet_op, rules, snapshot, text_or, use_item_op, use_op,
+    view_distance, views, world_flag,
+};
 
 /// Where a scenario's golden lives and when it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,11 +302,18 @@ pub enum Tier {
 /// The flat world a scenario runs in.
 #[derive(Clone, Debug)]
 pub struct WorldSpec {
+    /// Absolute time before loading a recorded snapshot's scheduled ticks and mobs.
+    pub game_time: i64,
+    /// Overworld random at a recorded session boundary.
+    pub overworld_random_state: Option<i64>,
     pub seed: i64,
     /// A recorded world (`world.snapshot`) instead of the flat layers.
     pub snapshot: Option<std::path::PathBuf>,
     /// Whether the snapshot's entities load with its chunks (`world.entities`, #244).
     pub snapshot_entities: bool,
+    /// The recorded worlds of other dimensions (`world.dimensions`: dimension key to a folder
+    /// like `world.snapshot`'s), with `dimensions` and a snapshot.
+    pub snapshot_dimensions: Vec<(String, std::path::PathBuf)>,
     /// Whether the region's chunks are generated during the run (`world.generated`): ticks
     /// compare as sets ([`crate::trace::Trace::sort_ticks`]).
     pub generated: bool,
@@ -306,12 +355,17 @@ pub struct WorldSpec {
     pub client_tick_end: bool,
     /// Runs with all three dimensions in Vanilla's order (`"dimensions": true`).
     pub dimensions: bool,
+    /// With `dimensions`, the server's view distance and the one the players' clients ask for
+    /// (`"view_distance"`, default 2); the simulation distance stays 2.
+    pub view_distance: u32,
     /// The dimension of the region.
     pub dimension: String,
     /// More regions whose entities the frames hold (with `dimensions`).
     pub views: Vec<View>,
     /// Whether frames hold the players' sleep state, pose and respawn point.
     pub sleep_state: bool,
+    /// Whether frames hold the state of the client players' own random.
+    pub player_rng: bool,
     /// The data pack in the world from the start (`datapacks/<name>/` of this crate).
     pub datapack: Option<String>,
     /// Whether frames hold the players' completed advancement criteria and statistics.
@@ -327,13 +381,28 @@ pub struct WorldSpec {
     /// Whether the client view holds the sounds and hand swings (`"client_effects": true`;
     /// the recorder then records them).
     pub client_effects: bool,
+    /// Whether the client view holds the recipe book packets (`"client_recipes": true`; the
+    /// recorder then records them).
+    pub client_recipes: bool,
+    /// Whether the client view holds the particles and block events (`"client_particles":
+    /// true`; the recorder then records them).
+    pub client_particles: bool,
     /// Whether the client view holds the locator bar packets (`"client_waypoints": true`; the
     /// recorder then records them).
     pub client_waypoints: bool,
+    /// Whether the client view holds every packet in order (`"client_packets": true`; the
+    /// recorder then records them as `"wire"`).
+    pub client_packets: bool,
     /// Whether the client view also holds level and entity events (`"client_view": "events"`).
     pub view_events: bool,
+    /// The packet classes frames hold (`"client_classes"`).
+    pub client_classes: crate::packet_class::Classes,
     /// Whether the End generates like a new Vanilla world (`"end": "normal"`).
     pub normal_end: bool,
+    /// Whether the world is a hardcore world (`"hardcore": true`).
+    pub hardcore: bool,
+    /// Server settings of a recorded session (`"server"`).
+    pub server: ServerSpec,
     /// Experimental feature flags of the world (`"features"`).
     pub features: Vec<String>,
     /// Whether frames hold the region's block entities (`"block_entities": true`, #244).
@@ -416,13 +485,21 @@ pub struct PacketOp {
 
 impl PacketOp {
     /// The body with the network id of the target (if any) in place of its leading VarInt
-    /// (`spectator_action`: the target's UUID as the body).
+    /// (`teleport_to_entity`: the target's UUID as the body; `spectator_action`: the optional id).
     pub fn body(&self, target: Option<(i32, u128)>) -> Result<Vec<u8>, String> {
         let Some((id, uuid)) = target else {
             return Ok(self.data.clone());
         };
-        if self.packet == "spectator_action" {
-            return Ok(uuid.to_be_bytes().to_vec());
+        match self.packet.as_str() {
+            // The target's UUID is the whole body.
+            "teleport_to_entity" => return Ok(uuid.to_be_bytes().to_vec()),
+            // `OPTIONAL_VAR_INT`: 0 for none, else the id + 1.
+            "spectator_action" => {
+                let mut out = Vec::with_capacity(5);
+                soulshale_protocol::codec::write_varint(&mut out, id.wrapping_add(1));
+                return Ok(out);
+            }
+            _ => {}
         }
         let skip = self
             .data
@@ -439,7 +516,12 @@ impl PacketOp {
 
 /// Hex text of bytes (`data` of packet actions).
 pub fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 fn from_hex(text: &str) -> Result<Vec<u8>, String> {
@@ -547,6 +629,8 @@ pub struct Divergence {
 /// A scenario entity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EntitySpec {
+    /// Player random at a recorded join or checkpoint.
+    pub random_state: Option<i64>,
     /// Name in the trace.
     pub name: String,
     /// Entity type, e.g. `minecraft:zombie`.
@@ -577,6 +661,9 @@ pub struct EntitySpec {
     pub join: Option<u32>,
     /// The player is an operator (`"op": true`).
     pub op: bool,
+    /// The dimension a player joins in (`"dimension"`, with `dimensions`); `None`: the
+    /// overworld.
+    pub dimension: Option<String>,
 }
 
 impl EntitySpec {
@@ -585,10 +672,22 @@ impl EntitySpec {
         self.kind == "minecraft:player"
     }
 
+    /// The player's game mode (`"game_mode"`, default survival).
+    pub fn game_mode(&self) -> Result<soulshale_config::GameMode, String> {
+        use soulshale_config::GameMode;
+        match self.game_mode.as_deref() {
+            None | Some("survival") => Ok(GameMode::Survival),
+            Some("creative") => Ok(GameMode::Creative),
+            Some("adventure") => Ok(GameMode::Adventure),
+            Some("spectator") => Ok(GameMode::Spectator),
+            Some(m) => Err(format!("unknown game mode `{m}`")),
+        }
+    }
+
     /// The fixed UUID of the scenario entity with index `index` (`ScenarioEntities.uuid`).
     pub fn uuid(&self, index: usize) -> u128 {
         let most = 0x5641_4E49_0000_0000_u64 | (index as u64 + 1);
-        (u128::from(most) << 64) | u128::from(self.seed as u64)
+        (u128::from(most) << 64) | u128::from(self.seed.cast_unsigned())
     }
 }
 
@@ -720,131 +819,52 @@ impl Scenario {
             t => return Err(format!("unknown tier `{t}`")),
         };
         let world = v.get("world");
-        let layers = match world.and_then(|w| w.get("layers")) {
-            Some(l) => l
-                .as_array()
-                .ok_or("world.layers must be an array")?
-                .iter()
-                .map(|l| {
-                    let block = l.get(0).and_then(Value::as_str);
-                    let height = l.get(1).and_then(Value::as_u64);
-                    match (block, height) {
-                        (Some(b), Some(h)) => Ok((b.to_owned(), u32::try_from(h).unwrap_or(0))),
-                        _ => Err("a layer is [block, height]".to_owned()),
-                    }
-                })
-                .collect::<Result<_, _>>()?,
-            None => vec![
-                ("minecraft:bedrock".to_owned(), 1),
-                ("minecraft:dirt".to_owned(), 2),
-                ("minecraft:grass_block".to_owned(), 1),
-            ],
-        };
-        let rules: BTreeMap<String, String> = v
-            .get("rules")
-            .and_then(Value::as_object)
-            .map(|r| {
-                r.iter()
-                    .map(|(k, v)| {
-                        let v = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
-                        (k.clone(), v)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let world_number = |key: &str| world.and_then(|w| w.get(key)).and_then(Value::as_i64);
+        let layers = layers(world)?;
+        let rules = rules(&v);
         let random_ticks = rules
             .get("random_tick_speed")
             .is_some_and(|speed| speed != "0");
         let region = v.get("region").ok_or("region is missing")?;
         let (min, max) = (pos(region.get(0))?, pos(region.get(1))?);
         let forced = forced_around(min, max);
-        let dimensions = v
-            .get("dimensions")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let dimensions = flag(&v, "dimensions", false);
+        let view_distance = view_distance(&v)?;
         let dimension = v
             .get("dimension")
             .and_then(Value::as_str)
             .unwrap_or(OVERWORLD)
             .to_owned();
-        let views = v
-            .get("views")
-            .and_then(Value::as_array)
-            .map(|views| {
-                views
-                    .iter()
-                    .map(|view| {
-                        let region = view.get("region").ok_or("a view needs a region")?;
-                        let (min, max) = (pos(region.get(0))?, pos(region.get(1))?);
-                        Ok(View {
-                            dimension: view
-                                .get("dimension")
-                                .and_then(Value::as_str)
-                                .ok_or("a view needs a dimension")?
-                                .to_owned(),
-                            min,
-                            max,
-                            forced: forced_around(min, max),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, String>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
+        let views = views(&v)?;
+        let (entities, snapshot_dimensions) = parsing::entities(&v, dimensions)?;
         let datapack = v.get("datapack").and_then(Value::as_str).map(str::to_owned);
         let level = world
             .and_then(|w| w.get("level"))
             .and_then(Value::as_str)
             .map(std::path::PathBuf::from);
-        if !dimensions
-            && (dimension != OVERWORLD
-                || !views.is_empty()
-                || datapack.is_some()
-                || level.is_some())
-        {
-            return Err(
-                "a region in another dimension, views, a data pack and world.level need \"dimensions\""
-                    .to_owned(),
-            );
+        if !dimensions && (dimension != OVERWORLD || !views.is_empty()) {
+            return Err(NEEDS_DIMENSIONS.to_owned());
         }
-        let progress_state = v
-            .get("progress_state")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        if !dimensions && (datapack.is_some() || level.is_some()) {
+            return Err(NEEDS_DIMENSIONS.to_owned());
+        }
+        let progress_state = flag(&v, "progress_state", false);
         if progress_state && !dimensions {
             return Err("\"progress_state\" needs \"dimensions\"".to_owned());
         }
         let view_events = v.get("client_view").and_then(Value::as_str) == Some("events");
-        let client_view = view_events
-            || v.get("client_view")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-        let client_attributes = v
-            .get("client_attributes")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let client_combat = v
-            .get("client_combat")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let client_effects = v
-            .get("client_effects")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let client_waypoints = v
-            .get("client_waypoints")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let features: Vec<String> = v
-            .get("features")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let client_view = view_events || flag(&v, "client_view", false);
+        let client_attributes = flag(&v, "client_attributes", false);
+        let client_combat = flag(&v, "client_combat", false);
+        let client_effects = flag(&v, "client_effects", false);
+        let client_recipes = flag(&v, "client_recipes", false);
+        let client_particles = flag(&v, "client_particles", false);
+        let client_waypoints = flag(&v, "client_waypoints", false);
+        let client_packets = flag(&v, "client_packets", false);
+        if client_packets && !client_view {
+            return Err("\"client_packets\" needs \"client_view\"".to_owned());
+        }
+        let features = features(&v);
         if !features.is_empty() && dimensions {
             return Err("\"features\" cannot be used with \"dimensions\"".to_owned());
         }
@@ -853,52 +873,34 @@ impl Scenario {
             Some("normal") => true,
             Some(other) => return Err(format!("unknown \"end\" {other}: flat or normal")),
         };
-        if (client_view || normal_end) && !dimensions {
-            return Err("\"client_view\" and \"end\" need \"dimensions\"".to_owned());
+        let hardcore = v.get("hardcore").and_then(Value::as_bool).unwrap_or(false);
+        if (client_view || normal_end || hardcore) && !dimensions {
+            return Err("\"client_view\", \"end\" and \"hardcore\" need \"dimensions\"".to_owned());
         }
         let ops = |key: &str, actions: bool| -> Result<Vec<Op>, String> {
             v.get(key)
                 .and_then(Value::as_array)
-                .map(|a| a.iter().map(|o| op(o, actions)).collect())
-                .unwrap_or(Ok(Vec::new()))
+                .map_or(Ok(Vec::new()), |a| {
+                    a.iter().map(|o| op(o, actions)).collect()
+                })
         };
+        let actions = ops("actions", true)?;
         Ok(Self {
             name: name.to_owned(),
             sha1: golden::text_sha1(text),
-            description: v
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+            description: text_or(&v, "description", ""),
             tier,
             world: WorldSpec {
-                seed: world
-                    .and_then(|w| w.get("seed"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0),
-                snapshot: world
-                    .and_then(|w| w.get("snapshot"))
-                    .and_then(Value::as_str)
-                    .map(|path| {
-                        // A relative path is in this crate's `scenarios/` (repository scenarios).
-                        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                            .join("scenarios")
-                            .join(path)
-                    }),
-                snapshot_entities: world
-                    .and_then(|w| w.get("entities"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                generated: world
-                    .and_then(|w| w.get("generated"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                unordered_ticks: ["generated", "unordered_ticks"].iter().any(|k| {
-                    world
-                        .and_then(|w| w.get(*k))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                }),
+                game_time: world_number("game_time").unwrap_or(0),
+                overworld_random_state: world_number("overworld_random_state"),
+                seed: world_number("seed").unwrap_or(0),
+                snapshot: snapshot(world),
+                snapshot_entities: world_flag(world, "entities"),
+                snapshot_dimensions,
+                generated: world_flag(world, "generated"),
+                unordered_ticks: ["generated", "unordered_ticks"]
+                    .iter()
+                    .any(|k| world_flag(world, k)),
                 biome: world
                     .and_then(|w| w.get("biome"))
                     .and_then(Value::as_str)
@@ -906,90 +908,96 @@ impl Scenario {
                     .to_owned(),
                 layers,
                 rules,
-                profile: v
-                    .get("profile")
-                    .and_then(Value::as_str)
-                    .unwrap_or("vanilla")
-                    .to_owned(),
-                config: v
-                    .get("config")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                profile: text_or(&v, "profile", "vanilla"),
+                config: text_or(&v, "config", ""),
                 time: v.get("time").and_then(Value::as_i64),
                 region: (pos(region.get(0))?, pos(region.get(1))?),
                 forced,
-                light: v.get("entities").is_some()
-                    || random_ticks
-                    || v.get("light").and_then(Value::as_bool).unwrap_or(false),
-                observe_light: v.get("light").and_then(Value::as_bool).unwrap_or(false),
-                difficulty: v
-                    .get("difficulty")
-                    .and_then(Value::as_str)
-                    .unwrap_or("normal")
-                    .to_owned(),
-                weather: v
-                    .get("weather")
-                    .and_then(Value::as_str)
-                    .unwrap_or("clear")
-                    .to_owned(),
-                level_rng: v.get("level_rng").and_then(Value::as_bool).unwrap_or(false),
-                block_entities: v
-                    .get("block_entities")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                feedback: v.get("feedback").and_then(Value::as_bool).unwrap_or(false),
+                light: v.get("entities").is_some() || random_ticks || flag(&v, "light", false),
+                observe_light: flag(&v, "light", false),
+                difficulty: text_or(&v, "difficulty", "normal"),
+                weather: text_or(&v, "weather", "clear"),
+                level_rng: flag(&v, "level_rng", false),
+                block_entities: flag(&v, "block_entities", false),
+                feedback: flag(&v, "feedback", false),
                 level,
-                scores: v.get("scores").and_then(Value::as_bool).unwrap_or(false),
-                client_tick_end: v
-                    .get("client_tick_end")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                player_state: v
-                    .get("player_state")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                scores: flag(&v, "scores", false),
+                client_tick_end: flag(&v, "client_tick_end", true),
+                player_state: flag(&v, "player_state", false),
                 dimensions,
+                view_distance,
                 dimension,
                 views,
-                sleep_state: v
-                    .get("sleep_state")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                sleep_state: flag(&v, "sleep_state", false),
+                player_rng: flag(&v, "player_rng", false),
                 datapack,
                 progress_state,
                 client_view,
                 client_attributes,
                 client_combat,
                 client_effects,
+                client_recipes,
+                client_particles,
                 client_waypoints,
+                client_packets,
                 view_events,
+                client_classes: client_classes(&v, &actions, dimensions)?,
                 normal_end,
+                hardcore,
+                server: ServerSpec::parse(v.get("server"))?,
                 features,
             },
             min,
             max,
-            ticks: v
-                .get("ticks")
-                .and_then(Value::as_u64)
-                .and_then(|t| u32::try_from(t).ok())
-                .ok_or("ticks is missing")?,
+            ticks: ticks(&v)?,
             setup: ops("setup", false)?,
-            actions: ops("actions", true)?,
-            entities: v
-                .get("entities")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().map(entity).collect())
-                .unwrap_or(Ok(Vec::new()))?,
+            actions,
+            entities,
             diverges: divergence(name)?,
             entity_seed: v
                 .get("entity_seed")
                 .and_then(Value::as_i64)
-                .or_else(|| world.and_then(|w| w.get("seed")).and_then(Value::as_i64))
+                .or_else(|| world_number("seed"))
                 .unwrap_or(0),
         })
     }
 }
+
+/// The scenario's `"ticks"`.
+fn ticks(v: &Value) -> Result<u32, String> {
+    v.get("ticks")
+        .and_then(Value::as_u64)
+        .and_then(|t| u32::try_from(t).ok())
+        .ok_or_else(|| "ticks is missing".to_owned())
+}
+
+/// The packet classes of `"client_classes"` for the scenario's `actions`.
+fn client_classes(
+    v: &Value,
+    actions: &[Op],
+    dimensions: bool,
+) -> Result<crate::packet_class::Classes, String> {
+    let names: Vec<String> = v
+        .get("client_classes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            c.as_str()
+                .map(str::to_owned)
+                .ok_or("client classes are names")
+        })
+        .collect::<Result<_, _>>()?;
+    let classes = crate::packet_class::Classes::of(&names, actions)?;
+    if !classes.is_empty() && !dimensions {
+        return Err("\"client_classes\" need \"dimensions\"".to_owned());
+    }
+    Ok(classes)
+}
+
+/// The error of a scenario that uses what only the dimensions setup has.
+const NEEDS_DIMENSIONS: &str =
+    "a region in another dimension, views, a data pack and world.level need \"dimensions\"";
 
 /// The chunks of a region and one chunk around them.
 fn forced_around(min: BlockPos, max: BlockPos) -> Vec<ChunkPos> {
@@ -1056,12 +1064,15 @@ fn entity(v: &Value) -> Result<EntitySpec, String> {
     let kind = s("type").ok_or("an entity needs a type")?;
     let seed = v.get("seed").and_then(Value::as_i64);
     let rot = |i: usize| {
-        v.get("rot")
-            .and_then(|r| r.get(i))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0) as f32
+        jcast::d2f(
+            v.get("rot")
+                .and_then(|r| r.get(i))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0),
+        )
     };
     Ok(EntitySpec {
+        random_state: v.get("random_state").and_then(Value::as_i64),
         name: s("name").ok_or("an entity needs a name")?,
         pos: vec3(v.get("pos"))?,
         rot: [rot(0), rot(1)],
@@ -1108,6 +1119,12 @@ fn entity(v: &Value) -> Result<EntitySpec, String> {
             None => None,
         },
         op: v.get("op").and_then(Value::as_bool).unwrap_or(false),
+        dimension: match s("dimension") {
+            Some(d) if kind != "minecraft:player" => {
+                return Err(format!("{kind} cannot start in {d}: only players can"));
+            }
+            d => d.filter(|d| d != OVERWORLD),
+        },
         kind,
     })
 }
@@ -1134,71 +1151,10 @@ fn op(v: &Value, action: bool) -> Result<Op, String> {
         o => return Err(format!("unknown op {o:?}")),
     };
     if kind == OpKind::Packet {
-        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
-        let tick = v
-            .get("tick")
-            .and_then(Value::as_u64)
-            .and_then(|t| u32::try_from(t).ok())
-            .filter(|&t| t >= 1)
-            .ok_or("an action needs a tick >= 1")?;
-        return Ok(Op {
-            tick,
-            kind,
-            packet: Some(PacketOp {
-                entity: s("entity").ok_or("packet needs an entity")?,
-                packet: s("packet").ok_or("packet needs a packet name")?,
-                data: from_hex(&s("data").unwrap_or_default())?,
-                target: s("target"),
-            }),
-            ..Op::default()
-        });
+        return packet_op(v, kind);
     }
     if matches!(kind, OpKind::Use | OpKind::Attack) {
-        let tick = v
-            .get("tick")
-            .and_then(Value::as_u64)
-            .and_then(|t| u32::try_from(t).ok())
-            .filter(|&t| t >= 1)
-            .ok_or("an action needs a tick >= 1")?;
-        let p = pos(v.get("pos"))?;
-        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
-        let hit = match v.get("hit").and_then(Value::as_array) {
-            Some(a) if a.len() == 3 => Some([
-                a[0].as_f64().ok_or("bad hit")?,
-                a[1].as_f64().ok_or("bad hit")?,
-                a[2].as_f64().ok_or("bad hit")?,
-            ]),
-            Some(_) => return Err("hit needs three numbers".to_owned()),
-            None => None,
-        };
-        return Ok(Op {
-            tick,
-            kind,
-            from: p,
-            to: p,
-            player_use: Some(PlayerUse {
-                entity: s("entity").ok_or("use needs an entity")?,
-                attack: kind == OpKind::Attack,
-                air: false,
-                pos: p,
-                face: s("face").unwrap_or_else(|| "up".to_owned()),
-                hit,
-                item: s("item"),
-                count: v
-                    .get("count")
-                    .and_then(Value::as_i64)
-                    .and_then(|c| i32::try_from(c).ok())
-                    .unwrap_or(1),
-                components: s("components"),
-                offhand: v.get("hand").and_then(Value::as_str) == Some("off"),
-                sneak: v.get("sneak").and_then(Value::as_bool).unwrap_or(false),
-                food: v
-                    .get("food")
-                    .and_then(Value::as_i64)
-                    .and_then(|f| i32::try_from(f).ok()),
-            }),
-            ..Op::default()
-        });
+        return use_op(v, kind);
     }
     if kind == OpKind::Command {
         let tick = v
@@ -1220,35 +1176,7 @@ fn op(v: &Value, action: bool) -> Result<Op, String> {
         });
     }
     if matches!(kind, OpKind::Force | OpKind::Unforce | OpKind::Restart) {
-        let chunks = match v.get("chunks").and_then(Value::as_array) {
-            Some(_) if kind == OpKind::Restart => return Err("restart takes no chunks".to_owned()),
-            Some(list) => list
-                .iter()
-                .map(|c| {
-                    let c = |i: usize| {
-                        c.get(i)
-                            .and_then(Value::as_i64)
-                            .and_then(|v| i32::try_from(v).ok())
-                            .ok_or_else(|| format!("bad chunk {c:?}"))
-                    };
-                    Ok(ChunkPos::new(c(0)?, c(1)?))
-                })
-                .collect::<Result<_, String>>()?,
-            None if kind == OpKind::Restart => Vec::new(),
-            None => return Err("a chunk op needs chunks".to_owned()),
-        };
-        let tick = v
-            .get("tick")
-            .and_then(Value::as_u64)
-            .and_then(|t| u32::try_from(t).ok())
-            .filter(|&t| t >= 1)
-            .ok_or("an action needs a tick >= 1")?;
-        return Ok(Op {
-            tick,
-            kind,
-            chunks,
-            ..Op::default()
-        });
+        return chunk_op(v, kind);
     }
     let tick = if action {
         v.get("tick")
@@ -1294,69 +1222,7 @@ fn op(v: &Value, action: bool) -> Result<Op, String> {
         });
     }
     if matches!(kind, OpKind::UseItem | OpKind::Interact) {
-        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
-        return Ok(Op {
-            tick,
-            kind,
-            use_item: Some(UseItemOp {
-                entity: s("entity").ok_or("use_item needs an entity")?,
-                item: s("item"),
-                count: v
-                    .get("count")
-                    .and_then(Value::as_i64)
-                    .and_then(|n| i32::try_from(n).ok())
-                    .unwrap_or(1),
-                components: s("components"),
-                mode: match v.get("op").and_then(Value::as_str) {
-                    Some("release_item") => UseMode::Release,
-                    Some("stab") => UseMode::Stab,
-                    Some("attack_entity") => {
-                        UseMode::Attack(s("target").ok_or("attack_entity needs a target")?)
-                    }
-                    _ => UseMode::Use,
-                },
-                fall_distance: v.get("fall_distance").and_then(Value::as_f64),
-                food: v
-                    .get("food")
-                    .and_then(Value::as_i64)
-                    .and_then(|f| i32::try_from(f).ok()),
-                inventory: v
-                    .get("inventory")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .map(|e| {
-                        Ok(SlotStack {
-                            slot: e
-                                .get("slot")
-                                .and_then(Value::as_u64)
-                                .and_then(|s| usize::try_from(s).ok())
-                                .ok_or("an inventory entry needs a slot")?,
-                            item: e
-                                .get("item")
-                                .and_then(Value::as_str)
-                                .ok_or("an inventory entry needs an item")?
-                                .to_owned(),
-                            count: e
-                                .get("count")
-                                .and_then(Value::as_i64)
-                                .and_then(|n| i32::try_from(n).ok())
-                                .unwrap_or(1),
-                            components: e
-                                .get("components")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                        })
-                    })
-                    .collect::<Result<_, String>>()?,
-                target: if kind == OpKind::Interact {
-                    Some(s("target").ok_or("interact needs a target")?)
-                } else {
-                    None
-                },
-            }),
-            ..Op::default()
-        });
+        return use_item_op(v, kind, tick);
     }
     if kind == OpKind::Hurt {
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
@@ -1366,10 +1232,11 @@ fn op(v: &Value, action: bool) -> Result<Op, String> {
             hurt: Some(Hurt {
                 entity: s("entity").ok_or("hurt needs an entity")?,
                 by: s("by"),
-                amount: v
-                    .get("amount")
-                    .and_then(Value::as_f64)
-                    .ok_or("hurt needs an amount")? as f32,
+                amount: jcast::d2f(
+                    v.get("amount")
+                        .and_then(Value::as_f64)
+                        .ok_or("hurt needs an amount")?,
+                ),
             }),
             ..Op::default()
         });

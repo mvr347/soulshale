@@ -49,7 +49,7 @@ impl Session {
                 self.java_send(&csb::ClientInformation(info));
             }
             Ok(ClientboundLogin::LoginDisconnect(d)) => {
-                self.kick(&reason_text(&d.reason.0, &self.shared.config.language))
+                self.kick(&reason_text(&d.reason.0, &self.shared.config.language));
             }
             Ok(ClientboundLogin::CustomQuery(q)) => {
                 self.java_send(&soulshale_protocol::packets::login::CustomQueryAnswer {
@@ -167,6 +167,14 @@ impl Session {
             }
             ClientboundPlay::AddEntity(e) => self.add_entity(&e),
             ClientboundPlay::RemoveEntities(r) => self.remove_entities(&r.ids.0),
+            other => self.java_play_more(other, body),
+        }
+    }
+
+    /// The second half of [`Self::java_play`]: entity movement, blocks, inventory, ... and the
+    /// packets handled by id.
+    fn java_play_more(&mut self, packet: ClientboundPlay, body: &[u8]) {
+        match packet {
             ClientboundPlay::MoveEntityPos(m) => {
                 self.move_entity(m.entity_id, Some(&m.delta), None, m.on_ground);
             }
@@ -189,9 +197,10 @@ impl Session {
             ClientboundPlay::EntityPositionSync(s) => {
                 let target = match &s.path {
                     pcb::PositionPath::Linear(p) => *p,
-                    pcb::PositionPath::Stepped(steps) => {
+                    pcb::PositionPath::Stepped(steps, _) => {
                         steps.last().map(|(p, _)| *p).unwrap_or_default()
                     }
+                    pcb::PositionPath::OneStep(p, ..) => *p,
                 };
                 if let Some(e) = self
                     .world
@@ -222,8 +231,8 @@ impl Session {
                 self.send_entity_move(m.entity_id, true, false);
             }
             ClientboundPlay::Waypoint(w) => self.java_waypoint(&w),
-            // Bedrock has no statistics screen (the frontend never asks for them) and no chat
-            // completion besides commands.
+            // Bedrock has no statistics screen (the frontend never asks for them; its pause
+            // menu has nothing to open one from) and no chat completion besides commands.
             ClientboundPlay::AwardStats(_) | ClientboundPlay::CustomChatCompletions(_) => {}
             ClientboundPlay::RotateHead(h) => {
                 if let Some(e) = self
@@ -277,10 +286,10 @@ impl Session {
                 Some((m.amplifier, m.duration, m.flags)),
             ),
             ClientboundPlay::RemoveMobEffect(m) => {
-                self.java_mob_effect(m.entity_id, m.effect, None)
+                self.java_mob_effect(m.entity_id, m.effect, None);
             }
             ClientboundPlay::Cooldown(c) => self.java_cooldown(&c),
-            ClientboundPlay::MapItemData(m) => self.java_map_data(m),
+            ClientboundPlay::MapItemData(m) => self.java_map_data(&m),
             // Bedrock opens written books itself.
             ClientboundPlay::OpenBook(_) => {}
             ClientboundPlay::Unhandled { id } => self.java_unhandled(id, body),

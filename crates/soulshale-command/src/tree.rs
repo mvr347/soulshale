@@ -62,6 +62,9 @@ pub struct Node<C> {
     pub forks: bool,
     /// Custom suggestion provider (sent as `minecraft:ask_server`).
     pub suggests: Option<&'static str>,
+    /// Fixed suggestions the client offers itself (`SuggestLiteralString`, sent as
+    /// `minecraft:literal`); empty for none.
+    pub literal_suggestions: &'static [&'static str],
 }
 
 impl<C> Node<C> {
@@ -94,6 +97,7 @@ pub struct Builder<C> {
     modifier: Option<C>,
     forks: bool,
     suggests: Option<&'static str>,
+    literal_suggestions: &'static [&'static str],
     children: Vec<Builder<C>>,
 }
 
@@ -120,6 +124,7 @@ impl<C> Builder<C> {
             modifier: None,
             forks: false,
             suggests: None,
+            literal_suggestions: &[],
             children: Vec::new(),
         }
     }
@@ -203,6 +208,13 @@ impl<C> Builder<C> {
         self.suggests = Some(provider);
         self
     }
+
+    /// Fixed suggestions (`SuggestLiteralString.suggestLiteral`), offered by the client.
+    #[must_use]
+    pub fn suggests_literal(mut self, values: &'static [&'static str]) -> Self {
+        self.literal_suggestions = values;
+        self
+    }
 }
 
 /// The command tree with its limits.
@@ -231,6 +243,7 @@ impl<C: Copy> Dispatcher<C> {
                 modifier: None,
                 forks: false,
                 suggests: None,
+                literal_suggestions: &[],
             }],
             limits: Limits::default(),
         }
@@ -286,6 +299,7 @@ impl<C: Copy> Dispatcher<C> {
             modifier,
             forks,
             suggests,
+            literal_suggestions,
             children,
         } = builder;
         let name = match &kind {
@@ -293,32 +307,30 @@ impl<C: Copy> Dispatcher<C> {
             NodeKind::Argument { name, .. } => name.clone(),
             NodeKind::Root => String::new(),
         };
-        let id = match self.child(parent, &name) {
-            Some(existing) => {
-                if let Some(node) = self.nodes.get_mut(existing.0)
-                    && command.is_some()
-                {
-                    node.command = command;
-                }
-                existing
+        let id = if let Some(existing) = self.child(parent, &name) {
+            if let Some(node) = self.nodes.get_mut(existing.0)
+                && command.is_some()
+            {
+                node.command = command;
             }
-            None => {
-                let id = NodeId(self.nodes.len());
-                self.nodes.push(Node {
-                    kind,
-                    children: Vec::new(),
-                    requirement,
-                    command,
-                    redirect,
-                    modifier,
-                    forks,
-                    suggests,
-                });
-                if let Some(p) = self.nodes.get_mut(parent.0) {
-                    p.children.push(id);
-                }
-                id
+            existing
+        } else {
+            let id = NodeId(self.nodes.len());
+            self.nodes.push(Node {
+                kind,
+                children: Vec::new(),
+                requirement,
+                command,
+                redirect,
+                modifier,
+                forks,
+                suggests,
+                literal_suggestions,
+            });
+            if let Some(p) = self.nodes.get_mut(parent.0) {
+                p.children.push(id);
             }
+            id
         };
         for child in children {
             self.add_child(id, child);
@@ -366,6 +378,7 @@ impl<C: Copy> Dispatcher<C> {
             modifier: node.redirect.and(node.modifier),
             forks: node.redirect.is_some() && node.forks,
             suggests: None,
+            literal_suggestions: &[],
         };
         let new = NodeId(self.nodes.len());
         self.nodes.push(copy);

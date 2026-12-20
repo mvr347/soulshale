@@ -71,10 +71,12 @@ pub(crate) mod declared {
 
 interface! {
     /// Subscribing to events, and plugin events.
-    pub interface Events = "soulshale.events" (1, 24), export soulshale_events {
+    pub interface Events = "soulshale.events" (1, 34), export soulshale_events {
         /// Adds a handler; writes its handle. In `load`, and since 1.14 also while the plugin
         /// is enabled, from any thread: a dispatch that is running keeps its handlers, the
-        /// next one of the kind calls the new handler too.
+        /// next one of the kind calls the new handler too. Since 1.25
+        /// [`crate::status::UNSUPPORTED`] for a built-in kind the server never fires
+        /// ([`Events::fired_kinds`]).
         fn subscribe(plugin: PluginId, spec: In<SubscribeSpec>) -> u64 [host];
         /// Removes a handler by its handle, at any time; calls that are running finish first.
         fn unsubscribe(plugin: PluginId, handler: u64) [host];
@@ -86,6 +88,23 @@ interface! {
         /// context, whose subjects the handlers may touch. Writes whether a handler cancelled
         /// it.
         fn fire(plugin: PluginId, ctx: Ctx, kind: u32, data: Bytes) -> Bool [host];
+        /// Since 1.25. The built-in event kinds the server fires, in ascending order; the
+        /// others never arrive. Plugin events ([`Events::kind_of`]) always do.
+        fn fired_kinds(plugin: PluginId) -> Each<u32> [host];
+        /// Since 1.28. In an event handler (`ctx` its context): when no other plugin's handler
+        /// runs after it in this dispatch, skips the plugin's own handlers still to come and
+        /// writes true; the handler does their work itself, at once (a plugin subscribed once
+        /// per priority, so that other plugins' handlers run between its stages, runs all its
+        /// stages in one call; it keeps a `MONITOR` stage from changing whether the event is
+        /// cancelled itself). Writes false otherwise and changes nothing.
+        fn take_stages(plugin: PluginId, ctx: Ctx) -> Bool [host];
+        /// Since 1.33. Fires a voice chat event (`kind` one of [`event::VOICE_CONNECTED`],
+        /// [`event::VOICE_DISCONNECTED`] and [`event::VOICE_SPEAK`], [`VoiceEvent`]) for
+        /// `player` to the handlers of every plugin, on the calling thread and on no owner:
+        /// the voice chat plugin tells the others about its players. Writes whether a handler
+        /// cancelled it (only `VOICE_SPEAK` may be). Costs one mask check while no plugin
+        /// listens. [`crate::status::INVALID_ARGUMENT`] for another kind.
+        fn fire_voice(plugin: PluginId, kind: u32, player: Uuid, whispering: Bool) -> Bool [host];
     }
 }
 

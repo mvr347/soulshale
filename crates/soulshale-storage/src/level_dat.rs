@@ -51,6 +51,10 @@ pub struct Spawn {
 
 /// The contents of `level.dat`'s `Data` compound.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "the independent flags of Vanilla's level.dat"
+)]
 pub struct LevelData {
     /// `LevelName`.
     pub level_name: String,
@@ -81,6 +85,8 @@ pub struct LevelData {
     /// Every other field (`DataPacks`, `enabled_features`, `removed_features`,
     /// `singleplayer_uuid`, fields of other servers, ...).
     pub other: Compound,
+    /// Tags of the file root beside `Data` (of mod loaders, other servers), kept as they are.
+    pub root: Compound,
 }
 
 impl LevelData {
@@ -106,6 +112,7 @@ impl LevelData {
                     .with("Enabled", List(vec![Tag::from("vanilla")]))
                     .with("Disabled", List(Vec::new())),
             ),
+            root: Compound::new(),
         }
     }
 
@@ -113,16 +120,21 @@ impl LevelData {
     /// `None` if the world has neither.
     pub fn read(world_dir: &Path) -> io::Result<Option<LevelData>> {
         let root = files::read_gzip_nbt_or_old(&world_dir.join("level.dat"))?;
-        Ok(root.map(|mut root| match root.remove("Data") {
-            Some(Tag::Compound(data)) => LevelData::from_nbt(data),
-            _ => LevelData::from_nbt(Compound::new()),
+        Ok(root.map(|mut root| {
+            let mut level = match root.remove("Data") {
+                Some(Tag::Compound(data)) => LevelData::from_nbt(data),
+                _ => LevelData::from_nbt(Compound::new()),
+            };
+            level.root = root;
+            level
         }))
     }
 
     /// Writes `<world_dir>/level.dat` like Vanilla: atomically, the previous file kept as
     /// `level.dat_old`. Sets `LastPlayed` to now.
     pub fn write(&self, world_dir: &Path) -> io::Result<()> {
-        let root = Compound::new().with("Data", self.to_nbt());
+        let mut root = self.root.clone();
+        root.insert("Data", self.to_nbt());
         files::write_gzip_nbt(&world_dir.join("level.dat"), &root, true)
     }
 
@@ -221,7 +233,9 @@ impl LevelData {
     pub fn from_nbt(mut data: Compound) -> LevelData {
         let mut take = |name: &str| data.remove(name);
         let int = |tag: Option<Tag>| tag.as_ref().and_then(Tag::as_i64);
-        let flag = |tag: Option<Tag>, default: bool| int(tag).map_or(default, |v| v != 0);
+        let flag = |tag: Option<Tag>, default: bool| {
+            tag.as_ref().and_then(Tag::as_bool).unwrap_or(default)
+        };
         let string = |tag: Option<Tag>| match tag {
             Some(Tag::String(s)) => Some(s),
             _ => None,
@@ -286,33 +300,24 @@ impl LevelData {
         let legacy_difficulty = int(take("Difficulty"));
         let legacy_locked = take("DifficultyLocked");
         let legacy_hardcore = take("hardcore");
-        match take("difficulty_settings") {
-            Some(Tag::Compound(settings)) => {
-                if let Some(name) = settings.get("difficulty").and_then(Tag::as_str) {
-                    name.clone_into(&mut out.difficulty);
-                }
-                let flag = |name| {
-                    settings
-                        .get(name)
-                        .and_then(Tag::as_i64)
-                        .is_some_and(|v| v != 0)
-                };
-                out.hardcore = flag("hardcore");
-                out.difficulty_locked = flag("locked");
+        if let Some(Tag::Compound(settings)) = take("difficulty_settings") {
+            if let Some(name) = settings.get("difficulty").and_then(Tag::as_str) {
+                name.clone_into(&mut out.difficulty);
             }
-            _ => {
-                if let Some(id) = legacy_difficulty {
-                    out.difficulty = match id {
-                        0 => "peaceful",
-                        1 => "easy",
-                        3 => "hard",
-                        _ => "normal",
-                    }
-                    .to_owned();
+            out.hardcore = settings.get_bool_or("hardcore", false);
+            out.difficulty_locked = settings.get_bool_or("locked", false);
+        } else {
+            if let Some(id) = legacy_difficulty {
+                match id {
+                    0 => "peaceful",
+                    1 => "easy",
+                    3 => "hard",
+                    _ => "normal",
                 }
-                out.difficulty_locked = flag(legacy_locked, false);
-                out.hardcore = flag(legacy_hardcore, false);
+                .clone_into(&mut out.difficulty);
             }
+            out.difficulty_locked = flag(legacy_locked, false);
+            out.hardcore = flag(legacy_hardcore, false);
         }
         if data.get(SOULSHALE).is_none()
             && let Some(own) = data.remove(LEGACY)
@@ -362,8 +367,8 @@ impl LevelData {
         });
         data.insert("spawn", spawn.to_nbt());
         data.insert("Time", self.game_time);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = soulshale_platform::time::wall()
+            .duration_since(soulshale_platform::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
         data.insert("LastPlayed", now);
         data.insert("LevelName", self.level_name.as_str());
@@ -569,6 +574,6 @@ mod tests {
         assert_eq!(again.spawn, level.spawn);
         assert_eq!(again.game_time, level.game_time);
         assert_kept(data, &again.to_nbt(), &["LastPlayed"]);
-        std::fs::remove_dir_all(&out).unwrap();
+        soulshale_platform::fs::remove_dir_all(&out).unwrap();
     }
 }

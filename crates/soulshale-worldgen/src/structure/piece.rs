@@ -5,6 +5,8 @@
 //! trait's provided methods are the base class helpers (`placeBlock`, `generateBox`, …) with
 //! Vanilla's semantics, and implementations override what Vanilla's subclasses override.
 
+use soulshale_base::jcast;
+use soulshale_data::block::property::FACING;
 use std::any::Any;
 use std::fmt;
 
@@ -14,9 +16,8 @@ use soulshale_chunk::HeightmapKind;
 use soulshale_data::block::{BlockState, flags, ids};
 use soulshale_nbt::{Compound, Tag};
 
-use crate::behaviour;
 use crate::feature::kinds::terrain::schedule_fluid_tick;
-use crate::feature::region::{WorldGenRegion, block_entity_type};
+use crate::feature::region::WorldGenRegion;
 use crate::generator::TerrainGenerator;
 use crate::template::transform::{mirror_state, rotate_state};
 use crate::template::{BoundingBox, Mirror, Rotation};
@@ -526,17 +527,17 @@ pub trait StructurePiece: Any + Send + Sync + fmt::Debug {
         fill: BlockState,
         skip_air: bool,
     ) {
-        let diag_x = (x1 - x0 + 1) as f32;
-        let diag_y = (y1 - y0 + 1) as f32;
-        let diag_z = (z1 - z0 + 1) as f32;
-        let cx = x0 as f32 + diag_x / 2.0;
-        let cz = z0 as f32 + diag_z / 2.0;
+        let diag_x = jcast::i2f(x1 - x0 + 1);
+        let diag_y = jcast::i2f(y1 - y0 + 1);
+        let diag_z = jcast::i2f(z1 - z0 + 1);
+        let cx = jcast::i2f(x0) + diag_x / 2.0;
+        let cz = jcast::i2f(z0) + diag_z / 2.0;
         for y in y0..=y1 {
-            let dy = (y - y0) as f32 / diag_y;
+            let dy = jcast::i2f(y - y0) / diag_y;
             for x in x0..=x1 {
-                let dx = (x as f32 - cx) / (diag_x * 0.5);
+                let dx = (jcast::i2f(x) - cx) / (diag_x * 0.5);
                 for z in z0..=z1 {
-                    let dz = (z as f32 - cz) / (diag_z * 0.5);
+                    let dz = (jcast::i2f(z) - cz) / (diag_z * 0.5);
                     if skip_air && self.get_block(level, x, y, z, chunk_bb).is_air() {
                         continue;
                     }
@@ -615,7 +616,7 @@ pub trait StructurePiece: Any + Send + Sync + fmt::Debug {
         let state = with_facing(ids::DISPENSER.default_state(), facing);
         self.place_block(level, state, x, y, z, chunk_bb);
         if matches!(
-            block_entity_type(level.block(pos)),
+            level.block_entity_id(pos),
             Some("minecraft:dispenser" | "minecraft:dropper")
         ) {
             set_loot_table(level, pos, loot_table, random.next_long());
@@ -638,12 +639,7 @@ impl dyn StructurePiece {
 
 /// `state.setValue(FACING, direction)` (the state is returned unchanged without the property).
 pub fn with_facing(state: BlockState, direction: Direction) -> BlockState {
-    state
-        .with(
-            "facing",
-            crate::template::transform::direction_name(direction),
-        )
-        .unwrap_or(state)
+    state.with(FACING, direction).unwrap_or(state)
 }
 
 /// `StructurePiece.makeBoundingBox(x, y, z, direction, width, height, depth)`.
@@ -673,7 +669,7 @@ pub const HORIZONTAL: [Direction; 4] = [
 
 /// `getRandomHorizontalDirection(random)`: `Direction.Plane.HORIZONTAL.getRandomDirection`.
 pub fn random_horizontal_direction<R: RandomSource + ?Sized>(random: &mut R) -> Direction {
-    HORIZONTAL[random.next_int_bounded(4) as usize]
+    HORIZONTAL[jcast::index(random.next_int_bounded(4))]
 }
 
 /// `Direction.get2DDataValue()` of a horizontal direction (south 0, west 1, north 2, east 3).
@@ -695,7 +691,7 @@ pub fn reorient(level: &WorldGenRegion<'_>, pos: BlockPos, state: BlockState) ->
         if neighbour.block() == ids::CHEST {
             return state;
         }
-        if behaviour::is_solid_render(neighbour) {
+        if soulshale_block::is_solid_render(neighbour) {
             if solid_neighbor.is_some() {
                 solid_neighbor = None;
                 break;
@@ -706,11 +702,8 @@ pub fn reorient(level: &WorldGenRegion<'_>, pos: BlockPos, state: BlockState) ->
     if let Some(direction) = solid_neighbor {
         return with_facing(state, direction.opposite());
     }
-    let mut lock = state
-        .value("facing")
-        .and_then(crate::template::transform::direction_by_name)
-        .unwrap_or(Direction::North);
-    let solid = |d: Direction| behaviour::is_solid_render(level.block(pos.relative(d)));
+    let mut lock = state.get(FACING).unwrap_or(Direction::North);
+    let solid = |d: Direction| soulshale_block::is_solid_render(level.block(pos.relative(d)));
     if solid(lock) {
         lock = lock.opposite();
     }
@@ -739,7 +732,7 @@ pub fn create_chest_at(
     let state = state.unwrap_or_else(|| reorient(level, pos, ids::CHEST.default_state()));
     level.set_block(pos, state, 2);
     if matches!(
-        block_entity_type(level.block(pos)),
+        level.block_entity_id(pos),
         Some("minecraft:chest" | "minecraft:trapped_chest")
     ) {
         set_loot_table(level, pos, loot_table, random.next_long());

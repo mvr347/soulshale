@@ -6,18 +6,18 @@
 //! values ([`Modifiers::set_base`], `None` for nearly every entity), the modifiers in the
 //! effects' [`Modifiers`]. The instances a command or plugin touched (`getInstance`) with their
 //! base values and permanent modifiers are kept for the save: a mob's in its
-//! [`crate::entities::EntityExtra::attributes`], a player's in
+//! [`crate::state::entities::EntityExtra::attributes`], a player's in
 //! [`crate::survival::player::Survival::attributes`]. Changes are marked dirty and reach the
 //! entity's value fields and the clients with its next effect sync.
 
-use soulshale_abi::events::attribute_change;
+use crate::hooks::codes::attribute_change;
 use soulshale_data::entity::EntityTypeId;
 use soulshale_world::entity::EntityId;
 
 use super::Operation;
 use super::attribute::{Attribute, Modifier, Modifiers};
-use crate::entities::Entities;
-use crate::mob::entity_nbt::NbtAttributes;
+use crate::state::Entities;
+use crate::state::mob::entity_nbt::NbtAttributes;
 
 /// The most modifiers an entity keeps (SEC: a command loop cannot grow it without bound).
 pub const MAX_MODIFIERS: usize = 256;
@@ -55,9 +55,9 @@ fn living_with(ents: &Entities, id: EntityId, attribute: Attribute) -> Result<En
 /// Whether a plugin gave the entity the attribute beyond its type's
 /// (`Attributable.registerAttribute`).
 pub fn registered(ents: &Entities, id: EntityId, attribute: Attribute) -> bool {
-    ents.any_part(|p| !p.registered_attributes.is_empty())
+    !ents.kinds.registered_attributes.is_empty()
         && ents
-            .part_of(id)
+            .kinds_of(id)
             .and_then(|p| p.registered_attributes.get(&id))
             .is_some_and(|list| list.contains(&attribute))
 }
@@ -72,8 +72,9 @@ pub fn register(ents: &mut Entities, id: EntityId, attribute: Attribute) -> Resu
     if has_attribute(kind, attribute) || registered(ents, id, attribute) {
         return Ok(());
     }
-    if let Some(part) = ents.part_of_mut(id) {
-        part.registered_attributes
+    if let Some(kinds) = ents.kinds_of_mut(id) {
+        kinds
+            .registered_attributes
             .entry(id)
             .or_default()
             .push(attribute);
@@ -202,7 +203,7 @@ pub fn modifier_ids(ents: &Entities, id: EntityId, attribute: Attribute) -> Vec<
         .unwrap_or_default()
 }
 
-/// The plugins' [`soulshale_abi::events::event::ENTITY_ATTRIBUTE_CHANGE`]: whether the change may
+/// The plugins' [`crate::hooks::EventKind::EntityAttributeChange`]: whether the change may
 /// happen. Without listeners one branch.
 fn allowed(
     ents: &Entities,
@@ -213,7 +214,7 @@ fn allowed(
     amount: f64,
     operation: Option<Operation>,
 ) -> bool {
-    let Some(hooks) = ents.hooks_for(soulshale_abi::events::event::ENTITY_ATTRIBUTE_CHANGE) else {
+    let Some(hooks) = ents.hooks_for(crate::hooks::EventKind::EntityAttributeChange) else {
         return true;
     };
     let Some(e) = ents.store.get(id) else {
@@ -227,7 +228,7 @@ fn allowed(
         text: modifier.to_owned(),
         amount,
         value: operation.map_or(0, |o| o as i64),
-        ..crate::hooks::Event::new(soulshale_abi::events::event::ENTITY_ATTRIBUTE_CHANGE)
+        ..crate::hooks::Event::new(crate::hooks::EventKind::EntityAttributeChange)
     };
     hooks.event(crate::hooks::HookWorld::entities(ents), &mut ev);
     !ev.cancelled
@@ -284,6 +285,17 @@ fn store_base(
     } else if let Some(p) = ents.player_mut(id) {
         set_own_base(&mut p.survival.effects.modifiers, kind, attribute, value);
     }
+}
+
+/// Set both the live base and its saved instance while the player is out of the store.
+pub fn lent_base(
+    survival: &mut crate::survival::Survival,
+    kind: EntityTypeId,
+    attribute: Attribute,
+    value: f64,
+) {
+    set_own_base(&mut survival.effects.modifiers, kind, attribute, value);
+    survival.attributes.entry(attribute, value).base = value;
 }
 
 fn set_own_base(m: &mut Modifiers, kind: EntityTypeId, attribute: Attribute, value: f64) {
@@ -372,6 +384,57 @@ fn modifiers_mut(ents: &mut Entities, id: EntityId) -> Option<&mut Modifiers> {
         .map(|p| &mut p.survival.effects.modifiers)
 }
 
+fn check_add(list: &Modifiers, attribute: Attribute, modifier: &str) -> Result<()> {
+    if list.of(attribute).any(|m| &*m.id == modifier) {
+        return Err(AttributeError::ModifierPresent);
+    }
+    if list.iter().count() >= MAX_MODIFIERS {
+        return Err(AttributeError::Refused);
+    }
+    Ok(())
+}
+
+fn save_modifier(
+    saved: &mut NbtAttributes,
+    attribute: Attribute,
+    base: f64,
+    modifier: &str,
+    change: Option<(f64, Operation)>,
+) {
+    let entry = saved.entry(attribute, base);
+    entry.modifiers.retain(|m| &*m.id != modifier);
+    if let Some((amount, operation)) = change {
+        entry.modifiers.push(Modifier {
+            attribute,
+            id: modifier.into(),
+            amount,
+            operation,
+        });
+    }
+}
+
+/// Change a permanent modifier while the packet handler owns the player's survival data.
+pub fn lent_modifier(
+    survival: &mut crate::survival::Survival,
+    kind: EntityTypeId,
+    attribute: Attribute,
+    modifier: &str,
+    change: Option<(f64, Operation)>,
+) -> Result<()> {
+    let list = &mut survival.effects.modifiers;
+    let base = list
+        .base(attribute)
+        .unwrap_or_else(|| attribute.base_of(kind));
+    if let Some((amount, operation)) = change {
+        check_add(list, attribute, modifier)?;
+        list.set(attribute, modifier, amount, operation);
+    } else if !list.remove(attribute, modifier) {
+        return Err(AttributeError::NoModifier);
+    }
+    save_modifier(&mut survival.attributes, attribute, base, modifier, change);
+    Ok(())
+}
+
 /// `getInstance(attribute).addPermanentModifier` (`/attribute ... modifier add`): fails when
 /// the id is there already.
 pub fn add_modifier(
@@ -389,12 +452,7 @@ pub fn add_modifier(
     let Some(list) = modifiers(ents, id) else {
         return Err(AttributeError::NotLiving);
     };
-    if list.of(attribute).any(|m| &*m.id == modifier) {
-        return Err(AttributeError::ModifierPresent);
-    }
-    if list.iter().count() >= MAX_MODIFIERS {
-        return Err(AttributeError::Refused);
-    }
+    check_add(list, attribute, modifier)?;
     if event
         && !allowed(
             ents,
@@ -412,15 +470,7 @@ pub fn add_modifier(
         list.set(attribute, modifier, amount, operation);
     }
     with_instances(ents, id, attribute, base, |s| {
-        if let Some(e) = s.get_mut(attribute) {
-            e.modifiers.retain(|m| &*m.id != modifier);
-            e.modifiers.push(Modifier {
-                attribute,
-                id: modifier.into(),
-                amount,
-                operation,
-            });
-        }
+        save_modifier(s, attribute, base, modifier, Some((amount, operation)));
     });
     Ok(())
 }
@@ -461,18 +511,9 @@ pub fn remove_modifier(
         list.remove(attribute, modifier);
     }
     with_instances(ents, id, attribute, base, |s| {
-        if let Some(e) = s.get_mut(attribute) {
-            e.modifiers.retain(|m| &*m.id != modifier);
-        }
+        save_modifier(s, attribute, base, modifier, None);
     });
     Ok(())
 }
 
-/// `LivingEntity.getScale` without the age: the `minecraft:scale` value of a mob or player
-/// (1 for nearly every entity: one branch).
-pub fn scale_of(m: &Modifiers) -> f64 {
-    if m.is_empty() {
-        return 1.0;
-    }
-    m.value(Attribute::SCALE, 1.0)
-}
+pub use crate::player_size::scale_of;

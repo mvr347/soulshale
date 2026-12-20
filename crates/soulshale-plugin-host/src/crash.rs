@@ -8,14 +8,15 @@
 //! unless it crashed the server at the last two runs in a row within a short time (a crash
 //! loop); then one start goes without it (see [`review`]).
 
+use crate::lockcheck::CheckedMutex;
 use soulshale_abi as abi;
+use soulshale_platform::fault::{self, FaultFile};
 use std::cell::{Cell, RefCell};
-use std::ffi::CString;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{OnceLock, PoisonError};
 
 /// The crash file in the plugin folder.
 pub(crate) const CRASH_FILE: &str = ".crashed";
@@ -47,7 +48,7 @@ struct Slot {
     ticking: AtomicU32,
 }
 
-static SLOTS: Mutex<Vec<&'static Slot>> = Mutex::new(Vec::new());
+static SLOTS: CheckedMutex<Vec<&'static Slot>> = CheckedMutex::new("crash.slots", Vec::new());
 
 thread_local! {
     static SLOT: Cell<Option<&'static Slot>> = const { Cell::new(None) };
@@ -173,17 +174,106 @@ pub fn active_plugins() -> Vec<(String, String)> {
         .collect()
 }
 
-/// The crash file of the running host, as a C string for the signal handler.
-static CRASH_PATH: OnceLock<CString> = OnceLock::new();
+/// The crash file of the running host, for the fatal fault report.
+static CRASH_PATH: OnceLock<FaultFile> = OnceLock::new();
+/// The log file a fatal crash writes its line to.
+static LOG_PATH: OnceLock<FaultFile> = OnceLock::new();
 
-/// Remembers where crashes are recorded and installs the fatal signal handlers (once).
+/// Remembers where crashes are recorded and installs the fatal crash report (once).
 pub(crate) fn install(plugins_dir: &Path) {
-    let path = plugins_dir.join(CRASH_FILE);
-    if let Ok(c) = CString::new(path.to_string_lossy().into_owned()) {
-        let _ = CRASH_PATH.set(c);
+    if let Some(file) = FaultFile::new(&plugins_dir.join(CRASH_FILE)) {
+        let _ = CRASH_PATH.set(file);
     }
-    #[cfg(unix)]
-    signals::install();
+    fault::on_fatal(report);
+}
+
+/// A fatal crash (segfault, abort, a Windows access violation or stack overflow) also writes
+/// its line to `log_file` (`logs/latest.log`): the log writer's thread does not get to it any
+/// more. Installs the fatal crash report (once), also without plugins.
+pub fn log_fatal_to(log_file: &Path) {
+    if let Some(file) = FaultFile::new(log_file) {
+        let _ = LOG_PATH.set(file);
+    }
+    fault::on_fatal(report);
+}
+
+/// The report of a fatal fault ([`fault::on_fatal`]): one line on the console and in the log
+/// naming the thread and the plugin it was in, and that plugin in the crash file. Runs inside
+/// the fault handler: no heap, no locks.
+fn report(what: &[u8], secs: u64) {
+    let slot = SLOT.try_with(Cell::get).ok().flatten();
+    // SAFETY: tags are leaked and never freed.
+    let tag = slot.and_then(|slot| unsafe { slot.plugin.load(Ordering::Acquire).as_ref() });
+    let thread = slot.map_or(&b"unknown"[..], |slot| slot.thread.as_bytes());
+    let line = FatalLine::new(secs, what, thread, tag);
+    fault::write_stderr(b"\n");
+    fault::write_stderr(line.bytes());
+    if let Some(log) = LOG_PATH.get() {
+        log.append(line.bytes());
+    }
+    if let Some(tag) = tag
+        && let Some(crash) = CRASH_PATH.get()
+    {
+        crash.append(&tag.line);
+    }
+}
+
+/// The line of a fatal crash, built without the heap inside a signal or exception handler.
+struct FatalLine {
+    buf: [u8; 640],
+    len: usize,
+}
+
+impl FatalLine {
+    /// `[hh:mm:ss] [<thread>/ERROR]: Fatal <what> in thread <thread>`, then the plugin the
+    /// thread was in and where that is recorded, ending with a line break. `secs` are the
+    /// seconds since 1970 (UTC, as the log's times).
+    fn new(secs: u64, what: &[u8], thread: &[u8], tag: Option<&Tag>) -> Self {
+        let mut line = FatalLine {
+            buf: [0; 640],
+            len: 0,
+        };
+        line.push(b"[");
+        line.number((secs / 3600) % 24);
+        line.push(b":");
+        line.number((secs / 60) % 60);
+        line.push(b":");
+        line.number(secs % 60);
+        line.push(b"] [");
+        line.push(thread);
+        line.push(b"/ERROR]: Fatal ");
+        line.push(what);
+        line.push(b" in thread \"");
+        line.push(thread);
+        line.push(b"\"");
+        if let Some(tag) = tag {
+            line.push(b" during a call into plugin ");
+            line.push(tag.id.as_bytes());
+            line.push(b" (recorded in ");
+            line.push(CRASH_PATH.get().map_or(&b".crashed"[..], FaultFile::shown));
+            line.push(b"; the crash report of a Java plugin is hs_err_pid<pid>.log in logs/ or the server folder)");
+        }
+        line.push(b"\n");
+        line
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let n = bytes.len().min(self.buf.len().saturating_sub(self.len));
+        if let (Some(to), Some(from)) = (self.buf.get_mut(self.len..self.len + n), bytes.get(..n)) {
+            to.copy_from_slice(from);
+            self.len += n;
+        }
+    }
+
+    /// Two decimal digits.
+    fn number(&mut self, value: u64) {
+        let digits = [b'0' + (value / 10 % 10) as u8, b'0' + (value % 10) as u8];
+        self.push(&digits);
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.buf.get(..self.len).unwrap_or_default()
+    }
 }
 
 /// This thread starts a tick or a world task the watchdog watches (its heartbeat).
@@ -221,11 +311,11 @@ pub fn record_crash() -> Vec<String> {
             ids.push(tag.id.clone());
         }
     }
-    if let (false, Some(path)) = (text.is_empty(), CRASH_PATH.get()) {
-        let path = Path::new(path.to_str().unwrap_or_default());
-        let mut old = std::fs::read_to_string(path).unwrap_or_default();
+    if let (false, Some(file)) = (text.is_empty(), CRASH_PATH.get()) {
+        let path = file.path();
+        let mut old = soulshale_platform::fs::read_to_string(path).unwrap_or_default();
         old.push_str(&text);
-        let _ = std::fs::write(path, old);
+        let _ = soulshale_platform::fs::write(path, old);
     }
     ids
 }
@@ -254,12 +344,12 @@ pub(crate) fn review(
     skip_crashed: bool,
 ) -> Vec<Crashed> {
     let path = plugins_dir.join(CRASH_FILE);
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = soulshale_platform::fs::read_to_string(&path).unwrap_or_default();
     let (verdicts, kept) = decide(&text, installed, now, skip_crashed);
     if kept.is_empty() {
-        let _ = std::fs::remove_file(&path);
+        let _ = soulshale_platform::fs::remove_file(&path);
     } else {
-        let _ = std::fs::write(&path, kept);
+        let _ = soulshale_platform::fs::write(&path, kept);
     }
     verdicts
 }
@@ -328,124 +418,6 @@ fn decide(
         }
     }
     (verdicts, kept)
-}
-
-#[cfg(unix)]
-mod signals {
-    //! Fatal signal handlers: append the active plugin to the crash file, then hand the signal
-    //! to the previous handler (Rust's stack overflow handler or the default action).
-
-    use std::sync::Once;
-    use std::sync::atomic::Ordering;
-
-    const SIGNALS: [libc::c_int; 5] = [
-        libc::SIGSEGV,
-        libc::SIGBUS,
-        libc::SIGILL,
-        libc::SIGFPE,
-        libc::SIGABRT,
-    ];
-
-    static mut PREVIOUS: [Option<libc::sigaction>; 5] = [None; 5];
-    static INSTALL: Once = Once::new();
-
-    pub(super) fn install() {
-        INSTALL.call_once(|| {
-            for (i, &signal) in SIGNALS.iter().enumerate() {
-                // SAFETY: plain sigaction calls with zero-initialised structs; `PREVIOUS` is
-                // only written here, once, before any handler can run.
-                unsafe {
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    action.sa_sigaction = handler as *const () as libc::sighandler_t;
-                    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-                    libc::sigemptyset(&mut action.sa_mask);
-                    let mut previous: libc::sigaction = std::mem::zeroed();
-                    if libc::sigaction(signal, &action, &mut previous) == 0 {
-                        (*std::ptr::addr_of_mut!(PREVIOUS))[i] = Some(previous);
-                    }
-                }
-            }
-        });
-    }
-
-    /// Writes `parts` to stderr (async-signal-safe).
-    fn say(parts: &[&[u8]]) {
-        for part in parts {
-            // SAFETY: a valid buffer; a failed write is ignored.
-            unsafe { libc::write(libc::STDERR_FILENO, part.as_ptr().cast(), part.len()) };
-        }
-    }
-
-    fn name(signal: libc::c_int) -> &'static [u8] {
-        match signal {
-            libc::SIGSEGV => b"SIGSEGV",
-            libc::SIGBUS => b"SIGBUS",
-            libc::SIGILL => b"SIGILL",
-            libc::SIGFPE => b"SIGFPE",
-            libc::SIGABRT => b"SIGABRT",
-            _ => b"signal",
-        }
-    }
-
-    extern "C" fn handler(signal: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
-        // Only async-signal-safe work: reads of a thread-local pointer, open, write, close and
-        // sigaction.
-        let slot = super::SLOT.with(std::cell::Cell::get);
-        // SAFETY: tags are leaked and never freed.
-        let tag = slot.and_then(|slot| unsafe { slot.plugin.load(Ordering::Acquire).as_ref() });
-        // One line in the log before the process dies, naming the thread and the plugin; a JVM
-        // crash report (hs_err_pid<pid>.log) is in the server folder.
-        match (slot, tag) {
-            (Some(slot), Some(tag)) => say(&[
-                b"\nFatal ",
-                name(signal),
-                b" in thread \"",
-                slot.thread.as_bytes(),
-                b"\" during a call into plugin ",
-                tag.id.as_bytes(),
-                b" (recorded in ",
-                super::CRASH_PATH.get().map_or(&b".crashed"[..], |p| p.as_bytes()),
-                b"; the crash report of a Java plugin is hs_err_pid<pid>.log in the server folder)\n",
-            ]),
-            (Some(slot), None) => say(&[
-                b"\nFatal ",
-                name(signal),
-                b" in thread \"",
-                slot.thread.as_bytes(),
-                b"\"\n",
-            ]),
-            (None, _) => say(&[b"\nFatal ", name(signal), b"\n"]),
-        }
-        if let Some(tag) = tag
-            && let Some(path) = super::CRASH_PATH.get()
-        {
-            // SAFETY: valid C string and buffer; the descriptor is closed again.
-            unsafe {
-                let fd = libc::open(
-                    path.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
-                    0o644,
-                );
-                if fd >= 0 {
-                    libc::write(fd, tag.line.as_ptr().cast(), tag.line.len());
-                    libc::close(fd);
-                }
-            }
-        }
-        let index = SIGNALS.iter().position(|&s| s == signal);
-        // SAFETY: `PREVIOUS` is written once before handlers are installed. Restoring the
-        // previous action and returning re-raises the fault (or lets `abort` finish) under it.
-        unsafe {
-            match index.and_then(|i| (*std::ptr::addr_of!(PREVIOUS))[i]) {
-                Some(previous) => {
-                    libc::sigaction(signal, &previous, std::ptr::null_mut());
-                }
-                None => {
-                    libc::signal(signal, libc::SIG_DFL);
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

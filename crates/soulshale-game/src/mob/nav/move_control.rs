@@ -6,38 +6,7 @@ use super::{MoveKind, rotate_towards};
 use soulshale_base::math::wrap_degrees_f;
 use soulshale_base::{BlockPos, Vec3};
 
-/// `MoveControl.Operation`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Operation {
-    #[default]
-    Wait,
-    MoveTo,
-    Strafe,
-    Jumping,
-}
-
-/// `MoveControl`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MoveControl {
-    /// The control type.
-    pub kind: MoveKind,
-    pub wanted: Vec3,
-    pub speed_modifier: f64,
-    pub strafe_forwards: f32,
-    pub strafe_right: f32,
-    pub operation: Operation,
-    /// `RabbitMoveControl`'s state; `None` for other controls.
-    pub rabbit: Option<RabbitMove>,
-}
-
-/// `RabbitMoveControl`: the speed of the next hop and whether the rabbit is in water.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RabbitMove {
-    /// `nextJumpSpeed`: the last positive wanted speed.
-    pub next_jump_speed: f64,
-    /// `isInWater()`, kept current by the fluid update.
-    pub in_water: bool,
-}
+pub use crate::state::mob::nav::move_control::{MoveControl, Operation, RabbitMove};
 
 impl MoveControl {
     /// `setWantedPosition` (`RabbitMoveControl`: 1.5 in water, a positive speed is the next
@@ -116,6 +85,8 @@ fn set_speed(t: &mut Tick<'_, '_>, speed: f32) {
 }
 
 pub fn tick_move_control(t: &mut Tick<'_, '_>) {
+    // `MoveControl.tick`: not `#doors` or `#fences`.
+    use crate::block::place::tags;
     // `PandaMoveControl.tick`: only when the panda can perform an action.
     if t.mob_ref().kind == super::super::Kind::Panda
         && !super::super::fam::companion::panda::can_perform(t)
@@ -201,18 +172,16 @@ pub fn tick_move_control(t: &mut Tick<'_, '_>) {
             rot.y_rot = rotlerp(rot.y_rot, y_rot_d, 90.0);
             t.core_mut().set_rot(rot);
             let width = t.core().dims().width;
-            let step = t.mob_ref().attrs.step_height;
+            let step = f64::from(t.mob_ref().attrs.step_height as f32);
             set_speed(t, (ctl.speed_modifier * speed_attr) as f32);
             let pos = t.block_pos();
             let state = t.level.block(pos);
             let shape = state.collision_shape();
             let top = shape.iter().map(|b| b[4]).fold(f64::NEG_INFINITY, f64::max);
-            // `MoveControl.tick`: not `#doors` or `#fences`.
-            use crate::block::place::tags;
             let blocked = !shape.is_empty()
                 && p.y < top + f64::from(pos.y)
-                && !tags::DOORS.has(state)
-                && !tags::FENCES.has(state);
+                && !tags::DOORS.has(t.level.game_data(), state)
+                && !tags::FENCES.has(t.level.game_data(), state);
             if yd > step && xd * xd + zd * zd < f64::from(width.max(1.0)) || blocked {
                 t.mob().jump = true;
                 t.mob().move_ctl.operation = Operation::Jumping;

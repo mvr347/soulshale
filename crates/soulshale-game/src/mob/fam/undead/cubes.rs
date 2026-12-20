@@ -13,71 +13,26 @@ use soulshale_nbt::Compound;
 use soulshale_world::entity::{Dimensions, EntityId};
 
 use super::{Goal, State, goal, sound, state, state_mut};
+use crate::entity_data::DataWriter;
 use crate::item::{EquipmentSlot, ItemStack};
-use crate::level::Level;
 use crate::mob::common::CommonGoal;
 use crate::mob::fam::{Hurt, SpawnContext};
 use crate::mob::goals::{self, flag};
 use crate::mob::nav::{self, MoveKind, NavKind, Operation};
 use crate::mob::{Kind, MobData, Tick, kinds};
-use crate::player::encode::DataWriter;
+use crate::state::Level;
 mod touch;
 pub use touch::player_touch;
 
-mod archetypes;
 mod interact;
 mod paper;
 mod sulfur;
-pub use archetypes::{ArchetypeItems, Archetypes};
 pub use interact::*;
 pub use paper::*;
+pub use soulshale_gamedata::archetypes::{ArchetypeItems, Archetypes};
 pub use sulfur::*;
 
-/// The state of a cube mob.
-#[derive(Clone, Debug)]
-pub struct CubeState {
-    /// `ID_SIZE` (1–127).
-    pub size: i32,
-    pub was_on_ground: bool,
-    /// `CubeMobMoveControl`: the wanted yaw, whether it attacks and the jump delay.
-    pub move_yaw: f32,
-    pub aggressive: bool,
-    pub jump_delay: i32,
-    /// `SulfurCube`: from a bucket, the pickup timer, the push sound cooldown and the fuse.
-    pub from_bucket: bool,
-    pub pickup_timer: i32,
-    pub fuse: i32,
-    /// `MAX_FUSE`: the fuse it was primed with (client data).
-    pub max_fuse: i32,
-    pub push_sound_cooldown: i32,
-    /// `permanentlyInvulnerable`: set when primed.
-    pub invulnerable: bool,
-    /// `lastEquipmentItems[BODY]`: the body item the last equipment check saw.
-    pub last_body: ItemStack,
-    /// What the archetypes of the swallowed block give it.
-    pub traits: Traits,
-    /// `SulfurCube`: whether it was a baby at its last `aiStep` (not saved), to see the age
-    /// boundary.
-    pub was_baby: bool,
-}
-
-/// The effects of the archetypes of a sulfur cube's swallowed block (`floatsInLiquids`,
-/// `explosionData`, `contactDamages`, `knockbackModifier`, `soundSettings` and the
-/// bounciness attribute).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Traits {
-    pub floats: bool,
-    /// Power, causes fire, fuse.
-    pub explosion: Option<(u8, bool, i32)>,
-    /// The archetypes whose contact damage it deals, in registry order (indices into the
-    /// game data's [`Archetypes`]).
-    pub contact: Vec<usize>,
-    /// Horizontal and vertical power of a hit.
-    pub knockback: (f32, f32),
-    /// The archetype whose sound settings it uses; `None` for the default ones.
-    pub sounds: Option<usize>,
-    pub bounciness: f64,
-}
+pub use crate::state::mob::fam::undead::cubes::{CubeState, Traits};
 
 impl Default for Traits {
     fn default() -> Self {
@@ -96,6 +51,7 @@ impl Default for CubeState {
     fn default() -> Self {
         CubeState {
             size: 1,
+            size_initialized: false,
             was_on_ground: false,
             move_yaw: 0.0,
             aggressive: false,
@@ -149,7 +105,9 @@ fn is_tiny(m: &MobData) -> bool {
 /// size.
 pub fn set_size(m: &mut MobData, size: i32, update_health: bool) {
     let size = size.clamp(1, 127);
-    cs_mut(m).size = size;
+    let cube = cs_mut(m);
+    cube.size = size;
+    cube.size_initialized = true;
     let sulfur = m.kind == Kind::SulfurCube;
     m.attrs.max_health = if sulfur {
         f64::from(4 * size)
@@ -171,7 +129,7 @@ pub fn set_size(m: &mut MobData, size: i32, update_health: bool) {
         m.health = m.max_health();
         if sulfur && size == 1 && !m.baby {
             m.baby = true;
-            m.age = -24000;
+            m.age = crate::mob::age_lock::baby_start_age(m.kind);
         }
     }
 }
@@ -187,7 +145,7 @@ pub fn ambient_sound(_m: &MobData) -> Option<&'static str> {
     None
 }
 
-pub fn hurt_sound(m: &MobData) -> &'static str {
+pub fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     match (m.kind, is_tiny(m)) {
         (Kind::Slime, true) => "minecraft:entity.slime.hurt_small",
         (Kind::Slime, false) => "minecraft:entity.slime.hurt",
@@ -198,7 +156,7 @@ pub fn hurt_sound(m: &MobData) -> &'static str {
     }
 }
 
-pub fn death_sound(m: &MobData) -> &'static str {
+pub fn death_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     match (m.kind, is_tiny(m)) {
         (Kind::Slime, true) => "minecraft:entity.slime.death_small",
         (Kind::Slime, false) => "minecraft:entity.slime.death",
@@ -241,8 +199,8 @@ pub fn experience_reward(m: &mut MobData) -> i32 {
             1 + m.random.next_int_bounded(2)
         };
     }
-    let s = size(m);
-    super::zombies::equipment_experience(m, s)
+    let reward = cs(m).filter(|c| c.size_initialized).map_or(0, |c| c.size);
+    super::zombies::equipment_experience(m, reward)
 }
 
 /// `getDefaultDimensions`: the type's size times the cube size (babies at half).
@@ -269,7 +227,8 @@ pub fn init(m: &mut MobData) {
     cs_mut(m);
     m.nav.kind = NavKind::Ground;
     m.move_ctl.kind = MoveKind::Custom;
-    set_size(m, 1, true);
+    // The constructor keeps size 1 from the synced data's default but does not call `setSize`:
+    // health and speed stay the type's default attributes until `finalizeSpawn` or loading.
     if m.kind == Kind::SulfurCube {
         // A fresh sulfur cube is not a baby until it spawns as one.
         m.baby = false;
@@ -330,11 +289,15 @@ pub fn register_goals(m: &mut MobData) {
 }
 
 /// `AbstractCubeMob.finalizeSpawn`: the babies of sulfur cube groups, then the spawn size.
-pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+pub fn finalize_spawn(
+    _data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+) {
     if m.kind == Kind::SulfurCube {
         // `AgeableMob.finalizeSpawn` (5 % babies after the first of a group).
         if ctx.group_index > 0 && m.random.next_float() <= 0.05 {
-            m.age = -24000;
+            m.age = crate::mob::age_lock::baby_start_age(m.kind);
             m.baby = true;
         }
         let size = if m.baby { 1 } else { 2 };
@@ -402,9 +365,7 @@ pub fn ai_step(t: &mut Tick<'_, '_>) {
             t.core_mut().set_dims(dims);
             t.core_mut().mark_data_dirty();
         }
-        return;
     }
-    touch_damage(t);
 }
 
 /// `isDealsDamage` of a living cube.
@@ -417,34 +378,22 @@ fn deals_damage(m: &MobData) -> bool {
     can_deal && m.is_alive()
 }
 
-/// `push(IronGolem)`: iron golems touching a cube that can deal damage get hurt
-/// (`dealDamage`); players in [`player_touch`].
-fn touch_damage(t: &mut Tick<'_, '_>) {
-    if !deals_damage(t.mob_ref()) {
-        return;
-    }
-    let aabb = t.aabb();
-    let mut found = std::mem::take(&mut t.cx.ids);
-    found.clear();
-    t.ents.store.for_each_in(&aabb, false, |id| found.push(id));
-    for &id in &found {
-        if id == t.id {
-            continue;
-        }
-        let Some(e) = t.ents.store.get(id) else {
-            continue;
+/// `AbstractCubeMob.push(IronGolem)` runs during the golem's push, before the cube moves.
+pub(crate) fn pushed_by_golem(t: &mut Tick<'_, '_>, cube: EntityId) {
+    if t.ents
+        .mob(cube)
+        .is_some_and(|m| matches!(m.kind, Kind::Slime | Kind::MagmaCube) && deals_damage(m))
+    {
+        let golem = t.id;
+        let mut attacker = Tick {
+            level: t.level,
+            ents: t.ents,
+            env: t.env,
+            cx: t.cx,
+            id: cube,
         };
-        // Players touch the cube in their own tick ([`player_touch`]).
-        let touches =
-            t.ents.mob(id).is_some_and(|o| o.kind == Kind::IronGolem) && e.aabb().intersects(&aabb);
-        if touches {
-            deal_damage(t, id);
-        }
-        if !t.exists() {
-            break;
-        }
+        deal_damage(&mut attacker, golem);
     }
-    t.cx.ids = found;
 }
 
 /// `dealDamage`: within melee range and in sight.
@@ -456,7 +405,7 @@ fn deal_damage(t: &mut Tick<'_, '_>, target: EntityId) {
     if !t.aabb().inflate(reach, 0.0, reach).intersects(&o.aabb) {
         return;
     }
-    if !crate::mob::living::has_line_of_sight(t, target) {
+    if !crate::mob::living::direct_sight(t, target) {
         return;
     }
     if let Some(p) = t.ents.player(target)
@@ -515,7 +464,7 @@ fn split(t: &mut Tick<'_, '_>) {
             t.id,
             kind.type_id(),
             0,
-            soulshale_abi::events::transform_reason::SPLIT,
+            crate::hooks::codes::transform_reason::SPLIT,
         )
     {
         return;
@@ -525,11 +474,11 @@ fn split(t: &mut Tick<'_, '_>) {
     for i in 0..count {
         let xd = ((i % 2) as f32 - 0.5) * offset;
         let zd = ((i / 2) as f32 - 0.5) * offset;
-        let seed = crate::mob::new_entity_seed();
+        let seed = crate::seeds::new_entity_seed(&t.level.seeds);
         let old = t.mob_ref();
         let mut new = MobData::new(kind, seed);
         for e in old.effects.iter() {
-            crate::effect::living::add_to_mob(&mut new, e.clone());
+            crate::effect::living::add_to_mob(t.level.game_data(), &mut new, e.clone());
         }
         new.left_handed = old.left_handed;
         new.no_ai = old.no_ai;
@@ -538,16 +487,16 @@ fn split(t: &mut Tick<'_, '_>) {
         new.custom_name.clone_from(&old.custom_name);
         if kind == Kind::SulfurCube {
             new.baby = true;
-            new.age = -24000;
+            new.age = crate::mob::age_lock::baby_start_age(new.kind);
         }
         set_size(&mut new, half, true);
         // The head keeps the constructor's yaw; a size change (`onSyncedDataUpdated(ID_SIZE)`)
         // turns the body to it, then `snapTo` sets only the yaw.
         let head = crate::mob::constructor_y_rot(seed);
-        new.y_body_rot = if half != 1 { head } else { 0.0 };
+        new.y_body_rot = if half == 1 { 0.0 } else { head };
         let y_rot = t.mob().random.next_float() * 360.0;
         let at = Vec3::new(pos.x + f64::from(xd), pos.y + 0.5, pos.z + f64::from(zd));
-        let uuid = crate::mob::new_uuid();
+        let uuid = crate::seeds::new_uuid(&t.level.seeds);
         let id = crate::mob::spawn(
             t.ents,
             t.level.network_ids(),
@@ -560,7 +509,7 @@ fn split(t: &mut Tick<'_, '_>) {
             },
             new,
         );
-        t.spawned(id, soulshale_abi::events::spawn_reason::TRIGGERED, parent);
+        t.spawned(id, crate::hooks::codes::spawn_reason::TRIGGERED, parent);
     }
 }
 
@@ -639,9 +588,19 @@ pub fn travel(_t: &mut Tick<'_, '_>, _input: Vec3) -> bool {
     false
 }
 
-/// `MagmaCube.jumpInLiquid` in lava: a jump by the size.
+/// `MagmaCube.jumpInLiquid` in lava only: a jump by the size.
 pub fn jump_in_liquid(t: &mut Tick<'_, '_>) -> bool {
-    if t.mob_ref().kind != Kind::MagmaCube || !t.mob_ref().fluids.in_lava() {
+    if t.mob_ref().kind != Kind::MagmaCube {
+        return false;
+    }
+    // 26.4: the fluids to jump in are lava alone.
+    let threshold = if t.on_ground() {
+        crate::mob::living::fluids::fluid_jump_threshold(t)
+    } else {
+        0.0
+    };
+    let fluids = t.mob_ref().fluids;
+    if !(fluids.lava_height > threshold && fluids.water_height <= threshold) {
         return false;
     }
     let y = 0.22_f32 + size(t.mob_ref()) as f32 * 0.05;
@@ -697,18 +656,27 @@ pub fn sulfur_persistent(m: &MobData) -> bool {
     has_body_item(m) || cs(m).is_some_and(|c| c.from_bucket)
 }
 
-fn in_tag(item: u16, tag: &str) -> bool {
-    crate::player::play::game_data().is_some_and(|d| d.item_in_tag(item, tag))
+fn in_tag(
+    data: Option<&soulshale_gamedata::GameData>,
+    item: u16,
+    tag: soulshale_data::tags::ItemTag,
+) -> bool {
+    data.is_some_and(|d| d.tags.item(item, tag))
 }
 
 /// `#sulfur_cube_food` (what babies eat).
-pub fn sulfur_is_food(item: u16) -> bool {
-    in_tag(item, "minecraft:sulfur_cube_food")
+pub fn sulfur_is_food(data: Option<&soulshale_gamedata::GameData>, item: u16) -> bool {
+    in_tag(data, item, soulshale_data::tags::item::SULFUR_CUBE_FOOD)
 }
 
 /// `isSwallowableItem`.
-pub(crate) fn swallowable(s: &ItemStack) -> bool {
-    !s.is_empty() && in_tag(s.item, "minecraft:sulfur_cube_swallowable")
+pub(crate) fn swallowable(data: Option<&soulshale_gamedata::GameData>, s: &ItemStack) -> bool {
+    !s.is_empty()
+        && in_tag(
+            data,
+            s.item,
+            soulshale_data::tags::item::SULFUR_CUBE_SWALLOWABLE,
+        )
 }
 
 /// `getEntityBounciness` of a sulfur cube (its archetypes' `bounciness`).
@@ -782,7 +750,7 @@ pub fn encode_data(w: &mut DataWriter<'_>, m: &MobData) {
     }
 }
 
-pub fn save(m: &MobData, out: &mut Compound) {
+pub fn save(_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
     let c = cs(m).cloned().unwrap_or_default();
     out.insert("Size", c.size - 1);
     out.insert("wasOnGround", c.was_on_ground);
@@ -801,22 +769,21 @@ pub fn save(m: &MobData, out: &mut Compound) {
 
 pub fn load(m: &mut MobData, tag: &Compound) {
     let int = |k: &str| crate::mob::entity_nbt::get_int(tag, k);
-    let boolean = |k: &str| crate::mob::entity_nbt::get_bool(tag, k).unwrap_or(false);
     let health = m.health;
     set_size(m, int("Size").unwrap_or(0) + 1, false);
     m.health = health.min(m.max_health());
-    cs_mut(m).was_on_ground = boolean("wasOnGround");
+    cs_mut(m).was_on_ground = tag.get_bool_or("wasOnGround", false);
     if m.kind == Kind::SulfurCube {
         m.age = int("Age").unwrap_or(0);
         m.baby = m.age < 0;
         m.forced_age = int("ForcedAge").unwrap_or(0);
-        m.age_locked = boolean("AgeLocked");
+        m.age_locked = tag.get_bool_or("AgeLocked", false);
         let c = cs_mut(m);
         c.pickup_timer = int("pickup_timer").unwrap_or(0);
-        c.from_bucket = boolean("from_bucket");
+        c.from_bucket = tag.get_bool_or("from_bucket", false);
         c.fuse = int("fuse").unwrap_or(-1);
         c.max_fuse = c.fuse;
-        c.invulnerable = boolean("Invulnerable");
+        c.invulnerable = tag.get_bool_or("Invulnerable", false);
     }
 }
 
@@ -867,9 +834,9 @@ fn tempting_player(t: &mut Tick<'_, '_>) -> Option<EntityId> {
             .any(|&s| {
                 let stack = pd.inventory.equipment(s);
                 if baby {
-                    !stack.is_empty() && sulfur_is_food(stack.item)
+                    !stack.is_empty() && sulfur_is_food(t.level.game_data(), stack.item)
                 } else {
-                    swallowable(stack)
+                    swallowable(t.level.game_data(), stack)
                 }
             });
         let Some(e) = t.ents.store.get(id) else {
@@ -893,7 +860,7 @@ fn wanders(t: &Tick<'_, '_>) -> bool {
 /// Paper's slime pathfinder events (`SLIME_PATHFIND`): whether plugins let the cube do
 /// `action` (towards `other`).
 fn cube_allowed(t: &Tick<'_, '_>, action: u32, other: Option<EntityId>) -> bool {
-    let ents: &crate::entities::Entities = t.ents;
+    let ents: &crate::state::Entities = t.ents;
     crate::gameplay_actions::allowed_split(t.level, ents, action, t.id, |a| a.other_of(ents, other))
 }
 
@@ -915,7 +882,7 @@ pub fn goal_can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
                 && (t.on_ground()
                     || m.fluids.in_water()
                     || m.fluids.in_lava()
-                    || m.effects.has(crate::effect::MobEffect::LEVITATION))
+                    || m.effects.has(soulshale_item::effect::MobEffect::LEVITATION))
         }
         Goal::CubeKeepOnJumping => {
             wanders(t)
@@ -945,7 +912,7 @@ pub fn goal_can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
                 let (Some(d), Some(e)) = (t.ents.item(id), t.ents.store.get(id)) else {
                     continue;
                 };
-                if d.pickup_delay > 0 || !swallowable(&d.stack) {
+                if d.pickup_delay > 0 || !swallowable(t.level.game_data(), &d.stack) {
                     continue;
                 }
                 let dist = e.pos().distance_to_sqr(p);
@@ -1043,7 +1010,7 @@ pub fn goal_tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
                 *chosen = r.next_int_bounded(360) as f32;
                 // Paper's `SlimeChangeDirectionEvent`: a cancelled one leaves the cube's
                 // direction for this tick (the new one applies from the next).
-                let ents: &crate::entities::Entities = t.ents;
+                let ents: &crate::state::Entities = t.ents;
                 let degrees = f64::from(*chosen);
                 if let Some(f) = crate::gameplay_actions::fire_split(
                     t.level,
@@ -1088,6 +1055,6 @@ pub fn goal_tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
 }
 
 mod spawn;
-pub use spawn::{check_spawn_rules, is_slime_chunk};
+pub use spawn::check_spawn_rules;
 #[cfg(test)]
 mod tests;

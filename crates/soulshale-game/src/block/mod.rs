@@ -1,7 +1,7 @@
 //! Block behaviours (architecture 4.4): per block a table of plain functions that the level
 //! calls (`onPlace`, `affectNeighborsAfterRemoval`, `neighborChanged`, scheduled `tick`,
 //! `randomTick`, `triggerEvent`). Shape updates and survival checks are shared with world
-//! generation (`soulshale_worldgen::behaviour`).
+//! generation (`soulshale_block`).
 //!
 //! [`Behaviours::vanilla`] fills the table from the Vanilla class of every block; a plugin may
 //! replace entries before the world starts. Blocks whose class has no such behaviour have
@@ -10,161 +10,137 @@
 //! [`place`] has Vanilla-exact placement states, survival and replacement rules, and the
 //! blocks that placing or breaking one block adds or removes.
 
-pub mod beacon;
-pub mod bed;
-pub mod beehive;
-pub mod bell;
-pub mod bonemeal;
-pub mod bookshelf;
-pub mod break_hooks;
-pub mod brewing;
-pub mod brushable;
+pub(crate) mod beacon;
+pub(crate) mod bed;
+pub(crate) mod beehive;
+pub(crate) mod bell;
+pub(crate) mod bonemeal;
+pub(crate) mod bookshelf;
+pub(crate) mod break_hooks;
+pub(crate) mod brewing;
+pub(crate) mod brushable;
 pub(crate) mod bubble;
-pub mod cake;
-pub mod campfire;
-pub mod cauldron;
-pub mod chest_loot;
-pub mod composter;
-pub mod contact;
-pub mod container;
-pub mod crafter;
-pub mod creaking_heart;
-pub mod decor;
-pub mod dispenser;
+pub(crate) mod cake;
+pub(crate) mod campfire;
+pub(crate) mod cauldron;
+pub(crate) mod chest_loot;
+pub(crate) mod composter;
+pub(crate) mod contact;
+pub(crate) mod container;
+pub(crate) mod crafter;
+pub(crate) mod creaking_heart;
+pub(crate) mod decor;
+pub(crate) mod dispenser;
 mod dripleaf;
 mod dripstone;
-pub mod drops;
-pub mod eggs;
+pub(crate) mod drops;
+pub(crate) mod eggs;
 mod eyeblossom;
-pub mod falling;
-pub mod fire;
-pub mod fluid;
-pub mod furnace;
-pub mod geyser;
+pub(crate) mod falling;
+pub(crate) mod fire;
+pub(crate) mod fluid;
+pub(crate) mod furnace;
+pub(crate) mod geyser;
 pub(crate) mod growth;
-pub mod hook_events;
-pub mod hopper;
-pub mod interact;
-pub mod jukebox;
-pub mod lectern;
-pub mod lock;
-pub mod note;
-pub mod piston;
-pub mod place;
-pub mod plate;
-pub mod portal;
-pub mod pot;
-pub mod projectile_hit;
-pub mod rail;
-pub mod redstone;
-pub mod sculk;
-pub mod sculk_catalyst;
-pub mod sculk_shrieker;
-pub mod sculk_vibration;
-pub mod sensor;
-pub mod shelf;
-pub mod sign;
-pub mod spawner;
+pub(crate) mod hook_events;
+pub(crate) mod hopper;
+pub(crate) mod interact;
+pub(crate) mod jukebox;
+pub(crate) mod lectern;
+pub(crate) mod lock;
+pub(crate) mod note;
+pub(crate) mod piston;
+pub(crate) mod place;
+pub(crate) mod plate;
+#[cfg(test)]
+mod plugin_data_tests;
+pub(crate) mod portal;
+pub(crate) mod pot;
+pub(crate) mod projectile_hit;
+pub(crate) mod rail;
+pub(crate) mod redstone;
+pub(crate) mod sculk;
+pub(crate) mod sculk_catalyst;
+pub(crate) mod sculk_shrieker;
+pub(crate) mod sculk_vibration;
+pub(crate) mod sensor;
+pub(crate) mod shelf;
+pub(crate) mod sign;
+pub(crate) mod spawner;
 #[cfg(test)]
 pub(crate) mod spawner_tests;
 mod spread;
-pub mod technical;
-pub mod tnt;
-pub mod transformer;
-pub mod tree;
-pub mod trial_spawner;
-pub mod tripwire;
-pub mod vault;
-pub mod weather;
+pub(crate) mod technical;
+pub(crate) mod tnt;
+use crate::actions::{Game, MobActions};
 
-use soulshale_base::{BlockPos, Direction, Vec3};
-use soulshale_data::block::{BLOCK_COUNT, BlockId, BlockState, flags, ids};
+pub use soulshale_gamedata::transformer;
+pub(crate) mod tree;
+pub(crate) mod trial_spawner;
+pub(crate) mod tripwire;
+pub(crate) mod vault;
+pub(crate) mod weather;
+
+pub use bed::BedRule;
+pub use beehive::{hive, is_smokey_pos, release_bees_forced};
+pub use bell::attempt_to_ring;
+pub use bonemeal::{apply as bonemeal_apply, grow_crop};
+pub use brewing::{BREW_TIME, RECIPE_TIME_KEY};
+pub use campfire::STOPPED_KEY;
+pub use composter::load_providers;
+pub use contact::push_up_deferred;
+pub use container::{
+    ContainerRef, chest_blocked, double_chest_partner, items as container_items, plugin_open,
+    set_changed as container_set_changed, set_plugin_open,
+};
+pub use creaking_heart::{creaking_of, plugin_spread_resin, set_creaking, spawn_creaking};
+pub use dispenser::{blocks_building, dispense_from};
+pub use drops::{block_loot, break_naturally, spawn_item, spawn_item_moving};
+pub use falling::{
+    apply_falling_hurts, is_anvil, load_data as falling_load_data, resume_tick, tick_until_hurt,
+};
+pub use fire::{Infiniburn, ignite_odds};
+pub use furnace::COOK_SPEED_KEY;
+pub use hook_events::fire as hook_events_fire;
+pub use jukebox::{JukeboxSong, eject as jukebox_eject, start_playing, stop_playing};
+pub use piston::collision_boxes_at;
+pub use plate::{PlatesAhead, check_inside_blocks, count_entities, is_living, plates_ahead};
+pub use portal::{
+    create_gateway_exit, find_end_portal, gateway as portal_gateway, gateway_destination,
+    gateway_exit_chunks, lights_portal, open_end_portal, trigger_gateway_cooldown,
+};
+pub use pot::wobble as pot_wobble;
+pub use rail::is_minecart;
+pub use redstone::alternate_current::install as alternate_current_install;
+pub use redstone::set_door_open;
+pub use sculk_catalyst::plugin_bloom;
+pub use sculk_shrieker::{tick_player_tracker, try_shriek};
+pub use sign::{DYE_COLORS, Sign, SignText};
+pub use spawner::SpawnerEnv;
+pub use technical::command_block::{
+    CommandOutcome, CommandRun, CommandRunner, install_local_offset,
+};
+pub use technical::templates::PlaceSettings;
+pub use technical::test_block::{BlockBasedTest, Failure};
+pub use technical::test_instance;
+pub use tree::{TreeFeatures, place_feature};
+pub use trial_spawner::{TrialConfig, TrialConfigs, tick_item_spawner};
+pub use weather::Climate;
+
+use soulshale_base::BlockPos;
+use soulshale_block::{Class, class_of_block};
+use soulshale_data::block::{BLOCK_COUNT, BlockId, BlockState, ids};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::{self as shared, Class, class_of_block, tags};
 
-use crate::level::Level;
+use crate::state::Level;
 
-/// `Blocks.VOID_AIR`: what the level reads below and above the build height.
-pub const VOID_AIR: BlockState = BlockState(ids_void_air());
+pub use crate::block_types::VOID_AIR;
 
-const fn ids_void_air() -> u16 {
-    // `minecraft:void_air` has a single state.
-    soulshale_data::block::BLOCKS[ids::VOID_AIR.0 as usize].first_state
-}
-
-/// `onPlace(state, level, pos, oldState, movedByPiston)`.
-pub type PlaceFn = fn(&mut Level, BlockState, BlockPos, BlockState, bool);
-/// `affectNeighborsAfterRemoval(state, level, pos, movedByPiston)`.
-pub type RemovalFn = fn(&mut Level, BlockState, BlockPos, bool);
-/// `neighborChanged(state, level, pos, sourceBlock, orientation, movedByPiston)`.
-pub type NeighborFn = fn(&mut Level, BlockState, BlockPos, BlockId, bool);
-/// `tick` and `randomTick(state, level, pos, random)`; the random is the level's.
-pub type TickFn = fn(&mut Level, BlockState, BlockPos);
-/// `triggerEvent(state, level, pos, b0, b1)`: whether the event goes to clients.
-pub type EventFn = fn(&mut Level, BlockState, BlockPos, i32, i32) -> bool;
-/// `getSignal` and `getDirectSignal(state, level, pos, direction)`: the signal `state` at `pos`
-/// emits towards the neighbour at `pos - direction`.
-pub type SignalFn = fn(&Level, BlockState, BlockPos, Direction) -> i32;
-/// `getAnalogOutputSignal(state, level, pos, direction)`: what a comparator facing away in
-/// `direction` reads.
-pub type AnalogFn = fn(&Level, BlockState, BlockPos, Direction) -> i32;
-/// `useWithoutItem(state, level, pos, player, hitResult)`.
-pub type UseFn = fn(&mut Level, BlockState, BlockPos, &UseContext) -> Interaction;
-/// `useItemOn(stack, state, level, pos, player, hand, hitResult)`: the stack is the one in
-/// the hand; a handler that uses items shrinks it (creative players keep theirs).
-pub type UseItemFn = fn(
-    &mut Level,
-    BlockState,
-    BlockPos,
-    &UseContext,
-    &mut crate::item::ItemStack,
-) -> ItemInteraction;
-/// `entityInside(state, level, pos, entity, effectApplier, isPrecise)`.
-pub type EntityInsideFn = fn(&mut Level, BlockState, BlockPos, EntityId);
-/// `attack(state, level, pos, player)`: a player starts to break the block.
-pub type AttackFn = fn(&mut Level, BlockState, BlockPos, EntityId);
-
-/// What a block does to the player that used it; the player handlers apply it after the use
-/// (the player's data is not part of the level).
-#[derive(Clone, Debug, PartialEq)]
-pub enum PlayerEffect {
-    /// `player.getFoodData().eat(nutrition, saturation)`.
-    Eat(i32, f32),
-    /// `ItemUtils.createFilledResult` for a creative player: the stack goes into the inventory
-    /// unless it already holds the same item and components.
-    GiveIfMissing(crate::item::ItemStack),
-    /// `player.setItemInHand(hand, stack)` of the used hand, also for creative players (whose
-    /// held stack does not change otherwise).
-    SetHand(crate::item::ItemStack),
-}
-
-/// What a block learns about a player that uses it with an empty hand (or an item without a
-/// use of its own): `useWithoutItem`'s player and hit result.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct UseContext {
-    /// The player.
-    pub player: EntityId,
-    /// `player.getAbilities().mayBuild`.
-    pub may_build: bool,
-    /// The player's yaw, for `player.getDirection()`.
-    pub yaw: f32,
-    /// The clicked face.
-    pub face: Direction,
-    /// The exact hit location.
-    pub hit: Vec3,
-    /// `player.hasInfiniteMaterials()` (creative).
-    pub infinite: bool,
-    /// `player.canEat(false)`: invulnerable or hungry.
-    pub can_eat: bool,
-    /// `player.canUseGameMasterBlocks()`: creative with operator permission level 2.
-    pub game_master: bool,
-    /// The click is with the main hand.
-    pub main_hand: bool,
-    /// The item id in the player's off hand.
-    pub off_hand_item: u16,
-    /// The player's respawn position if it is in this world (`getRespawnConfig`).
-    pub respawn_here: Option<BlockPos>,
-}
+pub use crate::state::block::{
+    AnalogFn, AttackFn, Behaviours, BlockBehaviour, EntityInsideFn, EventFn, Interaction,
+    ItemInteraction, NeighborFn, PlaceFn, PlayerEffect, RemovalFn, SignalFn, TickFn, UseContext,
+    UseFn, UseItemFn,
+};
 
 impl UseContext {
     /// The equipment slot of the clicking hand.
@@ -177,81 +153,12 @@ impl UseContext {
     }
 }
 
-/// `InteractionResult` as far as block use goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Interaction {
-    /// `PASS`: the block does nothing; the item's own use runs.
-    Pass,
-    /// `SUCCESS`: the block reacted; the player swings their arm.
-    Success,
-    /// `SUCCESS_SERVER`: like `Success`, but the client does not predict the swing, so the
-    /// player sees its own swing too (`SwingSource.SERVER_ONLY`).
-    SuccessServer,
-    /// `CONSUME`: the block reacted without an arm swing.
-    Consume,
-    /// `FAIL`.
-    Fail,
-}
-
-/// What `useItemOn` did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ItemInteraction {
-    /// A result of its own (consumes the click unless it is `Pass` or `Fail`).
-    Done(Interaction),
-    /// [`Self::Done`] of a block that changes the real held stack, also for a player with
-    /// infinite materials (creative): it goes back into the hand.
-    DoneWithStack(Interaction),
-    /// `TRY_WITH_EMPTY_HAND`: `useWithoutItem` runs for the main hand.
-    TryWithEmptyHand,
-    /// `PASS`: the item's own use runs.
-    Pass,
-}
-
-/// The behaviour of one block.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BlockBehaviour {
-    /// `onPlace`.
-    pub on_place: Option<PlaceFn>,
-    /// `affectNeighborsAfterRemoval`.
-    pub affect_neighbors_after_removal: Option<RemovalFn>,
-    /// `neighborChanged`.
-    pub neighbor_changed: Option<NeighborFn>,
-    /// Scheduled `tick`.
-    pub tick: Option<TickFn>,
-    /// `randomTick`; only called for states that tick randomly.
-    pub random_tick: Option<TickFn>,
-    /// `triggerEvent`.
-    pub trigger_event: Option<EventFn>,
-    /// `getSignal`. Signals may read block states and block entities only: wire cascades
-    /// keep what they read of blocks without a block entity while no block changes
-    /// (the level's redstone memo).
-    pub signal: Option<SignalFn>,
-    /// `getDirectSignal`, read under the same rule as [`Self::signal`].
-    pub direct_signal: Option<SignalFn>,
-    /// `getAnalogOutputSignal`.
-    pub analog_output: Option<AnalogFn>,
-    /// `useWithoutItem`.
-    pub use_without_item: Option<UseFn>,
-    /// `useItemOn` (`TRY_WITH_EMPTY_HAND` without an entry).
-    pub use_item_on: Option<UseItemFn>,
-    /// `entityInside`.
-    pub entity_inside: Option<EntityInsideFn>,
-    /// `attack`.
-    pub attack: Option<AttackFn>,
-    /// `onProjectileHit`.
-    pub projectile_hit: Option<projectile_hit::ProjectileHitFn>,
-}
-
-/// The behaviour table of all blocks.
-#[derive(Debug)]
-pub struct Behaviours {
-    blocks: Box<[BlockBehaviour]>,
-    /// Redstone wire has Vanilla's behaviour (no plugin or rule replaced it).
-    vanilla_wire: bool,
-}
-
 impl Behaviours {
     /// Vanilla's behaviours.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     pub fn vanilla() -> Behaviours {
         let blocks = (0..BLOCK_COUNT)
             .map(|id| vanilla_behaviour(BlockId(id as u16)))
@@ -284,6 +191,101 @@ impl Behaviours {
 
 fn vanilla_behaviour(block: BlockId) -> BlockBehaviour {
     let mut b = BlockBehaviour::default();
+    fill_by_class(block, &mut b);
+    if block == ids::FIRE {
+        b.tick = Some(fire::tick);
+    }
+    if block == ids::CARVED_PUMPKIN || block == ids::JACK_O_LANTERN {
+        b.on_place = Some(Game::pumpkin_on_place);
+    }
+    if block == ids::GRASS_BLOCK || block == ids::MYCELIUM {
+        b.random_tick = Some(spread::spreading_snowy_dirt_random_tick);
+    } else if block == ids::CRIMSON_NYLIUM || block == ids::WARPED_NYLIUM {
+        b.random_tick = Some(spread::nylium_random_tick);
+    } else if block == ids::ICE {
+        b.random_tick = Some(weather::ice_random_tick);
+    } else if block == ids::FROSTED_ICE {
+        b.on_place = Some(weather::frosted_ice_on_place);
+        b.tick = Some(weather::frosted_ice_tick);
+        b.neighbor_changed = Some(weather::frosted_ice_neighbor_changed);
+        b.random_tick = Some(weather::ice_random_tick);
+    } else if block == ids::BRITTLE_ICE {
+        b.random_tick = Some(weather::ice_random_tick);
+    } else if block == ids::CAULDRON || block == ids::WATER_CAULDRON {
+        // `AbstractCauldronBlock.tick`; lava and powder snow cauldrons take no drips.
+        b.tick = Some(dripstone::cauldron_tick);
+    } else if block == ids::SWEET_BERRY_BUSH {
+        b.random_tick = Some(growth::sweet_berry_random_tick);
+    } else if growth::is_sapling(block) {
+        b.random_tick = Some(growth::sapling_random_tick);
+    } else if block == ids::MANGROVE_PROPAGULE {
+        b.random_tick = Some(growth::propagule_random_tick);
+    } else if block == ids::BUDDING_AMETHYST {
+        b.random_tick = Some(growth::budding_amethyst_random_tick);
+    } else if block == ids::REDSTONE_ORE || block == ids::DEEPSLATE_REDSTONE_ORE {
+        b.random_tick = Some(weather::redstone_ore_random_tick);
+        b.attack = Some(weather::redstone_ore_attack);
+        b.use_item_on = Some(weather::redstone_ore_use_item_on);
+    } else if block == ids::SPONGE {
+        b.on_place = Some(fluid::sponge_on_place);
+        b.neighbor_changed = Some(fluid::sponge_neighbor_changed);
+    } else if block == ids::WET_SPONGE {
+        b.on_place = Some(fluid::wet_sponge_on_place);
+    } else if weather::weathers(block) {
+        b.random_tick = Some(weather::copper_random_tick);
+    }
+    if block == ids::LILY_PAD {
+        b.entity_inside = Some(contact::lily_pad_entity_inside);
+    } else if block == ids::FROGSPAWN {
+        b.entity_inside = Some(falling::frogspawn_entity_inside);
+    }
+    if decor::is_skull(block) {
+        b.neighbor_changed = Some(decor::skull_neighbor_changed);
+    }
+    redstone::fill(block, &mut b);
+    piston::fill(block, &mut b);
+    rail::fill(block, &mut b);
+    plate::fill(block, &mut b);
+    tripwire::fill(block, &mut b);
+    sensor::fill(block, &mut b);
+    note::fill(block, &mut b);
+    bell::fill(block, &mut b);
+    lectern::fill(block, &mut b);
+    jukebox::fill(block, &mut b);
+    sculk::fill(block, &mut b);
+    sculk_shrieker::fill(block, &mut b);
+    sculk_catalyst::fill(block, &mut b);
+    tnt::fill(block, &mut b);
+    dispenser::fill(block, &mut b);
+    hopper::fill(block, &mut b);
+    spawner::fill(block, &mut b);
+    container::fill(block, &mut b);
+    sign::fill(block, &mut b);
+    portal::fill(block, &mut b);
+    pot::fill(block, &mut b);
+    bookshelf::fill(block, &mut b);
+    shelf::fill(block, &mut b);
+    campfire::fill(block, &mut b);
+    cake::fill(block, &mut b);
+    bed::fill(block, &mut b);
+    cauldron::fill(block, &mut b);
+    composter::fill(block, &mut b);
+    interact::fill(block, &mut b);
+    beehive::fill(block, &mut b);
+    crafter::fill(block, &mut b);
+    technical::fill(block, &mut b);
+    creaking_heart::fill(block, &mut b);
+    portal::fill(block, &mut b);
+    eggs::fill(block, &mut b);
+    eyeblossom::fill(block, &mut b);
+    geyser::fill(block, &mut b);
+    dripleaf::fill(block, &mut b);
+    projectile_hit::fill(block, &mut b);
+    b
+}
+
+/// The behaviour of the blocks of a liquid, plant, falling, coral and similar class.
+fn fill_by_class(block: BlockId, b: &mut BlockBehaviour) {
     match class_of_block(block) {
         Class::Liquid => {
             b.on_place = Some(fluid::liquid_on_place);
@@ -360,94 +362,6 @@ fn vanilla_behaviour(block: BlockId) -> BlockBehaviour {
         }
         _ => {}
     }
-    if block == ids::FIRE {
-        b.tick = Some(fire::tick);
-    }
-    if block == ids::CARVED_PUMPKIN || block == ids::JACK_O_LANTERN {
-        b.on_place = Some(crate::mob::golem_build::pumpkin_on_place);
-    }
-    if block == ids::GRASS_BLOCK || block == ids::MYCELIUM {
-        b.random_tick = Some(spread::spreading_snowy_dirt_random_tick);
-    } else if block == ids::CRIMSON_NYLIUM || block == ids::WARPED_NYLIUM {
-        b.random_tick = Some(spread::nylium_random_tick);
-    } else if block == ids::ICE {
-        b.random_tick = Some(weather::ice_random_tick);
-    } else if block == ids::FROSTED_ICE {
-        b.on_place = Some(weather::frosted_ice_on_place);
-        b.tick = Some(weather::frosted_ice_tick);
-        b.neighbor_changed = Some(weather::frosted_ice_neighbor_changed);
-        b.random_tick = Some(weather::ice_random_tick);
-    } else if block == ids::CAULDRON || block == ids::WATER_CAULDRON {
-        // `AbstractCauldronBlock.tick`; lava and powder snow cauldrons take no drips.
-        b.tick = Some(dripstone::cauldron_tick);
-    } else if block == ids::SWEET_BERRY_BUSH {
-        b.random_tick = Some(growth::sweet_berry_random_tick);
-    } else if growth::is_sapling(block) {
-        b.random_tick = Some(growth::sapling_random_tick);
-    } else if block == ids::MANGROVE_PROPAGULE {
-        b.random_tick = Some(growth::propagule_random_tick);
-    } else if block == ids::BUDDING_AMETHYST {
-        b.random_tick = Some(growth::budding_amethyst_random_tick);
-    } else if block == ids::REDSTONE_ORE || block == ids::DEEPSLATE_REDSTONE_ORE {
-        b.random_tick = Some(weather::redstone_ore_random_tick);
-        b.attack = Some(weather::redstone_ore_attack);
-        b.use_item_on = Some(weather::redstone_ore_use_item_on);
-    } else if block == ids::SPONGE {
-        b.on_place = Some(fluid::sponge_on_place);
-        b.neighbor_changed = Some(fluid::sponge_neighbor_changed);
-    } else if block == ids::WET_SPONGE {
-        b.on_place = Some(fluid::wet_sponge_on_place);
-    } else if weather::weathers(block) {
-        b.random_tick = Some(weather::copper_random_tick);
-    }
-    if block == ids::LILY_PAD {
-        b.entity_inside = Some(contact::lily_pad_entity_inside);
-    } else if block == ids::FROGSPAWN {
-        b.entity_inside = Some(falling::frogspawn_entity_inside);
-    }
-    if decor::is_skull(block) {
-        b.neighbor_changed = Some(decor::skull_neighbor_changed);
-    }
-    redstone::fill(block, &mut b);
-    piston::fill(block, &mut b);
-    rail::fill(block, &mut b);
-    plate::fill(block, &mut b);
-    tripwire::fill(block, &mut b);
-    sensor::fill(block, &mut b);
-    note::fill(block, &mut b);
-    bell::fill(block, &mut b);
-    lectern::fill(block, &mut b);
-    jukebox::fill(block, &mut b);
-    sculk::fill(block, &mut b);
-    sculk_shrieker::fill(block, &mut b);
-    sculk_catalyst::fill(block, &mut b);
-    tnt::fill(block, &mut b);
-    dispenser::fill(block, &mut b);
-    hopper::fill(block, &mut b);
-    spawner::fill(block, &mut b);
-    container::fill(block, &mut b);
-    sign::fill(block, &mut b);
-    portal::fill(block, &mut b);
-    pot::fill(block, &mut b);
-    bookshelf::fill(block, &mut b);
-    shelf::fill(block, &mut b);
-    campfire::fill(block, &mut b);
-    cake::fill(block, &mut b);
-    bed::fill(block, &mut b);
-    cauldron::fill(block, &mut b);
-    composter::fill(block, &mut b);
-    interact::fill(block, &mut b);
-    beehive::fill(block, &mut b);
-    crafter::fill(block, &mut b);
-    technical::fill(block, &mut b);
-    creaking_heart::fill(block, &mut b);
-    portal::fill(block, &mut b);
-    eggs::fill(block, &mut b);
-    eyeblossom::fill(block, &mut b);
-    geyser::fill(block, &mut b);
-    dripleaf::fill(block, &mut b);
-    projectile_hit::fill(block, &mut b);
-    b
 }
 
 /// The common `tick` of plants that break when they lose their support: `if
@@ -467,8 +381,8 @@ pub fn is_rail(block: BlockId) -> bool {
 }
 
 /// `state.is(BlockTags.FIRE)`.
-pub fn is_fire(state: BlockState) -> bool {
-    place::tags::FIRE.has(state)
+pub fn is_fire(data: Option<&soulshale_gamedata::GameData>, state: BlockState) -> bool {
+    place::tags::FIRE.has(data, state)
 }
 
 /// `state.getBlock() instanceof LiquidBlock`.
@@ -476,44 +390,10 @@ pub fn is_liquid(state: BlockState) -> bool {
     class_of_block(state.block()) == Class::Liquid
 }
 
-/// `state.canBeReplaced()`.
-pub fn can_be_replaced(state: BlockState) -> bool {
-    state.has(flags::REPLACEABLE)
-}
+pub use crate::block_types::block_tags;
+pub use crate::block_types::{can_be_replaced, is_face_sturdy, is_solid};
 
-/// `state.isSolid()`.
-pub fn is_solid(state: BlockState) -> bool {
-    state.has(flags::SOLID)
-}
-
-/// `state.isFaceSturdy(level, pos, direction)` (full support).
-pub fn is_face_sturdy(state: BlockState, direction: Direction) -> bool {
-    shared::is_face_sturdy(state, direction, shared::SupportType::Full)
-}
-
-/// The tags block behaviour resolved from the data packs.
-pub fn block_tags() -> &'static shared::BlockTags {
-    &tags().blocks
-}
-
-/// The `minecraft:sound_event` id of `name` (without namespace, e.g. `block.lever.click`, or
-/// with `minecraft:`); 0 for unknown names.
-pub fn sound_id(name: &str) -> u16 {
-    if name.starts_with("minecraft:") {
-        return soulshale_data::registry::SOUND_EVENT.id(name).unwrap_or(0);
-    }
-    let mut full = [0u8; 96];
-    let prefix = b"minecraft:";
-    let len = prefix.len() + name.len();
-    if len > full.len() {
-        return 0;
-    }
-    full[..prefix.len()].copy_from_slice(prefix);
-    full[prefix.len()..len].copy_from_slice(name.as_bytes());
-    let full = std::str::from_utf8(&full[..len]).unwrap_or_default();
-    soulshale_data::registry::SOUND_EVENT.id(full).unwrap_or(0)
-}
-
+pub use crate::output::sound_id;
 /// `ItemStack.hurtAndBreak(amount, player, slot)` of a held tool: the `item_damage` effects
 /// (Unbreaking) from the level random, `ITEM_DURABILITY_CHANGED`, and when it breaks
 /// `ITEM_BROKEN` and the break event (`onEquippedItemBroken`).
@@ -544,7 +424,14 @@ pub fn hurt_used_item(
     use crate::item;
     // `hurtAndBreak`: players with infinite materials (creative) take no damage and draw no
     // random.
-    let taken = crate::durability::change(stack, amount, creative, level.random());
+    let level_data = level.game_data_arc().cloned();
+    let taken = crate::durability::change(
+        level_data.as_deref(),
+        stack,
+        amount,
+        creative,
+        level.random(),
+    );
     let item_hooks = level
         .hooks()
         .filter(|h| crate::gameplay_events::wants_item(&***h))
@@ -566,7 +453,7 @@ pub fn hurt_used_item(
     // `applyDamage`: `ITEM_DURABILITY_CHANGED`, and `ITEM_BROKEN` when it breaks.
     level.trigger(
         player,
-        crate::advancements::trigger::Event::ItemDurabilityChanged(stack.clone(), damage),
+        crate::state::advancements::trigger::Event::ItemDurabilityChanged(stack.clone(), damage),
     );
     let item = stack.item;
     let before = item_hooks.is_some().then(|| stack.clone());

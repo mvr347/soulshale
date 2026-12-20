@@ -10,12 +10,17 @@
 //! Stonecutter recipes (`update_recipes`) become shapeless `stonecutter` recipes, smithing
 //! displays of the book smithing transform recipes, and one smithing trim recipe over the
 //! Bedrock trim tags lets the client preview trims.
+//!
+//! Bedrock cannot take single recipes back: when the Java server removes displays from the book
+//! (`recipe_book_remove`), the whole crafting data is sent again without them, rebuilt from the
+//! book entries kept in their compact Java wire form.
 
+use soulshale_protocol::codec::{Decode, Encode, Reader};
 use soulshale_protocol::item::ItemStack;
-use soulshale_protocol::recipe_display::{RecipeDisplay, RecipeDisplayEntry, SlotDisplay};
+use soulshale_protocol::recipe_display::{ItemSet, RecipeDisplay, RecipeDisplayEntry, SlotDisplay};
 
 use crate::io;
-use crate::items::Items;
+use crate::items::{Items, Tags};
 
 /// Most Bedrock recipes one Java display becomes.
 const MAX_VARIANTS: usize = 32;
@@ -71,13 +76,72 @@ pub struct Recipes {
     java: Vec<Entry>,
     /// The stonecutter recipes of the server, in Java order.
     stonecutter: Vec<Stonecut>,
+    /// The crafting and smithing book entries sent, by `RecipeDisplayId`, in the Java wire
+    /// form (tags by name), to rebuild the crafting data without removed ones.
+    book: Vec<(i32, Box<[u8]>)>,
 }
 
 /// Most stonecutter recipes kept (vanilla has about 300).
 const MAX_STONECUTTER: usize = 4096;
 
+/// The items of an item set, those of its tag for a named one.
+fn set_items(set: &ItemSet, tags: &Tags) -> Box<[u16]> {
+    match &set.tag {
+        Some(tag) => tags.item_tag(tag).into(),
+        None => set.items.clone(),
+    }
+}
+
+/// Fills the items of the tags the slot displays and requirements of `entries` name.
+pub fn resolve_tags(entries: &mut [(RecipeDisplayEntry, u8)], tags: &Tags) {
+    fn display(d: &mut SlotDisplay, tags: &Tags) {
+        match d {
+            SlotDisplay::Tag(set) => set.items = set_items(set, tags),
+            SlotDisplay::Composite(list) => list.iter_mut().for_each(|d| display(d, tags)),
+            SlotDisplay::WithRemainder(a, b)
+            | SlotDisplay::Dyed(a, b)
+            | SlotDisplay::SmithingTrim(a, b, _) => {
+                display(a, tags);
+                display(b, tags);
+            }
+            SlotDisplay::OnlyWithComponent(d, _) | SlotDisplay::WithAnyPotion(d) => {
+                display(d, tags);
+            }
+            _ => {}
+        }
+    }
+    for (entry, _) in entries {
+        match &mut entry.display {
+            RecipeDisplay::Shapeless { ingredients, .. }
+            | RecipeDisplay::Shaped { ingredients, .. } => {
+                for d in ingredients.iter_mut() {
+                    display(d, tags);
+                }
+            }
+            RecipeDisplay::Furnace { ingredient, .. } => display(ingredient, tags),
+            RecipeDisplay::Stonecutter { input, .. } => display(input, tags),
+            RecipeDisplay::Smithing {
+                template,
+                base,
+                addition,
+                ..
+            } => {
+                for d in [template, base, addition] {
+                    display(d, tags);
+                }
+            }
+        }
+        for set in entry.requirements.iter_mut().flatten() {
+            set.items = set_items(set, tags);
+        }
+    }
+}
+
 /// Reads the stonecutter recipes of an `update_recipes` body (after the packet id).
-pub fn read_stonecutter(r: &mut soulshale_protocol::codec::Reader<'_>) -> Option<Vec<Stonecut>> {
+pub fn read_stonecutter(
+    r: &mut soulshale_protocol::codec::Reader<'_>,
+    tags: &Tags,
+) -> Option<Vec<Stonecut>> {
     use soulshale_protocol::codec::Decode;
     let sets = r.len_prefix("property sets", 256, 2).ok()?;
     for _ in 0..sets {
@@ -92,7 +156,10 @@ pub fn read_stonecutter(r: &mut soulshale_protocol::codec::Reader<'_>) -> Option
         .ok()?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let input = soulshale_protocol::recipe_display::decode_holder_set(r).ok()?;
+        let input = set_items(
+            &soulshale_protocol::recipe_display::decode_holder_set(r).ok()?,
+            tags,
+        );
         let display = SlotDisplay::decode(r).ok()?;
         out.push(Stonecut {
             input,
@@ -116,7 +183,7 @@ fn options(d: &SlotDisplay, out: &mut Vec<u16>) {
     match d {
         SlotDisplay::Item(i) => out.push(*i),
         SlotDisplay::ItemStack(s) if !s.is_empty() => out.push(s.item),
-        SlotDisplay::Tag(items) => out.extend_from_slice(items),
+        SlotDisplay::Tag(set) => out.extend_from_slice(&set.items),
         SlotDisplay::Composite(list) => list.iter().for_each(|d| options(d, out)),
         SlotDisplay::WithRemainder(d, _)
         | SlotDisplay::OnlyWithComponent(d, _)
@@ -135,19 +202,16 @@ fn result(d: &SlotDisplay) -> Option<ItemStack> {
 
 /// Writes an `ItemDescriptorCount`: a named item, or the empty descriptor for `None`.
 fn write_descriptor(out: &mut Vec<u8>, item: Option<(&str, u16)>) {
-    match item {
-        Some((name, meta)) => {
-            io::write_varu32(out, 1);
-            io::write_str(out, "name");
-            io::write_str(out, name);
-            io::write_vari32(out, i32::from(meta));
-            io::write_vari32(out, 1);
-        }
-        None => {
-            io::write_varu32(out, 0);
-            io::write_vari32(out, 32767);
-            io::write_vari32(out, 0);
-        }
+    if let Some((name, meta)) = item {
+        io::write_varu32(out, 1);
+        io::write_str(out, "name");
+        io::write_str(out, name);
+        io::write_vari32(out, i32::from(meta));
+        io::write_vari32(out, 1);
+    } else {
+        io::write_varu32(out, 0);
+        io::write_vari32(out, 32767);
+        io::write_vari32(out, 0);
     }
 }
 
@@ -173,6 +237,28 @@ fn write_tail(
     io::write_vari32(out, 1);
     out.push(0);
     io::write_varu32(out, net_id);
+}
+
+/// The item of slot `o` in the `k`-th variant (combination of the `groups`' items).
+fn variant_item(o: &[u16], k: usize, groups: &[&Vec<u16>]) -> Option<u16> {
+    match o.len() {
+        0 => None,
+        1 => o.first().copied(),
+        _ => {
+            // The k-th combination of the groups' items.
+            let mut rest = k;
+            let mut pick = None;
+            for g in groups {
+                let len = g.len().max(1);
+                if *g == o {
+                    pick = g.get(rest.checked_rem(len).unwrap_or(0)).copied();
+                    break;
+                }
+                rest = rest.checked_div(len).unwrap_or(0);
+            }
+            pick
+        }
+    }
 }
 
 impl Recipes {
@@ -302,6 +388,34 @@ impl Recipes {
         n
     }
 
+    /// The armor trim recipe (when there is room) into `trim`.
+    fn write_trim(&mut self, trim: &mut Vec<u8>) {
+        if self.java.len() < MAX_RECIPES {
+            self.java.push(Entry::Trim);
+            let net_id = u32::try_from(self.java.len()).unwrap_or(0);
+            io::write_str(trim, "minecraft:smithing_armor_trim");
+            write_tag_descriptor(trim, "minecraft:trim_templates");
+            write_tag_descriptor(trim, "minecraft:trimmable_armors");
+            write_tag_descriptor(trim, "minecraft:trim_materials");
+            io::write_str(trim, "smithing_table");
+            io::write_varu32(trim, net_id);
+        }
+    }
+
+    /// The multi recipes (while there is room) into `multi`; `n_multi` counted up.
+    fn write_multi(&mut self, multi: &mut Vec<u8>, mut n_multi: usize) -> usize {
+        for uuid in MULTI_RECIPES {
+            if self.java.len() >= MAX_RECIPES {
+                break;
+            }
+            self.java.push(Entry::Multi);
+            io::write_uuid(multi, uuid);
+            io::write_varu32(multi, u32::try_from(self.java.len()).unwrap_or(0));
+            n_multi = n_multi.saturating_add(1);
+        }
+        n_multi
+    }
+
     /// The body of a `crafting_data` with the crafting displays of `entries` (`replace`: the
     /// whole book, the client's recipes are cleared first). `None` when nothing is sent.
     pub fn add(
@@ -312,7 +426,9 @@ impl Recipes {
     ) -> Option<Vec<u8>> {
         if replace {
             self.java.clear();
+            self.book.clear();
         }
+        self.keep(entries);
         let mut shaped = Vec::new();
         let mut shapeless = Vec::new();
         let mut transform = Vec::new();
@@ -413,24 +529,7 @@ impl Recipes {
                 }
                 io::write_len(out, slots.len());
                 for o in &slots {
-                    let item = match o.len() {
-                        0 => None,
-                        1 => o.first().copied(),
-                        _ => {
-                            // The k-th combination of the groups' items.
-                            let mut rest = k;
-                            let mut pick = None;
-                            for g in &groups {
-                                let len = g.len().max(1);
-                                if *g == o {
-                                    pick = g.get(rest.checked_rem(len).unwrap_or(0)).copied();
-                                    break;
-                                }
-                                rest = rest.checked_div(len).unwrap_or(0);
-                            }
-                            pick
-                        }
-                    };
+                    let item = variant_item(o, k, &groups);
                     write_descriptor(out, item.and_then(|i| items.name(i)));
                 }
                 write_tail(
@@ -451,25 +550,8 @@ impl Recipes {
         let mut n_multi = 0usize;
         if replace {
             n_shapeless = n_shapeless.saturating_add(self.write_stonecutter(items, &mut shapeless));
-            if self.java.len() < MAX_RECIPES {
-                self.java.push(Entry::Trim);
-                let net_id = u32::try_from(self.java.len()).unwrap_or(0);
-                io::write_str(&mut trim, "minecraft:smithing_armor_trim");
-                write_tag_descriptor(&mut trim, "minecraft:trim_templates");
-                write_tag_descriptor(&mut trim, "minecraft:trimmable_armors");
-                write_tag_descriptor(&mut trim, "minecraft:trim_materials");
-                io::write_str(&mut trim, "smithing_table");
-                io::write_varu32(&mut trim, net_id);
-            }
-            for uuid in MULTI_RECIPES {
-                if self.java.len() >= MAX_RECIPES {
-                    break;
-                }
-                self.java.push(Entry::Multi);
-                io::write_uuid(&mut multi, uuid);
-                io::write_varu32(&mut multi, u32::try_from(self.java.len()).unwrap_or(0));
-                n_multi = n_multi.saturating_add(1);
-            }
+            self.write_trim(&mut trim);
+            n_multi = self.write_multi(&mut multi, n_multi);
         }
         if n_shaped == 0 && n_shapeless == 0 && n_transform == 0 && !replace {
             return None;
@@ -497,13 +579,50 @@ impl Recipes {
         body.push(u8::from(replace));
         Some(body)
     }
+
+    /// Keeps the entries `add` turns into Bedrock recipes, for [`Self::remove`].
+    fn keep(&mut self, entries: &[(RecipeDisplayEntry, u8)]) {
+        for (entry, _) in entries {
+            if self.book.len() >= MAX_RECIPES {
+                return;
+            }
+            if matches!(
+                entry.display,
+                RecipeDisplay::Shaped { .. }
+                    | RecipeDisplay::Shapeless { .. }
+                    | RecipeDisplay::Smithing { .. }
+            ) {
+                let mut wire = Vec::new();
+                entry.encode(&mut wire);
+                self.book.push((entry.id, wire.into_boxed_slice()));
+            }
+        }
+    }
+
+    /// `recipe_book_remove`: the body of a `crafting_data` that replaces the client's recipes
+    /// with those of the book without `ids` (`None` when none of them was sent).
+    pub fn remove(&mut self, items: &Items, tags: &Tags, ids: &[i32]) -> Option<Vec<u8>> {
+        let removed: rustc_hash::FxHashSet<i32> = ids.iter().copied().collect();
+        let before = self.book.len();
+        self.book.retain(|(id, _)| !removed.contains(id));
+        if self.book.len() == before {
+            return None;
+        }
+        let mut entries: Vec<(RecipeDisplayEntry, u8)> = self
+            .book
+            .iter()
+            .filter_map(|(_, wire)| RecipeDisplayEntry::decode(&mut Reader::new(wire)).ok())
+            .map(|e| (e, 0))
+            .collect();
+        resolve_tags(&mut entries, tags);
+        self.add(items, &entries, true)
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, reason = "tests build input by hand")]
 mod tests {
     use super::*;
-    use soulshale_protocol::codec::{Decode, Encode, Reader};
     use soulshale_protocol::packets::play::clientbound::RecipeBookAdd;
 
     fn item(name: &str) -> u16 {
@@ -575,7 +694,7 @@ mod tests {
             display: RecipeDisplay::Shaped {
                 width: 2,
                 height: 2,
-                ingredients: vec![SlotDisplay::Tag(planks.into()); 4],
+                ingredients: vec![SlotDisplay::Tag(ItemSet::direct(planks)); 4],
                 result: SlotDisplay::ItemStack(ItemStack::new(item("minecraft:crafting_table"), 1)),
                 station: SlotDisplay::Item(item("minecraft:crafting_table")),
             },
@@ -622,5 +741,14 @@ mod tests {
             1,
             "the whole book replaces the client's recipes"
         );
+
+        // Taking the table back sends everything again without it.
+        let tags = Tags::default();
+        assert_eq!(recipes.remove(items, &tags, &[42]), None);
+        let body = recipes.remove(items, &tags, &[7]).unwrap();
+        assert_eq!(body[0], 0, "no shaped recipe left");
+        assert_eq!(recipes.java(1), Some(9));
+        assert_eq!(recipes.java(2), None);
+        assert_eq!(*body.last().unwrap(), 1, "replaces the client's recipes");
     }
 }

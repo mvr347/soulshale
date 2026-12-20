@@ -21,16 +21,22 @@ mod shape;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction};
+use soulshale_block::{PosExt, StateExt};
+use soulshale_data::block::property::{EXTENDED, FACING, PISTON_TYPE};
+use soulshale_data::block::values::PistonType;
 use soulshale_data::block::{BlockId, BlockState, PushReaction, flags, ids};
-use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
 
 use super::{BlockBehaviour, Interaction, UseContext, sound_id};
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{BlockEntity, Level, SOUND_BLOCKS, UPDATE_LIMIT, update};
+use crate::game_events::events;
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
+use crate::update;
+use crate::update::UPDATE_LIMIT;
 pub use moving::{
-    MovingPiston, collision_boxes, collision_boxes_at, final_tick, move_entity_by_shulker_box,
-    move_other, moving_piston_tick,
+    MovingPiston, collision_boxes_at, final_tick, move_entity_by_shulker_box, move_other,
+    moving_piston_tick,
 };
 pub(crate) use moving::{collide_with_entities, entity_collisions, solid_entity_boxes};
 use resolver::{Resolver, Structure, offset};
@@ -40,27 +46,7 @@ const TRIGGER_EXTEND: i32 = 0;
 const TRIGGER_CONTRACT: i32 = 1;
 const TRIGGER_DROP: i32 = 2;
 
-/// Buffers the piston code reuses between moves (taken while in use, so a piston moved from
-/// inside another move gets fresh ones).
-#[derive(Debug, Default)]
-pub struct Scratch {
-    structure: Structure,
-    /// `deleteAfterMove`: position, old state, still to delete.
-    delete: Vec<(BlockPos, BlockState, bool)>,
-    /// `toPushShapes`.
-    shapes: Vec<BlockState>,
-    /// `toUpdate`.
-    to_update: Vec<BlockState>,
-    /// Entities near a moving block.
-    entities: Vec<EntityId>,
-    /// Depth of running `finalTick`s (their landing removes a `moving_piston` legitimately).
-    in_final_tick: u32,
-    /// `Entity.pistonDeltas` of the entities pistons moved in game tick `deltas_time`.
-    deltas: soulshale_base::hash::FxHashMap<EntityId, [f64; 3]>,
-    deltas_time: i64,
-    /// Collision boxes of a pushed entity's move.
-    boxes: Vec<crate::mob::physics::Collider>,
-}
+pub use crate::state::block::piston::Scratch;
 
 /// Fills the piston behaviours of `block`.
 pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
@@ -85,7 +71,7 @@ pub fn is_piston_base(state: BlockState) -> bool {
 
 #[inline]
 fn facing(state: BlockState) -> Direction {
-    state.direction("facing").unwrap_or(Direction::North)
+    state.get(FACING).unwrap_or(Direction::North)
 }
 
 /// `state.getPistonPushReaction()`.
@@ -130,7 +116,7 @@ pub fn is_pushable(
             PushReaction::Push => return direction == connection_direction,
             PushReaction::PushPull => {}
         }
-    } else if state.flag("extended") {
+    } else if state.flag(EXTENDED) {
         return false;
     }
     !state.has(flags::HAS_BLOCK_ENTITY)
@@ -165,7 +151,7 @@ fn can_move(level: &mut Level, pos: BlockPos, direction: Direction, extending: b
 fn check_if_extend(level: &mut Level, pos: BlockPos, state: BlockState) {
     let direction = facing(state);
     let extend = neighbor_signal(level, pos, direction);
-    let extended = state.flag("extended");
+    let extended = state.flag(EXTENDED);
     let data = direction as i32;
     if extend && !extended {
         if can_move(level, pos, direction, true) {
@@ -176,7 +162,7 @@ fn check_if_extend(level: &mut Level, pos: BlockPos, state: BlockState) {
         let pushed_state = level.block(pushed);
         let mut event = TRIGGER_CONTRACT;
         if pushed_state.is(ids::MOVING_PISTON)
-            && pushed_state.direction("facing") == Some(direction)
+            && pushed_state.get(FACING) == Some(direction)
             && let Some(BlockEntity::MovingPiston(m)) = level.block_entity(pushed)
             && m.extending
             && (m.progress(0.0) < 0.5
@@ -187,11 +173,6 @@ fn check_if_extend(level: &mut Level, pos: BlockPos, state: BlockState) {
         }
         level.block_event(pos, state.block(), event, data);
     }
-}
-
-/// `PistonBaseBlock.setPlacedBy`: a placed piston checks its power (called by block placing).
-pub fn base_placed(level: &mut Level, pos: BlockPos, state: BlockState) {
-    check_if_extend(level, pos, state);
 }
 
 fn base_on_place(level: &mut Level, state: BlockState, pos: BlockPos, old: BlockState, _: bool) {
@@ -214,7 +195,7 @@ fn base_trigger_event(
 ) -> bool {
     let direction = facing(state);
     let sticky = state.is(ids::STICKY_PISTON);
-    let extended_state = state.set_flag("extended", true);
+    let extended_state = state.set(EXTENDED, true);
     let extend = neighbor_signal(level, pos, direction);
     if extend && (b0 == TRIGGER_CONTRACT || b0 == TRIGGER_DROP) {
         level.set_block(pos, extended_state, update::CLIENTS);
@@ -223,9 +204,13 @@ fn base_trigger_event(
     if !extend && b0 == TRIGGER_EXTEND {
         return false;
     }
-    let piston_type = if sticky { "sticky" } else { "normal" };
+    let piston_type = if sticky {
+        PistonType::Sticky
+    } else {
+        PistonType::Normal
+    };
     // Bukkit's `BlockPistonExtendEvent` / `BlockPistonRetractEvent`: a cancelled piston stays.
-    if let Some(hooks) = level.hooks_for(soulshale_abi::events::event::BLOCK_PISTON) {
+    if let Some(hooks) = level.hooks_for(crate::hooks::EventKind::BlockPiston) {
         // Bukkit names the blocks the piston moves or breaks.
         let mut moved = Structure::default();
         let extending = b0 == TRIGGER_EXTEND;
@@ -242,7 +227,7 @@ fn base_trigger_event(
             text: crate::hooks::positions_text(moved.to_push.iter().chain(&moved.to_destroy)),
             // The first `extra` positions move, the others break.
             extra: i64::try_from(moved.to_push.len()).unwrap_or(i64::MAX),
-            ..crate::hooks::Event::new(soulshale_abi::events::event::BLOCK_PISTON)
+            ..crate::hooks::Event::new(crate::hooks::EventKind::BlockPiston)
         };
         hooks.event(crate::hooks::HookWorld::of(level), &mut ev);
         if ev.cancelled {
@@ -266,17 +251,14 @@ fn base_trigger_event(
         }
         let moving_state = ids::MOVING_PISTON
             .default_state()
-            .set_direction("facing", direction)
-            .set("type", piston_type);
+            .set(FACING, direction)
+            .set(PISTON_TYPE, piston_type);
         level.set_block(
             pos,
             moving_state,
             update::KNOWN_SHAPE | update::INVISIBLE | update::SKIP_BLOCK_ENTITY_SIDEEFFECTS,
         );
-        let base = state
-            .block()
-            .default_state()
-            .set_direction("facing", from_3d(b1 & 7));
+        let base = state.block().default_state().set(FACING, from_3d(b1 & 7));
         level.set_block_entity(
             pos,
             BlockEntity::MovingPiston(Box::new(MovingPiston::new(base, direction, false, true))),
@@ -388,9 +370,7 @@ fn move_blocks(
         let state = level.block(from);
         let pos = from.relative(push_direction);
         unmark(&mut delete, pos);
-        let moving = ids::MOVING_PISTON
-            .default_state()
-            .set_direction("facing", direction);
+        let moving = ids::MOVING_PISTON.default_state().set(FACING, direction);
         level.set_block(pos, moving, moving_flags);
         // The TNT duplication switch (D1) decides what a primed TNT block moves as.
         let moved = crate::block::tnt::piston_moved_state(level, shapes[i], state);
@@ -403,15 +383,19 @@ fn move_blocks(
         to_update.push(state);
     }
     if extending {
-        let piston_type = if sticky { "sticky" } else { "normal" };
+        let piston_type = if sticky {
+            PistonType::Sticky
+        } else {
+            PistonType::Normal
+        };
         let head = ids::PISTON_HEAD
             .default_state()
-            .set_direction("facing", direction)
-            .set("type", piston_type);
+            .set(FACING, direction)
+            .set(PISTON_TYPE, piston_type);
         let moving = ids::MOVING_PISTON
             .default_state()
-            .set_direction("facing", direction)
-            .set("type", piston_type);
+            .set(FACING, direction)
+            .set(PISTON_TYPE, piston_type);
         unmark(&mut delete, arm);
         level.set_block(arm, moving, moving_flags);
         level.set_block_entity(
@@ -460,6 +444,10 @@ fn move_blocks(
 /// Orders the entries of a Java `HashMap<BlockPos, _>` like its iteration: by bucket of the
 /// spread `BlockPos.hashCode()`, in insertion order within a bucket. `max_size` is the most
 /// entries the map held (its table never shrinks).
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Vanilla's (float)/(double)/(byte) casts of small counters and indices, bit for bit"
+)]
 fn java_hash_order(entries: &mut [(BlockPos, BlockState, bool)], max_size: usize) {
     let mut capacity: u32 = 16;
     while max_size as u32 > capacity / 4 * 3 {
@@ -467,11 +455,12 @@ fn java_hash_order(entries: &mut [(BlockPos, BlockState, bool)], max_size: usize
     }
     let mask = capacity - 1;
     entries.sort_by_key(|(pos, _, _)| {
-        let h = pos
+        let h = (pos
             .y
             .wrapping_add(pos.z.wrapping_mul(31))
             .wrapping_mul(31)
-            .wrapping_add(pos.x) as u32;
+            .wrapping_add(pos.x))
+        .cast_unsigned();
         (h ^ (h >> 16)) & mask
     });
 }
@@ -480,12 +469,12 @@ fn java_hash_order(entries: &mut [(BlockPos, BlockState, bool)], max_size: usize
 
 /// `PistonHeadBlock.isFittingBase(armState, potentialBase)`.
 fn is_fitting_base(arm: BlockState, base: BlockState) -> bool {
-    let block = if arm.value("type") == Some("sticky") {
+    let block = if arm.get(PISTON_TYPE) == Some(PistonType::Sticky) {
         ids::STICKY_PISTON
     } else {
         ids::PISTON
     };
-    base.is(block) && base.flag("extended") && base.direction("facing") == arm.direction("facing")
+    base.is(block) && base.flag(EXTENDED) && base.get(FACING) == arm.get(FACING)
 }
 
 fn head_affect_neighbors_after_removal(
@@ -535,7 +524,7 @@ pub fn head_player_will_destroy(
 pub fn moving_destroyed(level: &mut Level, pos: BlockPos, state: BlockState) {
     let base = pos.relative(facing(state).opposite());
     let base_state = level.block(base);
-    if is_piston_base(base_state) && base_state.flag("extended") {
+    if is_piston_base(base_state) && base_state.flag(EXTENDED) {
         level.remove_block(base, false);
     }
 }
@@ -568,8 +557,8 @@ fn moving_affect_neighbors_after_removal(
     let base = pos.relative(direction.opposite());
     let base_state = level.block(base);
     if is_piston_base(base_state)
-        && base_state.flag("extended")
-        && base_state.direction("facing") == Some(direction)
+        && base_state.flag(EXTENDED)
+        && base_state.get(FACING) == Some(direction)
     {
         level.destroy_block(base, true, None);
     }

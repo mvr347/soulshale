@@ -11,7 +11,11 @@
 //! that made it is the noise baseline: what differs there too (times, positions of the
 //! joining player, ...) is no finding. Known harmless differences are listed in
 //! `xtask/roundtrip/allow.txt`; anything else, and every warning or error a server logs that
-//! its baseline run did not, fails the run.
+//! its baseline run did not, fails the run, and so does a compared run that did not happen.
+//!
+//! Two legs check what no Vanilla world made by the pinned server holds: `old` ([`old`]) loads
+//! worlds made by older releases (1.12 to 1.21) and compares Soulshale's upgrade with Vanilla's,
+//! `mod` ([`moddata`]) checks that data of mods and other servers survives untouched.
 //!
 //! The Vanilla jar is the pinned one (`target/vanilla/<version>/`), Paper's newest build of
 //! that version is downloaded from Paper's download API and Spigot is built once with
@@ -35,10 +39,15 @@ use crate::parity_worlds::free_port;
 use crate::vanilla::{download, http_json, java_tool, remove_dir, run, sha256_file};
 
 mod diff;
+mod moddata;
+mod old;
 use diff::{Groups, diff_worlds, render};
 
 /// The name the load bot's first player gets.
 const PLAYER: &str = "bot00000";
+/// What every server logs once a player is in the world. The player's name alone also shows
+/// in the line of a server that drops it during the configuration phase.
+const JOINED: &str = "logged in with entity id";
 /// Bukkit PDC on entities and block entities of Paper and Spigot test worlds.
 const PDC: &str = r#",BukkitValues:{"test:k":"v","test:n":5}"#;
 const BPDC: &str = r#",PublicBukkitValues:{"test:k":"v"}"#;
@@ -57,7 +66,10 @@ const LEGS: &[(&str, &str)] = &[
         "made-own",
         "world made by Soulshale (own format) -> export -> Vanilla",
     ),
-    ("paper", "Paper world -> Soulshale (paper profile) -> Paper"),
+    (
+        "paper",
+        "Paper world -> Soulshale (balanced profile) -> Paper",
+    ),
     (
         "spigot",
         "Spigot world (world_nether, world_the_end) -> Soulshale (spigot profile) -> Spigot",
@@ -66,7 +78,18 @@ const LEGS: &[(&str, &str)] = &[
         "ticking",
         "Vanilla world ticked unfrozen by Vanilla and by Soulshale",
     ),
+    (
+        "old",
+        "worlds of 1.20 to 1.21 upgraded by Vanilla and by Soulshale; 1.12 to 1.19 refused unchanged",
+    ),
+    (
+        "mod",
+        "Vanilla world with data of mods and other servers -> Soulshale keeps it untouched",
+    ),
 ];
+
+/// The legs that start from the Vanilla test world.
+const VANILLA_BASED: [&str; 6] = ["anvil", "own", "made-anvil", "made-own", "ticking", "mod"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -100,6 +123,7 @@ struct Pair {
 }
 
 struct Ctx {
+    root: PathBuf,
     out: PathBuf,
     vanilla_work: PathBuf,
     paper_jar: Option<PathBuf>,
@@ -187,6 +211,7 @@ pub fn run_roundtrip(root: &Path, args: &[&str]) -> Result<()> {
     remove_dir(&out)?;
     std::fs::create_dir_all(out.join("cache")).map_err(|e| format!("{}: {e}", out.display()))?;
     let ctx = Ctx {
+        root: root.to_owned(),
         out,
         vanilla_work,
         paper_jar,
@@ -200,8 +225,7 @@ pub fn run_roundtrip(root: &Path, args: &[&str]) -> Result<()> {
     let started = Instant::now();
     // The Vanilla world and its baseline come first: most legs start from it.
     let mut failures: Vec<String> = Vec::new();
-    let vanilla_based = ["anvil", "own", "made-anvil", "made-own", "ticking"];
-    if vanilla_based.iter().any(|l| needs(l))
+    if VANILLA_BASED.iter().any(|l| needs(l))
         && let Err(e) = leg(&ctx, "vanilla")
     {
         failures.push(format!("leg vanilla: {e}"));
@@ -352,7 +376,7 @@ fn leg(ctx: &Ctx, name: &str) -> Result<()> {
             copy_worlds(ctx, "p0", "pp")?;
             serve(ctx, Kind::Paper, "pp", Phase::Load)?;
             copy_worlds(ctx, "p0", "p0x")?;
-            serve(ctx, Kind::Soulshale("paper", None), "p0x", Phase::Load)?;
+            serve(ctx, Kind::Soulshale("balanced", None), "p0x", Phase::Load)?;
             copy_worlds(ctx, "p0x", "p0xp")?;
             serve(ctx, Kind::Paper, "p0xp", Phase::Load)
         }
@@ -371,6 +395,15 @@ fn leg(ctx: &Ctx, name: &str) -> Result<()> {
             copy_worlds(ctx, "v0", "xu")?;
             serve(ctx, v, "xu", Phase::LoadRun)
         }
+        "old" => old::leg(ctx, &ctx.root),
+        "mod" => {
+            copy_worlds(ctx, "v0", "m0")?;
+            moddata::inject(&ctx.out.join("m0/world"))?;
+            copy_worlds(ctx, "m0", "m0x")?;
+            serve(ctx, v, "m0x", Phase::Load)?;
+            copy_worlds(ctx, "v0", "m1")?;
+            serve(ctx, v, "m1", Phase::Load)
+        }
         _ => Err(format!("unknown leg {name}")),
     }
 }
@@ -386,8 +419,7 @@ fn pairs(legs: &[&str]) -> Vec<Pair> {
         log,
     };
     let mut out = Vec::new();
-    let vanilla_based = ["anvil", "own", "made-anvil", "made-own", "ticking"];
-    if legs.iter().any(|l| vanilla_based.contains(l)) {
+    if legs.iter().any(|l| VANILLA_BASED.contains(l)) {
         out.push(p(
             "v0",
             "vv",
@@ -464,7 +496,7 @@ fn pairs(legs: &[&str]) -> Vec<Pair> {
                 out.push(p(
                     "p0",
                     "p0x",
-                    "Soulshale (paper profile) loads a Paper world",
+                    "Soulshale (balanced profile) loads a Paper world",
                     Some(("p0", "pp")),
                     Some(("p0x", None)),
                 ));
@@ -515,10 +547,70 @@ fn pairs(legs: &[&str]) -> Vec<Pair> {
                     Some(("xu", None)),
                 ));
             }
+            "old" | "mod" => upgrade_pairs(leg, &mut out),
             _ => {}
         }
     }
     out
+}
+
+/// The pairs of the legs that start from worlds Vanilla 26.4 did not write: old releases and
+/// mod data.
+fn upgrade_pairs(leg: &str, out: &mut Vec<Pair>) {
+    let p = |a, b, what, base, log| Pair {
+        a,
+        b,
+        what,
+        base,
+        log,
+    };
+    match leg {
+        "old" => {
+            for r in old::RELEASES.iter().filter(|r| r.upgraded) {
+                let base = Some((r.vanilla, r.again));
+                out.push(p(
+                    r.vanilla,
+                    r.again,
+                    "baseline: Vanilla upgrades an old world twice",
+                    None,
+                    None,
+                ));
+                out.push(p(
+                    r.vanilla,
+                    r.soulshale,
+                    "Soulshale upgrades the same old world",
+                    base,
+                    Some((r.soulshale, None)),
+                ));
+                if let Some(spigot) = r.spigot {
+                    out.push(p(
+                        r.soulshale,
+                        spigot,
+                        "Soulshale upgrades it from Spigot's layout before 26.1 (player timers checked against live scores)",
+                        base,
+                        Some((spigot, None)),
+                    ));
+                }
+            }
+        }
+        "mod" => {
+            out.push(p(
+                "v0",
+                "m1",
+                "baseline: Soulshale loads the Vanilla world",
+                None,
+                None,
+            ));
+            out.push(p(
+                "m0",
+                "m0x",
+                "Soulshale loads it with data of mods and other servers",
+                Some(("v0", "m1")),
+                Some(("m0x", Some("m1"))),
+            ));
+        }
+        _ => {}
+    }
 }
 
 /// Compares all pairs; pushes the new differences to `failures` and returns the report.
@@ -542,6 +634,7 @@ fn compare(out: &Path, legs: &[&str], allow: &Allow, failures: &mut Vec<String>)
         let name = format!("{}-{}", pair.a, pair.b);
         if !out.join(pair.a).is_dir() || !out.join(pair.b).is_dir() {
             let _ = writeln!(table, "| {name} | {} | not run | | | |", pair.what);
+            failures.push(format!("{name}: not run"));
             continue;
         }
         let (mut total, mut noise, mut allowed) = (0usize, 0usize, 0usize);
@@ -556,7 +649,20 @@ fn compare(out: &Path, legs: &[&str], allow: &Allow, failures: &mut Vec<String>)
                 _ => Groups::new(),
             };
             crate::write(&out.join(format!("diff-{name}-{w}.txt")), &render(&groups))?;
+            let mut verified = BTreeSet::new();
+            if w == "world"
+                && old::layout_run(Path::new(pair.a))
+                && old::layout_run(Path::new(pair.b))
+            {
+                match old::check_layout_ticks(&out.join(pair.a), &out.join(pair.b)) {
+                    Ok(paths) => verified = paths,
+                    Err(e) => failures.push(format!("{name}: {e}")),
+                }
+            }
             for (k, g) in &groups {
+                if k.1 == "value" && g.count == 1 && verified.contains(&g.path) {
+                    continue;
+                }
                 total += 1;
                 let line = format!("{} {}", k.1, k.0);
                 if pair.base.is_none() || base.contains_key(k) {
@@ -747,6 +853,12 @@ impl Server {
         if let (Some(line), Some(mut stdin)) = (console, child.stdin.take()) {
             writeln!(stdin, "{line}").map_err(|e| format!("console input: {e}"))?;
         }
+        Self::attach(child, log_path)
+    }
+
+    /// Takes over a started server whose stdout and stderr are piped, with the output in
+    /// `log_path`.
+    pub(crate) fn attach(mut child: Child, log_path: &Path) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let streams: [Option<Box<dyn std::io::Read + Send>>; 2] = [
             child.stdout.take().map(|s| Box::new(s) as _),
@@ -817,13 +929,29 @@ impl Server {
     }
 }
 
+/// Makes a file that holds the RCON password readable by its owner only (servers warn
+/// otherwise).
+fn private(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Runs one server in run folder `name`.
 fn serve(ctx: &Ctx, kind: Kind, name: &str, phase: Phase) -> Result<()> {
     let dir = ctx.out.join(name);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let port = free_port()?;
     let rcon_port = free_port()?;
-    let password = format!("roundtrip{}", std::process::id());
+    // One password per server: when two servers race for the same free port, the harness must
+    // fail to reach this one instead of driving the other server over its RCON.
+    let password = format!("roundtrip{}{name}", std::process::id());
     crate::write(
         &dir.join("server.properties"),
         &format!(
@@ -835,6 +963,7 @@ fn serve(ctx: &Ctx, kind: Kind, name: &str, phase: Phase) -> Result<()> {
              enable-status=true\nenable-query=false\n"
         ),
     )?;
+    private(&dir.join("server.properties"))?;
     crate::write(&dir.join("eula.txt"), "eula=true\n")?;
     let mut cmd;
     match kind {
@@ -871,7 +1000,7 @@ fn serve(ctx: &Ctx, kind: Kind, name: &str, phase: Phase) -> Result<()> {
             cmd = Command::new(&ctx.soulshale);
             clean_env(&mut cmd);
             cmd.env("SOULSHALE_EULA", "true")
-                .env("SOULSHALE_PLUGINS__BUKKIT__AUTO_SETUP", "false");
+                .env("SOULSHALE_PLUGINS__OPENBUKKIT__AUTO_SETUP", "false");
             if let Some(f) = format {
                 cmd.env("SOULSHALE_STORAGE__WORLD_FORMAT", f);
             }
@@ -965,6 +1094,13 @@ fn session(
     if !server.seen_word("Done (") {
         server.wait_for("Done (", RUN_LIMIT)?;
     }
+    let layout = old::layout_run(dir);
+    if layout {
+        rc(
+            server,
+            "scoreboard objectives add rt_ticks minecraft.custom:minecraft.play_time",
+        )?;
+    }
     let (world, player) = seed_commands(&ctx.seed, matches!(kind, Kind::Paper | Kind::Spigot));
     if phase == Phase::Seed {
         for c in &world {
@@ -989,7 +1125,9 @@ fn session(
     let mut bot_in = bot.stdin.take().ok_or("no loadbot stdin")?;
     let joined = (|| -> Result<()> {
         writeln!(bot_in, "target 1").map_err(|e| format!("loadbot: {e}"))?;
-        server.wait_for(PLAYER, Duration::from_secs(60))?;
+        server
+            .wait_for(JOINED, Duration::from_secs(60))
+            .map_err(|e| format!("{PLAYER} did not join ({e}); see bot.log and the server log"))?;
         if phase == Phase::Seed {
             server.pause(Duration::from_secs(3));
             for c in &player {
@@ -1009,8 +1147,20 @@ fn session(
     }
     let _ = bot.kill();
     let _ = bot.wait();
+    if joined.is_err()
+        && matches!(kind, Kind::Spigot)
+        && let Some(jar) = &ctx.spigot_jar
+    {
+        // A Spigot build from before an upstream protocol fix keeps refusing the bot: the next
+        // run builds the current one.
+        let _ = std::fs::remove_file(jar);
+    }
     joined?;
     server.pause(Duration::from_secs(3));
+    if layout {
+        rc(server, &format!("scoreboard players get {PLAYER} rt_ticks"))?;
+        rc(server, "scoreboard objectives remove rt_ticks")?;
+    }
     rc(server, "save-all flush")?;
     server.pause(Duration::from_secs(2));
     // The server closes RCON while it stops; no reply is needed.
@@ -1169,9 +1319,18 @@ fn spigot_jar(cache: &Path, version: &str) -> Result<PathBuf> {
     let log = build.join("build.log");
     let log_file = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let log_err = log_file.try_clone().map_err(|e| e.to_string())?;
+    // A fixed heap like the legs: sized from the machine, the decompile took all of a test
+    // server's memory.
     let status = Command::new(java_tool("java"))
         .current_dir(&build)
-        .args(["-jar", "BuildTools.jar", "--rev", version, "--output-dir"])
+        .args([
+            "-Xmx2G",
+            "-jar",
+            "BuildTools.jar",
+            "--rev",
+            version,
+            "--output-dir",
+        ])
         .arg(cache)
         .arg("--final-name")
         .arg(jar.file_name().unwrap_or_default())

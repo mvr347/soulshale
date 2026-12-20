@@ -53,6 +53,10 @@ pub struct ResourcePackInfo {
 
 /// Network settings.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent switches of server.properties and soulshale.toml"
+)]
 pub struct NetConfig {
     /// Address to listen on. Default `0.0.0.0:25565`.
     pub bind: SocketAddr,
@@ -60,8 +64,6 @@ pub struct NetConfig {
     pub io_threads: usize,
     /// Online mode: authenticate with the session server and encrypt. Default true (SEC-14).
     pub online_mode: bool,
-    /// Hybrid mode: when `online_mode` is false, verify registered Mojang usernames. Default false.
-    pub hybrid_auth: bool,
     /// Pass the client address to the session server (`prevent-proxy-connections`). Default false.
     pub prevent_proxy_connections: bool,
     /// Compression threshold in bytes; negative turns compression off. Default 256.
@@ -155,7 +157,7 @@ pub struct NetConfig {
     /// Links sent in configuration (`bug-report-link`). Default none.
     pub server_links: Vec<soulshale_protocol::packets::common::ServerLink>,
     /// Plugin channels the server receives, announced with `minecraft:register` in
-    /// configuration (the voice chat's). Default none.
+    /// configuration. Default none.
     pub channels: Vec<&'static str>,
     /// Codes of conduct by lower-case language (`enable-code-of-conduct`). Default none.
     pub code_of_conduct: std::collections::BTreeMap<String, String>,
@@ -164,6 +166,9 @@ pub struct NetConfig {
     /// Runs on an I/O thread each time it runs out of work (the server hands back what the
     /// thread's allocator heap keeps). Default none.
     pub on_idle: Option<IdleHook>,
+    /// Asked before a status request is answered (plugins' server list ping). Default none:
+    /// the cached status goes out as it is.
+    pub status_hook: Option<std::sync::Arc<dyn StatusHook>>,
     /// Held by the server while its tick runs: the connections' writers start at its end
     /// instead of taking the core from it (machines with less than two cores). Default none:
     /// a flush wakes its writer at once.
@@ -176,9 +181,45 @@ pub struct NetConfig {
 }
 
 /// See [`NetConfig::http`]: an HTTP connection of the game port and its peer address.
-pub type HttpSender = tokio::sync::mpsc::Sender<(std::net::TcpStream, SocketAddr)>;
+pub type HttpSender =
+    tokio::sync::mpsc::Sender<(soulshale_platform::net::blocking::TcpStream, SocketAddr)>;
 /// The receiving end of [`HttpSender`].
-pub type HttpReceiver = tokio::sync::mpsc::Receiver<(std::net::TcpStream, SocketAddr)>;
+pub type HttpReceiver =
+    tokio::sync::mpsc::Receiver<(soulshale_platform::net::blocking::TcpStream, SocketAddr)>;
+
+/// A status request as [`StatusHook::answer`] sees it.
+#[derive(Debug, Clone, Copy)]
+pub struct StatusRequest<'a> {
+    /// The client's address.
+    pub address: SocketAddr,
+    /// The host name the client connected to, as its handshake names it.
+    pub host: &'a str,
+    /// The port the client connected to.
+    pub port: u16,
+    /// The client's protocol version.
+    pub protocol: i32,
+}
+
+/// What a [`StatusHook`] answers a status request with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusAnswer {
+    /// The cached status.
+    Cached,
+    /// This status JSON instead.
+    Json(String),
+    /// No answer: the connection is closed (the server looks offline).
+    Refuse,
+}
+
+/// See [`NetConfig::status_hook`].
+pub trait StatusHook: Send + Sync + std::fmt::Debug {
+    /// Whether the hook wants to see status requests now (one cheap check per request; the
+    /// cached status goes out at once otherwise).
+    fn wants(&self) -> bool;
+    /// The answer to a request, `json` the cached status; runs on a blocking thread and may
+    /// wait.
+    fn answer(&self, request: StatusRequest<'_>, json: &str) -> StatusAnswer;
+}
 
 /// See [`NetConfig::on_idle`].
 #[derive(Clone)]
@@ -196,7 +237,6 @@ impl Default for NetConfig {
             bind: SocketAddr::from(([0, 0, 0, 0], 25565)),
             io_threads: 2,
             online_mode: true,
-            hybrid_auth: false,
             prevent_proxy_connections: false,
             compression_threshold: 256,
             compression_level: 4,
@@ -237,6 +277,7 @@ impl Default for NetConfig {
             code_of_conduct: std::collections::BTreeMap::new(),
             tap: std::sync::Arc::default(),
             on_idle: None,
+            status_hook: None,
             tick_gate: None,
             http: None,
         }

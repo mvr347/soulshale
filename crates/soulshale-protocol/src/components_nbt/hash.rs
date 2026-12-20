@@ -11,8 +11,9 @@
 
 use soulshale_nbt::{Compound, Tag};
 
-use super::{F, M, RegistryNames, S, elements, normalize, schema, to_nbt, type_name};
+use super::{F, M, RegistryNames, S, elements, schema, to_nbt, type_name};
 use crate::codec::{Error, Result};
+use soulshale_data::registry::qualify;
 
 const TAG_MAP_START: u8 = 2;
 const TAG_MAP_END: u8 = 3;
@@ -249,7 +250,7 @@ fn items(tag: &Tag) -> Option<Vec<Tag>> {
 
 /// One component value (persistent key and NBT form).
 fn component(name: &str, tag: &Tag) -> u32 {
-    let name = normalize(name);
+    let name = qualify(name);
     let short = name.strip_prefix("minecraft:").unwrap_or(&name);
     match short {
         // Codecs over plain NBT shapes (no stream codec, no text).
@@ -315,7 +316,7 @@ fn record(fields: &'static [F], c: &Compound) -> u32 {
 fn typed(s: S, tag: &Tag) -> u32 {
     match (s, tag) {
         (S::Bool, _) => bool_or_generic(tag),
-        (S::Tag, _) => text(tag),
+        (S::Tag | S::Text, _) => text(tag),
         (S::List(e) | S::Fixed(_, e) | S::Compact(e), _) => match items(tag) {
             Some(items) => list(items.iter().map(|t| typed(*e, t))),
             None if matches!(s, S::Compact(_)) => typed(*e, tag),
@@ -332,7 +333,7 @@ fn typed(s: S, tag: &Tag) -> u32 {
             let fields = c
                 .get("type")
                 .and_then(Tag::as_str)
-                .and_then(|t| cases.iter().find(|(n, _)| *n == t || normalize(t) == *n))
+                .and_then(|t| cases.iter().find(|(n, _)| *n == t || qualify(t) == *n))
                 .map_or(&[][..], |(_, f)| *f);
             compound(c, |k, v| {
                 Some(match field(fields, k) {

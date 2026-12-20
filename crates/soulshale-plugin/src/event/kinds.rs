@@ -527,10 +527,10 @@ impl EventKind for PlayerPreLogin {
     type Event<'a> = LoginEvent<'a>;
 }
 
-///  Since 1.13. A player's voice chat connection is up: the built-in voice chat
-///  (`voice.enabled`, Simple Voice Chat clients) authenticated it
-///  (`VoiceEvent`). Runs on the voice thread, not on an
-///  owner: touch no world, keep it short.
+///  Since 1.13. A player's voice chat connection is up: the voice chat plugin
+///  (`soulshale-voice`, Simple Voice Chat clients) authenticated it
+///  (`VoiceEvent`; fired with `fire_voice`). Runs on the
+///  voice thread, not on an owner: touch no world, keep it short.
 #[derive(Debug)]
 pub enum VoiceConnected {}
 
@@ -664,7 +664,7 @@ impl EventKind for EntityTransform {
 
 ///  An entity is about to die of damage a death protection item saves from
 ///  (`EntityEvent`); cancellable: it dies. Since
-///  2.15 also without such an item in a hand: then it arrives cancelled, and
+///  1.15 also without such an item in a hand: then it arrives cancelled, and
 ///  uncancelled the entity lives on with one health point and nothing is used up.
 #[derive(Debug)]
 pub enum EntityResurrect {}
@@ -683,8 +683,10 @@ impl EventKind for SheepDyeWool {
     type Event<'a> = SheepDyeEvent<'a>;
 }
 
-///  An entity is about to drop an item on its own, e.g. a chicken's egg
-///  (`EntityDropItemEvent`); cancellable.
+///  An entity is about to drop an item on its own, e.g. a chicken's egg, a sheep's
+///  wool when shorn, a piglin's barter, an item frame's item
+///  (`EntityDropItemEvent`); cancellable:
+///  nothing drops. Since 1.32 for every such drop, with the item entity.
 #[derive(Debug)]
 pub enum EntityDropItem {}
 
@@ -1084,4 +1086,99 @@ pub enum PotionSplash {}
 impl EventKind for PotionSplash {
     const KIND: u32 = abi::events::event::POTION_SPLASH;
     type Event<'a> = PotionSplashEvent<'a>;
+}
+
+///  Since 1.31. An area effect cloud is about to apply its effects to the living
+///  entities in reach (`PotionSplashEvent`:
+///  `potion` is the cloud, `shooter` its owner, every intensity 1; an intensity set
+///  to 0 leaves the entity out); cancellable: no entity is affected this time.
+#[derive(Debug)]
+pub enum AreaEffectCloudApply {}
+
+impl EventKind for AreaEffectCloudApply {
+    const KIND: u32 = abi::events::event::AREA_EFFECT_CLOUD_APPLY;
+    type Event<'a> = PotionSplashEvent<'a>;
+}
+
+///  Since 1.30. A player's client asks for suggestions of what it typed
+///  (`TabCompleteEvent`), after the server's
+///  command tree answered; cancellable. Runs on no owner, off the tick.
+#[derive(Debug)]
+pub enum TabComplete {}
+
+impl EventKind for TabComplete {
+    const KIND: u32 = abi::events::event::TAB_COMPLETE;
+    type Event<'a> = TabCompleteEvent<'a>;
+}
+
+///  Since 1.30. A player edits or signs a book
+///  (`EditBookEvent`); cancellable.
+#[derive(Debug)]
+pub enum PlayerEditBook {}
+
+impl EventKind for PlayerEditBook {
+    const KIND: u32 = abi::events::event::PLAYER_EDIT_BOOK;
+    type Event<'a> = EditBookEvent<'a>;
+}
+
+///  Since 1.30. A player harvests a block without breaking it (sweet berries, glow
+///  berries) (`HarvestBlockEvent`); cancellable.
+#[derive(Debug)]
+pub enum PlayerHarvestBlock {}
+
+impl EventKind for PlayerHarvestBlock {
+    const KIND: u32 = abi::events::event::PLAYER_HARVEST_BLOCK;
+    type Event<'a> = HarvestBlockEvent<'a>;
+}
+
+///  Since 1.30. A player puts an item into an item frame, takes it out or turns it
+///  (`ItemFrameChangeEvent`); cancellable.
+#[derive(Debug)]
+pub enum PlayerItemFrameChange {}
+
+impl EventKind for PlayerItemFrameChange {
+    const KIND: u32 = abi::events::event::PLAYER_ITEM_FRAME_CHANGE;
+    type Event<'a> = ItemFrameChangeEvent<'a>;
+}
+
+///  Since 1.30. A player's client answered a cookie request of `client.request_cookie`
+///  (`CookieEvent`). Runs on the global owner.
+#[derive(Debug)]
+pub enum CookieResponse {}
+
+impl EventKind for CookieResponse {
+    const KIND: u32 = abi::events::event::COOKIE_RESPONSE;
+    type Event<'a> = CookieEvent<'a>;
+}
+
+///  Since 1.30. A permission of a player changed through `commands.grant`,
+///  `commands.revoke` or a grant that ran out
+///  (`PermissionsEvent`); the player got its
+///  command tree again. Runs on the global owner.
+#[derive(Debug)]
+pub enum PermissionsChanged {}
+
+impl EventKind for PermissionsChanged {
+    const KIND: u32 = abi::events::event::PERMISSIONS_CHANGED;
+    type Event<'a> = PermissionsEvent<'a>;
+}
+
+///  Since 1.32. A player picks a block (middle click)
+///  (`PickItemEvent`); cancellable.
+#[derive(Debug)]
+pub enum PlayerPickBlock {}
+
+impl EventKind for PlayerPickBlock {
+    const KIND: u32 = abi::events::event::PLAYER_PICK_BLOCK;
+    type Event<'a> = PickItemEvent<'a>;
+}
+
+///  Since 1.32. A player picks an entity (middle click)
+///  (`PickItemEvent`); cancellable.
+#[derive(Debug)]
+pub enum PlayerPickEntity {}
+
+impl EventKind for PlayerPickEntity {
+    const KIND: u32 = abi::events::event::PLAYER_PICK_ENTITY;
+    type Event<'a> = PickItemEvent<'a>;
 }

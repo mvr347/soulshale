@@ -16,10 +16,13 @@ use soulshale_protocol::sets::ServerboundPlay;
 use super::*;
 use crate::mob::physics::{Blocks, Stamp};
 
-/// A stone floor below y 64 and, when `wall` is set, a wall at x 2; reads are counted.
+/// A stone floor below y 64 (unless `no_floor` is set) and, when `wall` is set, a wall at
+/// x 2 (of scaffolding from y 64 up when `scaffolding` is set too); reads are counted.
 #[derive(Default)]
 struct World {
     wall: Cell<bool>,
+    scaffolding: Cell<bool>,
+    no_floor: Cell<bool>,
     epoch: Cell<u64>,
     reads: Cell<usize>,
 }
@@ -27,7 +30,9 @@ struct World {
 impl Blocks for World {
     fn state(&self, pos: BlockPos) -> BlockState {
         self.reads.set(self.reads.get() + 1);
-        if pos.y < 64 || (self.wall.get() && pos.x == 2) {
+        if self.wall.get() && self.scaffolding.get() && pos.x == 2 && pos.y >= 64 {
+            soulshale_data::block::ids::SCAFFOLDING.default_state()
+        } else if (pos.y < 64 && !self.no_floor.get()) || (self.wall.get() && pos.x == 2) {
             soulshale_data::block::ids::STONE.default_state()
         } else {
             BlockState::AIR
@@ -79,6 +84,9 @@ fn ctx<'a>(rules: &'a MovementRules, blocks: &'a World) -> MoveContext<'a> {
         },
         blocks: Some(blocks),
         movement_check: true,
+        too_fast_exempt: false,
+        fall_distance: 0.0,
+        staying_on_surface: false,
         elytra_movement_check: true,
         ahead: None,
         allow_flight: true,
@@ -87,6 +95,7 @@ fn ctx<'a>(rules: &'a MovementRules, blocks: &'a World) -> MoveContext<'a> {
         sleeping: false,
         fail_move: None,
         solids: None,
+        resend_block: None,
     }
 }
 
@@ -223,6 +232,19 @@ fn a_block_change_after_working_out_ahead_collides_anew() {
     assert_ne!(serial, handle(&world, &packets, Some(&ahead)));
 }
 
+/// A scaffolding at the player's height does not hold it (`CollisionContext.of(player)`:
+/// only from above): the move into it is taken, where a stone wall turns it back.
+#[test]
+fn moves_into_scaffolding_beside_the_player_are_taken() {
+    let world = World::default();
+    world.wall.set(true);
+    world.scaffolding.set(true);
+    let packets = [walk(1.2), walk(1.9)];
+    let (bodies, _, sent) = handle(&world, &packets, None);
+    assert_eq!(bodies.last().map(|b| b.pos.x), Some(1.9));
+    assert_eq!(sent.len(), 0, "no packets");
+}
+
 /// #365: ten moves of fast creative flight (1.09 blocks per client tick) handled in one
 /// server tick that came 500 ms late. Vanilla counts the batch as one packet and teleports
 /// the player back ("moved too quickly"); `too-fast-lag-compensation` counts all ten as
@@ -232,8 +254,8 @@ fn lagging_tick_counts_fast_flight_in_real_time() {
     use soulshale_config::Profile;
     for (profile, elapsed_ms, arrives) in [
         (Profile::Vanilla, 500, false),
-        (Profile::Paper, 500, true),
-        (Profile::Paper, 0, false),
+        (Profile::Balanced, 500, true),
+        (Profile::Balanced, 0, false),
     ] {
         let rules =
             <soulshale_config::WorldRules as soulshale_config::RuleSet>::for_profile(profile)
@@ -258,6 +280,11 @@ fn lagging_tick_counts_fast_flight_in_real_time() {
                 blocks: None,
                 ..ctx(&rules, &world)
             };
+            assert_eq!(
+                movement.needs_move_effects(&walk(target(i).x), ctx, false),
+                i == 10,
+                "apply queued velocity changes at the ten-block boundary"
+            );
             movement
                 .handle_move(request, &mut body, ctx, &sink)
                 .unwrap();
@@ -269,6 +296,50 @@ fn lagging_tick_counts_fast_flight_in_real_time() {
             sent.is_empty(),
             arrives,
             "{profile:?} after {elapsed_ms} ms"
+        );
+    }
+}
+
+/// `movement.too-fast-exempt`: a listed player (by name or UUID) moving 20 blocks in one packet
+/// is not teleported back, like Vanilla's singleplayer owner; any other player is.
+#[test]
+fn too_fast_exempt_players_are_not_lagged_back() {
+    let mut rules = rules();
+    rules.too_fast_exempt = vec![
+        "Owner".to_owned(),
+        "00000000-0000-0000-0000-00000000002a".to_owned(),
+    ];
+    let world = World::default();
+    for (name, uuid, exempt) in [
+        ("owner", 1, true),
+        ("Someone", 42, true),
+        ("Someone", 1, false),
+    ] {
+        let (mut movement, mut body) = start();
+        body.on_ground = false;
+        let sink = Sink::default();
+        movement.tick(&body);
+        movement.client_tick_end();
+        let target = Vec3::new(20.5, 64.0, 0.5);
+        let request = MoveRequest {
+            pos: Some(target),
+            rot: None,
+            on_ground: false,
+            horizontal_collision: false,
+        };
+        let ctx = MoveContext {
+            blocks: None,
+            too_fast_exempt: rules.too_fast_exempts(name, uuid),
+            ..ctx(&rules, &world)
+        };
+        movement
+            .handle_move(request, &mut body, ctx, &sink)
+            .unwrap();
+        assert_eq!(body.pos == target, exempt, "{name} {uuid}");
+        assert_eq!(
+            sink.0.into_inner().unwrap().is_empty(),
+            exempt,
+            "{name} {uuid}"
         );
     }
 }
@@ -298,6 +369,56 @@ fn only_moves_that_do_not_fall_float() {
             .unwrap();
         assert_eq!(movement.floating.player, floating, "y {y}");
     }
+}
+
+/// `verticalCollisionBelow` only changes with a move that has a vertical part: a player whose
+/// last vertical move collided below keeps standing for still moves even where no block is,
+/// a move that lands exactly on a block's top collides with nothing (the reported delta is
+/// the free one), and a respawned player starts without a collision below.
+#[test]
+fn still_moves_keep_the_collision_below_of_the_last_vertical_move() {
+    let rules = rules();
+    let world = World::default();
+    let (mut movement, mut body) = start();
+    let sink = Sink::default();
+    let mut step = |movement: &mut Movement, y: f64| {
+        let ctx = MoveContext {
+            allow_flight: false,
+            ..ctx(&rules, &world)
+        };
+        let request = MoveRequest {
+            pos: Some(Vec3::new(0.5, y, 0.5)),
+            rot: None,
+            on_ground: true,
+            horizontal_collision: false,
+        };
+        movement.client_tick_end();
+        movement
+            .handle_move(request, &mut body, ctx, &sink)
+            .unwrap();
+        movement.floating.player
+    };
+    // Up and down onto the floor: the landing reaches the floor without being shortened.
+    assert!(!step(&mut movement, 64.5));
+    assert!(!step(&mut movement, 64.0));
+    assert!(!movement.floating.player_below);
+    world.no_floor.set(true);
+    // Without the floor the still moves float.
+    assert!(step(&mut movement, 64.0));
+    // A landing reports falling (no float), then the still moves float again.
+    assert!(!step(&mut movement, 63.5));
+    assert!(step(&mut movement, 63.5));
+    // After a move that collided below, still moves stand even without a block.
+    movement.floating.player_below = true;
+    assert!(!step(&mut movement, 63.5));
+    assert!(!step(&mut movement, 63.5));
+    // A move up starts from that collision, then collides with nothing: then they float.
+    assert!(!step(&mut movement, 63.75));
+    assert!(step(&mut movement, 63.75));
+    // A respawned player has nothing below it yet.
+    movement.floating.player_below = true;
+    movement.floating.respawned();
+    assert!(step(&mut movement, 63.75));
 }
 
 /// Serves only the chunk at its position.
@@ -341,10 +462,13 @@ fn moves_into_unsent_chunks_are_held() {
         };
     let vanilla = rules();
     assert!(!vanilla.unsent_chunk_check, "off in the vanilla profile");
-    let paper = <soulshale_config::WorldRules as soulshale_config::RuleSet>::for_profile(
-        soulshale_config::Profile::Paper,
+    let balanced = <soulshale_config::WorldRules as soulshale_config::RuleSet>::for_profile(
+        soulshale_config::Profile::Balanced,
     );
-    assert!(paper.movement.unsent_chunk_check, "on in the paper profile");
+    assert!(
+        balanced.movement.unsent_chunk_check,
+        "on in the balanced profile"
+    );
     let rules = MovementRules {
         unsent_chunk_check: true,
         ..vanilla

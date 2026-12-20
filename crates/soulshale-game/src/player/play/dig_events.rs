@@ -7,13 +7,13 @@ use soulshale_data::block::BlockState;
 use soulshale_protocol::packets::play::serverbound::Hand;
 
 use super::{PlayContext, held};
-use crate::player::sink::PacketSink;
-use soulshale_abi::events::event;
+use crate::hooks::EventKind;
+use crate::sink::PacketSink;
 
 /// Fires a block event of a digging player when a plugin listens: the event after the handlers.
 fn dig_event(
-    ctx: &PlayContext<'_>,
-    kind: u32,
+    ctx: &mut PlayContext<'_>,
+    kind: crate::hooks::EventKind,
     pos: BlockPos,
     fill: impl FnOnce(&mut crate::hooks::Event),
 ) -> Option<crate::hooks::Event> {
@@ -28,13 +28,20 @@ fn dig_event(
         ..crate::hooks::Event::new(kind)
     };
     fill(&mut ev);
-    ctx.hooks.event(ctx.hook_world(), &mut ev);
+    if matches!(
+        kind,
+        EventKind::BlockDamage | EventKind::BlockDamageAbort | EventKind::BlockCanBuild
+    ) {
+        ctx.lend_event(&mut ev);
+    } else {
+        ctx.hooks.event(ctx.hook_world(), &mut ev);
+    }
     Some(ev)
 }
 
 /// `BLOCK_BREAK_PROGRESS` (Paper's `BlockBreakProgressUpdateEvent`).
-pub(super) fn progress(ctx: &PlayContext<'_>, pos: BlockPos, progress: f32) {
-    dig_event(ctx, event::BLOCK_BREAK_PROGRESS, pos, |ev| {
+pub(super) fn progress(ctx: &mut PlayContext<'_>, pos: BlockPos, progress: f32) {
+    dig_event(ctx, EventKind::BlockBreakProgress, pos, |ev| {
         ev.amount = f64::from(progress.min(1.0));
     });
 }
@@ -42,16 +49,16 @@ pub(super) fn progress(ctx: &PlayContext<'_>, pos: BlockPos, progress: f32) {
 /// `BLOCK_DAMAGE` (Bukkit's `BlockDamageEvent`) as a dig starts: the progress to go on with
 /// (a plugin may make it break at once), `None` when cancelled (the dig does not start).
 pub(super) fn damage(
-    ctx: &PlayContext<'_>,
+    ctx: &mut PlayContext<'_>,
     pos: BlockPos,
     direction: u8,
     progress: f32,
 ) -> Option<f32> {
-    if !ctx.hooks.wants(event::BLOCK_DAMAGE) {
+    if !ctx.hooks.wants(EventKind::BlockDamage) {
         return Some(progress);
     }
     let item = crate::hooks::item_snbt(held(ctx, Hand::MainHand));
-    let ev = dig_event(ctx, event::BLOCK_DAMAGE, pos, |ev| {
+    let ev = dig_event(ctx, EventKind::BlockDamage, pos, |ev| {
         ev.cause = u32::from(direction % 6);
         ev.item = item;
         ev.flags = u32::from(progress >= 1.0);
@@ -64,12 +71,12 @@ pub(super) fn damage(
 }
 
 /// `BLOCK_DAMAGE_ABORT` (Paper's `BlockDamageAbortEvent`).
-pub(super) fn abort(ctx: &PlayContext<'_>, pos: BlockPos) {
-    if !ctx.hooks.wants(event::BLOCK_DAMAGE_ABORT) {
+pub(super) fn abort(ctx: &mut PlayContext<'_>, pos: BlockPos) {
+    if !ctx.hooks.wants(EventKind::BlockDamageAbort) {
         return;
     }
     let item = crate::hooks::item_snbt(held(ctx, Hand::MainHand));
-    dig_event(ctx, event::BLOCK_DAMAGE_ABORT, pos, |ev| {
+    dig_event(ctx, EventKind::BlockDamageAbort, pos, |ev| {
         ev.item = item;
     });
 }
@@ -77,18 +84,18 @@ pub(super) fn abort(ctx: &PlayContext<'_>, pos: BlockPos) {
 /// `BLOCK_CAN_BUILD` (Bukkit's `BlockCanBuildEvent`): whether `state` may be placed at
 /// `target`; plugins may allow or deny what the rules decided (`buildable`).
 pub(super) fn can_build(
-    ctx: &PlayContext<'_>,
+    ctx: &mut PlayContext<'_>,
     target: BlockPos,
     state: BlockState,
     hand: u32,
     buildable: bool,
-) -> bool {
-    dig_event(ctx, event::BLOCK_CAN_BUILD, target, |ev| {
+) -> Option<bool> {
+    dig_event(ctx, EventKind::BlockCanBuild, target, |ev| {
         ev.state = Some(state);
         ev.cause = hand;
         ev.flags = u32::from(buildable);
     })
-    .map_or(buildable, |ev| ev.flags & 1 != 0)
+    .map(|ev| ev.flags & 1 != 0)
 }
 
 /// The `build.spawn_protection` message of a denied place or break at `pos`.

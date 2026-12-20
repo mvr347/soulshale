@@ -11,41 +11,48 @@
 //! - [`Level::tick`] runs the world's simulation phases in Vanilla's order (scheduled block and
 //!   fluid ticks, random ticks, block events); entities tick in the world's entity phase.
 
-pub mod attributes;
-pub mod block_entity;
-pub mod block_log;
-pub mod border;
-pub mod difficulty;
+pub(crate) mod attributes;
+pub(crate) mod block_entity;
+pub(crate) mod border;
+pub(crate) mod difficulty;
 mod entity_storage;
 pub use entity_storage::load_detached;
-pub mod explosion;
-pub mod forced;
-pub mod game_event;
-mod generation;
-pub mod locate;
-pub mod mob_env;
+use soulshale_base::jcast;
+pub(crate) mod explosion;
+pub(crate) use crate::state::level::fluid_shapes;
+pub(crate) use crate::state::level::forced;
+pub(crate) mod game_event;
+use crate::state::level::generation;
+pub(crate) mod live;
+pub(crate) use crate::locate;
+pub(crate) mod mob_env;
 mod neighbors;
-pub mod particle_options;
-pub mod particles;
-pub mod place;
-pub(crate) mod redstone_memo;
+pub(crate) use crate::particles;
+pub(crate) use crate::place_area as place;
+pub(crate) use crate::state::level::redstone_memo;
 #[cfg(test)]
 pub(crate) use neighbors::STEPS as NEIGHBOR_STEPS;
-pub mod signal;
-pub mod structure_refs;
+pub use soulshale_gamedata::particle_options;
+pub(crate) mod signal;
+pub(crate) use crate::state::level::structure_refs;
 pub(super) mod tick;
-pub mod tiles;
-pub mod timings;
-pub mod update;
-pub mod view;
+pub(crate) mod tiles;
+pub(crate) use crate::level_view as view;
+pub(crate) use crate::state::level::timings;
+pub mod update {
+    pub use crate::update::*;
+}
 
 pub use crate::random_sequences::RandomSequences;
 
 mod block_changes;
+mod block_level;
 
 /// The loot random sequences the levels of a server share.
 pub type SharedRandomSequences = Arc<std::sync::Mutex<RandomSequences>>;
 
+#[cfg(test)]
+mod physics_batch_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -53,23 +60,47 @@ use std::sync::Arc;
 
 use soulshale_base::hash::{FxHashMap, FxHashSet};
 use soulshale_base::random::{LegacyRandom, RandomSource};
-use soulshale_base::{BlockPos, ChunkPos, SectionPos};
+use soulshale_base::{BlockPos, ChunkPos};
 use soulshale_chunk::ProtoChunk;
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_data::fluid::FluidState;
 use soulshale_world::chunks::Chunks;
 use soulshale_world::entity::{EntityId, NetworkIds};
 use soulshale_world::ticks::TickPriority;
-use soulshale_worldgen::behaviour::BlockLevel;
 
 use crate::block::weather::Climate;
 use crate::block::{self, Behaviours};
-use crate::entities::Entities;
+use crate::state::Entities;
 
 pub use block_entity::{BlockEntities, BlockEntity};
 pub use neighbors::NeighborUpdater;
 
 mod settings;
+
+pub use attributes::{LevelEnvironment, center as attributes_center};
+pub use block_entity::{
+    collect_component_with, foreign_key, read_state_codec, save_full as block_entity_save_full,
+    update_packet as block_entity_update_packet, update_tag as block_entity_update_tag,
+};
+pub use border::{MAX_CENTER_COORDINATE, MAX_SIZE, Settings, WorldBorder, initialize_packet};
+pub use explosion::{BlockInteraction, BlockResistance, ExplosionEvent, ExplosionStyle};
+pub use fluid_shapes::FluidShapes;
+pub use forced::{
+    FORCED_TICKET_LEVEL, PortalTicket, SAVED_DATA as FORCED_SAVED_DATA, SavedTickets,
+};
+pub use game_event::{GameEventContext, frequency, notification_radius};
+pub use live::{
+    EVENT_RANGE, level_event_packet, particles_reach, sound_packet, sound_range,
+    within as live_within,
+};
+pub use locate::{
+    MAX_STRUCTURE_SEARCH_RADIUS, Search, StructuresLocate, claim_structure_at, search_with_event,
+};
+pub use particles::LevelParticles;
+pub use place::PlaceArea;
+pub use structure_refs::{SAVED_DATA as STRUCTURE_REFS_SAVED_DATA, StructureReferences};
+pub use tiles::{MIN_CHUNKS, Phases, TileCosts, TileRun};
+pub use timings::{BlockCost, BlockTimings};
 
 pub use generation::Generation;
 pub use settings::{
@@ -77,84 +108,18 @@ pub use settings::{
     WritingSettings,
 };
 
-/// Vanilla's update depth of `setBlock` (`Block.UPDATE_LIMIT`).
-pub const UPDATE_LIMIT: i32 = 512;
+pub use crate::update::UPDATE_LIMIT;
 
 /// The state the level random holds while lent out ([`Level::lend_random`]).
 const LENT_RANDOM: i64 = 0x4C45_4E54;
 
-/// A block event (`BlockEventData`): run at the end of the tick, then sent to nearby players.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BlockEvent {
-    /// Position.
-    pub pos: BlockPos,
-    /// The block that queued it; the event is dropped if the block changed.
-    pub block: BlockId,
-    /// First parameter.
-    pub a: i32,
-    /// Second parameter.
-    pub b: i32,
-}
+pub use crate::state::level::{
+    BlockEvent, EventKind, Level, LevelEvent, LevelOutput, SectionChanges, Sound,
+};
 
-/// A level event (`levelEvent`: sounds and particles of the client), sent to players within 64
-/// blocks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LevelEvent {
-    /// Event id (`LevelEvent`).
-    pub event: i32,
-    /// Position.
-    pub pos: BlockPos,
-    /// Event data.
-    pub data: i32,
-    /// The player that caused it and predicted it locally; it is not sent to them.
-    pub source: Option<EntityId>,
-}
-
-/// A sound at a position (`playSound`, `ClientboundSoundPacket`), sent to players within its
-/// range.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Sound {
-    /// `minecraft:sound_event` id.
-    pub sound: u16,
-    /// `SoundSource` ordinal.
-    pub source: u8,
-    /// Position.
-    pub x: f64,
-    /// Position.
-    pub y: f64,
-    /// Position.
-    pub z: f64,
-    /// Volume; the range is `16 * max(volume, 1)` blocks.
-    pub volume: f32,
-    /// Pitch.
-    pub pitch: f32,
-    /// Seed of the client's random variation.
-    pub seed: i64,
-    /// The player that caused it and played it locally; it is not sent to them.
-    pub except: Option<EntityId>,
-}
-
-/// `SoundSource.BLOCKS`.
-pub const SOUND_BLOCKS: u8 = 4;
-/// `SoundSource.PLAYERS`.
-pub const SOUND_PLAYERS: u8 = 7;
-/// `SoundSource.HOSTILE`.
-pub const SOUND_HOSTILE: u8 = 5;
-/// `SoundSource.NEUTRAL`.
-pub const SOUND_NEUTRAL: u8 = 6;
-/// `SoundSource.RECORDS`.
-pub const SOUND_RECORDS: u8 = 2;
-/// `SoundSource.AMBIENT` (items and experience orbs).
-pub const SOUND_AMBIENT: u8 = 8;
-
-/// The changed positions of one section, each once, in change order. Long lists check for
-/// duplicates with a bit per block instead of a scan (a `fill` changes whole sections).
-#[derive(Debug, Default, Clone)]
-pub struct SectionChanges {
-    positions: Vec<BlockPos>,
-    seen: Option<Box<[u64; 64]>>,
-}
-
+pub use crate::output::{
+    SOUND_AMBIENT, SOUND_BLOCKS, SOUND_HOSTILE, SOUND_NEUTRAL, SOUND_PLAYERS, SOUND_RECORDS,
+};
 impl SectionChanges {
     /// Up to this many positions are checked by a scan.
     const SCAN: usize = 16;
@@ -179,7 +144,7 @@ impl SectionChanges {
 
     /// Sets the bit of `pos`; whether it was clear.
     fn mark(seen: &mut [u64; 64], pos: BlockPos) -> bool {
-        let index = ((pos.y & 15) << 8 | (pos.z & 15) << 4 | (pos.x & 15)) as usize;
+        let index = jcast::index((pos.y & 15) << 8 | (pos.z & 15) << 4 | (pos.x & 15));
         let (word, bit) = (index >> 6, 1u64 << (index & 63));
         let new = seen[word] & bit == 0;
         seen[word] |= bit;
@@ -197,194 +162,24 @@ impl SectionChanges {
     }
 }
 
-/// What the world sends after a tick: changed blocks per section, block events, level events
-/// and sounds. Filled by the simulation, drained by the server.
-#[derive(Debug, Default)]
-pub struct LevelOutput {
-    /// Changed positions (`ChunkHolder.blockChanged`), deduplicated per section, in change
-    /// order.
-    pub changed: FxHashMap<SectionPos, SectionChanges>,
-    /// Block events that ran (`ClientboundBlockEventPacket`).
-    pub block_events: Vec<BlockEvent>,
-    /// Level events.
-    pub level_events: Vec<LevelEvent>,
-    /// Sounds.
-    pub sounds: Vec<Sound>,
-    /// Server particles (`sendParticles`).
-    pub particles: Vec<particles::LevelParticles>,
-    /// Explosions.
-    pub explosions: Vec<explosion::ExplosionEvent>,
-    /// The damage of the living entities explosions hit, for the mob system.
-    pub explosion_hurts: Vec<explosion::ExplosionHurt>,
-    /// The damage of the living entities falling blocks land on, for the mob system.
-    pub falling_hurts: Vec<crate::block::falling::FallingHurt>,
-    /// Magic damage block entities deal (conduits): target and amount.
-    pub magic_hurts: Vec<(soulshale_world::entity::EntityId, f32)>,
-    /// Experience to award at a position (`ExperienceOrb.award`; orbs are not simulated yet).
-    pub experience: Vec<(soulshale_base::Vec3, i32)>,
-    /// Block entities whose client data changed (`sendBlockUpdated` of a block entity).
-    pub block_entity_updates: Vec<BlockPos>,
-    /// Global level events (`globalLevelEvent`: event, position, data), heard by every player
-    /// of the server.
-    pub global_level_events: Vec<(i32, BlockPos, i32)>,
-    /// Wither skeleton skulls players placed, for the wither's summon check
-    /// (`WitherSkullBlock.setPlacedBy`).
-    pub summon_checks: Vec<BlockPos>,
-    /// `PiglinAi.angerNearbyPiglins` calls of the players' block uses and breaks (player,
-    /// `onlyIfTheySeeThePlayer`), run before the entities tick.
-    pub piglin_anger: Vec<(soulshale_world::entity::EntityId, bool)>,
-    /// An end crystal was placed: the End fight tries to respawn the dragon (`tryRespawn`).
-    pub try_dragon_respawn: bool,
-    /// What the dragon and the crystals reported outside the entity tick (commands), handed
-    /// to the End fight before its next tick.
-    pub dragon_events: Vec<crate::mob::boss::dragon::DragonEvent>,
-    /// Entity packets for the players near a position (position, range): equipment a
-    /// dispenser put on an armor stand.
-    pub nearby_packets: Vec<(
-        soulshale_base::Vec3,
-        f64,
-        Arc<soulshale_protocol::SharedPacket>,
-    )>,
+impl LevelOutput {
+    /// Adds a packet for the players near a position (position, range, packet).
+    pub fn push_nearby(
+        &mut self,
+        entry: (
+            soulshale_base::Vec3,
+            f64,
+            Arc<soulshale_protocol::SharedPacket>,
+        ),
+    ) {
+        let (pos, range, packet) = entry;
+        self.nearby_packets.push((pos, range, packet, None));
+        self.order.push(EventKind::Nearby);
+    }
 }
 
-/// The game state of one world.
-pub struct Level {
-    /// Chunks, tickets, scheduled ticks.
-    pub chunks: Chunks,
-    /// Entities.
-    pub entities: Entities,
-    /// Rules and budgets.
-    pub settings: LevelSettings,
-    behaviours: Arc<Behaviours>,
-    network_ids: Arc<NetworkIds>,
-    climate: Option<Arc<Climate>>,
-    /// The trees saplings grow into.
-    tree_features: Option<Arc<crate::block::tree::TreeFeatures>>,
-    updater: NeighborUpdater,
-    /// Live block entities.
-    pub block_entities: BlockEntities,
-    /// Players `pushEntitiesUp` moved while their data was out of the level (during packet
-    /// handling) and how far up; [`crate::block::contact::push_up_deferred`] teleports them.
-    pub pushed_up_players: Vec<(soulshale_world::entity::EntityId, f64)>,
-    /// Tracking effects of commands and plugins outside the world's delivery: the world
-    /// sends them to the entities' trackers with its next one.
-    pub tracking_effects: Vec<crate::survival::Effect>,
-    /// The world border (`getWorldBorder`).
-    pub border: border::WorldBorder,
-    /// Force-loaded chunks (`getForceLoadedChunks`).
-    pub forced: forced::ForcedChunks,
-    /// The world's noise generator, for commands that ask it (`/locate`); `None` for other
-    /// generators.
-    pub generation: Option<Generation>,
-    /// Reused buffers of the piston code.
-    pub(crate) pistons: crate::block::piston::Scratch,
-    /// `ServerLevel.handlingTick`: the simulation phases of the tick run (scheduled ticks to
-    /// block events).
-    handling_tick: bool,
-    /// The block costs of a running measurement (`/soulshale lag`); `None` without one.
-    pub timings: Option<Box<timings::BlockTimings>>,
-    /// `RedstoneWireBlock.shouldSignal`: `false` while a wire computes its power.
-    wire_signals: bool,
-    /// What redstone wire cascades read again and again ([`redstone_memo`]).
-    pub(crate) redstone_memo: redstone_memo::RedstoneMemo,
-    /// `RedstoneTorchBlock.RECENT_TOGGLES` of this level: torch positions and when they turned
-    /// off, oldest first.
-    pub(crate) torch_toggles: Vec<(BlockPos, i64)>,
-    /// Scratch list of [`Level::tick_chunk_runtime`].
-    chunk_scratch: Vec<ChunkPos>,
-    /// Scratch list of the visibility changes.
-    visibility_scratch: Vec<soulshale_world::chunks::VisibilityChange>,
-    /// Chunks that became visible and load their entities in [`Level::tick_entity_manager`]
-    /// (`PersistentEntitySectionManager.loadingInbox`).
-    pending_entity_loads: Vec<ChunkPos>,
-    /// The stored data live entities were loaded from: written back with their modelled
-    /// fields replaced, so stored fields the game does not model are kept.
-    entity_nbt: FxHashMap<EntityId, soulshale_nbt::Compound>,
-    /// Stored entities of kinds the game does not model, per live chunk; written back
-    /// unchanged.
-    parked_entities: FxHashMap<ChunkPos, Vec<Arc<[u8]>>>,
-    /// Live chunks whose stored entities are not empty.
-    entity_chunks: FxHashSet<ChunkPos>,
-    /// `blockEvents`, a linked set: an event already queued is not queued again.
-    block_events: Vec<BlockEvent>,
-    block_event_set: FxHashSet<BlockEvent>,
-    random: LegacyRandom,
-    /// `soundSeedGenerator`: the seeds of sounds without an explicit seed; separate from the
-    /// level random so sounds do not shift the simulation's random sequence.
-    sound_seeds: LegacyRandom,
-    /// The seed of the next entity [`Level::load_entity`] creates instead of one from its UUID
-    /// (an entity arriving from another world, [`Level::load_travelled_entity`]).
-    next_entity_seed: Option<i64>,
-    /// `randValue` of `getBlockRandomPos`.
-    rand_value: i32,
-    /// The server's named random sequences (loot tables).
-    random_sequences: Arc<std::sync::Mutex<crate::random_sequences::RandomSequences>>,
-    /// Rain and thunder levels (`Level.rainLevel`, `thunderLevel`), set by the world's weather.
-    weather: crate::survival::weather::LevelWeather,
-    game_time: i64,
-    output: LevelOutput,
-    /// The block phase of the last explosion, waiting for the entities it hit to take their
-    /// damage ([`Level::finish_explosion`]).
-    pending_blast: Option<explosion::PendingBlast>,
-    /// Reused buffers of the explosions and their per-tick exposure cache.
-    explosion_scratch: explosion::Scratch,
-    /// The immune blocks and look of the enchantment explosion in progress
-    /// ([`Level::explode_custom`]).
-    custom_explosion: Option<explosion::CustomExplosion>,
-    /// Menus blocks asked to open for the player that used them (`player.openMenu`); taken
-    /// by the player handlers.
-    menu_requests: Vec<crate::menu::container::MenuRequest>,
-    /// Sign editors blocks asked to open: player, position, front side.
-    sign_editors: Vec<(EntityId, BlockPos, bool)>,
-    player_block_uses: Vec<(EntityId, BlockPos, crate::block::bed::PlayerBlockUse)>,
-    /// `ServerLevel.sleepStatus`.
-    pub sleep_status: crate::survival::sleep::SleepStatus,
-    /// Stacks blocks hand to the player that used them (`player.getInventory().add`, else
-    /// dropped); taken by the player handlers.
-    player_gives: Vec<(EntityId, crate::item::ItemStack)>,
-    /// What blocks did to the player that used them; taken by the player handlers.
-    player_effects: Vec<(EntityId, block::PlayerEffect)>,
-    /// Statistics and criterion triggers for players (`awardStat`, `CriteriaTriggers`) from
-    /// block code; the server applies them after the players' tick.
-    player_awards: Vec<(EntityId, crate::advancements::award::Award)>,
-    /// `test_instance_block_action` packets of the tick; the server's game tests handle them
-    /// after the players' packets.
-    pub test_instance_actions: Vec<crate::block::technical::test_instance::Action>,
-    /// The server's maps (shared by all worlds).
-    maps: Option<Arc<crate::map::Maps>>,
-    /// The references exploration maps added to structure starts.
-    structure_refs: Arc<structure_refs::StructureReferences>,
-    /// The server's structure templates (`getStructureTemplateManager`, shared by all worlds).
-    templates: Option<Arc<soulshale_worldgen::template::manager::StructureTemplateManager>>,
-    /// The data packs loaded at start (template pools of jigsaw blocks).
-    packs: Option<Arc<soulshale_datapack::LoadedPacks>>,
-    min_y: i32,
-    max_y: i32,
-    /// The seed the level was created with (`getSeed`).
-    seed: i64,
-    /// What spawner blocks read of this tick's rules and sky (set by the world each tick).
-    pub spawner_env: crate::block::spawner::SpawnerEnv,
-    /// What the environment attribute layers read this tick besides the position (set by
-    /// the world with [`Self::spawner_env`]).
-    pub attribute_inputs: attributes::LevelEnvironment,
-    /// The plugin hooks of this world; `None` without plugins, so hook sites cost one
-    /// branch ([`Level::hooks_for`]).
-    hooks: Option<Arc<dyn crate::hooks::GameHooks + Send>>,
-    /// The server's dispatcher for command blocks and command block minecarts.
-    pub(crate) command_runner:
-        Option<Arc<dyn crate::block::technical::command_block::CommandRunner>>,
-    /// The server's access to the full predicates of data pack loot conditions.
-    loot_access: Option<Arc<dyn crate::loot::LootAccess>>,
-    /// POI changes of block changes made while the entities (with the POI manager) were out
-    /// of the level; applied by [`Level::flush_poi_changes`].
-    poi_changes: Vec<(
-        BlockPos,
-        Option<crate::poi::PoiType>,
-        Option<crate::poi::PoiType>,
-    )>,
-    /// The block log's recorder (#668); `None` while the log is off.
-    blocklog: Option<Box<block_log::Recorder>>,
-}
+/// Range of `destroyBlockProgress` in blocks (squared distance below 1024).
+const DESTROY_PROGRESS_RANGE: f64 = 32.0;
 
 // Read-only phases share the level between threads (tile region mode, `tiles`).
 const _: () = {
@@ -408,30 +203,45 @@ impl Level {
         self.hooks = Some(hooks);
     }
 
-    /// The plugin hooks when a plugin listens to `kind` (`soulshale_abi::events::event`): without
+    /// The plugin hooks when a plugin listens to `kind` ([`crate::hooks::EventKind`]): without
     /// plugins one branch, with plugins one bit of the subscription mask. Build the
     /// [`crate::hooks::Event`] only when this returns hooks.
     #[inline]
-    pub fn hooks_for(&self, kind: u32) -> Option<Arc<dyn crate::hooks::GameHooks + Send>> {
+    pub fn hooks_for(
+        &self,
+        kind: crate::hooks::EventKind,
+    ) -> Option<Arc<dyn crate::hooks::GameHooks + Send>> {
         match &self.hooks {
             Some(h) if h.wants(kind) => Some(Arc::clone(h)),
             _ => None,
         }
     }
 
+    /// How many writes plugins made to this level so far ([`Self::note_plugin_write`]).
+    #[inline]
+    pub fn plugin_writes(&self) -> u64 {
+        self.plugin_writes
+    }
+
+    /// Counts one plugin write (the server's plugin write path, never the game's own changes).
+    #[inline]
+    pub fn note_plugin_write(&mut self) {
+        self.plugin_writes = self.plugin_writes.wrapping_add(1);
+    }
+
     /// Whether a plugin listens to `kind` ([`Self::hooks_for`] without taking the hooks).
     #[inline]
-    pub fn wants_hook(&self, kind: u32) -> bool {
+    pub fn wants_hook(&self, kind: crate::hooks::EventKind) -> bool {
         self.hooks.as_ref().is_some_and(|h| h.wants(kind))
     }
 
     /// Installs the server's access to the full predicates of data pack loot conditions.
-    pub fn set_loot_access(&mut self, access: Arc<dyn crate::loot::LootAccess>) {
+    pub fn set_loot_access(&mut self, access: Arc<dyn crate::state::loot::LootAccess>) {
         self.loot_access = Some(access);
     }
 
     /// The server's loot access ([`crate::loot::LevelLootWorld`]).
-    pub fn loot_access(&self) -> Option<&dyn crate::loot::LootAccess> {
+    pub fn loot_access(&self) -> Option<&dyn crate::state::loot::LootAccess> {
         self.loot_access.as_deref()
     }
 
@@ -450,7 +260,7 @@ impl Level {
     ) -> Level {
         let info = chunks.info();
         let min_y = info.min_y;
-        let max_y = info.min_y + info.height as i32 - 1;
+        let max_y = info.min_y + info.height.cast_signed() - 1;
         let mut entities = Entities::new();
         entities.item_obfuscation = settings.item_obfuscation;
         let mut level = Level {
@@ -460,11 +270,14 @@ impl Level {
             updater: NeighborUpdater::new(settings.max_chained_neighbor_updates),
             settings,
             behaviours,
+            game_data: None,
+            seeds: crate::seeds::Seeds::default(),
             network_ids,
             climate: None,
             tree_features: None,
             block_entities: BlockEntities::default(),
             pushed_up_players: Vec::new(),
+            own_spawn: None,
             border: border::WorldBorder::default(),
             forced: forced::ForcedChunks::default(),
             generation: None,
@@ -474,9 +287,11 @@ impl Level {
             wire_signals: true,
             redstone_memo: redstone_memo::RedstoneMemo::default(),
             torch_toggles: Vec::new(),
+            prepared_chunks: Vec::new(),
             chunk_scratch: Vec::new(),
             visibility_scratch: Vec::new(),
             pending_entity_loads: Vec::new(),
+            entity_loads_next_tick: Vec::new(),
             entity_nbt: FxHashMap::default(),
             parked_entities: FxHashMap::default(),
             entity_chunks: FxHashSet::default(),
@@ -486,19 +301,21 @@ impl Level {
             sound_seeds: LegacyRandom::new(seed ^ 0x50_4E_44_53),
             next_entity_seed: None,
             rand_value: LegacyRandom::new(seed ^ 0x5DEE_CE66).next_int(),
+            fluid_shapes: Arc::default(),
             random_sequences: Arc::new(std::sync::Mutex::new(
                 crate::random_sequences::RandomSequences::new(seed),
             )),
-            weather: crate::survival::weather::LevelWeather::default(),
+            weather: crate::state::survival::weather::LevelWeather::default(),
             game_time: 0,
             output: LevelOutput::default(),
             pending_blast: None,
             explosion_scratch: explosion::Scratch::default(),
+            path_batch: None,
             custom_explosion: None,
             menu_requests: Vec::new(),
             sign_editors: Vec::new(),
             player_block_uses: Vec::new(),
-            sleep_status: crate::survival::sleep::SleepStatus::default(),
+            sleep_status: crate::state::survival::sleep::SleepStatus::default(),
             player_gives: Vec::new(),
             player_effects: Vec::new(),
             player_awards: Vec::new(),
@@ -515,8 +332,8 @@ impl Level {
             command_runner: None,
             loot_access: None,
             hooks: None,
+            plugin_writes: 0,
             poi_changes: Vec::new(),
-            blocklog: None,
         };
         level.entities.poi = crate::poi::PoiManager::new_live();
         // Chunks that are visible already queue their entities for the end of the first tick.
@@ -564,12 +381,12 @@ impl Level {
     }
 
     /// `player.openMenu(provider)` from block code: the player handlers open it.
-    pub fn request_menu(&mut self, request: crate::menu::container::MenuRequest) {
+    pub fn request_menu(&mut self, request: crate::state::menu::container::MenuRequest) {
         self.menu_requests.push(request);
     }
 
     /// The menus blocks asked to open since the last call.
-    pub fn take_menu_requests(&mut self) -> Vec<crate::menu::container::MenuRequest> {
+    pub fn take_menu_requests(&mut self) -> Vec<crate::state::menu::container::MenuRequest> {
         std::mem::take(&mut self.menu_requests)
     }
 
@@ -632,7 +449,7 @@ impl Level {
     }
 
     /// `CriteriaTriggers.X.trigger(player, ...)` from block code.
-    pub fn trigger(&mut self, player: EntityId, event: crate::advancements::trigger::Event) {
+    pub fn trigger(&mut self, player: EntityId, event: crate::state::advancements::trigger::Event) {
         self.player_awards
             .push((player, crate::advancements::award::Award::Trigger(event)));
     }
@@ -733,8 +550,9 @@ impl Level {
         self.tree_features.as_ref()
     }
 
-    /// `getBiome(pos)`: the noise biome the biome manager picks for `pos`; the default biome
-    /// outside live chunks.
+    /// `getBiome(pos)`: the biome of the block in its chunk (Vanilla 26.4 keeps biomes per
+    /// block; Y clamped to the chunk, `ChunkAccess.getBiome`); the default biome outside live
+    /// chunks.
     pub fn biome(&self, pos: BlockPos) -> u16 {
         self.biome_near(pos, None)
     }
@@ -743,30 +561,35 @@ impl Level {
     /// lies in it.
     pub fn biome_near(&self, pos: BlockPos, near: Option<&ProtoChunk>) -> u16 {
         let default = self.chunks.info().default_biome;
-        let Some(climate) = &self.climate else {
-            return default;
+        let at = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        let found = match near {
+            Some(c) if c.pos == at => Some(c),
+            _ => self.chunks.biome_chunk(at),
         };
-        climate
-            .manager
-            .get_biome(pos.x, pos.y, pos.z, &mut |qx: i32, qy: i32, qz: i32| {
-                let at = ChunkPos::new(qx >> 2, qz >> 2);
-                let found = match near {
-                    Some(c) if c.pos == at => Some(c),
-                    _ => self.chunks.biome_chunk(at),
-                };
-                found.map_or(default, |chunk| stored_noise_biome(chunk, qx, qy, qz))
-            })
+        found.map_or(default, |chunk| stored_biome(&chunk.chunk, pos))
     }
 
-    /// `getNoiseBiomeAtPosition(pos)`: the stored noise biome of the quart at `pos`; the
-    /// default biome outside live chunks.
-    pub fn noise_biome(&self, pos: BlockPos) -> u16 {
-        let (qx, qy, qz) = (pos.x >> 2, pos.y >> 2, pos.z >> 2);
-        self.chunks
-            .biome_chunk(ChunkPos::new(qx >> 2, qz >> 2))
-            .map_or(self.chunks.info().default_biome, |chunk| {
-                stored_noise_biome(chunk, qx, qy, qz)
-            })
+    /// The server's game data (loot tables, recipes, tags); `None` without data packs.
+    #[inline]
+    pub fn game_data(&self) -> Option<&soulshale_gamedata::GameData> {
+        self.game_data.as_deref()
+    }
+
+    /// The server's game data as a shared handle, for work handed to other threads.
+    pub fn game_data_arc(&self) -> Option<&Arc<soulshale_gamedata::GameData>> {
+        self.game_data.as_ref()
+    }
+
+    /// Installs the server's game data (at start and after `/reload`, before the next tick).
+    pub fn set_game_data(&mut self, data: Option<Arc<soulshale_gamedata::GameData>>) {
+        let same = match (&self.game_data, &data) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.game_data = data;
+        }
     }
 
     /// The block behaviours.
@@ -799,7 +622,7 @@ impl Level {
         &self.random
     }
 
-    /// Lends the level random out for an [`Env`](crate::survival::player::Env) while the level is
+    /// Lends the level random out for an [`Env`](crate::state::context::Env) while the level is
     /// borrowed elsewhere (entity ticks take `&Level` and draw `level.getRandom()` through the
     /// `Env`); [`Level::restore_random`] gives it back. Nothing may draw from the level's own
     /// random in between: it holds a marker that `restore_random` checks.
@@ -815,6 +638,17 @@ impl Level {
             "the level random was drawn from while lent out"
         );
         self.random = random;
+    }
+
+    /// Makes the level clip fluids with `shapes` (the server's, shared with its other levels).
+    pub fn set_fluid_shapes(&mut self, shapes: Arc<fluid_shapes::FluidShapes>) {
+        self.fluid_shapes = shapes;
+    }
+
+    /// The fluid shapes the level's clips use ([`fluid_shapes`]).
+    #[inline]
+    pub fn fluid_shapes(&self) -> &fluid_shapes::FluidShapes {
+        &self.fluid_shapes
     }
 
     /// Shares the server's random sequences (every world of a server draws from the same).
@@ -839,12 +673,12 @@ impl Level {
     }
 
     /// Sets the rain and thunder levels (the world's weather after `advanceWeatherCycle`).
-    pub fn set_weather(&mut self, weather: crate::survival::weather::LevelWeather) {
+    pub fn set_weather(&mut self, weather: crate::state::survival::weather::LevelWeather) {
         self.weather = weather;
     }
 
     /// The rain and thunder levels.
-    pub fn weather(&self) -> crate::survival::weather::LevelWeather {
+    pub fn weather(&self) -> crate::state::survival::weather::LevelWeather {
         self.weather
     }
 
@@ -882,8 +716,8 @@ impl Level {
             .chunk(pos.chunk())
             .and_then(|c| {
                 let map = c.chunk.heightmaps().get(kind)?;
-                let relative = map.get((pos.x & 15) as u32, (pos.z & 15) as u32);
-                Some(c.chunk.min_y() + relative as i32)
+                let relative = map.get((pos.x & 15).cast_unsigned(), (pos.z & 15).cast_unsigned());
+                Some(c.chunk.min_y() + relative.cast_signed())
             })
             .unwrap_or(self.min_y)
     }
@@ -971,6 +805,7 @@ impl Level {
             self.chunks.view(),
             &self.border,
             &self.block_entities,
+            &self.fluid_shapes,
             self.min_y,
             self.max_y,
         )
@@ -995,13 +830,7 @@ impl Level {
     #[inline]
     pub fn load_chunk(&mut self, chunk: ChunkPos) {
         if self.chunks.load_now(chunk) {
-            let mut promoted = Vec::new();
-            self.chunks.take_promoted(&mut promoted);
-            for &chunk in &promoted {
-                self.take_generation_entities(chunk);
-                self.load_block_entities(chunk);
-            }
-            self.chunks_loaded_event(&promoted);
+            self.finish_promotions(&mut Vec::new());
         }
     }
 
@@ -1035,9 +864,9 @@ impl Level {
         let light = chunk.chunk.light();
         let index = (pos.y >> 4) - (chunk.chunk.min_section() - 1);
         let (x, y, z) = (
-            (pos.x & 15) as u32,
-            (pos.y & 15) as u32,
-            (pos.z & 15) as u32,
+            (pos.x & 15).cast_unsigned(),
+            (pos.y & 15).cast_unsigned(),
+            (pos.z & 15).cast_unsigned(),
         );
         let Ok(index) = usize::try_from(index) else {
             return (0, 0);
@@ -1057,7 +886,7 @@ impl Level {
                 .iter()
                 .find(|l| !matches!(l, soulshale_chunk::LightNibbles::Absent))
                 .map_or(15, |l| {
-                    if std::ptr::eq(l, &light.sky()[index]) {
+                    if std::ptr::eq(l, &raw const light.sky()[index]) {
                         i32::from(l.get(x, y, z))
                     } else {
                         i32::from(l.get(x, 0, z))
@@ -1145,6 +974,9 @@ impl Level {
         volume: f32,
         pitch: f32,
     ) {
+        if sound == soulshale_data::block::NO_SOUND {
+            return;
+        }
         let seed = self.sound_seeds.next_long();
         self.play_seeded_sound(except, x, y, z, sound, source, volume, pitch, seed);
     }
@@ -1163,7 +995,7 @@ impl Level {
         pitch: f32,
         seed: i64,
     ) {
-        self.output.sounds.push(Sound {
+        let sound = Sound {
             sound,
             source,
             x,
@@ -1173,7 +1005,18 @@ impl Level {
             pitch,
             seed,
             except,
-        });
+        };
+        if self.sends_live() {
+            let packet = live::sound_packet(&sound);
+            let range = live::sound_range(volume);
+            let entities = &self.entities;
+            self.output
+                .live
+                .send_within(entities, (x, y, z), range, except, &packet);
+            return;
+        }
+        self.output.sounds.push(sound);
+        self.output.order.push(EventKind::Sound);
     }
 
     /// `playSound(null, entity, sound, source, volume, pitch)`: a sound that follows the entity
@@ -1196,7 +1039,7 @@ impl Level {
         };
         let packet = soulshale_protocol::SharedPacket::of(
             &soulshale_protocol::packets::play::clientbound::SoundEntity {
-                sound: crate::survival::sound_event(sound),
+                sound: crate::output::sound_event(sound),
                 source,
                 entity_id,
                 volume,
@@ -1205,34 +1048,86 @@ impl Level {
             },
         );
         let range = f64::from(if volume > 1.0 { 16.0 * volume } else { 16.0 });
-        self.output().nearby_packets.push((pos, range, packet));
+        self.output().push_nearby((pos, range, packet));
+    }
+
+    /// Whether events go out at once ([`live`]): while the server handles packets and no
+    /// event that waits (an explosion, a global level event, an entity packet) came before.
+    pub(crate) fn sends_live(&self) -> bool {
+        !self.output.live.is_empty() && self.output.order.iter().all(|&k| k == EventKind::Block)
     }
 
     /// `globalLevelEvent(event, pos, data)`.
     pub fn global_level_event(&mut self, event: i32, pos: BlockPos, data: i32) {
         self.output.global_level_events.push((event, pos, data));
+        self.output.order.push(EventKind::Global);
+    }
+
+    /// `destroyBlockProgress(id, pos, progress)`: the crack overlay of `breaker` (a network
+    /// id) for the players closer than 32 blocks to the block's corner, except `except` (the
+    /// breaker's entity). A value outside 0–9 removes it; the packet carries its low byte.
+    pub fn destroy_block_progress(
+        &mut self,
+        breaker: i32,
+        except: Option<EntityId>,
+        pos: BlockPos,
+        progress: i32,
+    ) {
+        use soulshale_protocol::packets::play::clientbound::BlockDestruction;
+        let packet = soulshale_protocol::SharedPacket::of(&BlockDestruction {
+            id: breaker,
+            pos,
+            // `writeByte`: the low eight bits (a dig that goes on long past its end counts
+            // beyond 255).
+            progress: u8::try_from(progress & 0xff).unwrap_or(u8::MAX),
+        });
+        let at = (f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
+        if self.sends_live() {
+            let entities = &self.entities;
+            self.output
+                .live
+                .send_within(entities, at, DESTROY_PROGRESS_RANGE, except, &packet);
+            return;
+        }
+        self.output.nearby_packets.push((
+            soulshale_base::Vec3::new(at.0, at.1, at.2),
+            DESTROY_PROGRESS_RANGE,
+            packet,
+            except,
+        ));
+        self.output.order.push(EventKind::Nearby);
     }
 
     /// `levelEvent(source, event, pos, data)`.
     pub fn level_event(&mut self, source: Option<EntityId>, event: i32, pos: BlockPos, data: i32) {
+        if self.sends_live() {
+            let packet = Arc::new(live::level_event_packet(event, pos, data, false));
+            let at = (f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
+            let entities = &self.entities;
+            self.output
+                .live
+                .send_within(entities, at, live::EVENT_RANGE, source, &packet);
+            return;
+        }
         self.output.level_events.push(LevelEvent {
             event,
             pos,
             data,
             source,
         });
+        self.output.order.push(EventKind::Level);
     }
 
-    /// Restarts the seeds of new entities' randoms from `seed` (on this thread, see
-    /// [`crate::mob::set_entity_seed_stream`]).
+    /// Restarts the seeds of new entities' randoms from `seed` (in the parity streams this
+    /// level shares, see [`crate::seeds::ParitySeeds::set_entity_stream`]).
     pub fn set_entity_seed(&mut self, seed: i64) {
-        crate::mob::set_entity_seed_stream(Some(seed));
+        self.seeds.parity_mut().set_entity_stream(Some(seed));
     }
 
     /// The own random of a new entity (`Entity.random`); every entity the level creates
     /// takes one, in creation order.
     pub fn new_entity_random(&mut self) -> LegacyRandom {
-        LegacyRandom::new(crate::mob::new_entity_seed())
+        LegacyRandom::new(self.seeds.entity_seed())
     }
 
     /// A random UUID for a new entity (`Mth.createInsecureUUID(entity.random)`): drawn from a
@@ -1245,11 +1140,11 @@ impl Level {
     /// [`Self::new_uuid`] with the seed of the new entity's own random.
     pub fn new_uuid_and_seed(&mut self) -> (u128, i64) {
         // A new entity: it takes its seed like Vanilla's constructor.
-        let seed = crate::mob::new_entity_seed();
+        let seed = crate::seeds::new_entity_seed(&self.seeds);
         // Unique per process like Vanilla's: a random seeded from the world seed would give
         // every dimension and every restart the same UUIDs, and a loaded entity whose UUID is
         // live already is discarded.
-        (crate::mob::new_uuid(), seed)
+        (crate::seeds::new_uuid(&self.seeds), seed)
     }
 
     /// Whether `pos` lies in a chunk where blocks tick.
@@ -1258,56 +1153,19 @@ impl Level {
     }
 }
 
-impl BlockLevel for Level {
-    #[inline]
-    fn block(&self, pos: BlockPos) -> BlockState {
-        Level::block(self, pos)
-    }
-
-    fn moving_piston_boxes(&self, pos: BlockPos, out: &mut Vec<[f64; 6]>) {
-        block::piston::collision_boxes_at(&self.block_entities, pos, || self.block(pos), out);
-    }
-
-    fn min_y(&self) -> i32 {
-        Level::min_y(self)
-    }
-
-    fn raw_brightness(&self, pos: BlockPos) -> i32 {
-        Level::raw_brightness(self, pos)
-    }
-
-    fn random_int(&mut self, bound: i32) -> i32 {
-        self.random.next_int_bounded(bound)
-    }
-
-    fn schedule_block_tick(&mut self, pos: BlockPos, block: BlockId, delay: i32) {
-        Level::schedule_block_tick(self, pos, block, delay);
-    }
-
-    fn schedule_fluid_tick(&mut self, pos: BlockPos, fluid: u16) {
-        let delay = block::fluid::tick_delay(self, fluid);
-        Level::schedule_fluid_tick(self, pos, fluid, delay);
-    }
-
-    fn has_block_tick(&self, pos: BlockPos, block: BlockId) -> bool {
-        self.chunks.has_block_tick(pos, block.0)
-    }
-
-    fn comparator_output(&self, pos: BlockPos) -> i32 {
-        Level::comparator_output(self, pos)
-    }
-}
-
-/// `LevelChunk.getNoiseBiome`: the quart Y is clamped to the chunk.
+/// `ChunkAccess.getBiome`: the block's biome, Y clamped to the chunk.
 #[allow(
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     reason = "Java's primitive cast"
 )]
-fn stored_noise_biome(chunk: &ProtoChunk, qx: i32, qy: i32, qz: i32) -> u16 {
-    let sections = chunk.chunk.sections();
-    let min_quart = chunk.chunk.min_section() * 4;
-    let qy = qy.clamp(min_quart, min_quart + sections.len() as i32 * 4 - 1);
-    let index = (qy - min_quart) >> 2;
-    sections[index as usize].biome((qx & 3) as u32, (qy & 3) as u32, (qz & 3) as u32)
+pub fn stored_biome(chunk: &soulshale_chunk::Chunk, pos: BlockPos) -> u16 {
+    let sections = chunk.biome_sections();
+    let min_y = chunk.min_section() * 16;
+    let max_y = (min_y + jcast::len(sections.len()) * 16 - 1).max(min_y);
+    let y = pos.y.clamp(min_y, max_y);
+    let index = usize::try_from((y - min_y) >> 4).unwrap_or(0);
+    sections.get(index).map_or(0, |s| {
+        s.biome((pos.x & 15) as u32, (y & 15) as u32, (pos.z & 15) as u32)
+    })
 }

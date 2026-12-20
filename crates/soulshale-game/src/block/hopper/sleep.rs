@@ -6,22 +6,17 @@
 //! none of these changes, it would move nothing again. Every transfer still runs Vanilla's
 //! code in the tick Vanilla runs it.
 
-use soulshale_abi::events::event;
+use crate::hooks::EventKind;
 use soulshale_base::{Aabb, BlockPos, Direction};
 use soulshale_data::block::BlockState;
-use soulshale_worldgen::behaviour::StateExt;
+use soulshale_data::block::property::FACING;
 
 use crate::block::container::ContainerRef;
-use crate::level::{BlockEntity, Level};
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
-/// A block the last attempt read.
-#[derive(Clone, Copy, Debug)]
-struct Watched {
-    pos: BlockPos,
-    state: BlockState,
-    /// Whether it had a block entity.
-    block_entity: bool,
-}
+pub use crate::state::block::hopper::sleep::Sleep;
+use crate::state::block::hopper::sleep::Watched;
 
 impl Default for Watched {
     fn default() -> Self {
@@ -29,24 +24,9 @@ impl Default for Watched {
             pos: BlockPos::default(),
             state: BlockState::AIR,
             block_entity: false,
+            container: false,
         }
     }
-}
-
-/// What a sleeping hopper waits for (runtime only, never saved).
-#[derive(Clone, Debug, Default)]
-pub struct Sleep {
-    /// Asleep since this [`crate::level::block_entity::BlockEntities::change_seq`].
-    since: Option<u64>,
-    /// The hopper's own state (`enabled`, `facing`).
-    state: Option<BlockState>,
-    /// The blocks in front and above, and the other halves of double chests there.
-    watched: [Watched; 4],
-    len: u8,
-    /// No block container in front: container entities there count.
-    entities_front: bool,
-    /// No block container above: container entities and items above count.
-    entities_above: bool,
 }
 
 impl Sleep {
@@ -67,9 +47,9 @@ impl PartialEq for Sleep {
 /// hopper's search, move or pick-up events (plugins may expect them every tick).
 fn allowed(level: &Level) -> bool {
     level.settings.hopper_sleep
-        && !level.wants_hook(event::HOPPER_SEARCH)
-        && !level.wants_hook(event::INVENTORY_MOVE_ITEM)
-        && !level.wants_hook(event::INVENTORY_PICKUP_ITEM)
+        && !level.wants_hook(EventKind::HopperSearch)
+        && !level.wants_hook(EventKind::InventoryMoveItem)
+        && !level.wants_hook(EventKind::InventoryPickupItem)
 }
 
 /// What an attempt starts from: whether it may put the hopper to sleep, and the change marks
@@ -124,7 +104,7 @@ pub(super) fn asleep(level: &mut Level, pos: BlockPos, state: BlockState) -> boo
 
 /// The sleep of the hopper at `pos` after an attempt that read the world as it is now.
 fn watch(level: &Level, pos: BlockPos, state: BlockState, since: u64) -> Sleep {
-    let facing = state.direction("facing").unwrap_or(Direction::Down);
+    let facing = state.get(FACING).unwrap_or(Direction::Down);
     let mut sleep = Sleep {
         since: Some(since),
         state: Some(state),
@@ -157,6 +137,7 @@ impl Sleep {
                 pos,
                 state: level.block(pos),
                 block_entity: level.block_entity(pos).is_some(),
+                container: ContainerRef::at(level, pos).is_some(),
             };
             self.len += 1;
         }
@@ -174,7 +155,7 @@ impl Sleep {
                 return false;
             }
             match store.changed(w.pos) {
-                Some(c) if !w.block_entity || c > since => return false,
+                Some(c) if !w.block_entity || (w.container && c > since) => return false,
                 None if w.block_entity => return false,
                 _ => {}
             }
@@ -184,15 +165,15 @@ impl Sleep {
             // The suck box (`Block.column(16, 11, 32)`), which holds the container entity
             // search box of the block above.
             let suck = Aabb::new(x, y + 11.0 / 16.0, z, x + 1.0, y + 2.0, z + 1.0);
-            if any_entity(level, &suck) {
+            if any_entity(level, &suck, true) {
                 return false;
             }
         }
         if self.entities_front {
-            let facing = state.direction("facing").unwrap_or(Direction::Down);
+            let facing = state.get(FACING).unwrap_or(Direction::Down);
             let front = pos.relative(facing);
             let (x, y, z) = (f64::from(front.x), f64::from(front.y), f64::from(front.z));
-            if any_entity(level, &Aabb::new(x, y, z, x + 1.0, y + 1.0, z + 1.0)) {
+            if any_entity(level, &Aabb::new(x, y, z, x + 1.0, y + 1.0, z + 1.0), false) {
                 return false;
             }
         }
@@ -200,13 +181,16 @@ impl Sleep {
     }
 }
 
-/// Whether any entity's box intersects `aabb`.
-fn any_entity(level: &Level, aabb: &Aabb) -> bool {
+/// Whether the box of an entity the attempt reads intersects `aabb`: a container entity
+/// (`EntitySelector.CONTAINER_ENTITY_SELECTOR`), and with `items` an item entity
+/// (`getItemsAtAndAbove`). Other entities (a mob walking over the hopper) change nothing the
+/// attempt reads.
+fn any_entity(level: &Level, aabb: &Aabb, items: bool) -> bool {
+    let ents = &level.entities;
     let mut any = false;
-    level
-        .entities
-        .store
-        .for_each_in(aabb, false, |_| any = true);
+    ents.store.for_each_in(aabb, false, |id| {
+        any = any || ents.container_items(id).is_some() || (items && ents.item(id).is_some());
+    });
     any
 }
 

@@ -145,7 +145,7 @@ pub(super) fn monsters(x: i32, y: i32, z: i32) -> Vec<String> {
             "fill {cx} {y} {cz} {cx} {} {cz} minecraft:air",
             y + 1
         ));
-        c.push(format!("summon minecraft:villager {}.5 {y} {}.5", cx, cz));
+        c.push(format!("summon minecraft:villager {cx}.5 {y} {cz}.5"));
     }
     let mut n = 0;
     for i in 0..46 * 46 {
@@ -253,6 +253,36 @@ pub(super) fn hoppers(x0: i32, y: i32, z0: i32) -> Vec<String> {
             c.push(format!(
                 "setblock {x} {y} {} minecraft:hopper[facing=north]",
                 z + 1
+            ));
+        }
+    }
+    c
+}
+
+pub(super) fn smelters(x0: i32, y: i32, z0: i32) -> Vec<String> {
+    let mut c = vec![platform(x0, y, z0)];
+    let stacks = |n: u8, item: &str| {
+        (0..n)
+            .map(|slot| format!("{{Slot:{slot}b,id:\"minecraft:{item}\",count:64}}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    for i in 0..16 {
+        for j in 0..16 {
+            let (x, z) = (x0 + 1 + 3 * i, z0 + 1 + 3 * j);
+            c.push(format!("setblock {x} {y} {z} minecraft:shulker_box"));
+            c.push(format!(
+                "setblock {x} {} {z} minecraft:hopper[facing=down]",
+                y + 1
+            ));
+            c.push(format!(
+                "setblock {x} {} {z} minecraft:furnace{{Items:[{{Slot:0b,id:\"minecraft:cobblestone\",count:64}},{{Slot:1b,id:\"minecraft:coal\",count:64}}]}}",
+                y + 2
+            ));
+            c.push(format!(
+                "setblock {x} {} {z} minecraft:hopper[facing=down]{{Items:[{}]}}",
+                y + 3,
+                stacks(5, "cobblestone")
             ));
         }
     }

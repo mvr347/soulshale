@@ -17,7 +17,7 @@ use super::super::SpawnContext;
 use super::raider::{self, Ignore, LookFilter};
 use super::{Goal, State, dirty, fam, look_at_player, sound, st, st_mut, target_players};
 use crate::item::EquipmentSlot;
-use crate::survival::damage::DamageSource;
+use crate::state::damage::DamageSource;
 
 /// `Vex.registerGoals`.
 pub fn register_goals(m: &mut MobData) {
@@ -34,13 +34,17 @@ pub fn register_goals(m: &mut MobData) {
 }
 
 /// `Vex.finalizeSpawn`: an iron sword that never drops.
-pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+pub fn finalize_spawn(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+) {
     m.equipment.set(
         EquipmentSlot::MainHand,
         equipment::stack("minecraft:iron_sword"),
     );
     m.equipment.set_drop_chance(EquipmentSlot::MainHand, 0.0);
-    equipment::populate_default_enchantments(m, ctx.special_multiplier);
+    equipment::populate_default_enchantments(data, m, ctx.special_multiplier);
 }
 
 /// `Vex.tick` before `super.tick()`.
@@ -63,21 +67,12 @@ pub fn after_tick(t: &mut Tick<'_, '_>) {
     }
 }
 
-/// `travelInAir` with `noPhysics`: flies through blocks; the gravity only counts in its first
-/// tick (no gravity afterwards).
+/// `LivingEntity.travel` of a vex: `noPhysics` (see [`living::move_self`]) never puts it on
+/// the ground, so it flies through blocks with the air's or the fluid's drag; the gravity only
+/// counts in its first tick (no gravity afterwards).
 pub fn travel(t: &mut Tick<'_, '_>, input: Vec3) {
-    living::move_relative(t, 0.02, input);
-    let v = t.velocity();
-    let p = t.pos();
-    t.core_mut().set_pos(p + v);
     t.core_mut().set_flags(EntityFlags::ON_GROUND, false);
-    let v = t.velocity();
-    let y = v.y - living::gravity(t);
-    t.set_velocity(Vec3::new(
-        v.x * f64::from(0.91_f32),
-        y * f64::from(0.98_f32),
-        v.z * f64::from(0.91_f32),
-    ));
+    living::base_travel(t, input);
 }
 
 /// `VexMoveControl.tick`.
@@ -168,7 +163,7 @@ pub fn charge_tick(t: &mut Tick<'_, '_>) {
         return;
     };
     if t.aabb().intersects(&o.aabb) {
-        combat::mob_attack(t, target);
+        combat::mob_attack(t.level.game_data(), t, target);
         if t.exists() {
             set_charging(t, false);
         }
@@ -260,13 +255,7 @@ pub fn save(s: &State, out: &mut Compound) {
         out.insert("life_ticks", life);
     }
     if let Some(u) = s.owner {
-        let ints = vec![
-            (u >> 96) as i32,
-            (u >> 64) as i32,
-            (u >> 32) as i32,
-            u as i32,
-        ];
-        out.insert("owner", ints);
+        out.insert("owner", Tag::uuid(u));
     }
 }
 
@@ -276,5 +265,5 @@ pub fn load(s: &mut State, tag: &Compound) {
         _ => None,
     };
     s.life_ticks = crate::mob::entity_nbt::get_int(tag, "life_ticks");
-    s.owner = super::super::super::nbt::uuid_key_of(tag, "owner");
+    s.owner = tag.get_uuid("owner");
 }

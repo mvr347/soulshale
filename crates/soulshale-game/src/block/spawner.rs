@@ -12,6 +12,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, MobKinds, MobNbt, MobUndead, Spawn};
+
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::block::{BlockId, BlockState, ids};
@@ -20,28 +22,20 @@ use soulshale_nbt::{Compound, List, Tag};
 use soulshale_world::entity::{Dimensions, EntityId};
 
 use super::BlockBehaviour;
+use crate::game_events::events;
 use crate::item::EquipmentSlot;
-use crate::level::Level;
-use crate::level::block_entity::BlockEntity;
-use crate::level::game_event::{GameEventContext, events};
-use crate::mob::spawn::{self, Category};
-use crate::mob::{Environment, Kind, MobData, kinds, physics};
-use crate::survival::rules::Difficulty;
+use crate::mob_kind::Kind;
+use crate::output::GameEventContext;
+use crate::physics;
+use crate::rules::Difficulty;
+use crate::spawn_data::Category;
+use crate::state::Level;
+use crate::state::environment::Environment;
+use crate::state::level::block_entity::BlockEntity;
+use crate::state::mob::MobData;
+pub use soulshale_gamedata::spawn_data::{CustomSpawnRules, SpawnData, SpawnPotentials};
 
-/// What spawner blocks read of the world's rules and sky this tick (the world sets it before
-/// block entities tick).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SpawnerEnv {
-    /// Sky darkening, weather and the dimension's monster light rules.
-    pub env: Environment,
-    pub difficulty: Difficulty,
-    /// `spawner_blocks_work`.
-    pub spawner_blocks_work: bool,
-    /// `spawn_mobs`.
-    pub spawn_mobs: bool,
-    /// `spawn_monsters`.
-    pub spawn_monsters: bool,
-}
+pub use crate::state::block::spawner::{MobSpawner, SpawnerEnv};
 
 impl Default for SpawnerEnv {
     fn default() -> Self {
@@ -55,128 +49,6 @@ impl Default for SpawnerEnv {
     }
 }
 
-/// `SpawnData`: the entity to spawn (`entity`), optional `custom_spawn_rules` and `equipment`,
-/// kept as its NBT.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SpawnData(pub Compound);
-
-impl Default for SpawnData {
-    /// `new SpawnData()`: an empty entity.
-    fn default() -> Self {
-        let mut c = Compound::new();
-        c.insert("entity", Compound::new());
-        SpawnData(c)
-    }
-}
-
-/// `SpawnData.CustomSpawnRules`: inclusive light ranges.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CustomSpawnRules {
-    pub block_light: (i32, i32),
-    pub sky_light: (i32, i32),
-}
-
-/// `InclusiveRange.INT` (a single int or `min_inclusive`/`max_inclusive`), `0..=15` if absent.
-fn light_range(tag: Option<&Tag>) -> (i32, i32) {
-    let int = |t: Option<&Tag>| t.and_then(Tag::as_i64).and_then(|v| i32::try_from(v).ok());
-    match tag {
-        Some(Tag::Compound(c)) => {
-            match (int(c.get("min_inclusive")), int(c.get("max_inclusive"))) {
-                (Some(lo), Some(hi)) => (lo, hi),
-                _ => (0, 15),
-            }
-        }
-        Some(t) => int(Some(t)).map_or((0, 15), |v| (v, v)),
-        None => (0, 15),
-    }
-}
-
-impl SpawnData {
-    /// Spawn data from its NBT; a missing `entity` becomes an empty one.
-    pub fn from_nbt(mut c: Compound) -> SpawnData {
-        if !matches!(c.get("entity"), Some(Tag::Compound(_))) {
-            c.insert("entity", Compound::new());
-        }
-        SpawnData(c)
-    }
-
-    /// Spawn data of an entity type only (`withSpawning(type)`).
-    pub fn of_type(name: &str) -> SpawnData {
-        let mut entity = Compound::new();
-        entity.insert("id", Tag::String(name.to_owned()));
-        let mut c = Compound::new();
-        c.insert("entity", entity);
-        SpawnData(c)
-    }
-
-    /// `getEntityToSpawn`.
-    pub fn entity(&self) -> Option<&Compound> {
-        self.0.get("entity").and_then(Tag::as_compound)
-    }
-
-    /// The `id` of the entity to spawn.
-    pub fn entity_name(&self) -> Option<&str> {
-        self.entity()?.get("id").and_then(Tag::as_str)
-    }
-
-    /// The entity type to spawn (`EntityType.by`).
-    pub fn entity_type(&self) -> Option<EntityTypeId> {
-        crate::mob::nbt::type_of(self.entity()?)
-    }
-
-    /// `getCustomSpawnRules`.
-    pub fn custom_spawn_rules(&self) -> Option<CustomSpawnRules> {
-        let c = self.0.get("custom_spawn_rules")?.as_compound()?;
-        Some(CustomSpawnRules {
-            block_light: light_range(c.get("block_light_limit")),
-            sky_light: light_range(c.get("sky_light_limit")),
-        })
-    }
-
-    /// `getEquipment`: the `equipment` table (`EquipmentTable`): its loot table and the drop
-    /// chances of the slots (`slot_drop_chances`: one chance for every slot or per slot).
-    pub fn equipment(&self) -> Option<(&str, Vec<(EquipmentSlot, f32)>)> {
-        let c = self.0.get("equipment")?.as_compound()?;
-        let table = c.get("loot_table")?.as_str()?;
-        let float = |t: &Tag| match t {
-            Tag::Float(f) => Some(*f),
-            Tag::Double(d) => Some(*d as f32),
-            _ => None,
-        };
-        let chances = match c.get("slot_drop_chances") {
-            Some(Tag::Compound(m)) => m
-                .iter()
-                .filter_map(|(name, v)| {
-                    let i = SLOT_NAMES.iter().position(|n| *n == &*name)?;
-                    Some((
-                        EquipmentSlot::from_ordinal(u8::try_from(i).ok()?)?,
-                        float(v)?,
-                    ))
-                })
-                .collect(),
-            Some(t) => float(t).map_or_else(Vec::new, |f| {
-                (0..8)
-                    .filter_map(EquipmentSlot::from_ordinal)
-                    .map(|s| (s, f))
-                    .collect()
-            }),
-            None => Vec::new(),
-        };
-        Some((table, chances))
-    }
-
-    /// The entity compound holds only its `id`: the mob gets `finalizeSpawn`.
-    pub fn has_no_configuration(&self) -> bool {
-        self.entity()
-            .is_some_and(|e| e.len() == 1 && e.get("id").and_then(Tag::as_str).is_some())
-    }
-}
-
-/// The serialized names of the equipment slots by ordinal (`EquipmentSlot.getSerializedName`).
-const SLOT_NAMES: [&str; 8] = [
-    "mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle",
-];
-
 /// `EquipmentUser.equip(lootTable, params, dropChances)` of a mob at `at` (`ORIGIN` and
 /// `THIS_ENTITY`): the table's items (its random sequence, else the level random) go to their
 /// `equippable` slot or the main hand, one item per slot, with the slot's drop chance.
@@ -187,7 +59,8 @@ pub fn equip_from_table(
     table: &str,
     chances: &[(EquipmentSlot, f32)],
 ) {
-    let Some(data) = crate::player::play::game_data() else {
+    let level_data = level.game_data_arc().cloned();
+    let Some(data) = level_data.as_deref() else {
         return;
     };
     let item_in_tag = |item: u16, tag: &str| data.item_in_tag(item, tag);
@@ -203,9 +76,18 @@ pub fn equip_from_table(
     let mut items = Vec::new();
     match data.loot.random_sequence(table) {
         Some(key) => {
-            level.with_random_sequence(key, |r| data.loot.roll(table, &ctx, r, &mut items));
+            level.with_random_sequence(key, |r| {
+                data.loot
+                    .roll(level_data.as_deref(), table, &ctx, r, &mut items);
+            });
         }
-        None => data.loot.roll(table, &ctx, level.random(), &mut items),
+        None => data.loot.roll(
+            level_data.as_deref(),
+            table,
+            &ctx,
+            level.random(),
+            &mut items,
+        ),
     }
     let mut inserted: Vec<EquipmentSlot> = Vec::new();
     for mut stack in items {
@@ -237,81 +119,14 @@ pub fn custom_rules_valid(level: &Level, rules: CustomSpawnRules, pos: BlockPos)
     within(rules.block_light, block) && within(rules.sky_light, sky)
 }
 
-/// `WeightedList<SpawnData>`: entries with their weights.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SpawnPotentials(pub Vec<(SpawnData, i32)>);
-
-impl SpawnPotentials {
-    /// `isEmpty`.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// `getRandom(random)`: `nextInt(totalWeight)` picks an entry; empty for no weight.
-    pub fn get_random(&self, random: &mut impl RandomSource) -> Option<&SpawnData> {
-        let total: i32 = self.0.iter().map(|(_, w)| *w).sum();
-        if total <= 0 {
-            return None;
-        }
-        let mut roll = random.next_int_bounded(total);
-        for (data, weight) in &self.0 {
-            if roll < *weight {
-                return Some(data);
-            }
-            roll -= weight;
-        }
-        None
-    }
-
-    /// `SpawnData.LIST_CODEC` from NBT: `[{data, weight}]`.
-    pub fn from_nbt(tag: Option<&Tag>) -> Option<SpawnPotentials> {
-        let Some(Tag::List(list)) = tag else {
-            return None;
-        };
-        let mut out = Vec::new();
-        for t in &list.0 {
-            let Some(c) = t.as_compound() else {
-                continue;
-            };
-            let Some(data) = c.get("data").and_then(Tag::as_compound) else {
-                continue;
-            };
-            let weight = c
-                .get("weight")
-                .and_then(Tag::as_i64)
-                .and_then(|v| i32::try_from(v).ok())
-                .unwrap_or(1);
-            if weight > 0 {
-                out.push((SpawnData::from_nbt(data.clone()), weight));
-            }
-        }
-        Some(SpawnPotentials(out))
-    }
-
-    /// The list as NBT.
-    pub fn to_nbt(&self) -> Tag {
-        Tag::List(List(
-            self.0
-                .iter()
-                .map(|(d, w)| {
-                    let mut c = Compound::new();
-                    c.insert("data", d.0.clone());
-                    c.insert("weight", *w);
-                    Tag::Compound(c)
-                })
-                .collect(),
-        ))
-    }
-}
-
 /// `Level.hasNearbyAlivePlayer(x, y, z, range)`: a living non-spectator player closer than
 /// `range` (any distance for a negative range). Only players within the range on X and Z can
-/// be closer, and outside a zone the player regions find all of them (`players_around`); the
+/// be closer, and the player regions find all of them (`players_around`); the
 /// answer does not depend on the order, so it is Vanilla's without a look at every player
 /// (every spawner asks it every tick).
 pub fn has_nearby_alive_player(level: &Level, pos: Vec3, range: f64) -> bool {
     let ents = &level.entities;
-    let near = |id: EntityId, p: &crate::player::PlayerData| {
+    let near = |id: EntityId, p: &crate::state::PlayerData| {
         if p.unseen() || p.survival.is_dead_or_dying() || !ents.affects_spawning(id) {
             return false;
         }
@@ -320,7 +135,7 @@ pub fn has_nearby_alive_player(level: &Level, pos: Vec3, range: f64) -> bool {
         };
         range < 0.0 || e.pos().distance_to_sqr(pos) < range * range
     };
-    if range < 0.0 || ents.is_zone() {
+    if range < 0.0 {
         return ents.all_players().any(|(id, p)| near(id, p));
     }
     let mut found = false;
@@ -385,22 +200,22 @@ pub fn no_collision_at(level: &Level, type_id: EntityTypeId, pos: Vec3) -> bool 
 pub fn spawner_spawn_rules(level: &mut Level, kind: Kind, pos: BlockPos, trial: bool) -> bool {
     let name = kind.type_id().info().name;
     if level.spawner_env.difficulty == Difficulty::Peaceful
-        && !spawn::allowed_in_peaceful(name.trim_start_matches("minecraft:"))
+        && !Game::allowed_in_peaceful(name.trim_start_matches("minecraft:"))
     {
         return false;
     }
     let env = level.spawner_env.env;
     let mut random = level.random().clone();
-    let ok = spawn::check_spawn_rules(
+    let ok = Game::check_spawn_rules(
         level,
         &env,
         kind,
         pos,
         &mut random,
         if trial {
-            crate::mob::fam::SpawnReason::TrialSpawner
+            crate::spawn_data::SpawnReason::TrialSpawner
         } else {
-            crate::mob::fam::SpawnReason::Spawner
+            crate::spawn_data::SpawnReason::Spawner
         },
     );
     *level.random() = random;
@@ -410,10 +225,10 @@ pub fn spawner_spawn_rules(level: &mut Level, kind: Kind, pos: BlockPos, trial: 
 /// Creates the mob of `data` at `pos` (`EntityType.loadEntityRecursive`): a fresh mob for an
 /// entity with only its id, else the mob read from the entity NBT. `None` for types without
 /// mob behaviour or broken data.
-pub fn create_mob(_level: &mut Level, data: &SpawnData, pos: Vec3) -> Option<(MobData, Vec3)> {
+pub fn create_mob(level: &mut Level, data: &SpawnData, pos: Vec3) -> Option<(MobData, Vec3)> {
     let kind = Kind::of(data.entity_type()?)?;
     // The new entity's random takes the next seed of the entity seed stream.
-    let seed = crate::mob::new_entity_seed();
+    let seed = crate::seeds::new_entity_seed(&level.seeds);
     let entity = data.entity()?;
     if entity.len() <= 1 {
         return Some((MobData::new(kind, seed), pos));
@@ -429,7 +244,7 @@ pub fn create_mob(_level: &mut Level, data: &SpawnData, pos: Vec3) -> Option<(Mo
             ]),
         );
     }
-    let loaded = crate::mob::nbt::load_mob(&tag, seed)?;
+    let loaded = Game::load_mob(&tag, seed)?;
     Some((loaded.data, loaded.pos))
 }
 
@@ -481,17 +296,8 @@ fn spawn_other(
         ]),
     );
     tag.insert("Rotation", List(vec![Tag::Float(y_rot), Tag::Float(0.0)]));
-    let words = [
-        (uuid >> 96) as u32,
-        (uuid >> 64) as u32,
-        (uuid >> 32) as u32,
-        uuid as u32,
-    ];
-    tag.insert(
-        "UUID",
-        Tag::IntArray(words.iter().map(|w| w.cast_signed()).collect()),
-    );
-    level.add_fresh_entity(tag, seed, soulshale_abi::events::spawn_reason::SPAWNER)
+    tag.insert("UUID", Tag::uuid(uuid));
+    level.add_fresh_entity(tag, seed, crate::hooks::codes::spawn_reason::SPAWNER)
 }
 
 /// `Mob.checkSpawnRules(level, SPAWNER)` (the walk target value is not negative) and
@@ -499,16 +305,16 @@ fn spawn_other(
 /// kinds' overrides).
 pub fn mob_spawn_checks(
     level: &Level,
-    mob: &crate::mob::MobData,
+    mob: &crate::state::MobData,
     pos: Vec3,
     check_rules: bool,
 ) -> bool {
     let block = BlockPos::containing(pos.x, pos.y, pos.z);
-    if check_rules && kinds::walk_target_value(mob.kind, level, &level.spawner_env.env, block) < 0.0
+    if check_rules && Game::walk_target_value(mob.kind, level, &level.spawner_env.env, block) < 0.0
     {
         return false;
     }
-    spawn::check_spawn_obstruction(level, &level.spawner_env.env, mob, pos)
+    Game::check_spawn_obstruction(level, &level.spawner_env.env, mob, pos)
 }
 
 /// `level.gameEvent(entity, GameEvent.ENTITY_PLACE, pos)`.
@@ -518,21 +324,6 @@ pub fn entity_place_event(level: &mut Level, entity: EntityId, pos: BlockPos) {
         pos,
         GameEventContext::of(Some(entity)),
     );
-}
-
-/// `BaseSpawner` of a `SpawnerBlockEntity`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MobSpawner {
-    /// `spawnDelay`: ticks until the next attempt, `-1` to draw a new delay first.
-    pub spawn_delay: i32,
-    pub spawn_potentials: SpawnPotentials,
-    pub next_spawn_data: Option<SpawnData>,
-    pub min_spawn_delay: i32,
-    pub max_spawn_delay: i32,
-    pub spawn_count: i32,
-    pub max_nearby_entities: i32,
-    pub required_player_range: i32,
-    pub spawn_range: i32,
 }
 
 impl Default for MobSpawner {
@@ -617,7 +408,7 @@ impl MobSpawner {
         };
         if let Some(Tag::Compound(entity)) = data.0.get_mut("entity") {
             entity.insert("id", Tag::String(name.to_owned()));
-            crate::decoration::stand::merge(entity, extra);
+            entity.merge(extra);
         }
         self.next_spawn_data = Some(data);
     }
@@ -717,7 +508,7 @@ fn delay(level: &mut Level, holder: Holder) {
                         event: 1,
                     },
                 );
-                level.output().nearby_packets.push((at, 160.0, packet));
+                level.output().push_nearby((at, 160.0, packet));
             }
         }
     }
@@ -855,7 +646,7 @@ fn server_tick(level: &mut Level, holder: Holder, pos: BlockPos) {
         }
         let mut mob = mob;
         let extra = if data.has_no_configuration() {
-            finalize_spawner_mob(level, &mut mob, at, crate::mob::fam::SpawnReason::Spawner)
+            finalize_spawner_mob(level, &mut mob, at, crate::spawn_data::SpawnReason::Spawner)
         } else {
             Vec::new()
         };
@@ -867,14 +658,14 @@ fn server_tick(level: &mut Level, holder: Holder, pos: BlockPos) {
         // `AbstractCubeMob.onSyncedDataUpdated(ID_SIZE)`: a cube whose spawn size changed
         // turns to its head yaw (the loaded 0).
         let cube_turned = matches!(mob.kind, Kind::Slime | Kind::MagmaCube | Kind::SulfurCube)
-            && crate::mob::fam::undead::cubes::size(&mob) != 1;
-        let id = spawn::add_mob_with(
+            && Game::size(&mob) != 1;
+        let id = Game::add_mob_with(
             level,
             mob,
             at,
             y_rot,
             extra,
-            crate::mob::fam::SpawnReason::Spawner,
+            crate::spawn_data::SpawnReason::Spawner,
         );
         if !level.entities.store.contains(id) {
             // `tryAddFreshEntityWithPassengers` failed (a plugin cancelled the spawn).
@@ -897,7 +688,7 @@ fn server_tick(level: &mut Level, holder: Holder, pos: BlockPos) {
         level.level_event(None, 2004, pos, 0);
         entity_place_event(level, id, block);
         // `Mob.spawnAnim`: the poof particles.
-        level.broadcast_entity_event(id, crate::mob::living::event::SPAWN_POOF);
+        level.spawn_anim(id);
         delayed = true;
     }
     if delayed {
@@ -958,14 +749,14 @@ pub fn fixed_pos(data: &SpawnData) -> Option<Vec3> {
 /// returns the mobs that spawn with it (`tryAddFreshEntityWithPassengers`).
 pub(crate) fn finalize_spawner_mob(
     level: &mut Level,
-    mob: &mut crate::mob::MobData,
+    mob: &mut crate::state::MobData,
     at: soulshale_base::Vec3,
-    reason: crate::mob::fam::SpawnReason,
-) -> Vec<crate::mob::fam::ExtraMob> {
+    reason: crate::spawn_data::SpawnReason,
+) -> Vec<crate::spawn_data::ExtraMob> {
     let env = level.spawner_env.env;
     let difficulty = level.spawner_env.difficulty;
     let block = BlockPos::containing(at.x, at.y, at.z);
-    spawn::with_level_random(level, |level, random| {
-        spawn::finalize(level, None, &env, mob, block, difficulty, 0, reason, random)
+    Game::with_level_random(level, |level, random| {
+        Game::mob_finalize(level, None, &env, mob, block, difficulty, 0, reason, random)
     })
 }

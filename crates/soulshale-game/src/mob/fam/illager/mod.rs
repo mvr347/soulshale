@@ -18,6 +18,8 @@ pub mod spellcaster;
 pub mod vex;
 pub mod witch;
 
+use crate::actions::{Game, RaidActions};
+
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::entity::ATTRIBUTES;
@@ -27,86 +29,25 @@ use crate::item::ItemStack;
 use soulshale_world::entity::{Dimensions, EntityId};
 
 use super::super::common::{self, CommonGoal};
-use super::super::goals::{self, Goal as MobGoal, TargetState};
+use super::super::goals::{self, Goal as MobGoal};
 use super::super::kinds::{DefaultSound, Kind};
 use super::super::nav::{LookKind, MoveKind, NavKind};
 use super::super::path::{MalusTable, PathType};
 use super::super::spawn;
 use super::super::{Environment, MobData, Tick};
 use super::{Ext, FamGoal, FamilyHooks, Hurt, SpawnContext, SpawnReason};
+use crate::entity_data::DataWriter;
 use crate::item::EquipmentSlot;
-use crate::level::Level;
-use crate::player::encode::DataWriter;
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 
 /// The family's hooks.
 #[derive(Debug)]
 pub struct Hooks;
 
-/// The kind state of the family's mobs (in [`Ext::Illager`]); each kind uses its part.
-#[derive(Clone, Debug)]
-pub struct State {
-    // `PatrollingMonster` and `Raider`.
-    pub patrol_target: Option<BlockPos>,
-    pub patrol_leader: bool,
-    pub patrolling: bool,
-    pub celebrating: bool,
-    pub can_join_raid: bool,
-    pub wave: i32,
-    /// `Raider.raid`: the id of the raid in the level's raids.
-    pub raid: Option<i32>,
-    /// `ticksOutsideRaid`.
-    pub ticks_outside_raid: i32,
-    /// `ObtainRaidLeaderBannerGoal.unreachableBannerCache`: banner item and until when.
-    pub banner_cache: Vec<(EntityId, i64)>,
-    // Witch.
-    pub drinking: bool,
-    pub using_time: i32,
-    pub heal_cooldown: i32,
-    pub speed_before_drinking: Option<f64>,
-    // Pillager.
-    pub charging_crossbow: bool,
-    /// The pillager's `SimpleContainer(5)` (`Inventory`); `None` while empty.
-    pub inventory: Option<Box<[ItemStack; 5]>>,
-    /// The loading sounds the crossbow played.
-    pub crossbow_sounds: crate::crossbow::UseFlags,
-    // Vindicator.
-    pub johnny: bool,
-    // Spellcasters.
-    pub spell_ticks: i32,
-    pub spell: u8,
-    pub wololo_target: Option<EntityId>,
-    // Vex.
-    pub owner: Option<u128>,
-    /// The owner entity once found (checked against `owner`).
-    pub owner_id: Option<EntityId>,
-    pub bound_origin: Option<BlockPos>,
-    pub life_ticks: Option<i32>,
-    pub vex_flags: u8,
-    // Ravager.
-    pub attack_tick: i32,
-    pub stunned_tick: i32,
-    pub roar_tick: i32,
-    /// `randomStrollGoal.trigger()`.
-    pub stroll_triggered: bool,
-    // Ghast.
-    pub ghast_charging: bool,
-    pub explosion_power: i32,
-    pub float_duration: i32,
-    // Blaze.
-    pub blaze_flags: u8,
-    pub allowed_height_offset: f32,
-    pub next_height_offset_change_tick: i32,
-    // Shulker.
-    /// `Direction` 3D id: down, up, north, south, west, east.
-    pub attach_face: u8,
-    pub peek: u8,
-    pub color: u8,
-    pub current_peek: f32,
-    pub old_peek: f32,
-}
+pub use crate::state::mob::fam::illager::{Gate, Goal, State};
 
 impl Default for State {
     fn default() -> Self {
@@ -126,7 +67,7 @@ impl Default for State {
             speed_before_drinking: None,
             charging_crossbow: false,
             inventory: None,
-            crossbow_sounds: crate::crossbow::UseFlags::default(),
+            crossbow_sounds: crate::state::crossbow::UseFlags::default(),
             johnny: false,
             spell_ticks: 0,
             spell: 0,
@@ -173,77 +114,6 @@ pub fn st_mut(m: &mut MobData) -> &mut State {
         Ext::Illager(s) => s,
         _ => unreachable!("set above"),
     }
-}
-
-/// A gate of a target goal (`canUse` checks before the search).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Gate {
-    /// `NearestAttackableWitchTargetGoal`: only while the witch heals no raider.
-    WitchCanAttack,
-    /// `VindicatorJohnnyAttackGoal`: only for Johnny.
-    Johnny,
-    /// `ShulkerNearestAttackGoal`: never in peaceful.
-    NotPeaceful,
-    /// `ShulkerDefenseAttackGoal`: only for a shulker in a scoreboard team.
-    InTeam,
-}
-
-/// A goal of the family.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// Never runs.
-    Idle,
-    /// `PatrollingMonster.LongDistancePatrolGoal`.
-    Patrol(raider::Patrol),
-    /// `Raider.HoldGroundAttackGoal`.
-    HoldGround { radius_sqr: f32 },
-    /// `HurtByTargetGoal(this, Raider.class)` (and other ignore lists).
-    HurtBy(raider::HurtBy),
-    /// `LookAtPlayerGoal(this, Mob.class or Guardian.class, distance, probability)`.
-    LookAt(raider::LookAt),
-    /// `RandomStrollGoal` (no water avoidance).
-    Stroll(raider::Stroll),
-    /// A shared goal that also locks looking (`setFlags(MOVE, LOOK)`).
-    Locked(CommonGoal),
-    /// A `NearestAttackableTargetGoal` with a gate.
-    Target { inner: CommonGoal, gate: Gate },
-    /// `VindicatorBreakDoorGoal` (`breaker`) and `RaiderOpenDoorGoal`: door goals that only
-    /// run during an active raid.
-    RaidDoor { inner: CommonGoal, breaker: bool },
-    /// `Raider.ObtainRaidLeaderBannerGoal`.
-    ObtainBanner { banner: Option<EntityId> },
-    /// `PathfindToRaidGoal`.
-    PathfindToRaid { recruitment_tick: i32 },
-    /// `Raider.RaiderMoveThroughVillageGoal(1.05, 1)`.
-    MoveThroughVillage(raider::MoveThroughVillage),
-    /// `Raider.RaiderCelebration`.
-    Celebration,
-    /// `NearestHealableRaiderTargetGoal`.
-    WitchHeal(CommonGoal),
-    /// `RangedCrossbowAttackGoal`.
-    Crossbow(pillager::Crossbow),
-    /// `SpellcasterCastingSpellGoal`.
-    SpellCasting,
-    /// `SpellcasterUseSpellGoal` and its spells.
-    Spell(spellcaster::UseSpell),
-    /// `VexChargeAttackGoal`.
-    VexCharge,
-    /// `VexRandomMoveGoal`.
-    VexRandomMove,
-    /// `VexCopyOwnerTargetGoal`.
-    VexCopyOwner(TargetState),
-    /// `Ghast.RandomFloatAroundGoal`.
-    GhastFloat,
-    /// `Ghast.GhastLookGoal`.
-    GhastLook,
-    /// `Ghast.GhastShootFireballGoal`.
-    GhastShoot { charge_time: i32 },
-    /// `Blaze.BlazeAttackGoal`.
-    BlazeAttack(blaze::Attack),
-    /// `Shulker.ShulkerAttackGoal`.
-    ShulkerAttack { attack_time: i32 },
-    /// `Shulker.ShulkerPeekGoal`.
-    ShulkerPeek { peek_time: i32 },
 }
 
 fn fam(g: Goal) -> MobGoal {
@@ -393,21 +263,24 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
+    fn ambient_sound(
+        _data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+    ) -> Option<&'static str> {
         match m.kind {
             Kind::Shulker if st(m).peek == 0 => None,
             _ => Some(m.kind.default_sound(DefaultSound::Ambient)),
         }
     }
 
-    fn hurt_sound(m: &MobData) -> &'static str {
+    fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         match m.kind {
             Kind::Shulker if st(m).peek == 0 => "minecraft:entity.shulker.hurt_closed",
             _ => m.kind.default_sound(DefaultSound::Hurt),
         }
     }
 
-    fn death_sound(m: &MobData) -> &'static str {
+    fn death_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         m.kind.default_sound(DefaultSound::Death)
     }
 
@@ -495,27 +368,32 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+    fn finalize_spawn(
+        data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+        ctx: &mut SpawnContext<'_>,
+    ) {
         // Each kind's own part runs before or after `super.finalizeSpawn` like Vanilla's.
         match m.kind {
             Kind::Pillager => {
-                pillager::finalize_spawn(m, ctx);
-                raider::finalize_spawn(m, ctx);
+                pillager::finalize_spawn(data, m, ctx);
+                raider::finalize_spawn(data, m, ctx);
             }
             Kind::Vindicator => {
-                raider::finalize_spawn(m, ctx);
-                raider::finalize_vindicator(m, ctx);
+                raider::finalize_spawn(data, m, ctx);
+                crate::mob::kinds::mob_spawn_part(m);
+                raider::finalize_vindicator(data, m, ctx);
             }
             Kind::Illusioner => {
                 m.equipment.set(
                     EquipmentSlot::MainHand,
                     super::super::equipment::stack("minecraft:bow"),
                 );
-                raider::finalize_spawn(m, ctx);
+                raider::finalize_spawn(data, m, ctx);
             }
-            Kind::Vex => vex::finalize_spawn(m, ctx),
+            Kind::Vex => vex::finalize_spawn(data, m, ctx),
             Kind::Shulker => m.y_body_rot = 0.0,
-            kind if is_raider(kind) => raider::finalize_spawn(m, ctx),
+            kind if is_raider(kind) => raider::finalize_spawn(data, m, ctx),
             _ => {}
         }
     }
@@ -525,8 +403,8 @@ impl FamilyHooks for Hooks {
         // inventory would need a white banner, which the banner branch takes first).
         let rules = if t.mob_ref().kind == Kind::Pillager {
             super::super::equipment::PickupRules {
-                wants: |_, s| crate::item::item_id(s).name().ends_with("_banner"),
-                preferred_weapon: Some("minecraft:pillager_preferred_weapons"),
+                wants: |_, _, s| crate::item::item_id(s).name().ends_with("_banner"),
+                preferred_weapon: Some(soulshale_data::tags::item::PILLAGER_PREFERRED_WEAPONS),
             }
         } else {
             super::super::equipment::PickupRules::default()
@@ -612,7 +490,8 @@ impl FamilyHooks for Hooks {
     fn travel(t: &mut Tick<'_, '_>, input: Vec3) -> bool {
         match t.mob_ref().kind {
             Kind::Ghast => {
-                travel_flying(t, input, 0.02);
+                // `travelFlying(input, 0.02F)`.
+                super::super::living::travel_flying(t, input, 0.02, 0.02);
                 true
             }
             Kind::Vex => {
@@ -664,7 +543,7 @@ impl FamilyHooks for Hooks {
         let kind = h.ents.mob(h.target)?.kind;
         if is_raider(kind) {
             // `Raider.hurtServer`: the raid bar before the damage.
-            crate::raid::on_raider_hurt(h.ents, h.target, h.env.out);
+            Game::on_raider_hurt(h.ents, h.target, h.env.out);
         }
         match kind {
             // `noPhysics` during its tick: a vex never suffocates in blocks.
@@ -684,7 +563,7 @@ impl FamilyHooks for Hooks {
 
     fn on_die(h: &mut Hurt<'_, '_>) {
         if h.ents.mob(h.target).is_some_and(|m| is_raider(m.kind)) {
-            crate::raid::on_raider_death(h.ents, h.target, h.source.cause, h.env.out);
+            Game::on_raider_death(h.ents, h.target, h.source.cause, h.env.out);
         }
     }
 
@@ -712,7 +591,7 @@ impl FamilyHooks for Hooks {
             Kind::Shulker => {
                 w.varint(
                     16,
-                    crate::player::encode::serializer::DIRECTION,
+                    crate::entity_data::serializer::DIRECTION,
                     i32::from(s.attach_face),
                     0,
                 );
@@ -727,7 +606,7 @@ impl FamilyHooks for Hooks {
         u8::from(m.using_item >= 0)
     }
 
-    fn save(m: &MobData, out: &mut Compound) {
+    fn save(_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
         let s = st(m);
         if is_raider(m.kind) {
             if let Some(p) = s.patrol_target {
@@ -761,7 +640,7 @@ impl FamilyHooks for Hooks {
                     .iter()
                     .flat_map(|i| i.iter())
                     .filter(|i| !i.is_empty())
-                    .map(|i| Tag::Compound(crate::item_nbt::stack_to_nbt(i)))
+                    .map(|i| Tag::Compound(soulshale_item::item_nbt::stack_to_nbt(i)))
                     .collect();
                 out.insert("Inventory", soulshale_nbt::List(items));
             }
@@ -778,21 +657,20 @@ impl FamilyHooks for Hooks {
         let kind = m.kind;
         let s = st_mut(m);
         let int = |k: &str| crate::mob::entity_nbt::get_int(tag, k);
-        let boolean = |k: &str| crate::mob::entity_nbt::get_bool(tag, k).unwrap_or(false);
         if is_raider(kind) {
             s.patrol_target = match tag.get("patrol_target") {
                 Some(Tag::IntArray(v)) if v.len() == 3 => Some(BlockPos::new(v[0], v[1], v[2])),
                 _ => None,
             };
-            s.patrol_leader = boolean("PatrolLeader");
-            s.patrolling = boolean("Patrolling");
+            s.patrol_leader = tag.get_bool_or("PatrolLeader", false);
+            s.patrolling = tag.get_bool_or("Patrolling", false);
             s.wave = int("Wave").unwrap_or(0);
-            s.can_join_raid = boolean("CanJoinRaid");
+            s.can_join_raid = tag.get_bool_or("CanJoinRaid", false);
             // Rejoined when the chunk is live (`crate::raid::rejoin_loaded`).
             s.raid = int("RaidId");
         }
         match kind {
-            Kind::Vindicator => s.johnny = boolean("Johnny"),
+            Kind::Vindicator => s.johnny = tag.get_bool_or("Johnny", false),
             Kind::Evoker | Kind::Illusioner => s.spell_ticks = int("SpellTicks").unwrap_or(0),
             Kind::Vex => vex::load(s, tag),
             Kind::Ravager => {
@@ -806,7 +684,7 @@ impl FamilyHooks for Hooks {
                 if let Some(Tag::List(list)) = tag.get("Inventory") {
                     let mut inv: [ItemStack; 5] = Default::default();
                     for c in list.0.iter().filter_map(Tag::as_compound) {
-                        let stack = crate::item_nbt::stack_from_nbt(c);
+                        let stack = soulshale_item::item_nbt::stack_from_nbt(c);
                         let _ = crate::mob::fam::village::merchant::container_add(&mut inv, stack);
                     }
                     s.inventory = inv.iter().any(|i| !i.is_empty()).then(|| Box::new(inv));
@@ -843,7 +721,12 @@ impl FamilyHooks for Hooks {
         missiles::save(d, out);
     }
 
-    fn missile_load(d: &mut super::super::missile::MissileData, tag: &Compound) {
+    fn missile_load(
+        _seeds: &crate::seeds::Seeds,
+        _data: Option<&soulshale_gamedata::GameData>,
+        d: &mut super::super::missile::MissileData,
+        tag: &Compound,
+    ) {
         missiles::load(d, tag);
     }
 
@@ -854,6 +737,10 @@ impl FamilyHooks for Hooks {
     // --- Goals ------------------------------------------------------------------------
 
     fn goal_flags(g: &Goal) -> u8 {
+        #[allow(
+            clippy::wildcard_imports,
+            reason = "the flag constants of this module, named like in Vanilla"
+        )]
         use goals::flag::*;
         match g {
             Goal::Idle | Goal::Spell(_) => 0,
@@ -929,7 +816,7 @@ impl FamilyHooks for Hooks {
                 open && common::can_use(t, inner)
             }
             Goal::RaidDoor { inner, breaker } => {
-                let raid = crate::raid::has_active_raid(t.ents, t.mob_ref());
+                let raid = Game::has_active_raid(t.ents, t.mob_ref());
                 if *breaker {
                     raid && {
                         let r = goals::reduced(10).max(1);
@@ -969,8 +856,7 @@ impl FamilyHooks for Hooks {
             Goal::Target { inner, .. } => common::can_continue(t, inner),
             Goal::RaidDoor { inner, breaker } => {
                 if *breaker {
-                    crate::raid::has_active_raid(t.ents, t.mob_ref())
-                        && common::can_continue(t, inner)
+                    Game::has_active_raid(t.ents, t.mob_ref()) && common::can_continue(t, inner)
                 } else {
                     common::can_continue(t, inner)
                 }
@@ -1117,26 +1003,6 @@ impl FamilyHooks for Hooks {
             _ => {}
         }
     }
-}
-
-/// `LivingEntity.travelFlying(input, speed)`: flight without gravity, slowed in fluids.
-pub fn travel_flying(t: &mut Tick<'_, '_>, input: Vec3, speed: f32) {
-    let fluids = t.mob_ref().fluids;
-    let (s, scale) = if fluids.in_water() {
-        (0.02, f64::from(0.8_f32))
-    } else if fluids.in_lava() {
-        (0.02, 0.5)
-    } else {
-        (speed, f64::from(0.91_f32))
-    };
-    super::super::living::move_relative(t, s, input);
-    let v = t.velocity();
-    super::super::living::move_self(t, v);
-    if !t.exists() {
-        return;
-    }
-    let v = t.velocity();
-    t.set_velocity(v * scale);
 }
 
 /// Common goal constructors of the family.

@@ -9,15 +9,16 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{ArmorStand, Game};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_world::entity::EntityId;
 
 use super::kinds::Kind;
 use super::living::has_line_of_sight;
-use super::path::{PathType, path_type_static};
 use super::{MobData, Tick, kinds};
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
 
 pub mod plugin;
 mod removal;
@@ -50,14 +51,7 @@ pub fn reduced(ticks: i32) -> i32 {
     (ticks + 1) / 2
 }
 
-/// The shared state of target goals (`TargetGoal`).
-#[derive(Clone, Copy, Debug)]
-pub struct TargetState {
-    pub must_see: bool,
-    pub unseen_ticks: i32,
-    pub unseen_memory: i32,
-    pub target_mob: Option<EntityId>,
-}
+pub use crate::state::mob::goals::{Goal, GoalSelector, MeleeKind, Slot, TargetState, TemptItems};
 
 impl TargetState {
     /// The state of a new target goal.
@@ -69,156 +63,6 @@ impl TargetState {
             target_mob: None,
         }
     }
-}
-
-/// Which melee goal (`MeleeAttackGoal` and its subclasses).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MeleeKind {
-    Plain,
-    Zombie,
-    Spider,
-}
-
-/// A goal with its state.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    Float,
-    Panic {
-        speed: f64,
-        pos: Vec3,
-    },
-    Stroll {
-        speed: f64,
-        interval: i32,
-        probability: f32,
-        wanted: Vec3,
-    },
-    LookAtPlayer {
-        distance: f32,
-        probability: f32,
-        look_at: Option<EntityId>,
-        time: i32,
-    },
-    RandomLook {
-        rel_x: f64,
-        rel_z: f64,
-        time: i32,
-    },
-    Melee {
-        kind: MeleeKind,
-        speed: f64,
-        follow_unseen: bool,
-        pathed: Vec3,
-        recalc: i32,
-        attack_in: i32,
-        last_can_use: i64,
-        raise_arm: i32,
-    },
-    Swell,
-    Leap {
-        yd: f32,
-        target: Option<EntityId>,
-    },
-    FleeSun {
-        speed: f64,
-        wanted: Vec3,
-    },
-    RestrictSun,
-    Bow {
-        speed: f64,
-        interval_min: i32,
-        radius_sqr: f32,
-        attack_time: i32,
-        see_time: i32,
-        clockwise: bool,
-        backwards: bool,
-        strafing_time: i32,
-    },
-    EatBlock {
-        tick: i32,
-    },
-    FollowParent {
-        speed: f64,
-        parent: Option<EntityId>,
-        recalc: i32,
-    },
-    NearestTarget {
-        state: TargetState,
-        interval: i32,
-        found: Option<EntityId>,
-        /// `SpiderTargetGoal`: only in the dark.
-        spider: bool,
-    },
-    HurtBy {
-        state: TargetState,
-        timestamp: i32,
-        alert: bool,
-    },
-    EndermanFreeze {
-        target: Option<EntityId>,
-    },
-    EndermanStare {
-        state: TargetState,
-        pending: Option<EntityId>,
-        aggro_time: i32,
-        teleport_time: i32,
-    },
-    /// `BreedGoal`.
-    Breed {
-        speed: f64,
-        partner: Option<EntityId>,
-        love_time: i32,
-    },
-    /// `TemptGoal` with the items that tempt.
-    Tempt {
-        speed: f64,
-        items: TemptItems,
-        player: Option<EntityId>,
-        calm_down: i32,
-    },
-    /// `SitWhenOrderedToGoal`.
-    SitWhenOrdered,
-    /// `EndermanLeaveBlockGoal`.
-    EndermanLeaveBlock,
-    /// `EndermanTakeBlockGoal`.
-    EndermanTakeBlock,
-    /// `FollowOwnerGoal`.
-    FollowOwner {
-        speed: f64,
-        start_distance: f32,
-        stop_distance: f32,
-        recalc: i32,
-    },
-    /// `OwnerHurtByTargetGoal`: attacks what hurt its owner.
-    OwnerHurtBy {
-        state: TargetState,
-        timestamp: i32,
-        found: Option<EntityId>,
-    },
-    /// `OwnerHurtTargetGoal`: attacks what its owner hurt.
-    OwnerHurt {
-        state: TargetState,
-        timestamp: i32,
-        found: Option<EntityId>,
-    },
-    /// A goal of a mob family (`mob/fam`).
-    Fam(super::fam::FamGoal),
-    /// A goal many families share (`mob/common.rs`).
-    Common(super::common::CommonGoal),
-    /// The goals of guardians (`super::boss::guardian`).
-    Guardian(super::boss::guardian::GuardianGoal),
-    /// The wither's own goals.
-    Wither(super::boss::wither::WitherGoal),
-}
-
-/// The items of a [`Goal::Tempt`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TemptItems {
-    /// The animal's breeding food (`isFood`).
-    Food,
-    CarrotOnAStick,
-    /// The items of an item tag (`minecraft:horse_tempt_items`).
-    Tag(&'static str),
 }
 
 impl Goal {
@@ -337,10 +181,21 @@ impl Goal {
     }
 
     pub fn melee(kind: MeleeKind, speed: f64, follow_unseen: bool) -> Goal {
+        Goal::melee_with_interval(kind, speed, follow_unseen, 20)
+    }
+
+    /// `MeleeAttackGoal(mob, speed, followingTargetEvenIfNotSeen, attackInterval)`.
+    pub fn melee_with_interval(
+        kind: MeleeKind,
+        speed: f64,
+        follow_unseen: bool,
+        interval: i32,
+    ) -> Goal {
         Goal::Melee {
             kind,
             speed,
             follow_unseen,
+            interval,
             pathed: Vec3::ZERO,
             recalc: 0,
             attack_in: 0,
@@ -433,23 +288,7 @@ impl Goal {
     }
 }
 
-/// `WrappedGoal`: a goal with its priority and whether it runs.
-#[derive(Clone, Copy, Debug)]
-pub struct Slot {
-    pub priority: u8,
-    pub running: bool,
-    pub goal: Goal,
-}
-
 const NO_SLOT: u8 = u8::MAX;
-
-/// `GoalSelector`.
-#[derive(Clone, Debug)]
-pub struct GoalSelector {
-    pub slots: Vec<Slot>,
-    locked: [u8; 4],
-    disabled: u8,
-}
 
 impl Default for GoalSelector {
     fn default() -> Self {
@@ -800,7 +639,7 @@ pub(crate) fn can_attack(t: &Tick<'_, '_>, target: EntityId) -> bool {
     }
     t.ents
         .mob(target)
-        .is_some_and(|m| m.is_alive() && crate::decoration::stand::attackable(m))
+        .is_some_and(|m| m.is_alive() && Game::stand_attackable(m))
 }
 
 /// `TargetingConditions.test` for a player target.
@@ -917,12 +756,16 @@ pub(crate) fn tempting_player(t: &mut Tick<'_, '_>, items: TemptItems) -> Option
             let stack = pd.inventory.equipment(s);
             !stack.is_empty()
                 && match items {
-                    TemptItems::Food => super::animal::is_food(kind, stack.item),
+                    TemptItems::Food => {
+                        super::animal::is_food(t.level.game_data(), kind, stack.item)
+                    }
                     TemptItems::CarrotOnAStick => {
                         stack.item == soulshale_data::item::ids::CARROT_ON_A_STICK.0
                     }
-                    TemptItems::Tag(tag) => crate::player::play::game_data()
-                        .is_some_and(|d| d.item_in_tag(stack.item, tag)),
+                    TemptItems::Tag(tag) => t
+                        .level
+                        .game_data()
+                        .is_some_and(|d| d.tags.item(stack.item, tag)),
                 }
         });
         if !holds {
@@ -951,7 +794,7 @@ fn other_pos(t: &Tick<'_, '_>, id: EntityId) -> Option<Vec3> {
 }
 
 /// `Mob.isWithinMeleeAttackRange`.
-pub(super) fn within_melee_range(t: &Tick<'_, '_>, target: EntityId) -> bool {
+pub(crate) fn within_melee_range(t: &Tick<'_, '_>, target: EntityId) -> bool {
     let Some(o) = t.other(target) else {
         return false;
     };
@@ -987,7 +830,7 @@ pub(super) fn attack_bounding_box(t: &Tick<'_, '_>) -> Aabb {
 
 /// The first check of `Mob.asValidTarget` for a target handed to another mob (it then
 /// tests its own `canAttack` on every `getTarget`): no creative or spectator player.
-pub(crate) fn valid_for_others(ents: &crate::entities::Entities, id: EntityId) -> bool {
+pub(crate) fn valid_for_others(ents: &crate::state::Entities, id: EntityId) -> bool {
     ents.player(id)
         .is_none_or(|p| !p.unseen_or_creative() && !p.survival.is_dead_or_dying())
 }
@@ -995,7 +838,7 @@ pub(crate) fn valid_for_others(ents: &crate::entities::Entities, id: EntityId) -
 fn is_creative_or_spectator(t: &Tick<'_, '_>, id: EntityId) -> bool {
     t.ents
         .player(id)
-        .is_some_and(crate::player::PlayerData::unseen_or_creative)
+        .is_some_and(crate::state::PlayerData::unseen_or_creative)
 }
 
 /// `getWalkTargetValue(pos)`.
@@ -1027,14 +870,14 @@ pub(super) fn set_aggressive(t: &mut Tick<'_, '_>, on: bool) {
 /// `Mob.setTarget` without a known reason (forgetting it: `FORGET`).
 pub(crate) fn set_target(t: &mut Tick<'_, '_>, target: Option<EntityId>) {
     let reason = if target.is_none() {
-        soulshale_abi::events::target_reason::FORGET
+        crate::hooks::codes::target_reason::FORGET
     } else {
-        soulshale_abi::events::target_reason::UNKNOWN
+        crate::hooks::codes::target_reason::UNKNOWN
     };
     set_target_why(t, target, reason);
 }
 
-/// `Mob.setTarget` for a reason of `soulshale_abi::events::target_reason`; a plugin may cancel the
+/// `Mob.setTarget` for a reason of `crate::hooks::codes::target_reason`; a plugin may cancel the
 /// change (the mob keeps its target). Returns whether the target is `target` now.
 pub(crate) fn set_target_why(t: &mut Tick<'_, '_>, target: Option<EntityId>, reason: u32) -> bool {
     // `Creeper.setTarget`: a goat is never taken as a target (no event either).
@@ -1076,11 +919,11 @@ pub(crate) fn enderman_set_target(t: &mut Tick<'_, '_>, target: Option<EntityId>
     }
 }
 
-/// The plugins' target event (`soulshale_abi::events::event::ENTITY_TARGET`) of the mob `id` about
+/// The plugins' target event (`crate::hooks::EventKind::EntityTarget`) of the mob `id` about
 /// to change its target from `old` to `new` for `reason`: whether it may. Without listeners
 /// (or without a change) one branch.
 pub(crate) fn target_event(
-    ents: &crate::entities::Entities,
+    ents: &crate::state::Entities,
     id: EntityId,
     old: Option<EntityId>,
     new: Option<EntityId>,
@@ -1089,7 +932,7 @@ pub(crate) fn target_event(
     if old == new {
         return true;
     }
-    let Some(hooks) = ents.hooks_for(soulshale_abi::events::event::ENTITY_TARGET) else {
+    let Some(hooks) = ents.hooks_for(crate::hooks::EventKind::EntityTarget) else {
         return true;
     };
     let Some(e) = ents.store.get(id) else {
@@ -1099,12 +942,14 @@ pub(crate) fn target_event(
     let mut ev = crate::hooks::Event {
         entity: e.uuid(),
         entity_type: e.kind().name().to_owned(),
-        other: target.as_ref().map_or(0, |t| t.uuid()),
+        other: target
+            .as_ref()
+            .map_or(0, soulshale_world::entity::EntityRef::uuid),
         other_type: target
             .as_ref()
             .map_or_else(String::new, |t| t.kind().name().to_owned()),
         cause: reason,
-        ..crate::hooks::Event::new(soulshale_abi::events::event::ENTITY_TARGET)
+        ..crate::hooks::Event::new(crate::hooks::EventKind::EntityTarget)
     };
     hooks.event(crate::hooks::HookWorld::entities(ents), &mut ev);
     !ev.cancelled
@@ -1113,9 +958,9 @@ pub(crate) fn target_event(
 /// `NearestAttackableTargetGoal`'s reason: the closest player or the closest other entity.
 pub(crate) fn closest_reason(t: &Tick<'_, '_>, found: Option<EntityId>) -> u32 {
     if found.is_some_and(|f| t.ents.player(f).is_some()) {
-        soulshale_abi::events::target_reason::CLOSEST_PLAYER
+        crate::hooks::codes::target_reason::CLOSEST_PLAYER
     } else {
-        soulshale_abi::events::target_reason::CLOSEST_ENTITY
+        crate::hooks::codes::target_reason::CLOSEST_ENTITY
     }
 }
 
@@ -1139,9 +984,4 @@ pub fn bow_power(ticks: i32) -> f32 {
     let mut pow = ticks as f32 / 20.0;
     pow = (pow * pow + pow * 2.0) / 3.0;
     pow.min(1.0)
-}
-
-/// Whether the mob's path type at `pos` is walkable (`MoveControl.isWalkable`).
-pub fn walkable(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
-    path_type_static(t.level, t.level.min_y(), pos.x, pos.y, pos.z) == PathType::Walkable
 }

@@ -14,13 +14,16 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
-use std::collections::HashMap;
+use crate::actions::{Game, Spawn};
 
-use serde_json::Value;
+use soulshale_data::block::property::{OMINOUS, TRIAL_SPAWNER_STATE};
+use soulshale_data::block::values::TrialSpawnerState;
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
 use soulshale_config::GameMode;
 use soulshale_data::block::BlockState;
+use soulshale_data::registry::qualify;
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_world::entity::EntityId;
 
@@ -30,15 +33,21 @@ mod ominous;
 pub use ominous::*;
 
 use super::spawner::{
-    SpawnData, SpawnPotentials, center, create_mob, custom_rules_valid, entity_place_event,
-    fixed_pos, mob_spawn_checks, no_collision_at, random_spawn_pos, spawner_spawn_rules,
+    SpawnData, center, create_mob, custom_rules_valid, entity_place_event, fixed_pos,
+    mob_spawn_checks, no_collision_at, random_spawn_pos, spawner_spawn_rules,
 };
-use crate::effect::{EffectInstance, MobEffect};
 use crate::item::ItemStack;
-use crate::level::block_entity::BlockEntity;
-use crate::level::{Level, SOUND_BLOCKS as SOUND, update};
-use crate::mob::{Kind, physics, spawn};
-use crate::survival::rules::Difficulty;
+use crate::mob_kind::Kind;
+use crate::output::SOUND_BLOCKS as SOUND;
+use crate::physics;
+use crate::rules::Difficulty;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
+use crate::status::EffectInstance;
+use crate::status::MobEffect;
+use crate::update;
+use soulshale_gamedata::trial_spawner::num_i32;
+pub use soulshale_gamedata::trial_spawner::{TrialConfig, TrialConfigs};
 
 /// `MAX_MOB_TRACKING_DISTANCE`.
 const MAX_MOB_TRACKING_DISTANCE: i32 = 47;
@@ -81,240 +90,13 @@ impl TrialState {
     /// The state of a block state (`INACTIVE` without the property).
     pub fn of(state: BlockState) -> TrialState {
         state
-            .value("trial_spawner_state")
-            .and_then(|v| TrialState::ALL.into_iter().find(|s| s.name() == v))
-            .unwrap_or(TrialState::Inactive)
+            .get(TRIAL_SPAWNER_STATE)
+            // Both enums list the states in the same (Vanilla) order.
+            .map_or(TrialState::Inactive, |v| TrialState::ALL[v as usize])
     }
 }
 
-/// `TrialSpawnerConfig`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TrialConfig {
-    pub spawn_range: i32,
-    pub total_mobs: f32,
-    pub simultaneous_mobs: f32,
-    pub total_mobs_added_per_player: f32,
-    pub simultaneous_mobs_added_per_player: f32,
-    pub ticks_between_spawn: i32,
-    pub spawn_potentials: SpawnPotentials,
-    /// Weighted loot table ids.
-    pub loot_tables_to_eject: Vec<(String, i32)>,
-    pub items_to_drop_when_ominous: String,
-}
-
-impl Default for TrialConfig {
-    /// `TrialSpawnerConfig.DEFAULT`.
-    fn default() -> Self {
-        TrialConfig {
-            spawn_range: 4,
-            total_mobs: 6.0,
-            simultaneous_mobs: 2.0,
-            total_mobs_added_per_player: 2.0,
-            simultaneous_mobs_added_per_player: 1.0,
-            ticks_between_spawn: 40,
-            spawn_potentials: SpawnPotentials::default(),
-            loot_tables_to_eject: vec![
-                ("minecraft:spawners/trial_chamber/consumables".to_owned(), 1),
-                ("minecraft:spawners/trial_chamber/key".to_owned(), 1),
-            ],
-            items_to_drop_when_ominous:
-                "minecraft:spawners/trial_chamber/items_to_drop_when_ominous".to_owned(),
-        }
-    }
-}
-
-fn num(tag: Option<&Tag>) -> Option<f64> {
-    match tag? {
-        Tag::Byte(v) => Some(f64::from(*v)),
-        Tag::Short(v) => Some(f64::from(*v)),
-        Tag::Int(v) => Some(f64::from(*v)),
-        Tag::Long(v) => Some(*v as f64),
-        Tag::Float(v) => Some(f64::from(*v)),
-        Tag::Double(v) => Some(*v),
-        _ => None,
-    }
-}
-
-fn num_i32(tag: Option<&Tag>, default: i32) -> i32 {
-    num(tag).map_or(default, |v| v as i32)
-}
-
-fn num_f32(tag: Option<&Tag>, default: f32) -> f32 {
-    num(tag).map_or(default, |v| v as f32)
-}
-
-/// `Codec.floatRange(0, MAX)`: a negative value takes the default.
-fn non_negative(v: f32, default: f32) -> f32 {
-    if v >= 0.0 { v } else { default }
-}
-
-impl TrialConfig {
-    /// `TrialSpawnerConfig.DIRECT_CODEC` from NBT.
-    pub fn from_nbt(c: &Compound) -> TrialConfig {
-        let d = TrialConfig::default();
-        let loot = match c.get("loot_tables_to_eject") {
-            Some(Tag::List(l)) => {
-                l.0.iter()
-                    .filter_map(|t| {
-                        let e = t.as_compound()?;
-                        let id = e.get("data")?.as_str()?.to_owned();
-                        Some((qualify(&id), num_i32(e.get("weight"), 1)))
-                    })
-                    .filter(|(_, w)| *w > 0)
-                    .collect()
-            }
-            _ => d.loot_tables_to_eject,
-        };
-        TrialConfig {
-            // A field out of its codec's range takes its default.
-            spawn_range: Some(num_i32(c.get("spawn_range"), d.spawn_range))
-                .filter(|v| (1..=128).contains(v))
-                .unwrap_or(d.spawn_range),
-            total_mobs: non_negative(num_f32(c.get("total_mobs"), d.total_mobs), d.total_mobs),
-            simultaneous_mobs: non_negative(
-                num_f32(c.get("simultaneous_mobs"), d.simultaneous_mobs),
-                d.simultaneous_mobs,
-            ),
-            total_mobs_added_per_player: non_negative(
-                num_f32(
-                    c.get("total_mobs_added_per_player"),
-                    d.total_mobs_added_per_player,
-                ),
-                d.total_mobs_added_per_player,
-            ),
-            simultaneous_mobs_added_per_player: non_negative(
-                num_f32(
-                    c.get("simultaneous_mobs_added_per_player"),
-                    d.simultaneous_mobs_added_per_player,
-                ),
-                d.simultaneous_mobs_added_per_player,
-            ),
-            ticks_between_spawn: Some(num_i32(c.get("ticks_between_spawn"), d.ticks_between_spawn))
-                .filter(|v| *v >= 0)
-                .unwrap_or(d.ticks_between_spawn),
-            spawn_potentials: SpawnPotentials::from_nbt(c.get("spawn_potentials"))
-                .unwrap_or_default(),
-            loot_tables_to_eject: loot,
-            items_to_drop_when_ominous: c
-                .get("items_to_drop_when_ominous")
-                .and_then(Tag::as_str)
-                .map_or(d.items_to_drop_when_ominous, qualify),
-        }
-    }
-
-    /// `TrialSpawnerConfig.CODEC` to NBT (every field written).
-    pub fn to_nbt(&self) -> Compound {
-        let mut c = Compound::new();
-        c.insert("spawn_range", self.spawn_range);
-        c.insert("total_mobs", self.total_mobs);
-        c.insert("simultaneous_mobs", self.simultaneous_mobs);
-        c.insert(
-            "total_mobs_added_per_player",
-            self.total_mobs_added_per_player,
-        );
-        c.insert(
-            "simultaneous_mobs_added_per_player",
-            self.simultaneous_mobs_added_per_player,
-        );
-        c.insert("ticks_between_spawn", self.ticks_between_spawn);
-        c.insert("spawn_potentials", self.spawn_potentials.to_nbt());
-        let loot: Vec<Tag> = self
-            .loot_tables_to_eject
-            .iter()
-            .map(|(id, weight)| {
-                let mut e = Compound::new();
-                e.insert("data", Tag::String(id.clone()));
-                e.insert("weight", *weight);
-                Tag::Compound(e)
-            })
-            .collect();
-        c.insert("loot_tables_to_eject", Tag::List(soulshale_nbt::List(loot)));
-        c.insert(
-            "items_to_drop_when_ominous",
-            Tag::String(self.items_to_drop_when_ominous.clone()),
-        );
-        c
-    }
-
-    /// `withSpawning(type)`: only `type` spawns (`SpawnData` with just the entity id).
-    #[must_use]
-    /// With `extra` (an operator's spawn egg's `entity_data`) merged into the entity
-    /// (`withSpawning(TypedEntityData)`, `loadInto(spawnData)`).
-    pub fn with_spawning(mut self, entity: &str, extra: &Compound) -> TrialConfig {
-        let mut e = Compound::new();
-        e.insert("id", Tag::String(entity.to_owned()));
-        crate::decoration::stand::merge(&mut e, extra);
-        let mut data = Compound::new();
-        data.insert("entity", e);
-        self.spawn_potentials = SpawnPotentials(vec![(SpawnData(data), 1)]);
-        self
-    }
-
-    /// A registry entry (`data/<ns>/trial_spawner/**.json`).
-    pub fn from_json(json: &Value) -> TrialConfig {
-        match json_to_nbt(json) {
-            Tag::Compound(c) => TrialConfig::from_nbt(&c),
-            _ => TrialConfig::default(),
-        }
-    }
-
-    /// `calculateTargetTotalMobs`.
-    pub fn target_total_mobs(&self, additional_players: i32) -> i32 {
-        (self.total_mobs + self.total_mobs_added_per_player * additional_players as f32).floor()
-            as i32
-    }
-
-    /// `calculateTargetSimultaneousMobs`.
-    pub fn target_simultaneous_mobs(&self, additional_players: i32) -> i32 {
-        (self.simultaneous_mobs
-            + self.simultaneous_mobs_added_per_player * additional_players as f32)
-            .floor() as i32
-    }
-
-    /// `ticksBetweenItemSpawners`.
-    pub fn ticks_between_item_spawners(&self) -> i64 {
-        160
-    }
-}
-
-fn qualify(id: &str) -> String {
-    if id.contains(':') {
-        id.to_owned()
-    } else {
-        format!("minecraft:{id}")
-    }
-}
-
-/// JSON of a registry entry as NBT (numbers become ints or doubles).
-fn json_to_nbt(json: &Value) -> Tag {
-    match json {
-        Value::Null => Tag::Byte(0),
-        Value::Bool(b) => Tag::Byte(i8::from(*b)),
-        Value::Number(n) => match n.as_i64().and_then(|v| i32::try_from(v).ok()) {
-            Some(v) => Tag::Int(v),
-            None => Tag::Double(n.as_f64().unwrap_or(0.0)),
-        },
-        Value::String(s) => Tag::String(s.clone()),
-        Value::Array(a) => Tag::List(List(a.iter().map(json_to_nbt).collect())),
-        Value::Object(o) => {
-            let mut c = Compound::new();
-            for (k, v) in o {
-                c.insert(k.as_str(), json_to_nbt(v));
-            }
-            Tag::Compound(c)
-        }
-    }
-}
-
-/// The parsed `minecraft:trial_spawner` registry, by id.
-pub type TrialConfigs = HashMap<String, TrialConfig>;
-
-/// A `Holder<TrialSpawnerConfig>`: a registry id or an inline configuration.
-#[derive(Clone, Debug, PartialEq)]
-pub enum ConfigRef {
-    Named(String),
-    Inline(Box<TrialConfig>, Compound),
-}
+pub use crate::state::block::trial_spawner::{ConfigRef, TrialSpawner};
 
 impl Default for ConfigRef {
     fn default() -> Self {
@@ -325,7 +107,7 @@ impl Default for ConfigRef {
 impl ConfigRef {
     fn load(tag: Option<&Tag>) -> ConfigRef {
         match tag {
-            Some(Tag::String(id)) => ConfigRef::Named(qualify(id)),
+            Some(Tag::String(id)) => ConfigRef::Named(qualify(id).into_owned()),
             Some(Tag::Compound(c)) => {
                 ConfigRef::Inline(Box::new(TrialConfig::from_nbt(c)), c.clone())
             }
@@ -341,39 +123,14 @@ impl ConfigRef {
     }
 
     /// The configuration; unknown ids fall back to the default.
-    pub fn get(&self) -> TrialConfig {
+    pub fn get(&self, data: Option<&soulshale_gamedata::GameData>) -> TrialConfig {
         match self {
             ConfigRef::Inline(c, _) => (**c).clone(),
-            ConfigRef::Named(id) => crate::player::play::game_data()
+            ConfigRef::Named(id) => data
                 .and_then(|d| d.trial_spawner_configs.get(id).cloned())
                 .unwrap_or_default(),
         }
     }
-}
-
-/// The block entity of a trial spawner: `TrialSpawner.FullConfig` and `TrialSpawnerStateData`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TrialSpawner {
-    pub normal_config: ConfigRef,
-    pub ominous_config: ConfigRef,
-    pub target_cooldown_length: i32,
-    pub required_player_range: i32,
-    /// `detectedPlayers` (UUIDs), in detection order.
-    pub detected_players: Vec<u128>,
-    /// `currentMobs`: UUIDs with the entity once it was found.
-    pub current_mobs: Vec<(u128, Option<EntityId>)>,
-    pub cooldown_ends_at: i64,
-    pub next_mob_spawns_at: i64,
-    pub total_mobs_spawned: i32,
-    pub next_spawn_data: Option<SpawnData>,
-    pub ejecting_loot_table: Option<String>,
-    /// `displayEntity != null`.
-    pub(crate) display: bool,
-    /// `isOminous`, from the block state.
-    pub(crate) ominous: bool,
-    /// `dispensing`: the items to drop when ominous with their weights, rolled once (not
-    /// saved).
-    pub(crate) dispensing: Option<Vec<(ItemStack, i32)>>,
 }
 
 impl Default for TrialSpawner {
@@ -397,31 +154,11 @@ impl Default for TrialSpawner {
     }
 }
 
-pub(crate) fn uuid_tag(uuid: u128) -> Tag {
-    let parts = [
-        (uuid >> 96) as u32 as i32,
-        (uuid >> 64) as u32 as i32,
-        (uuid >> 32) as u32 as i32,
-        uuid as u32 as i32,
-    ];
-    Tag::IntArray(parts.to_vec())
-}
-
-pub(crate) fn uuid_of(tag: &Tag) -> Option<u128> {
-    match tag {
-        Tag::IntArray(a) if a.len() == 4 => Some(
-            a.iter()
-                .fold(0u128, |acc, &p| (acc << 32) | u128::from(p.cast_unsigned())),
-        ),
-        _ => None,
-    }
-}
-
 /// A UUID set (`UUIDUtil.CODEC_SET`) from NBT.
 pub fn uuid_list(tag: Option<&Tag>) -> Vec<u128> {
     let mut out = Vec::new();
     if let Some(Tag::List(l)) = tag {
-        for u in l.0.iter().filter_map(uuid_of) {
+        for u in l.0.iter().filter_map(Tag::as_uuid) {
             if !out.contains(&u) {
                 out.push(u);
             }
@@ -432,7 +169,7 @@ pub fn uuid_list(tag: Option<&Tag>) -> Vec<u128> {
 
 /// A UUID set as NBT.
 pub fn uuid_list_tag(uuids: impl Iterator<Item = u128>) -> Tag {
-    Tag::List(List(uuids.map(uuid_tag).collect()))
+    Tag::List(List(uuids.map(Tag::uuid).collect()))
 }
 
 impl TrialSpawner {
@@ -470,7 +207,7 @@ impl TrialSpawner {
             ejecting_loot_table: c
                 .get("ejecting_loot_table")
                 .and_then(Tag::as_str)
-                .map(qualify),
+                .map(|s| qualify(s).into_owned()),
             display: false,
             ominous: false,
             dispensing: None,
@@ -533,11 +270,11 @@ impl TrialSpawner {
     }
 
     /// `activeConfig`.
-    pub fn active_config(&self) -> TrialConfig {
+    pub fn active_config(&self, game_data: Option<&soulshale_gamedata::GameData>) -> TrialConfig {
         if self.ominous {
-            self.ominous_config.get()
+            self.ominous_config.get(game_data)
         } else {
-            self.normal_config.get()
+            self.normal_config.get(game_data)
         }
     }
 
@@ -551,10 +288,15 @@ impl TrialSpawner {
 
     /// `TrialSpawner.overrideEntityToSpawn(type / entityData)` without the state change: both
     /// configurations spawn only `entity` with `extra` merged in, and the data is reset.
-    pub fn override_entity(&mut self, entity: &str, extra: &Compound) {
+    pub fn override_entity(
+        &mut self,
+        data: Option<&soulshale_gamedata::GameData>,
+        entity: &str,
+        extra: &Compound,
+    ) {
         self.reset();
         for config in [&mut self.normal_config, &mut self.ominous_config] {
-            let c = config.get().with_spawning(entity, extra);
+            let c = config.get(data).with_spawning(entity, extra);
             let nbt = c.to_nbt();
             *config = ConfigRef::Inline(Box::new(c), nbt);
         }
@@ -611,11 +353,12 @@ fn mark_updated(level: &mut Level, pos: BlockPos) {
 
 /// `getOrCreateNextSpawnData`.
 fn next_spawn_data(level: &mut Level, pos: BlockPos) -> Option<SpawnData> {
+    let level_data = level.game_data_arc().cloned();
     let s = spawner_mut(level, pos)?;
     if let Some(d) = &s.next_spawn_data {
         return Some(d.clone());
     }
-    let potentials = s.active_config().spawn_potentials;
+    let potentials = s.active_config(level_data.as_deref()).spawn_potentials;
     let selected = if potentials.is_empty() {
         None
     } else {
@@ -631,22 +374,20 @@ fn next_spawn_data(level: &mut Level, pos: BlockPos) -> Option<SpawnData> {
 
 /// `hasMobToSpawn`.
 fn has_mob_to_spawn(level: &mut Level, pos: BlockPos) -> bool {
+    let level_data = level.game_data_arc().cloned();
     let has_id = next_spawn_data(level, pos).is_some_and(|d| d.entity_name().is_some());
     has_id
-        || spawner_mut(level, pos).is_some_and(|s| !s.active_config().spawn_potentials.is_empty())
+        || spawner_mut(level, pos).is_some_and(|s| {
+            !s.active_config(level_data.as_deref())
+                .spawn_potentials
+                .is_empty()
+        })
 }
 
 /// `canSpawnInLevel`.
 fn can_spawn_in_level(level: &Level) -> bool {
     let env = &level.spawner_env;
     env.spawner_blocks_work && env.difficulty != Difficulty::Peaceful && env.spawn_mobs
-}
-
-/// `BlockPos.asLong`.
-fn pos_long(pos: BlockPos) -> i64 {
-    ((i64::from(pos.x) & 0x3FF_FFFF) << 38)
-        | ((i64::from(pos.z) & 0x3FF_FFFF) << 12)
-        | (i64::from(pos.y) & 0xFFF)
 }
 
 /// `inLineOfSight(level, origin, dest)`: the ray from `dest` hits nothing before the origin's
@@ -685,7 +426,7 @@ pub fn detect_players(
         }
         let eye = Vec3::new(
             at.x,
-            at.y + crate::player::player_eye_height(&level.entities, id),
+            at.y + crate::player_size::player_eye_height(&level.entities, id),
             at.z,
         );
         if sight && !in_line_of_sight(level, center(pos), eye) {
@@ -715,6 +456,7 @@ fn player_with_ominous_effect(level: &Level, players: &[Detected]) -> Option<(En
 
 /// `transformBadOmenIntoTrialOmen`.
 fn bad_omen_to_trial_omen(level: &mut Level, player: EntityId) {
+    let level_data = level.game_data_arc().cloned();
     let Some(amplifier) = level
         .entities
         .player(player)
@@ -728,6 +470,7 @@ fn bad_omen_to_trial_omen(level: &mut Level, player: EntityId) {
         p.survival.effects.remove(MobEffect::BAD_OMEN);
     }
     level.entities.add_effect(
+        level_data.as_deref(),
         player,
         EffectInstance::new(MobEffect::TRIAL_OMEN, duration, 0),
         true,
@@ -737,7 +480,7 @@ fn bad_omen_to_trial_omen(level: &mut Level, player: EntityId) {
 /// `tryDetectPlayers`.
 fn try_detect_players(level: &mut Level, pos: BlockPos, state: TrialState) {
     let game_time = level.game_time();
-    if pos_long(pos).wrapping_add(game_time) % 20 != 0 {
+    if pos.as_long().wrapping_add(game_time) % 20 != 0 {
         return;
     }
     let Some(s) = spawner_mut(level, pos) else {
@@ -762,7 +505,7 @@ fn try_detect_players(level: &mut Level, pos: BlockPos, state: TrialState) {
             let at = e.pos();
             let eye = BlockPos::containing(
                 at.x,
-                at.y + crate::player::player_eye_height(&level.entities, player),
+                at.y + crate::player_size::player_eye_height(&level.entities, player),
                 at.z,
             );
             level.level_event(None, 3020, eye, 0);
@@ -804,8 +547,9 @@ fn try_detect_players(level: &mut Level, pos: BlockPos, state: TrialState) {
 
 /// `applyOminous` with `resetAfterBecomingOminous`.
 fn apply_ominous(level: &mut Level, pos: BlockPos) {
+    let level_data = level.game_data_arc().cloned();
     let state = level.block(pos);
-    if let Some(ominous) = state.with("ominous", "true") {
+    if let Some(ominous) = state.with(OMINOUS, true) {
         level.set_block(pos, ominous, update::ALL);
     }
     level.level_event(None, 3020, pos, 1);
@@ -815,7 +559,7 @@ fn apply_ominous(level: &mut Level, pos: BlockPos) {
     };
     s.ominous = true;
     let mobs: Vec<(u128, Option<EntityId>)> = std::mem::take(&mut s.current_mobs);
-    let ominous_config = s.ominous_config.get();
+    let ominous_config = s.ominous_config.get(level_data.as_deref());
     if !ominous_config.spawn_potentials.is_empty() {
         s.next_spawn_data = None;
     }
@@ -832,7 +576,7 @@ fn apply_ominous(level: &mut Level, pos: BlockPos) {
             // `Mob.dropPreservedEquipment`: what the mob picked up drops.
             let mut preserved = Vec::new();
             if let Some(m) = level.entities.mob_mut(id) {
-                for slot in crate::mob::equipment::SLOTS {
+                for slot in crate::equip::SLOTS {
                     if m.equipment.drop_chance(slot) > 1.0 && !m.equipment.get(slot).is_empty() {
                         preserved.push(std::mem::take(
                             &mut m.equipment.items[usize::from(slot.ordinal())],
@@ -852,7 +596,7 @@ fn apply_ominous(level: &mut Level, pos: BlockPos) {
 /// `removeOminous`.
 fn remove_ominous(level: &mut Level, pos: BlockPos) {
     let state = level.block(pos);
-    if let Some(normal) = state.with("ominous", "false") {
+    if let Some(normal) = state.with(OMINOUS, false) {
         level.set_block(pos, normal, update::ALL);
     }
     if let Some(s) = spawner_mut(level, pos) {
@@ -901,9 +645,10 @@ fn mob_untracked(level: &Level, pos: BlockPos, uuid: u128, id: Option<EntityId>)
 
 /// `TrialSpawner.spawnMob`: the UUID and entity of the spawned mob.
 fn spawn_mob(level: &mut Level, pos: BlockPos) -> Option<(u128, EntityId)> {
+    let level_data = level.game_data_arc().cloned();
     let data = next_spawn_data(level, pos)?;
     let s = spawner_mut(level, pos)?;
-    let config = s.active_config();
+    let config = s.active_config(level_data.as_deref());
     let ominous = s.ominous;
     let type_id = data.entity_type()?;
     let spawn_pos = fixed_pos(&data)
@@ -935,7 +680,7 @@ fn spawn_mob(level: &mut Level, pos: BlockPos) -> Option<(u128, EntityId)> {
             level,
             &mut mob,
             at,
-            crate::mob::fam::SpawnReason::TrialSpawner,
+            crate::spawn_data::SpawnReason::TrialSpawner,
         )
     } else {
         Vec::new()
@@ -946,13 +691,13 @@ fn spawn_mob(level: &mut Level, pos: BlockPos) -> Option<(u128, EntityId)> {
         let table = table.to_owned();
         super::spawner::equip_from_table(level, &mut mob, at, &table, &chances);
     }
-    let id = spawn::add_mob_with(
+    let id = Game::add_mob_with(
         level,
         mob,
         at,
         y_rot,
         extra,
-        crate::mob::fam::SpawnReason::TrialSpawner,
+        crate::spawn_data::SpawnReason::TrialSpawner,
     );
     // `Entity.load` turned head and body to the loaded yaw (0 without `Rotation`); the random
     // yaw of `snapTo` turns the entity only.
@@ -998,16 +743,25 @@ pub fn spawn_item_up(level: &mut Level, stack: ItemStack, accuracy: i32, at: Vec
 
 /// `ejectReward`: the items of a loot table out of the top, then level event 3014.
 fn eject_reward(level: &mut Level, pos: BlockPos, table: &str) {
-    let Some(data) = crate::player::play::game_data() else {
+    let level_data = level.game_data_arc().cloned();
+    let Some(data) = level_data.as_deref() else {
         return;
     };
     let mut items = Vec::new();
     // `LootContext.Builder.create`: the table's random sequence, else the level random.
     match data.loot.random_sequence(table) {
         Some(key) => {
-            level.with_random_sequence(key, |r| data.random_items(table, None, r, &mut items));
+            level.with_random_sequence(key, |r| {
+                data.random_items(level_data.as_deref(), table, None, r, &mut items);
+            });
         }
-        None => data.random_items(table, None, level.random(), &mut items),
+        None => data.random_items(
+            level_data.as_deref(),
+            table,
+            None,
+            level.random(),
+            &mut items,
+        ),
     }
     if !super::hook_events::dispense_loot(level, pos, 0, table, &mut items) || items.is_empty() {
         return;
@@ -1026,28 +780,79 @@ fn eject_reward(level: &mut Level, pos: BlockPos, table: &str) {
 /// `TrialSpawnerBlockEntity.setEntityId` / `setEntityData` (a spawn egg used on it, an
 /// operator's with its `entity_data` as `extra`): the override, then `setState(INACTIVE)`.
 pub fn set_entity_id(level: &mut Level, pos: BlockPos, entity: &str, extra: &Compound) {
+    let level_data = level.game_data_arc().cloned();
     let Some(s) = spawner_mut(level, pos) else {
         return;
     };
-    s.override_entity(entity, extra);
+    s.override_entity(level_data.as_deref(), entity, extra);
     set_state(level, pos, TrialState::Inactive);
 }
 
 /// `setState`.
 fn set_state(level: &mut Level, pos: BlockPos, state: TrialState) {
     let block = level.block(pos);
-    if let Some(next) = block.with("trial_spawner_state", state.name()) {
+    if let Some(next) = block.with(TRIAL_SPAWNER_STATE, TrialSpawnerState::ALL[state as usize]) {
         level.set_block(pos, next, update::ALL);
     }
 }
 
+/// `TrialSpawnerState.tickAndGetNext` of an active spawner: spawns its mobs until it is done.
+fn tick_active(
+    level: &mut Level,
+    pos: BlockPos,
+    state: TrialState,
+    game_time: i64,
+    config: &TrialConfig,
+) -> TrialState {
+    if !can_spawn_in_level(level) {
+        if let Some(s) = spawner_mut(level, pos) {
+            s.reset_statistics();
+        }
+        return TrialState::WaitingForPlayers;
+    }
+    if !has_mob_to_spawn(level, pos) {
+        return TrialState::Inactive;
+    }
+    let additional = spawner_mut(level, pos).map_or(0, |s| s.additional_players());
+    try_detect_players(level, pos, state);
+    if spawner_mut(level, pos).is_some_and(|s| s.ominous) {
+        spawn_ominous_item_spawner(level, pos);
+    }
+    let Some(s) = spawner_mut(level, pos) else {
+        return state;
+    };
+    if s.finished_spawning(config, additional) {
+        if s.current_mobs.is_empty() {
+            s.cooldown_ends_at = game_time + i64::from(s.target_cooldown_length);
+            s.total_mobs_spawned = 0;
+            s.next_mob_spawns_at = 0;
+            return TrialState::WaitingForRewardEjection;
+        }
+    } else if s.ready_to_spawn(game_time, config, additional)
+        && let Some((uuid, id)) = spawn_mob(level, pos)
+    {
+        let next = config.spawn_potentials.get_random(level.random()).cloned();
+        if let Some(s) = spawner_mut(level, pos) {
+            s.current_mobs.push((uuid, Some(id)));
+            s.total_mobs_spawned += 1;
+            s.next_mob_spawns_at = game_time + i64::from(config.ticks_between_spawn);
+            if let Some(next) = next {
+                s.next_spawn_data = Some(next);
+            }
+        }
+        mark_updated(level, pos);
+    }
+    state
+}
+
 /// `TrialSpawnerState.tickAndGetNext`.
 fn tick_and_get_next(level: &mut Level, pos: BlockPos, state: TrialState) -> TrialState {
+    let level_data = level.game_data_arc().cloned();
     let game_time = level.game_time();
     let Some(s) = spawner_mut(level, pos) else {
         return state;
     };
-    let config = s.active_config();
+    let config = s.active_config(level_data.as_deref());
     match state {
         TrialState::Inactive => {
             // `getOrCreateDisplayEntity(..., WAITING_FOR_PLAYERS)`.
@@ -1058,7 +863,7 @@ fn tick_and_get_next(level: &mut Level, pos: BlockPos, state: TrialState) -> Tri
                     // `EntityType.loadEntityRecursive` of the display entity: it takes the
                     // next entity id, and its random the next seed of the stream.
                     let _ = level.network_ids().next();
-                    let _ = crate::mob::new_entity_seed();
+                    let _ = crate::seeds::new_entity_seed(&level.seeds);
                 }
                 if let Some(s) = spawner_mut(level, pos) {
                     s.display = has;
@@ -1087,47 +892,7 @@ fn tick_and_get_next(level: &mut Level, pos: BlockPos, state: TrialState) -> Tri
                 }
             }
         }
-        TrialState::Active => {
-            if !can_spawn_in_level(level) {
-                if let Some(s) = spawner_mut(level, pos) {
-                    s.reset_statistics();
-                }
-                return TrialState::WaitingForPlayers;
-            }
-            if !has_mob_to_spawn(level, pos) {
-                return TrialState::Inactive;
-            }
-            let additional = spawner_mut(level, pos).map_or(0, |s| s.additional_players());
-            try_detect_players(level, pos, state);
-            if spawner_mut(level, pos).is_some_and(|s| s.ominous) {
-                spawn_ominous_item_spawner(level, pos);
-            }
-            let Some(s) = spawner_mut(level, pos) else {
-                return state;
-            };
-            if s.finished_spawning(&config, additional) {
-                if s.current_mobs.is_empty() {
-                    s.cooldown_ends_at = game_time + i64::from(s.target_cooldown_length);
-                    s.total_mobs_spawned = 0;
-                    s.next_mob_spawns_at = 0;
-                    return TrialState::WaitingForRewardEjection;
-                }
-            } else if s.ready_to_spawn(game_time, &config, additional)
-                && let Some((uuid, id)) = spawn_mob(level, pos)
-            {
-                let next = config.spawn_potentials.get_random(level.random()).cloned();
-                if let Some(s) = spawner_mut(level, pos) {
-                    s.current_mobs.push((uuid, Some(id)));
-                    s.total_mobs_spawned += 1;
-                    s.next_mob_spawns_at = game_time + i64::from(config.ticks_between_spawn);
-                    if let Some(next) = next {
-                        s.next_spawn_data = Some(next);
-                    }
-                }
-                mark_updated(level, pos);
-            }
-            state
-        }
+        TrialState::Active => tick_active(level, pos, state, game_time, &config),
         TrialState::WaitingForRewardEjection => {
             if s.ready_to_open_shutter(game_time) {
                 level.play_block_sound(
@@ -1159,29 +924,28 @@ fn tick_and_get_next(level: &mut Level, pos: BlockPos, state: TrialState) -> Tri
                 );
                 return TrialState::Cooldown;
             }
-            let table = match s.ejecting_loot_table.clone() {
-                Some(t) => Some(t),
-                None => {
-                    let total: i32 = config.loot_tables_to_eject.iter().map(|(_, w)| *w).sum();
-                    let picked = if total > 0 {
-                        let mut roll = level.random().next_int_bounded(total);
-                        config
-                            .loot_tables_to_eject
-                            .iter()
-                            .find(|(_, w)| {
-                                let hit = roll < *w;
-                                roll -= w;
-                                hit
-                            })
-                            .map(|(t, _)| t.clone())
-                    } else {
-                        None
-                    };
-                    if let Some(s) = spawner_mut(level, pos) {
-                        s.ejecting_loot_table.clone_from(&picked);
-                    }
-                    picked
+            let table = if let Some(t) = s.ejecting_loot_table.clone() {
+                Some(t)
+            } else {
+                let total: i32 = config.loot_tables_to_eject.iter().map(|(_, w)| *w).sum();
+                let picked = if total > 0 {
+                    let mut roll = level.random().next_int_bounded(total);
+                    config
+                        .loot_tables_to_eject
+                        .iter()
+                        .find(|(_, w)| {
+                            let hit = roll < *w;
+                            roll -= w;
+                            hit
+                        })
+                        .map(|(t, _)| t.clone())
+                } else {
+                    None
+                };
+                if let Some(s) = spawner_mut(level, pos) {
+                    s.ejecting_loot_table.clone_from(&picked);
                 }
+                picked
             };
             if let Some(table) = table {
                 eject_reward(level, pos, &table);
@@ -1217,13 +981,14 @@ fn tick_and_get_next(level: &mut Level, pos: BlockPos, state: TrialState) -> Tri
 
 /// `TrialSpawnerBlock`'s server ticker (`TrialSpawner.tickServer`).
 pub fn tick(level: &mut Level, pos: BlockPos, block: BlockState) {
-    let ominous = block.value("ominous") == Some("true");
+    let level_data = level.game_data_arc().cloned();
+    let ominous = block.get(OMINOUS) == Some(true);
     let game_time = level.game_time();
     let Some(s) = spawner_mut(level, pos) else {
         return;
     };
     s.ominous = ominous;
-    let ticks_between = i64::from(s.active_config().ticks_between_spawn);
+    let ticks_between = i64::from(s.active_config(level_data.as_deref()).ticks_between_spawn);
     let mobs = std::mem::take(&mut s.current_mobs);
     let mut kept = Vec::with_capacity(mobs.len());
     let mut removed = false;

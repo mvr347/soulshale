@@ -5,8 +5,8 @@
 //! `<name>_old` (Vanilla's `level.dat_old` and `<uuid>.dat_old`), and reads fall back to it when
 //! the file itself is missing or damaged.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use soulshale_platform::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,41 +24,70 @@ pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// Writes `bytes` to `path` atomically. With `keep_old` the previous file becomes
 /// `<path>_old`; it is linked before the new file replaces it, so `path` itself is never
 /// missing.
+///
+/// Only the replacing rename is required: a target without `fsync` (`Unsupported`) writes
+/// without it, and a previous version that cannot be kept (no links, no permission calls)
+/// does not keep the new one from being saved. A failed write leaves no temp file behind.
 pub fn write_atomic(path: &Path, bytes: &[u8], keep_old: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let (tmp, file) = create_temp(path)?;
-    let written = {
-        let mut file = file;
-        file.write_all(bytes).and_then(|()| file.sync_all())
-    };
+    // Through the platform's positional write: a fresh file, so offset 0 is a plain write.
+    let written = fs::write_all_at(&file, bytes, 0).and_then(|()| sync(&file));
+    // Closed before the rename: some file systems cannot rename an open file.
+    drop(file);
     if let Err(e) = written {
         // A full disk leaves a partial temp file; the old file is untouched.
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
     if keep_old && path.exists() {
-        let old = with_suffix(path, "_old");
-        match fs::remove_file(&old) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        if fs::hard_link(path, &old).is_err() {
-            fs::copy(path, &old)?;
-        }
+        keep_previous(path);
     }
-    fs::rename(&tmp, path)
+    let renamed = fs::rename(&tmp, path);
+    if renamed.is_err() {
+        // The caller keeps the bytes and writes them again; the temp file would only pile up.
+        let _ = fs::remove_file(&tmp);
+    }
+    renamed
+}
+
+/// Syncs `file`; a target that has no sync (`ENOSYS`) writes without it.
+fn sync(file: &File) -> io::Result<()> {
+    match file.sync_all() {
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(()),
+        other => other,
+    }
+}
+
+/// Keeps `path` as `<path>_old`: a hard link, else a plain copy of its bytes (no permission
+/// calls, which some file systems lack). A failure only loses the previous version.
+fn keep_previous(path: &Path) {
+    let old = with_suffix(path, "_old");
+    let kept = match fs::remove_file(&old) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => fs::hard_link(path, &old).or_else(|_| fs::write(&old, fs::read(path)?)),
+    };
+    if let Err(e) = kept {
+        log::warn!(
+            "Cannot keep the previous version of {} as {}: {e}",
+            path.display(),
+            old.display()
+        );
+    }
 }
 
 /// A new temp file next to `path`: `<name>.<pid>-<n>.tmp`, created exclusively, so neither a
 /// leftover file nor a symbolic link of that name is written through.
-fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+pub(crate) fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let tmp = with_suffix(path, &format!(".{}-{n}.tmp", std::process::id()));
+        let tmp = with_suffix(
+            path,
+            &format!(".{}-{n}.tmp", soulshale_platform::process::id()),
+        );
         match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -108,24 +137,30 @@ pub fn write_gzip_nbt(path: &Path, root: &Compound, keep_old: bool) -> io::Resul
 
 /// Copies a file that cannot be read to `<name>.corrupted-<hash of its bytes>` next to it
 /// (once per content), so a later save over it loses nothing (#167). Vanilla does the same for
-/// player files only (`<uuid>_corrupted_<time>.dat`).
-pub fn keep_damaged(path: &Path, bytes: &[u8]) {
+/// player files only (`<uuid>_corrupted_<time>.dat`). Whether the copy exists now.
+pub fn keep_damaged(path: &Path, bytes: &[u8]) -> bool {
     let hash = twox_hash::XxHash3_64::oneshot(bytes);
     let copy = with_suffix(path, &format!(".corrupted-{hash:016x}"));
     if copy.exists() {
-        return;
+        return true;
     }
     match write_atomic(&copy, bytes, false) {
-        Ok(()) => log::warn!(
-            "{} is damaged; a copy is kept as {}",
-            path.display(),
-            copy.display()
-        ),
-        Err(e) => log::error!(
-            "{} is damaged and couldn't be copied to {}: {e}",
-            path.display(),
-            copy.display()
-        ),
+        Ok(()) => {
+            log::warn!(
+                "{} is damaged; a copy is kept as {}",
+                path.display(),
+                copy.display()
+            );
+            true
+        }
+        Err(e) => {
+            log::error!(
+                "{} is damaged and couldn't be copied to {}: {e}",
+                path.display(),
+                copy.display()
+            );
+            false
+        }
     }
 }
 
@@ -156,7 +191,18 @@ pub fn read_gzip_nbt(path: &Path) -> io::Result<Option<Compound>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let root = Compression::Gzip.decompress(&bytes).and_then(|raw| {
+    match decode_gzip_nbt(path, &bytes) {
+        Ok(root) => Ok(Some(root)),
+        Err(e) => {
+            keep_damaged(path, &bytes);
+            Err(e)
+        }
+    }
+}
+
+/// Decodes the bytes of a gzip-compressed named NBT file read from `path`.
+pub fn decode_gzip_nbt(path: &Path, bytes: &[u8]) -> io::Result<Compound> {
+    Compression::Gzip.decompress(bytes).and_then(|raw| {
         soulshale_nbt::read::read_named(&mut raw.as_slice(), &mut Budget::record(raw.len()))
             .map_err(|e| {
                 io::Error::new(
@@ -164,14 +210,7 @@ pub fn read_gzip_nbt(path: &Path) -> io::Result<Option<Compound>> {
                     format!("{}: {e:?}", path.display()),
                 )
             })
-    });
-    match root {
-        Ok(root) => Ok(Some(root)),
-        Err(e) => {
-            keep_damaged(path, &bytes);
-            Err(e)
-        }
-    }
+    })
 }
 
 /// Reads `path` like [`read_gzip_nbt`], falling back to `<path>_old` when `path` is missing or
@@ -198,13 +237,25 @@ pub fn read_gzip_nbt_or_old(path: &Path) -> io::Result<Option<Compound>> {
     }
 }
 
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
+    if cfg!(unix)
+        && let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+    {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn atomic_write_keeps_old_and_falls_back() {
-        let dir = std::env::temp_dir().join(format!("soulshale-files-{}", std::process::id()));
+        let dir = soulshale_platform::env::temp_dir().join(format!(
+            "soulshale-files-{}",
+            soulshale_platform::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("level.dat");
         let one = Compound::new().with("n", 1);
@@ -235,5 +286,29 @@ mod tests {
         assert_eq!(fs::read(dir.join(&kept[0])).unwrap(), b"garbage");
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(read_gzip_nbt_or_old(&path).unwrap(), None);
+    }
+
+    #[test]
+    fn failed_write_leaves_no_temp_file() {
+        let dir = soulshale_platform::env::temp_dir().join(format!(
+            "soulshale-files-failed-{}",
+            soulshale_platform::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        // A non-empty folder where the file should go: the rename fails.
+        let path = dir.join("data").join("raids.dat");
+        fs::create_dir_all(path.join("inside")).unwrap();
+        assert!(write_atomic(&path, b"bytes", false).is_err());
+        let left: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        // A missing parent folder is created.
+        let fresh = dir.join("new").join("data").join("weather.dat");
+        write_atomic(&fresh, b"bytes", true).unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"bytes");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

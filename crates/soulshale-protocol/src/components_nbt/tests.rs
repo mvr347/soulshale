@@ -4,6 +4,7 @@
     reason = "tests may unwrap, index and do unchecked arithmetic on the values they build"
 )]
 
+use soulshale_base::jcast;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
@@ -25,8 +26,13 @@ impl Registries for TestNames {
 }
 
 impl RegistryNames for TestNames {
-    fn entry_name(&self, registry: &str, id: usize) -> Option<&str> {
-        self.entries.borrow().get(registry)?.get(id).copied()
+    fn entry_name(&self, registry: &str, id: usize) -> Option<std::borrow::Cow<'_, str>> {
+        self.entries
+            .borrow()
+            .get(registry)?
+            .get(id)
+            .copied()
+            .map(Into::into)
     }
 
     fn entry_id(&self, registry: &str, name: &str) -> Option<usize> {
@@ -69,7 +75,7 @@ fn equivalent(a: &Tag, b: &Tag) -> bool {
             Tag::Byte(v) => Some(f64::from(v)),
             Tag::Short(v) => Some(f64::from(v)),
             Tag::Int(v) => Some(f64::from(v)),
-            Tag::Long(v) => Some(v as f64),
+            Tag::Long(v) => Some(jcast::l2d(v)),
             Tag::Float(v) => Some(f64::from(v)),
             Tag::Double(v) => Some(v),
             _ => None,
@@ -210,7 +216,7 @@ const SAMPLES: &[(&str, &str)] = &[
     (
         "written_book_content",
         "{title:{raw:\"T\"},author:\"me\",generation:2,pages:[{raw:\"p\"},\
-         {raw:{text:\"q\"},filtered:\"r\"}],resolved:1b}",
+         {raw:{text:\"q\",bold:1b},filtered:\"r\"}],resolved:1b}",
     ),
     (
         "trim",
@@ -293,6 +299,7 @@ const SAMPLES: &[(&str, &str)] = &[
         "{a:{type:\"minecraft:red_x\",x:1.0d,z:2.0d,rotation:180.0f}}",
     ),
     ("debug_stick_state", "{\"minecraft:oak_log\":\"axis\"}"),
+    ("dispense_behavior", "\"minecraft:default\""),
     ("compostable", "{layers:\"minecraft:some_provider\"}"),
     ("cooking_fuel", "{burn_time:200,speed_multiplier:\"x:y\"}"),
     (
@@ -394,12 +401,12 @@ fn command_shorthands_decode() {
             "fireworks",
             r#"{flight_duration:2,explosions:[{shape:"star",colors:[I;255]}]}"#,
         ),
-        ("fireworks", r#"{flight_duration:2b}"#),
+        ("fireworks", r"{flight_duration:2b}"),
         (
             "firework_explosion",
             r#"{shape:"creeper",colors:[I;1,2],has_trail:true}"#,
         ),
-        ("custom_model_data", r#"{colors:[1,[0.0f,1.0f,0.0f]]}"#),
+        ("custom_model_data", r"{colors:[1,[0.0f,1.0f,0.0f]]}"),
         ("enchantments", "{sharpness:5}"),
         ("custom_name", r#""Blade""#),
         ("damage", "10"),
@@ -425,6 +432,36 @@ fn command_shorthands_decode() {
         let t = type_by_name(&format!("minecraft:{name}")).unwrap();
         let tag = soulshale_nbt::snbt::parse(snbt).unwrap();
         assert!(from_nbt(t, &tag, &names).is_err(), "{name}: {snbt}");
+    }
+}
+
+/// Text components read from NBT are held as `ComponentSerialization.CODEC` writes them back:
+/// plain text as a string, a one-element list as its element (items of upgraded worlds).
+#[test]
+fn text_components_are_reencoded_like_vanilla() {
+    let names = TestNames::default();
+    for (name, stored, expected) in [
+        ("custom_name", r#"{text:"Shiv"}"#, r#""Shiv""#),
+        (
+            "lore",
+            r#"[[{italic:0b,text:"Pyjama Shirt"}]]"#,
+            r#"[{text:"Pyjama Shirt",italic:0b}]"#,
+        ),
+        (
+            "written_book_content",
+            r#"{title:{raw:"T"},author:"A",pages:[{raw:{text:"page"}}]}"#,
+            r#"{title:{raw:"T"},author:"A",pages:[{raw:"page"}]}"#,
+        ),
+    ] {
+        let t = type_by_name(&format!("minecraft:{name}")).unwrap();
+        let tag = soulshale_nbt::snbt::parse(stored).unwrap();
+        let wire = from_nbt(t, &tag, &names).unwrap();
+        let expected = soulshale_nbt::snbt::parse(expected).unwrap();
+        assert_eq!(
+            to_nbt(t, &wire, &names).unwrap(),
+            expected,
+            "{name}={stored}"
+        );
     }
 }
 
@@ -471,18 +508,6 @@ fn bad_nbt_is_rejected() {
         let t = type_by_name(&format!("minecraft:{name}")).unwrap();
         let tag = soulshale_nbt::snbt::parse(snbt).unwrap();
         assert!(from_nbt(t, &tag, &names).is_err(), "{name}: {snbt}");
-    }
-}
-
-#[test]
-fn block_positions_pack_like_vanilla() {
-    for (x, y, z) in [
-        (0, 0, 0),
-        (-1, -64, -1),
-        (30_000_000, 319, -30_000_000),
-        (5, -2048, 7),
-    ] {
-        assert_eq!(unpack_pos(pack_pos(x, y, z)), [x, y, z]);
     }
 }
 

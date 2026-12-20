@@ -5,11 +5,12 @@ mod column;
 mod delta;
 mod spike;
 
+use soulshale_data::block::property::FACING;
 use std::sync::LazyLock;
 
 use serde_json::Value;
 use soulshale_base::random::RandomSource;
-use soulshale_base::{BlockPos, ChunkPos};
+use soulshale_base::{BlockPos, ChunkPos, Direction, jcast};
 use soulshale_chunk::HeightmapKind;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_nbt::Tag;
@@ -19,11 +20,11 @@ pub use column::SteppedColumnClusterFeature;
 pub use delta::DeltaFeature;
 pub use spike::{EndSpike, EndSpikeFeature, spikes_for_seed};
 
-use super::vegetation::util::{HORIZONTAL, parse_block_pos, shuffle, with};
+use super::vegetation::util::{HORIZONTAL, parse_block_pos, shuffle};
 use crate::Error;
-use crate::behaviour::can_survive;
 use crate::feature::region::WorldGenRegion;
 use crate::feature::{FeatureContext, FeatureParser, FeatureType, bool_or, field};
+use soulshale_block::can_survive;
 
 /// `BuiltInLootTables.SPAWN_BONUS_CHEST`.
 const SPAWN_BONUS_CHEST: &str = "minecraft:chests/spawn_bonus_chest";
@@ -40,9 +41,9 @@ impl FeatureType for BonusChestFeature {
 
     fn place(&self, ctx: &mut FeatureContext<'_, '_>, origin: BlockPos) -> bool {
         let chunk = origin.chunk();
-        let mut xs: [i32; 16] = std::array::from_fn(|i| chunk.min_block_x() + i as i32);
+        let mut xs: [i32; 16] = std::array::from_fn(|i| chunk.min_block_x() + jcast::len(i));
         shuffle(&mut xs, ctx.random);
-        let mut zs: [i32; 16] = std::array::from_fn(|i| chunk.min_block_z() + i as i32);
+        let mut zs: [i32; 16] = std::array::from_fn(|i| chunk.min_block_z() + jcast::len(i));
         shuffle(&mut zs, ctx.random);
         for x in xs {
             for z in zs {
@@ -154,20 +155,20 @@ impl FeatureType for EndIslandFeature {
 
     fn place(&self, ctx: &mut FeatureContext<'_, '_>, origin: BlockPos) -> bool {
         let end_stone = ids::END_STONE.default_state();
-        let mut size = ctx.random.next_int_bounded(3) as f32 + 4.0;
+        let mut size = jcast::i2f(ctx.random.next_int_bounded(3)) + 4.0;
         let mut y = 0;
         while size > 0.5 {
-            let from = (-size).floor() as i32;
-            let to = size.ceil() as i32;
+            let from = jcast::f2i((-size).floor());
+            let to = jcast::f2i(size.ceil());
             for x in from..=to {
                 for z in from..=to {
-                    if ((x * x + z * z) as f32) <= (size + 1.0) * (size + 1.0) {
+                    if jcast::i2f(x * x + z * z) <= (size + 1.0) * (size + 1.0) {
                         ctx.level
                             .set_block_and_update(origin.offset(x, y, z), end_stone);
                     }
                 }
             }
-            size -= ctx.random.next_int_bounded(2) as f32 + 0.5;
+            size -= jcast::i2f(ctx.random.next_int_bounded(2)) + 0.5;
             y -= 1;
         }
         true
@@ -204,10 +205,10 @@ impl FeatureType for EndPlatformFeature {
 static PODIUM_TORCHES: LazyLock<[BlockState; 4]> = LazyLock::new(|| {
     let torch = ids::WALL_TORCH.default_state();
     [
-        with(torch, "facing", "north"),
-        with(torch, "facing", "east"),
-        with(torch, "facing", "south"),
-        with(torch, "facing", "west"),
+        torch.set(FACING, Direction::North),
+        torch.set(FACING, Direction::East),
+        torch.set(FACING, Direction::South),
+        torch.set(FACING, Direction::West),
     ]
 });
 

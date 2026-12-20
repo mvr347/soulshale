@@ -1,7 +1,7 @@
 //! The loom (`LoomMenu`), cartography table (`CartographyTableMenu`), crafter (`CrafterMenu`)
 //! and lectern (`LecternMenu`) menus.
 
-use soulshale_abi::events::event;
+use crate::hooks::EventKind;
 use soulshale_base::BlockPos;
 use soulshale_data::block::BlockKind;
 use soulshale_data::item::ids as items;
@@ -14,33 +14,20 @@ use crate::inventory::Drop;
 use crate::inventory_events;
 use crate::item::{self, ItemStack};
 use crate::level::BlockEntity;
+pub use soulshale_gamedata::banner::BannerPatterns;
+pub use soulshale_item::components::dye_color;
 
 /// `BannerBlockEntity.MAX_PATTERNS`.
 const MAX_PATTERNS: usize = 6;
 
-/// The `minecraft:banner_pattern` registry: names in id order and tags.
-#[derive(Clone, Debug, Default)]
-pub struct BannerPatterns {
-    /// Names by id.
-    pub names: Vec<String>,
-    /// Tag id (without `#`) → pattern ids in tag order.
-    pub tags: std::collections::HashMap<String, Vec<u32>>,
-}
-
-fn game_data() -> Option<std::sync::Arc<crate::player::play::GameData>> {
-    crate::player::play::game_data()
-}
-
-/// The `dye` component of a stack (patched or the item's default), as a `DyeColor` id.
-pub fn dye_color(stack: &ItemStack) -> Option<i32> {
-    let v = crate::item_nbt::effective_component(stack, components::DYE)?;
-    Reader::new(&v).varint().ok()
-}
-
 /// The patterns of the `provides_banner_patterns` component (patched or the item's default).
-fn provided_patterns(stack: &ItemStack) -> Option<Vec<u32>> {
-    let v = crate::item_nbt::effective_component(stack, components::PROVIDES_BANNER_PATTERNS)?;
-    let patterns = &game_data()?.banner_patterns;
+fn provided_patterns(
+    data: Option<&soulshale_gamedata::GameData>,
+    stack: &ItemStack,
+) -> Option<Vec<u32>> {
+    let v =
+        soulshale_item::item_nbt::effective_component(stack, components::PROVIDES_BANNER_PATTERNS)?;
+    let patterns = &data?.banner_patterns;
     let mut r = Reader::new(&v);
     let n = r.varint().ok()?;
     if n == 0 {
@@ -54,18 +41,23 @@ fn provided_patterns(stack: &ItemStack) -> Option<Vec<u32>> {
     Some(ids)
 }
 
-fn in_tag(stack: &ItemStack, tag: &str) -> bool {
-    game_data().is_some_and(|d| d.item_in_tag(stack.item, tag))
+fn in_tag(
+    data: Option<&soulshale_gamedata::GameData>,
+    stack: &ItemStack,
+    tag: soulshale_data::tags::ItemTag,
+) -> bool {
+    data.is_some_and(|d| d.tags.item(stack.item, tag))
 }
 
 /// `LoomMenu.isPatternItem`.
-pub fn is_pattern_item(stack: &ItemStack) -> bool {
-    in_tag(stack, "minecraft:loom_patterns") && provided_patterns(stack).is_some()
+pub fn is_pattern_item(data: Option<&soulshale_gamedata::GameData>, stack: &ItemStack) -> bool {
+    in_tag(data, stack, soulshale_data::tags::item::LOOM_PATTERNS)
+        && provided_patterns(data, stack).is_some()
 }
 
 /// `LoomMenu.isDyeItem`.
-pub fn is_dye_item(stack: &ItemStack) -> bool {
-    in_tag(stack, "minecraft:loom_dyes") && dye_color(stack).is_some()
+pub fn is_dye_item(data: Option<&soulshale_gamedata::GameData>, stack: &ItemStack) -> bool {
+    in_tag(data, stack, soulshale_data::tags::item::LOOM_DYES) && dye_color(stack).is_some()
 }
 
 /// `item instanceof BannerItem`.
@@ -129,11 +121,16 @@ impl ContainerView<'_> {
     }
 
     /// `Slot.mayPlace` of the loom's and cartography table's inputs.
-    pub(super) fn station_may_place(kind: MenuKind, i: usize, stack: &ItemStack) -> bool {
+    pub(super) fn station_may_place(
+        game_data: Option<&soulshale_gamedata::GameData>,
+        kind: MenuKind,
+        i: usize,
+        stack: &ItemStack,
+    ) -> bool {
         match (kind, i) {
             (MenuKind::Loom, 0) => is_banner_item(stack),
-            (MenuKind::Loom, 1) => is_dye_item(stack),
-            (MenuKind::Loom, 2) => is_pattern_item(stack),
+            (MenuKind::Loom, 1) => is_dye_item(game_data, stack),
+            (MenuKind::Loom, 2) => is_pattern_item(game_data, stack),
             (MenuKind::CartographyTable, 0) => stack.component(components::MAP_ID).is_some(),
             (MenuKind::CartographyTable, 1) => {
                 let id = item::item_id(stack);
@@ -146,9 +143,12 @@ impl ContainerView<'_> {
     // --- Loom ------------------------------------------------------------------------------
 
     /// `LoomMenu.getSelectablePatterns`.
-    fn selectable_patterns(pattern: &ItemStack) -> Vec<u32> {
+    fn selectable_patterns(
+        data: Option<&soulshale_gamedata::GameData>,
+        pattern: &ItemStack,
+    ) -> Vec<u32> {
         if pattern.is_empty() {
-            return game_data()
+            return data
                 .and_then(|d| {
                     d.banner_patterns
                         .tags
@@ -157,17 +157,17 @@ impl ContainerView<'_> {
                 })
                 .unwrap_or_default();
         }
-        provided_patterns(pattern).unwrap_or_default()
+        provided_patterns(data, pattern).unwrap_or_default()
     }
 
     /// `LoomMenu.slotsChanged` with `PREPARE_RESULT`.
-    pub(super) fn loom_changed(&mut self) {
-        self.loom_update();
+    pub(super) fn loom_changed(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
+        self.loom_update(game_data);
         self.prepare_result();
     }
 
     /// `LoomMenu.slotsChanged`.
-    fn loom_update(&mut self) {
+    fn loom_update(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
         let banner = self.station_local(0);
         let dye = self.station_local(1);
         let pattern = self.station_local(2);
@@ -180,7 +180,7 @@ impl ContainerView<'_> {
         let selected = self.selected();
         let valid = usize::try_from(selected).is_ok_and(|i| i < self.menu.recipes.len());
         let previous = std::mem::take(&mut self.menu.recipes);
-        let patterns = Self::selectable_patterns(&pattern);
+        let patterns = Self::selectable_patterns(game_data, &pattern);
         self.menu.recipes = patterns
             .iter()
             .filter_map(|&p| usize::try_from(p).ok())
@@ -196,15 +196,13 @@ impl ContainerView<'_> {
                 .ok()
                 .and_then(|i| previous.get(i))
                 .copied();
-            match value.and_then(|v| self.menu.recipes.iter().position(|&p| p == v)) {
-                Some(index) => {
-                    self.set_selected(i32::try_from(index).unwrap_or(-1));
-                    value.and_then(|v| u32::try_from(v).ok())
-                }
-                None => {
-                    self.set_selected(-1);
-                    None
-                }
+            if let Some(index) = value.and_then(|v| self.menu.recipes.iter().position(|&p| p == v))
+            {
+                self.set_selected(i32::try_from(index).unwrap_or(-1));
+                value.and_then(|v| u32::try_from(v).ok())
+            } else {
+                self.set_selected(-1);
+                None
             }
         };
         match display {
@@ -238,11 +236,15 @@ impl ContainerView<'_> {
     }
 
     /// `LoomMenu.clickMenuButton`.
-    pub(super) fn loom_button(&mut self, id: i32) -> bool {
+    pub(super) fn loom_button(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        id: i32,
+    ) -> bool {
         if !usize::try_from(id).is_ok_and(|i| i < self.menu.recipes.len()) {
             return false;
         }
-        let Some(id) = self.menu_select(id) else {
+        let Some(id) = self.menu_select(game_data, id) else {
             return true;
         };
         let Some(&pattern) = usize::try_from(id)
@@ -258,7 +260,7 @@ impl ContainerView<'_> {
     }
 
     /// The loom result slot's `onTake`.
-    pub(super) fn loom_take(&mut self) {
+    pub(super) fn loom_take(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
         for i in 0..2 {
             let mut s = self.station_local(i);
             s.shrink(1);
@@ -267,7 +269,7 @@ impl ContainerView<'_> {
         if self.station_local(0).is_empty() || self.station_local(1).is_empty() {
             self.set_selected(-1);
         }
-        self.loom_changed();
+        self.loom_changed(game_data);
         self.take_sound("ui.loom.take_result");
     }
 
@@ -277,14 +279,19 @@ impl ContainerView<'_> {
             let pos = self.menu.pos;
             let sound = crate::block::sound_id(sound);
             self.level
-                .play_block_sound(None, pos, sound, crate::level::SOUND_BLOCKS, 1.0, 1.0);
+                .play_block_sound(None, pos, sound, crate::output::SOUND_BLOCKS, 1.0, 1.0);
             self.menu.last_sound = time;
         }
     }
 
     /// `LoomMenu.quickMoveStack`.
+    #[allow(
+        clippy::comparison_chain,
+        reason = "Vanilla's quickMoveStack branches, in Vanilla's order"
+    )]
     pub(super) fn loom_quick_move(
         &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
         index: usize,
         ctx: ClickContext,
         drops: &mut Vec<Drop>,
@@ -295,38 +302,38 @@ impl ContainerView<'_> {
         }
         let mut stack = original.clone();
         let moved = if index == 3 {
-            super::move_to(self, &mut stack, 4, 40, true)
+            super::move_to(game_data, self, &mut stack, 4, 40, true)
         } else if index > 3 {
             if is_banner_item(&stack) {
-                super::move_to(self, &mut stack, 0, 1, false)
-            } else if is_dye_item(&stack) {
-                super::move_to(self, &mut stack, 1, 2, false)
-            } else if is_pattern_item(&stack) {
-                super::move_to(self, &mut stack, 2, 3, false)
+                super::move_to(game_data, self, &mut stack, 0, 1, false)
+            } else if is_dye_item(game_data, &stack) {
+                super::move_to(game_data, self, &mut stack, 1, 2, false)
+            } else if is_pattern_item(game_data, &stack) {
+                super::move_to(game_data, self, &mut stack, 2, 3, false)
             } else if index < 31 {
-                super::move_to(self, &mut stack, 31, 40, false)
+                super::move_to(game_data, self, &mut stack, 31, 40, false)
             } else {
-                super::move_to(self, &mut stack, 4, 31, false)
+                super::move_to(game_data, self, &mut stack, 4, 31, false)
             }
         } else {
-            super::move_to(self, &mut stack, 4, 40, false)
+            super::move_to(game_data, self, &mut stack, 4, 40, false)
         };
         if !moved {
             return ItemStack::EMPTY;
         }
-        super::finish_quick_move(self, index, stack, &original, ctx, drops)
+        super::finish_quick_move(game_data, self, index, stack, &original, ctx, drops)
     }
 
     // --- Cartography table ---------------------------------------------------------------
 
     /// `CartographyTableMenu.slotsChanged` with `PREPARE_RESULT`.
-    pub(super) fn cartography_changed(&mut self) {
-        self.cartography_update();
+    pub(super) fn cartography_changed(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
+        self.cartography_update(game_data);
         self.prepare_result();
     }
 
     /// `CartographyTableMenu.slotsChanged`.
-    fn cartography_update(&mut self) {
+    fn cartography_update(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
         let map = self.station_local(0);
         let additional = self.station_local(1);
         let result = self.station_local(2);
@@ -342,7 +349,7 @@ impl ContainerView<'_> {
             return;
         };
         let extra = item::item_id(&additional);
-        let extendable = in_tag(&map, "minecraft:extendable_maps");
+        let extendable = in_tag(game_data, &map, soulshale_data::tags::item::EXTENDABLE_MAPS);
         let new = if extra == items::PAPER && extendable && !info.locked && info.scale < 4 {
             let mut r = map.with_count(1);
             crate::map::set_post_processing(&mut r, crate::map::PostProcessing::Scale);
@@ -363,20 +370,29 @@ impl ContainerView<'_> {
     }
 
     /// The cartography result slot's `onTake`: the inputs shrink, the map is post-processed.
-    pub(super) fn cartography_take(&mut self, taken: &mut ItemStack) {
+    pub(super) fn cartography_take(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        taken: &mut ItemStack,
+    ) {
         for i in 0..2 {
             let mut s = self.station_local(i);
             s.shrink(1);
             self.station_set_local(i, s);
         }
-        self.cartography_changed();
+        self.cartography_changed(game_data);
         crate::map::on_crafted(self.level, taken);
         self.take_sound("ui.cartography_table.take_result");
     }
 
     /// `CartographyTableMenu.quickMoveStack`.
+    #[allow(
+        clippy::comparison_chain,
+        reason = "Vanilla's quickMoveStack branches, in Vanilla's order"
+    )]
     pub(super) fn cartography_quick_move(
         &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
         index: usize,
         ctx: ClickContext,
         drops: &mut Vec<Drop>,
@@ -388,27 +404,27 @@ impl ContainerView<'_> {
         let mut stack = original.clone();
         let moved = if index == 2 {
             crate::map::on_crafted(self.level, &mut stack);
-            super::move_to(self, &mut stack, 3, 39, true)
+            super::move_to(game_data, self, &mut stack, 3, 39, true)
         } else if index > 2 {
             let id = item::item_id(&stack);
             if stack.component(components::MAP_ID).is_some() {
-                super::move_to(self, &mut stack, 0, 1, false)
+                super::move_to(game_data, self, &mut stack, 0, 1, false)
             } else if id != items::PAPER && id != items::MAP && id != items::GLASS_PANE {
                 if index < 30 {
-                    super::move_to(self, &mut stack, 30, 39, false)
+                    super::move_to(game_data, self, &mut stack, 30, 39, false)
                 } else {
-                    super::move_to(self, &mut stack, 3, 30, false)
+                    super::move_to(game_data, self, &mut stack, 3, 30, false)
                 }
             } else {
-                super::move_to(self, &mut stack, 1, 2, false)
+                super::move_to(game_data, self, &mut stack, 1, 2, false)
             }
         } else {
-            super::move_to(self, &mut stack, 3, 39, false)
+            super::move_to(game_data, self, &mut stack, 3, 39, false)
         };
         if !moved {
             return ItemStack::EMPTY;
         }
-        super::finish_quick_move(self, index, stack, &original, ctx, drops)
+        super::finish_quick_move(game_data, self, index, stack, &original, ctx, drops)
     }
 
     // --- Crafter ---------------------------------------------------------------------------
@@ -420,39 +436,53 @@ impl ContainerView<'_> {
                 Some(BlockEntity::Crafter(c)) => c.is_disabled(i),
                 _ => false,
             },
+            Storage::Local => self.menu.data.get(i) == Some(&1),
             _ => false,
         }
     }
 
     /// `CrafterMenu.refreshRecipeResult` when the grid changed.
-    pub(super) fn crafter_changed(&mut self) {
-        let Storage::Block(pos) = self.menu.storage else {
-            return;
+    pub(super) fn crafter_changed(&mut self, data: Option<&soulshale_gamedata::GameData>) {
+        let items = match self.menu.storage {
+            Storage::Block(pos) => match self.level.block_entity(pos) {
+                Some(BlockEntity::Crafter(c)) => &c.items[..],
+                _ => return,
+            },
+            Storage::Local if self.menu.local.len() == 9 => &self.menu.local[..],
+            _ => return,
         };
-        let Some(BlockEntity::Crafter(c)) = self.level.block_entity(pos) else {
-            return;
-        };
-        if self.menu.crafter_grid.as_slice() == &c.items[..] {
+        if self.menu.crafter_grid.as_slice() == items {
             return;
         }
-        self.menu.crafter_grid = c.items.to_vec();
-        let input = c.craft_input();
-        let result = game_data()
+        self.menu.crafter_grid = items.to_vec();
+        let input = crate::recipe::CraftingInput::of(3, 3, items);
+        let result = data
             .and_then(|d| {
                 d.recipes
                     .crafting_for_in(&input, &|m| {
                         crate::map::info(self.level, m).map(|i| i.scale)
                     })
-                    .map(|r| d.recipes.assemble(r, &input))
+                    .map(|r| d.recipes.assemble(data, r, &input))
             })
             .unwrap_or_default();
-        if let Some(slot) = self.menu.local.first_mut() {
+        if self.menu.plugin {
+            self.menu.preview = result;
+        } else if let Some(slot) = self.menu.local.first_mut() {
             *slot = result;
         }
     }
 
     /// `handleContainerSlotStateChanged`: a crafter slot is enabled or disabled.
     pub fn crafter_slot_state(&mut self, slot: i32, enabled: bool) {
+        if self.menu.kind == MenuKind::Crafter
+            && self.menu.storage == Storage::Local
+            && let Ok(i) = usize::try_from(slot)
+            && self.menu.local.get(i).is_some_and(ItemStack::is_empty)
+            && let Some(value) = self.menu.data.get_mut(i)
+        {
+            *value = i32::from(!enabled);
+            return;
+        }
         let (MenuKind::Crafter, Storage::Block(pos)) = (self.menu.kind, self.menu.storage) else {
             return;
         };
@@ -473,6 +503,48 @@ impl ContainerView<'_> {
 
     /// `LecternMenu.clickMenuButton`.
     pub(super) fn lectern_button(&mut self, id: i32, drops: &mut Vec<Drop>) -> bool {
+        if self.menu.storage == Storage::Local {
+            let Some(shared) = self.menu.shared.clone() else {
+                return false;
+            };
+            let Some(page) = self.menu.data.first_mut() else {
+                return false;
+            };
+            let mut items = shared.lock();
+            if items.version != self.menu.shared_version {
+                return false;
+            }
+            let Some(book) = items.items.first_mut().filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            match id {
+                1 | 2 | 100.. => {
+                    let next = match id {
+                        1 => page.saturating_sub(1),
+                        2 => page.saturating_add(1),
+                        _ => id - 100,
+                    };
+                    *page = next.clamp(0, (crate::block::lectern::page_count(book) - 1).max(0));
+                }
+                3 if self.menu.may_build => {
+                    let mut taken = std::mem::take(book);
+                    if let Some(owners) = &mut items.contributions {
+                        owners[0].clear();
+                    }
+                    items.version += 1;
+                    drop(items);
+                    super::container::plugin::pull(self.menu);
+                    if !self.inv.add(None, &mut taken, false) || !taken.is_empty() {
+                        drops.push(Drop {
+                            stack: taken,
+                            thrown: false,
+                        });
+                    }
+                }
+                _ => return false,
+            }
+            return true;
+        }
         let Storage::Block(pos) = self.menu.storage else {
             return false;
         };
@@ -490,7 +562,7 @@ impl ContainerView<'_> {
                 let new = if id == 1 { p - 1 } else { p + 1 };
                 // Paper's `PlayerLecternPageChangeEvent`: plugins may cancel the turn or
                 // change the new page.
-                let Some((new, _)) = self.lectern_event(event::LECTERN_PAGE, pos, p, new) else {
+                let Some((new, _)) = self.lectern_event(EventKind::LecternPage, pos, p, new) else {
                     return false;
                 };
                 crate::block::lectern::set_page(self.level, pos, new);
@@ -502,7 +574,10 @@ impl ContainerView<'_> {
                 }
                 // Bukkit's `PlayerTakeLecternBookEvent`: a cancelled book stays.
                 let p = page(self);
-                if self.lectern_event(event::LECTERN_TAKE, pos, p, p).is_none() {
+                if self
+                    .lectern_event(EventKind::LecternTake, pos, p, p)
+                    .is_none()
+                {
                     return false;
                 }
                 let mut book = crate::block::lectern::remove_book(self.level, pos);
@@ -523,7 +598,7 @@ impl ContainerView<'_> {
     /// to `new_page`: what [`inventory_events::lectern`] gives, `Some` when no plugin listens.
     fn lectern_event(
         &self,
-        kind: u32,
+        kind: crate::hooks::EventKind,
         pos: BlockPos,
         page: i32,
         new_page: i32,

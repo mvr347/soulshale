@@ -8,7 +8,7 @@ use soulshale_command::reader::StringReader;
 use soulshale_config::GameMode;
 use soulshale_game::level::Level;
 use soulshale_game::player::AdminRequest;
-use soulshale_game::survival::rules::{RULES, Rule, RuleType};
+use soulshale_game::survival::{RULES, Rule, RuleType};
 use soulshale_nbt::Tag;
 use soulshale_protocol::packets::play::clientbound::{GameRuleValues, SystemChat, TagQuery};
 use soulshale_protocol::packets::play::serverbound::GameRuleEntry;
@@ -27,6 +27,7 @@ const GAMEMASTER: u8 = 2;
 pub(crate) fn handle(
     level: &mut Level,
     global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
     id: EntityId,
     world: WorldId,
     request: AdminRequest,
@@ -41,31 +42,29 @@ pub(crate) fn handle(
     let name = player.profile.name.clone();
     let game_mode = player.game_mode;
     let sink = std::sync::Arc::clone(&player.connection.sink);
-    let gamemaster = permission_level(global, uuid) >= GAMEMASTER;
+    let parts = global.parts();
+    let gamemaster = permission_level(&parts, uuid) >= GAMEMASTER;
     match request {
         AdminRequest::ChangeDifficulty(raw) => {
             // `Difficulty.STREAM_CODEC`: out-of-range ids wrap.
-            let difficulty =
-                soulshale_game::survival::rules::Difficulty::from_id(raw.rem_euclid(4));
+            let difficulty = soulshale_game::survival::Difficulty::from_id(raw.rem_euclid(4));
             if !gamemaster {
                 log::warn!(
                     "Player {name} tried to change difficulty to {} without required permissions",
                     difficulty_display(difficulty)
                 );
-            } else if !global.level.difficulty_locked() {
+            } else if !global.world.level.difficulty_locked() {
                 // `MinecraftServer.setDifficulty(difficulty, false)`.
-                global.level.set_difficulty(difficulty);
-                global
-                    .players
-                    .broadcast(&crate::survival::change_difficulty(&global.level), None);
+                global.world.level.set_difficulty(difficulty);
+                let packet = crate::survival::change_difficulty(&global.world.level);
+                global.roster.players.broadcast(&packet, None);
             }
         }
         AdminRequest::LockDifficulty(locked) => {
             if gamemaster {
-                global.level.set_difficulty_locked(locked);
-                global
-                    .players
-                    .broadcast(&crate::survival::change_difficulty(&global.level), None);
+                global.world.level.set_difficulty_locked(locked);
+                let packet = crate::survival::change_difficulty(&global.world.level);
+                global.roster.players.broadcast(&packet, None);
             }
         }
         AdminRequest::ChangeGameMode(raw) => {
@@ -80,12 +79,12 @@ pub(crate) fn handle(
             }
             // `GameModeCommand.setGameMode(player, mode)` with the player's own source.
             let (Some(source), Some(target)) = (
-                player_source(&level.entities, global, id, world),
+                player_source(&level.entities, &parts, &**frame, id, world),
                 select::local(&level.entities, world, id),
             ) else {
                 return;
             };
-            super::exec::game_mode(&source, level, global, vec![target], mode);
+            super::exec::game_mode(&source, level, &parts, &**frame, vec![target], mode);
         }
         AdminRequest::SetGameRules(entries) => {
             if !gamemaster {
@@ -107,8 +106,8 @@ pub(crate) fn handle(
                 let Some(value) = deserialize(rule, &value) else {
                     continue;
                 };
-                global.level.rules_mut().set(rule, value);
-                super::survival::on_game_rule_changed(global, rule, value);
+                global.world.level.rules_mut().set(rule, value);
+                super::survival::on_game_rule_changed(&parts, &**frame, rule, value);
                 broadcast_to_operators(global, rule, value);
             }
         }
@@ -119,7 +118,7 @@ pub(crate) fn handle(
                 );
                 return;
             }
-            let rules = global.level.rules().clone();
+            let rules = global.world.level.rules().clone();
             let values = RULES
                 .iter()
                 .enumerate()
@@ -160,7 +159,7 @@ pub(crate) fn handle(
             let Some(nbt) = level
                 .entities
                 .by_network_id(entity_id)
-                .and_then(|e| super::data::entity_nbt(&level.entities, e))
+                .and_then(|e| super::data::entity_nbt(level.game_data(), &level.entities, e))
             else {
                 return;
             };
@@ -171,6 +170,7 @@ pub(crate) fn handle(
         }
         AdminRequest::DebugSubscriptions(mask) => {
             global
+                .roster
                 .players
                 .set_debug_subscriptions(crate::player_list::Uuid(uuid), mask);
         }
@@ -178,36 +178,66 @@ pub(crate) fn handle(
         AdminRequest::PluginMessage { channel, data } => {
             plugin_message(global, uuid, &channel, &data);
         }
+        AdminRequest::CookieResponse { key, value } => cookie_response(frame, uuid, key, value),
         AdminRequest::TeleportToEntity(to) => {
             if game_mode != GameMode::Spectator {
                 return;
             }
             // `teleportTo(..., resetCamera = true)`.
-            crate::spectator::set_camera(&mut level.entities, id, None, true);
-            teleport_to_entity(level, global, id, world, to);
+            soulshale_game::player::set_camera(&mut level.entities, id, None, true);
+            teleport_to_entity(level, global, frame, id, world, to);
         }
     }
 }
 
-/// A plugin message of the player `uuid`: the voice chat's, the proxy's vanish channel, else for the
-/// plugins.
-fn plugin_message(global: &Global, uuid: u128, channel: &str, data: &[u8]) {
-    if crate::voice::plugin_message(global, uuid, channel, data) {
+/// The answer of the player `uuid`'s client to a cookie request, for the plugin that asked on
+/// the global owner; an answer nobody asked for kicks (`handleCookieResponse`).
+fn cookie_response(
+    frame: &std::sync::Arc<crate::frame::Frame>,
+    uuid: u128,
+    key: String,
+    value: Option<Vec<u8>>,
+) {
+    let Some(handle) = frame.handle.get() else {
         return;
-    }
-    if channel != soulshale_net::PROXY_VANISH_CHANNEL {
-        global.plugins.plugin_message(uuid, channel, data);
-    } else if let ([state], Some(handle)) = (data, global.handle.get()) {
-        let vanished = *state != 0;
-        handle.run_global(move |server| {
-            crate::operator::vanish::from_proxy(server.global(), uuid, vanished);
-        });
-    }
+    };
+    handle.run_global(move |server| {
+        let global = server.global();
+        if global
+            .plugin
+            .plugins
+            .cookie_response(uuid, &key, value.as_deref())
+        {
+            return;
+        }
+        if let Some((sink, _)) = global
+            .roster
+            .players
+            .connection(crate::player_list::Uuid(uuid))
+        {
+            sink.kick(Component::translatable(
+                "multiplayer.disconnect.unexpected_query_response",
+                vec![],
+            ));
+        }
+    });
+}
+
+/// A plugin message of the player `uuid`, for the plugins.
+fn plugin_message(global: &Global, uuid: u128, channel: &str, data: &[u8]) {
+    global.plugin.plugins.plugin_message(uuid, channel, data);
 }
 
 /// `handleTeleportToEntityPacket`: a spectator moves to the entity with the UUID `to`, in
 /// whatever world it is (`teleportTo(level, x, y, z, {}, yRot, xRot, true)`).
-fn teleport_to_entity(level: &mut Level, global: &Global, id: EntityId, world: WorldId, to: u128) {
+fn teleport_to_entity(
+    level: &mut Level,
+    global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
+    id: EntityId,
+    world: WorldId,
+    to: u128,
+) {
     let Some(target) = select::local(&level.entities, world, id) else {
         return;
     };
@@ -218,7 +248,8 @@ fn teleport_to_entity(level: &mut Level, global: &Global, id: EntityId, world: W
         let (pos, rot) = place;
         let _ = super::exec::teleport_local(
             level,
-            global,
+            &global.parts(),
+            &**frame,
             &target,
             pos,
             0,
@@ -229,7 +260,7 @@ fn teleport_to_entity(level: &mut Level, global: &Global, id: EntityId, world: W
         return;
     }
     // UUIDs are unique: at most one other world has the entity.
-    for index in global.dimensions.worlds().map(|w| w.0) {
+    for index in global.world.dimensions.worlds().map(|w| w.0) {
         let other = WorldId(index);
         if other == world {
             continue;
@@ -237,7 +268,7 @@ fn teleport_to_entity(level: &mut Level, global: &Global, id: EntityId, world: W
         let (Some(global_arc), target) = (global.arc(), target.clone()) else {
             return;
         };
-        global.run_in_world(other, move |w| {
+        frame.run_in_world(other, move |w| {
             let Some((pos, rot)) = select::find_uuid(w.entities(), to)
                 .and_then(|e| w.entities().store.get(e))
                 .map(|e| (e.pos(), e.rot()))
@@ -245,7 +276,8 @@ fn teleport_to_entity(level: &mut Level, global: &Global, id: EntityId, world: W
                 return;
             };
             super::exec::move_to_world(
-                &global_arc,
+                &global_arc.parts(),
+                &*std::sync::Arc::clone(w.frame()),
                 &target,
                 other,
                 pos,
@@ -282,8 +314,8 @@ fn broadcast_to_operators(global: &Global, rule: Rule, value: i32) {
             Arg::String(rule.serialize(value)),
         ],
     );
-    for entry in global.players.snapshot() {
-        if global.access.op_level(entry.uuid.0).is_none() {
+    for entry in global.roster.players.snapshot() {
+        if global.roster.access.op_level(entry.uuid.0).is_none() {
             continue;
         }
         let accepts = entry
@@ -301,8 +333,8 @@ fn broadcast_to_operators(global: &Global, rule: Rule, value: i32) {
 }
 
 /// `Difficulty.getDisplayName` in English, for the log.
-fn difficulty_display(d: soulshale_game::survival::rules::Difficulty) -> &'static str {
-    use soulshale_game::survival::rules::Difficulty;
+fn difficulty_display(d: soulshale_game::survival::Difficulty) -> &'static str {
+    use soulshale_game::survival::Difficulty;
     match d {
         Difficulty::Peaceful => "Peaceful",
         Difficulty::Easy => "Easy",
@@ -323,7 +355,7 @@ fn short_mode_name(mode: GameMode) -> &'static str {
 
 /// A dialog's custom action to the plugins, its payload as SNBT.
 fn custom_click(global: &Global, uuid: u128, id: &str, payload: &[u8]) {
-    if !global.plugins.wants_custom_click() {
+    if !global.plugin.plugins.wants_custom_click() {
         return;
     }
     let payload =
@@ -332,5 +364,8 @@ fn custom_click(global: &Global, uuid: u128, id: &str, payload: &[u8]) {
             .flatten()
             .map(|tag| soulshale_nbt::snbt::to_string(&tag))
             .unwrap_or_default();
-    global.plugins.player_custom_click(uuid, id, &payload);
+    global
+        .plugin
+        .plugins
+        .player_custom_click(uuid, id, &payload);
 }

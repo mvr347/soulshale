@@ -21,7 +21,7 @@ pub(super) fn publish(root: &Path, source: &str) -> Result<()> {
     let run = if local.is_file() {
         crate::read_json(local)?
     } else {
-        let host = loadtest::bench_host();
+        let host = loadtest::bench_host()?;
         let stamp = if source == "latest" {
             let out = loadtest::command_output(
                 Command::new("ssh").args([&host, &format!("ls -1 {REMOTE_RESULTS}")]),
@@ -78,7 +78,7 @@ fn remote_run(host: &str, stamp: &str) -> Result<Value> {
         if !per_server.is_empty() {
             scenarios.insert(
                 scenario.name.to_owned(),
-                scenario_entry(scenario, stamp, &Value::Null, per_server),
+                scenario_entry(scenario, stamp, &Value::Null, &per_server),
             );
         }
     }
@@ -91,6 +91,7 @@ fn remote_run(host: &str, stamp: &str) -> Result<Value> {
         root,
         bin_dir: root.to_path_buf(),
         versions,
+        jars: BTreeMap::new(),
         hardware: Value::Null,
         limits: Value::Null,
         profile: loadtest::LIMITS.to_owned(),
@@ -111,7 +112,7 @@ pub(super) fn scenario_entry(
     scenario: &Scenario,
     stamp: &str,
     commit: &Value,
-    results: Map<String, Value>,
+    results: &Map<String, Value>,
 ) -> Value {
     json!({
         "title": scenario.title,
@@ -128,16 +129,23 @@ pub(super) fn scenario_entry(
 }
 
 /// A number besides the headline that the history keeps and the regression check compares.
-struct Metric {
-    key: &'static str,
-    label: &'static str,
-    unit: &'static str,
-    better: Better,
+pub(super) struct Metric {
+    pub(super) key: &'static str,
+    pub(super) label: &'static str,
+    pub(super) unit: &'static str,
+    pub(super) better: Better,
     get: fn(&Value) -> Value,
 }
 
+impl Metric {
+    /// The metric's value in a scenario result.
+    pub(super) fn value(&self, r: &Value) -> Value {
+        (self.get)(r)
+    }
+}
+
 /// The extra metrics of a scenario (the headline is always compared too).
-fn metrics_of(name: &str) -> Vec<Metric> {
+pub(super) fn metrics_of(name: &str) -> Vec<Metric> {
     let m = |key, label, unit, better, get| Metric {
         key,
         label,
@@ -173,6 +181,36 @@ fn metrics_of(name: &str) -> Vec<Metric> {
                 r["peak_rss_mib"].clone()
             }),
         ],
+        "chunks" => vec![
+            m(
+                "pregen_chunks_per_s_1",
+                "chunks generated per second, 1 worker",
+                "chunks/s",
+                Better::Higher,
+                |r| r["pregen_chunks_per_s_1"].clone(),
+            ),
+            m(
+                "flight_load_chunks_per_s",
+                "chunks loaded per second in fast flight",
+                "chunks/s",
+                Better::Higher,
+                |r| r["flight_load_chunks_per_s"].clone(),
+            ),
+            m(
+                "teleport_first_chunk_ms",
+                "first chunk after a teleport",
+                "ms",
+                Better::Lower,
+                |r| r["teleport_first_chunk_ms"].clone(),
+            ),
+            m(
+                "teleport_full_view_ms",
+                "whole view after a teleport",
+                "ms",
+                Better::Lower,
+                |r| r["teleport_full_view_ms"].clone(),
+            ),
+        ],
         "save" => vec![m(
             "flight_mspt_p95",
             "MSPT p95 while flying",
@@ -201,7 +239,7 @@ fn metrics_of(name: &str) -> Vec<Metric> {
             }),
         ],
         "redstone" | "mobs" | "farm" | "monsters" | "villagers" | "mobs-far" | "items"
-        | "hoppers" | "tnt" | "fluids" | "light" => vec![
+        | "hoppers" | "smelters" | "tnt" | "fluids" | "light" => vec![
             m("mspt_p95", "MSPT p95", "ms", Better::Lower, |r| {
                 r["mspt"]["p95"].clone()
             }),
@@ -215,10 +253,13 @@ fn metrics_of(name: &str) -> Vec<Metric> {
                 "MSPT p95 at the last step",
                 "ms",
                 Better::Lower,
+                // A last step that measured the load bots ([`loadtest::step_invalid`]) has
+                // no server MSPT to compare.
                 |r| {
                     r["steps"]
                         .as_array()
                         .and_then(|s| s.last())
+                        .filter(|s| loadtest::step_invalid(s, None).is_none())
                         .map_or(Value::Null, |s| s["mspt"]["p95"].clone())
                 },
             ),
@@ -396,8 +437,19 @@ pub(super) fn comparison_base(past: &[f64]) -> Option<f64> {
     v.sort_by(f64::total_cmp);
     match v.len() {
         0 => None,
-        n if n % 2 == 0 => Some((v[n / 2 - 1] + v[n / 2]) / 2.0),
+        n if n % 2 == 0 => Some(v[n / 2 - 1].midpoint(v[n / 2])),
         n => Some(v[n / 2]),
+    }
+}
+
+/// The smallest change of a value in `unit` that counts as more than noise.
+pub(super) fn noise_floor(unit: &str) -> f64 {
+    match unit {
+        "ms" => 0.5,
+        "s" => 0.3,
+        "MiB" => 16.0,
+        "%" => 2.0,
+        _ => 0.0,
     }
 }
 
@@ -470,13 +522,7 @@ pub(super) fn changes(latest: &Value, history: &[Value]) -> Vec<Change> {
                 if prev == 0.0 {
                     continue;
                 }
-                let floor = match unit {
-                    "ms" => 0.5,
-                    "s" => 0.3,
-                    "MiB" => 16.0,
-                    "%" => 2.0,
-                    _ => 0.0,
-                };
+                let floor = noise_floor(unit);
                 let mut threshold = 0.10;
                 if past.len() >= 3 {
                     let med = median(past.clone()).unwrap_or(prev);

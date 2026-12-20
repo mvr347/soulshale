@@ -14,9 +14,7 @@ use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::{Goal, add_effect, rotlerp, st, st_mut};
-use crate::effect::MobEffect;
 use crate::item::ItemStack;
-use crate::level::Level;
 use crate::mob::animal::{Interaction, fill_held_unlimited};
 use crate::mob::common::CommonGoal;
 use crate::mob::fam::{Interact, SpawnContext};
@@ -24,6 +22,8 @@ use crate::mob::goals::{self, Goal as MobGoal, reduced};
 use crate::mob::kinds::Kind;
 use crate::mob::nav::Operation;
 use crate::mob::{MobData, Tick, combat, is_water, nav, randompos};
+use crate::state::Level;
+use soulshale_item::effect::MobEffect;
 
 /// `TropicalFish.DEFAULT_VARIANT`: kob, white on white.
 pub(crate) const DEFAULT_TROPICAL_VARIANT: i32 = 0;
@@ -187,11 +187,7 @@ pub fn school_leader(kind: Kind, group: crate::mob::fam::GroupData) -> Option<u3
 }
 
 /// `startFollowing(leader)` of a fish spawned with its school's leader.
-pub fn follow_from_spawn(
-    ents: &mut crate::entities::Entities,
-    follower: EntityId,
-    leader: EntityId,
-) {
+pub fn follow_from_spawn(ents: &mut crate::state::Entities, follower: EntityId, leader: EntityId) {
     if follower == leader || ents.mob(leader).is_none_or(|m| !is_schooling(m.kind)) {
         return;
     }
@@ -365,9 +361,10 @@ fn scary(t: &Tick<'_, '_>, id: EntityId) -> bool {
         return false;
     };
     m.is_alive()
-        && !crate::entity_tags::has(
+        && !crate::tags::entity_known(
+            t.level.game_data(),
             m.kind.type_id(),
-            crate::entity_tags::bit::NOT_SCARY_FOR_PUFFERFISH,
+            soulshale_data::tags::entity_type::NOT_SCARY_FOR_PUFFERFISH,
         )
         .unwrap_or(matches!(
             m.kind,
@@ -524,6 +521,8 @@ pub(super) fn start(t: &mut Tick<'_, '_>, g: &mut Goal) {
 
 pub(super) fn stop(t: &mut Tick<'_, '_>, g: &mut Goal) {
     match g {
+        // `RandomStrollGoal.stop`.
+        Goal::Swim { .. } => t.nav().stop(),
         Goal::FollowFlockLeader { .. } => stop_following(t),
         Goal::Puff => st_mut(t.mob()).inflate_counter = 0,
         _ => {}
@@ -623,12 +622,20 @@ pub(super) fn puffer_ai_step(t: &mut Tick<'_, '_>) {
         let source = combat::entity_source(t.ents, t.env.types.mob_attack, t.id, t.id);
         if combat::hurt(t.level, t.ents, t.env, t.cx, id, source, damage) {
             let me = t.id;
-            add_effect(t.ents, id, MobEffect::POISON, 60 * puff, 0, Some(me));
+            add_effect(
+                t.level.game_data(),
+                t.ents,
+                id,
+                MobEffect::POISON,
+                60 * puff,
+                0,
+                Some(me),
+            );
             if !is_player {
                 crate::mob::kinds::play_sound(t, "minecraft:entity.puffer_fish.sting", 1.0, 1.0);
             } else if !t.mob_ref().silent {
                 // `ClientboundGameEventPacket.PUFFER_FISH_STING` to the stung player.
-                t.env.out.push(crate::survival::Effect::To {
+                t.env.out.push(crate::output::Effect::To {
                     player: id,
                     packet: soulshale_protocol::SharedPacket::of(
                         &soulshale_protocol::packets::play::clientbound::GameEvent {
@@ -714,7 +721,7 @@ pub(super) fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
     // `pickupEntity.playSound(getPickupSound(), 1.0F, 1.0F)`: no voice pitch, no draws.
     let source = m.sound_source();
     if let Some(pos) = ix.ents.store.get(ix.target).map(|e| e.pos()) {
-        crate::survival::play_sound(
+        crate::output::play_sound(
             ix.env.out,
             None,
             pos,
@@ -722,7 +729,7 @@ pub(super) fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
             source,
             1.0,
             1.0,
-            crate::survival::sound_seed(),
+            crate::output::sound_seed(&ix.level.seeds),
         );
     }
     crate::mob::animal::filled_bucket(ix.ents, ix.player, &bucket);
@@ -758,7 +765,7 @@ pub(super) fn save(m: &MobData, out: &mut Compound) {
 pub(super) fn load(m: &mut MobData, tag: &Compound) {
     let kind = m.kind;
     let s = st_mut(m);
-    s.from_bucket = super::boolean(tag, "FromBucket", false);
+    s.from_bucket = tag.get_bool_or("FromBucket", false);
     match kind {
         Kind::Salmon => {
             s.variant = match tag.get("type").and_then(Tag::as_str) {
@@ -786,7 +793,7 @@ mod school_tests {
 
     use super::*;
     use crate::mob::fam::{GroupData, SpawnReason};
-    use crate::survival::rules::Difficulty;
+    use crate::rules::Difficulty;
 
     /// `AbstractSchoolingFish.finalizeSpawn`: the first cod of a spawn group leads it, the
     /// later ones follow it once added (`startFollowing`); fish of other kinds never do.
@@ -810,7 +817,7 @@ mod school_tests {
         finalize_spawn(&mut second, &mut ctx);
         assert_eq!(school_leader(Kind::Cod, before), Some(0));
         assert_eq!(school_leader(Kind::Pufferfish, before), None);
-        let mut ents = crate::entities::Entities::default();
+        let mut ents = crate::state::Entities::default();
         let at = Vec3::new(0.0, 60.0, 0.0);
         let lead = ents.spawn_mob(
             NewEntity::new(Kind::Cod.type_id(), NetworkId(1), 0, at),

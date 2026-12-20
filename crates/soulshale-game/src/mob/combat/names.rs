@@ -1,16 +1,18 @@
 //! Names of mobs and damage sources for death messages and events: custom names, type name
 //! keys and the attacker of a damage source.
 
+use crate::actions::{DecorationActions, Game};
+
 use soulshale_protocol::text::{Component, HoverEvent};
 use soulshale_world::entity::EntityId;
 
-use crate::entities::Entities;
+use crate::state::Entities;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 use crate::survival::combat::{AttackerName, SourceNames};
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
 
 /// `getDisplayName` of a mob without team: its custom name, else its type's name.
-pub(crate) fn mob_name(m: &crate::mob::MobData) -> Component {
+pub(crate) fn mob_name(m: &crate::state::MobData) -> Component {
     if let Some(name) = m.custom_name.as_deref().and_then(nbt_name) {
         return name;
     }
@@ -18,7 +20,7 @@ pub(crate) fn mob_name(m: &crate::mob::MobData) -> Component {
 }
 
 /// The translation key of `getTypeName`: a villager's profession, else the type's.
-pub fn type_name_key(m: &crate::mob::MobData) -> String {
+pub fn type_name_key(m: &crate::state::MobData) -> String {
     crate::mob::fam::village::villager::type_name_key(m)
         .unwrap_or_else(|| m.kind.translation_key().to_owned())
 }
@@ -34,7 +36,7 @@ pub fn own_type_name_key(ents: &Entities, id: EntityId) -> Option<String> {
 pub fn custom_name_of(ents: &Entities, id: EntityId) -> Option<Component> {
     ents.mob(id)
         .and_then(|m| m.custom_name.as_deref())
-        .or_else(|| crate::decoration::custom_name(ents, id))
+        .or_else(|| Game::custom_name(ents, id))
         .or_else(|| ents.boat(id).and_then(|b| b.custom_name.as_deref()))
         .or_else(|| ents.minecart(id).and_then(|m| m.custom_name.as_deref()))
         .and_then(nbt_name)
@@ -64,7 +66,7 @@ pub fn attacker_name(ents: &Entities, env: &Env<'_>, id: EntityId) -> Option<Att
     let custom = ents
         .mob(id)
         .and_then(|m| m.custom_name.as_deref())
-        .or_else(|| crate::decoration::custom_name(ents, id))
+        .or_else(|| Game::custom_name(ents, id))
         .and_then(nbt_name);
     // `getName`: the custom name, else the type's name.
     let name = custom.unwrap_or_else(|| {
@@ -87,43 +89,13 @@ pub fn attacker_name(ents: &Entities, env: &Env<'_>, id: EntityId) -> Option<Att
     })
 }
 
-/// `ItemStack.getDisplayName` of a stack with a custom name: the italic name in brackets in
-/// the rarity colour, showing the item on hover.
+/// `ItemStack.getDisplayName` of a stack with a custom name (death messages name only those).
 pub(crate) fn custom_named_item(stack: &crate::item::ItemStack) -> Option<Component> {
-    use soulshale_data::item::Rarity;
-    use soulshale_protocol::codec::DecodeLimited as _;
-    use soulshale_protocol::text::{Color, NamedColor};
-    if stack.is_empty() {
-        return None;
-    }
-    let bytes = stack.component(soulshale_protocol::components::ids::CUSTOM_NAME)?;
-    let name = Component::decode_limited(
-        &mut soulshale_protocol::codec::Reader::new(bytes),
-        bytes.len(),
-    )
-    .ok()?;
-    let enchanted = !crate::item::enchantments(stack).is_empty();
-    let color = match (crate::item::item_id(stack).info().rarity, enchanted) {
-        (Rarity::Common, false) => NamedColor::White,
-        (Rarity::Uncommon, false) => NamedColor::Yellow,
-        (Rarity::Common | Rarity::Uncommon | Rarity::Rare, true) | (Rarity::Rare, false) => {
-            NamedColor::Aqua
-        }
-        (Rarity::Epic, _) => NamedColor::LightPurple,
-    };
-    let name = Component::empty().append(name).italic(true);
-    Some(
-        Component::translatable("chat.square_brackets", vec![name])
-            .color(Color::Named(color))
-            .hover(HoverEvent::ShowItem {
-                id: soulshale_data::registry::ITEM
-                    .name(stack.item)
-                    .unwrap_or("minecraft:air")
-                    .to_owned(),
-                count: stack.count,
-                components: None,
-            }),
-    )
+    (!stack.is_empty()
+        && stack
+            .component(soulshale_protocol::components::ids::CUSTOM_NAME)
+            .is_some())
+    .then(|| soulshale_item::item_name::display_name(stack, None))
 }
 
 /// The names of a damage source's entities for the death message of a player.

@@ -7,9 +7,9 @@ impl Chunks {
     /// Whether a chunk is accessible as a full chunk (ticket level up to full).
     #[inline]
     pub(super) fn is_full_at(&self, pos: ChunkPos) -> bool {
-        self.holders.get(&pos).is_some_and(|h| {
-            h.level <= FULL_LEVEL && h.status() == Some(ChunkStatus::Full) && !h.unpromoted
-        })
+        self.holders
+            .get(&pos)
+            .is_some_and(|h| h.level <= FULL_LEVEL && !h.unpromoted)
     }
 
     /// A read of an accessible chunk on the world thread (`ServerChunkCache.getChunk`): it
@@ -68,7 +68,6 @@ impl Chunks {
                 continue;
             }
             if let Some(holder) = self.holders.get(&chunk)
-                && holder.is_full()
                 && holder.level <= FULL_LEVEL
             {
                 self.holders.stamp(holder);
@@ -95,7 +94,6 @@ impl Chunks {
                     continue;
                 }
                 if let Some(holder) = self.holders.get(&chunk)
-                    && holder.is_full()
                     && holder.level <= FULL_LEVEL
                 {
                     self.holders.stamp(holder);
@@ -108,6 +106,15 @@ impl Chunks {
     /// Whether a chunk is accessible as a full chunk, without touching a ticket.
     pub fn is_full(&self, pos: ChunkPos) -> bool {
         self.is_full_at(pos)
+    }
+
+    /// Whether this chunk or a dependency it needs to become full is currently
+    /// refused on load. A previous refusal of an unloaded holder does not count.
+    #[inline]
+    pub fn blocked_by_refusal(&self, pos: ChunkPos) -> bool {
+        self.system
+            .as_ref()
+            .is_some_and(|s| s.blocked_by_refusal(pos))
     }
 
     /// `ServerChunkCache.getChunkNow(x, z) != null`: whether the chunk is accessible. It
@@ -130,13 +137,12 @@ impl Chunks {
     pub fn load_now(&mut self, pos: ChunkPos) -> bool {
         if let Some(holder) = self.holders.get(&pos)
             && holder.level <= FULL_LEVEL
-            && holder.status() == Some(ChunkStatus::Full)
         {
             self.holders.stamp(holder);
             self.note_read(pos);
             return false;
         }
-        let started = Instant::now();
+        let started = soulshale_platform::time::now();
         self.load_blocking(pos);
         let waited = started.elapsed();
         self.sync_loads.count += 1;
@@ -156,11 +162,36 @@ impl Chunks {
         self.sync_loads
     }
 
+    /// The light updates after block changes since the world started.
+    pub fn relights(&self) -> Relights {
+        self.system
+            .as_ref()
+            .map_or_else(Relights::default, |s| s.relights())
+    }
+
+    /// The chunk work done for nothing since the world started.
+    pub fn waste(&self) -> ChunkWaste {
+        let mut waste = self.waste;
+        if let Some(system) = self.system.as_ref() {
+            waste.add(system.waste());
+        }
+        waste
+    }
+
     /// Whether this world is prepared on its own thread while the others tick (a world created
     /// at runtime searching its spawn): its waits for loads no longer tell the executor that a
     /// tick waits, so on scarce CPUs its jobs keep running between ticks only.
     pub fn set_off_tick(&mut self, off_tick: bool) {
         self.off_tick = off_tick;
+    }
+
+    /// Whether synchronous loads from now on count as in the coming or current tick before its
+    /// entity manager ran ([`VisibilityChange::in_tick`]): set at the end of the world tick
+    /// ([`Chunks::end_tick`]; the server's tasks between ticks belong to the next tick, whose
+    /// end the entity deserialization waits for), cleared when the entity manager ran. Loads
+    /// after the entity manager in the same tick are added by the next tick's.
+    pub fn set_sync_loads_in_tick(&mut self, in_tick: bool) {
+        self.sync_loads_in_tick = in_tick;
     }
 
     #[cold]
@@ -169,10 +200,10 @@ impl Chunks {
         if self.unknown.contains_key(&pos) {
             self.mark_read(pos);
         } else {
-            let id = self.insert_ticket(pos, FULL_LEVEL);
+            let id = self.insert_ticket(pos, FULL_LEVEL, TicketShape::Square);
             self.unknown.insert(pos, (id, AtomicBool::new(true)));
         }
-        if !self.run_blocking(|c| c.is_full_at(pos)) {
+        if !self.run_blocking(true, |c, _| c.is_full_at(pos)) {
             log::error!(
                 "Couldn't load chunk {}, {} in {} synchronously",
                 pos.x,
@@ -183,38 +214,74 @@ impl Chunks {
     }
 
     /// Runs the chunk runtime on this thread until `done` (false if nothing can make progress
-    /// any more), then applies the visibility changes.
+    /// any more), then applies the visibility changes. `get_chunk`: Vanilla's synchronous
+    /// `getChunk` on the server thread, whose changes count as in the tick while
+    /// [`Chunks::set_sync_loads_in_tick`] says so ([`VisibilityChange::in_tick`]).
     #[cold]
-    pub(super) fn run_blocking(&mut self, done: impl Fn(&Self) -> bool) -> bool {
-        // What waits for the next tick is wanted now.
-        for (at, chunk, entities) in std::mem::take(&mut self.loaded_between_ticks) {
-            self.apply_loaded(at, Ok(Some(chunk)), entities);
-        }
-        for at in std::mem::take(&mut self.due_next_tick) {
-            self.enqueue(at);
-        }
+    pub(super) fn run_blocking(
+        &mut self,
+        get_chunk: bool,
+        done: impl Fn(&Self, &system::ChunkSystem) -> bool,
+    ) -> bool {
         let tell = !self.off_tick;
-        if tell {
-            self.slots.executor.blocked(true);
-        }
-        let done = loop {
-            let mut progress = self.drain_done();
-            self.apply_level_changes();
-            if done(self) {
-                break true;
+        let done = self
+            .with_system(|system, world| {
+                // What waits for the next tick is wanted now.
+                system.release_waiting(world);
+                if tell {
+                    world.slots.executor.blocked(true);
+                }
+                let done = world.block_on(system, tell, done);
+                if tell {
+                    world.slots.executor.blocked(false);
+                }
+                done
+            })
+            .unwrap_or(false);
+        self.check_visibility(get_chunk && self.sync_loads_in_tick && !self.off_tick);
+        done
+    }
+
+    /// The loop of [`Chunks::run_blocking`].
+    fn block_on(
+        &mut self,
+        system: &mut system::ChunkSystem,
+        tell: bool,
+        done: impl Fn(&Self, &system::ChunkSystem) -> bool,
+    ) -> bool {
+        let mut last_progress = soulshale_platform::time::now();
+        loop {
+            let mut progress = self.drain_done(system);
+            self.apply_level_changes(system);
+            if done(self, system) {
+                return true;
             }
-            progress |= self.dispatch();
+            progress |= system.dispatch(self);
             // A blocked check may add a generation ticket: its level changes come first.
             if progress || !self.level_changes.is_empty() {
+                last_progress = soulshale_platform::time::now();
                 continue;
             }
-            if self.in_flight == 0 && self.check.is_empty() && self.relighting.is_empty() {
-                break false;
+            if !system.may_progress() {
+                return false;
             }
             // The tick waits anyway: it runs a queued job itself rather than waiting for a
             // worker (lower priority, maybe without a core on a busy machine).
             if tell && self.slots.executor.help() {
+                last_progress = soulshale_platform::time::now();
                 continue;
+            }
+            // A job that never reports back (lost, or held by a thread that waits for this
+            // one) must not hang the thread until the watchdog ends the server.
+            if last_progress.elapsed() > self.stall_limit {
+                log::error!(
+                    "A synchronous chunk load in {} made no progress for {} s ({} chunk jobs \
+                     in flight, none of them finished or queued to run here); it gives up",
+                    self.info.dimension,
+                    self.stall_limit.as_secs(),
+                    system.in_flight
+                );
+                return false;
             }
             match self
                 .done_rx
@@ -222,15 +289,13 @@ impl Chunks {
                 .unwrap_or_else(PoisonError::into_inner)
                 .recv_timeout(Duration::from_millis(1))
             {
-                Ok(job) => self.apply_done(job),
+                Ok(job) => {
+                    self.apply_done(job, system);
+                    last_progress = soulshale_platform::time::now();
+                }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break false,
+                Err(RecvTimeoutError::Disconnected) => return false,
             }
-        };
-        if tell {
-            self.slots.executor.blocked(false);
         }
-        self.check_visibility();
-        done
     }
 }

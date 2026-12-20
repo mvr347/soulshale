@@ -2,7 +2,9 @@
 //! and furnaces, relaxing on a sleeping owner, the ocelot's pounce attack, variants.
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
-use soulshale_base::{BlockPos, Vec3};
+use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_data::block::property::{FACING, LIT, PART};
+use soulshale_data::block::values::BedPart;
 use soulshale_nbt::Compound;
 use soulshale_world::entity::{EntityFlags, EntityId, Pose};
 
@@ -10,7 +12,8 @@ use super::{
     Cond, G, Goal as FamGoal, Interact, SpawnContext, TemptItems, common, consume, dirty, event,
     fam, guard, in_tag, owned_by, st, st_mut,
 };
-use crate::level::Level;
+use crate::entity_data::DataWriter;
+use crate::entity_data::serializer;
 use crate::mob::animal::Interaction;
 use crate::mob::common::{CommonGoal, MoveToBlock, TargetFilter};
 use crate::mob::fam::{Hurt, SpawnReason};
@@ -18,9 +21,9 @@ use crate::mob::goals::{flag, reduced};
 use crate::mob::kinds::Kind;
 use crate::mob::variants;
 use crate::mob::{MobData, Tick, nav};
-use crate::player::encode::{DataWriter, serializer};
+use crate::state::Level;
 
-/// `cat_variant` ids (alphabetical): all_black, black, british_shorthair, calico, jellie,
+/// `cat_variant` ids (alphabetical): `all_black`, black, `british_shorthair`, calico, jellie,
 /// persian, ragdoll, red, siamese, tabby, white.
 pub(crate) const CAT_VARIANTS: [&str; 11] = [
     "all_black",
@@ -39,42 +42,7 @@ pub(crate) const CAT_VARIANTS: [&str; 11] = [
 pub const CAT_DEFAULT: i32 = 1;
 pub(crate) const CAT_SOUNDS: [&str; 2] = ["classic", "royal"];
 
-/// The feline goals.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// `CatRelaxOnOwnerGoal`.
-    RelaxOnOwner {
-        owner: Option<EntityId>,
-        goal_pos: Option<BlockPos>,
-        on_bed_ticks: i32,
-    },
-    /// `CatLieOnBlockGoal`.
-    LieOnBlock(MoveToBlock),
-    /// `CatSitOnBlockGoal`.
-    SitOnBlock(MoveToBlock),
-    /// `OcelotAttackGoal`.
-    Attack {
-        target: Option<EntityId>,
-        attack_time: i32,
-    },
-    /// `Cat.CatTemptGoal` (scares, only untamed cats, a selected player is not scary).
-    CatTempt(Tempt),
-    /// `Ocelot.OcelotTemptGoal` (scares while not trusting).
-    OcelotTempt(Tempt),
-}
-
-/// The state of a feline `TemptGoal(canScare = true)`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Tempt {
-    player: Option<EntityId>,
-    calm_down: i32,
-    /// `px`, `py`, `pz`: the player's position while it is farther than 6 blocks.
-    at: Vec3,
-    /// `pRotX`, `pRotY`.
-    rot: (f32, f32),
-    /// `CatTemptGoal.selectedPlayer`.
-    selected: Option<EntityId>,
-}
+pub use crate::state::mob::fam::companion::feline::{Goal, Tempt};
 
 /// Whether the feline's tempt goal runs.
 pub fn is_tempted(m: &MobData) -> bool {
@@ -96,9 +64,9 @@ fn tempt_can_use(t: &mut Tick<'_, '_>, s: &mut Tempt, cat: bool) -> bool {
         return false;
     }
     let food = if cat {
-        "minecraft:cat_food"
+        soulshale_data::tags::item::CAT_FOOD
     } else {
-        "minecraft:ocelot_food"
+        soulshale_data::tags::item::OCELOT_FOOD
     };
     s.player = crate::mob::goals::tempting_player(t, TemptItems::Tag(food));
     s.player.is_some() && !(cat && t.mob_ref().tame)
@@ -267,31 +235,37 @@ pub fn register_goals(m: &mut MobData) {
 }
 
 /// `finalizeSpawn` of cats and ocelots.
-pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+pub fn finalize_spawn(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+) {
     if m.kind == Kind::Ocelot {
         // `AgeableMobGroupData(1.0F)`: all but the first of a group are kittens.
         super::ageable_group(m, ctx, true, 1.0);
         return;
     }
     super::ageable_group(m, ctx, true, 0.05);
-    if let Some(v) = variants::pick(variants::Variant::Cat, ctx, &mut m.random) {
+    crate::mob::kinds::mob_spawn_part(m);
+    if let Some(v) = variants::pick(data, variants::Variant::Cat, ctx, &mut m.random) {
         m.variant = v;
     }
-    st_mut(m).sound_variant =
-        variants::random_sound(variants::SoundVariant::Cat, &mut m.random, CAT_SOUNDS.len());
+    st_mut(m).sound_variant = variants::random_sound(
+        data,
+        variants::SoundVariant::Cat,
+        &mut m.random,
+        CAT_SOUNDS.len(),
+    );
 }
 
 /// A cat sound of its sound variant (`entity.cat.*`, `entity.cat_royal.*`,
 /// `entity.baby_cat.*`).
-pub fn cat_sound(m: &MobData, which: &str) -> &'static str {
-    if let Some(s) = variants::sound(
-        variants::SoundVariant::Cat,
-        st(m).sound_variant,
-        m.baby,
-        which,
-    ) {
-        return s;
-    }
+pub fn cat_sound(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    m: &MobData,
+    which: &str,
+) -> &'static str {
+    static TABLE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     // Without data packs: the built-in sound sets.
     const KEYS: [&str; 9] = [
         "ambient",
@@ -304,7 +278,15 @@ pub fn cat_sound(m: &MobData, which: &str) -> &'static str {
         "purreow",
         "stray_ambient",
     ];
-    static TABLE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    if let Some(s) = variants::sound(
+        game_data,
+        variants::SoundVariant::Cat,
+        st(m).sound_variant,
+        m.baby,
+        which,
+    ) {
+        return s;
+    }
     let table = TABLE.get_or_init(|| {
         let mut out = Vec::new();
         for prefix in ["cat", "cat_royal", "baby_cat"] {
@@ -326,17 +308,20 @@ pub fn cat_sound(m: &MobData, which: &str) -> &'static str {
 }
 
 /// `Cat.getAmbientSound`.
-pub fn cat_ambient_sound(m: &mut MobData) -> Option<&'static str> {
+pub fn cat_ambient_sound(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+) -> Option<&'static str> {
     Some(if m.tame {
         if m.in_love > 0 {
-            cat_sound(m, "purr")
+            cat_sound(data, m, "purr")
         } else if m.random.next_int_bounded(4) == 0 {
-            cat_sound(m, "purreow")
+            cat_sound(data, m, "purreow")
         } else {
-            cat_sound(m, "ambient")
+            cat_sound(data, m, "ambient")
         }
     } else {
-        cat_sound(m, "stray_ambient")
+        cat_sound(data, m, "stray_ambient")
     })
 }
 
@@ -344,7 +329,7 @@ pub fn cat_ambient_sound(m: &mut MobData) -> Option<&'static str> {
 pub fn cat_tick(t: &mut Tick<'_, '_>) {
     let tempted = is_tempted(t.mob_ref());
     if tempted && !t.mob_ref().tame && t.mob_ref().tick_count % 100 == 0 {
-        let s = cat_sound(t.mob_ref(), "beg_for_food");
+        let s = cat_sound(t.level.game_data(), t.mob_ref(), "beg_for_food");
         crate::mob::kinds::play_sound(t, s, 1.0, 1.0);
     }
     let s = st(t.mob_ref());
@@ -353,7 +338,7 @@ pub fn cat_tick(t: &mut Tick<'_, '_>) {
             let r = &mut t.mob().random;
             0.6 + 0.4 * (r.next_float() - r.next_float())
         };
-        let s = cat_sound(t.mob_ref(), "purr");
+        let s = cat_sound(t.level.game_data(), t.mob_ref(), "purr");
         crate::mob::kinds::play_sound(t, s, v, 1.0);
     }
 }
@@ -386,10 +371,14 @@ pub fn cat_interact(ix: &mut Interact<'_, '_>) -> Interaction {
     let Some(m) = ix.ents.mob(ix.target) else {
         return Interaction::Pass;
     };
-    let food = crate::mob::fam::is_food(Kind::Cat, ix.stack.item);
+    let food = crate::mob::fam::is_food(ix.level.game_data(), Kind::Cat, ix.stack.item);
     if m.tame {
         if owned_by(ix) {
-            if in_tag(ix.stack, "minecraft:cat_collar_dyes") {
+            if in_tag(
+                ix.level.game_data(),
+                ix.stack,
+                soulshale_data::tags::item::CAT_COLLAR_DYES,
+            ) {
                 if let Some(c) = super::dye_color(ix.stack)
                     && c != st(m).collar
                 {
@@ -402,7 +391,7 @@ pub fn cat_interact(ix: &mut Interact<'_, '_>) -> Interaction {
                     return Interaction::Success;
                 }
             } else if food && m.health < m.max_health() {
-                let s = cat_sound(m, "eat");
+                let s = cat_sound(ix.level.game_data(), m, "eat");
                 super::feed(ix, 1.0, 1.0, Some(s));
                 return Interaction::Success;
             }
@@ -429,7 +418,7 @@ pub fn cat_interact(ix: &mut Interact<'_, '_>) -> Interaction {
                 m.order_to_sit = true;
             }
             let (target, player) = (ix.target, ix.player);
-            crate::mob::tame::award_tame(ix.ents, target, player);
+            crate::mob::tame::award_tame(ix.level.game_data(), ix.ents, target, player);
             event(ix, 7);
         } else {
             event(ix, 6);
@@ -437,7 +426,10 @@ pub fn cat_interact(ix: &mut Interact<'_, '_>) -> Interaction {
         if let Some(m) = ix.ents.mob_mut(ix.target) {
             m.persistent = true;
         }
-        let s = ix.ents.mob(ix.target).map(|m| cat_sound(m, "eat"));
+        let s = ix
+            .ents
+            .mob(ix.target)
+            .map(|m| cat_sound(ix.level.game_data(), m, "eat"));
         if let Some(s) = s {
             super::sound(ix, s, 1.0, 1.0);
         }
@@ -463,7 +455,10 @@ pub fn ocelot_interact(ix: &mut Interact<'_, '_>) -> Interaction {
         (Some(p), Some(o)) => p.pos().distance_to_sqr(o.pos()) < 9.0,
         _ => false,
     };
-    if tempted && !st(m).trusting && crate::mob::fam::is_food(Kind::Ocelot, ix.stack.item) && close
+    if tempted
+        && !st(m).trusting
+        && crate::mob::fam::is_food(ix.level.game_data(), Kind::Ocelot, ix.stack.item)
+        && close
     {
         consume(ix);
         let trust = ix
@@ -510,7 +505,7 @@ pub fn ocelot_spawn_rules(
 pub fn cat_encode(w: &mut DataWriter<'_>, m: &MobData) {
     super::encode_tamable(w, m);
     let s = st(m);
-    super::encode_holder(w, 20, serializer::CAT_VARIANT, m.variant);
+    super::encode_holder(w, 20, serializer::CAT_VARIANT, m.variant, CAT_DEFAULT);
     w.boolean(21, s.lying, false);
     w.boolean(22, s.relax_one, false);
     w.int(23, i32::from(s.collar), 14);
@@ -519,6 +514,7 @@ pub fn cat_encode(w: &mut DataWriter<'_>, m: &MobData) {
         24,
         serializer::CAT_SOUND_VARIANT,
         i32::from(s.sound_variant),
+        0,
     );
 }
 
@@ -529,7 +525,7 @@ pub fn cat_save(m: &MobData, out: &mut Compound) {
             .get(usize::try_from(m.variant).unwrap_or(1))
             .copied()
             .unwrap_or("black");
-        format!("minecraft:{v}")
+        soulshale_data::registry::qualify(v).into_owned()
     });
     out.insert("variant", v);
     let sound = st(m).sound_variant;
@@ -538,7 +534,7 @@ pub fn cat_save(m: &MobData, out: &mut Compound) {
             .get(usize::from(sound))
             .copied()
             .unwrap_or("classic");
-        format!("minecraft:{sv}")
+        soulshale_data::registry::qualify(sv).into_owned()
     });
     out.insert("sound_variant", sv);
     out.insert("CollarColor", i8::try_from(st(m).collar).unwrap_or(14));
@@ -573,11 +569,12 @@ fn lie_target(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
     t.level
         .block(BlockPos::new(pos.x, pos.y + 1, pos.z))
         .is_air()
-        && tags::CATS_CAN_LIE_ON.has(t.level.block(pos))
+        && tags::CATS_CAN_LIE_ON.has(t.level.game_data(), t.level.block(pos))
 }
 
 /// `CatSitOnBlockGoal.isValidTarget`: a closed chest, a lit furnace or a bed's foot.
 fn sit_target(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
+    use crate::block::place::tags;
     if !t
         .level
         .block(BlockPos::new(pos.x, pos.y + 1, pos.z))
@@ -585,9 +582,8 @@ fn sit_target(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
     {
         return false;
     }
-    use crate::block::place::tags;
     let state = t.level.block(pos);
-    if !tags::CATS_CAN_SIT_ON.has(state) {
+    if !tags::CATS_CAN_SIT_ON.has(t.level.game_data(), state) {
         return false;
     }
     match state.block().name() {
@@ -596,8 +592,8 @@ fn sit_target(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
             t.level.block_entity(pos),
             Some(crate::level::block_entity::BlockEntity::Container(c)) if c.openers >= 1
         ),
-        "minecraft:furnace" => state.value("lit") == Some("true"),
-        _ if tags::BEDS.has(state) => state.value("part") != Some("head"),
+        "minecraft:furnace" => state.get(LIT) == Some(true),
+        _ if tags::BEDS.has(t.level.game_data(), state) => state.get(PART) != Some(BedPart::Head),
         _ => true,
     }
 }
@@ -661,14 +657,14 @@ pub fn can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
             let p = oe.pos();
             let op = BlockPos::containing(p.x, p.y, p.z);
             let state = t.level.block(op);
-            if !crate::block::place::tags::CATS_CAN_LIE_ON.has(state) {
+            if !crate::block::place::tags::CATS_CAN_LIE_ON.has(t.level.game_data(), state) {
                 return false;
             }
-            let target = match state.value("facing") {
-                Some("north") => BlockPos::new(op.x, op.y, op.z + 1),
-                Some("south") => BlockPos::new(op.x, op.y, op.z - 1),
-                Some("west") => BlockPos::new(op.x + 1, op.y, op.z),
-                Some("east") => BlockPos::new(op.x - 1, op.y, op.z),
+            let target = match state.get(FACING) {
+                Some(Direction::North) => BlockPos::new(op.x, op.y, op.z + 1),
+                Some(Direction::South) => BlockPos::new(op.x, op.y, op.z - 1),
+                Some(Direction::West) => BlockPos::new(op.x + 1, op.y, op.z),
+                Some(Direction::East) => BlockPos::new(op.x - 1, op.y, op.z),
                 _ => op,
             };
             *goal_pos = Some(target);
@@ -754,7 +750,7 @@ pub fn stop(t: &mut Tick<'_, '_>, g: &mut Goal) {
                 .and_then(|o| t.ents.player(o))
                 .is_some_and(|p| p.survival.sleep_timer >= 100);
             let chance = t.level.float_attribute_at(
-                crate::environment::attr::CAT_WAKING_UP_GIFT_CHANCE,
+                soulshale_gamedata::environment::attr::CAT_WAKING_UP_GIFT_CHANCE,
                 t.pos(),
                 t.cx.env.cat_waking_up_gift_chance,
             );
@@ -797,7 +793,7 @@ fn give_morning_gift(t: &mut Tick<'_, '_>) {
         t.ents,
         id,
         to,
-        "minecraft:cat_does_not_teleport_to",
+        soulshale_data::tags::block::CAT_DOES_NOT_TELEPORT_TO,
     );
     let at = t.block_pos();
     let body = t.mob_ref().y_body_rot * (std::f32::consts::PI / 180.0);
@@ -806,9 +802,11 @@ fn give_morning_gift(t: &mut Tick<'_, '_>) {
         f64::from(at.y),
         f64::from(at.z) + f64::from(soulshale_base::math::cos(f64::from(body))),
     );
+    let dropper = Some((t.core().uuid(), t.core().kind()));
     for stack in crate::mob::fam::brainy::gift_loot(t, "minecraft:gameplay/cat_morning_gift") {
-        let (uuid, y_rot, velocity, random) = crate::mob::new_item_entity();
-        t.env.out.push(crate::survival::Effect::DropItem {
+        let (uuid, y_rot, velocity, random) = crate::seeds::new_item_entity(&t.level.seeds);
+        t.env.out.push(crate::output::Effect::DropItem {
+            dropper,
             random,
             uuid,
             pos,
@@ -889,7 +887,7 @@ pub fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
             *attack_time = (*attack_time - 1).max(0);
             if d <= melee && *attack_time <= 0 {
                 *attack_time = 20;
-                crate::mob::combat::mob_attack(t, id);
+                crate::mob::combat::mob_attack(t.level.game_data(), t, id);
             }
         }
         Goal::CatTempt(s) => tempt_tick(t, s, true),

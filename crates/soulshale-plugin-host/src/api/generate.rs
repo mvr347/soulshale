@@ -32,12 +32,24 @@ thread_local! {
 
 /// Runs a host function: catches a panic and records the error of a failure.
 pub(crate) fn run(f: impl FnOnce() -> Result<()>) -> Status {
-    let result = panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
-        log::error!("A host function panicked; the call failed");
-        Err(Error::new(status::ERROR, "the host function panicked"))
-    });
+    let result = if crate::hang_report::reporting() {
+        // The threads the call may wait for may be the hanging ones.
+        Err(Error::new(
+            status::WRONG_OWNER,
+            "host functions are refused in a hang report",
+        ))
+    } else {
+        panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
+            log::error!("A host function panicked; the call failed");
+            Err(Error::new(status::PANICKED, "the host function panicked"))
+        })
+    };
     match result {
-        Ok(()) => status::OK,
+        Ok(()) => {
+            // `last_error` answers for the last call: NOT_FOUND after a success.
+            LAST_ERROR.with_borrow_mut(|last| last.0 = status::OK);
+            status::OK
+        }
         Err(e) => {
             LAST_ERROR.with_borrow_mut(|last| {
                 last.0 = e.code;
@@ -55,19 +67,7 @@ pub(crate) fn run(f: impl FnOnce() -> Result<()>) -> Status {
 /// `s` points to `len` readable bytes or `len` is 0.
 pub unsafe fn str_arg<'a>(s: abi::Str) -> Result<&'a str> {
     // SAFETY: guaranteed by the caller.
-    unsafe { crate::context::str_checked(s) }.ok_or_else(|| Error::invalid("a string is not UTF-8"))
-}
-
-/// A `Bytes` parameter.
-///
-/// # Safety
-/// `b` points to `len` readable bytes or `len` is 0.
-pub unsafe fn bytes_arg<'a>(b: abi::Bytes) -> &'a [u8] {
-    if b.len == 0 || b.ptr.is_null() {
-        return &[];
-    }
-    // SAFETY: guaranteed by the caller.
-    unsafe { std::slice::from_raw_parts(b.ptr, b.len) }
+    unsafe { s.to_str() }.ok_or_else(|| Error::invalid("a string is not UTF-8"))
 }
 
 /// A `Text` parameter.
@@ -102,30 +102,6 @@ pub(crate) unsafe fn in_out_arg<'a, T>(p: *mut T) -> Result<&'a mut T> {
     unsafe { p.as_mut() }.ok_or_else(|| Error::invalid("a record pointer is null"))
 }
 
-/// An `Items<T>` parameter.
-///
-/// # Safety
-/// `items` holds `len` valid elements or `len` is 0.
-pub unsafe fn items_arg<'a, T>(items: abi::Items<T>) -> &'a [T] {
-    if items.len == 0 || items.ptr.is_null() {
-        return &[];
-    }
-    // SAFETY: guaranteed by the caller.
-    unsafe { std::slice::from_raw_parts(items.ptr, items.len) }
-}
-
-/// An `ItemsMut<T>` parameter.
-///
-/// # Safety
-/// `items` has room for `len` elements nobody else uses during the call, or `len` is 0.
-pub(crate) unsafe fn items_mut_arg<'a, T>(items: abi::ItemsMut<T>) -> &'a mut [T] {
-    if items.len == 0 || items.ptr.is_null() {
-        return &mut [];
-    }
-    // SAFETY: guaranteed by the caller.
-    unsafe { std::slice::from_raw_parts_mut(items.ptr, items.len) }
-}
-
 /// Hands a result to the caller's `out` parameter of type `P`.
 pub(crate) trait Deliver<P> {
     /// Writes `self` to `out`.
@@ -155,6 +131,7 @@ impl Deliver<*const abi::ByteSink> for Vec<u8> {
     fn deliver(self, out: *const abi::ByteSink) -> Result<()> {
         // SAFETY: the plugin passes a valid sink record or null.
         let sink = unsafe { out.as_ref() }.ok_or_else(|| Error::invalid("the output is null"))?;
+        crate::lockcheck::assert_free("the calling plugin", "a byte sink");
         // SAFETY: the sink's function takes its own state and the bytes for the call.
         unsafe {
             (sink.write)(
@@ -194,6 +171,7 @@ pub(crate) fn each<T>(
     // SAFETY: the plugin passes a valid sink record or null.
     let sink = unsafe { out.as_ref() }.ok_or_else(|| Error::invalid("the output is null"))?;
     f(&mut |item: &T| {
+        crate::lockcheck::assert_free("the calling plugin", "a list sink");
         // SAFETY: the sink's function takes its own state and an element for the call.
         unsafe { (sink.push)(sink.state, std::ptr::from_ref(item)) };
     })
@@ -202,7 +180,7 @@ pub(crate) fn each<T>(
 /// The Rust type of a parameter type of a definition.
 #[doc(hidden)]
 #[macro_export]
-macro_rules! __v2_rust_ty {
+macro_rules! __soulshale_rust_ty {
     (Str) => { &str };
     (Bytes) => { &[u8] };
     (Text) => { $crate::Text<'_> };
@@ -219,7 +197,7 @@ macro_rules! __v2_rust_ty {
 /// The Rust type of a result type of a definition.
 #[doc(hidden)]
 #[macro_export]
-macro_rules! __v2_rust_ret {
+macro_rules! __soulshale_rust_ret {
     (Str) => { String };
     (Bytes) => { Vec<u8> };
     (Bool) => { bool };
@@ -235,7 +213,7 @@ macro_rules! conv {
     };
     (Bytes, $p:ident) => {{
         // SAFETY: the plugin's arguments are valid for the call (the contract of the ABI).
-        let value = unsafe { $crate::api::generate::bytes_arg($p) };
+        let value = unsafe { $p.as_slice() };
         Ok::<_, $crate::api::Error>(value)
     }};
     (Text, $p:ident) => {
@@ -260,12 +238,12 @@ macro_rules! conv {
     };
     (Items<$t:ident>, $p:ident) => {{
         // SAFETY: the plugin's arguments are valid for the call (the contract of the ABI).
-        let value = unsafe { $crate::api::generate::items_arg($p) };
+        let value = unsafe { $p.as_slice() };
         Ok::<_, $crate::api::Error>(value)
     }};
     (ItemsMut<$t:ident>, $p:ident) => {{
         // SAFETY: the plugin's arguments are valid for the call (the contract of the ABI).
-        let value = unsafe { $crate::api::generate::items_mut_arg($p) };
+        let value = unsafe { $p.as_mut_slice() };
         Ok::<_, $crate::api::Error>(value)
     }};
     ($t:ident, $p:ident) => {
@@ -297,7 +275,7 @@ macro_rules! host_interface {
 
         $(
             $crate::api::generate::shim! {
-                [$g $r $w $h] $fname [$($owner)*] ( $first $(, $pname : $pty $(< $parg >)? )* ) $( -> $rty $(< $rarg >)? )?
+                [$g $r $w $h] $table $fname [$($owner)*] ( $first $(, $pname : $pty $(< $parg >)? )* ) $( -> $rty $(< $rarg >)? )?
             }
         )*
 
@@ -343,19 +321,22 @@ macro_rules! split {
     };
     ([$g:ident $r:ident $w:ident $h:ident] $gf:tt $rf:tt $wf:tt $hf:tt) => {
         $crate::api::generate::traits! {
-            /// The functions of this interface the server answers (`[global]`).
-            pub $g decl (&self, caller: &$crate::api::Caller<'_>) $gf
+            /// The functions of this interface the server answers (`[global]`). A function the
+            /// server does not implement answers `UNSUPPORTED`.
+            pub $g unsupported (&self, caller: &$crate::api::Caller<'_>) $gf
         }
         $crate::api::generate::traits! {
             /// The functions of this interface the owner of their subject answers read-only
-            /// (`[read]`).
-            pub $r decl (&self) $rf
+            /// (`[read]`). A function the world does not implement answers `UNSUPPORTED`.
+            pub $r unsupported (&self) $rf
         }
         $crate::api::generate::traits! {
             /// The functions of this interface the owner of their subject answers (`[write]`).
-            /// A view that cannot write (the read-only view events get while a world ticks)
-            /// keeps the default bodies, which answer `WRONG_OWNER`.
-            pub $w wrong_owner (&mut self) $wf
+            /// A function the world does not implement answers
+            /// [`Owned::missing_write`](crate::api::Owned::missing_write): `UNSUPPORTED`, or
+            /// `WRONG_OWNER` for a view that cannot write (the read-only view events get while a
+            /// world ticks).
+            pub $w missing_write (&mut self) $wf : $crate::api::Owned
         }
         $crate::api::generate::traits! {
             /// The functions of this interface the plugin host answers itself (`[host]`).
@@ -366,12 +347,12 @@ macro_rules! split {
 
 /// A trait of an interface, none without functions.
 macro_rules! traits {
-    ($(#[$m:meta])* pub $name:ident $mode:ident $recv:tt []) => {};
+    ($(#[$m:meta])* pub $name:ident $mode:ident $recv:tt [] $(: $sup:path)?) => {};
     ($(#[$m:meta])* host $name:ident []) => {};
-    ($(#[$m:meta])* pub $name:ident $mode:ident $recv:tt [$($f:tt)+]) => {
+    ($(#[$m:meta])* pub $name:ident $mode:ident $recv:tt [$($f:tt)+] $(: $sup:path)?) => {
         $(#[$m])*
         #[allow(clippy::wrong_self_convention, reason = "the function names come from the definition")]
-        pub trait $name {
+        pub trait $name $(: $sup)? {
             $( $crate::api::generate::method! { $mode $recv $f } )+
         }
     };
@@ -384,29 +365,44 @@ macro_rules! traits {
     };
 }
 
-/// A trait method of a definition: `decl` without a body, `wrong_owner` with a default body
-/// that answers `WRONG_OWNER`.
+/// A trait method of a definition: `decl` without a body, `unsupported` with a default body
+/// that answers `UNSUPPORTED`, `missing_write` with one that answers
+/// [`Owned::missing_write`](crate::api::Owned::missing_write).
 macro_rules! method {
+    (unsupported ($($recv:tt)*) { $(#[$m:meta])* fn $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) -> Each<$et:ident> }) => {
+        $(#[$m])*
+        #[allow(unused_variables, reason = "the default answers without its arguments")]
+        fn $f($($recv)*, $($p: $crate::__soulshale_rust_ty!($pt $(< $pa >)?),)* out: &mut dyn FnMut(&$et)) -> $crate::api::Result<()> {
+            Err($crate::api::Error::unsupported())
+        }
+    };
+    (unsupported ($($recv:tt)*) { $(#[$m:meta])* fn $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) $(-> $rty:ident $(< $rarg:ident >)?)? }) => {
+        $(#[$m])*
+        #[allow(unused_variables, reason = "the default answers without its arguments")]
+        fn $f($($recv)*, $($p: $crate::__soulshale_rust_ty!($pt $(< $pa >)?),)*) -> $crate::api::Result<$crate::__soulshale_ret_or_unit!($($rty $(< $rarg >)?)?)> {
+            Err($crate::api::Error::unsupported())
+        }
+    };
     (decl ($($recv:tt)*) { $(#[$m:meta])* fn $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) -> Each<$et:ident> }) => {
         $(#[$m])*
-        fn $f($($recv)*, $($p: $crate::__v2_rust_ty!($pt $(< $pa >)?),)* out: &mut dyn FnMut(&$et)) -> $crate::api::Result<()>;
+        fn $f($($recv)*, $($p: $crate::__soulshale_rust_ty!($pt $(< $pa >)?),)* out: &mut dyn FnMut(&$et)) -> $crate::api::Result<()>;
     };
     (decl ($($recv:tt)*) { $(#[$m:meta])* fn $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) $(-> $rty:ident $(< $rarg:ident >)?)? }) => {
         $(#[$m])*
-        fn $f($($recv)*, $($p: $crate::__v2_rust_ty!($pt $(< $pa >)?),)*) -> $crate::api::Result<$crate::__v2_ret_or_unit!($($rty $(< $rarg >)?)?)>;
+        fn $f($($recv)*, $($p: $crate::__soulshale_rust_ty!($pt $(< $pa >)?),)*) -> $crate::api::Result<$crate::__soulshale_ret_or_unit!($($rty $(< $rarg >)?)?)>;
     };
-    (wrong_owner ($($recv:tt)*) { $(#[$m:meta])* fn $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) -> Each<$et:ident> }) => {
+    (missing_write $recv:tt { $(#[$m:meta])* fn $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) -> Each<$et:ident> }) => {
         $(#[$m])*
-        fn $f($($recv)*, $($p: $crate::__v2_rust_ty!($pt $(< $pa >)?),)* out: &mut dyn FnMut(&$et)) -> $crate::api::Result<()> {
-            let _ = ($($p,)* out);
-            Err($crate::api::Error::wrong_owner())
+        #[allow(unused_variables, reason = "the default answers without its arguments")]
+        fn $f(&mut self, $($p: $crate::__soulshale_rust_ty!($pt $(< $pa >)?),)* out: &mut dyn FnMut(&$et)) -> $crate::api::Result<()> {
+            Err(self.missing_write())
         }
     };
-    (wrong_owner ($($recv:tt)*) { $(#[$m:meta])* fn $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) $(-> $rty:ident $(< $rarg:ident >)?)? }) => {
+    (missing_write $recv:tt { $(#[$m:meta])* fn $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) $(-> $rty:ident $(< $rarg:ident >)?)? }) => {
         $(#[$m])*
-        fn $f($($recv)*, $($p: $crate::__v2_rust_ty!($pt $(< $pa >)?),)*) -> $crate::api::Result<$crate::__v2_ret_or_unit!($($rty $(< $rarg >)?)?)> {
-            let _ = ($($p,)*);
-            Err($crate::api::Error::wrong_owner())
+        #[allow(unused_variables, reason = "the default answers without its arguments")]
+        fn $f(&mut self, $($p: $crate::__soulshale_rust_ty!($pt $(< $pa >)?),)*) -> $crate::api::Result<$crate::__soulshale_ret_or_unit!($($rty $(< $rarg >)?)?)> {
+            Err(self.missing_write())
         }
     };
 }
@@ -425,15 +421,15 @@ macro_rules! host_method {
 /// The Rust result type, `()` for none.
 #[doc(hidden)]
 #[macro_export]
-macro_rules! __v2_ret_or_unit {
+macro_rules! __soulshale_ret_or_unit {
     () => { () };
-    ($($t:tt)+) => { $crate::__v2_rust_ret!($($t)+) };
+    ($($t:tt)+) => { $crate::__soulshale_rust_ret!($($t)+) };
 }
 
 /// The C function of a definition.
 macro_rules! shim {
     (
-        [$g:ident $r:ident $w:ident $h:ident] $f:ident [$($owner:tt)*]
+        [$g:ident $r:ident $w:ident $h:ident] $table:ident $f:ident [$($owner:tt)*]
         ( $first:ident $(, $p:ident : $pt:ident $(< $pa:ident >)? )* ) $(-> $rty:ident $(< $rarg:ident >)?)?
     ) => {
         #[allow(clippy::too_many_arguments, reason = "the C signature of the definition")]
@@ -442,6 +438,9 @@ macro_rules! shim {
             $($p: $pt $(< $pa >)?,)*
             $(out: soulshale_abi::OutParam<$rty $(< $rarg >)?>,)?
         ) -> soulshale_abi::Status {
+            /// Whether the call may change what a session replay compares.
+            #[allow(dead_code, reason = "only `[global]` and `[host]` functions read it")]
+            const CHANGES: bool = $crate::api::effects::changes(stringify!($table), stringify!($f));
             $crate::api::generate::run(|| {
                 $(
                     #[allow(unused_unsafe, reason = "only some conversions read pointers")]
@@ -454,7 +453,7 @@ macro_rules! shim {
     };
 
     (@owner [$g:ident $r:ident $w:ident $h:ident] [global] $first:ident $out:ident $f:ident $args:tt $ret:tt) => {
-        $crate::api::global($first, |server, caller| {
+        $crate::api::global($first, CHANGES, |server, caller| {
             $crate::api::generate::shim!(@call [<dyn $crate::api::Server as $g>::$f] (server, caller) $out $args $ret)
         })
     };
@@ -462,6 +461,9 @@ macro_rules! shim {
         $crate::api::read($first, $crate::api::Subject::from(($($s),+)), |world| {
             $crate::api::generate::shim!(@call [<dyn $crate::api::WorldRead as $r>::$f] (world) $out $args $ret)
         })
+    };
+    (@owner [$g:ident $r:ident EntitiesWrite $h:ident] [write ($s:ident)] $first:ident $out:ident set ($entity:ident,$prop:ident,$value:ident) []) => {
+        $crate::api::entities::set_property($first, $entity, $prop, $value)
     };
     (@owner [$g:ident $r:ident $w:ident $h:ident] [write ($($s:ident),+)] $first:ident $out:ident $f:ident $args:tt $ret:tt) => {
         $crate::api::write($first, $crate::api::Subject::from(($($s),+)), |world| {
@@ -472,12 +474,12 @@ macro_rules! shim {
         $crate::api::generate::shim!(@host $h $first $first $out $f $args $ret)
     };
     (@host $h:ident plugin $first:ident $out:ident $f:ident $args:tt $ret:tt) => {
-        $crate::api::host($first, |call| {
+        $crate::api::host($first, CHANGES, |call| {
             $crate::api::generate::shim!(@call [<$crate::api::HostCall<'_> as $h>::$f] (call) $out $args $ret)
         })
     };
     (@host $h:ident ctx $first:ident $out:ident $f:ident $args:tt $ret:tt) => {
-        $crate::api::host_ctx($first, |call, ctx| {
+        $crate::api::host_ctx($first, CHANGES, |call, ctx| {
             $crate::api::generate::shim!(@call [<$crate::api::HostCall<'_> as $h>::$f] (call, ctx) $out $args $ret)
         })
     };
@@ -510,84 +512,3 @@ macro_rules! first_ty {
 }
 
 pub(crate) use {conv, first_ty, host_interface, host_method, method, shim, split, traits};
-
-/// Implements a trait of an interface for a type with every function answering
-/// `UNSUPPORTED`: for test fakes and hosts that offer only part of the API.
-///
-/// ```ignore
-/// soulshale_plugin_host::unsupported!(
-///     soulshale_abi::soulshale_bossbars, soulshale_abi::bossbars,
-///     global, api::BossBarsGlobal, FakeServer
-/// );
-/// ```
-#[macro_export]
-macro_rules! unsupported {
-    ($definition:path, $module:path, $owner:ident, $tr:path, $ty:ty) => {
-        const _: () = {
-            #[allow(
-                unused_imports,
-                clippy::wildcard_imports,
-                reason = "the generated code names the definition's types"
-            )]
-            use soulshale_abi::*;
-            #[allow(
-                unused_imports,
-                clippy::wildcard_imports,
-                reason = "the generated code names the definition's types"
-            )]
-            use $module::*;
-    $definition!($crate::__v2_unsupported { $owner [$tr] [$ty] [] });
-        };
-    };
-}
-
-/// The callback of [`unsupported!`]: collects the functions of one owner, then implements them.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __v2_unsupported {
-    ($owner:ident $tr:tt $ty:tt [$($acc:tt)*] interface $table:ident { $($fns:tt)* }) => {
-        $crate::__v2_unsupported! { @munch $owner $tr $ty [$($acc)*] $($fns)* }
-    };
-    (@munch $owner:ident $tr:tt $ty:tt [$($acc:tt)*]
-        $(#[doc = $d:literal])* fn $f:ident ( $first:ident : $fty:ident $(, $p:ident : $pt:ident $(< $pa:ident >)? )* ) $(-> $rty:ident $(< $rarg:ident >)?)? [ $kind:ident $($s:tt)* ];
-        $($rest:tt)*
-    ) => {
-        $crate::__v2_unsupported! { @pick $owner $kind $tr $ty [$($acc)*] { fn $f ( $($p : $pt $(< $pa >)?),* ) $(-> $rty $(< $rarg >)?)? } $($rest)* }
-    };
-    (@munch $owner:ident [$($tr:tt)*] [$($ty:tt)*] [$($acc:tt)*]) => {
-        impl $($tr)* for $($ty)* {
-            $( $crate::__v2_unsupported! { @method $owner $acc } )*
-        }
-    };
-    (@pick global global $tr:tt $ty:tt [$($acc:tt)*] $f:tt $($rest:tt)*) => {
-        $crate::__v2_unsupported! { @munch global $tr $ty [$($acc)* $f] $($rest)* }
-    };
-    (@pick read read $tr:tt $ty:tt [$($acc:tt)*] $f:tt $($rest:tt)*) => {
-        $crate::__v2_unsupported! { @munch read $tr $ty [$($acc)* $f] $($rest)* }
-    };
-    (@pick write write $tr:tt $ty:tt [$($acc:tt)*] $f:tt $($rest:tt)*) => {
-        $crate::__v2_unsupported! { @munch write $tr $ty [$($acc)* $f] $($rest)* }
-    };
-    (@pick $owner:ident $other:ident $tr:tt $ty:tt [$($acc:tt)*] $f:tt $($rest:tt)*) => {
-        $crate::__v2_unsupported! { @munch $owner $tr $ty [$($acc)*] $($rest)* }
-    };
-    (@method global { fn $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) $(-> $($ret:tt)+)? }) => {
-        $crate::__v2_unsupported! { @body (&self, _: &$crate::api::Caller<'_>) $f ( $($p : $pt $(< $pa >)?),* ) $(-> $($ret)+)? }
-    };
-    (@method read { fn $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) $(-> $($ret:tt)+)? }) => {
-        $crate::__v2_unsupported! { @body (&self) $f ( $($p : $pt $(< $pa >)?),* ) $(-> $($ret)+)? }
-    };
-    (@method write { fn $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) $(-> $($ret:tt)+)? }) => {
-        $crate::__v2_unsupported! { @body (&mut self) $f ( $($p : $pt $(< $pa >)?),* ) $(-> $($ret)+)? }
-    };
-    (@body ($($recv:tt)*) $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) -> Each<$et:ident>) => {
-        fn $f($($recv)*, $(_: $crate::__v2_rust_ty!($pt $(< $pa >)?),)* _: &mut dyn FnMut(&$et)) -> $crate::api::Result<()> {
-            Err($crate::api::Error::unsupported())
-        }
-    };
-    (@body ($($recv:tt)*) $f:ident ( $($p:ident : $pt:ident $(< $pa:ident >)?),* ) $(-> $rty:ident $(< $rarg:ident >)?)?) => {
-        fn $f($($recv)*, $(_: $crate::__v2_rust_ty!($pt $(< $pa >)?),)*) -> $crate::api::Result<$crate::__v2_ret_or_unit!($($rty $(< $rarg >)?)?)> {
-            Err($crate::api::Error::unsupported())
-        }
-    };
-}

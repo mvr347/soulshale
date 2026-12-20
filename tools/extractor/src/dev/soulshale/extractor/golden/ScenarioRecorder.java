@@ -11,7 +11,9 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import io.netty.buffer.Unpooled;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -21,8 +23,10 @@ import java.util.stream.Stream;
 import net.minecraft.SharedConstants;
 import net.minecraft.commands.arguments.blocks.BlockStateParser;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.ChunkLevel;
 import net.minecraft.server.level.ChunkMap;
@@ -42,6 +46,7 @@ import net.minecraft.world.entity.LightningBolt;
 import net.minecraft.world.entity.animal.equine.SkeletonHorse;
 import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.vehicle.ContainerEntity;
 import net.minecraft.world.item.BoneMealItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -50,6 +55,7 @@ import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.dimension.end.EnderDragonFight;
 import net.minecraft.world.level.entity.EntityTypeTest;
@@ -110,6 +116,15 @@ public final class ScenarioRecorder {
   /** The traced state of a position in a chunk that is not accessible. */
   static final String UNLOADED = "<unloaded>";
 
+  /** Timing of the scenario {@code --serve} records ({@code @@time}). */
+  private static long recordStart;
+
+  private static long setupNanos;
+  private static long observeNanos;
+
+  /** {@code Trace.section} of a chunk that is not accessible. */
+  private static final Object UNLOADED_SECTION = new Object();
+
   /** Chunks around the forced ones whose state a settle waits for. */
   private static final int SETTLE_MARGIN = 3;
 
@@ -123,6 +138,11 @@ public final class ScenarioRecorder {
 
   /** View and simulation distance of scenarios across dimensions. */
   private static final int VIEW_DISTANCE = 2;
+
+  /** The chunks around the origin a settle waits for in the End: the dragon ticket's full ones. */
+  private static final int DRAGON_ARENA = 10;
+  /** The server's view distance of the scenario ({@code "view_distance"}, default 2). */
+  private static int viewDistance = VIEW_DISTANCE;
 
   private static final String OVERWORLD = "minecraft:overworld";
 
@@ -239,6 +259,7 @@ public final class ScenarioRecorder {
       System.err.println("usage: ScenarioRecorder (<scenario.json> <trace.json>)... | --serve");
       System.exit(2);
     }
+    StaticGuard.start();
     SharedConstants.tryDetectVersion();
     Bootstrap.bootStrap();
     for (int i = 0; i < args.length; i += 2) {
@@ -251,6 +272,11 @@ public final class ScenarioRecorder {
               scenario.toAbsolutePath().getParent());
       Files.createDirectories(out.toAbsolutePath().getParent());
       Files.writeString(out, trace, StandardCharsets.UTF_8);
+      String changed = StaticGuard.check();
+      if (changed != null) {
+        System.err.println(scenario + ": " + changed);
+        System.exit(1);
+      }
       System.out.printf(
           "scenario: %s -> %s (%d ms)%n", scenario, out, (System.nanoTime() - start) / 1_000_000);
     }
@@ -261,11 +287,34 @@ public final class ScenarioRecorder {
   /**
    * {@code --serve} (random scenarios, {@code cargo xtask parity fuzz}): one JVM records many
    * scenarios. Each input line is {@code <scenario.json>\t<trace.json>}; a failure goes to
-   * {@code <trace.json>.error}; every scenario is answered with {@code @@done <trace.json>}.
+   * {@code <trace.json>.error}, as does a change of the state {@link StaticGuard} guards; every
+   * scenario is answered with {@code @@time <total> <setup> <observe>} (milliseconds: all, up
+   * to frame 0, recording the frames) and {@code @@done <trace.json>}.
    */
+  /**
+   * A rejection's text: the exception, and for one without a message (a bare {@code
+   * ClosedChannelException}) where it was thrown and its causes, so the reason is not lost.
+   */
+  static String describe(Throwable e) {
+    StringBuilder sb = new StringBuilder(String.valueOf(e));
+    for (Throwable t = e; t != null; t = t.getCause()) {
+      if (t != e) {
+        sb.append(" caused by ").append(t);
+      }
+      if (t.getMessage() == null) {
+        StackTraceElement[] frames = t.getStackTrace();
+        for (int i = 0; i < Math.min(frames.length, 12); i++) {
+          sb.append(i == 0 ? " at " : " < ").append(frames[i]);
+        }
+      }
+    }
+    return sb.toString();
+  }
+
   private static void serve() throws Exception {
     // The bootstrap sends System.out to the log; the replies go to the real output.
     java.io.PrintStream reply = System.out;
+    StaticGuard.start();
     SharedConstants.tryDetectVersion();
     Bootstrap.bootStrap();
     java.io.BufferedReader in =
@@ -277,13 +326,27 @@ public final class ScenarioRecorder {
         continue;
       }
       Path out = Path.of(parts[1]);
+      recordStart = System.nanoTime();
+      setupNanos = 0;
+      observeNanos = 0;
       try {
         String trace =
             record(JsonParser.parseString(Files.readString(Path.of(parts[0]))).getAsJsonObject());
         Files.writeString(out, trace, StandardCharsets.UTF_8);
       } catch (Exception | AssertionError e) {
-        Files.writeString(Path.of(out + ".error"), String.valueOf(e), StandardCharsets.UTF_8);
+        Files.writeString(Path.of(out + ".error"), describe(e), StandardCharsets.UTF_8);
       }
+      String changed = StaticGuard.check();
+      if (changed != null) {
+        Files.writeString(Path.of(out + ".error"), changed, StandardCharsets.UTF_8);
+      }
+      reply.println(
+          "@@time "
+              + (System.nanoTime() - recordStart) / 1_000_000
+              + " "
+              + setupNanos / 1_000_000
+              + " "
+              + observeNanos / 1_000_000);
       reply.println("@@done " + out);
       reply.flush();
     }
@@ -390,6 +453,7 @@ public final class ScenarioRecorder {
       snapshot = scenarioDir.resolve(snapshot);
     }
     boolean snapshotEntities = world.has("entities") && world.get("entities").getAsBoolean();
+    orderedTicking = snapshot != null;
     List<ParityServer.Layer> layers = snapshot != null ? null : new ArrayList<>();
     if (snapshot != null) {
       // No layers.
@@ -408,14 +472,32 @@ public final class ScenarioRecorder {
     Path dir = Files.createTempDirectory("soulshale-parity");
     // Across dimensions: the Nether and the End are flat too, and players load chunks.
     boolean dimensions = scenario.has("dimensions") && scenario.get("dimensions").getAsBoolean();
+    // `world.dimensions` (#1124): the snapshots of other dimensions, by dimension key.
+    Map<String, Path> snapshots = new java.util.LinkedHashMap<>();
     if (snapshot != null) {
-      Path overworld = dir.resolve("world").resolve("dimensions/minecraft/overworld");
+      snapshots.put(OVERWORLD, snapshot);
+    }
+    if (world.has("dimensions")) {
+      if (snapshot == null || !scenario.has("dimensions")) {
+        throw new IllegalArgumentException("world.dimensions needs \"dimensions\" and world.snapshot");
+      }
+      for (Map.Entry<String, JsonElement> e : world.getAsJsonObject("dimensions").entrySet()) {
+        Path p = Path.of(e.getValue().getAsString());
+        snapshots.put(e.getKey(), !p.isAbsolute() && scenarioDir != null ? scenarioDir.resolve(p) : p);
+      }
+    }
+    for (Map.Entry<String, Path> e : snapshots.entrySet()) {
+      net.minecraft.resources.Identifier key = net.minecraft.resources.Identifier.parse(e.getKey());
+      Path target =
+          dir.resolve("world").resolve("dimensions").resolve(key.getNamespace()).resolve(key.getPath());
       for (String folder : new String[] {"region", "poi", "entities"}) {
         // `world.entities` (#244): the snapshot's entities load with its chunks.
         if (!folder.equals("entities") || snapshotEntities) {
-          copyTree(snapshot.resolve(folder), overworld.resolve(folder));
+          copyTree(e.getValue().resolve(folder), target.resolve(folder));
         }
       }
+      // A session snapshot's saved data of the dimension (the dragon fight, the border...).
+      copySnapshotData(e.getValue().resolve("data"), target.resolve("data"));
     }
     if (world.has("level")) {
       // `world.level` (#352): the snapshot world's data packs and command saved data.
@@ -444,7 +526,7 @@ public final class ScenarioRecorder {
     // depend on when the worker threads finish its chunks.
     // `features`: experimental feature flags of the world (not with "dimensions").
     List<String> features = new ArrayList<>();
-    if (scenario.has("features")) {
+    if (scenario.has("features") && !scenario.getAsJsonArray("features").isEmpty()) {
       if (dimensions) {
         throw new IllegalArgumentException("\"features\" cannot be used with \"dimensions\"");
       }
@@ -452,16 +534,29 @@ public final class ScenarioRecorder {
         features.add(f.getAsString());
       }
     }
+    // `"hardcore": true`: a hardcore world (hard difficulty, a death respawns as a spectator).
+    boolean hardcore = scenario.has("hardcore") && scenario.get("hardcore").getAsBoolean();
+    if (hardcore && !dimensions) {
+      throw new IllegalArgumentException("\"hardcore\" needs \"dimensions\"");
+    }
+    // `"server"` (session replays): the recorded server's settings (`ParityServer`).
+    ParityServer.NEXT_SETTINGS.set(
+        scenario.has("server") && scenario.get("server").isJsonObject()
+            ? scenario.getAsJsonObject("server")
+            : null);
     ParityServer server =
-        ParityServer.start(dir, seed, layers, biome, true, datapack, normalEnd, features);
+        ParityServer.start(
+            dir, seed, layers, biome, true, datapack, normalEnd, features, hardcore);
     ScenarioEntities entities = null;
     // The checkpoint (#392), written once the server has stopped and saved its world.
     Path checkpointTo = null;
     JsonObject checkpointState = null;
     try {
       rules(server, scenario);
+      viewDistance =
+          scenario.has("view_distance") ? scenario.get("view_distance").getAsInt() : VIEW_DISTANCE;
       if (dimensions) {
-        server.getPlayerList().setViewDistance(VIEW_DISTANCE);
+        server.getPlayerList().setViewDistance(viewDistance);
         server.getPlayerList().setSimulationDistance(VIEW_DISTANCE);
       }
 
@@ -478,19 +573,27 @@ public final class ScenarioRecorder {
       // goldens keep the warm-up they were recorded with, which Soulshale's scenario world
       // matches (its first ticks have no draws of the custom spawners).
       boolean warmUp = dimensions || stream == null;
+      long gameTime = world.has("game_time") ? world.get("game_time").getAsLong() : 0;
       if (snapshot != null) {
-        // Without game ticks: the snapshot's scheduled ticks keep their delays from game time
-        // 0, like in Soulshale's new level (a warm-up would move them later).
+        // Load scheduled ticks relative to the same clock that AI cooldowns will read.
+        server.getWorldData().overworldData().setGameTime(gameTime);
         Area loading = new Area(min, max);
         if (snapshotEntities) {
-          // The entities load at game time 0, like in Soulshale's new level.
-          server.getWorldData().overworldData().setGameTime(0);
           ParityHooks.seedLoads();
         }
         // `setChunkForced` loads the chunk at once (`getChunk`), which already promotes chunks
-        // and asks for their entities: those loads wait for the settle's flush too.
+        // and asks for their entities: those loads and the chunks' start of ticking wait for the
+        // settle's flushes too. A chunk that started ticking here would unpack its stored ticks
+        // in the order the workers finish, and that insertion order decides how
+        // `LevelTicks.nextTickForContainer` iterates, so which chunk's ticks run first among
+        // ticks of the same sub-tick order.
         ParityHooks.deferEntityLoads(true);
-        predecorate(level, loading);
+        deferTicking(level);
+        // Missing chunks of the overworld come from the normal generator (Soulshale's scenario
+        // world decorates them in this order too); the Nether and the End are flat.
+        if (level.dimension() == net.minecraft.world.level.Level.OVERWORLD) {
+          predecorate(level, loading);
+        }
         for (int cx = loading.minX; cx <= loading.maxX; cx++) {
           for (int cz = loading.minZ; cz <= loading.maxZ; cz++) {
             level.setChunkForced(cx, cz, true);
@@ -505,6 +608,12 @@ public final class ScenarioRecorder {
         List<Entity> spawned = new ArrayList<>();
         level.getAllEntities().forEach(spawned::add);
         for (Entity e : spawned) {
+          // A discarded chest minecart drops its loot: the items would stay (frozen in the
+          // chunks around the region) and hold ids that the scenario's entities skip.
+          if (e instanceof ContainerEntity container) {
+            container.setContainerLootTable(null);
+            container.clearItemStacks();
+          }
           e.discard();
         }
         server.drainEveryTask();
@@ -518,13 +627,26 @@ public final class ScenarioRecorder {
           JsonObject view = v.getAsJsonObject();
           JsonArray r = view.getAsJsonArray("region");
           View w = new View(view.get("dimension").getAsString(), pos(r.get(0)), pos(r.get(1)));
-          loadRegion(server, server.level(w.dimension), w.min, w.max, warmUp);
+          ServerLevel viewLevel = server.level(w.dimension);
+          if (snapshot != null) {
+            // Like the region of a snapshot: without game ticks.
+            Area loading = new Area(w.min, w.max);
+            ParityHooks.deferEntityLoads(true);
+            deferTicking(viewLevel);
+            for (int cx = loading.minX; cx <= loading.maxX; cx++) {
+              for (int cz = loading.minZ; cz <= loading.maxZ; cz++) {
+                viewLevel.setChunkForced(cx, cz, true);
+              }
+            }
+            settle(server, viewLevel, loading);
+          } else {
+            loadRegion(server, viewLevel, w.min, w.max, warmUp);
+          }
           views.add(w);
         }
       }
-      // The warm-up takes as many ticks as the chunks need to load: the scenario starts at game
-      // time 0 instead, like Soulshale's new level (camels count their pose time from it).
-      server.getWorldData().overworldData().setGameTime(0);
+      // Discard warm-up time before the scenario starts.
+      server.getWorldData().overworldData().setGameTime(gameTime);
       if (dimensions) {
         freshDragonFights(server);
       }
@@ -533,21 +655,8 @@ public final class ScenarioRecorder {
       // The setup may draw from the level random (blocks that schedule a random delay when
       // placed): it starts from the world seed, like Soulshale's new level.
       seedLevels(server, level, seed, dimensions, false);
-      if (scenario.has("setup")) {
-        for (JsonElement op : scenario.getAsJsonArray("setup")) {
-          apply(levelOf(server, op.getAsJsonObject()), op.getAsJsonObject(), false);
-        }
-      }
-      // Light is settled whenever a tick starts (see `ParityServer.settleLight`): after the
-      // setup, the entities, the actions of a tick and the tick. Not across dimensions: chunks
-      // generate there meanwhile, and waiting for their light would let more of them load.
-      boolean settleLight = !dimensions;
-      if (settleLight) {
-        server.settleLight();
-      }
-
-      timeAndDifficulty(server, level, scenario);
       entities = new ScenarioEntities(server, server.overworld());
+      entities.viewDistance = viewDistance;
       if (dimensions && snapshot != null && snapshotEntities) {
         // The snapshot's entities took the first ids while their chunks loaded: new entities
         // count on from the highest, like the server's level (an id taken twice would hide
@@ -560,6 +669,23 @@ public final class ScenarioRecorder {
         }
         entities.continueIds(highest);
       }
+      // Drops from block updates during setup need their own stream, disjoint from tick UUIDs.
+      ParityHooks.startStream(~seed);
+      if (scenario.has("setup")) {
+        for (JsonElement op : scenario.getAsJsonArray("setup")) {
+          apply(levelOf(server, op.getAsJsonObject()), op.getAsJsonObject(), false);
+        }
+      }
+      ParityHooks.stopStream();
+      // Light is settled whenever a tick starts (see `ParityServer.settleLight`): after the
+      // setup, the entities, the actions of a tick and the tick. Not across dimensions: chunks
+      // generate there meanwhile, and waiting for their light would let more of them load.
+      boolean settleLight = !dimensions;
+      if (settleLight) {
+        server.settleLight();
+      }
+
+      timeAndDifficulty(server, level, scenario);
       if (dimensions && normalEnd) {
         renumberEndCrystals(server);
       }
@@ -570,6 +696,8 @@ public final class ScenarioRecorder {
           scenario.has("player_state") && scenario.get("player_state").getAsBoolean();
       entities.sleepState =
           scenario.has("sleep_state") && scenario.get("sleep_state").getAsBoolean();
+      entities.playerRng =
+          scenario.has("player_rng") && scenario.get("player_rng").getAsBoolean();
       entities.progressState =
           scenario.has("progress_state") && scenario.get("progress_state").getAsBoolean();
       JsonArray specs = scenario.has("entities") ? scenario.getAsJsonArray("entities") : new JsonArray();
@@ -583,6 +711,9 @@ public final class ScenarioRecorder {
       // The LCG of random tick positions starts from the seed too (Vanilla seeds it from a
       // thread-local random).
       seedLevels(server, level, seed, dimensions, true);
+      if (world.has("overworld_random_state")) {
+        server.overworld().getRandom().setSeed(world.get("overworld_random_state").getAsLong() ^ 0x5DEECE66DL);
+      }
       for (int i = 0; i < specs.size(); i++) {
         JsonObject spec = specs.get(i).getAsJsonObject();
         if (!spec.get("type").getAsString().equals("minecraft:player")) {
@@ -605,8 +736,31 @@ public final class ScenarioRecorder {
       if (clientView && !dimensions) {
         throw new IllegalArgumentException("\"client_view\" needs \"dimensions\"");
       }
+      // "client_classes": the packet classes the Rust side compares (packet_class.rs).
+      java.util.Set<String> classPackets = new java.util.HashSet<>();
+      if (scenario.has("client_classes")) {
+        for (com.google.gson.JsonElement c : scenario.getAsJsonArray("client_classes")) {
+          java.util.Set<String> packets = ScenarioEntities.CLASS_PACKETS.get(c.getAsString());
+          if (packets == null) {
+            throw new IllegalArgumentException("unknown client class " + c.getAsString());
+          }
+          classPackets.addAll(packets);
+        }
+      }
+      if (!classPackets.isEmpty() && !dimensions) {
+        throw new IllegalArgumentException("\"client_classes\" need \"dimensions\"");
+      }
+      entities.clientView = clientView;
+      entities.classPackets = classPackets;
       Trace trace = new Trace(min, max, entities, light, levelRng, dimension, views, stream);
-      trace.clientView = clientView;
+      trace.clientView = clientView || !classPackets.isEmpty();
+      // Ticks the Rust side compares as sets: in a fixed order, not in the run-dependent order
+      // they were scheduled in (decoration of neighbouring chunks).
+      JsonObject worldSpec = scenario.has("world") ? scenario.getAsJsonObject("world") : null;
+      trace.unorderedTicks =
+          worldSpec != null
+              && java.util.stream.Stream.of("generated", "unordered_ticks")
+                  .anyMatch(k -> worldSpec.has(k) && worldSpec.get(k).getAsBoolean());
       trace.blockEntities =
           scenario.has("block_entities") && scenario.get("block_entities").getAsBoolean();
       trace.scores = scenario.has("scores") && scenario.get("scores").getAsBoolean();
@@ -617,8 +771,21 @@ public final class ScenarioRecorder {
           scenario.has("client_combat") && scenario.get("client_combat").getAsBoolean();
       entities.clientEffects =
           scenario.has("client_effects") && scenario.get("client_effects").getAsBoolean();
+      entities.clientRecipes =
+          scenario.has("client_recipes") && scenario.get("client_recipes").getAsBoolean();
+      entities.clientParticles =
+          scenario.has("client_particles") && scenario.get("client_particles").getAsBoolean();
       entities.clientWaypoints =
           scenario.has("client_waypoints") && scenario.get("client_waypoints").getAsBoolean();
+      entities.clientPackets =
+          scenario.has("client_packets") && scenario.get("client_packets").getAsBoolean();
+      if (entities.clientPackets) {
+        // The server's tick count is 0 at frame 0, as in Soulshale's scenario world: the game
+        // time sync every 20 ticks (and all else it times) comes in the same ticks.
+        Field tickCount = net.minecraft.server.MinecraftServer.class.getDeclaredField("tickCount");
+        tickCount.setAccessible(true);
+        tickCount.setInt(server, 0);
+      }
       trace.frame(level, 0, true);
       int ticks = scenario.get("ticks").getAsInt();
       // `"checkpoint": {"tick": t, "dir": d}` (the resync of a session replay, #392): Vanilla's
@@ -627,86 +794,101 @@ public final class ScenarioRecorder {
           scenario.has("checkpoint") ? scenario.getAsJsonObject("checkpoint") : null;
       Map<ServerLevel, Area> playerAreas = new java.util.IdentityHashMap<>();
       JsonArray actions = scenario.has("actions") ? scenario.getAsJsonArray("actions") : null;
+      // The actions by tick, in their order (a long session has thousands).
+      Map<Integer, List<JsonObject>> actionsAt = new HashMap<>();
+      if (actions != null) {
+        for (JsonElement a : actions) {
+          JsonObject action = a.getAsJsonObject();
+          actionsAt.computeIfAbsent(action.get("tick").getAsInt(), t -> new ArrayList<>()).add(action);
+        }
+      }
       if (stream != null && warmUp) {
         freshCustomSpawners(server);
       }
+      // Chunks the ticks load get their entities in the tick that asks for them.
+      ParityHooks.pinEntityLoads(true);
       for (int tick = 1; tick <= ticks; tick++) {
         for (int i = 0; i < specs.size(); i++) {
           JsonObject spec = specs.get(i).getAsJsonObject();
           if (spec.has("join") && spec.get("join").getAsInt() == tick) {
             entities.player(spec, i);
           }
+          if (spec.has("left") && spec.get("left").getAsInt() == tick) {
+            entities.leave(spec.get("name").getAsString());
+          }
         }
+        entities.tick = tick;
         entities.clientBegin();
         if (actions != null) {
           boolean acted = false;
-          for (JsonElement a : actions) {
-            JsonObject action = a.getAsJsonObject();
-            if (action.get("tick").getAsInt() == tick) {
-              acted = true;
-              String op = action.get("op").getAsString();
-              if (op.equals("force") || op.equals("unforce")) {
-                for (JsonElement c : action.getAsJsonArray("chunks")) {
-                  JsonArray xz = c.getAsJsonArray();
-                  area.add(xz.get(0).getAsInt(), xz.get(1).getAsInt());
-                  level.setChunkForced(xz.get(0).getAsInt(), xz.get(1).getAsInt(), op.equals("force"));
-                }
-                settle(server, level, area);
-              } else if (op.equals("restart")) {
-                if (dimensions) {
-                  throw new IllegalStateException("scenarios across dimensions cannot restart");
-                }
-                if (!specs.isEmpty()) {
-                  throw new IllegalStateException("scenarios with entities cannot restart");
-                }
-                // `stopServer` saves every level with its chunks and chunk tickets; the new
-                // server loads them, and `prepareLevels` loads the chunks of the saved tickets.
-                server.shutdown();
-                server =
-                    ParityServer.start(dir, seed, layers, biome, true, null, false, features);
-                rules(server, scenario);
-                level = server.level();
-                timeAndDifficulty(server, level, scenario);
-                level.getRandom().setSeed(seed);
-              } else if (op.equals("bonemeal")) {
-                // Bone meal used on the block (`BoneMealItem.growCrop`).
-                BoneMealItem.growCrop(new ItemStack(Items.BONE_MEAL), level, pos(action.get("pos")));
-              } else if (op.equals("hurt")) {
-                entities.hurt(action);
-              } else if (op.equals("use_item")
-                  || op.equals("interact")
-                  || op.equals("release_item")
-                  || op.equals("stab")
-                  || op.equals("attack_entity")) {
-                entities.useItem(action, op);
-              } else if (op.equals("lightning")) {
-                strike(level, pos(action.get("pos")));
-              } else if (op.equals("effect")) {
-                entities.effect(action);
-              } else if (op.equals("command")) {
-                // As the server, at the origin of the overworld.
-                net.minecraft.commands.CommandSourceStack source =
-                    server.createCommandSourceStack().withPosition(Vec3.ZERO);
-                String line = action.get("command").getAsString();
-                if (feedback) {
-                  // `"feedback"`: what the source got (messages as their JSON) and its results.
-                  List<String> out = trace.feedback;
-                  out.add("/" + line);
-                  source =
-                      source
-                          .withSource(new Feedback(server, level, out))
-                          .withCallback((success, result) -> out.add("result " + success + " " + result));
-                }
-                server.getCommands().performPrefixedCommand(source, line);
-              } else if (op.equals("throw_potion")) {
-                entities.throwPotion(action);
-              } else if (op.equals("use") || op.equals("attack")) {
-                entities.use(action, op.equals("attack"));
-              } else if (op.equals("packet")) {
-                entities.packet(action);
-              } else {
-                apply(levelOf(server, action), action, true);
+          for (JsonObject action : actionsAt.getOrDefault(tick, List.of())) {
+            acted = true;
+            String op = action.get("op").getAsString();
+            if (op.equals("force") || op.equals("unforce")) {
+              deferTicking(level);
+              for (JsonElement c : action.getAsJsonArray("chunks")) {
+                JsonArray xz = c.getAsJsonArray();
+                area.add(xz.get(0).getAsInt(), xz.get(1).getAsInt());
+                level.setChunkForced(xz.get(0).getAsInt(), xz.get(1).getAsInt(), op.equals("force"));
               }
+              settle(server, level, area);
+            } else if (op.equals("restart")) {
+              if (dimensions) {
+                throw new IllegalStateException("scenarios across dimensions cannot restart");
+              }
+              if (!specs.isEmpty()) {
+                throw new IllegalStateException("scenarios with entities cannot restart");
+              }
+              // `stopServer` saves every level with its chunks and chunk tickets; the new
+              // server loads them, and `prepareLevels` loads the chunks of the saved tickets.
+              ParityHooks.pinEntityLoads(false);
+              server.shutdown();
+              server =
+                  ParityServer.start(dir, seed, layers, biome, true, null, false, features);
+              rules(server, scenario);
+              level = server.level();
+              timeAndDifficulty(server, level, scenario);
+              level.getRandom().setSeed(seed);
+              untilTicking(server, level, area);
+              ParityHooks.pinEntityLoads(true);
+            } else if (op.equals("bonemeal")) {
+              // Bone meal used on the block (`BoneMealItem.growCrop`).
+              BoneMealItem.growCrop(new ItemStack(Items.BONE_MEAL), level, pos(action.get("pos")));
+            } else if (op.equals("hurt")) {
+              entities.hurt(action);
+            } else if (op.equals("use_item")
+                || op.equals("interact")
+                || op.equals("release_item")
+                || op.equals("stab")
+                || op.equals("attack_entity")) {
+              entities.useItem(action, op);
+            } else if (op.equals("lightning")) {
+              strike(level, pos(action.get("pos")));
+            } else if (op.equals("effect")) {
+              entities.effect(action);
+            } else if (op.equals("command")) {
+              // As the server, at the origin of the overworld.
+              net.minecraft.commands.CommandSourceStack source =
+                  server.createCommandSourceStack().withPosition(Vec3.ZERO);
+              String line = action.get("command").getAsString();
+              if (feedback) {
+                // `"feedback"`: what the source got (messages as their JSON) and its results.
+                List<String> out = trace.feedback;
+                out.add("/" + line);
+                source =
+                    source
+                        .withSource(new Feedback(server, level, out))
+                        .withCallback((success, result) -> out.add("result " + success + " " + result));
+              }
+              server.getCommands().performPrefixedCommand(source, line);
+            } else if (op.equals("throw_potion")) {
+              entities.throwPotion(action);
+            } else if (op.equals("use") || op.equals("attack")) {
+              entities.use(action, op.equals("attack"));
+            } else if (op.equals("packet")) {
+              entities.packet(action);
+            } else {
+              apply(levelOf(server, action), action, true);
             }
           }
           if (acted && settleLight) {
@@ -720,6 +902,8 @@ public final class ScenarioRecorder {
         server.step();
         if (settleLight) {
           server.settleLight();
+        } else {
+          server.settleChangedLight();
         }
         // The connection tick of the players (`ServerGamePacketListenerImpl.tick`), which the
         // server runs after the levels.
@@ -732,6 +916,7 @@ public final class ScenarioRecorder {
       }
       return trace.finish();
     } finally {
+      ParityHooks.pinEntityLoads(false);
       if (entities != null) {
         entities.release();
       }
@@ -764,12 +949,23 @@ public final class ScenarioRecorder {
    * loaded; saved when the server stopped, which ran no further tick) and {@code state.json}.
    */
   private static void writeCheckpoint(Path dir, Path to, JsonObject state) throws IOException {
-    Path overworld = dir.resolve("world").resolve("dimensions/minecraft/overworld");
+    Path dimensions = dir.resolve("world").resolve("dimensions");
     if (Files.exists(to)) {
       deleteTree(to);
     }
-    for (String folder : new String[] {"region", "poi", "entities"}) {
-      copyTree(overworld.resolve(folder), to.resolve("world").resolve(folder));
+    // Like a session's checkpoint: the overworld in `world/`, the others in
+    // `dimensions/<namespace>/<path>/` (#1124).
+    try (Stream<Path> found = Files.walk(dimensions, 2)) {
+      for (Path d : found.filter(p -> dimensions.relativize(p).getNameCount() == 2).toList()) {
+        Path rel = dimensions.relativize(d);
+        Path target =
+            rel.toString().equals("minecraft/overworld")
+                ? to.resolve("world")
+                : to.resolve("dimensions").resolve(rel);
+        for (String folder : new String[] {"region", "poi", "entities"}) {
+          copyTree(d.resolve(folder), target.resolve(folder));
+        }
+      }
     }
     Files.writeString(to.resolve("state.json"), state + "\n");
   }
@@ -956,7 +1152,7 @@ public final class ScenarioRecorder {
    */
   private static void settlePlayers(ParityServer server, Map<ServerLevel, Area> areas)
       throws Exception {
-    int radius = VIEW_DISTANCE + 1;
+    int radius = viewDistance + 1;
     for (ServerLevel level : server.getAllLevels()) {
       for (net.minecraft.server.level.ServerPlayer p : level.players()) {
         int cx = p.getBlockX() >> 4;
@@ -964,6 +1160,14 @@ public final class ScenarioRecorder {
         Area area = areas.computeIfAbsent(level, l -> new Area(cx, cz));
         area.add(cx - radius, cz - radius);
         area.add(cx + radius, cz + radius);
+      }
+      // The dragon fight's ticket (radius 9 around the origin while players are in the End):
+      // its chunks would otherwise load in the background and tick from a wall-time-dependent
+      // tick on. Soulshale's scenario world settles them in one step.
+      if (level.getDragonFight() != null && !level.players().isEmpty()) {
+        Area area = areas.computeIfAbsent(level, l -> new Area(0, 0));
+        area.add(-DRAGON_ARENA, -DRAGON_ARENA);
+        area.add(DRAGON_ARENA, DRAGON_ARENA);
       }
     }
     for (ServerLevel level : server.getAllLevels()) {
@@ -980,6 +1184,13 @@ public final class ScenarioRecorder {
    * its entities loaded up to full level, otherwise not accessible and without entities, and
    * dropped above the highest loaded level.
    */
+  /**
+   * Whether the settles start the chunks ticking by x, then z once everything is loaded
+   * ({@link ParityHooks#tickingExecutor}): in a snapshot, whose chunks' generation left
+   * post-processing and stored ticks behind. Soulshale's scenario world does the same.
+   */
+  private static boolean orderedTicking;
+
   private static void settle(ParityServer server, ServerLevel level, Area area) throws Exception {
     Method holder = ChunkMap.class.getDeclaredMethod("getVisibleChunkIfPresent", long.class);
     holder.setAccessible(true);
@@ -988,6 +1199,7 @@ public final class ScenarioRecorder {
     // Chunk entity loads wait until every chunk is loaded or unloaded, then run in chunk order:
     // the entities take their ids (which `ItemEntity.tick` reads) in the same order every run.
     ParityHooks.deferEntityLoads(true);
+    deferTicking(level);
     try {
       while (true) {
         runChunkSystem(server, level);
@@ -995,11 +1207,21 @@ public final class ScenarioRecorder {
           ParityHooks.flushEntityLoads();
           continue;
         }
+        // Not waiting for the entities: a chunk whose ticking promotion waits holds back the
+        // status change that asks for its entities.
+        if (ParityHooks.hasDeferredTicking()
+            && chunksLoaded(level, source, area, false)
+            && !ticketsPending(source)) {
+          ParityHooks.flushTicking();
+          continue;
+        }
         String reason = unsettled(level, source, holder, area);
         if (reason == null && ticketsPending(source)) {
           reason = "player tickets pending";
         }
-        if (reason == null && !ParityHooks.hasDeferredEntityLoads()) {
+        if (reason == null
+            && !ParityHooks.hasDeferredEntityLoads()
+            && !ParityHooks.hasDeferredTicking()) {
           return;
         }
         if (System.nanoTime() > deadline) {
@@ -1010,6 +1232,96 @@ public final class ScenarioRecorder {
     } finally {
       ParityHooks.deferEntityLoads(false);
       ParityHooks.flushEntityLoads();
+      ParityHooks.deferTicking(false);
+      ParityHooks.flushTicking();
+      orderNewTickers(level);
+    }
+  }
+
+  /**
+   * The size of each level's {@code blockEntityTickers} when its chunks were last held back
+   * from ticking ({@link #deferTicking}): the tickers after it were added by the chunks that
+   * became full since.
+   */
+  private static final Map<ServerLevel, Integer> tickerMarks = new java.util.IdentityHashMap<>();
+
+  /**
+   * Holds back the start of ticking of the chunks that load from now on ({@link
+   * ParityHooks#deferTicking}) and, in a snapshot, marks where the block entity tickers of
+   * {@code level} stand.
+   */
+  private static void deferTicking(ServerLevel level) throws ReflectiveOperationException {
+    ParityHooks.deferTicking(orderedTicking);
+    if (orderedTicking) {
+      tickerMarks.putIfAbsent(level, blockEntityTickers(level).size());
+    }
+  }
+
+  /**
+   * Puts the block entity tickers that chunks added since {@link #deferTicking} in the order of
+   * their chunks, by x, then z (stable: a chunk's own tickers keep their order). Vanilla adds a
+   * chunk's tickers when the chunk becomes full ({@code registerAllBlockEntitiesAfterLevelLoad}
+   * in the main thread task of {@code ChunkStatusTasks.full}), in the order the loading threads
+   * complete the chunks; the order decides which hopper of two chunks moves its items first and
+   * so the sub-tick order of the comparator ticks they schedule. Soulshale's scenario world
+   * does the same ({@code Level::order_new_tickers}).
+   */
+  private static void orderNewTickers(ServerLevel level) throws ReflectiveOperationException {
+    Integer mark = tickerMarks.remove(level);
+    if (mark == null) {
+      return;
+    }
+    List<net.minecraft.world.level.block.entity.TickingBlockEntity> tickers =
+        blockEntityTickers(level);
+    tickers
+        .subList(Math.min(mark, tickers.size()), tickers.size())
+        .sort(
+            Comparator.comparingInt(
+                    (net.minecraft.world.level.block.entity.TickingBlockEntity t) ->
+                        SectionPos.blockToSectionCoord(t.getPos().getX()))
+                .thenComparingInt(t -> SectionPos.blockToSectionCoord(t.getPos().getZ())));
+  }
+
+  /** {@code Level.blockEntityTickers}. */
+  @SuppressWarnings("unchecked")
+  private static List<net.minecraft.world.level.block.entity.TickingBlockEntity>
+      blockEntityTickers(ServerLevel level) throws ReflectiveOperationException {
+    Field field = net.minecraft.world.level.Level.class.getDeclaredField("blockEntityTickers");
+    field.setAccessible(true);
+    return (List<net.minecraft.world.level.block.entity.TickingBlockEntity>) field.get(level);
+  }
+
+  /**
+   * Runs the main thread's queued tasks until every chunk of {@code area} with a block ticking
+   * ticket level ticks. {@code prepareLevels} only waits until the saved tickets' chunks are
+   * full: their promotion to ticking, which unpacks their saved scheduled ticks at the game time
+   * ({@code ServerLevel.startTickingChunk}), can still wait in the queue when it ends and then
+   * runs in the first tick, after the game time advanced (every saved delay one tick longer).
+   * Only tasks run, not the entity manager: the chunks' entities still load in the first tick.
+   */
+  private static void untilTicking(ParityServer server, ServerLevel level, Area area)
+      throws Exception {
+    ServerChunkCache source = level.getChunkSource();
+    int ticking = ChunkLevel.byStatus(FullChunkStatus.BLOCK_TICKING);
+    long deadline = System.nanoTime() + 20_000_000_000L;
+    while (true) {
+      server.drainTasks();
+      boolean all = true;
+      for (int x = area.minX; x <= area.maxX && all; x++) {
+        for (int z = area.minZ; z <= area.maxZ && all; z++) {
+          long pos = ChunkPos.pack(x, z);
+          all =
+              source.chunkMap.getDistanceManager().getChunkLevel(pos, false) > ticking
+                  || level.shouldTickBlocksAt(pos);
+        }
+      }
+      if (all) {
+        return;
+      }
+      if (System.nanoTime() > deadline) {
+        throw new IllegalStateException("the restarted level's forced chunks do not tick");
+      }
+      Thread.sleep(1);
     }
   }
 
@@ -1045,6 +1357,15 @@ public final class ScenarioRecorder {
    * the others, and the entity ids would depend on the worker timing.
    */
   private static boolean chunksSettled(ServerLevel level, ServerChunkCache source, Area area) {
+    return chunksLoaded(level, source, area, true);
+  }
+
+  /**
+   * Whether every chunk around the area is accessible as its ticket level says, and with {@code
+   * entities} also has its entities loaded (or held back) up to full level.
+   */
+  private static boolean chunksLoaded(
+      ServerLevel level, ServerChunkCache source, Area area, boolean entities) {
     int margin = SETTLE_MARGIN;
     for (int x = area.minX - margin; x <= area.maxX + margin; x++) {
       for (int z = area.minZ - margin; z <= area.maxZ + margin; z++) {
@@ -1053,7 +1374,8 @@ public final class ScenarioRecorder {
         if ((source.getChunkNow(x, z) != null) != full) {
           return false;
         }
-        if (full
+        if (entities
+            && full
             && !level.areEntitiesLoaded(ChunkPos.pack(x, z))
             && !ParityHooks.isEntityLoadDeferred(x, z)) {
           return false;
@@ -1093,11 +1415,8 @@ public final class ScenarioRecorder {
         boolean entities = level.areEntitiesLoaded(key);
         Object h = holder.invoke(source.chunkMap, key);
         boolean dropped = ticketLevel <= ChunkLevel.MAX_LEVEL || h == null;
-        // Promoted (ticking, entity ticking) or demoted as the ticket level says.
         boolean promoted =
-            h == null
-                || ((net.minecraft.server.level.ChunkHolder) h).getFullStatus()
-                    == ChunkLevel.fullStatus(ticketLevel);
+            h == null || promoted(level, (net.minecraft.server.level.ChunkHolder) h, ticketLevel);
         if (accessible != full || entities != full || !dropped || !promoted) {
           return String.format(
               "chunk %d, %d: level %d, accessible %b, entities %b, dropped %b, promoted %b",
@@ -1106,6 +1425,32 @@ public final class ScenarioRecorder {
       }
     }
     return null;
+  }
+
+  /**
+   * Whether the chunk is promoted (ticking, entity ticking) or demoted as its ticket level says.
+   * {@code ChunkHolder.getFullStatus} only reads the ticket level: the promotions themselves
+   * complete on worker threads and then run on the main thread, so on a busy host a chunk could
+   * start the first tick without being ticking, and the shuffle of the spawn candidates
+   * ({@code ServerChunkCache.tickChunks}, from the level random) drew fewer values. Demotions
+   * take effect at once.
+   */
+  private static boolean promoted(
+      ServerLevel level, net.minecraft.server.level.ChunkHolder holder, int ticketLevel) {
+    FullChunkStatus status = ChunkLevel.fullStatus(ticketLevel);
+    boolean ticking = holder.getTickingChunk() != null;
+    boolean entityTicking =
+        holder.getEntityTickingChunkFuture().getNow(null) instanceof
+                net.minecraft.server.level.ChunkResult<?> r
+            && r.isSuccess();
+    // The status change (`ChunkMap.onFullChunkStatusChange`) runs on the main thread after the
+    // future: only then do the chunk's entities tick.
+    boolean entitiesTick =
+        level.isPositionEntityTicking(holder.getPos().getWorldPosition());
+    boolean wantEntities = status.isOrAfter(FullChunkStatus.ENTITY_TICKING);
+    return ticking == status.isOrAfter(FullChunkStatus.BLOCK_TICKING)
+        && entityTicking == wantEntities
+        && entitiesTick == wantEntities;
   }
 
   /**
@@ -1204,6 +1549,37 @@ public final class ScenarioRecorder {
     }
   }
 
+  /**
+   * Copies a snapshot's {@code data} folder {@code from} with its subfolders to {@code to}, all
+   * but its chunk tickets ({@code minecraft/chunk_tickets.dat}); a missing {@code from} copies
+   * nothing. A scenario's forced chunks are its own ({@code world.forced}, {@code force} and
+   * {@code unforce}): the tickets a snapshot was saved with (the {@code /forceload} of a parity
+   * world's preparation) would tick chunks the scenario does not hold, and every one of them
+   * draws from the level random ({@code ServerLevel.tickChunk}). Soulshale's harness leaves them
+   * out too ({@code server_world::folder::copy_snapshot_data}).
+   */
+  private static void copySnapshotData(Path from, Path to) throws IOException {
+    copySnapshotData(from, to, from);
+  }
+
+  private static void copySnapshotData(Path from, Path to, Path root) throws IOException {
+    if (!Files.isDirectory(from)) {
+      return;
+    }
+    Files.createDirectories(to);
+    try (Stream<Path> files = Files.list(from)) {
+      for (Path f : files.toList()) {
+        Path target = to.resolve(f.getFileName().toString());
+        if (Files.isDirectory(f)) {
+          copySnapshotData(f, target, root);
+        } else if (Files.isRegularFile(f)
+            && !root.relativize(f).equals(Path.of("minecraft", "chunk_tickets.dat"))) {
+          Files.copy(f, target);
+        }
+      }
+    }
+  }
+
   private static void deleteTree(Path dir) throws IOException {
     try (Stream<Path> paths = Files.walk(dir)) {
       for (Path p : paths.sorted(Comparator.reverseOrder()).toList()) {
@@ -1263,12 +1639,16 @@ public final class ScenarioRecorder {
     private final boolean light;
     private final boolean levelRng;
     private int[] last;
+    /** Per section of the region ({@code SectionPos.asLong}): its {@link #section} at the last frame. */
+    private final Map<Long, Object> sections = new HashMap<>();
+    private final FriendlyByteBuf sectionBytes = new FriendlyByteBuf(Unpooled.buffer());
     private final ScenarioEntities names;
     /** The dimension of the region. */
     private final String dimension;
     private final List<View> views;
-    /** Frames hold the raw packets of the players' clients ({@code "client_view"}). */
+    /** Frames hold the players' packets ({@code "client_view"}, {@code "client_classes"}). */
     boolean clientView;
+    boolean unorderedTicks;
     /** Frames hold the block entities of the region ({@code "block_entities"}, #244). */
     boolean blockEntities;
     /** Frames hold the scoreboard and the command storage ({@code "scores"}, #352). */
@@ -1334,17 +1714,129 @@ public final class ScenarioRecorder {
     }
 
     /**
+     * What a position reads as: its block state, or {@link #UNLOADED} in a chunk that is not
+     * accessible (reading it would load it).
+     */
+    private static Object read(ServerLevel level, BlockPos p) {
+      boolean loaded = level.getChunkSource().getChunkNow(p.getX() >> 4, p.getZ() >> 4) != null;
+      return loaded ? level.getBlockState(p) : UNLOADED;
+    }
+
+    private int index(Object read) {
+      return read instanceof BlockState state ? index(state) : index((String) read);
+    }
+
+    /**
+     * The block container of section {@code cy} of the chunk at {@code cx, cz} as {@code
+     * PalettedContainer.write} serializes it, {@link #UNLOADED_SECTION} if the chunk is not
+     * accessible, {@code null} outside its sections. Equal bytes are equal block states, so a
+     * section whose bytes did not change since the last frame reads the same everywhere.
+     */
+    private Object section(ServerLevel level, int cx, int cy, int cz) {
+      LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+      if (chunk == null) {
+        return UNLOADED_SECTION;
+      }
+      int index = chunk.getSectionIndexFromSectionY(cy);
+      if (index < 0 || index >= chunk.getSections().length) {
+        return null;
+      }
+      sectionBytes.clear();
+      chunk.getSection(index).getStates().write(sectionBytes);
+      byte[] bytes = new byte[sectionBytes.readableBytes()];
+      sectionBytes.getBytes(0, bytes);
+      return bytes;
+    }
+
+    private static boolean sameSection(Object a, Object b) {
+      return a == b || (a instanceof byte[] x && b instanceof byte[] y && Arrays.equals(x, y));
+    }
+
+    /** Takes the state of every section of the region as the last frame's ({@link #section}). */
+    private void rememberSections(ServerLevel level) {
+      sections.clear();
+      for (int cz = min.getZ() >> 4; cz <= max.getZ() >> 4; cz++) {
+        for (int cx = min.getX() >> 4; cx <= max.getX() >> 4; cx++) {
+          for (int cy = min.getY() >> 4; cy <= max.getY() >> 4; cy++) {
+            sections.put(SectionPos.asLong(cx, cy, cz), section(level, cx, cy, cz));
+          }
+        }
+      }
+    }
+
+    /**
+     * Reads again the blocks of the sections that changed since the last frame ({@link
+     * #section}) into {@link #last}; returns the indices of the blocks that changed, ascending.
+     * New palette entries are added in that order, as a full scan in y, z, x order adds them.
+     */
+    private int[] rescan(ServerLevel level, int sx, int sz) {
+      BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
+      List<long[]> pending = new ArrayList<>();
+      List<Object> reads = new ArrayList<>();
+      for (int cz = min.getZ() >> 4; cz <= max.getZ() >> 4; cz++) {
+        for (int cx = min.getX() >> 4; cx <= max.getX() >> 4; cx++) {
+          for (int cy = min.getY() >> 4; cy <= max.getY() >> 4; cy++) {
+            long key = SectionPos.asLong(cx, cy, cz);
+            Object now = section(level, cx, cy, cz);
+            if (now != null && sameSection(sections.get(key), now)) {
+              continue;
+            }
+            sections.put(key, now);
+            int x0 = Math.max(min.getX(), cx << 4);
+            int x1 = Math.min(max.getX(), (cx << 4) + 15);
+            int y0 = Math.max(min.getY(), cy << 4);
+            int y1 = Math.min(max.getY(), (cy << 4) + 15);
+            int z0 = Math.max(min.getZ(), cz << 4);
+            int z1 = Math.min(max.getZ(), (cz << 4) + 15);
+            for (int y = y0; y <= y1; y++) {
+              for (int z = z0; z <= z1; z++) {
+                for (int x = x0; x <= x1; x++) {
+                  p.set(x, y, z);
+                  Object read = read(level, p);
+                  int i = ((y - min.getY()) * sz + (z - min.getZ())) * sx + (x - min.getX());
+                  Integer known =
+                      read instanceof BlockState state ? stateIndex.get(state) : palette.get(read);
+                  if (known == null || known != last[i]) {
+                    pending.add(new long[] {i, reads.size()});
+                    reads.add(read);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      pending.sort(Comparator.comparingLong(e -> e[0]));
+      int[] changed = new int[pending.size()];
+      int n = 0;
+      for (long[] e : pending) {
+        int i = (int) e[0];
+        int now = index(reads.get((int) e[1]));
+        if (now != last[i]) {
+          last[i] = now;
+          changed[n++] = i;
+        }
+      }
+      return Arrays.copyOf(changed, n);
+    }
+
+    /**
      * Records the frame of {@code tick}. The observation leaves the game as it was: its
      * {@code getChunkNow} reads put chunks into the chunk cache ({@code lastChunkPos}), which
      * decides whether a later {@code getBlockState} resets an {@code unknown} ticket, so the
      * cache is restored afterwards.
      */
     void frame(ServerLevel level, int tick, boolean full) throws Exception {
+      long started = System.nanoTime();
+      if (full) {
+        setupNanos = started - recordStart;
+      }
       Object[] cache = saveChunkCache(level.getChunkSource());
       try {
         observe(level, tick, full);
       } finally {
         restoreChunkCache(level.getChunkSource(), cache);
+        observeNanos += System.nanoTime() - started;
       }
     }
 
@@ -1352,18 +1844,21 @@ public final class ScenarioRecorder {
       int sx = max.getX() - min.getX() + 1;
       int sy = max.getY() - min.getY() + 1;
       int sz = max.getZ() - min.getZ() + 1;
-      int[] blocks = new int[sx * sy * sz];
-      BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
-      int i = 0;
-      for (int y = 0; y < sy; y++) {
-        for (int z = 0; z < sz; z++) {
-          for (int x = 0; x < sx; x++) {
-            p.set(min.getX() + x, min.getY() + y, min.getZ() + z);
-            // Reading a position of a chunk that is not accessible would load it.
-            boolean loaded = level.getChunkSource().getChunkNow(p.getX() >> 4, p.getZ() >> 4) != null;
-            blocks[i++] = loaded ? index(level.getBlockState(p)) : index(UNLOADED);
+      boolean all = full || last == null;
+      int[] blocks = all ? new int[sx * sy * sz] : last;
+      int[] changed = all ? null : rescan(level, sx, sz);
+      if (all) {
+        BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
+        int i = 0;
+        for (int y = 0; y < sy; y++) {
+          for (int z = 0; z < sz; z++) {
+            for (int x = 0; x < sx; x++) {
+              p.set(min.getX() + x, min.getY() + y, min.getZ() + z);
+              blocks[i++] = index(read(level, p));
+            }
           }
         }
+        rememberSections(level);
       }
       StringBuilder sb = new StringBuilder("{\"tick\":").append(tick);
       if (stream != null && streamedPalette < paletteOrder.size()) {
@@ -1391,8 +1886,8 @@ public final class ScenarioRecorder {
       } else {
         sb.append(",\"changes\":[");
         boolean first = true;
-        for (int j = 0; j < blocks.length; j++) {
-          if (blocks[j] != last[j]) {
+        for (int j : changed) {
+          {
             int x = j % sx;
             int z = j / sx % sz;
             int y = j / (sx * sz);
@@ -1719,7 +2214,15 @@ public final class ScenarioRecorder {
           }
         }
       }
-      all.sort(ScheduledTick.DRAIN_ORDER);
+      if (unorderedTicks) {
+        all.sort(
+            Comparator.<ScheduledTick<T>>comparingLong(ScheduledTick::triggerTick)
+                .thenComparing(ScheduledTick::priority)
+                .thenComparingLong(t -> t.pos().asLong())
+                .thenComparing(t -> name.apply(t.type())));
+      } else {
+        all.sort(ScheduledTick.DRAIN_ORDER);
+      }
       long now = level.getGameTime();
       sb.append('[');
       for (int i = 0; i < all.size(); i++) {

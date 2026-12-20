@@ -2,6 +2,10 @@
 //!
 //! Entries never span two words; a word holds `64 / bits` entries, the first in the lowest bits.
 //! Words are stored as big-endian bytes, which is the wire layout, so encoding is a plain copy.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "bit packing: every narrowing cast takes a value masked or bounded to the target width"
+)]
 
 /// One packed 64-bit word, big-endian.
 pub type Word = [u8; 8];
@@ -119,6 +123,37 @@ macro_rules! with_const_bits {
             _ => $fallback,
         }
     };
+}
+
+/// Count palette indices, folding a uniform word into a single increment.
+/// Neither padding bits nor the unused slots of the last word contribute.
+pub(crate) fn histogram(data: &[Word], bits: u8, entries: usize, counts: &mut [u32; 256]) {
+    macro_rules! count {
+        ($b:literal) => {{
+            const PER: usize = 64 / $b;
+            const MASK: u64 = (1 << $b) - 1;
+            const USED: u64 = u64::MAX >> (64 - PER * $b);
+            let full = entries / PER;
+            for word in &data[..full] {
+                let value = u64::from_be_bytes(*word) & USED;
+                let first = value & MASK;
+                if value == first * (USED / MASK) {
+                    counts[first as usize] += PER as u32;
+                } else {
+                    for i in 0..PER {
+                        counts[((value >> (i * $b)) & MASK) as usize] += 1;
+                    }
+                }
+            }
+            if let Some(word) = data.get(full) {
+                let value = u64::from_be_bytes(*word);
+                for i in 0..entries % PER {
+                    counts[((value >> (i * $b)) & MASK) as usize] += 1;
+                }
+            }
+        }};
+    }
+    with_const_bits!(bits, count, unreachable!("indirect palette width"));
 }
 
 /// Packs `values` into fresh storage of `bits` bits.

@@ -3,6 +3,8 @@
 //! Buffers are plain `[f32]` slices in the volume's index order: Y fastest, then X, then Z
 //! (`index = y + (x + z * size_x) * size_y`), exactly as Vanilla's `DensityBuffer`.
 
+use soulshale_base::jcast;
+
 /// A grid of `size_x × size_y × size_z` sample points starting at a block position with a block
 /// step per axis (`DensityVolume`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,7 +70,33 @@ impl DensityVolume {
     /// `indexUnchecked(x, y, z)`.
     #[inline]
     pub const fn index(&self, x: i32, y: i32, z: i32) -> usize {
-        (y + (x + z * self.size_x) * self.size_y) as usize
+        jcast::index(y + (x + z * self.size_x) * self.size_y)
+    }
+
+    /// The index of `(x, y, z)` in Vanilla's own buffer order since 26.4 (Y fastest, then Z,
+    /// then X: `y + (z + x * size_z) * size_y`). Buffers here keep the Z-major order above;
+    /// the values do not depend on it.
+    #[inline]
+    #[allow(
+        clippy::cast_sign_loss,
+        reason = "coordinates inside the volume and its sizes are non-negative"
+    )]
+    pub const fn vanilla_index(&self, x: i32, y: i32, z: i32) -> usize {
+        (y + (z + x * self.size_z) * self.size_y) as usize
+    }
+
+    /// `values` (in this volume's index order) reordered into Vanilla's buffer order
+    /// ([`Self::vanilla_index`]).
+    pub fn to_vanilla_order<T: Copy + Default>(&self, values: &[T]) -> Vec<T> {
+        let mut out = vec![T::default(); values.len()];
+        for z in 0..self.size_z {
+            for x in 0..self.size_x {
+                for y in 0..self.size_y {
+                    out[self.vanilla_index(x, y, z)] = values[self.index(x, y, z)];
+                }
+            }
+        }
+        out
     }
 
     /// Block X of grid column `x`.
@@ -107,10 +135,14 @@ impl DensityVolume {
     /// Number of sample points.
     #[inline]
     pub const fn len(&self) -> usize {
-        (self.size_x * self.size_y * self.size_z) as usize
+        jcast::index(self.size_x * self.size_y * self.size_z)
     }
 
     /// Always `false`: volumes have at least one point.
+    #[allow(
+        clippy::unused_self,
+        reason = "pairs with len(); volumes always hold a point"
+    )]
     pub const fn is_empty(&self) -> bool {
         false
     }

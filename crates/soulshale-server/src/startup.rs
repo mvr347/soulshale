@@ -2,7 +2,8 @@
 //! took, logged at debug level once the server is up (`SOULSHALE_LOG=debug`), and the lines of
 //! a start the console marks in the colours of the commands.
 
-use std::time::{Duration, Instant};
+use soulshale_platform::time::{Duration, Instant};
+use std::fmt::Write as _;
 
 use soulshale_protocol::text::style;
 
@@ -10,21 +11,32 @@ use soulshale_protocol::text::style;
 pub(crate) struct StartupPhases {
     last: Instant,
     laps: Vec<(&'static str, Duration)>,
+    /// Told each finished step ([`crate::ServerEvent::Starting`]).
+    events: crate::events::Events,
 }
 
+/// About the steps a start takes ([`StartupPhases::lap`] calls), for the progress in percent.
+const STEPS: usize = 36;
+
 impl StartupPhases {
-    pub(crate) fn new() -> StartupPhases {
+    pub(crate) fn new(events: crate::events::Events) -> StartupPhases {
         StartupPhases {
-            last: Instant::now(),
+            last: soulshale_platform::time::now(),
             laps: Vec::with_capacity(32),
+            events,
         }
     }
 
     /// Ends the step `name`.
     pub(crate) fn lap(&mut self, name: &'static str) {
-        let now = Instant::now();
+        let now = soulshale_platform::time::now();
         self.laps.push((name, now - self.last));
         self.last = now;
+        let done = self.laps.len();
+        self.events.emit(|| crate::ServerEvent::Starting {
+            step: name,
+            percent: u8::try_from((done * 100 / STEPS).min(99)).unwrap_or(99),
+        });
     }
 
     /// Logs every step that took at least a millisecond.
@@ -36,7 +48,7 @@ impl StartupPhases {
         for (name, took) in &self.laps {
             let ms = took.as_secs_f64() * 1000.0;
             if ms >= 1.0 {
-                line.push_str(&format!(" {name} {ms:.0},"));
+                let _ = write!(line, " {name} {ms:.0},");
             }
         }
         line.pop();

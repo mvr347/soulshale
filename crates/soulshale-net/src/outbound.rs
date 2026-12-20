@@ -39,10 +39,13 @@ pub(crate) enum Out {
     Batch(Vec<u8>, Option<usize>, BatchMark),
     /// An encoded packet body the listeners of the packet tap do not see.
     Untapped(Vec<u8>),
-    /// Compression on from here (sent after `login_compression`).
+    /// Compression on from here (after `login_acknowledged`).
     Compression(i32),
-    /// Encryption on from here (after the key exchange).
-    Encryption([u8; 16]),
+    /// Encryption with this key and IV from here on (the 26.4 login).
+    Encryption([u8; 16], [u8; 16]),
+    /// Encryption with this secret as key and IV from here on (the login before 26.4, for
+    /// clients of older versions).
+    LegacyEncryption([u8; 16]),
     /// Translate every packet from here for a client of an older version.
     Adapter(Box<ClientboundHalf>),
     /// The protocol state of the packets from here (for the packet tap).
@@ -73,7 +76,7 @@ enum Queued {
 /// A TCP writer's socket and cipher state after [`Out::Detach`].
 #[derive(Debug)]
 pub(crate) struct Detached {
-    pub(crate) socket: tokio::net::tcp::OwnedWriteHalf,
+    pub(crate) socket: soulshale_platform::net::tcp::OwnedWriteHalf,
     pub(crate) cipher: Option<[u8; 32]>,
 }
 
@@ -89,6 +92,22 @@ impl Out {
     }
 }
 
+/// The heap bytes of one connection's receive and send buffers, kept up to date by its reader
+/// and its writer (`/soulshale memory`).
+#[derive(Debug, Default)]
+pub(crate) struct Buffers {
+    pub(crate) read: AtomicUsize,
+    pub(crate) write: AtomicUsize,
+}
+
+impl Buffers {
+    pub(crate) fn bytes(&self) -> usize {
+        self.read
+            .load(Ordering::Relaxed)
+            .saturating_add(self.write.load(Ordering::Relaxed))
+    }
+}
+
 /// Sends packets to one connection. Cheap to clone; usable from any thread.
 #[derive(Debug, Clone)]
 pub struct Outbound {
@@ -100,6 +119,7 @@ pub struct Outbound {
     closed: Arc<AtomicBool>,
     /// The last compression threshold queued ([`NO_COMPRESSION`] = off).
     threshold: Arc<AtomicUsize>,
+    buffers: Arc<Buffers>,
     /// The last packets the writer wrote.
     sent: Arc<SentLog>,
     /// The connection's number for the packet tap.
@@ -171,8 +191,10 @@ impl Outbound {
         let congested = Arc::new(AtomicBool::new(false));
         let cause = Arc::new(OnceLock::new());
         let urgent = Arc::new(Urgent::default());
+        let buffers = Arc::new(Buffers::default());
         let rx = OutReceiver {
             rx,
+            buffers: Arc::clone(&buffers),
             queued: Arc::clone(&queued),
             ended: 0,
             closed: Arc::clone(&closed),
@@ -189,6 +211,7 @@ impl Outbound {
                 max_bytes,
                 closed,
                 threshold: Arc::new(AtomicUsize::new(NO_COMPRESSION)),
+                buffers,
                 sent: Arc::new(SentLog::new()),
                 connection,
                 flushes,
@@ -295,6 +318,16 @@ impl Outbound {
         self.connection
     }
 
+    /// The heap bytes of the connection's buffers, the reader's part of which it keeps.
+    pub(crate) fn buffers(&self) -> &Buffers {
+        &self.buffers
+    }
+
+    /// The bytes queued for the connection and not written yet.
+    pub(crate) fn queued_bytes(&self) -> usize {
+        self.queued.load(Ordering::Relaxed)
+    }
+
     /// Queues many packets as one entry: frames built with [`encode_frame`] for `threshold`
     /// (best this connection's, [`Outbound::threshold`]). The packets of a batch pass the
     /// receiver stage of the packet tap only: whoever encodes them for many receivers runs
@@ -378,6 +411,8 @@ impl Outbound {
 #[derive(Debug)]
 pub(crate) struct OutReceiver {
     rx: mpsc::UnboundedReceiver<Queued>,
+    /// The writer's part of the connection's buffers.
+    buffers: Arc<Buffers>,
     /// The bytes queued for the connection, for the messages of ended sessions.
     queued: Arc<AtomicUsize>,
     /// Play sessions up to this one have ended: their messages are dropped.
@@ -436,6 +471,11 @@ impl OutReceiver {
                 return Next::Idle;
             }
         }
+    }
+
+    /// Whether nothing is queued.
+    fn is_empty(&self) -> bool {
+        self.rx.is_empty()
     }
 
     pub(crate) fn try_recv(&mut self) -> Result<Out, mpsc::error::TryRecvError> {
@@ -705,6 +745,27 @@ fn untranslatable(
 }
 
 impl Wire {
+    /// Frames what the adapter held back for the end of a batch ([`ClientboundHalf::flush`]).
+    /// Returns false when the connection is to close.
+    fn flush_adapter(&mut self) -> bool {
+        let Some(a) = self.adapter.as_mut() else {
+            return true;
+        };
+        a.flush();
+        let mut open = true;
+        while let Some(t) = a.pending() {
+            open &= self.encoder.body(t, &mut self.buf).is_ok() || self.degrade;
+        }
+        open
+    }
+
+    /// Heap bytes of the send buffer and the framer's scratch buffers.
+    fn heap_bytes(&self) -> usize {
+        self.buf
+            .capacity()
+            .saturating_add(self.encoder.heap_bytes())
+    }
+
     /// Appends a message to the write buffer. Returns false when the connection is to close.
     fn write(&mut self, msg: Out) -> bool {
         let Self {
@@ -738,8 +799,8 @@ impl Wire {
                 }
                 None => write_body(encoder, buf, &body, play, degrade),
             },
-            Out::Shared(p) => match adapter.as_mut() {
-                Some(a) => {
+            Out::Shared(p) => {
+                if let Some(a) = adapter.as_mut() {
                     let mut open = match a.translate_shared(&p) {
                         Some(t) => {
                             encoder.body(t, buf).is_ok()
@@ -751,8 +812,7 @@ impl Wire {
                         open &= encoder.body(t, buf).is_ok() || degrade;
                     }
                     open
-                }
-                None => {
+                } else {
                     let threshold = encoder.threshold();
                     // A recompressed copy is small already.
                     let large = p.len() >= compression::MIN_BYTES && !p.is_recompressed();
@@ -795,7 +855,7 @@ impl Wire {
                         _ => write_body(encoder, buf, p.body(), play, degrade),
                     }
                 }
-            },
+            }
             Out::Batch(frames, threshold, _) => match adapter.as_mut() {
                 Some(a) => for_each_body(&frames, threshold, |body| {
                     match a.translate(body) {
@@ -815,7 +875,11 @@ impl Wire {
                 encoder.set_compression(t);
                 true
             }
-            Out::Encryption(secret) => {
+            Out::Encryption(key, iv) => {
+                encoder.enable_encryption_iv(&key, &iv);
+                true
+            }
+            Out::LegacyEncryption(secret) => {
                 encoder.enable_encryption(&secret);
                 true
             }
@@ -841,7 +905,7 @@ fn timed_frame(
     auto: &mut AutoLevel,
     level: i32,
 ) -> Vec<u8> {
-    let started = std::time::Instant::now();
+    let started = soulshale_platform::time::now();
     let mut f = Vec::new();
     let _ = encode_frame(body, threshold, codec, &mut f);
     auto.compressed(level, body.len(), f.len(), started.elapsed());
@@ -869,7 +933,7 @@ const DRAIN_BYTES: usize = 1 << 20;
 /// client closes it (after the disconnect packet and the end of the stream) or the drain gives
 /// up. Closing a socket with unread data sends a reset, and a client that gets it may lose the
 /// packets it has not handled yet, the disconnect reason among them ("connection reset", #601).
-pub(crate) async fn drain(mut read: tokio::net::tcp::OwnedReadHalf) {
+pub(crate) async fn drain(mut read: soulshale_platform::net::tcp::OwnedReadHalf) {
     let mut buf = [0u8; 4096];
     let mut left = DRAIN_BYTES;
     let _ = tokio::time::timeout(DRAIN_TIME, async {
@@ -894,17 +958,17 @@ const MIN_WINDOW_BYTES: usize = 16 * 1024;
 /// When a writer has to be done once its connection is closed ([`CLOSE_GRACE`]).
 struct Closing {
     closed: Arc<AtomicBool>,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<soulshale_platform::time::Instant>,
 }
 
 impl Closing {
     /// The time left before the writer gives up: `None` while the connection is open.
     fn left(&mut self) -> Option<Duration> {
         if self.deadline.is_none() && self.closed.load(Ordering::Relaxed) {
-            self.deadline = std::time::Instant::now().checked_add(CLOSE_GRACE);
+            self.deadline = soulshale_platform::time::now().checked_add(CLOSE_GRACE);
         }
         self.deadline
-            .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+            .map(|d| d.saturating_duration_since(soulshale_platform::time::now()))
     }
 }
 
@@ -917,7 +981,7 @@ async fn write_bounded<W: tokio::io::AsyncWrite + Unpin>(
     timeout: Duration,
     closing: &mut Closing,
 ) -> std::io::Result<()> {
-    let mut window = std::time::Instant::now();
+    let mut window = soulshale_platform::time::now();
     let mut window_bytes = 0usize;
     while !data.is_empty() {
         let wait = match closing.left() {
@@ -937,7 +1001,7 @@ async fn write_bounded<W: tokio::io::AsyncWrite + Unpin>(
             if window_bytes < MIN_WINDOW_BYTES {
                 return Err(std::io::ErrorKind::TimedOut.into());
             }
-            window = std::time::Instant::now();
+            window = soulshale_platform::time::now();
             window_bytes = 0;
         }
     }
@@ -950,7 +1014,7 @@ async fn write_bounded<W: tokio::io::AsyncWrite + Unpin>(
     reason = "the parts of one connection's writer"
 )]
 pub(crate) async fn tcp_writer(
-    mut socket: tokio::net::tcp::OwnedWriteHalf,
+    mut socket: soulshale_platform::net::tcp::OwnedWriteHalf,
     mut rx: OutReceiver,
     queued: Arc<AtomicUsize>,
     levels: compression::Levels,
@@ -990,6 +1054,7 @@ pub(crate) async fn tcp_writer(
                 Next::Idle => {
                     wire.buf = Vec::new();
                     wire.encoder.trim(0);
+                    rx.buffers.write.store(wire.heap_bytes(), Ordering::Relaxed);
                     holds = false;
                     continue;
                 }
@@ -1041,6 +1106,10 @@ pub(crate) async fn tcp_writer(
                 more = true;
             }
         }
+        // Packets the multi-version layer holds for the end of a batch (one tick).
+        if !wire.flush_adapter() {
+            break;
+        }
         if !wire.buf.is_empty() {
             let done = match socket.try_write(&wire.buf) {
                 Ok(n) => n,
@@ -1053,7 +1122,7 @@ pub(crate) async fn tcp_writer(
             if done < wire.buf.len() {
                 // The link is slower than what was sent: the senders hold back meanwhile.
                 congested.store(true, Ordering::Relaxed);
-                let started = std::time::Instant::now();
+                let started = soulshale_platform::time::now();
                 let written = write_bounded(
                     &mut socket,
                     wire.buf.get(done..).unwrap_or_default(),
@@ -1084,6 +1153,7 @@ pub(crate) async fn tcp_writer(
             wire.buf = Vec::with_capacity(8192);
         }
         wire.encoder.trim(IDLE_BUFFER_MAX);
+        rx.buffers.write.store(wire.heap_bytes(), Ordering::Relaxed);
     }
     // A failed write leaves the stream in an unknown state: it ends instead.
     if let Some(to) = detach.filter(|_| rx.cause.get().is_none()) {
@@ -1184,7 +1254,8 @@ pub(crate) async fn virtual_writer(
                     continue;
                 }
                 Out::Compression(_)
-                | Out::Encryption(_)
+                | Out::Encryption(..)
+                | Out::LegacyEncryption(_)
                 | Out::Resume(_)
                 | Out::State(_)
                 | Out::Player(..)
@@ -1197,6 +1268,21 @@ pub(crate) async fn virtual_writer(
                 break 'messages;
             }
             for body in more {
+                if tx.send(body).await.is_err() {
+                    return;
+                }
+            }
+        }
+        // Nothing more queued: the end of a batch, for what the adapter holds back.
+        if rx.is_empty()
+            && let Some(a) = adapter.as_mut()
+        {
+            a.flush();
+            let mut held = Vec::new();
+            while let Some(t) = a.pending() {
+                held.push(t.to_vec());
+            }
+            for body in held {
                 if tx.send(body).await.is_err() {
                     return;
                 }
@@ -1217,276 +1303,4 @@ fn record(sent: &SentLog, ms: u64, msg: &Out) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use soulshale_protocol::tap::{Interceptor, Mask};
-
-    /// A peer that stops reading makes the write fail after the timeout instead of hanging;
-    /// one that reads gets everything.
-    #[test]
-    fn writes_give_up_without_progress() {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-        else {
-            panic!("runtime");
-        };
-        rt.block_on(async {
-            let timeout = Duration::from_millis(50);
-            let (mut stalled, _peer) = tokio::io::duplex(64);
-            let mut open_conn = Closing {
-                closed: Arc::new(AtomicBool::new(false)),
-                deadline: None,
-            };
-            let r = write_bounded(&mut stalled, &[0; 4096], timeout, &mut open_conn).await;
-            assert_eq!(r.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut));
-            // A closed connection past its grace gives up even though the peer reads.
-            let (mut reading, mut drain) = tokio::io::duplex(64);
-            tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut drain, &mut tokio::io::sink()).await;
-            });
-            let mut closed = Closing {
-                closed: Arc::new(AtomicBool::new(true)),
-                deadline: Some(std::time::Instant::now()),
-            };
-            let r = write_bounded(&mut reading, &[0; 4096], timeout, &mut closed).await;
-            assert_eq!(r.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut));
-            let (mut open, mut reader) = tokio::io::duplex(64);
-            let read = tokio::spawn(async move {
-                let mut all = Vec::new();
-                let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut all).await;
-                all.len()
-            });
-            assert!(
-                write_bounded(
-                    &mut open,
-                    &[0; 4096],
-                    Duration::from_secs(5),
-                    &mut open_conn
-                )
-                .await
-                .is_ok()
-            );
-            drop(open);
-            assert_eq!(read.await.ok(), Some(4096));
-        });
-    }
-
-    /// Listeners on packet ids 7 (rewritten per receiver), 8 (cancelled per receiver) and 9
-    /// (rewritten per broadcast).
-    struct Listeners;
-
-    impl Interceptor for Listeners {
-        fn broadcast(&self, _: State, id: i32, body: &[u8]) -> Verdict<Vec<u8>> {
-            if id == 9 {
-                Verdict::Replace([body, &[0xbb]].concat())
-            } else {
-                Verdict::Pass
-            }
-        }
-        fn clientbound(&self, peer: Peer, state: State, id: i32, body: &[u8]) -> Verdict<Vec<u8>> {
-            assert_eq!(state, State::Play);
-            match id {
-                7 => Verdict::Replace([body, &[u8::try_from(peer.player).unwrap_or(0)]].concat()),
-                8 => Verdict::Drop,
-                _ => Verdict::Pass,
-            }
-        }
-        fn clientbound_around(
-            &self,
-            peer: Peer,
-            state: State,
-            id: i32,
-            body: &[u8],
-            around: &mut Around,
-        ) -> Verdict<Vec<u8>> {
-            if id == 4 {
-                around.before.push(vec![1, 0xaa]);
-                around.after.push(vec![2, 0xbb]);
-            }
-            self.clientbound(peer, state, id, body)
-        }
-        fn serverbound(&self, _: Peer, _: State, _: i32, _: &[u8]) -> Verdict<Vec<u8>> {
-            Verdict::Pass
-        }
-    }
-
-    fn tap(listen: bool) -> OutTap {
-        let tap = Arc::new(PacketTap::new());
-        tap.install(Arc::new(Listeners));
-        if listen {
-            let mut mask = Mask::default();
-            mask.set(Stage::Receiver, State::Play, 4);
-            mask.set(Stage::Receiver, State::Play, 7);
-            mask.set(Stage::Receiver, State::Play, 8);
-            mask.set(Stage::Broadcast, State::Play, 9);
-            tap.store(&mask);
-        }
-        let mut out = OutTap::new(
-            tap,
-            Peer {
-                connection: 1,
-                ..Peer::default()
-            },
-        );
-        let mut codec = Codec::default();
-        assert!(out.filter(Out::State(State::Play), &mut codec).is_none());
-        assert!(
-            out.filter(Out::Player(3, ([127, 0, 0, 1], 1).into()), &mut codec)
-                .is_none()
-        );
-        out
-    }
-
-    fn bodies(msg: Option<Out>) -> Vec<Vec<u8>> {
-        let mut bodies = Vec::new();
-        match msg {
-            Some(Out::Body(body)) => bodies.push(body),
-            Some(Out::Shared(packet)) => bodies.push(packet.body().to_vec()),
-            Some(Out::Batch(frames, threshold, _)) => {
-                let walked = for_each_body(&frames, threshold, |body| {
-                    bodies.push(body.to_vec());
-                    Ok(true)
-                });
-                assert!(walked.is_ok(), "{walked:?}");
-            }
-            Some(other) => panic!("unexpected {other:?}"),
-            None => {}
-        }
-        bodies
-    }
-
-    fn batch(packets: &[Vec<u8>], threshold: Option<usize>) -> Vec<u8> {
-        let mut codec = Codec::default();
-        let mut frames = Vec::new();
-        for body in packets {
-            let framed = encode_frame(body, threshold, &mut codec, &mut frames);
-            assert!(framed.is_ok(), "{framed:?}");
-        }
-        frames
-    }
-
-    #[test]
-    fn listeners_send_packets_around_a_packet() {
-        let mut tap = tap(true);
-        let mut codec = Codec::default();
-        let around = [vec![1, 0xaa], vec![4, 1], vec![2, 0xbb]];
-        assert_eq!(
-            bodies(tap.filter(Out::Body(vec![4, 1]), &mut codec)),
-            around
-        );
-        let shared = Arc::new(SharedPacket::new(vec![4, 1]));
-        assert_eq!(bodies(tap.filter(Out::Shared(shared), &mut codec)), around);
-        let frames = batch(&[vec![5, 1], vec![4, 1], vec![8, 1]], Some(256));
-        assert_eq!(
-            bodies(tap.filter(
-                Out::Batch(frames, Some(256), BatchMark::UNKNOWN),
-                &mut codec
-            )),
-            [vec![5, 1], vec![1, 0xaa], vec![4, 1], vec![2, 0xbb]]
-        );
-    }
-
-    #[test]
-    fn without_listeners_messages_pass_untouched() {
-        let mut tap = tap(false);
-        let mut codec = Codec::default();
-        let frames = batch(&[vec![7, 1], vec![8, 2]], Some(256));
-        let Some(Out::Batch(same, Some(256), _)) = tap.filter(
-            Out::Batch(frames.clone(), Some(256), BatchMark::UNKNOWN),
-            &mut codec,
-        ) else {
-            panic!("the batch passes");
-        };
-        assert_eq!(same, frames);
-        let shared = Arc::new(SharedPacket::new(vec![9, 1]));
-        let Some(Out::Shared(same)) = tap.filter(Out::Shared(Arc::clone(&shared)), &mut codec)
-        else {
-            panic!("the shared packet passes");
-        };
-        assert!(Arc::ptr_eq(&same, &shared));
-    }
-
-    #[test]
-    fn listeners_rewrite_and_cancel_single_and_shared_packets() {
-        let mut tap = tap(true);
-        let mut codec = Codec::default();
-        assert_eq!(
-            bodies(tap.filter(Out::Body(vec![7, 1]), &mut codec)),
-            [[7, 1, 3]]
-        );
-        assert!(tap.filter(Out::Body(vec![8, 1]), &mut codec).is_none());
-        assert_eq!(
-            bodies(tap.filter(Out::Body(vec![5, 1]), &mut codec)),
-            [[5, 1]]
-        );
-        // A body of its own passes the broadcast stage here.
-        assert_eq!(
-            bodies(tap.filter(Out::Body(vec![9, 1]), &mut codec)),
-            [[9, 1, 0xbb]]
-        );
-        // Packets a plugin sends past the listeners.
-        assert!(matches!(
-            tap.filter(Out::Untapped(vec![8, 1]), &mut codec),
-            Some(Out::Untapped(_))
-        ));
-
-        // A broadcast: every receiver gets the one replacement.
-        let shared = Arc::new(SharedPacket::new(vec![9, 1]));
-        let Some(Out::Shared(first)) = tap.filter(Out::Shared(Arc::clone(&shared)), &mut codec)
-        else {
-            panic!("still a shared packet");
-        };
-        let Some(Out::Shared(second)) = tap.filter(Out::Shared(Arc::clone(&shared)), &mut codec)
-        else {
-            panic!("still a shared packet");
-        };
-        assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(first.body(), [9, 1, 0xbb]);
-        // Rewritten for this receiver: a copy of its own.
-        let shared = Arc::new(SharedPacket::new(vec![7, 1]));
-        assert!(matches!(
-            tap.filter(Out::Shared(shared), &mut codec),
-            Some(Out::Body(body)) if body == [7, 1, 3]
-        ));
-        let shared = Arc::new(SharedPacket::new(vec![8, 1]));
-        assert!(tap.filter(Out::Shared(shared), &mut codec).is_none());
-    }
-
-    #[test]
-    fn batches_are_framed_anew_only_around_listened_packets() {
-        let mut tap = tap(true);
-        let mut codec = Codec::default();
-        let big = [vec![5], vec![0x55; 600]].concat();
-        for threshold in [None, Some(256)] {
-            // No packet with a listener: the very same frames, also with a compressed one
-            // (inflated to look inside, but not framed anew).
-            let plain = batch(&[vec![5, 1], vec![6, 2]], threshold);
-            let Some(Out::Batch(same, ..)) = tap.filter(
-                Out::Batch(plain.clone(), threshold, BatchMark::UNKNOWN),
-                &mut codec,
-            ) else {
-                panic!("the batch passes");
-            };
-            assert_eq!(same, plain);
-
-            let mixed = batch(
-                &[vec![5, 1], vec![7, 2], big.clone(), vec![8, 3], vec![6, 4]],
-                threshold,
-            );
-            assert_eq!(
-                bodies(tap.filter(Out::Batch(mixed, threshold, BatchMark::UNKNOWN), &mut codec)),
-                [vec![5, 1], vec![7, 2, 3], big.clone(), vec![6, 4]]
-            );
-            // Everything cancelled: nothing is written.
-            let cancelled = batch(&[vec![8, 1], vec![8, 2]], threshold);
-            assert!(
-                tap.filter(
-                    Out::Batch(cancelled, threshold, BatchMark::UNKNOWN),
-                    &mut codec
-                )
-                .is_none()
-            );
-        }
-    }
-}
+mod tests;

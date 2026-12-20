@@ -32,256 +32,11 @@ use super::{
     Brain, MemValue, MemoryStatus, MemoryType, Tick, Tracker, WalkTarget, brain, brain_ref, sensing,
 };
 use crate::mob::Kind;
-use crate::survival::Effect;
+use crate::output::Effect;
 
-/// `Behavior.Status`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
-    Stopped,
-    Running,
-}
-
-/// A condition on the ticking mob.
-pub type Cond = fn(&mut Tick<'_, '_>) -> bool;
-/// A condition on another entity.
-pub type EntityPred = fn(&Tick<'_, '_>, EntityId) -> bool;
-/// Finds a target for the ticking mob.
-pub type Finder = fn(&mut Tick<'_, '_>) -> Option<EntityId>;
-
-/// Where a stroll goes (`RandomStroll.stroll`, `swim`, `fly`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StrollMode {
-    /// `LandRandomPos.getPos(h, v)`; `from_water` false skips it in water.
-    Land { from_water: bool },
-    /// `getTargetSwimPos`, only in water.
-    Swim,
-    /// `AirAndWaterRandomPos` towards the view direction.
-    Fly,
-}
-
-/// Where a panicking animal flees (`AnimalPanic` position getter).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PanicMode {
-    /// `LandRandomPos.getPos(5, 4)`.
-    Land,
-    /// `AirAndWaterRandomPos.getPos(5, 4, flyHeight, ...)`.
-    Fly(i32),
-}
-
-/// A behaviour with its state.
-#[derive(Clone, Copy, Debug)]
-pub enum Behavior {
-    /// `GateBehavior(entry, exitErased, order, running)` and `RunOne` (shuffled, run one).
-    Gate {
-        entry: &'static [(MemoryType, MemoryStatus)],
-        exit: &'static [MemoryType],
-        shuffled: bool,
-        run_one: bool,
-    },
-    /// `TriggerGate.triggerGate`: a one shot that triggers its children.
-    TriggerGate { shuffled: bool, run_one: bool },
-    /// `BehaviorBuilder.triggerIf(predicate, behaviour)`: the child triggers when it holds.
-    TriggerIf(Cond),
-    /// `BehaviorBuilder.triggerIf(predicate)` alone.
-    Check(Cond),
-    /// `BehaviorBuilder.sequence(first, second)`: the children trigger in order.
-    Sequence,
-    /// `Swim(chance)`.
-    Swim { chance: f32 },
-    /// `LookAtTargetSink(min, max)`.
-    LookAtTargetSink,
-    /// `MoveToTargetSink(min, max)`.
-    MoveToTargetSink {
-        cooldown: i32,
-        has_path: bool,
-        last_target: Option<BlockPos>,
-        speed: f32,
-    },
-    /// `CountDownCooldownTicks(memory)`.
-    CountDownCooldown(MemoryType),
-    /// `StartAttacking.create(condition, finder)`.
-    StartAttacking { cond: Option<Cond>, finder: Finder },
-    /// `StopAttackingIfTargetInvalid.create(stopWhen, onErased, tired)`.
-    StopAttackingIfTargetInvalid {
-        stop_when: Option<fn(&mut Tick<'_, '_>, EntityId) -> bool>,
-        on_erased: Option<fn(&mut Tick<'_, '_>, EntityId)>,
-        tired: bool,
-    },
-    /// `SetWalkTargetFromAttackTargetIfTargetOutOfReach(speed)`.
-    WalkToAttackTarget {
-        speed: f32,
-        speed_fn: Option<fn(&Tick<'_, '_>) -> f32>,
-    },
-    /// `MeleeAttack.create(condition, cooldown)`.
-    MeleeAttack { cond: Option<Cond>, cooldown: i32 },
-    /// `SetEntityLookTarget.create(predicate, maxDist)`.
-    LookAtEntity {
-        filter: Option<EntityPred>,
-        max_dist: f32,
-    },
-    /// `SetEntityLookTargetSometimes.create(maxDist, interval, predicate)`.
-    LookAtEntitySometimes {
-        filter: Option<EntityPred>,
-        max_dist: f32,
-        min: i32,
-        max: i32,
-        ticks: i32,
-    },
-    /// `RandomStroll`.
-    Stroll {
-        speed: f32,
-        h: i32,
-        v: i32,
-        mode: StrollMode,
-    },
-    /// `SetWalkTargetFromLookTarget.create(condition, speed, closeEnough)`.
-    WalkToLookTarget {
-        cond: Option<Cond>,
-        speed: f32,
-        close: i32,
-        speed_fn: Option<fn(&Tick<'_, '_>) -> f32>,
-    },
-    /// `DoNothing(min, max)`.
-    DoNothing,
-    /// `AnimalPanic(speed, ...)`.
-    AnimalPanic {
-        speed: f32,
-        mode: PanicMode,
-        /// The damage type tag bits that cause panic.
-        causes: u32,
-        /// Run before `start` (`ArmadilloPanic`, the sniffer's reset).
-        on_start: Option<fn(&mut Tick<'_, '_>)>,
-    },
-    /// `AnimalMakeLove(partner, speed, closeEnough)`.
-    AnimalMakeLove {
-        partner: Kind,
-        speed: f32,
-        close: i32,
-        spawn_at: i64,
-        on_start: Option<fn(&mut Tick<'_, '_>)>,
-    },
-    /// `FollowTemptation(speed, closeEnough, lookInTheEyes)`.
-    FollowTemptation {
-        speed: fn(&Tick<'_, '_>) -> f32,
-        close: f64,
-        look_eyes: bool,
-        close_fn: Option<fn(&Tick<'_, '_>) -> f64>,
-        on_start: Option<fn(&mut Tick<'_, '_>)>,
-    },
-    /// `BabyFollowAdult.create(range, speed, memory, targetEye)`.
-    BabyFollowAdult {
-        min: i32,
-        max: i32,
-        speed: f32,
-        memory: MemoryType,
-        target_eye: bool,
-        speed_fn: Option<fn(&Tick<'_, '_>) -> f32>,
-    },
-    /// `BecomePassiveIfMemoryPresent.create(memory, duration)`.
-    BecomePassive { memory: MemoryType, duration: i32 },
-    /// `EraseMemoryIf.create(predicate, memory)`.
-    EraseMemoryIf { cond: Cond, memory: MemoryType },
-    /// `CopyMemoryWithExpiry.create(predicate, source, target, duration)`.
-    CopyMemoryWithExpiry {
-        cond: Cond,
-        source: MemoryType,
-        target: MemoryType,
-        min: i32,
-        max: i32,
-    },
-    /// `GoToWantedItem.create(predicate, speed, interrupt, maxDist)`.
-    GoToWantedItem {
-        cond: Option<Cond>,
-        speed: f32,
-        interrupt: bool,
-        max_dist: i32,
-    },
-    /// `SetWalkTargetAwayFrom.pos/entity(memory, speed, distance, interrupt)`.
-    WalkAwayFrom {
-        memory: MemoryType,
-        speed: f32,
-        distance: i32,
-        interrupt: bool,
-    },
-    /// `StopBeingAngryIfTargetDead`.
-    StopBeingAngryIfTargetDead,
-    /// `InteractWithDoor.create()`: opens the doors on the path and closes them behind.
-    InteractWithDoor {
-        last_node: Option<BlockPos>,
-        cooldown: i32,
-    },
-    /// `TryFindLand.create(range, speed)`.
-    TryFindLand {
-        range: i32,
-        speed: f32,
-        next_ok: i64,
-    },
-    /// `TryFindLiquid.create(range, speed, WATER)`.
-    TryFindWater {
-        range: i32,
-        speed: f32,
-        next_ok: i64,
-    },
-    /// `RandomLookAround(interval, maxYaw, minPitch, maxPitch)`.
-    RandomLookAround {
-        min: i32,
-        max: i32,
-        max_yaw: f32,
-        min_pitch: f32,
-        max_pitch: f32,
-    },
-    /// `StrollToPoi.create(memory, speed, closeEnough, maxDistance)`.
-    StrollToPoi {
-        memory: MemoryType,
-        speed: f32,
-        close: i32,
-        max_dist: i32,
-        next_ok: i64,
-    },
-    /// `StrollAroundPoi.create(memory, speed, maxDistance)`.
-    StrollAroundPoi {
-        memory: MemoryType,
-        speed: f32,
-        max_dist: i32,
-        next_ok: i64,
-    },
-    /// `InteractWith.of(type, range, memory, speed, stopDistance)`.
-    InteractWith {
-        filter: EntityPred,
-        range: i32,
-        memory: MemoryType,
-        speed: f32,
-        stop: i32,
-    },
-    /// `SetLookAndInteract.create(type, range)`.
-    SetLookAndInteract { filter: EntityPred, range: i32 },
-    /// `GoToTargetLocation.create(memory, closeEnough, speed)`.
-    GoToTargetLocation {
-        memory: MemoryType,
-        close: i32,
-        speed: f32,
-    },
-    /// `BackUpIfTooClose.create(distance, strafeSpeed)`.
-    BackUpIfTooClose { distance: i32, speed: f32 },
-    /// `Mount.create(speed)`.
-    Mount { speed: f32 },
-    /// `DismountOrSkipMounting.create(maxDist, dontRideIf)`.
-    Dismount {
-        max_dist: i32,
-        dont_ride_if: fn(&mut Tick<'_, '_>, EntityId) -> bool,
-    },
-    /// A family behaviour.
-    Fam(FamBehavior),
-}
-
-/// A family behaviour.
-#[derive(Clone, Copy, Debug)]
-pub enum FamBehavior {
-    Brainy(crate::mob::fam::brainy::Behavior),
-    Mount(crate::mob::fam::mount::Behavior),
-    Village(crate::mob::fam::village::Behavior),
-    Warden(crate::mob::boss::warden::ai::Behavior),
-}
+pub use crate::state::mob::brain::behavior::{
+    Behavior, Cond, EntityPred, FamBehavior, Finder, PanicMode, Status, StrollMode,
+};
 
 /// How a behaviour runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -561,24 +316,21 @@ fn away_requirements(m: MemoryType) -> &'static [(MemoryType, MemoryStatus)] {
     &t[m as usize]
 }
 
-/// The requirements of a `CopyMemoryWithExpiry` pair, made once per pair.
+/// The requirements of a `CopyMemoryWithExpiry` pair: immutable rows, one row of targets
+/// per source, built the first time a brain uses that source.
 type Requirements = &'static [(MemoryType, MemoryStatus)];
-type CopyTable = Vec<(MemoryType, MemoryType, Requirements)>;
 
 fn copy_requirements(source: MemoryType, target: MemoryType) -> Requirements {
-    static TABLE: std::sync::Mutex<CopyTable> = std::sync::Mutex::new(Vec::new());
-    let mut t = TABLE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(e) = t.iter().find(|e| e.0 == source && e.1 == target) {
-        return e.2;
-    }
-    let r: Requirements = Box::leak(Box::new([
-        (source, S::ValuePresent),
-        (target, S::ValueAbsent),
-    ]));
-    t.push((source, target, r));
-    r
+    type Row = Vec<[(MemoryType, MemoryStatus); 2]>;
+    static TABLE: [std::sync::OnceLock<Row>; super::memory::MEMORY_COUNT] =
+        [const { std::sync::OnceLock::new() }; super::memory::MEMORY_COUNT];
+    let row = TABLE[source as usize].get_or_init(|| {
+        MemoryType::ALL
+            .iter()
+            .map(|&d| [(source, S::ValuePresent), (d, S::ValueAbsent)])
+            .collect()
+    });
+    &row[target as usize]
 }
 
 // --- The protocol ------------------------------------------------------------------------
@@ -646,12 +398,22 @@ fn shuffle(t: &mut Tick<'_, '_>, node: u16) {
     if !alive(t) {
         return;
     }
+    let level = t.level;
     let Some(n) = brain(t).nodes.get_mut(usize::from(node)) else {
         return;
     };
-    let Some(random) = n.random.as_deref_mut() else {
+    let shuffled = matches!(
+        n.behavior,
+        Behavior::Gate { shuffled: true, .. } | Behavior::TriggerGate { shuffled: true, .. }
+    );
+    if !shuffled {
         return;
-    };
+    }
+    let random = n.random.get_or_insert_with(|| {
+        Box::new(soulshale_base::random::LegacyRandom::new(
+            level.seeds.shuffle_seed(),
+        ))
+    });
     for c in &mut n.children {
         let r = random.next_float();
         let w = c.weight as f32;
@@ -677,10 +439,7 @@ pub fn try_start(t: &mut Tick<'_, '_>, node: u16, now: i64) -> bool {
             }
         }
         Shape::Idle => {
-            let d = n.min_duration
-                + t.env
-                    .random
-                    .next_int_bounded(n.max_duration + 1 - n.min_duration);
+            let d = start_duration(t, &n);
             set_status(t, node, Status::Running);
             write(t, node, |x| x.end = now + i64::from(d));
             true
@@ -698,10 +457,7 @@ pub fn try_start(t: &mut Tick<'_, '_>, node: u16, now: i64) -> bool {
                 write(t, node, |x| x.behavior = b);
                 return false;
             }
-            let d = n.min_duration
-                + t.env
-                    .random
-                    .next_int_bounded(n.max_duration + 1 - n.min_duration);
+            let d = start_duration(t, &n);
             set_status(t, node, Status::Running);
             write(t, node, |x| x.end = now + i64::from(d));
             start(t, &mut b, now);
@@ -893,6 +649,17 @@ pub fn is_alive(t: &Tick<'_, '_>, id: EntityId) -> bool {
     t.ents.store.get(id).is_some()
 }
 
+fn tracker_eye_y(
+    t: &Tick<'_, '_>,
+    id: EntityId,
+    e: &soulshale_world::entity::EntityRef<'_>,
+) -> f64 {
+    t.other(id).map_or_else(
+        || e.pos().y + f64::from(e.kind().info().eye_height),
+        |o| o.eye_y,
+    )
+}
+
 /// `PositionTracker.currentPosition`.
 pub fn tracker_pos(t: &Tick<'_, '_>, tr: &Tracker) -> Option<Vec3> {
     match *tr {
@@ -900,7 +667,7 @@ pub fn tracker_pos(t: &Tick<'_, '_>, tr: &Tracker) -> Option<Vec3> {
         Tracker::Entity { id, track_eye, .. } => {
             let e = t.ents.store.get(id)?;
             if track_eye {
-                let eye = t.other(id).map_or(e.pos().y, |o| o.eye_y);
+                let eye = tracker_eye_y(t, id, &e);
                 Some(Vec3::new(e.pos().x, eye, e.pos().z))
             } else {
                 Some(e.pos())
@@ -917,7 +684,7 @@ pub fn tracker_block(t: &Tick<'_, '_>, tr: &Tracker) -> Option<BlockPos> {
             let e = t.ents.store.get(id)?;
             let p = e.pos();
             let y = if target_eye {
-                t.other(id).map_or(p.y, |o| o.eye_y)
+                tracker_eye_y(t, id, &e)
             } else {
                 p.y
             };
@@ -1069,7 +836,7 @@ fn send_swing(t: &mut Tick<'_, '_>, hand: Hand, kind: i32, duration: i32) {
 
 /// `swing(hand, SwingAnimation.DEFAULT)` of a mob outside its tick (an interaction).
 pub fn send_swing_of(
-    ents: &crate::entities::Entities,
+    ents: &crate::state::Entities,
     out: &mut Vec<Effect>,
     id: EntityId,
     hand: Hand,
@@ -1078,7 +845,7 @@ pub fn send_swing_of(
 }
 
 fn send_swing_with(
-    ents: &crate::entities::Entities,
+    ents: &crate::state::Entities,
     out: &mut Vec<Effect>,
     id: EntityId,
     hand: Hand,
@@ -1158,10 +925,13 @@ pub fn can_attack(t: &Tick<'_, '_>, target: EntityId) -> bool {
 
 // --- Behaviour bodies -----------------------------------------------------------------------
 
-/// Whether two `Behavior` values are of the same variant (tests).
-pub fn same_variant(a: &Behavior, b: &Behavior) -> bool {
-    std::mem::discriminant(a) == std::mem::discriminant(b)
-}
-
 #[cfg(test)]
 mod tests;
+
+/// `Behavior.tryStart`'s duration: `minDuration + nextInt(maxDuration + 1 - minDuration)` in
+/// Java's wrapping `int` arithmetic: an `Integer.MAX_VALUE` maximum must not overflow.
+fn start_duration(t: &mut Tick<'_, '_>, n: &super::Node) -> i32 {
+    let bound = n.max_duration.wrapping_add(1).wrapping_sub(n.min_duration);
+    n.min_duration
+        .wrapping_add(t.env.random.next_int_bounded(bound))
+}

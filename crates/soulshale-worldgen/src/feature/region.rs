@@ -1,5 +1,6 @@
 //! `WorldGenRegion`: the 3×3 chunks a feature stage step may read and write.
 
+use soulshale_base::jcast;
 use soulshale_base::random::PositionalRandomFactory;
 use soulshale_base::{BlockPos, ChunkPos};
 use soulshale_chunk::{BiomeId, HeightmapKind};
@@ -31,6 +32,11 @@ pub mod flags {
 /// A live world a feature places into (`ServerLevel` as the feature's level, e.g. a growing
 /// sapling): writes and scheduled ticks go to the world with all their side effects.
 pub trait LiveLevel {
+    /// The level random when the feature uses it too, for draws by neighbour updates.
+    fn shared_random(&mut self) -> Option<&mut soulshale_base::random::LegacyRandom> {
+        None
+    }
+
     /// `setBlock(pos, state, flags)` in the world, with neighbour and shape updates.
     fn set_block(&mut self, pos: BlockPos, state: BlockState, flags: i32) -> bool;
     /// `scheduleTick(pos, block, delay)`.
@@ -80,8 +86,9 @@ pub struct WorldGenRegion<'a> {
     live_changes: Vec<(BlockPos, BlockState)>,
     /// The chunks up to [`FAR_RADIUS`] away, for reads.
     far: Option<&'a dyn FarBlocks>,
-    /// The plugins' transformers of the structure part being placed ([`Self::set_transform`]).
-    transform: Option<Box<dyn soulshale_chunk::slots::StructureTransform>>,
+    /// The writes of the structure part being placed, recorded for the plugins' transformers
+    /// ([`Self::record_structure_writes`]).
+    structure_writes: Option<StructureWrites>,
     /// The slots of finished chunks, as bits ([`Self::set_read_only`]).
     read_only: u64,
     /// The blocks written into read-only chunks past `setBlock` ([`Self::take_read_only_writes`]).
@@ -98,7 +105,7 @@ impl<'a> WorldGenRegion<'a> {
         random_state: &RandomState,
         sea_level: i32,
     ) -> Self {
-        let side = (2 * radius + 1) as usize;
+        let side = jcast::index(2 * radius + 1);
         assert_eq!(chunks.len(), side * side, "region needs (2r+1)² chunks");
         let middle = &chunks[chunks.len() / 2];
         let center = middle.pos();
@@ -125,7 +132,7 @@ impl<'a> WorldGenRegion<'a> {
             live: None,
             live_changes: Vec::new(),
             far: None,
-            transform: None,
+            structure_writes: None,
             read_only: 0,
             read_only_writes: Vec::new(),
         }
@@ -294,13 +301,15 @@ impl<'a> WorldGenRegion<'a> {
     /// The index of chunk `(chunk_x, chunk_z)` in [`Self::chunks`], `None` outside the region.
     #[inline]
     fn slot(&self, chunk_x: i32, chunk_z: i32) -> Option<usize> {
-        let side = (2 * self.radius + 1) as u32;
-        let column = chunk_x
+        let side = (2 * self.radius + 1).cast_unsigned();
+        let column = (chunk_x
             .wrapping_sub(self.center.x)
-            .wrapping_add(self.radius) as u32;
-        let row = chunk_z
+            .wrapping_add(self.radius))
+        .cast_unsigned();
+        let row = (chunk_z
             .wrapping_sub(self.center.z)
-            .wrapping_add(self.radius) as u32;
+            .wrapping_add(self.radius))
+        .cast_unsigned();
         (column < side && row < side).then(|| (row * side + column) as usize)
     }
 
@@ -418,7 +427,7 @@ impl<'a> WorldGenRegion<'a> {
     pub fn height_at(&self, kind: HeightmapKind, x: i32, z: i32) -> i32 {
         match self.slot(x >> 4, z >> 4) {
             Some(index) => {
-                self.chunks[index].heightmap(kind, (x & 15) as usize, (z & 15) as usize) + 1
+                self.chunks[index].heightmap(kind, jcast::index(x & 15), jcast::index(z & 15)) + 1
             }
             None => self.far_height(kind, x, z),
         }
@@ -474,31 +483,12 @@ impl<'a> WorldGenRegion<'a> {
         self.chunks[self.index(quart_x >> 2, quart_z >> 2)].noise_biome(quart_x, quart_y, quart_z)
     }
 
-    /// `getBiome(pos)` through the region's `BiomeManager`.
+    /// `getBiome(pos)`: the per-block biome of the chunk holding `pos` at the Y clamped to the
+    /// chunk's height (`ChunkAccess.getBiome`), else the zoomed noise biome.
     pub fn biome(&self, pos: BlockPos) -> BiomeId {
-        // The zoom picks one of the eight quarts around `pos`: when they all hold the same
-        // biome (everywhere but near biome borders), that is the answer without its hashing.
-        let (qx, qy, qz) = (
-            pos.x.wrapping_sub(2) >> 2,
-            pos.y.wrapping_sub(2) >> 2,
-            pos.z.wrapping_sub(2) >> 2,
-        );
-        if self.has_chunk(qx >> 2, qz >> 2) && self.has_chunk((qx + 1) >> 2, (qz + 1) >> 2) {
-            if qx & 3 != 3 && qz & 3 != 3 {
-                // All eight in one chunk.
-                if let Some(biome) =
-                    self.chunks[self.index(qx >> 2, qz >> 2)].uniform_noise_biome(qx, qy, qz)
-                {
-                    return biome;
-                }
-            } else {
-                let first = self.noise_biome(qx, qy, qz);
-                if (1..8).all(|i| {
-                    self.noise_biome(qx + (i >> 2), qy + ((i >> 1) & 1), qz + (i & 1)) == first
-                }) {
-                    return first;
-                }
-            }
+        if self.has_chunk(pos.x >> 4, pos.z >> 4) {
+            return self.chunks[self.index(pos.x >> 4, pos.z >> 4)]
+                .block_biome(pos.x, pos.y, pos.z);
         }
         self.biome_manager
             .get_biome(pos.x, pos.y, pos.z, &mut |qx, qy, qz| {
@@ -533,17 +523,18 @@ impl<'a> WorldGenRegion<'a> {
             // `ImposterProtoChunk.setBlockState` writes nothing; the post-processing mark still
             // goes to the chunk of its position.
             if update_flags & flags::KNOWN_SHAPE == 0
-                && let Some(post) = crate::behaviour::post_process_pos(self, state, pos)
+                && let Some(post) = soulshale_block::post_process_pos(self, state, pos)
             {
                 self.mark_post_processing(post);
             }
             return true;
         }
-        let state = if self.transform.is_some() {
-            self.transformed(pos, state)
-        } else {
-            state
-        };
+        if self.structure_writes.is_some() {
+            let world = self.block(pos);
+            if let Some(writes) = &mut self.structure_writes {
+                writes.blocks.push((pos, state, world, update_flags));
+            }
+        }
         let chunk = self.chunk_mut(pos);
         let old = chunk.set_block(pos.x, pos.y, pos.z, state);
         let outside = chunk.is_outside(pos.y);
@@ -565,7 +556,7 @@ impl<'a> WorldGenRegion<'a> {
             chunk.remove_block_entity(pos);
         }
         if update_flags & flags::KNOWN_SHAPE == 0
-            && let Some(post) = crate::behaviour::post_process_pos(self, state, pos)
+            && let Some(post) = soulshale_block::post_process_pos(self, state, pos)
         {
             self.mark_post_processing(post);
         }
@@ -596,36 +587,72 @@ impl<'a> WorldGenRegion<'a> {
     /// `addFreshEntity(entity)`: stores the entity (its saved NBT with `id` and `Pos`, see
     /// [`entity_tag`]) in the chunk holding its block position.
     pub fn add_fresh_entity(&mut self, entity: Compound) -> bool {
-        let entity = match self.transform.as_mut() {
-            Some(transform) => match transformed_entity(&mut **transform, entity) {
-                Some(entity) => entity,
-                None => return false,
-            },
-            None => entity,
-        };
+        if let Some(writes) = &mut self.structure_writes {
+            writes.entities.push(entity);
+            return true;
+        }
         let [x, _, z] = entity_pos(&entity);
-        let pos = BlockPos::new(x.floor() as i32, 0, z.floor() as i32);
+        let pos = BlockPos::new(jcast::d2i(x.floor()), 0, jcast::d2i(z.floor()));
         if !self.is_read_only(pos) {
             self.chunk_mut(pos).add_entity(entity);
         }
         true
     }
 
-    /// Lets the writes of a structure part go through the plugins' transformers
-    /// ([`soulshale_chunk::slots::StructureTransform`]) until it is taken away again (`None`).
-    pub fn set_transform(
-        &mut self,
-        transform: Option<Box<dyn soulshale_chunk::slots::StructureTransform>>,
-    ) {
-        self.transform = transform;
+    /// Starts recording the writes of a structure part for the plugins' transformers: its
+    /// blocks are written as the part places them and its entities held back until
+    /// [`Self::apply_transform`]. The part is placed under the lock of its structure's pieces,
+    /// which other generation threads wait for; plugin code must not run under it.
+    pub fn record_structure_writes(&mut self) {
+        self.structure_writes = Some(StructureWrites::default());
     }
 
-    /// The block the transformers place at `pos` instead of `state`.
-    fn transformed(&mut self, pos: BlockPos, state: BlockState) -> BlockState {
-        let world = self.block(pos);
-        match self.transform.as_mut() {
-            Some(transform) => transform.block(pos, state, world),
-            None => state,
+    /// Ends the recording of [`Self::record_structure_writes`] and runs the recorded writes
+    /// through the plugins' transformers, outside the pieces' lock: each block write in the
+    /// order the part made it (`world` the block there before it, as the transformers changed
+    /// it), the last one per position placed, then the held-back entities. The part itself
+    /// read its own writes untransformed.
+    pub fn apply_transform(
+        &mut self,
+        transform: &mut dyn soulshale_chunk::slots::StructureTransform,
+    ) {
+        crate::structure::start::assert_no_pieces_held("a structure transformer");
+        let Some(writes) = self.structure_writes.take() else {
+            return;
+        };
+        let mut placed: rustc_hash::FxHashMap<BlockPos, (usize, BlockState)> =
+            rustc_hash::FxHashMap::default();
+        let mut out = Vec::with_capacity(writes.blocks.len());
+        for (i, &(pos, state, before, _)) in writes.blocks.iter().enumerate() {
+            let world = placed.get(&pos).map_or(before, |&(_, s)| s);
+            let new = transform.block(pos, state, world);
+            placed.insert(pos, (i, new));
+            out.push(new);
+        }
+        for (i, &(pos, state, _, update_flags)) in writes.blocks.iter().enumerate() {
+            let new = out[i];
+            if new != state && placed.get(&pos).is_some_and(|&(last, _)| last == i) {
+                self.set_block(pos, new, update_flags);
+                self.retype_block_entity(pos, new);
+            }
+        }
+        for entity in writes.entities {
+            if let Some(entity) = transformed_entity(transform, entity) {
+                self.add_fresh_entity(entity);
+            }
+        }
+    }
+
+    /// A block entity the part created for the block a transformer replaced takes the new
+    /// block's type (its data, such as a loot table, stays).
+    fn retype_block_entity(&mut self, pos: BlockPos, state: BlockState) {
+        let Some(kind) = block_entity_type(state) else {
+            return;
+        };
+        if let Some(tag) = self.chunk_mut(pos).block_entity_mut(pos)
+            && !matches!(tag.get("id"), Some(Tag::String(id)) if id == "DUMMY" || id == kind)
+        {
+            tag.insert("id", Tag::String(kind.into()));
         }
     }
 
@@ -638,6 +665,11 @@ impl<'a> WorldGenRegion<'a> {
             .mark_post_processing(pos.x, pos.y, pos.z);
     }
 
+    /// A created entity survives a write of another entity block until chunk promotion.
+    pub(crate) fn block_entity_id(&mut self, pos: BlockPos) -> Option<&str> {
+        self.block_entity_mut(pos)?.get("id")?.as_str()
+    }
+
     /// `getBlockEntity(pos)`: the block entity data, created from a placeholder on first access
     /// (`DUMMY` becomes the block's block entity type).
     pub fn block_entity_mut(&mut self, pos: BlockPos) -> Option<&mut Compound> {
@@ -647,6 +679,9 @@ impl<'a> WorldGenRegion<'a> {
         if matches!(tag.get("id"), Some(Tag::String(id)) if id == "DUMMY") {
             let kind = block_entity_type(state)?;
             tag.insert("id", Tag::String(kind.into()));
+            if kind == "minecraft:end_gateway" {
+                tag.insert("Age", Tag::Long(0));
+            }
         }
         Some(tag)
     }
@@ -676,6 +711,15 @@ impl<'a> WorldGenRegion<'a> {
             .fluid_ticks_mut()
             .schedule(fluid, pos, 0);
     }
+}
+
+/// The writes of a structure part recorded for the plugins' transformers.
+#[derive(Debug, Default)]
+struct StructureWrites {
+    /// Position, state written, the block there before and the update flags, in call order.
+    blocks: Vec<(BlockPos, BlockState, BlockState, i32)>,
+    /// The entities the part adds, held back.
+    entities: Vec<Compound>,
 }
 
 /// Whether the state's block has a block entity (`BlockState.hasBlockEntity`).

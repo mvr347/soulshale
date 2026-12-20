@@ -87,9 +87,8 @@ fn parallel_checks_match_serial_order() {
             } else {
                 &reverse_fork
             };
-            let mut scratch = crate::entity::FlatScratch::default();
             let input = TrackerInput {
-                entities: store.flat_rows(&mut scratch),
+                entities: &store,
                 viewers: &viewers,
                 chunk_pending: &pending,
                 moved_viewers: &moved,
@@ -99,6 +98,7 @@ fn parallel_checks_match_serial_order() {
                 fork,
             };
             tracker.update(&input, out);
+            tracker.send_changes(&input, out);
         }
         let [a, b] = &outputs;
         assert!(!a.messages.is_empty(), "round {round} sends nothing");
@@ -127,9 +127,8 @@ fn position_sync_flag_sends_absolute_position() {
     let pending = |_: EntityId, _: ChunkPos| false;
     let mut run = |store: &EntityStore| {
         let mut out = TrackerOutput::default();
-        let mut scratch = crate::entity::FlatScratch::default();
         let input = TrackerInput {
-            entities: store.flat_rows(&mut scratch),
+            entities: store,
             viewers: &viewers,
             chunk_pending: &pending,
             moved_viewers: &[],
@@ -139,6 +138,7 @@ fn position_sync_flag_sends_absolute_position() {
             fork: &inline_fork,
         };
         tracker.update(&input, &mut out);
+        tracker.send_changes(&input, &mut out);
         out.messages()
             .iter()
             .filter(|m| m.entity == ghast)
@@ -164,4 +164,59 @@ fn position_sync_flag_sends_absolute_position() {
         !sent.iter().any(|u| matches!(u, EntityUpdate::Sync { .. })),
         "{sent:?}"
     );
+}
+
+/// Synched data of an entity no one sees counts as sent (`packDirty` runs without viewers
+/// too): the first update and a later change note it instead of dropping it, and a viewer
+/// gets the change as data.
+#[test]
+fn data_without_viewers_is_noted_as_sent() {
+    let settings =
+        TrackerSettings::new(4, 100, &WorldRules::for_profile(Profile::Vanilla).tracking);
+    let mut store = EntityStore::new();
+    let viewer = NewEntity::new(ids::PLAYER, NetworkId(1), 1, Vec3::new(0.0, 64.0, 0.0));
+    let viewer = store.spawn(viewer, |_| 1);
+    let near = NewEntity::new(ids::BAT, NetworkId(2), 2, Vec3::new(3.0, 40.0, 3.0));
+    let near = store.spawn(near, |_| 2);
+    let far = NewEntity::new(ids::BAT, NetworkId(3), 3, Vec3::new(900.0, 40.0, 900.0));
+    let far = store.spawn(far, |_| 3);
+    let mut tracker = ChunkTracker::new(settings);
+    let viewers = [Viewer {
+        entity: viewer,
+        view_center: ChunkPos::new(0, 0),
+        view_distance: 4,
+        sent_radius: 4,
+    }];
+    let pending = |_: EntityId, _: ChunkPos| false;
+    let mut run = |store: &EntityStore| {
+        let mut out = TrackerOutput::default();
+        let input = TrackerInput {
+            entities: store,
+            viewers: &viewers,
+            chunk_pending: &pending,
+            moved_viewers: &[],
+            shown: &|_, _| None,
+            update_scale: 1,
+            threads: 1,
+            fork: &inline_fork,
+        };
+        tracker.update(&input, &mut out);
+        tracker.send_changes(&input, &mut out);
+        let data = |id| {
+            out.messages()
+                .iter()
+                .any(|m| m.entity == id && matches!(m.update, EntityUpdate::Data))
+        };
+        let (near_data, far_data) = (data(near), data(far));
+        (near_data, far_data, out.data_packed().to_vec())
+    };
+    assert_eq!(run(&store), (true, false, vec![far]));
+    store.clear_sync_flags();
+    assert_eq!(run(&store), (false, false, vec![]));
+    for id in [near, far] {
+        if let Some(mut e) = store.get_mut(id) {
+            e.mark_data_dirty();
+        }
+    }
+    assert_eq!(run(&store), (true, false, vec![far]));
 }

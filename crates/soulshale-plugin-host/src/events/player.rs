@@ -11,18 +11,26 @@ use crate::PluginHost;
 use crate::api::events::convert::Conv;
 
 impl PluginHost {
-    /// A voice chat event of the built-in voice chat (`VOICE_CONNECTED`, `VOICE_DISCONNECTED`,
+    /// A voice chat event (`VOICE_CONNECTED`, `VOICE_DISCONNECTED`, `VOICE_SPEAK`), as the voice
+    /// chat plugin fires it (`events.fire_voice`): whether a handler cancelled it.
+    pub fn voice_event(&self, kind: u32, player: u128, whispering: bool) -> bool {
+        self.inner.voice_event(kind, player, whispering)
+    }
+}
+
+impl crate::Inner {
+    /// A voice chat event of the voice chat plugin (`VOICE_CONNECTED`, `VOICE_DISCONNECTED`,
     /// `VOICE_SPEAK`): whether a handler cancelled it (only `VOICE_SPEAK` may be). Runs on the
     /// calling voice thread, on no owner; no plugin listening costs one mask check.
-    pub fn voice_event(&self, kind: u32, player: u128, whispering: bool) -> bool {
+    pub(crate) fn voice_event(&self, kind: u32, player: u128, whispering: bool) -> bool {
         if !matches!(
             kind,
             event::VOICE_CONNECTED | event::VOICE_DISCONNECTED | event::VOICE_SPEAK
-        ) || !self.inner.events.wants(kind)
+        ) || !self.events.wants(kind)
         {
             return false;
         }
-        let cancelled = self.inner.fire_kind(
+        let cancelled = self.fire_kind(
             kind,
             None,
             false,
@@ -40,7 +48,9 @@ impl PluginHost {
         );
         cancelled && kind == event::VOICE_SPEAK
     }
+}
 
+impl PluginHost {
     /// A player who authenticated is about to log in, before the server's checks
     /// (`PLAYER_PRE_LOGIN`, Bukkit's `AsyncPlayerPreLoginEvent`). Runs on the calling login
     /// thread; handlers may block. `None` when no plugin listens.
@@ -82,7 +92,7 @@ impl PluginHost {
         if !self.wants(kind) {
             return None;
         }
-        let slot = TextSlot::new();
+        let slot = TextSlot::display();
         let (name, address, message) = (
             abi::Str::new(name),
             abi::Str::new(address),
@@ -132,7 +142,7 @@ impl PluginHost {
         if !self.wants(kind) {
             return None;
         }
-        let slot = TextSlot::new();
+        let slot = TextSlot::display();
         let keep = Cell::new(keep_inventory);
         let message = abi::Str::new(message);
         self.inner.fire_kind(
@@ -245,28 +255,53 @@ impl PluginHost {
 
     /// A player's game mode is about to change (modes from [`abi::game_mode`]). Returns
     /// `false` when a plugin cancelled it.
-    pub fn game_mode_change(&self, player: u128, from: u32, to: u32) -> bool {
+    pub fn game_mode_change(
+        &self,
+        world: Option<&mut dyn crate::api::World>,
+        player: u128,
+        from: u32,
+        to: u32,
+    ) -> bool {
+        self.dispatch_mode_change(bus::Scope::Local(world), player, from, to)
+    }
+
+    /// A change from a global plugin call, before borrowing either world.
+    pub fn global_mode_change(
+        &self,
+        worlds: &mut dyn crate::GlobalWorlds,
+        player: u128,
+        from: u32,
+        to: u32,
+    ) -> bool {
+        self.dispatch_mode_change(bus::Scope::Global(worlds), player, from, to)
+    }
+
+    fn dispatch_mode_change(
+        &self,
+        scope: bus::Scope<'_>,
+        player: u128,
+        from: u32,
+        to: u32,
+    ) -> bool {
         let kind = event::PLAYER_GAME_MODE_CHANGE;
-        if !self.wants(kind) {
+        let Some(list) = bus::Slot::of(kind).and_then(|slot| self.inner.events.list(slot)) else {
             return true;
-        }
-        !self.inner.fire_kind(
-            kind,
-            None,
-            false,
-            &mut |c: &mut bool, _: &mut Conv, h: bus::Handlers<'_>| {
-                record!(
-                    h,
-                    c,
-                    event::PLAYER_GAME_MODE_CHANGE,
-                    ev::GameModeEvent {
-                        player: id(player),
-                        from,
-                        to,
-                    }
-                );
-            },
-        )
+        };
+        let mut fire = |c: &mut bool, _: &mut Conv, h: bus::Handlers<'_>| {
+            record!(
+                h,
+                c,
+                kind,
+                ev::GameModeEvent {
+                    player: id(player),
+                    from,
+                    to
+                }
+            );
+        };
+        !self
+            .inner
+            .fire_list(&list, kind, scope, None, false, &mut fire)
     }
 
     /// A player uses `item` in `hand` (from [`abi::hand`]) on a block or in the air, hits a

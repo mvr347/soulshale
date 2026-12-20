@@ -11,40 +11,32 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{
+    ExperienceOrbActions, Game, MobActions, MobMissile, MobProjectile, SpearActions,
+};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
+use soulshale_block::StateExt;
+use soulshale_data::block::property::LIT;
 use soulshale_data::entity::{EntityTypeId, ids};
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::codec::Encode;
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds, NewEntity};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::potion::PotionContents;
-use crate::entities::Entities;
 use crate::item::ItemStack;
-use crate::mob::WorldAction;
-use crate::mob::boss::special::{SpecialData, SpecialTick};
-use crate::mob::physics::{self, Blocks};
-use crate::survival::play_sound;
-use crate::survival::player::Env;
+use crate::output::play_sound;
+use crate::physics;
+use crate::physics::Blocks;
+use crate::state::Entities;
+use crate::state::context::Env;
+use crate::state::context::SpecialTick;
+use crate::state::mob::boss::special::SpecialData;
+use crate::state::mob::world_action::WorldAction;
 
-/// The kind data of a thrown potion.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ThrownPotion {
-    /// The thrower (`Projectile.owner`).
-    pub owner: Option<EntityId>,
-    /// The thrower's UUID as stored (`Owner`), until it is found.
-    pub owner_uuid: Option<u128>,
-    /// The potion item (`DATA_ITEM_STACK`, count 1).
-    pub stack: ItemStack,
-    /// `leftOwner`.
-    pub left_owner: bool,
-    /// `tickCount`.
-    pub tick_count: i32,
-    /// `hasBeenShot`: the `PROJECTILE_SHOOT` game event was posted.
-    pub has_been_shot: bool,
-}
+pub use crate::state::effect::thrown::ThrownPotion;
 
 /// Whether `kind` is a thrown potion.
 pub fn is_thrown_potion(kind: EntityTypeId) -> bool {
@@ -65,8 +57,9 @@ pub fn kind_of(stack: &ItemStack) -> Option<EntityTypeId> {
 /// owner. Returns the potion entity.
 #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub fn spawn_shot(
+    seeds: &crate::seeds::Seeds,
     ents: &mut Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     network_ids: &NetworkIds,
     at: Vec3,
     stack: &ItemStack,
@@ -77,9 +70,9 @@ pub fn spawn_shot(
     let kind = kind_of(stack)?;
     // The potion's own random (its constructor takes the next entity seed), then `shoot`
     // draws the spread from it.
-    let mut own = soulshale_base::random::LegacyRandom::new(crate::mob::new_entity_seed());
-    let (velocity, rot) = crate::mob::projectile::shoot(&mut own, dir, power, uncertainty);
-    let mut new = NewEntity::new(kind, network_ids.next(), crate::mob::new_uuid(), at);
+    let mut own = soulshale_base::random::LegacyRandom::new(crate::seeds::new_entity_seed(seeds));
+    let (velocity, rot) = Game::shoot(&mut own, dir, power, uncertainty);
+    let mut new = NewEntity::new(kind, network_ids.next(), crate::seeds::new_uuid(seeds), at);
     new.velocity = velocity;
     new.rot = rot;
     new.flags = EntityFlags::HAS_IMPULSE;
@@ -104,7 +97,7 @@ pub fn spawn_shot(
 /// stack unless the thrower has infinite materials. Returns the potion entity.
 pub fn throw(
     ents: &mut Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     env: &mut Env<'_>,
     network_ids: &NetworkIds,
     thrower: EntityId,
@@ -112,7 +105,7 @@ pub fn throw(
     infinite: bool,
 ) -> Option<EntityId> {
     let kind = kind_of(stack)?;
-    let known_movement = crate::spear::known_movement(ents, thrower);
+    let known_movement = Game::known_movement(ents, thrower);
     let e = ents.store.get(thrower)?;
     let (pos, rot, flags) = (e.pos(), e.rot(), e.flags());
     let eye = f64::from(e.dims().height / 1.8 * 1.62);
@@ -125,7 +118,8 @@ pub fn throw(
         )
     };
     let pitch = 0.4 / (env.random.next_float() * 0.4 + 0.8);
-    let seed = env.random.next_long();
+    // `Level.playSound` seeds from `threadSafeRandom`, not the level random.
+    let seed = crate::output::sound_seed(env.seeds);
     play_sound(env.out, None, pos, sound, source, 0.5, pitch, seed);
     // `shootFromRotation(source, xRot, yRot, -20, 0.5, 1)`.
     let rad = std::f32::consts::PI / 180.0;
@@ -137,10 +131,12 @@ pub fn throw(
         f64::from(-sin((x_rot - 20.0) * rad)),
         f64::from(cos(y_rot * rad) * cos(x_rot * rad)),
     );
-    let (velocity, rot, uuid) = crate::experience_orb::with_entity_random(|r| {
-        let (v, rot) = crate::mob::projectile::shoot(r, dir, 0.5, 1.0);
-        (v, rot, crate::mob::random_uuid(r))
-    });
+    // The potion's own random (its constructor takes the next entity seed), then `shoot`
+    // draws the spread from it.
+    let mut own =
+        soulshale_base::random::LegacyRandom::new(crate::seeds::new_entity_seed(env.seeds));
+    let (velocity, rot) = Game::shoot(&mut own, dir, 0.5, 1.0);
+    let uuid = crate::seeds::new_uuid(env.seeds);
     let on_ground = flags.contains(EntityFlags::ON_GROUND);
     let velocity = velocity
         + Vec3::new(
@@ -185,7 +181,7 @@ fn thrown_mut(ents: &mut Entities, id: EntityId) -> Option<&mut ThrownPotion> {
 
 /// `Entity.canBeHitByProjectile` ([`crate::mob::projectile::can_be_hit_by_projectile`]).
 pub fn can_be_hit(ents: &Entities, id: EntityId) -> bool {
-    crate::mob::projectile::can_be_hit_by_projectile(ents, id)
+    Game::can_be_hit_by_projectile(ents, id)
 }
 
 /// Whether `id` is a living entity (mob or player).
@@ -208,9 +204,7 @@ pub fn tick(t: &mut SpecialTick<'_, '_>) {
     let (pos, aabb, mut v, mut rot) = (e.pos(), e.aabb(), e.velocity(), e.rot());
     // `getOwner()`: the owner by its UUID (a loaded potion, a respawned or relogged thrower).
     let found = match t.ents.special(id) {
-        Some(SpecialData::ThrownPotion(p)) => {
-            crate::mob::missile::resolve_owner(t.ents, p.owner, p.owner_uuid)
-        }
+        Some(SpecialData::ThrownPotion(p)) => Game::resolve_owner(t.ents, p.owner, p.owner_uuid),
         _ => None,
     };
     let Some(p) = thrown_mut(t.ents, id) else {
@@ -222,16 +216,16 @@ pub fn tick(t: &mut SpecialTick<'_, '_>) {
     if !t.level.is_loaded(BlockPos::containing(pos.x, pos.y, pos.z)) {
         return;
     }
-    let drag = crate::mob::projectile::BubbleDrag::Projectile;
+    let drag = crate::state::mob::projectile::BubbleDrag::Projectile;
     // `handleFirstTickBubbleColumn`.
     if tick_count == 1 {
-        crate::mob::projectile::bubble_columns(t.level, t.ents, t.env.random, t.cx, id, None, drag);
+        Game::bubble_columns(t.level, t.ents, t.env.random, t.cx, id, None, drag);
         v = t.ents.store.get(id).map_or(v, |e| e.velocity());
     }
     // `applyGravity`, `applyInertia`.
     v = v + Vec3::new(0.0, -0.05, 0.0);
     // `isInWater()`: water reaches into the box (where the last tick's `baseTick` saw it).
-    let in_water = crate::experience_orb::touching_water(t.level, &aabb);
+    let in_water = Game::touching_water(t.level, &aabb);
     v = v * f64::from(if in_water { 0.8_f32 } else { 0.99_f32 });
     // `ProjectileUtil.getHitResultOnMoveVector`.
     let to = pos + v;
@@ -248,40 +242,38 @@ pub fn tick(t: &mut SpecialTick<'_, '_>) {
     let mut best: Option<(EntityId, f64, Vec3)> = None;
     for other in candidates {
         // `canHitEntity`: the owner (and what rides with it) only after the potion left it.
-        if !crate::mob::projectile::can_hit_entity(t.ents, other, owner, left_owner) {
+        if !Game::can_hit_entity(t.ents, other, owner, left_owner) {
             continue;
         }
         let Some(oe) = t.ents.store.get(other) else {
             continue;
         };
+        // `getEntityHitResult` with a margin only clips: nothing when the potion starts inside
+        // the grown box.
         let grown = oe.aabb().inflate(f64::from(m), f64::from(m), f64::from(m));
-        if grown.contains(pos.x, pos.y, pos.z) {
-            if best.is_none_or(|(_, d, _)| d >= 0.0) {
-                best = Some((other, 0.0, pos));
-            }
-        } else if let Some(frac) = crate::mob::projectile::segment_box(pos, end, &grown) {
+        if let Some(frac) = crate::clipping::segment_box(pos, end, &grown) {
             let at = pos + (end - pos) * frac;
             let d = pos.distance_to_sqr(at);
-            if best.is_none_or(|(_, bd, _)| d < bd || bd == 0.0) {
+            if best.is_none_or(|(_, bd, _)| d < bd) {
                 best = Some((other, d, at));
             }
         }
     }
     let hit_entity = best.map(|(e, _, at)| (e, at));
     // Bukkit's `ProjectileHitEvent`: a cancelled hit is ignored, the potion flies on.
-    let hit_event = |what| crate::mob::missile::hit_event(t.level, t.ents, id, owner, what);
-    let hit_entity =
-        hit_entity.filter(|&(target, _)| hit_event(crate::mob::missile::HitWhat::Entity(target)));
+    let hit_event = |what| Game::hit_event(t.level, t.ents, id, owner, what);
+    let hit_entity = hit_entity
+        .filter(|&(target, _)| hit_event(crate::state::mob::missile::HitWhat::Entity(target)));
     let block_hit = block_hit.filter(|&(block, at)| {
-        hit_entity.is_some() || hit_event(crate::mob::missile::HitWhat::Block(block, at))
+        hit_entity.is_some() || hit_event(crate::state::mob::missile::HitWhat::Block(block, at))
     });
     let hit = hit_entity.map(|(_, at)| at).or(block_hit.map(|(_, at)| at));
     let new_pos = hit.unwrap_or(to);
     // `updateRotation`.
     let hd = (v.x * v.x + v.z * v.z).sqrt();
     {
-        rot.x_rot = lerp_rotation(rot.x_rot, crate::mob::atan2_deg(v.y, hd) as f32);
-        rot.y_rot = lerp_rotation(rot.y_rot, crate::mob::atan2_deg(v.x, v.z) as f32);
+        rot.x_rot = lerp_rotation(rot.x_rot, Game::atan2_deg(v.y, hd) as f32);
+        rot.y_rot = lerp_rotation(rot.y_rot, Game::atan2_deg(v.x, v.z) as f32);
     }
     let new_box = {
         let Some(mut e) = t.ents.store.get_mut(id) else {
@@ -293,25 +285,17 @@ pub fn tick(t: &mut SpecialTick<'_, '_>) {
         e.as_ref().aabb()
     };
     // `applyEffectsFromBlocks`: the bubble columns on the way.
-    crate::mob::projectile::bubble_columns(
-        t.level,
-        t.ents,
-        t.env.random,
-        t.cx,
-        id,
-        Some(pos),
-        drag,
-    );
+    Game::bubble_columns(t.level, t.ents, t.env.random, t.cx, id, Some(pos), drag);
     v = t.ents.store.get(id).map_or(v, |e| e.velocity());
     // `Projectile.tick` (`super.tick()` after the move): the first tick posts
     // `PROJECTILE_SHOOT` from the thrower at the new position.
     if thrown_mut(t.ents, id).is_some_and(|p| !std::mem::replace(&mut p.has_been_shot, true)) {
-        crate::mob::missile::shoot_event(t.env.out, new_pos, owner);
+        Game::shoot_event(t.env.out, new_pos, owner);
     }
     // `checkLeftOwner`.
     if !left_owner {
         let probe = new_box.expand_towards(v.x, v.y, v.z).inflate(1.0, 1.0, 1.0);
-        let left = crate::mob::projectile::outside_owner_range(t.ents, owner, &probe);
+        let left = Game::outside_owner_range(t.ents, owner, &probe);
         if let Some(p) = thrown_mut(t.ents, id) {
             p.left_owner = left;
         }
@@ -378,16 +362,16 @@ fn on_hit(
     let (owner, stack) = (p.owner, p.stack.clone());
     // `super.onHitBlock`: the target block reacts first (applied after the tick).
     if let Some((pos, _)) = block {
-        crate::mob::missile::hit_block(t.level, t.cx, id, pos, at);
+        Game::hit_block(t.level, t.cx, id, pos, at);
     }
     // `Projectile.onHit`: a `#redirectable_projectile` it hits flies off along the owner's
     // look, then the land game event.
     if let Some(target) = hit_entity {
-        crate::mob::attack::aim_deflect(t.ents, target, owner, owner);
+        Game::aim_deflect(t.ents, target, owner, owner);
     }
-    crate::mob::missile::land_event(t.env.out, t.level, id, owner, block.map(|(b, _)| b), at);
+    Game::land_event(t.env.out, t.level, id, owner, block.map(|(b, _)| b), at);
     if let Some((pos, face)) = block
-        && PotionContents::of_stack(&stack).is_in("minecraft:douses_fire")
+        && PotionContents::of_stack(&stack).is_in(t.level.game_data(), "minecraft:douses_fire")
     {
         // `douseFire` around the block in front of the hit face.
         let at = pos.relative(face);
@@ -421,17 +405,18 @@ fn on_hit(
 fn douse_fire(t: &mut SpecialTick<'_, '_>, pos: BlockPos, owner: Option<EntityId>) {
     use soulshale_data::block::ids as block_ids;
     let state = t.level.block(pos);
-    let blocks = &soulshale_worldgen::behaviour::tags().blocks;
-    let lit = state.value("lit") == Some("true");
+    let blocks = &soulshale_block::tags().blocks;
+    let lit = state.get(LIT) == Some(true);
     if state.is(block_ids::FIRE) || state.is(block_ids::SOUL_FIRE) {
         t.cx.actions.push(WorldAction::DestroyBlock(pos, false));
     } else if lit && (blocks.candles.contains(state) || blocks.candle_cakes.contains(state)) {
         // `AbstractCandleBlock.extinguish`.
-        if let Some(off) = state.with("lit", "false") {
+        if let Some(off) = state.with(LIT, false) {
             t.cx.actions
                 .push(WorldAction::SetBlock(pos, off, crate::level::update::ALL));
         }
-        let seed = t.env.random.next_long();
+        // `Level.playSound` seeds from `threadSafeRandom`, not the level random.
+        let seed = crate::output::sound_seed(&t.level.seeds);
         play_sound(
             t.env.out,
             None,
@@ -451,8 +436,8 @@ fn douse_fire(t: &mut SpecialTick<'_, '_>, pos: BlockPos, owner: Option<EntityId
         // then unlit.
         t.cx.actions.push(WorldAction::LevelEvent(1009, pos, 0));
         t.cx.actions.push(WorldAction::Level(
-            crate::mob::boss::warden::LevelAction::GameEvent {
-                event: crate::level::game_event::events().block_change,
+            crate::state::mob::boss::warden::LevelAction::GameEvent {
+                event: crate::game_events::events().block_change,
                 pos: Vec3::new(
                     f64::from(pos.x) + 0.5,
                     f64::from(pos.y) + 0.5,
@@ -461,7 +446,7 @@ fn douse_fire(t: &mut SpecialTick<'_, '_>, pos: BlockPos, owner: Option<EntityId
                 context: crate::level::game_event::GameEventContext::of(owner),
             },
         ));
-        if let Some(off) = state.with("lit", "false") {
+        if let Some(off) = state.with(LIT, false) {
             t.cx.actions
                 .push(WorldAction::SetBlock(pos, off, crate::level::update::ALL));
         }
@@ -484,42 +469,30 @@ fn lerp_rotation(old: f32, new: f32) -> f32 {
 pub fn entity_data(out: &mut Vec<u8>, p: &ThrownPotion, all: bool) {
     if all {
         // `EntityDataSerializers.ITEM_STACK`.
-        crate::mob::boss::data::item(out, 8, 7, |o| p.stack.encode(o));
+        crate::entity_data::item(out, 8, 7, |o| p.stack.encode(o));
     }
 }
 
 /// The potion's NBT (`Projectile` and `ThrowableItemProjectile` fields).
 pub fn save(p: &ThrownPotion, out: &mut Compound) {
     if let Some(u) = p.owner_uuid {
-        out.insert(
-            "Owner",
-            Tag::IntArray(vec![
-                (u >> 96) as i32,
-                (u >> 64) as i32,
-                (u >> 32) as i32,
-                u as i32,
-            ]),
-        );
+        out.insert("Owner", Tag::uuid(u));
     }
-    out.insert("LeftOwner", p.left_owner);
+    if p.left_owner {
+        out.insert("LeftOwner", true);
+    }
     out.insert("HasBeenShot", p.has_been_shot);
     out.insert(
         "Item",
-        Tag::Compound(crate::item_nbt::stack_to_nbt(&p.stack)),
+        Tag::Compound(soulshale_item::item_nbt::stack_to_nbt(&p.stack)),
     );
 }
 
 /// Reads a thrown potion's NBT; a missing item is the default potion item of `kind`.
 pub fn load(kind: EntityTypeId, tag: &Compound) -> ThrownPotion {
-    let owner_uuid = match tag.get("Owner") {
-        Some(Tag::IntArray(a)) if a.len() == 4 => Some(
-            a.iter()
-                .fold(0_u128, |acc, &v| (acc << 32) | u128::from(v as u32)),
-        ),
-        _ => None,
-    };
+    let owner_uuid = tag.get_uuid("Owner");
     let stack = match tag.get("Item") {
-        Some(Tag::Compound(c)) => crate::item_nbt::stack_from_nbt(c),
+        Some(Tag::Compound(c)) => soulshale_item::item_nbt::stack_from_nbt(c),
         _ => ItemStack::default(),
     };
     let stack = if stack.is_empty() {
@@ -536,15 +509,9 @@ pub fn load(kind: EntityTypeId, tag: &Compound) -> ThrownPotion {
         owner: None,
         owner_uuid,
         stack,
-        left_owner: tag
-            .get("LeftOwner")
-            .and_then(Tag::as_i64)
-            .is_some_and(|v| v != 0),
+        left_owner: tag.get_bool_or("LeftOwner", false),
         tick_count: 0,
-        has_been_shot: tag
-            .get("HasBeenShot")
-            .and_then(Tag::as_i64)
-            .is_some_and(|v| v != 0),
+        has_been_shot: tag.get_bool_or("HasBeenShot", false),
     }
 }
 
@@ -552,7 +519,8 @@ pub fn load(kind: EntityTypeId, tag: &Compound) -> ThrownPotion {
 /// `Some(hurts)`, true for a potion in `#hurts_water_sensitive_entities` (water); `None` for
 /// any other damage.
 pub(crate) fn enderman_potion_hurts(
-    ents: &crate::entities::Entities,
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &crate::state::Entities,
     direct: Option<EntityId>,
 ) -> Option<bool> {
     let id = direct?;
@@ -561,9 +529,9 @@ pub(crate) fn enderman_potion_hurts(
         return None;
     }
     let hurts = match ents.special(id) {
-        Some(crate::mob::boss::special::SpecialData::ThrownPotion(p)) => {
+        Some(crate::state::mob::boss::special::SpecialData::ThrownPotion(p)) => {
             crate::effect::potion::PotionContents::of_stack(&p.stack)
-                .is_in("minecraft:hurts_water_sensitive_entities")
+                .is_in(data, "minecraft:hurts_water_sensitive_entities")
         }
         _ => false,
     };

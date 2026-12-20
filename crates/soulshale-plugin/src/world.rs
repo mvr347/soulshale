@@ -179,7 +179,7 @@ impl<'c> WorldMut<'c> {
         )
     }
 
-    /// Sets a block without physics (no updates of neighbours).
+    /// Sets a block without physics (no updates of neighbours, no `onPlace` of the new block).
     pub fn set_block_quietly(&self, pos: BlockPos, state: BlockState) -> Result<bool> {
         raw::blocks::set(
             self.ctx,
@@ -230,6 +230,7 @@ impl<'c> WorldMut<'c> {
             crate::command::Sender::CommandBlock(_, pos) => (kind::COMMAND_BLOCK, none, pos),
         };
         let sender = abi::commands::Sender {
+            size: abi::size_of::<abi::commands::Sender>(),
             kind,
             entity,
             world: self.world,

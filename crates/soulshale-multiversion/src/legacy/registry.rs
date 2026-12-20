@@ -102,6 +102,7 @@ pub(crate) fn registry_codec(
             .filter(|n| known(n).is_some())
             .collect();
         let mut to_old = Vec::with_capacity(names.len());
+        let fallback = names.iter().map(|n| known(n).is_none()).collect();
         let mut next = 0i32;
         for name in &names {
             if known(name).is_some() {
@@ -143,14 +144,18 @@ pub(crate) fn registry_codec(
         let kept_names: Vec<String> = kept.iter().map(|k| (*k).to_owned()).collect();
         let old_len = kept_names.len();
         regs.legacy.kept.retain(|(r, _)| *r != registry);
-        regs.legacy.kept.push((registry.clone(), kept_names));
+        regs.legacy
+            .kept
+            .push((registry.clone(), kept_names.clone()));
         regs.legacy.sent.retain(|(r, _)| *r != registry);
         regs.legacy.sent.push((registry.clone(), names));
         regs.dynamic.retain(|d| d.registry != registry);
         regs.dynamic.push(crate::common::Dynamic {
             registry,
             to_old,
+            fallback,
             old_len,
+            names: kept_names,
         });
     }
     out.push(0);

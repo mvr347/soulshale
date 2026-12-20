@@ -11,9 +11,9 @@ use crate::player_list::Uuid;
 use landing::Landing;
 use placement::{containing, size, valid_destination};
 use soulshale_base::{BlockPos, Vec3};
-use soulshale_game::mob::fam::wildlife::ender_pearl;
+use soulshale_game::mob;
 use soulshale_game::portal::{self, PortalKind, TravelRequest};
-use soulshale_game::survival::rules::Rule;
+use soulshale_game::survival::Rule;
 use soulshale_protocol::packets::play::clientbound::{RemoveEntities, relative};
 use soulshale_world::chunks::FULL_LEVEL;
 use soulshale_world::entity::EntityId;
@@ -57,7 +57,7 @@ impl ServerWorld {
     ) -> Option<(WorldId, Route)> {
         let Some(hooks) = self
             .level
-            .hooks_for(soulshale_abi::events::event::ENTITY_PORTAL)
+            .hooks_for(soulshale_game::hooks::EventKind::EntityPortal)
         else {
             return Some((target, route));
         };
@@ -89,7 +89,7 @@ impl ServerWorld {
                 world: (target != self.id).then_some(u32::from(target.0)),
                 ..soulshale_game::hooks::Place::at(to)
             },
-            ..soulshale_game::hooks::Event::new(soulshale_abi::events::event::ENTITY_PORTAL)
+            ..soulshale_game::hooks::Event::new(soulshale_game::hooks::EventKind::EntityPortal)
         };
         hooks.event(soulshale_game::hooks::HookWorld::of(&self.level), &mut ev);
         if ev.cancelled {
@@ -97,7 +97,7 @@ impl ServerWorld {
         }
         let new_target = match ev.to.world {
             None => self.id,
-            Some(w) => crate::commands::exec::plugin_world(global, w).unwrap_or(target),
+            Some(w) => crate::commands::exec::plugin_world(&global.parts(), w).unwrap_or(target),
         };
         let new = ev.to.vec();
         if (new == to && new_target == target) || !valid_destination(new) {
@@ -116,12 +116,14 @@ impl ServerWorld {
                     pos: new,
                     y_rot: rot.y_rot,
                     x_rot: rot.x_rot,
+                    keep_rotation: false,
                 },
                 // Entities keep their motion and rotation (see `place_entity`).
                 _ => Route::Command {
                     pos: new,
                     y_rot: 0.0,
                     x_rot: 0.0,
+                    keep_rotation: false,
                 },
             },
         ))
@@ -146,6 +148,7 @@ impl ServerWorld {
                 // `isAllowedToEnterPortal`.
                 if target == NETHER
                     && !global
+                        .world
                         .level
                         .rules()
                         .bool(Rule::ALLOW_ENTERING_NETHER_USING_PORTALS)
@@ -155,12 +158,17 @@ impl ServerWorld {
                 let entity = self.level.entities.store.get(id)?;
                 let (pos, (width, height)) = (entity.pos(), size(&entity.aabb()));
                 let mut entry = portal::entry_portal(&self.level, entry, pos, width, height);
-                // `LivingEntity.getRelativePortalPosition`: a living entity arrives in the
-                // middle of the exit portal's depth (`resetForwardDirectionOfRelativePortalPosition`).
-                if soulshale_game::block::plate::is_living(entity.kind()) {
+                // `getRelativePortalPosition` of living entities, minecarts and boats: they
+                // arrive in the middle of the exit portal's depth
+                // (`resetForwardDirectionOfRelativePortalPosition`).
+                let kind = entity.kind();
+                if soulshale_game::block::is_living(kind)
+                    || soulshale_game::block::is_minecart(kind)
+                    || soulshale_game::vehicle::BoatKind::of(kind).is_some()
+                {
                     entry.offset.z = 0.0;
                 }
-                let types = &global.dimensions;
+                let types = &global.world.dimensions;
                 let (from, to) = (types.facts(self.id)?, types.facts(target)?);
                 // `DimensionType.getTeleportationScale`.
                 let scale = from.coordinate_scale / to.coordinate_scale;
@@ -177,6 +185,7 @@ impl ServerWorld {
             // environment (Bukkit's `getTypeKey`).
             PortalKind::End
                 if global
+                    .world
                     .dimensions
                     .extra_environment(self.id)
                     .map_or(self.id == END, |e| e == Environment::TheEnd) =>
@@ -189,7 +198,7 @@ impl ServerWorld {
                     .entities
                     .player(id)
                     .and_then(|p| p.survival.respawn.as_ref())
-                    .and_then(|r| global.dimensions.world(&r.dimension))
+                    .and_then(|r| global.world.dimensions.world(&r.dimension))
                     .unwrap_or_else(|| respawn_dimension(global).0);
                 Some((target, Route::Spawn))
             }
@@ -216,8 +225,8 @@ impl ServerWorld {
         if self.id == END && target == OVERWORLD {
             let entities = &self.level.entities;
             if entities.missile(id).is_some_and(|d| {
-                d.kind == soulshale_game::mob::missile::MissileKind::EnderPearl
-                    && soulshale_game::mob::missile::resolve_owner(entities, d.owner, d.owner_uuid)
+                d.kind == soulshale_game::mob::MissileKind::EnderPearl
+                    && soulshale_game::mob::resolve_owner(entities, d.owner, d.owner_uuid)
                         .and_then(|o| entities.player(o))
                         .is_some_and(|p| !p.survival.portal.seen_credits)
             }) {
@@ -231,6 +240,20 @@ impl ServerWorld {
             return false;
         };
         let (width, height) = size(&entity.aabb());
+        // `teleportCrossDimension`: `ejectPassengers` first. In the portal they stay where
+        // they are (`dismountVehicle`), a player by a teleport its client still sees in this
+        // world; their offset to the vehicle from there carries over.
+        let old_passengers = self.level.entities.passengers_of(id).to_vec();
+        if !old_passengers.is_empty() {
+            let dimension = self.dimension.clone();
+            crate::survival::WorldSurvival::with_entities(
+                &mut self.level,
+                ctx.global,
+                ctx.frame,
+                &dimension,
+                |_, ents, env, _| soulshale_game::riding::eject_passengers(ents, env, id),
+            );
+        }
         let Some(mut nbt) = self.level.save_entity(id) else {
             return false;
         };
@@ -238,18 +261,24 @@ impl ServerWorld {
         let cooldown = self
             .level
             .entities
-            .part_of(id)
+            .kinds_of(id)
             .and_then(|p| p.portals.get(&id))
             .map_or(0, |p| p.cooldown);
-        // `teleportCrossDimension`: the passengers get off and come along (players by their
-        // own teleport), then ride the new entity again.
+        // The passengers come along (players by their own teleport), then ride the new
+        // entity again.
         let mut passengers = Vec::new();
         let mut riders = Vec::new();
-        for p in self.level.entities.passengers_of(id).to_vec() {
+        for p in old_passengers {
+            if !self.level.entities.store.contains(p) {
+                continue;
+            }
             if self.level.entities.player(p).is_some() {
                 if let Some(mut rider) = self.take_player(p, Route::Back) {
-                    rider.mount = soulshale_game::mob::nbt::uuid_of(&nbt);
-                    ctx.global.players.set_world(Uuid(rider.uuid), target);
+                    rider.mount = soulshale_game::mob::uuid_of(&nbt);
+                    ctx.global
+                        .roster
+                        .players
+                        .set_world(Uuid(rider.uuid), target);
                     riders.push(rider);
                 }
             } else if let Some(mut tag) = self.level.save_entity(p) {
@@ -295,12 +324,17 @@ impl ServerWorld {
             (center, radius, self.level.chunks.add_ticket(center, level))
         });
         self.entity_arrivals.push(EntityWaiting { traveller, area });
-        self.place_arrivals(global);
+        self.place_arrivals(global, &std::sync::Arc::clone(&self.frame));
     }
 
     /// Finds or builds the destination of an entity and adds it there; it is lost when there
     /// is no place for it (Vanilla's `teleport` returns `null`).
-    pub(super) fn place_entity(&mut self, global: &Global, traveller: EntityTraveller) {
+    pub(super) fn place_entity(
+        &mut self,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+        traveller: EntityTraveller,
+    ) {
         let EntityTraveller {
             mut nbt,
             width,
@@ -310,14 +344,128 @@ impl ServerWorld {
             passengers,
             riders,
         } = traveller;
-        let landing = match &route {
+        let landing = self.entity_landing(global, &route, &nbt, width, height);
+        let Some(mut landing) = landing else {
+            // No place for the vehicle: its riders go back where they came from.
+            for rider in riders {
+                self.send_back(global, &std::sync::Arc::clone(&self.frame), rider);
+            }
+            return;
+        };
+        self.portal_exit(&nbt, &mut landing);
+        let vehicle_rot = stored_rotation(&nbt);
+        // `teleportSetPosition` (`PositionMoveRotation.calculateAbsolute`).
+        let old_pos = teleport_set_position(&mut nbt, &landing);
+        let old_pos = Vec3::new(
+            old_pos.first().copied().unwrap_or(0.0),
+            old_pos.get(1).copied().unwrap_or(0.0),
+            old_pos.get(2).copied().unwrap_or(0.0),
+        );
+        let vehicle_uuid = soulshale_game::mob::uuid_of(&nbt);
+        // `teleportCrossDimension`: the passengers arrive first, each by its own transition
+        // (`calculatePassengerTransition`), then the vehicle.
+        let mut arrived = Vec::new();
+        for mut tag in passengers {
+            let own = nbt_doubles(tag.get("Pos"));
+            let own = Vec3::new(
+                own.first().copied().unwrap_or(0.0),
+                own.get(1).copied().unwrap_or(0.0),
+                own.get(2).copied().unwrap_or(0.0),
+            );
+            let at = passenger_landing(&landing, old_pos, vehicle_rot, own, stored_rotation(&tag));
+            teleport_set_position(&mut tag, &at);
+            // `PLACE_PORTAL_TICKET` of the passenger's own transition.
+            if at.ticket.is_some() {
+                self.place_portal_ticket(containing(at.pos));
+            }
+            let Some(p) = self.level.load_travelled_entity(tag) else {
+                continue;
+            };
+            if self
+                .level
+                .spawned(p, soulshale_abi::events::spawn_reason::DIMENSION_TRAVEL, 0)
+            {
+                arrived.push(p);
+            }
+        }
+        let placed = self.level.load_travelled_entity(nbt).filter(|&id| {
+            self.level
+                .spawned(id, soulshale_abi::events::spawn_reason::DIMENSION_TRAVEL, 0)
+        });
+        let Some(id) = placed else {
+            for rider in riders {
+                self.send_back(global, &std::sync::Arc::clone(&self.frame), rider);
+            }
+            return;
+        };
+        // `PrimedTnt.teleport`: `setUsedPortal(true)`.
+        for &e in arrived.iter().chain(std::iter::once(&id)) {
+            if let Some(tnt) = self.level.entities.primed_tnt_mut(e) {
+                tnt.used_portal = true;
+            }
+        }
+        mob::ender_pearl_arrived(&mut self.level.entities, id, |uuid| {
+            global.roster.players.contains(Uuid(uuid))
+        });
+        if cooldown > 0
+            && let Some(kinds) = self.level.entities.kinds_of_mut(id)
+        {
+            kinds.portals.entry(id).or_default().cooldown = cooldown;
+        }
+        crate::blocks::merge_after_teleport(
+            &mut self.level.entities,
+            id,
+            crate::blocks::ItemSettings {
+                lifetime: i16::try_from(self.rules.items.despawn_ticks).unwrap_or(i16::MAX),
+                merge_radius: self.rules.items.merge_radius,
+                idle_interval: self.rules.items.idle_interval,
+            },
+        );
+        if let Some(pos) = landing.ticket {
+            self.place_portal_ticket(pos);
+        }
+        // The passengers ride the new vehicle again (`startRiding(newEntity, true, false)`).
+        for p in arrived {
+            let dimension = self.dimension.clone();
+            crate::survival::WorldSurvival::with_entities(
+                &mut self.level,
+                global,
+                frame,
+                &dimension,
+                |_, ents, env, _| soulshale_game::riding::start_riding(ents, env, p, id, true),
+            );
+        }
+        for mut rider in riders {
+            rider.mount = vehicle_uuid;
+            let at = passenger_landing(
+                &landing,
+                old_pos,
+                vehicle_rot,
+                rider.pos,
+                (rider.y_rot, rider.x_rot),
+            );
+            rider.route = Route::Passenger(at);
+            self.arrive(global, rider);
+        }
+    }
+
+    /// Where an entity lands here (`teleport`'s `TeleportTransition`), by its route.
+    fn entity_landing(
+        &mut self,
+        global: &Global,
+        route: &Route,
+        nbt: &soulshale_nbt::Compound,
+        width: f32,
+        height: f32,
+    ) -> Option<Landing> {
+        match route {
             Route::NetherPortal {
                 approx,
                 to_nether,
                 entry,
                 ..
             } => {
-                let uuid = soulshale_game::mob::nbt::uuid_of(&nbt).unwrap_or(0);
+                let uuid = soulshale_game::mob::uuid_of(nbt).unwrap_or(0);
                 self.nether_landing(
                     global, *approx, *to_nether, entry, width, height, false, uuid,
                 )
@@ -335,10 +483,7 @@ impl ServerWorld {
                     // `Direction.WEST.toYRot()`.
                     y_rot: 90.0,
                     x_rot: 0.0,
-                    relatives: relative::DELTA_X
-                        | relative::DELTA_Y
-                        | relative::DELTA_Z
-                        | relative::X_ROT,
+                    relatives: super::KEEP_MOTION | relative::X_ROT,
                     sound: true,
                     ticket: Some(containing(pos)),
                     missing: false,
@@ -380,165 +525,16 @@ impl ServerWorld {
                 missing: false,
             }),
             _ => None,
-        };
-        let Some(mut landing) = landing else {
-            // No place for the vehicle: its riders go back where they came from.
-            for rider in riders {
-                self.send_back(global, rider);
-            }
-            return;
-        };
-        self.portal_exit(&nbt, &mut landing);
-        use soulshale_nbt::{List, Tag};
-        let doubles = |list: Option<&Tag>| match list {
-            Some(Tag::List(List(v))) => v
-                .iter()
-                .map(|t| match t {
-                    Tag::Double(d) => *d,
-                    _ => 0.0,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let floats = |list: Option<&Tag>| match list {
-            Some(Tag::List(List(v))) => v
-                .iter()
-                .map(|t| match t {
-                    Tag::Float(f) => *f,
-                    _ => 0.0,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        // `teleportSetPosition` (`PositionMoveRotation.calculateAbsolute`).
-        let old_pos: Vec<f64> = doubles(nbt.get("Pos"));
-        let motion: Vec<f64> = doubles(nbt.get("Motion"));
-        let rotation: Vec<f32> = floats(nbt.get("Rotation"));
-        let keep = |flag: i32, i: usize| {
-            if landing.relatives & flag != 0 {
-                motion.get(i).copied().unwrap_or(0.0)
-            } else {
-                0.0
-            }
-        };
-        let motion = [
-            keep(relative::DELTA_X, 0),
-            keep(relative::DELTA_Y, 1),
-            keep(relative::DELTA_Z, 2),
-        ];
-        let turn = |flag: i32, i: usize, value: f32| {
-            if landing.relatives & flag != 0 {
-                rotation.get(i).copied().unwrap_or(0.0) + value
-            } else {
-                value
-            }
-        };
-        let (y_rot, x_rot) = (
-            turn(relative::Y_ROT, 0, landing.y_rot),
-            turn(relative::X_ROT, 1, landing.x_rot).clamp(-90.0, 90.0),
-        );
-        nbt.insert(
-            "Pos",
-            Tag::List(List(vec![
-                Tag::Double(landing.pos.x),
-                Tag::Double(landing.pos.y),
-                Tag::Double(landing.pos.z),
-            ])),
-        );
-        nbt.insert(
-            "Motion",
-            Tag::List(List(motion.iter().map(|&m| Tag::Double(m)).collect())),
-        );
-        nbt.insert(
-            "Rotation",
-            Tag::List(List(vec![Tag::Float(y_rot), Tag::Float(x_rot)])),
-        );
-        let vehicle_uuid = soulshale_game::mob::nbt::uuid_of(&nbt);
-        // `teleportCrossDimension`: the passengers arrive first (`calculatePassengerTransition`:
-        // their offset to the vehicle kept), then the vehicle.
-        let mut arrived = Vec::new();
-        for mut tag in passengers {
-            let own: Vec<f64> = doubles(tag.get("Pos"));
-            let offset = |i: usize| {
-                own.get(i).copied().unwrap_or(0.0) - old_pos.get(i).copied().unwrap_or(0.0)
-            };
-            tag.insert(
-                "Pos",
-                Tag::List(List(vec![
-                    Tag::Double(landing.pos.x + offset(0)),
-                    Tag::Double(landing.pos.y + offset(1)),
-                    Tag::Double(landing.pos.z + offset(2)),
-                ])),
-            );
-            let Some(p) = self.level.load_travelled_entity(tag) else {
-                continue;
-            };
-            if self
-                .level
-                .spawned(p, soulshale_abi::events::spawn_reason::DIMENSION_TRAVEL, 0)
-            {
-                arrived.push(p);
-            }
-        }
-        let placed = self.level.load_travelled_entity(nbt).filter(|&id| {
-            self.level
-                .spawned(id, soulshale_abi::events::spawn_reason::DIMENSION_TRAVEL, 0)
-        });
-        let Some(id) = placed else {
-            for rider in riders {
-                self.send_back(global, rider);
-            }
-            return;
-        };
-        // `PrimedTnt.teleport`: `setUsedPortal(true)`.
-        for &e in arrived.iter().chain(std::iter::once(&id)) {
-            if let Some(tnt) = self.level.entities.primed_tnt_mut(e) {
-                tnt.used_portal = true;
-            }
-        }
-        ender_pearl::arrived(&mut self.level.entities, id, |uuid| {
-            global.players.contains(Uuid(uuid))
-        });
-        if cooldown > 0
-            && let Some(part) = self.level.entities.part_of_mut(id)
-        {
-            part.portals.entry(id).or_default().cooldown = cooldown;
-        }
-        crate::blocks::merge_after_teleport(
-            &mut self.level.entities,
-            id,
-            crate::blocks::ItemSettings {
-                lifetime: i16::try_from(self.rules.items.despawn_ticks).unwrap_or(i16::MAX),
-                merge_radius: self.rules.items.merge_radius,
-                idle_interval: self.rules.items.idle_interval,
-            },
-        );
-        if let Some(pos) = landing.ticket {
-            self.place_portal_ticket(pos);
-        }
-        // The passengers ride the new vehicle again (`startRiding(newEntity, true, false)`).
-        for p in arrived {
-            let dimension = self.dimension.clone();
-            crate::survival::WorldSurvival::with_entities(
-                &mut self.level,
-                global,
-                &dimension,
-                |_, ents, env, _| soulshale_game::riding::start_riding(ents, env, p, id, true),
-            );
-        }
-        for mut rider in riders {
-            rider.mount = vehicle_uuid;
-            rider.route = Route::Command {
-                pos: landing.pos,
-                y_rot: rider.y_rot,
-                x_rot: rider.x_rot,
-            };
-            self.arrive(global, rider);
         }
     }
 
     /// Sends a traveller back to the world it left (its destination had no place for it).
-    fn send_back(&mut self, global: &Global, mut traveller: Traveller) {
+    fn send_back(
+        &mut self,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+        mut traveller: Traveller,
+    ) {
         traveller.route = Route::Back;
         traveller.mount = None;
         let target = traveller.from;
@@ -546,9 +542,12 @@ impl ServerWorld {
             self.place_back(traveller);
             return;
         }
-        global.players.set_world(Uuid(traveller.uuid), target);
+        global
+            .roster
+            .players
+            .set_world(Uuid(traveller.uuid), target);
         if let Some(global_arc) = global.arc() {
-            global.run_in_world(target, move |world: &mut ServerWorld| {
+            frame.run_in_world(target, move |world: &mut ServerWorld| {
                 world.arrive(&global_arc, traveller);
             });
         }
@@ -561,6 +560,7 @@ impl ServerWorld {
             return;
         };
         let keep_all = player.survival.portal.won_game;
+        let removed = player.survival.removed;
         if !keep_all && !player.survival.is_dead_or_dying() {
             return;
         }
@@ -569,24 +569,36 @@ impl ServerWorld {
             .survival
             .respawn
             .as_ref()
-            .and_then(|r| ctx.global.dimensions.world(&r.dimension))
+            .and_then(|r| ctx.global.world.dimensions.world(&r.dimension))
             .unwrap_or(OVERWORLD);
         // `removePlayerImmediately(KILLED)` → `triggerOnDeathMobEffects` of a player that
         // respawns before `tickDeath` removed it.
-        if !keep_all && !player.survival.removed {
-            let cramming = ctx.global.level.rules().get(Rule::MAX_ENTITY_CRAMMING);
-            soulshale_game::effect::living::player_death_effects(&mut self.level, id, cramming);
+        if !keep_all && !removed {
+            let cramming = ctx
+                .global
+                .world
+                .level
+                .rules()
+                .get(Rule::MAX_ENTITY_CRAMMING);
+            soulshale_game::effect::player_death_effects(&mut self.level, id, cramming);
         }
         // `Player.remove(KILLED)`: the open menu closes; the carried stack and the crafting grid
-        // of the dead player drop (also with keepInventory).
+        // of the dead player drop (also with keepInventory), after `setRemoved` took it out of
+        // the tracking: the drops pair with the others only.
         if !keep_all {
+            if let Some(player) = self.level.entities.player_mut(id) {
+                player.survival.removed = true;
+            }
             crate::players::drop_menus_on_leave(&mut self.level, id);
         }
         // `removePlayerImmediately` → `ChunkMap.removeEntity`: the client keeps its entities
         // when the dimension stays, so everything the old player saw leaves it before the
-        // respawn packet (else items out of range after the respawn stay as ghosts).
+        // respawn packet (else items out of range after the respawn stay as ghosts). A player
+        // `tickDeath` removed already got them then.
         let mut seen = Vec::new();
-        self.survival.tracker.seen_of(id, &mut seen);
+        if !removed {
+            self.survival.tracker.seen_of(id, &mut seen);
+        }
         if !seen.is_empty()
             && let Some(player) = self.level.entities.player(id)
         {
@@ -603,9 +615,14 @@ impl ServerWorld {
     /// dropped, like `TeleportCommand.performTeleport` does. A player fires the plugins'
     /// teleport event with `cause` first (`None`: it already did); a handler may send it
     /// elsewhere, another world too.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared state and frame are separate parameters"
+    )]
     pub(crate) fn teleport_to_world(
         &mut self,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         uuid: u128,
         target: WorldId,
         pos: Vec3,
@@ -627,17 +644,18 @@ impl ServerWorld {
         );
         if entity.kind() == soulshale_data::entity::ids::PLAYER {
             let (mut target, mut pos, mut y_rot, mut x_rot) = (target, pos, y_rot, x_rot);
+            let mut keep_rotation = rotation.is_none();
             if let Some(cause) = cause
                 && let Some(hooks) = self
                     .level
-                    .hooks_for(soulshale_abi::events::event::PLAYER_TELEPORT)
+                    .hooks_for(soulshale_game::hooks::EventKind::PlayerTeleport)
             {
                 let to = soulshale_game::hooks::Place {
                     world: (target != self.id).then_some(u32::from(target.0)),
                     ..soulshale_game::hooks::Place::looking(pos, y_rot, x_rot)
                 };
                 let hooks: &dyn soulshale_game::hooks::GameHooks = &*hooks;
-                let Some(place) = soulshale_game::player::movement::teleport_event(
+                let Some(place) = soulshale_game::player::teleport_event(
                     Some(hooks),
                     soulshale_game::hooks::HookWorld::of(&self.level),
                     id,
@@ -648,16 +666,24 @@ impl ServerWorld {
                 };
                 target = match place.world {
                     None => self.id,
-                    Some(w) => crate::commands::exec::plugin_world(global, w).unwrap_or(target),
+                    Some(w) => {
+                        crate::commands::exec::plugin_world(&global.parts(), w).unwrap_or(target)
+                    }
                 };
+                keep_rotation &= (place.yaw, place.pitch) == (y_rot, x_rot);
                 (pos, y_rot, x_rot) = (place.vec(), place.yaw, place.pitch);
             }
             // `ServerPlayer.teleportTo`: `resetFlyingTicks`.
             if let Some(p) = self.level.entities.player_mut(id) {
                 p.connection.movement.floating.reset_ticks();
             }
-            let Some(mut traveller) = self.take_player(id, Route::Command { pos, y_rot, x_rot })
-            else {
+            let route = Route::Command {
+                pos,
+                y_rot,
+                x_rot,
+                keep_rotation,
+            };
+            let Some(mut traveller) = self.take_player(id, route) else {
                 return;
             };
             traveller.velocity = Vec3::new(0.0, 0.0, 0.0);
@@ -665,9 +691,12 @@ impl ServerWorld {
                 self.arrive(global, traveller);
                 return;
             }
-            global.players.set_world(Uuid(traveller.uuid), target);
+            global
+                .roster
+                .players
+                .set_world(Uuid(traveller.uuid), target);
             if let Some(global_arc) = global.arc() {
-                global.run_in_world(target, move |world: &mut ServerWorld| {
+                frame.run_in_world(target, move |world: &mut ServerWorld| {
                     world.arrive(&global_arc, traveller);
                 });
             }
@@ -676,7 +705,7 @@ impl ServerWorld {
         let Some(nbt) = Self::take_entity(&mut self.level, id, pos, y_rot, x_rot) else {
             return;
         };
-        global.run_in_world(target, move |world: &mut ServerWorld| {
+        frame.run_in_world(target, move |world: &mut ServerWorld| {
             Self::load_moved(&mut world.level, nbt);
         });
     }
@@ -690,9 +719,9 @@ impl ServerWorld {
         y_rot: f32,
         x_rot: f32,
     ) -> Option<soulshale_nbt::Compound> {
+        use soulshale_nbt::{List, Tag};
         let mut nbt = level.save_entity(id)?;
         level.entities.despawn_kept(id);
-        use soulshale_nbt::{List, Tag};
         nbt.insert(
             "Pos",
             Tag::List(List(vec![
@@ -742,7 +771,10 @@ impl ServerWorld {
             self.arrive(ctx.global, traveller);
             return;
         }
-        ctx.global.players.set_world(Uuid(traveller.uuid), target);
+        ctx.global
+            .roster
+            .players
+            .set_world(Uuid(traveller.uuid), target);
         let Some(global) = ctx.global.arc() else {
             return;
         };
@@ -758,9 +790,9 @@ impl ServerWorld {
     pub(super) fn take_player(&mut self, id: EntityId, route: Route) -> Option<Traveller> {
         // `Player.remove`: the open menu closes (`doCloseContainer`) before the player leaves,
         // so it is never checked against the other world.
-        soulshale_game::menu::container::close_for(&mut self.level, id);
+        soulshale_game::menu::close_for(&mut self.level, id);
         // Out of bed before leaving the world.
-        soulshale_game::survival::sleep::stop_sleep_in_bed(
+        soulshale_game::survival::stop_sleep_in_bed(
             &mut self.level,
             id,
             true,
@@ -777,12 +809,26 @@ impl ServerWorld {
             self.survival.tracker.seen_of(id, &mut seen);
             seen.into_iter().map(|n| n.0).collect()
         };
+        let attributes = self.players.take_dirty_attributes(id);
+        let attributes = if matches!(route, Route::Respawn { .. }) {
+            Vec::new()
+        } else {
+            attributes
+        };
+        let sent_data = self
+            .fan_out
+            .take_sent(id)
+            .filter(|_| !matches!(route, Route::Respawn { .. }));
         // No world saves it until it arrives: a stop meanwhile must not restore older data.
         self.players.save_player(&self.level, None, id);
         let entity = self.level.entities.store.get(id)?;
         let (uuid, pos, velocity, rot) =
             (entity.uuid(), entity.pos(), entity.velocity(), entity.rot());
         let (width, height) = size(&entity.aabb());
+        let sprinting = !matches!(route, Route::Respawn { .. })
+            && entity
+                .flags()
+                .contains(soulshale_world::entity::EntityFlags::SPRINTING);
         let tags = self.level.entities.tags_of(id).to_vec();
         let persistent = self.level.entities.persistent_data(id).cloned();
         let (removed, mut data) = self.level.entities.despawn_player(id)?;
@@ -806,6 +852,7 @@ impl ServerWorld {
             velocity,
             y_rot: rot.y_rot,
             x_rot: rot.x_rot,
+            sprinting,
             width,
             height,
             route,
@@ -813,6 +860,8 @@ impl ServerWorld {
             persistent,
             mount: None,
             removed_entities,
+            attributes,
+            sent_data,
         })
     }
 
@@ -830,14 +879,18 @@ impl ServerWorld {
             let level = FULL_LEVEL.saturating_sub(u8::try_from(radius).unwrap_or(u8::MAX));
             (center, radius, self.level.chunks.add_ticket(center, level))
         });
+        let urgent = area.is_some();
         self.arrivals.push(Waiting { traveller, area });
-        self.place_arrivals(global);
+        if urgent {
+            self.update_urgent_spawns();
+        }
+        self.place_arrivals(global, &std::sync::Arc::clone(&self.frame));
     }
 
     /// Places the travellers whose destination is loaded, moves players through gateways
     /// whose exit is loaded and lets portal tickets expire.
     pub(crate) fn tick_travel(&mut self, global: &Global) {
-        self.place_arrivals(global);
+        self.place_arrivals(global, &std::sync::Arc::clone(&self.frame));
         let mut waits = std::mem::take(&mut self.gateway_waits);
         waits.retain_mut(|wait| {
             let done =
@@ -892,7 +945,7 @@ impl ServerWorld {
                     }
                 }
                 TravelRequest::PearlOwner { owner, arrival } => {
-                    let Some(world) = ctx.global.players.world_of(Uuid(owner)) else {
+                    let Some(world) = ctx.global.roster.players.world_of(Uuid(owner)) else {
                         continue;
                     };
                     let Some(global) = ctx.global.arc() else {
@@ -920,4 +973,136 @@ impl ServerWorld {
             }
         }
     }
+}
+
+/// The doubles of an NBT list (`0.0` for other tags), empty for anything else.
+fn nbt_doubles(list: Option<&soulshale_nbt::Tag>) -> Vec<f64> {
+    use soulshale_nbt::{List, Tag};
+    match list {
+        Some(Tag::List(List(v))) => v
+            .iter()
+            .map(|t| match t {
+                Tag::Double(d) => *d,
+                _ => 0.0,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The floats of an NBT list (`0.0` for other tags), empty for anything else.
+fn nbt_floats(list: Option<&soulshale_nbt::Tag>) -> Vec<f32> {
+    use soulshale_nbt::{List, Tag};
+    match list {
+        Some(Tag::List(List(v))) => v
+            .iter()
+            .map(|t| match t {
+                Tag::Float(f) => *f,
+                _ => 0.0,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The rotation (`yRot`, `xRot`) of an entity's stored data.
+fn stored_rotation(nbt: &soulshale_nbt::Compound) -> (f32, f32) {
+    let r = nbt_floats(nbt.get("Rotation"));
+    (
+        r.first().copied().unwrap_or(0.0),
+        r.get(1).copied().unwrap_or(0.0),
+    )
+}
+
+/// `calculatePassengerTransition`: a passenger of a vehicle landing at `vehicle` goes along
+/// with its offset to the vehicle (`from`) and its rotation relative to the vehicle's
+/// (`vehicle_rot`), except for what the transition sets relative; the rest of the transition
+/// (relatives, portal sound, portal ticket) is the vehicle's.
+fn passenger_landing(
+    vehicle: &Landing,
+    from: Vec3,
+    vehicle_rot: (f32, f32),
+    pos: Vec3,
+    rot: (f32, f32),
+) -> Landing {
+    let relatives = vehicle.relatives;
+    let offset = |flag: i32, own: f64, of: f64| {
+        if relatives & flag != 0 { 0.0 } else { own - of }
+    };
+    let turn = |flag: i32, own: f32, of: f32| {
+        if relatives & flag != 0 { 0.0 } else { own - of }
+    };
+    let pos = Vec3::new(
+        vehicle.pos.x + offset(relative::X, pos.x, from.x),
+        vehicle.pos.y + offset(relative::Y, pos.y, from.y),
+        vehicle.pos.z + offset(relative::Z, pos.z, from.z),
+    );
+    Landing {
+        pos,
+        y_rot: vehicle.y_rot + turn(relative::Y_ROT, rot.0, vehicle_rot.0),
+        x_rot: vehicle.x_rot + turn(relative::X_ROT, rot.1, vehicle_rot.1),
+        relatives,
+        sound: vehicle.sound,
+        ticket: vehicle.ticket.map(|_| containing(pos)),
+        missing: false,
+    }
+}
+
+/// `teleportSetPosition` (`PositionMoveRotation.calculateAbsolute`) of an entity's stored
+/// data at `landing`; returns the position it had.
+fn teleport_set_position(nbt: &mut soulshale_nbt::Compound, landing: &Landing) -> Vec<f64> {
+    use soulshale_nbt::{List, Tag};
+    let old_pos: Vec<f64> = nbt_doubles(nbt.get("Pos"));
+    let motion: Vec<f64> = nbt_doubles(nbt.get("Motion"));
+    let rotation: Vec<f32> = nbt_floats(nbt.get("Rotation"));
+    let old = |i: usize| rotation.get(i).copied().unwrap_or(0.0);
+    // An absolute value is added to an offset of 0 as well, which turns -0.0 into 0.0.
+    let turn = |flag: i32, i: usize, value: f32| {
+        (if landing.relatives & flag != 0 {
+            old(i)
+        } else {
+            0.0
+        }) + value
+    };
+    let (y_rot, x_rot) = (
+        turn(relative::Y_ROT, 0, landing.y_rot),
+        turn(relative::X_ROT, 1, landing.x_rot).clamp(-90.0, 90.0),
+    );
+    let mut current = Vec3::new(
+        motion.first().copied().unwrap_or(0.0),
+        motion.get(1).copied().unwrap_or(0.0),
+        motion.get(2).copied().unwrap_or(0.0),
+    );
+    if landing.relatives & relative::ROTATE_DELTA != 0 {
+        current = soulshale_game::player::rotate_delta(current, old(0) - y_rot, old(1) - x_rot);
+    }
+    let keep = |flag: i32, value: f64| {
+        if landing.relatives & flag != 0 {
+            value
+        } else {
+            0.0
+        }
+    };
+    let motion = [
+        keep(relative::DELTA_X, current.x),
+        keep(relative::DELTA_Y, current.y),
+        keep(relative::DELTA_Z, current.z),
+    ];
+    nbt.insert(
+        "Pos",
+        Tag::List(List(vec![
+            Tag::Double(landing.pos.x),
+            Tag::Double(landing.pos.y),
+            Tag::Double(landing.pos.z),
+        ])),
+    );
+    nbt.insert(
+        "Motion",
+        Tag::List(List(motion.iter().map(|&m| Tag::Double(m)).collect())),
+    );
+    nbt.insert(
+        "Rotation",
+        Tag::List(List(vec![Tag::Float(y_rot), Tag::Float(x_rot)])),
+    );
+    old_pos
 }

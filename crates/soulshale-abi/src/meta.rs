@@ -1,6 +1,7 @@
 //! Facts about the ABI that its declarations do not hold as types, kept as data next to them
 //! for code generators (other language bindings, sandboxed plugin layers): which record each
-//! event kind passes, and which values are handles to resources the host keeps for a plugin.
+//! event kind passes, whether it can fire while a world's entities tick, and which values are
+//! handles to resources the host keeps for a plugin.
 //!
 //! The tests of this module fail when a new event kind or a new function of a handle's kind is
 //! missing here, so a generator never has to guess from documentation.
@@ -68,6 +69,11 @@ pub const HANDLE_KINDS: &[HandleKind] = &[
         none: None,
         release: ("soulshale.chunks", "release_capture"),
     },
+    HandleKind {
+        name: "structure-template",
+        none: None,
+        release: ("soulshale.structures", "release"),
+    },
 ];
 
 /// Every place a handle of a kind other than item stacks appears.
@@ -114,6 +120,16 @@ pub const HANDLE_SITES: &[HandleSite] = &[
         "take_into",
         "container",
     ),
+    site("container", "soulshale.inventories", "Holder", "container"),
+    site("container", "soulshale.menu_storage", "track", "container"),
+    site(
+        "container",
+        "soulshale.menu_storage",
+        "deposits",
+        "container",
+    ),
+    site("container", "soulshale.menu_storage", "attach", "first"),
+    site("container", "soulshale.menu_storage", "attach", "second"),
     site("chunk-capture", "soulshale.chunks", "capture", RESULT),
     consumed(site(
         "chunk-capture",
@@ -127,6 +143,44 @@ pub const HANDLE_SITES: &[HandleSite] = &[
         "soulshale.chunks",
         "release_capture",
         "capture",
+    )),
+    site("structure-template", "soulshale.structures", "load", RESULT),
+    site("structure-template", "soulshale.structures", "find", RESULT),
+    site(
+        "structure-template",
+        "soulshale.structures",
+        "capture",
+        RESULT,
+    ),
+    site(
+        "structure-template",
+        "soulshale.structures",
+        "save",
+        "template",
+    ),
+    site(
+        "structure-template",
+        "soulshale.structures",
+        "place",
+        "template",
+    ),
+    site(
+        "structure-template",
+        "soulshale.structures",
+        "info",
+        "template",
+    ),
+    site(
+        "structure-template",
+        "soulshale.structures",
+        "store",
+        "template",
+    ),
+    consumed(site(
+        "structure-template",
+        "soulshale.structures",
+        "release",
+        "template",
     )),
 ];
 
@@ -271,6 +325,7 @@ pub const EVENT_RECORDS: &[EventRecord] = &[
     record(event::PROJECTILE_LAUNCH, "ProjectileLaunchEvent"),
     record(event::PROJECTILE_HIT, "ProjectileHitEvent"),
     record(event::POTION_SPLASH, "PotionSplashEvent"),
+    record(event::AREA_EFFECT_CLOUD_APPLY, "PotionSplashEvent"),
     record(event::VEHICLE_ENTER, "VehicleEvent"),
     record(event::VEHICLE_EXIT, "VehicleEvent"),
     record(event::VEHICLE_CREATE, "VehicleEvent"),
@@ -329,6 +384,7 @@ pub const EVENT_RECORDS: &[EventRecord] = &[
     record(event::TARGET_HIT, "TargetHitEvent"),
     record(event::BLOCK_DESTROY, "BlockDestroyEvent"),
     record(event::COMPOST_ITEM, "CompostEvent"),
+    record(event::BLOCK_PHYSICS_BATCH, "PhysicsBatchEvent"),
     record(event::INVENTORY_OPEN, "MenuEvent"),
     record(event::INVENTORY_CLICK, "ClickEvent"),
     record(event::INVENTORY_DRAG, "DragEvent"),
@@ -389,6 +445,7 @@ pub const EVENT_RECORDS: &[EventRecord] = &[
     record(event::WORLD_PREGEN_FINISH, "PregenEvent"),
     record(event::CHUNKS_SAVED, "ChunksSavedEvent"),
     record(event::STRUCTURE_GENERATE, "StructureGenerateEvent"),
+    record(event::STRUCTURES_LOCATE, "StructuresLocateEvent"),
     record(event::RAID_TRIGGER, "RaidEvent"),
     record(event::RAID_SPAWN_WAVE, "RaidEvent"),
     record(event::RAID_FINISH, "RaidEvent"),
@@ -399,7 +456,22 @@ pub const EVENT_RECORDS: &[EventRecord] = &[
     record(event::SERVER_RESTART_CANCEL, "RestartEvent"),
     record(event::SERVER_BACKUP_START, "BackupEvent"),
     record(event::SERVER_BACKUP_FINISH, "BackupEvent"),
-    record(event::PLAYER_VANISH, "VanishEvent"),
+    record(event::TAB_COMPLETE, "TabCompleteEvent"),
+    record(event::PLAYER_EDIT_BOOK, "EditBookEvent"),
+    record(event::PLAYER_HARVEST_BLOCK, "HarvestBlockEvent"),
+    record(event::PLAYER_ITEM_FRAME_CHANGE, "ItemFrameChangeEvent"),
+    record(event::COOKIE_RESPONSE, "CookieEvent"),
+    record(event::PERMISSIONS_CHANGED, "PermissionsEvent"),
+    record(event::PLAYER_PICK_BLOCK, "PickItemEvent"),
+    record(event::PLAYER_PICK_ENTITY, "PickItemEvent"),
+    record(event::ENTITIES_LOAD, "ChunkEntitiesEvent"),
+    record(event::ENTITIES_UNLOAD, "ChunkEntitiesEvent"),
+    record(event::SERVER_LIST_PING, "ServerListPingEvent"),
+    record(event::TICK_START, "TickEvent"),
+    record(event::TICK_END, "TickEvent"),
+    record(event::PLUGIN_ENABLE, "PluginStateEvent"),
+    record(event::PLUGIN_DISABLE, "PluginStateEvent"),
+    record(event::RESOURCES_RELOADED, "ReloadEvent"),
 ];
 
 const fn record(kind: u32, record: &'static str) -> EventRecord {

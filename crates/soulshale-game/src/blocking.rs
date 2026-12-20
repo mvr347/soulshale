@@ -9,14 +9,15 @@
 
 use std::borrow::Cow;
 
+use soulshale_data::registry::HolderSetRef;
 use soulshale_protocol::codec::Reader;
 use soulshale_protocol::components::ids;
 
-use crate::consumable::{
+use crate::item::{self, ItemStack};
+use soulshale_item::consumable::{
     HolderSet, Patched, Sound, patched, read_bool, read_holder_set, read_optional_sound,
 };
-use crate::item::{self, ItemStack};
-use crate::survival::damage::{DamageKind, DamageTypes, tag};
+use soulshale_item::damage::{DamageKind, DamageTypes, tag};
 
 /// A set of damage types (`HolderSet<DamageType>`).
 #[derive(Clone, Debug, PartialEq)]
@@ -33,9 +34,10 @@ impl DamageSet {
     fn of_names(names: &'static [&'static str]) -> Option<DamageSet> {
         match names {
             [] => None,
-            [one] if one.starts_with('#') => {
-                Some(DamageSet::Tag(Cow::Borrowed(one.trim_start_matches('#'))))
-            }
+            [one] => match HolderSetRef::parse(one) {
+                HolderSetRef::Tag(tag) => Some(DamageSet::Tag(tag)),
+                HolderSetRef::Id(_) => Some(DamageSet::Names(names)),
+            },
             _ => Some(DamageSet::Names(names)),
         }
     }
@@ -47,6 +49,10 @@ impl DamageSet {
         })
     }
 
+    #[allow(
+        clippy::option_option,
+        reason = "None: absent; Some(None): present but empty, like Vanilla's optional of an optional"
+    )]
     fn read_optional(r: &mut Reader<'_>) -> Option<Option<DamageSet>> {
         if read_bool(r)? {
             DamageSet::read(r).map(Some)

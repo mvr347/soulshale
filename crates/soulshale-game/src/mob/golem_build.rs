@@ -3,9 +3,10 @@
 //! copper block a copper golem (the copper block turns into a copper chest).
 
 use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_block::StateExt;
+use soulshale_data::block::property::FACING;
 use soulshale_data::block::{BlockId, BlockState, ids as block_ids};
 use soulshale_world::entity::{EntityId, Rotation};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{Kind, MobData};
 use crate::level::{Level, update};
@@ -163,13 +164,13 @@ pub fn try_spawn_golem(level: &mut Level, top: BlockPos) -> Option<EntityId> {
         return Some(spawn_golem(
             level,
             &m,
-            MobData::new(Kind::SnowGolem, super::new_entity_seed()),
+            MobData::new(Kind::SnowGolem, crate::seeds::new_entity_seed(&level.seeds)),
             spawn,
         ));
     }
     let iron = |s: BlockState| s.is(block_ids::IRON_BLOCK);
     if let Some(m) = find(level, top, &IRON, &iron) {
-        let mut golem = MobData::new(Kind::IronGolem, super::new_entity_seed());
+        let mut golem = MobData::new(Kind::IronGolem, crate::seeds::new_entity_seed(&level.seeds));
         super::fam::wildlife::st_mut(&mut golem).player_created = true;
         let spawn = m.block(1, 2);
         return Some(spawn_golem(level, &m, golem, spawn));
@@ -179,16 +180,25 @@ pub fn try_spawn_golem(level: &mut Level, top: BlockPos) -> Option<EntityId> {
         let copper = level.block(m.block(0, 1));
         let facing = level
             .block(m.block(0, 0))
-            .direction("facing")
+            .get(FACING)
             .unwrap_or(Direction::North);
-        let mut golem = MobData::new(Kind::CopperGolem, super::new_entity_seed());
+        let mut golem = MobData::new(
+            Kind::CopperGolem,
+            crate::seeds::new_entity_seed(&level.seeds),
+        );
         super::fam::mount::copper_golem::golem_mut(&mut golem).weather = weather_of(copper.block());
         let spawn = m.block(0, 0);
         let id = spawn_golem(level, &m, golem, spawn);
         // `replaceCopperBlockWithChest`.
         if let Some(chest) = copper_chest_of(copper.block()) {
             let at = m.block(0, 1);
-            let state = crate::block::place::copper_chest_from_block(chest, facing, at, level);
+            let state = crate::block::place::copper_chest_from_block(
+                level.game_data(),
+                chest,
+                facing,
+                at,
+                level,
+            );
             level.set_block(at, state, update::CLIENTS);
         }
         // `CopperGolem.spawn`: `playSpawnSound`.
@@ -204,7 +214,7 @@ pub fn try_spawn_golem(level: &mut Level, top: BlockPos) -> Option<EntityId> {
             at.y,
             at.z,
             crate::block::sound_id(sound),
-            crate::level::SOUND_NEUTRAL,
+            crate::output::SOUND_NEUTRAL,
             1.0,
             1.0,
         );
@@ -237,13 +247,13 @@ fn copper_chest_of(block: BlockId) -> Option<BlockId> {
         "waxed_copper_block" => "waxed_copper_chest".to_owned(),
         other => format!("{other}_chest"),
     };
-    BlockId::by_name(&format!("minecraft:{chest}"))
-        .or_else(|| BlockId::by_name("minecraft:copper_chest"))
+    BlockId::by_name(&chest).or_else(|| BlockId::by_name("minecraft:copper_chest"))
 }
 
 /// `spawnGolemInWorld`: clears the pattern, adds the golem at `spawn` and updates the
 /// neighbours.
 fn spawn_golem(level: &mut Level, m: &Match, golem: MobData, spawn: BlockPos) -> EntityId {
+    let level_data = level.game_data_arc().cloned();
     // `clearPatternBlocks`.
     for x in 0..m.width {
         for y in 0..m.height {
@@ -253,8 +263,13 @@ fn spawn_golem(level: &mut Level, m: &Match, golem: MobData, spawn: BlockPos) ->
             level.level_event(None, 2001, p, i32::from(state.0));
         }
     }
-    let uuid = super::new_uuid();
+    let uuid = crate::seeds::new_uuid(&level.seeds);
     let network_ids = std::sync::Arc::clone(level.network_ids_arc());
+    // `snapTo(x, y, z, 0, 0)` keeps the constructor's head yaw.
+    let rot = Rotation {
+        y_head_rot: golem.constructor_y_rot,
+        ..Rotation::default()
+    };
     let id = super::spawn(
         &mut level.entities,
         &network_ids,
@@ -264,14 +279,14 @@ fn spawn_golem(level: &mut Level, m: &Match, golem: MobData, spawn: BlockPos) ->
             f64::from(spawn.y) + 0.05,
             f64::from(spawn.z) + 0.5,
         ),
-        Rotation::default(),
+        rot,
         golem,
     );
-    let spawned = level.spawned(id, soulshale_abi::events::spawn_reason::TRIGGERED, 0);
+    let spawned = level.spawned(id, crate::hooks::codes::spawn_reason::TRIGGERED, 0);
     // `SUMMONED_ENTITY` for the players within 5 blocks of the golem's box.
     if spawned && let Some(b) = level.entities.store.get(id).map(|e| e.aabb()) {
         let near = super::animal::players_in(&level.entities, &b.inflate(5.0, 5.0, 5.0));
-        super::animal::award_summoned(&mut level.entities, &near, id);
+        super::animal::award_summoned(level_data.as_deref(), &mut level.entities, &near, id);
     }
     // `updatePatternBlocks`.
     for x in 0..m.width {

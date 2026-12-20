@@ -3,10 +3,10 @@
 //! configuration files with every secret (passwords, secrets, tokens, keys) replaced by
 //! `<redacted>`, and the end of the log with IP addresses masked. Nothing is uploaded.
 
+use soulshale_platform::time::UNIX_EPOCH;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -109,9 +109,10 @@ struct Facts {
 
 /// The server's part, on the server thread.
 fn facts(server: &Server) -> Facts {
+    let frame = std::sync::Arc::clone(server.frame());
     let global = server.global();
     let mut s = String::new();
-    let _ = writeln!(s, "Version: {}", global.version);
+    let _ = writeln!(s, "Version: {}", global.edge.version);
     let _ = writeln!(s, "Profile: {:?}", server.config().profile);
     let limits = server.limits();
     let _ = writeln!(
@@ -125,10 +126,11 @@ fn facts(server: &Server) -> Facts {
     let _ = writeln!(
         s,
         "Available parallelism: {}",
-        std::thread::available_parallelism().map_or(0, std::num::NonZero::get)
+        soulshale_platform::thread::cores().map_or(0, std::num::NonZero::get)
     );
     {
         let times = global
+            .ticking
             .tick_times
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -142,10 +144,10 @@ fn facts(server: &Server) -> Facts {
             }
         }
     }
-    let _ = writeln!(s, "Players online: {}", global.players.count());
+    let _ = writeln!(s, "Players online: {}", global.roster.players.count());
     let _ = writeln!(s, "\nWorlds:");
-    for (world, name, kind) in global.dimensions.iter() {
-        let loaded = global.dimensions.is_loaded(world);
+    for (world, name, kind) in global.world.dimensions.iter() {
+        let loaded = global.world.dimensions.is_loaded(world);
         let _ = writeln!(
             s,
             "  {name} ({kind}){}",
@@ -153,7 +155,7 @@ fn facts(server: &Server) -> Facts {
         );
     }
     let _ = writeln!(s, "\nPlugins:");
-    for p in global.plugins.list() {
+    for p in global.plugin.plugins.list() {
         let _ = writeln!(
             s,
             "  {}{} {} ({})",
@@ -163,7 +165,7 @@ fn facts(server: &Server) -> Facts {
             if p.enabled { "enabled" } else { "disabled" }
         );
     }
-    let jobs = global.operator.pregen.list();
+    let jobs = frame.operator.pregen.list();
     if !jobs.is_empty() {
         let _ = writeln!(s, "\nPregeneration:");
         for job in jobs {
@@ -171,7 +173,7 @@ fn facts(server: &Server) -> Facts {
         }
     }
     Facts {
-        dir: global.operator.dir().to_owned(),
+        dir: frame.operator.dir().to_owned(),
         summary: s,
         secrets: <soulshale_config::ServerRules as soulshale_config::RuleSet>::RULES
             .iter()
@@ -184,9 +186,10 @@ fn facts(server: &Server) -> Facts {
 /// The threads of the process by name (Linux).
 fn threads() -> String {
     let mut names: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+    if let Ok(tasks) = soulshale_platform::fs::read_dir("/proc/self/task") {
         for task in tasks.flatten() {
-            let name = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+            let name = soulshale_platform::fs::read_to_string(task.path().join("comm"))
+                .unwrap_or_default();
             *names.entry(name.trim().to_owned()).or_default() += 1;
         }
     }
@@ -198,7 +201,7 @@ fn threads() -> String {
 }
 
 fn os_release() -> String {
-    std::fs::read_to_string("/etc/os-release")
+    soulshale_platform::fs::read_to_string("/etc/os-release")
         .ok()
         .and_then(|t| {
             t.lines().find_map(|l| {
@@ -211,7 +214,7 @@ fn os_release() -> String {
 
 /// The last lines of `logs/latest.log` with IP addresses masked.
 fn log_tail(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("logs").join("latest.log")).ok()?;
+    let text = soulshale_platform::fs::read_to_string(dir.join("logs").join("latest.log")).ok()?;
     let lines: Vec<&str> = text.lines().collect();
     let from = lines.len().saturating_sub(LOG_LINES);
     let mut out = String::new();
@@ -225,7 +228,9 @@ fn log_tail(dir: &Path) -> Option<String> {
 fn write_zip(path: &Path, files: &[(&str, String)]) -> std::io::Result<()> {
     let tmp = path.with_extension("zip.tmp");
     let result = (|| {
-        let mut zip = ZipWriter::new(std::io::BufWriter::new(std::fs::File::create(&tmp)?));
+        let mut zip = ZipWriter::new(std::io::BufWriter::new(
+            soulshale_platform::fs::File::create(&tmp)?,
+        ));
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         for (name, text) in files {
             zip.start_file(*name, options)
@@ -235,10 +240,10 @@ fn write_zip(path: &Path, files: &[(&str, String)]) -> std::io::Result<()> {
         zip.finish().map_err(std::io::Error::other)?.flush()
     })();
     if let Err(e) = result {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = soulshale_platform::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path)
+    soulshale_platform::fs::rename(&tmp, path)
 }
 
 /// Writes a dump in the background; `then` gets its file or the error.
@@ -252,13 +257,11 @@ pub(crate) fn create(server: &Server, then: impl FnOnce(Result<PathBuf, String>)
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
     };
-    let spawned = std::thread::Builder::new()
-        .name("Dump".to_owned())
-        .spawn(move || {
-            if let Some(then) = take(&in_thread) {
-                then(write(&facts));
-            }
-        });
+    let spawned = soulshale_platform::thread::named("Dump".to_owned()).spawn(move || {
+        if let Some(then) = take(&in_thread) {
+            then(write(&facts));
+        }
+    });
     if let Err(e) = spawned {
         log::error!("Cannot start the dump thread: {e}");
         if let Some(then) = take(&then) {
@@ -269,12 +272,12 @@ pub(crate) fn create(server: &Server, then: impl FnOnce(Result<PathBuf, String>)
 
 fn write(facts: &Facts) -> Result<PathBuf, String> {
     let dir = &facts.dir;
-    let now = SystemTime::now()
+    let now = soulshale_platform::time::wall()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let (y, mo, d, h, mi, s) = soulshale_base::date::utc(now);
     let folder = dir.join(DIR);
-    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    soulshale_platform::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let path = folder.join(format!(
         "dump-{y:04}-{mo:02}-{d:02}_{h:02}-{mi:02}-{s:02}.zip"
     ));
@@ -290,7 +293,7 @@ fn write(facts: &Facts) -> Result<PathBuf, String> {
         ("soulshale.toml", soulshale_config::SOULSHALE_FILE),
         ("server.properties", "server.properties"),
     ] {
-        if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
+        if let Ok(text) = soulshale_platform::fs::read_to_string(dir.join(file)) {
             files.push((name, redact_config(&text, &facts.secrets)));
         }
     }

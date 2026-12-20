@@ -156,7 +156,7 @@ fn a_paper_folder_becomes_a_soulshale_toml() {
         ),
         "{text}"
     );
-    assert_eq!(config.profile, Profile::Paper);
+    assert_eq!(config.profile, Profile::Balanced);
     let overworld = config.world_rules("minecraft:overworld");
     assert_eq!(overworld.activation.animals, 24);
     assert_eq!(overworld.spawning.monster_cap, VanillaOr::Value(50));
@@ -230,7 +230,7 @@ fn a_spigot_folder_keeps_its_layout_and_worlds() {
         "caves/dimensions/minecraft/the_nether/region/r.0.0.mca",
         "",
     );
-    let properties = ServerProperties::from_map(&Default::default());
+    let properties = ServerProperties::from_map(&std::collections::BTreeMap::default());
     let migration = migrate(&dir, &properties).unwrap();
     let table: toml::Table = migration.toml.parse().unwrap();
     let config = Config::from_parts(properties, table, &EnvOverrides::default()).unwrap();
@@ -244,7 +244,7 @@ fn a_spigot_folder_keeps_its_layout_and_worlds() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Soulshale's own folder with the `bukkit.yml` the Bukkit layer writes is no Spigot folder: a
+/// Soulshale's own folder with the `bukkit.yml` the Open Bukkit Layer writes is no Spigot folder: a
 /// deleted `soulshale.toml` comes back as the default one and the Nether stays put (#712).
 /// A real `CraftBukkit` folder whose Nether is in Vanilla's layout keeps it there too.
 #[test]
@@ -271,7 +271,7 @@ fn the_layers_bukkit_yml_is_no_spigot_folder_and_dimensions_stay() {
     assert_eq!(written, crate::default_soulshale_toml());
 
     write(&dir, BUKKIT_YML, "settings:\n  allow-end: true\n");
-    let properties = ServerProperties::from_map(&Default::default());
+    let properties = ServerProperties::from_map(&std::collections::BTreeMap::default());
     let migration = migrate(&dir, &properties).unwrap();
     let table: toml::Table = migration.toml.parse().unwrap();
     let config = Config::from_parts(properties, table, &EnvOverrides::default()).unwrap();

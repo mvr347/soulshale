@@ -10,16 +10,20 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, MobFamily, MobKinds, Spawn};
+
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, ChunkPos, Direction};
+use soulshale_block::{HorizontalAxis, PortalShape, PosExt, StateExt};
 use soulshale_chunk::ProtoChunk;
+use soulshale_data::block::property::{EYE, FACING};
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
-use soulshale_worldgen::behaviour::{HorizontalAxis, PortalShape, PosExt, StateExt};
 
 use super::BlockBehaviour;
-use crate::level::block_entity::BlockEntity;
-use crate::level::{Level, update};
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
+use crate::update;
 
 /// `TheEndGatewayBlockEntity.COOLDOWN_TIME`.
 const GATEWAY_COOLDOWN: i32 = 40;
@@ -40,14 +44,14 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
 /// `NetherPortalBlock.randomTick`: now and then a zombified piglin spawns on the block below
 /// the portal, with a portal cooldown (`EntityType.spawn(level, pos.above(), STRUCTURE)`).
 fn nether_portal_random_tick(level: &mut Level, _state: BlockState, pos: BlockPos) {
-    use crate::mob::Kind;
-    use crate::survival::rules::Difficulty;
+    use crate::mob_kind::Kind;
+    use crate::rules::Difficulty;
     let difficulty = level.settings.difficulty;
     if !level.settings.spawning_monsters
         || difficulty == Difficulty::Peaceful
         || !level.bool_attribute_at(
-            crate::environment::attr::NETHER_PORTAL_SPAWNS_PIGLIN,
-            crate::level::attributes::center(pos),
+            soulshale_gamedata::environment::attr::NETHER_PORTAL_SPAWNS_PIGLIN,
+            crate::game_events::center(pos),
             level.spawner_env.env.nether_portal_spawns_piglins,
         )
         || level.random().next_int_bounded(2000) >= difficulty.id()
@@ -60,15 +64,15 @@ fn nether_portal_random_tick(level: &mut Level, _state: BlockState, pos: BlockPo
         pos = pos.below();
     }
     let kind = Kind::ZombifiedPiglin;
-    if !crate::mob::spawn::is_valid_spawn(level, level.block(pos), kind.type_id()) {
+    if !Game::is_valid_spawn(level, level.block(pos), kind.type_id()) {
         return;
     }
     let at = pos.above();
-    let mut mob = crate::mob::MobData::new(kind, crate::mob::new_entity_seed());
+    let mut mob = crate::state::MobData::new(kind, crate::seeds::new_entity_seed(&level.seeds));
     let y_rot = soulshale_base::math::wrap_degrees_f(level.random().next_float() * 360.0);
     let env = level.spawner_env.env;
-    let extra = crate::mob::spawn::with_level_random(level, |level, random| {
-        crate::mob::spawn::finalize(
+    let extra = Game::with_level_random(level, |level, random| {
+        Game::mob_finalize(
             level,
             None,
             &env,
@@ -76,7 +80,7 @@ fn nether_portal_random_tick(level: &mut Level, _state: BlockState, pos: BlockPo
             at,
             difficulty,
             0,
-            crate::mob::fam::SpawnReason::Structure,
+            crate::spawn_data::SpawnReason::Structure,
             random,
         )
     });
@@ -85,17 +89,18 @@ fn nether_portal_random_tick(level: &mut Level, _state: BlockState, pos: BlockPo
         f64::from(at.y),
         f64::from(at.z) + 0.5,
     );
-    let id = crate::mob::spawn::add_mob_with(
+    let id = Game::add_mob_with(
         level,
         mob,
         position,
         y_rot,
         extra,
-        crate::mob::fam::SpawnReason::Structure,
+        crate::spawn_data::SpawnReason::Structure,
     );
     // `mob.playAmbientSound()`.
+    let level_data = level.game_data_arc().cloned();
     if let Some(m) = level.entities.mob_mut(id) {
-        let sound = crate::mob::kinds::ambient_sound(m);
+        let sound = Game::ambient_sound(level_data.as_deref(), m);
         let a = m.random.next_float();
         let b = m.random.next_float();
         let pitch = if m.baby {
@@ -103,20 +108,20 @@ fn nether_portal_random_tick(level: &mut Level, _state: BlockState, pos: BlockPo
         } else {
             (a - b) * 0.2 + 1.0
         };
-        let volume = crate::mob::fam::mob_sound_volume(m);
+        let volume = Game::mob_sound_volume(m);
         let silent = m.silent;
         if let Some(sound) = sound.filter(|_| !silent) {
             let p = position;
             let sound = super::sound_id(sound.trim_start_matches("minecraft:"));
-            let source = crate::level::SOUND_HOSTILE;
+            let source = crate::output::SOUND_HOSTILE;
             level.play_sound(None, p.x, p.y, p.z, sound, source, volume, pitch);
         }
     }
     // `setPortalCooldown` of the piglin and its vehicle.
     let vehicle = level.entities.vehicle_of(id);
     for e in std::iter::once(id).chain(vehicle) {
-        if let Some(part) = level.entities.part_of_mut(e) {
-            part.portals.entry(e).or_default().cooldown = 300;
+        if let Some(kinds) = level.entities.kinds_of_mut(e) {
+            kinds.portals.entry(e).or_default().cooldown = 300;
         }
     }
 }
@@ -132,8 +137,8 @@ fn any_player_close_enough_for_spawning(level: &mut Level, chunk: ChunkPos) -> b
     level.entities.all_players().any(|(id, p)| {
         p.game_mode != soulshale_config::GameMode::Spectator
             && level.entities.store.get(id).is_some_and(|e| {
-                crate::mob::nearby::chunk_center_distance_sqr(chunk, e.pos())
-                    < crate::mob::nearby::SPAWN_DISTANCE_SQR
+                crate::nearby::chunk_center_distance_sqr(chunk, e.pos())
+                    < crate::nearby::SPAWN_DISTANCE_SQR
             })
     })
 }
@@ -167,7 +172,7 @@ fn fire_on_place(level: &mut Level, state: BlockState, pos: BlockPos, old: Block
 /// Whether plugins let fire light the portal `shape` (`PORTAL_CREATE` without an entity,
 /// Bukkit's `PortalCreateEvent` of `FIRE`); a cancelled portal leaves the fire.
 fn portal_may_form(level: &Level, shape: &PortalShape) -> bool {
-    let Some(hooks) = level.hooks_for(soulshale_abi::events::event::PORTAL_CREATE) else {
+    let Some(hooks) = level.hooks_for(crate::hooks::EventKind::PortalCreate) else {
         return true;
     };
     // The inside spans `width` blocks from `bottom_left` towards `right`.
@@ -182,7 +187,7 @@ fn portal_may_form(level: &Level, shape: &PortalShape) -> bool {
     );
     let mut ev = crate::hooks::Event {
         pos: corner,
-        ..crate::hooks::Event::new(soulshale_abi::events::event::PORTAL_CREATE)
+        ..crate::hooks::Event::new(crate::hooks::EventKind::PortalCreate)
     };
     hooks.event(crate::hooks::HookWorld::of(level), &mut ev);
     !ev.cancelled
@@ -205,7 +210,7 @@ pub fn lights_portal(level: &Level, pos: BlockPos, forward: Direction) -> bool {
     }
     let next_to_frame = Direction::ALL
         .iter()
-        .any(|&face| soulshale_worldgen::behaviour::is_frame(level.block(pos.relative(face))));
+        .any(|&face| soulshale_block::is_frame(level.block(pos.relative(face))));
     if !next_to_frame {
         return false;
     }
@@ -228,7 +233,7 @@ pub fn lights_portal_any(level: &mut Level, pos: BlockPos, forward: Direction) -
     }
     let next_to_frame = Direction::ALL
         .iter()
-        .any(|&face| soulshale_worldgen::behaviour::is_frame(level.block(pos.relative(face))));
+        .any(|&face| soulshale_block::is_frame(level.block(pos.relative(face))));
     if !next_to_frame {
         return false;
     }
@@ -259,9 +264,7 @@ pub fn find_end_portal(level: &Level, pos: BlockPos) -> Option<BlockPos> {
             _ => return true,
         };
         let state = level.block(at);
-        state.is(ids::END_PORTAL_FRAME)
-            && state.flag("eye")
-            && state.direction("facing") == Some(facing)
+        state.is(ids::END_PORTAL_FRAME) && state.flag(EYE) && state.get(FACING) == Some(facing)
     };
     for dz in 0..5 {
         for dy in 0..5 {
@@ -319,20 +322,7 @@ pub fn open_end_portal(level: &mut Level, corner: BlockPos) -> BlockPos {
     centre
 }
 
-// --- End gateways ------------------------------------------------------------------------
-
-/// The data of an End gateway (`TheEndGatewayBlockEntity`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Gateway {
-    /// `age`: ticks since it was placed (the beam fades in over the first 200).
-    pub age: i64,
-    /// `teleportCooldown`.
-    pub cooldown: i32,
-    /// `exitPortal`.
-    pub exit: Option<BlockPos>,
-    /// `exactTeleport`: arrive exactly at the exit instead of on the tallest block near it.
-    pub exact: bool,
-}
+pub use crate::state::block::portal::Gateway;
 
 impl Gateway {
     /// `loadAdditional`.
@@ -350,7 +340,7 @@ impl Gateway {
             },
             cooldown: 0,
             exit,
-            exact: matches!(nbt.get("ExactTeleport"), Some(Tag::Byte(v)) if *v != 0),
+            exact: nbt.get_bool_or("ExactTeleport", false),
         }
     }
 
@@ -448,7 +438,7 @@ pub fn find_tallest_block(
             while y > floor {
                 let pos = BlockPos::new(around.x + xd, y, around.z + zd);
                 let state = level.block(pos);
-                if soulshale_worldgen::behaviour::is_full_block(state.collision_shape())
+                if soulshale_block::is_full_block(state.collision_shape())
                     && (allow_bedrock || !state.is(ids::BEDROCK))
                 {
                     tallest = Some(pos);
@@ -547,14 +537,13 @@ pub fn place_podium(level: &mut Level, origin: BlockPos, active: bool) {
     }
     let pillar = origin.offset(0, 2, 0);
     // `Direction.Plane.HORIZONTAL` order.
-    for (dir, facing) in [
-        (Direction::North, "north"),
-        (Direction::East, "east"),
-        (Direction::South, "south"),
-        (Direction::West, "west"),
+    for dir in [
+        Direction::North,
+        Direction::East,
+        Direction::South,
+        Direction::West,
     ] {
-        let torch = ids::WALL_TORCH.default_state();
-        let torch = torch.with("facing", facing).unwrap_or(torch);
+        let torch = ids::WALL_TORCH.default_state().set(FACING, dir);
         level.set_block_and_update(pillar.relative(dir), torch);
     }
 }
@@ -578,16 +567,16 @@ fn drop_previous_and_set(level: &mut Level, pos: BlockPos, block: BlockId) {
 /// The exit portal frame (`exitPortalPattern`) with its portal layer centred at `c`: the
 /// bedrock pillar above, the ring with its centre, and the disc below.
 pub fn portal_frame_at(level: &Level, c: BlockPos) -> bool {
+    const DISC: [&str; 7] = [
+        "       ", "  ###  ", " ##### ", " ##### ", " ##### ", "  ###  ", "       ",
+    ];
+    const RING: [&str; 7] = [
+        "  ###  ", " #   # ", "#     #", "#  #  #", "#     #", " #   # ", "  ###  ",
+    ];
     let bedrock = |p: BlockPos| level.block(p).block() == ids::BEDROCK;
     if !(1..=3).all(|dy| bedrock(c.offset(0, dy, 0))) || !bedrock(c) {
         return false;
     }
-    const RING: [&str; 7] = [
-        "  ###  ", " #   # ", "#     #", "#  #  #", "#     #", " #   # ", "  ###  ",
-    ];
-    const DISC: [&str; 7] = [
-        "       ", "  ###  ", " ##### ", " ##### ", " ##### ", "  ###  ", "       ",
-    ];
     for (layer, dy) in [(RING, 0), (DISC, -1)] {
         for (row, line) in layer.iter().enumerate() {
             for (col, ch) in line.bytes().enumerate() {
@@ -693,13 +682,12 @@ pub fn gateway_exit_chunks(level: &Level, entry: BlockPos) -> Vec<ChunkPos> {
 pub fn create_gateway_exit(level: &mut Level, entry: BlockPos) -> Option<BlockPos> {
     let (x, z) = exit_xz_tentative(level, entry).ok()?;
     let chunk = std::sync::Arc::clone(level.chunks.chunk(chunk_at(x, z))?);
-    let pos = match find_valid_spawn_in_chunk(level, &chunk) {
-        Some(pos) => pos,
-        None => {
-            let pos = BlockPos::containing(x + 0.5, 75.0, z + 0.5);
-            place_end_island(level, pos, &mut LegacyRandom::new(pos.as_long()));
-            pos
-        }
+    let pos = if let Some(pos) = find_valid_spawn_in_chunk(level, &chunk) {
+        pos
+    } else {
+        let pos = BlockPos::containing(x + 0.5, 75.0, z + 0.5);
+        place_end_island(level, pos, &mut LegacyRandom::new(pos.as_long()));
+        pos
     };
     let exit = find_tallest_block(level, pos, 16, true).offset(0, 10, 0);
     // `spawnGatewayPortal(..., EndGatewayFeature.knownExit(portalEntryPos, false))`.
@@ -773,9 +761,7 @@ fn find_valid_spawn_in_chunk(level: &Level, chunk: &ProtoChunk) -> Option<BlockP
         Some(index) => (chunk.chunk.min_section() + index as i32) * 16,
         None => chunk.chunk.min_y(),
     } + 15;
-    let full = |pos: BlockPos| {
-        soulshale_worldgen::behaviour::is_full_block(level.block(pos).collision_shape())
-    };
+    let full = |pos: BlockPos| soulshale_block::is_full_block(level.block(pos).collision_shape());
     let mut closest: Option<(BlockPos, f64)> = None;
     for z in min_z..=min_z + 15 {
         for y in top.min(30)..=top.max(30) {

@@ -7,7 +7,7 @@
 //!   `PoiManager.checkConsistencyWithBlocks`: a missing section is scanned when its palette
 //!   may hold a POI state, an invalid one is rebuilt keeping the tickets of the records that
 //!   stay. Before a save or unload the level writes the chunk's sections back.
-//! - Block changes reach the manager through [`crate::level::Level`]
+//! - Block changes reach the manager through [`crate::state::Level`]
 //!   (`updatePOIOnBlockStateChange`).
 //! - Queries visit the records in Vanilla's order (`getInSquare`: chunks x first, then z;
 //!   sections bottom up; per section the types, then each type's `HashSet` in Java's hash
@@ -29,7 +29,13 @@ use soulshale_base::hash::{FxHashMap, FxHashSet};
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, ChunkPos, SectionPos};
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::PART;
+use soulshale_data::block::values::BedPart;
 use soulshale_nbt::{Compound, List, Tag};
+
+mod sections;
+
+use sections::Sections;
 
 /// Declares the POI types with their name, maximum tickets and valid range.
 macro_rules! poi_types {
@@ -139,7 +145,7 @@ fn by_state() -> &'static [u8] {
     static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
         let mut table = vec![NONE; soulshale_data::block::STATE_COUNT];
-        for info in soulshale_data::block::BLOCKS.iter() {
+        for info in &soulshale_data::block::BLOCKS {
             let name = info.name.strip_prefix("minecraft:").unwrap_or(info.name);
             let ty = match name {
                 "blast_furnace" => PoiType::Armorer,
@@ -169,7 +175,7 @@ fn by_state() -> &'static [u8] {
             };
             for s in info.first_state..info.first_state + info.state_count {
                 let state = BlockState(s);
-                if ty == PoiType::Home && state.value("part") != Some("head") {
+                if ty == PoiType::Home && state.get(PART) != Some(BedPart::Head) {
                     continue;
                 }
                 table[usize::from(s)] = ty as u8;
@@ -294,17 +300,16 @@ impl PoiSection {
         self.records.insert(key, record);
         self.seq += 1;
         let seq = self.seq;
-        let set = match self.by_type.iter().position(|(t, _)| *t == record.ty) {
-            Some(i) => &mut self.by_type[i].1,
-            None => {
-                let at = self
-                    .by_type
-                    .iter()
-                    .position(|(t, _)| *t > record.ty)
-                    .unwrap_or(self.by_type.len());
-                self.by_type.insert(at, (record.ty, TypeSet::default()));
-                &mut self.by_type[at].1
-            }
+        let set = if let Some(i) = self.by_type.iter().position(|(t, _)| *t == record.ty) {
+            &mut self.by_type[i].1
+        } else {
+            let at = self
+                .by_type
+                .iter()
+                .position(|(t, _)| *t > record.ty)
+                .unwrap_or(self.by_type.len());
+            self.by_type.insert(at, (record.ty, TypeSet::default()));
+            &mut self.by_type[at].1
         };
         set.insert(key, seq);
         true
@@ -318,15 +323,12 @@ impl PoiSection {
 
     fn remove(&mut self, pos: BlockPos) -> bool {
         let key = relative(pos);
-        match self.records.remove(&key) {
-            Some(r) => {
-                self.unlink(key, r.ty);
-                true
-            }
-            None => {
-                log::warn!("POI data mismatch: never registered at {pos:?}");
-                false
-            }
+        if let Some(r) = self.records.remove(&key) {
+            self.unlink(key, r.ty);
+            true
+        } else {
+            log::warn!("POI data mismatch: never registered at {pos:?}");
+            false
         }
     }
 
@@ -379,7 +381,7 @@ pub struct PoiManager {
     /// Whether this is the level's manager (not the empty one left while the entities are
     /// taken out for a tick).
     pub live: bool,
-    sections: FxHashMap<SectionPos, PoiSection>,
+    sections: Sections,
     /// The chunks whose POI are loaded, with the unknown tags of their record.
     chunks: FxHashMap<ChunkPos, Compound>,
     /// Chunks with changes not yet written back.
@@ -435,8 +437,7 @@ impl PoiManager {
         let section = pos.section();
         let added = self
             .sections
-            .entry(section)
-            .or_insert_with(PoiSection::new_valid)
+            .get_or_insert_with(section, PoiSection::new_valid)
             .add_record(PoiRecord::new(pos, ty));
         if added {
             self.set_dirty(section);
@@ -531,17 +532,8 @@ impl PoiManager {
         if !self.is_loaded(chunk) {
             return;
         }
-        let mut ys: Vec<i32> = self
-            .sections
-            .keys()
-            .filter(|s| s.x == chunk.x && s.z == chunk.z)
-            .map(|s| s.y)
-            .collect();
-        ys.sort_unstable();
-        for y in ys {
-            if let Some(s) = self.sections.get(&SectionPos::new(chunk.x, y, chunk.z)) {
-                s.visit(pred, occupancy, out);
-            }
+        for (_, s) in self.sections.column(chunk) {
+            s.visit(pred, occupancy, out);
         }
     }
 
@@ -705,6 +697,19 @@ impl PoiManager {
     /// `sectionsToVillage(section)`: 0 in a village center, up to 7 (no village near).
     pub fn sections_to_village(&self, section: SectionPos) -> i32 {
         let mut best = 7;
+        // Fewer center columns than the 13 × 13 around: visiting them finds the same minimum.
+        if self.centers.len() < 13 * 13 {
+            for (column, ys) in &self.centers {
+                let (dx, dz) = (column.x - section.x, column.z - section.z);
+                if dx.abs() > 6 || dz.abs() > 6 {
+                    continue;
+                }
+                for &y in ys {
+                    best = best.min(dx.abs().max(dz.abs()).max((y - section.y).abs()));
+                }
+            }
+            return best;
+        }
         for dz in -6..=6 {
             for dx in -6..=6 {
                 let Some(ys) = self
@@ -830,21 +835,11 @@ impl PoiManager {
     pub fn save_chunk(&mut self, chunk: ChunkPos) -> Option<Compound> {
         self.dirty.remove(&chunk);
         let extra = self.chunks.get(&chunk)?;
-        let mut ys: Vec<i32> = self
-            .sections
-            .keys()
-            .filter(|s| s.x == chunk.x && s.z == chunk.z)
-            .map(|s| s.y)
-            .collect();
-        if ys.is_empty() && extra.is_empty() {
+        if self.sections.column(chunk).next().is_none() && extra.is_empty() {
             return None;
         }
-        ys.sort_unstable();
         let mut sections = Compound::new();
-        for y in ys {
-            let Some(s) = self.sections.get(&SectionPos::new(chunk.x, y, chunk.z)) else {
-                continue;
-            };
+        for (y, s) in self.sections.column(chunk) {
             let mut records: Vec<&PoiRecord> = s.records.values().collect();
             records.sort_unstable_by_key(|r| relative(r.pos));
             let list: Vec<Tag> = records
@@ -852,7 +847,10 @@ impl PoiManager {
                 .map(|r| {
                     // `optionalFieldOf(.., 0)`: no `free_tickets` when 0.
                     let mut c = Compound::new()
-                        .with("type", format!("minecraft:{}", r.ty.name()))
+                        .with(
+                            "type",
+                            soulshale_data::registry::qualify(r.ty.name()).into_owned(),
+                        )
                         .with("pos", Tag::IntArray(vec![r.pos.x, r.pos.y, r.pos.z]));
                     if r.free_tickets != 0 {
                         c.insert("free_tickets", r.free_tickets);
@@ -876,8 +874,7 @@ impl PoiManager {
         if self.chunks.remove(&chunk).is_none() {
             return;
         }
-        self.sections
-            .retain(|s, _| s.x != chunk.x || s.z != chunk.z);
+        self.sections.remove_column(chunk);
         self.centers.remove(&chunk);
         self.dirty.remove(&chunk);
     }
@@ -912,7 +909,7 @@ fn scan(
 
 fn unpack_section(chunk: ChunkPos, y: i32, data: &Compound) -> PoiSection {
     let mut s = PoiSection {
-        valid: matches!(data.get("Valid"), Some(Tag::Byte(b)) if *b != 0),
+        valid: data.get_bool_or("Valid", false),
         ..PoiSection::default()
     };
     if let Some(Tag::List(list)) = data.get("Records") {
@@ -984,8 +981,8 @@ mod tests {
         assert_eq!(PoiType::of_state(state("composter")), Some(PoiType::Farmer));
         assert_eq!(PoiType::of_state(state("bell")), Some(PoiType::Meeting));
         let bed = state("red_bed");
-        let head = bed.with("part", "head").expect("head");
-        let foot = bed.with("part", "foot").expect("foot");
+        let head = bed.with(PART, BedPart::Head).expect("head");
+        let foot = bed.with(PART, BedPart::Foot).expect("foot");
         assert_eq!(PoiType::of_state(head), Some(PoiType::Home));
         assert_eq!(PoiType::of_state(foot), None);
         assert_eq!(PoiType::of_state(state("stone")), None);
@@ -1023,6 +1020,122 @@ mod tests {
         let mut n = PoiManager::new_live();
         n.load_chunk(chunk, Some(saved.clone()), &mut std::iter::empty());
         assert_eq!(n.save_chunk(chunk), Some(saved));
+    }
+
+    /// `getInSquare` and the village distance over the column index against the scans of
+    /// all sections and of the 13 × 13 columns around, over random POI, removals and unloads.
+    #[test]
+    fn column_index_matches_full_scans() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n.unsigned_abs())) as i32
+        };
+        let types = [
+            PoiType::Home,
+            PoiType::Meeting,
+            PoiType::Farmer,
+            PoiType::Beehive,
+        ];
+        let mut m = PoiManager::new_live();
+        for x in -6..6 {
+            for z in -6..6 {
+                m.load_chunk(ChunkPos::new(x, z), None, &mut std::iter::empty());
+            }
+        }
+        let random_pos = |next: &mut dyn FnMut(i32) -> i32| {
+            BlockPos::new(next(192) - 96, next(384) - 64, next(192) - 96)
+        };
+        for round in 0..400 {
+            let pos = random_pos(&mut next);
+            match next(10) {
+                0..=5 => {
+                    m.add(pos, types[next(4) as usize]);
+                }
+                6 | 7 => {
+                    let center = random_pos(&mut next);
+                    let near = m.in_square(|_| true, center, 32, Occupancy::Any);
+                    if let Some(r) = near.first() {
+                        m.remove(r.pos);
+                    }
+                }
+                8 => {
+                    let near = m.in_square(|_| true, pos, 48, Occupancy::Any);
+                    if let Some(r) = near.iter().find(|r| r.ty.is_village()) {
+                        m.acquire(r.pos);
+                    }
+                }
+                _ if round % 7 == 0 => {
+                    let chunk = pos.chunk();
+                    let saved = m.save_chunk(chunk);
+                    m.unload_chunk(chunk);
+                    m.load_chunk(chunk, saved, &mut std::iter::empty());
+                }
+                _ => {}
+            }
+            assert!(m.sections.consistent());
+            for _ in 0..4 {
+                let center = random_pos(&mut next);
+                let radius = 1 + next(64);
+                assert_eq!(
+                    m.in_square(|_| true, center, radius, Occupancy::Any),
+                    full_scan(&m, center, radius),
+                    "{center:?} r {radius}"
+                );
+                let section = center.section();
+                assert_eq!(
+                    m.sections_to_village(section),
+                    around_scan(&m, section),
+                    "{section:?}"
+                );
+            }
+        }
+    }
+
+    /// `in_square` as a scan of every section.
+    fn full_scan(m: &PoiManager, center: BlockPos, radius: i32) -> Vec<PoiRecord> {
+        let chunks = radius.div_euclid(16) + 1;
+        let c = center.chunk();
+        let mut out = Vec::new();
+        for z in c.z - chunks..=c.z + chunks {
+            for x in c.x - chunks..=c.x + chunks {
+                if !m.chunks.contains_key(&ChunkPos::new(x, z)) {
+                    continue;
+                }
+                let mut ys: Vec<i32> = m
+                    .sections
+                    .keys()
+                    .filter(|s| s.x == x && s.z == z)
+                    .map(|s| s.y)
+                    .collect();
+                ys.sort_unstable();
+                for y in ys {
+                    if let Some(s) = m.sections.get(&SectionPos::new(x, y, z)) {
+                        s.visit(&|_| true, Occupancy::Any, &mut out);
+                    }
+                }
+            }
+        }
+        out.retain(|r| {
+            (r.pos.x - center.x).abs() <= radius && (r.pos.z - center.z).abs() <= radius
+        });
+        out
+    }
+
+    /// `sections_to_village` as a lookup of the 13 × 13 columns around.
+    fn around_scan(m: &PoiManager, section: SectionPos) -> i32 {
+        let mut best = 7;
+        for dz in -6..=6_i32 {
+            for dx in -6..=6_i32 {
+                let column = ChunkPos::new(section.x + dx, section.z + dz);
+                for &y in m.centers.get(&column).into_iter().flatten() {
+                    best = best.min(dx.abs().max(dz.abs()).max((y - section.y).abs()));
+                }
+            }
+        }
+        best
     }
 
     #[test]

@@ -5,8 +5,8 @@ use super::super::kinds::{self, FarmClimate, Kind};
 use super::super::nearby::NearbyPlayers;
 use super::super::{Environment, MobData};
 use super::SpawnTable;
-use crate::level::Level;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Level;
 use soulshale_base::random::LegacyRandom;
 use soulshale_base::{BlockPos, ChunkPos, Vec3};
 use soulshale_world::entity::{EntityId, Rotation};
@@ -74,6 +74,7 @@ pub fn finalize_in_group(
         ..crate::level::difficulty::at(level, pos)
     };
     let mut ctx = SpawnContext {
+        seeds: level.seeds.clone(),
         difficulty,
         special_multiplier: instance.special_multiplier(),
         effective_difficulty: instance.effective,
@@ -89,7 +90,7 @@ pub fn finalize_in_group(
         ride: None,
         own_state: 0,
     };
-    kinds::finalize_spawn(mob, &mut ctx, random);
+    kinds::finalize_spawn(level.game_data(), mob, &mut ctx, random);
     *group = ctx.group;
     if let Some(vehicle) = ctx.ride {
         ctx.extra.push(ExtraMob {
@@ -102,7 +103,7 @@ pub fn finalize_in_group(
 }
 
 /// Adds a finished mob and the mobs spawned with it (`addFreshEntityWithPassengers`) for
-/// `reason`. A plugin may cancel the spawn ([`Entities::spawned`](crate::entities::Entities::spawned)):
+/// `reason`. A plugin may cancel the spawn ([`Entities::spawned`](crate::state::Entities::spawned)):
 /// the returned mob is then gone and nothing spawns with it.
 pub fn add_mob_with(
     level: &mut Level,
@@ -112,7 +113,7 @@ pub fn add_mob_with(
     extra: Vec<ExtraMob>,
     reason: SpawnReason,
 ) -> EntityId {
-    add_mob_with_code(level, mob, pos, y_rot, extra, reason.abi())
+    add_mob_with_code(level, mob, pos, y_rot, extra, reason.code(), |_, _| {})
 }
 
 /// The head and body yaw of a mob the natural spawner places (`snapTo` turns only the body's
@@ -122,7 +123,7 @@ pub(super) fn natural_look(seed: i64) -> (f32, f32) {
 }
 
 /// [`add_mob_with`] for a mob whose head and body yaw (`look`) are not its yaw.
-pub(super) fn add_mob_looking(
+pub(crate) fn add_mob_looking(
     level: &mut Level,
     mob: MobData,
     pos: Vec3,
@@ -130,10 +131,18 @@ pub(super) fn add_mob_looking(
     extra: Vec<ExtraMob>,
     reason: SpawnReason,
 ) -> EntityId {
-    add_mob_with_look(level, mob, pos, y_rot, look, extra, reason.abi())
+    add_mob_with_look(
+        level,
+        mob,
+        pos,
+        (y_rot, look),
+        extra,
+        reason.code(),
+        |_, _| {},
+    )
 }
 
-/// [`add_mob_with`] with the plugins' `soulshale_abi::events::spawn_reason` (riders: `JOCKEY`).
+/// [`add_mob_with`] with the plugins' `crate::hooks::codes::spawn_reason` (riders: `JOCKEY`).
 pub(super) fn add_mob_with_code(
     level: &mut Level,
     mob: MobData,
@@ -141,20 +150,32 @@ pub(super) fn add_mob_with_code(
     y_rot: f32,
     extra: Vec<ExtraMob>,
     reason: u32,
+    loaded: impl FnOnce(&mut Level, EntityId),
 ) -> EntityId {
-    add_mob_with_look(level, mob, pos, y_rot, (y_rot, y_rot), extra, reason)
+    add_mob_with_look(
+        level,
+        mob,
+        pos,
+        (y_rot, (y_rot, y_rot)),
+        extra,
+        reason,
+        loaded,
+    )
 }
 
+/// Adds the mob, runs `loaded` on it before it is added fresh (`addFreshEntity`: its spawn
+/// event and pairing see what `loaded` set), then the mobs spawned with it.
 fn add_mob_with_look(
     level: &mut Level,
     mob: MobData,
     pos: Vec3,
-    y_rot: f32,
-    (head, body): (f32, f32),
+    (y_rot, (head, body)): (f32, (f32, f32)),
     extra: Vec<ExtraMob>,
     reason: u32,
+    loaded: impl FnOnce(&mut Level, EntityId),
 ) -> EntityId {
     let id = add_mob_raw_looking(level, mob, pos, y_rot, head, body);
+    loaded(level, id);
     level.spawned(id, reason, 0);
     if extra.is_empty() || !level.entities.store.contains(id) {
         return id;
@@ -187,7 +208,7 @@ fn add_mob_with_look(
             Relation::Beside | Relation::Existing(_) => {}
         }
         let reason = if rides {
-            soulshale_abi::events::spawn_reason::JOCKEY
+            crate::hooks::codes::spawn_reason::JOCKEY
         } else {
             reason
         };
@@ -206,7 +227,7 @@ pub fn add_mob(
     reason: SpawnReason,
 ) -> EntityId {
     let id = add_mob_raw(level, mob, pos, y_rot);
-    level.spawned(id, reason.abi(), 0);
+    level.spawned(id, reason.code(), 0);
     id
 }
 
@@ -222,7 +243,7 @@ fn add_mob_raw_looking(
     head: f32,
     body: f32,
 ) -> EntityId {
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(&level.seeds);
     mob.y_body_rot = body;
     let rot = Rotation {
         y_rot,

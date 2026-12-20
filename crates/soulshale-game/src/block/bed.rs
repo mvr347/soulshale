@@ -7,237 +7,66 @@
 //! What needs the player (sleeping, setting the respawn point) runs after the player's packets
 //! as a [`PlayerBlockUse`] ([`crate::survival::sleep`]).
 
-use serde_json::Value;
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
+use soulshale_data::block::property::{CHARGES, LIT, OPEN};
+
 use soulshale_data::block::{BlockId, BlockKind, BlockState, ids};
-use soulshale_protocol::text::Component;
+
 use soulshale_world::entity::{Dimensions, EntityId};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, UseContext, sound_id};
+use crate::game_events::events;
 use crate::item::{self, ItemStack};
-use crate::level::explosion::{BlockInteraction, BlockResistance, ExplosionStyle};
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{Level, SOUND_BLOCKS};
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use soulshale_gamedata::explosion::BlockInteraction;
+use soulshale_gamedata::explosion::BlockResistance;
+use soulshale_gamedata::explosion::ExplosionStyle;
 
-/// `BedRule.Rule`: when a bed rule holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum When {
-    /// `always`.
-    Always,
-    /// `when_dark`: `Level.isDarkOutside`.
-    WhenDark,
-    /// `never`.
-    Never,
-}
-
-impl When {
-    fn parse(v: Option<&Value>) -> Option<When> {
-        match v?.as_str()? {
-            "always" => Some(When::Always),
-            "when_dark" => Some(When::WhenDark),
-            "never" => Some(When::Never),
-            _ => None,
-        }
-    }
-
-    /// `Rule.test(level)` with `dark` as `isDarkOutside`.
-    pub fn test(self, dark: bool) -> bool {
-        match self {
-            When::Always => true,
-            When::WhenDark => dark,
-            When::Never => false,
-        }
-    }
-}
-
-/// `BedRule`: the `gameplay/bed_rule` (`gameplay/straw_bed_rule`) attribute of a dimension.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BedRule {
-    /// `can_sleep`.
-    pub can_sleep: When,
-    /// `can_set_spawn`.
-    pub can_set_spawn: When,
-    /// `destroy_on_use`: the bed explodes (straw beds break) when used.
-    pub destroy_on_use: bool,
-    /// `destroy_on_leave`: the bed breaks when its sleeper leaves (straw beds).
-    pub destroy_on_leave: bool,
-    /// `error_message`: shown when sleeping is not possible.
-    pub error_message: Option<Component>,
-}
-
-impl BedRule {
-    /// `BedRule.CAN_SLEEP_WHEN_DARK`, the default of `gameplay/bed_rule`.
-    pub fn can_sleep_when_dark() -> BedRule {
-        BedRule {
-            can_sleep: When::WhenDark,
-            can_set_spawn: When::Always,
-            destroy_on_use: false,
-            destroy_on_leave: false,
-            error_message: Some(Component::translatable(
-                "block.minecraft.bed.no_sleep",
-                vec![],
-            )),
-        }
-    }
-
-    /// `BedRule.DESTROY_ON_LEAVE`, the default of `gameplay/straw_bed_rule`.
-    pub fn destroy_on_leave() -> BedRule {
-        BedRule {
-            can_sleep: When::WhenDark,
-            can_set_spawn: When::Never,
-            destroy_on_use: false,
-            destroy_on_leave: true,
-            error_message: Some(Component::translatable(
-                "block.minecraft.bed.no_sleep",
-                vec![],
-            )),
-        }
-    }
-
-    /// `BedRule.CODEC`; `None` when a required field is missing.
-    pub fn from_json(v: &Value) -> Option<BedRule> {
-        let flag = |key: &str| v.get(key).and_then(Value::as_bool).unwrap_or(false);
-        Some(BedRule {
-            can_sleep: When::parse(v.get("can_sleep"))?,
-            can_set_spawn: When::parse(v.get("can_set_spawn"))?,
-            destroy_on_use: flag("destroy_on_use"),
-            destroy_on_leave: flag("destroy_on_leave"),
-            error_message: v.get("error_message").map(Component::from_json),
-        })
-    }
-}
-
-/// `Level.isDarkOutside`: no fixed time and a sky darkened by 4 or more.
-pub fn is_dark_outside(level: &Level) -> bool {
-    level.spawner_env.env.is_dark_outside()
-}
-
-/// `instanceof AbstractBedBlock`.
-pub fn is_bed(state: BlockState) -> bool {
-    matches!(
-        state.block().info().kind,
-        BlockKind::BedBlock | BlockKind::StrawBedBlock
-    )
-}
-
-/// A straw bed (`StrawBedBlock`).
-pub fn is_straw_bed(state: BlockState) -> bool {
-    state.block().info().kind == BlockKind::StrawBedBlock
-}
-
-/// `getBedRule(level, pos)`: the `bed_rule` (`straw_bed_rule`) attribute at `pos` for this
-/// kind of bed; the dimension's rule where nothing else changes it.
-pub fn bed_rule(level: &Level, state: BlockState, pos: BlockPos) -> std::borrow::Cow<'_, BedRule> {
-    use crate::environment::{Discrete, attr};
-    let straw = is_straw_bed(state);
-    let attribute = if straw {
-        attr::STRAW_BED_RULE
-    } else {
-        attr::BED_RULE
-    };
-    if let Some(Discrete::Record(v)) =
-        level.attribute_at(attribute, crate::level::attributes::center(pos))
-        && let Some(rule) = BedRule::from_json(&v)
-    {
-        return std::borrow::Cow::Owned(rule);
-    }
-    std::borrow::Cow::Borrowed(if straw {
-        &level.settings.straw_bed_rule
-    } else {
-        &level.settings.bed_rule
-    })
-}
-
-/// `RespawnAnchorBlock.canSetSpawn`: the `respawn_anchor_works` attribute at `pos`.
-pub fn respawn_anchor_works(level: &Level, pos: BlockPos) -> bool {
-    use crate::environment::{Discrete, attr};
-    match level.attribute_at(
-        attr::RESPAWN_ANCHOR_WORKS,
-        crate::level::attributes::center(pos),
-    ) {
-        Some(Discrete::Bool(b)) => b,
-        _ => level.settings.respawn_anchor_works,
-    }
-}
-
-/// The bed's `facing`.
-pub fn facing(state: BlockState) -> Direction {
-    state.direction("facing").unwrap_or(Direction::North)
-}
-
-fn is_head(state: BlockState) -> bool {
-    state.value("part") == Some("head")
-}
-
-/// `getConnectedDirection`: from this half towards the other.
-pub fn connected_direction(state: BlockState) -> Direction {
-    let facing = facing(state);
-    if is_head(state) {
-        facing.opposite()
-    } else {
-        facing
-    }
-}
-
-fn relative(pos: BlockPos, d: Direction) -> BlockPos {
-    let [x, y, z] = d.normal();
-    pos.offset(x, y, z)
-}
-
-/// `AbstractBedBlock.getSleepHeight`: the top of the bed's shape (a straw bed's head lies on
-/// its foot).
-pub fn sleep_height(level: &Level, state: BlockState, pos: BlockPos) -> Option<f64> {
-    if !is_bed(state) {
-        return None;
-    }
-    let shape_top = |s: BlockState| s.outline_shape().iter().map(|b| b[4]).reduce(f64::max);
-    if is_straw_bed(state) && is_head(state) {
-        let laying = level.block(relative(pos, connected_direction(state)));
-        if laying.block() != state.block() || is_head(laying) {
-            return None;
-        }
-        return shape_top(laying);
-    }
-    shape_top(state)
-}
-
+pub use crate::bed_rules::*;
 /// `NodeEvaluator.isBurningBlock`: `#fire`, lava, magma, a lit `#campfires` campfire or a lava
 /// cauldron.
-pub(crate) fn is_burning(state: BlockState) -> bool {
+pub(crate) fn is_burning(data: Option<&soulshale_gamedata::GameData>, state: BlockState) -> bool {
     use crate::block::place::tags;
     let block = state.block();
-    tags::FIRE.has(state)
+    tags::FIRE.has(data, state)
         || block == ids::LAVA
         || block == ids::MAGMA_BLOCK
         || block == ids::LAVA_CAULDRON
-        || (tags::CAMPFIRES.has(state) && state.flag("lit"))
+        || (tags::CAMPFIRES.has(data, state) && state.flag(LIT))
 }
 
 /// `EntityType.isBlockDangerous` of an entity that is not fire immune and immune to no block
 /// (players, villagers, breezes).
-pub(crate) fn is_dangerous(state: BlockState) -> bool {
+pub(crate) fn is_dangerous(data: Option<&soulshale_gamedata::GameData>, state: BlockState) -> bool {
     let block = state.block();
-    is_burning(state)
+    is_burning(data, state)
         || block == ids::WITHER_ROSE
         || block == ids::SWEET_BERRY_BUSH
         || block == ids::CACTUS
         || block == ids::POWDER_SNOW
 }
 
-fn in_tag(state: BlockState, tag: &str, fallback: impl FnOnce(&str) -> bool) -> bool {
-    match crate::player::play::game_data() {
-        Some(d) if d.block_tags.contains_key(tag) => d.block_in_tag(state.block().0, tag),
-        _ => fallback(state.block().name()),
-    }
+fn in_tag(
+    data: Option<&soulshale_gamedata::GameData>,
+    state: BlockState,
+    tag: soulshale_data::tags::BlockTag,
+    fallback: impl FnOnce(&str) -> bool,
+) -> bool {
+    crate::tags::block_known(data, state.block().0, tag)
+        .unwrap_or_else(|| fallback(state.block().name()))
 }
 
 /// `DismountHelper.nonClimbableShape`'s top: none for climbable blocks and open trapdoors.
-fn non_climbable_top(state: BlockState) -> Option<f64> {
-    let climbable = in_tag(state, "minecraft:climbable", |n| {
+fn non_climbable_top(
+    data: Option<&soulshale_gamedata::GameData>,
+    state: BlockState,
+) -> Option<f64> {
+    let climbable = in_tag(data, state, soulshale_data::tags::block::CLIMBABLE, |n| {
         n.ends_with("ladder") || n.ends_with("vines") || n == "minecraft:scaffolding"
     });
-    let open_trapdoor = state.block().info().kind == BlockKind::TrapDoorBlock && state.flag("open");
+    let open_trapdoor = state.block().info().kind == BlockKind::TrapDoorBlock && state.flag(OPEN);
     if climbable || open_trapdoor {
         return None;
     }
@@ -258,14 +87,14 @@ pub fn safe_dismount(
     player: bool,
 ) -> Option<Vec3> {
     let state = level.block(pos);
-    if check_dangerous && is_dangerous(state) {
+    if check_dangerous && is_dangerous(level.game_data(), state) {
         return None;
     }
     let below = level.block(pos.offset(0, -1, 0));
     // `getBlockFloorHeight`.
-    let floor = match non_climbable_top(state) {
+    let floor = match non_climbable_top(level.game_data(), state) {
         Some(h) => h,
-        None => match non_climbable_top(below) {
+        None => match non_climbable_top(level.game_data(), below) {
             Some(h) if h >= 1.0 => h - 1.0,
             _ => f64::NEG_INFINITY,
         },
@@ -273,7 +102,7 @@ pub fn safe_dismount(
     if !(floor.is_finite() && floor < 1.0) {
         return None;
     }
-    if check_dangerous && floor <= 0.0 && is_dangerous(below) {
+    if check_dangerous && floor <= 0.0 && is_dangerous(level.game_data(), below) {
         return None;
     }
     let at = Vec3::new(
@@ -291,14 +120,17 @@ pub fn safe_dismount(
         at.z + half,
     );
     let mut scratch = Vec::new();
-    if !crate::mob::physics::no_collision(&level.view(), &aabb, &mut scratch) {
+    if !crate::physics::no_collision(&level.view(), &aabb, &mut scratch) {
         return None;
     }
     if player {
         let invalid = |s: BlockState| {
-            in_tag(s, "minecraft:invalid_spawn_inside", |n| {
-                n == "minecraft:end_portal" || n == "minecraft:end_gateway"
-            })
+            in_tag(
+                level.game_data(),
+                s,
+                soulshale_data::tags::block::INVALID_SPAWN_INSIDE,
+                |n| n == "minecraft:end_portal" || n == "minecraft:end_gateway",
+            )
         };
         if invalid(state) || invalid(level.block(pos.offset(0, 1, 0))) {
             return None;
@@ -333,7 +165,7 @@ pub fn stand_up_position(
     };
     // `right.isFacingAngle(yaw)`.
     let (rx, rz) = dir_xz(right);
-    let a = f64::from(yaw * crate::mob::DEG_TO_RAD);
+    let a = f64::from(yaw * crate::physics::DEG_TO_RAD);
     let (dx, dz) = (-soulshale_base::math::sin(a), soulshale_base::math::cos(a));
     let facing = f64::from(rx) * f64::from(dx) + f64::from(rz) * f64::from(dz) > 0.0;
     let side = if facing { right.opposite() } else { right };
@@ -405,15 +237,6 @@ pub fn anchor_stand_up_position(level: &Level, pos: BlockPos, dims: Dimensions) 
     find(true).or_else(|| find(false))
 }
 
-/// What a player's click on a bed or anchor asks of the player's side.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlayerBlockUse {
-    /// `AbstractBedBlock.useWithoutItem` on the bed whose head is at the position.
-    Bed,
-    /// A charged, working respawn anchor sets the player's respawn point.
-    AnchorSpawn,
-}
-
 /// Fills the bed and respawn anchor behaviours.
 pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
     if matches!(
@@ -448,7 +271,7 @@ fn bed_use_without_item(
 }
 
 fn charges(state: BlockState) -> i32 {
-    state.int("charges").unwrap_or(0)
+    state.get(CHARGES).unwrap_or(0)
 }
 
 /// `RespawnAnchorBlock.charge`: one more charge, with its game event and sound.
@@ -458,7 +281,7 @@ pub fn charge_anchor(
     pos: BlockPos,
     state: BlockState,
 ) {
-    let charged = state.set_int("charges", charges(state) + 1);
+    let charged = state.set(CHARGES, charges(state) + 1);
     level.set_block_and_update(pos, charged);
     let context = GameEventContext::with_state(source, charged);
     level.game_event_block(events().block_change, pos, context);

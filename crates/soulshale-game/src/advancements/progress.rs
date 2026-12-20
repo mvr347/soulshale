@@ -3,6 +3,7 @@
 //! unfinished criteria indexed by trigger type, visibility and the `update_advancements` deltas.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use soulshale_base::hash::FxHashMap;
@@ -23,8 +24,8 @@ const SLOTS: usize = 41;
 
 /// Epoch milliseconds now (`Instant.now()`).
 fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    soulshale_platform::time::wall()
+        .duration_since(soulshale_platform::time::UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
@@ -47,47 +48,12 @@ pub enum Grant {
     Revoke,
 }
 
-/// Asked before a criterion is granted (Paper's `PlayerAdvancementCriterionGrantEvent`) with
-/// the advancement's id and the criterion's name; `false` keeps the criterion open.
-#[derive(Clone)]
-pub struct GrantGate(pub Arc<GrantFn>);
-
-/// The function of a [`GrantGate`].
-pub type GrantFn = dyn Fn(&str, &str) -> bool + Send + Sync;
+pub use crate::state::advancements::progress::{GrantFn, GrantGate, PlayerAdvancements};
 
 impl std::fmt::Debug for GrantGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("GrantGate")
     }
-}
-
-/// A player's advancement progress.
-#[derive(Debug)]
-pub struct PlayerAdvancements {
-    set: Arc<Advancements>,
-    /// Obtained times (epoch milliseconds) of the criteria of advancements with progress.
-    progress: FxHashMap<u32, Box<[Option<i64>]>>,
-    visible: Vec<bool>,
-    changed: BTreeSet<u32>,
-    roots_to_update: BTreeSet<u32>,
-    first_packet: bool,
-    selected_tab: Option<u32>,
-    /// Unfinished criteria by trigger type (`activeTriggers`).
-    listeners: Vec<BTreeSet<(u32, u16)>>,
-    /// Events fired by the game since the last [`process`](Self::process).
-    events: Vec<Event>,
-    /// Advancements completed since the last [`take_completed`](Self::take_completed).
-    completed: Vec<u32>,
-    /// The inventory as the listener last saw it (`lastSlots` of its slots).
-    seen_inventory: Vec<ItemStack>,
-    /// Damage and deaths of the player whose triggers need the world's entities
-    /// ([`super::view::resolve_combat`]).
-    pub combat: Vec<super::view::PendingCombat>,
-    /// `currentExplosionCause`: the view of what caused the last explosion that hit the
-    /// player, kept until the player starts to fall.
-    pub explosion_cause: Option<super::trigger::Snapshot>,
-    /// The plugins' say on granted criteria; `None` grants them all.
-    pub grant_gate: Option<GrantGate>,
 }
 
 impl PlayerAdvancements {
@@ -102,6 +68,7 @@ impl PlayerAdvancements {
             first_packet: true,
             selected_tab: None,
             listeners: vec![BTreeSet::new(); TRIGGERS.len()],
+            listener_peak: vec![0; TRIGGERS.len()],
             events: Vec::new(),
             completed: Vec::new(),
             seen_inventory: Vec::new(),
@@ -184,7 +151,7 @@ impl PlayerAdvancements {
             let Some(a) = self.set.get(index) else {
                 continue;
             };
-            out.push_str(&format!("  \"{}\": {{\n    \"criteria\": {{", a.id));
+            let _ = write!(out, "  \"{}\": {{\n    \"criteria\": {{", a.id);
             let mut first = true;
             for (c, time) in a.criteria.iter().zip(times) {
                 let Some(ms) = time else {
@@ -193,21 +160,24 @@ impl PlayerAdvancements {
                 out.push_str(if first { "\n" } else { ",\n" });
                 first = false;
                 let secs = u64::try_from(ms.div_euclid(1000)).unwrap_or(0);
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "      {}: \"{}\"",
                     serde_json::Value::String(c.name.clone()),
                     soulshale_base::date::format_date(secs)
-                ));
+                );
             }
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "\n    }},\n    \"done\": {}\n  }},\n",
                 self.is_done(index)
-            ));
+            );
         }
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "  \"DataVersion\": {}\n}}",
             soulshale_data::version::DATA_VERSION
-        ));
+        );
         out
     }
 
@@ -362,10 +332,14 @@ impl PlayerAdvancements {
             return;
         };
         for (c, criterion) in (0u16..).zip(&a.criteria) {
+            let kind = criterion.trigger.index();
             if !self.criterion_done(index, c)
-                && let Some(l) = self.listeners.get_mut(criterion.trigger.index())
+                && let Some(l) = self.listeners.get_mut(kind)
             {
                 l.insert((index, c));
+                if let Some(peak) = self.listener_peak.get_mut(kind) {
+                    *peak = (*peak).max(l.len());
+                }
             }
         }
     }
@@ -377,10 +351,17 @@ impl PlayerAdvancements {
             return;
         };
         for (c, criterion) in (0u16..).zip(&a.criteria) {
+            let kind = criterion.trigger.index();
             if (done || self.criterion_done(index, c))
-                && let Some(l) = self.listeners.get_mut(criterion.trigger.index())
+                && let Some(l) = self.listeners.get_mut(kind)
             {
                 l.remove(&(index, c));
+                // `removeListener` drops the emptied map; the next one starts small.
+                if l.is_empty()
+                    && let Some(peak) = self.listener_peak.get_mut(kind)
+                {
+                    *peak = 0;
+                }
             }
         }
     }
@@ -444,7 +425,7 @@ impl PlayerAdvancements {
                     let slot = crate::inventory::menu_slot_of(index)
                         .and_then(|s| i32::try_from(s).ok())
                         .unwrap_or(-1);
-                    let kind = soulshale_abi::events::event::INVENTORY_SLOT_CHANGE;
+                    let kind = crate::hooks::EventKind::InventorySlotChange;
                     crate::inventory_events::slot_change(hooks, kind, uuid, slot, &old, now)
                 });
                 if listens && advance {
@@ -460,14 +441,24 @@ impl PlayerAdvancements {
     }
 
     /// Evaluates the queued events, then `extra`.
-    pub fn process(&mut self, extra: impl IntoIterator<Item = Event>, ctx: &TriggerContext<'_>) {
+    pub fn process(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        extra: impl IntoIterator<Item = Event>,
+        ctx: &TriggerContext<'_>,
+    ) {
         for event in std::mem::take(&mut self.events).into_iter().chain(extra) {
-            self.fire(&event, ctx);
+            self.fire(game_data, &event, ctx);
         }
     }
 
     /// `SimpleCriterionTrigger.trigger`: awards every listening criterion the event meets.
-    pub fn fire(&mut self, event: &Event, ctx: &TriggerContext<'_>) {
+    pub fn fire(
+        &mut self,
+        data: Option<&soulshale_gamedata::GameData>,
+        event: &Event,
+        ctx: &TriggerContext<'_>,
+    ) {
         let Some(listeners) = self.listeners.get(event.kind().index()) else {
             return;
         };
@@ -481,15 +472,33 @@ impl PlayerAdvancements {
             progress: self,
         };
         let ctx = ctx.with_world(&world);
-        let matched: Vec<(u32, u16)> = listeners
+        let mut matched: Vec<(u32, u16)> = listeners
             .iter()
             .copied()
             .filter(|&(a, c)| {
                 set.get(a)
                     .and_then(|a| a.criteria.get(usize::from(c)))
-                    .is_some_and(|c| c.conditions.matches(event, &ctx))
+                    .is_some_and(|c| c.conditions.matches(data, event, &ctx))
             })
             .collect();
+        // The listeners are a `HashMap` by `TriggerInstanceKey(advancement, criterion)`, filled
+        // in the advancements' order: the awards follow its iteration order.
+        if matched.len() > 1 {
+            let peak = self
+                .listener_peak
+                .get(event.kind().index())
+                .copied()
+                .unwrap_or(0);
+            crate::state::entities::java_hash_order_sized(&mut matched, peak, |&(a, c)| {
+                set.get(a).map_or(0, |a| {
+                    let name = a
+                        .criteria
+                        .get(usize::from(c))
+                        .map_or("", |c| c.name.as_str());
+                    trigger_key_hash(&a.id, name)
+                })
+            });
+        }
         for (a, c) in matched {
             self.award(a, c);
         }
@@ -525,12 +534,15 @@ impl PlayerAdvancements {
 
     fn progress_entry(&self, index: u32) -> Option<AdvancementProgress> {
         let a = self.set.get(index)?;
+        let mut criteria: Vec<_> = (0u16..)
+            .zip(&a.criteria)
+            .map(|(c, criterion)| (criterion.name.clone(), self.criterion_time(index, c)))
+            .collect();
+        // `AdvancementProgress.criteria` is a `HashMap` filled in the requirements' order.
+        crate::state::entities::java_hash_order_by(&mut criteria, |(name, _)| name.as_str());
         Some(AdvancementProgress {
             id: Identifier::new(&a.id).ok()?,
-            criteria: (0u16..)
-                .zip(&a.criteria)
-                .map(|(c, criterion)| (criterion.name.clone(), self.criterion_time(index, c)))
-                .collect(),
+            criteria,
         })
     }
 
@@ -570,11 +582,15 @@ impl PlayerAdvancements {
                     }
                 }
             }
-            let progress: Vec<AdvancementProgress> = std::mem::take(&mut self.changed)
+            let mut progress: Vec<AdvancementProgress> = std::mem::take(&mut self.changed)
                 .into_iter()
                 .filter(|&i| self.is_visible(i))
                 .filter_map(|i| self.progress_entry(i))
                 .collect();
+            // The packet's lists are a `HashMap` and `HashSet`s by `Identifier`.
+            crate::state::entities::java_hash_order_by_code(&mut progress, |p| id_hash(&p.id));
+            crate::state::entities::java_hash_order_by_code(&mut added, |a| id_hash(&a.id));
+            crate::state::entities::java_hash_order_by_code(&mut removed, id_hash);
             if !progress.is_empty() || !added.is_empty() || !removed.is_empty() {
                 packet = Some(UpdateAdvancements {
                     reset: self.first_packet,
@@ -611,6 +627,36 @@ impl PlayerAdvancements {
                 .and_then(|i| self.set.get(i))
                 .and_then(|a| Identifier::new(&a.id).ok()),
         })
+    }
+}
+
+/// `Identifier.hashCode`.
+/// `TriggerInstanceKey.hashCode` (a record: `31 * advancement + criterion`) of an advancement
+/// id (`namespace:path`) and a criterion name.
+fn trigger_key_hash(id: &str, criterion: &str) -> i32 {
+    let (namespace, path) = soulshale_data::registry::split_identifier(id);
+    let hash = soulshale_base::math::java_string_hash;
+    let id = 31i32.wrapping_mul(hash(namespace)).wrapping_add(hash(path));
+    31i32.wrapping_mul(id).wrapping_add(hash(criterion))
+}
+
+fn id_hash(id: &Identifier) -> i32 {
+    31i32
+        .wrapping_mul(soulshale_base::math::java_string_hash(id.namespace()))
+        .wrapping_add(soulshale_base::math::java_string_hash(id.path()))
+}
+
+impl soulshale_gamedata::advancements::predicate::AdvancementProgress for PlayerAdvancements {
+    fn done(&self, id: &str) -> Option<bool> {
+        let index = self.advancements().index(id)?;
+        Some(self.is_done(index))
+    }
+
+    fn criterion_done(&self, id: &str, criterion: &str) -> Option<bool> {
+        let set = self.advancements();
+        let index = set.index(id)?;
+        let c = set.get(index)?.criterion(criterion)?;
+        Some(PlayerAdvancements::criterion_done(self, index, c))
     }
 }
 
@@ -705,8 +751,8 @@ mod tests {
     struct SlotChanges(std::sync::atomic::AtomicUsize);
 
     impl crate::hooks::GameHooks for SlotChanges {
-        fn wants(&self, kind: u32) -> bool {
-            kind == soulshale_abi::events::event::INVENTORY_SLOT_CHANGE
+        fn wants(&self, kind: crate::hooks::EventKind) -> bool {
+            kind == crate::hooks::EventKind::InventorySlotChange
         }
 
         fn event(&self, _world: crate::hooks::HookWorld<'_>, _event: &mut crate::hooks::Event) {

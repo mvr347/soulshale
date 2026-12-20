@@ -12,35 +12,35 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{ArmorStand, Game};
+
 use std::sync::OnceLock;
 
-use soulshale_abi::events::spawn_reason;
+use crate::hooks::codes::spawn_reason;
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
+use soulshale_block::StateExt;
 use soulshale_data::block::{BlockState, ids as block_ids};
 use soulshale_data::entity::ids as entity_ids;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::{EntityId, NewEntity, Rotation};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::data;
 use super::special::SpecialData;
-use crate::entities::Entities;
 use crate::level::explosion::BlockResistance;
 use crate::level::{Level, update};
 use crate::mob::goals::{Goal, flag};
 use crate::mob::nav;
 use crate::mob::path::{malus_of, path_type_static};
+use crate::state::Entities;
 
 mod skull;
 pub use skull::*;
 
-use crate::mob::{
-    ExplosionRequest, Kind, MobContext, MobData, Tick, WorldAction, atan2_deg, kinds, living,
-};
-use crate::survival::damage::{DamageSource, tag};
-use crate::survival::player::Env;
-use crate::survival::rules::{Difficulty, Rule};
+use crate::mob::{ExplosionRequest, Kind, MobContext, MobData, Tick, WorldAction, kinds, living};
+use crate::rules::{Difficulty, Rule};
+use crate::state::context::Env;
+use crate::state::damage::{DamageSource, tag};
 
 /// `INVULNERABLE_TICKS`: the charge-up after summoning.
 pub const INVULNERABLE_TICKS: i32 = 220;
@@ -53,22 +53,7 @@ mod event {
     pub const BLOCK_DESTROY: i32 = 2001;
 }
 
-/// The kind state.
-#[derive(Clone, Debug, Default)]
-pub struct State {
-    /// `DATA_ID_INV`: ticks of the charge-up left.
-    pub invulnerable_ticks: i32,
-    /// `DATA_TARGET_A/B/C`: the heads' targets (entity and its network id).
-    pub targets: [Option<(EntityId, i32)>; 3],
-    /// `nextHeadUpdate`.
-    pub next_head_update: [i32; 2],
-    /// `idleHeadUpdates`.
-    pub idle_head_updates: [i32; 2],
-    /// `destroyBlocksTick`.
-    pub destroy_blocks_tick: i32,
-    /// The boss bar's UUID (`Mth.createInsecureUUID(random)`).
-    pub bar_id: u128,
-}
+pub use crate::state::mob::boss::wither::{State, WitherGoal};
 
 impl State {
     /// `isPowered` needs the health; see [`is_powered`].
@@ -92,10 +77,11 @@ fn state_mut(m: &mut MobData) -> Option<&mut State> {
 
 /// Whether an entity type is in `#wither_friends` (`#undead`: `#skeletons`, `#zombies`, the
 /// wither and the phantom).
-pub fn is_wither_friend(kind: soulshale_data::entity::EntityTypeId) -> bool {
-    if let Some(b) = crate::entity_tags::has(kind, crate::entity_tags::bit::WITHER_FRIENDS) {
-        return b;
-    }
+pub fn is_wither_friend(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    kind: soulshale_data::entity::EntityTypeId,
+) -> bool {
+    static IDS: OnceLock<Vec<u16>> = OnceLock::new();
     // Without data packs: Vanilla's tag.
     const FRIENDS: [&str; 17] = [
         "minecraft:skeleton",
@@ -116,7 +102,13 @@ pub fn is_wither_friend(kind: soulshale_data::entity::EntityTypeId) -> bool {
         "minecraft:wither",
         "minecraft:phantom",
     ];
-    static IDS: OnceLock<Vec<u16>> = OnceLock::new();
+    if let Some(b) = crate::tags::entity_known(
+        game_data,
+        kind,
+        soulshale_data::tags::entity_type::WITHER_FRIENDS,
+    ) {
+        return b;
+    }
     IDS.get_or_init(|| {
         FRIENDS
             .iter()
@@ -275,6 +267,7 @@ pub fn check_spawn(
     difficulty: Difficulty,
     seed: i64,
 ) -> Option<EntityId> {
+    let level_data = level.game_data_arc().cloned();
     if !is_wither_skull(level.block(pos))
         || pos.y < level.min_y()
         || difficulty == Difficulty::Peaceful
@@ -300,7 +293,7 @@ pub fn check_spawn(
     };
     make_invulnerable(&mut m);
     m.y_body_rot = yaw;
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(&level.seeds);
     let network_ids = std::sync::Arc::clone(level.network_ids_arc());
     let id = crate::mob::spawn(
         &mut level.entities,
@@ -319,11 +312,11 @@ pub fn check_spawn(
         },
         m,
     );
-    level.spawned(id, soulshale_abi::events::spawn_reason::TRIGGERED, 0);
+    level.spawned(id, crate::hooks::codes::spawn_reason::TRIGGERED, 0);
     // `SUMMONED_ENTITY` for the players within 50 blocks of the wither's box.
     if let Some(b) = level.entities.store.get(id).map(|e| e.aabb()) {
         let near = crate::mob::animal::players_in(&level.entities, &b.inflate(50.0, 50.0, 50.0));
-        crate::mob::animal::award_summoned(&mut level.entities, &near, id);
+        crate::mob::animal::award_summoned(level_data.as_deref(), &mut level.entities, &near, id);
     }
     // `CarvedPumpkinBlock.updatePatternBlocks`.
     for x in 0..3 {
@@ -341,28 +334,6 @@ pub fn make_invulnerable(m: &mut MobData) {
     if let Some(s) = state_mut(m) {
         s.invulnerable_ticks = INVULNERABLE_TICKS;
     }
-}
-
-// --- Goals ----------------------------------------------------------------------------------
-
-/// The wither's own goals.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum WitherGoal {
-    /// `WitherDoNothingGoal`: nothing during the charge-up.
-    DoNothing,
-    /// `RangedAttackGoal(this, 1.0, 40, 20.0F)`.
-    RangedAttack {
-        target: Option<EntityId>,
-        attack_time: i32,
-        see_time: i32,
-    },
-    /// `WaterAvoidingRandomFlyingGoal(this, 1.0)`.
-    RandomFly { wanted: Vec3 },
-    /// `NearestAttackableTargetGoal(LivingEntity, 0, false, false, LIVING_ENTITY_SELECTOR)`.
-    NearestLiving {
-        found: Option<EntityId>,
-        target_mob: Option<EntityId>,
-    },
 }
 
 const ATTACK_INTERVAL: i32 = 40;
@@ -387,7 +358,7 @@ impl WitherGoal {
 
 /// `registerGoals`.
 pub fn register_goals(m: &mut MobData) {
-    let bar = crate::mob::random_uuid(&mut m.random);
+    let bar = crate::seeds::random_uuid(&mut m.random);
     if let Some(s) = state_mut(m) {
         s.bar_id = bar;
     }
@@ -441,7 +412,7 @@ fn can_attack(ents: &Entities, env: &Env<'_>, me: EntityId, target: EntityId) ->
         return !p.survival.is_dead_or_dying() && !p.unseen_or_creative();
     }
     ents.mob(target)
-        .is_some_and(|m| m.is_alive() && crate::decoration::stand::attackable(m))
+        .is_some_and(|m| m.is_alive() && Game::stand_attackable(m))
 }
 
 /// `TargetingConditions.forCombat().range(range).selector(LIVING_ENTITY_SELECTOR)` with
@@ -451,7 +422,7 @@ fn test_target(t: &mut Tick<'_, '_>, target: EntityId, range: f64) -> bool {
     let Some(e) = t.ents.store.get(target) else {
         return false;
     };
-    if is_wither_friend(e.kind()) {
+    if is_wither_friend(t.level.game_data(), e.kind()) {
         return false;
     }
     if let Some(p) = t.ents.player(target)
@@ -824,7 +795,9 @@ pub fn ai_step_before(t: &mut Tick<'_, '_>) {
     }
     t.set_velocity(v);
     if v.x * v.x + v.z * v.z > 0.05 {
-        let y_rot = atan2_deg(v.z, v.x) as f32 - 90.0;
+        // `(float) Mth.atan2(z, x) * Mth.RAD_TO_DEG - 90`: a float product.
+        let y_rot =
+            soulshale_base::math::atan2(v.z, v.x) as f32 * (180.0 / std::f32::consts::PI) - 90.0;
         let mut rot = t.core().rot();
         rot.y_rot = y_rot;
         t.core_mut().set_rot(rot);
@@ -900,7 +873,7 @@ fn perform_ranged_attack(t: &mut Tick<'_, '_>, head: usize, at: Vec3, dangerous:
     let direction = (at - from).normalize();
     let rot = t.core().rot();
     let owner = t.id;
-    let uuid = crate::mob::new_entity_uuid();
+    let uuid = crate::seeds::new_entity_uuid(&t.level.seeds);
     spawn_skull(
         t.level, t.ents, owner, from, direction, rot, dangerous, uuid,
     );
@@ -1104,7 +1077,7 @@ fn destroy_blocks(t: &mut Tick<'_, '_>) {
             }
         }
     }
-    if destroyed {
+    if destroyed && !t.mob_ref().silent {
         t.cx.actions
             .push(WorldAction::LevelEvent(event::WITHER_BREAK_BLOCK, b, 0));
     }
@@ -1154,7 +1127,7 @@ pub fn filter_hurt(
     let _ = (level, cx);
     if env
         .types
-        .is(source.kind, crate::survival::damage::tag::WITHER_IMMUNE_TO)
+        .is(source.kind, crate::state::damage::tag::WITHER_IMMUNE_TO)
     {
         return None;
     }
@@ -1180,7 +1153,7 @@ pub fn filter_hurt(
         && ents
             .store
             .get(cause)
-            .is_some_and(|e| is_wither_friend(e.kind()))
+            .is_some_and(|e| is_wither_friend(env.data, e.kind()))
     {
         return None;
     }
@@ -1225,8 +1198,8 @@ pub fn on_death(
         return;
     };
     // `spawnAtLocation`: `new ItemEntity(level, x, y, z, stack)` draws from its own random.
-    let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
-    let mut data = crate::item_entity::ItemData::new(
+    let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
+    let mut data = crate::state::item_entity::ItemData::new(
         crate::item::ItemStack::new(item, 1),
         10,
         None,

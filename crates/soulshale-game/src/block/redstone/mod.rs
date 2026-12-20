@@ -17,10 +17,12 @@ pub(crate) mod wire;
 #[cfg(test)]
 mod tests;
 
+use soulshale_base::jcast;
 use soulshale_base::{BlockPos, Direction};
+use soulshale_data::block::property::{FACE, FACING};
+use soulshale_data::block::values::AttachFace;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::BlockBehaviour;
 
@@ -30,13 +32,13 @@ pub fn is_lightning_rod(state: BlockState) -> bool {
 }
 
 /// `LightningRodBlock.onLightningStrike` if `pos` holds a lightning rod.
-pub fn strike_lightning_rod(level: &mut crate::level::Level, pos: BlockPos) {
+pub fn strike_lightning_rod(level: &mut crate::state::Level, pos: BlockPos) {
     let state = level.block(pos);
     if is_lightning_rod(state) {
         components::lightning_rod_strike(level, state, pos);
     }
 }
-use crate::level::Level;
+use crate::state::Level;
 
 pub use components::{
     button_explosion_hit, door_explosion_hit, fence_gate_explosion_hit, lever_pull, set_door_open,
@@ -249,16 +251,16 @@ fn sound(parts: &[&str]) -> u16 {
 /// `FaceAttachedHorizontalDirectionalBlock.getConnectedDirection(state)`: the direction from
 /// the block to what it is attached to, reversed (ceiling: down, floor: up, wall: facing).
 pub(crate) fn connected_direction(state: BlockState) -> Direction {
-    match state.value("face") {
-        Some("ceiling") => Direction::Down,
-        Some("floor") => Direction::Up,
-        _ => state.direction("facing").unwrap_or(Direction::North),
+    match state.get(FACE) {
+        Some(AttachFace::Ceiling) => Direction::Down,
+        Some(AttachFace::Floor) => Direction::Up,
+        _ => state.get(FACING).unwrap_or(Direction::North),
     }
 }
 
 /// `Direction.fromYRot(yaw)`: the horizontal direction a player looks in.
 pub(crate) fn direction_from_yaw(yaw: f32) -> Direction {
-    match ((f64::from(yaw) / 90.0 + 0.5).floor() as i32) & 3 {
+    match jcast::d2i((f64::from(yaw) / 90.0 + 0.5).floor()) & 3 {
         0 => Direction::South,
         1 => Direction::West,
         2 => Direction::North,
@@ -269,7 +271,7 @@ pub(crate) fn direction_from_yaw(yaw: f32) -> Direction {
 /// `level.gameEvent(entity, event, pos)`: the vibration of a redstone component
 /// (`block_activate`, `block_deactivate`, `block_open` or `block_close`).
 pub(crate) fn game_event(level: &mut Level, event: &str, pos: BlockPos, source: Option<EntityId>) {
-    let events = crate::level::game_event::events();
+    let events = crate::game_events::events();
     let id = match event {
         "block_activate" => events.block_activate,
         "block_deactivate" => events.block_deactivate,

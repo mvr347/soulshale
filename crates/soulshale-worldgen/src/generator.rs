@@ -11,7 +11,7 @@
 //! caller-owned chunks, so a scheduler (or a future accelerated backend) can amortise setup over
 //! a batch and complete batches asynchronously on its own threads.
 
-use std::cell::RefCell;
+use soulshale_base::jcast;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -19,7 +19,7 @@ use serde_json::Value;
 use soulshale_base::ChunkPos;
 use soulshale_base::random::RandomSource;
 use soulshale_base::scratch::ScratchPool;
-use soulshale_chunk::{DensePool, HeightmapKind, facts};
+use soulshale_chunk::{BiomeId, DensePool, HeightmapKind, facts};
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_datapack::LoadedPacks;
 
@@ -29,10 +29,10 @@ use crate::aquifer::{Aquifer, AquiferFunctions, GlobalFluidPicker, SurfaceLevelC
 use crate::biome::climate::{ClimateCache, ClimateSampler};
 use crate::biome::{BiomeManager, BiomeRegistry, BiomeSource};
 use crate::blocks::BlockSet;
-use crate::carver::{CarverId, CarverPlans, CarverRegistry, carve_chunk};
+use crate::carver::{CarverId, CarverPlans, CarverRegistry, CarvingMask, carve_chunk};
 use crate::density::{ContextSampler, CornerCache, DensityCompiler, FnId, Program, SamplerContext};
 use crate::feature::FeatureSet;
-use crate::material::MaterialSystem;
+use crate::material::{ColumnTerrain, MaterialSystem, fluid_mark_bit};
 use crate::proto::{ProtoChunk, WgHeightmap};
 use crate::random::WorldgenRandom;
 use crate::random_state::RandomState;
@@ -150,6 +150,8 @@ pub struct TerrainJob {
     pub chunk: ProtoChunk,
     pub neighbours: NeighbourBiomes,
     pub structures: ReferencedStarts,
+    /// The chunk's blender if old chunks are around ([`crate::blending::Blender::of`]).
+    pub blender: Option<Arc<crate::blending::Blender>>,
 }
 
 /// Most chunks of a world whose blocks are dense at once (between the terrain stage and full,
@@ -182,6 +184,8 @@ pub struct TerrainGenerator {
     carver_plans: CarverPlans,
     /// The buffers of the terrain jobs, reused from job to job ([`Self::release_scratch`]).
     terrain_scratch: ScratchPool<TerrainScratch>,
+    /// The biome zooms of [`Self::upscale_biomes`], reused from chunk to chunk.
+    zoom_scratch: ScratchPool<soulshale_chunk::biome_zoom::ChunkBiomeZoom>,
     /// The dense block arrays of the chunks between the terrain stage and full
     /// ([`ProtoChunk::end_terrain`]).
     dense_pool: Arc<DensePool>,
@@ -197,17 +201,22 @@ pub struct TerrainGenerator {
     /// Climates of the columns the carvers look up their biomes at.
     carver_climates: ClimateCache,
     uncarvable: BlockSet,
+    /// The blocks world blending reads.
+    blend_blocks: crate::blending::BlendBlocks,
+    /// The blending data of the old chunks around the chunks generated.
+    old_chunks: crate::blending::OldChunkCache,
     features: FeatureSet,
     structures: StructureRegistry,
     /// The template cache the features and structures read through.
     templates: Arc<StructureTemplateManager>,
-    grass_block: BlockId,
-    mycelium: BlockId,
     dirt: BlockId,
     /// The compiled `spawn_target` of the settings.
     spawn_target: Vec<SpawnTarget>,
     /// `getOrigin(randomState)`, computed on first use.
     origin: OnceLock<ChunkPos>,
+    /// A plugin's biome source instead of `biome_source` beyond the chunks' own biomes
+    /// (structures, carvers, `/locate biome`).
+    custom_biomes: OnceLock<Arc<dyn soulshale_chunk::slots::CustomBiomes>>,
     /// The layers of a flat generator (`FlatLevelSource`); `None` for the noise generator.
     flat: Option<FlatTerrain>,
 }
@@ -354,7 +363,7 @@ impl TerrainGenerator {
         program.set_masked_cache_root(final_density);
         // The pointwise parts of the functions run as compiled kernels (#291 S7);
         // `SOULSHALE_DENSITY_KERNELS=off` keeps the interpreter for all of them (A/B, debugging).
-        if std::env::var_os("SOULSHALE_DENSITY_KERNELS").is_none_or(|v| v != "off") {
+        if soulshale_platform::env::var_os("SOULSHALE_DENSITY_KERNELS").is_none_or(|v| v != "off") {
             program.bind_kernels(&crate::density_kernels::KERNELS);
         }
 
@@ -385,7 +394,7 @@ impl TerrainGenerator {
                     .filter(|(_, s)| {
                         !HeightmapKind::MotionBlocking.matches(facts::block_flags(s.0))
                     })
-                    .map(|(i, &s)| (i as i32, s))
+                    .map(|(i, &s)| (jcast::len(i), s))
                     .collect(),
             }),
             _ => None,
@@ -437,15 +446,16 @@ impl TerrainGenerator {
             carvers,
             carver_plans: CarverPlans::default(),
             terrain_scratch: ScratchPool::default(),
+            zoom_scratch: ScratchPool::default(),
             // `SOULSHALE_DENSE_CHUNKS=<n>` changes the cap (0: no chunk stays dense; A/B).
             dense_pool: DensePool::new(
-                std::env::var("SOULSHALE_DENSE_CHUNKS")
+                soulshale_platform::env::var("SOULSHALE_DENSE_CHUNKS")
                     .ok()
                     .and_then(|n| n.parse().ok())
                     .unwrap_or(DENSE_CHUNKS),
             ),
             corners: Arc::default(),
-            verify_every: std::env::var("SOULSHALE_VERIFY_TERRAIN")
+            verify_every: soulshale_platform::env::var("SOULSHALE_VERIFY_TERRAIN")
                 .ok()
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(0),
@@ -453,14 +463,15 @@ impl TerrainGenerator {
             biome_carvers,
             carver_climates: ClimateCache::new(),
             uncarvable: BlockSet::from_tag(packs, "minecraft:uncarvable"),
+            blend_blocks: crate::blending::BlendBlocks::new(packs),
+            old_chunks: crate::blending::OldChunkCache::default(),
             features,
             structures,
             templates,
-            grass_block: block("minecraft:grass_block")?,
-            mycelium: block("minecraft:mycelium")?,
             dirt: block("minecraft:dirt")?,
             spawn_target,
             origin: OnceLock::new(),
+            custom_biomes: OnceLock::new(),
             random_state,
             flat: flat_terrain,
         })
@@ -533,6 +544,15 @@ impl TerrainGenerator {
         }
     }
 
+    /// Keeps the caches generators share across chunks (aquifer surface levels and statuses,
+    /// carver climates) at `1 / 2^shift` of their size: on a small memory limit they would
+    /// otherwise fill up to several MiB while players explore. Before the first chunk
+    /// generates.
+    pub fn shrink_caches(&mut self, shift: u32) {
+        self.surface_levels = Arc::new(SurfaceLevelCache::with_shift(shift));
+        self.carver_climates = ClimateCache::with_shift(shift);
+    }
+
     /// The parsed features and their global order.
     pub fn features(&self) -> &FeatureSet {
         &self.features
@@ -546,6 +566,25 @@ impl TerrainGenerator {
     /// The biome source.
     pub fn biome_source(&self) -> &BiomeSource {
         &self.biome_source
+    }
+
+    /// A plugin's biome source that replaces [`Self::biome_source`] outside the biome step.
+    pub fn custom_biomes(&self) -> Option<&dyn soulshale_chunk::slots::CustomBiomes> {
+        self.custom_biomes.get().map(|b| &**b)
+    }
+
+    /// The custom biome of a cell, `None` without a plugin's biome source.
+    pub fn custom_biome(&self, quart_x: i32, quart_y: i32, quart_z: i32) -> Option<BiomeId> {
+        let biomes = self.custom_biomes()?;
+        let mut out = [BiomeId::default()];
+        biomes.biomes(&[[quart_x, quart_y, quart_z]], &mut out);
+        Some(out[0])
+    }
+
+    /// Makes `biomes` the biome source outside the biome step (once, before the first chunk
+    /// and ring search).
+    pub fn set_custom_biomes(&self, biomes: Arc<dyn soulshale_chunk::slots::CustomBiomes>) {
+        let _ = self.custom_biomes.set(biomes);
     }
 
     /// The climate functions of the biome source (`Climate.Sampler`).
@@ -787,7 +826,7 @@ impl TerrainGenerator {
             let states = flat
                 .layers
                 .iter()
-                .take(level.height.max(0) as usize)
+                .take(jcast::index(level.height.max(0)))
                 .map(|layer| layer.unwrap_or(BlockState::AIR))
                 .collect();
             return NoiseColumn {
@@ -831,7 +870,7 @@ impl TerrainGenerator {
         let volume = DensityVolume::new(1, height, 1, x, min_y, z);
         if let Some(column) = column.as_deref_mut() {
             column.clear();
-            column.resize(height as usize, BlockState::AIR);
+            column.resize(jcast::index(height), BlockState::AIR);
         }
         let mut ctx = SamplerContext::new(true);
         let mut aquifer = Aquifer::for_chunk(
@@ -851,9 +890,9 @@ impl TerrainGenerator {
             let value = density[volume.index(0, y, 0)];
             let state = aquifer
                 .compute_substance(&self.program, &mut ctx, x, block_y, z, f64::from(value))
-                .unwrap_or(self.settings.default_block);
+                .unwrap_or(self.material.default_block());
             if let Some(column) = column.as_deref_mut() {
-                column[y as usize] = state;
+                column[jcast::index(y)] = state;
             }
             if let Some(kind) = tester
                 && kind.matches(facts::block_flags(state.0))
@@ -864,12 +903,67 @@ impl TerrainGenerator {
         None
     }
 
+    /// The biome of the block `(x, y, z)` of chunk `pos`: 26.4's per-block biomes
+    /// (`CachedChunkBiomeResolver.getBiome`), the zoomed noise biome over the chunk and its
+    /// eight neighbours (`neighbours`).
+    pub fn block_biome(
+        &self,
+        neighbours: &NeighbourBiomes,
+        pos: ChunkPos,
+        (x, y, z): (i32, i32, i32),
+    ) -> soulshale_chunk::BiomeId {
+        neighbours.zoomed_biome(self.biome_manager, pos, None, (x, y, z))
+    }
+
+    /// Vanilla 26.4's `biomes` step (`ChunkStatusTasks.upscaleBiomes`), run at the start of
+    /// the terrain step, which has the neighbours' noise biomes: the biomes per block of the
+    /// chunk's sections, zoomed from the noise biomes of the chunk and the quarts around it.
+    pub fn upscale_biomes(&self, chunk: &mut ProtoChunk, neighbours: &NeighbourBiomes) {
+        let pos = chunk.pos();
+        let mut zoom = self
+            .zoom_scratch
+            .take_or(soulshale_chunk::biome_zoom::ChunkBiomeZoom::default);
+        neighbours.zoom(self.biome_manager.biome_zoom_seed(), pos, &mut zoom);
+        chunk.fill_block_biomes(&zoom);
+        self.zoom_scratch.give(zoom);
+    }
+
     /// [`Stage::Biomes`] for a batch (`ChunkGenerator.createBiomes`).
     pub fn generate_biomes(&self, batch: &mut [ProtoChunk]) {
         for chunk in batch {
-            self.biome_source
-                .create_biomes(chunk, &self.program, &self.climate);
+            self.generate_biomes_blended(chunk, None);
         }
+    }
+
+    /// [`Stage::Biomes`] for one chunk with its blender (`Blender.of(region)`), which takes
+    /// the biomes of old chunks around (`decorateBiomeResolver`).
+    pub fn generate_biomes_blended(
+        &self,
+        chunk: &mut ProtoChunk,
+        blender: Option<&crate::blending::Blender>,
+    ) {
+        // Only the noise generator decorates the resolver.
+        let blender = blender.filter(|_| self.flat.is_none());
+        self.biome_source
+            .create_biomes(chunk, &self.program, &self.climate, blender);
+    }
+
+    /// `Blender.of(region)` for the chunk at the center of `area`; `None` without old chunks
+    /// around (and for flat worlds, whose generator does not blend).
+    pub fn blender(
+        &self,
+        area: &crate::blending::Area<'_, '_>,
+    ) -> Option<Arc<crate::blending::Blender>> {
+        crate::blending::Blender::of(area, &self.old_chunks, &self.blend_blocks).map(Arc::new)
+    }
+
+    /// `Blender.generateBorderTicks(region, chunk)` at the end of the features step.
+    pub fn generate_border_ticks(
+        &self,
+        area: &crate::blending::Area<'_, '_>,
+        chunk: &mut ProtoChunk,
+    ) {
+        crate::blending::generate_border_ticks(area, chunk, &self.blend_blocks);
     }
 
     /// [`Stage::Terrain`] for a batch (`NoiseBasedChunkGenerator.buildTerrain`). One sampler
@@ -878,6 +972,7 @@ impl TerrainGenerator {
     pub fn generate_terrain(&self, batch: &mut [TerrainJob]) {
         if let Some(flat) = &self.flat {
             for job in batch {
+                self.upscale_biomes(&mut job.chunk, &job.neighbours);
                 flat.build(&mut job.chunk);
             }
             return;
@@ -893,6 +988,7 @@ impl TerrainGenerator {
             .then(|| job.chunk.clone());
             scratch.ctx.reset();
             self.bind_beardifier(&mut scratch.ctx, job.chunk.pos(), &job.structures);
+            scratch.bind_blender(job.blender.clone());
             self.build_terrain(&mut job.chunk, &job.neighbours, &mut scratch, None, None);
             if let Some(alone) = check {
                 self.verify_terrain(job, alone);
@@ -900,6 +996,7 @@ impl TerrainGenerator {
         }
         scratch.ctx.share_corners(None);
         scratch.ctx.set_beardifier(None);
+        scratch.bind_blender(None);
         self.terrain_scratch.give(scratch);
     }
 
@@ -914,6 +1011,7 @@ impl TerrainGenerator {
     ) {
         if let Some(flat) = &self.flat {
             for job in batch {
+                self.upscale_biomes(&mut job.chunk, &job.neighbours);
                 if steps.any() {
                     flat.build(&mut job.chunk);
                 }
@@ -932,6 +1030,7 @@ impl TerrainGenerator {
         for job in batch {
             scratch.ctx.reset();
             self.bind_beardifier(&mut scratch.ctx, job.chunk.pos(), &job.structures);
+            scratch.bind_blender(job.blender.clone());
             self.build_terrain(
                 &mut job.chunk,
                 &job.neighbours,
@@ -942,6 +1041,7 @@ impl TerrainGenerator {
         }
         scratch.ctx.share_corners(None);
         scratch.ctx.set_beardifier(None);
+        scratch.bind_blender(None);
         self.terrain_scratch.give(scratch);
     }
 
@@ -951,6 +1051,7 @@ impl TerrainGenerator {
     fn verify_terrain(&self, job: &TerrainJob, mut alone: ProtoChunk) {
         let mut scratch = TerrainScratch::default();
         self.bind_beardifier(&mut scratch.ctx, alone.pos(), &job.structures);
+        scratch.bind_blender(job.blender.clone());
         self.build_terrain(&mut alone, &job.neighbours, &mut scratch, None, None);
         let pos = alone.pos();
         let (x0, z0) = (pos.x << 4, pos.z << 4);
@@ -979,6 +1080,7 @@ impl TerrainGenerator {
     /// Drops the reused job buffers (they are made again by the next job): for idle times.
     pub fn release_scratch(&self) {
         self.terrain_scratch.release();
+        self.zoom_scratch.release();
         self.dense_pool.release_memory();
         self.corners.clear();
         self.material.release_scratch();
@@ -1014,6 +1116,7 @@ impl TerrainGenerator {
     ) {
         let mut scratch = TerrainScratch::default();
         self.bind_beardifier(&mut scratch.ctx, job.chunk.pos(), &job.structures);
+        scratch.bind_blender(job.blender.clone());
         self.build_terrain(
             &mut job.chunk,
             &job.neighbours,
@@ -1035,12 +1138,21 @@ impl TerrainGenerator {
         mut hook: Option<(TerrainSteps, TerrainHook<'_>)>,
     ) {
         let steps = hook.as_ref().map_or(TerrainSteps::ALL, |(steps, _)| *steps);
+        // `upscale_biomes`, keeping the chunk's zoom for its biomes per block.
+        neighbours.zoom(
+            self.biome_manager.biome_zoom_seed(),
+            chunk.pos(),
+            &mut scratch.zoom,
+        );
+        chunk.fill_block_biomes(&scratch.zoom);
         let TerrainScratch {
             ctx,
             bounds,
             dense,
             density,
             states,
+            blender,
+            zoom,
         } = scratch;
         let mut observe = |step: TerrainStep, chunk: &mut ProtoChunk, dense: &mut Vec<u16>| {
             if let Some(observe) = observe.as_mut() {
@@ -1058,7 +1170,9 @@ impl TerrainGenerator {
         let pos = chunk.pos();
         let volume = DensityVolume::new(16, height, 16, pos.x << 4, min_y, pos.z << 4);
 
-        // `new NoiseChunk(...)`: the aquifer samples the surface level while it is built.
+        // `new NoiseChunk(...)`: the aquifer samples the surface level while it is built. A
+        // blended chunk's levels are its own.
+        let shared_levels = (!ctx.has_blender()).then_some(&self.surface_levels);
         let mut aquifer = Aquifer::for_chunk(
             self.aquifer.as_ref(),
             &self.random_state,
@@ -1066,7 +1180,7 @@ impl TerrainGenerator {
             self.fluid_picker,
             &self.program,
             ctx,
-            Some(&self.surface_levels),
+            shared_levels,
         );
         chunk.begin_dense(dense);
         if steps.noise {
@@ -1077,14 +1191,45 @@ impl TerrainGenerator {
             hook(TerrainStep::Noise, chunk);
         }
 
+        // The noise's column tops and fluid marks, before the rules and carving change them
+        // (Vanilla's `NoiseChunk` columns).
+        let mut tops = [0; 256];
+        for (i, top) in tops.iter_mut().enumerate() {
+            *top = chunk.height_at(WgHeightmap::WorldSurface, i & 15, i >> 4) + 1;
+        }
+        let noise_marks = chunk.take_post_processing();
         if steps.surface {
+            let (min_y, height) = (chunk.min_y(), chunk.height());
+            let mut fluid_marks =
+                vec![0u64; (256 * usize::try_from(height).unwrap_or(0)).div_ceil(64)];
+            for &(x, y, z) in &noise_marks {
+                let bit = fluid_mark_bit(x & 15, y, z & 15, min_y, height);
+                fluid_marks[bit / 64] |= 1 << (bit % 64);
+            }
+            let filter = blender
+                .as_deref()
+                .and_then(crate::blending::Blender::carving_filter);
+            let mask = steps
+                .carvers
+                .then(|| self.carving_mask(chunk, filter))
+                .flatten();
             let possible = neighbours.possible_biomes();
             let only = match possible.as_slice() {
                 [biome] => Some(*biome),
                 _ => None,
             };
-            let biome_at = |x: i32, y: i32, z: i32| {
-                neighbours.zoomed_biome(self.biome_manager, pos, only, (x, y, z))
+            // `chunk.getBiome`: the chunk's biomes per block, as the zoom gave them.
+            let zoom = &*zoom;
+            let biome_at =
+                |x: i32, y: i32, z: i32| only.unwrap_or_else(|| zoom.block_biome(x, y, z));
+            let mut terrain = ColumnTerrain {
+                mask: mask.as_ref(),
+                aquifer: &mut aquifer,
+                uncarvable: &self.uncarvable,
+                dirt: self.dirt,
+                tops: &tops,
+                fluid_marks: &fluid_marks,
+                column: Vec::new(),
             };
             self.material.build_surface(
                 &self.program,
@@ -1094,14 +1239,16 @@ impl TerrainGenerator {
                 &volume,
                 &biome_at,
                 &possible,
+                &mut terrain,
             );
+        } else {
+            for (x, y, z) in noise_marks {
+                chunk.mark_post_processing(x, y, z);
+            }
         }
         observe(TerrainStep::Surface, chunk, dense);
         if let Some((_, hook)) = hook.as_mut() {
             hook(TerrainStep::Surface, chunk);
-        }
-        if steps.carvers {
-            self.carve(chunk, &mut aquifer, ctx);
         }
         chunk.finish_terrain();
         if let Some((_, hook)) = hook.as_mut() {
@@ -1135,7 +1282,7 @@ impl TerrainGenerator {
             self.final_density,
             volume,
             air_from_y,
-            ctx.has_beardifier(),
+            ctx.has_beardifier() || ctx.has_blender(),
         );
         let whole = *volume;
         let volume = &if top > whole.min_y && top <= whole.max_y() {
@@ -1157,24 +1304,24 @@ impl TerrainGenerator {
         let density = &mut density[..volume.len()];
         self.program
             .sample_volume(ctx, self.final_density, density, volume);
-        let default_block = self.settings.default_block;
+        let default_block = self.material.default_block();
         // Every row is written per column before the column is read.
-        if states.len() < volume.size_y as usize {
-            states.resize(volume.size_y as usize, BlockState::AIR);
+        if states.len() < jcast::index(volume.size_y) {
+            states.resize(jcast::index(volume.size_y), BlockState::AIR);
         }
-        let states = &mut states[..volume.size_y as usize];
+        let states = &mut states[..jcast::index(volume.size_y)];
         for z in 0..volume.size_z {
             let block_z = volume.block_z(z);
             for x in 0..volume.size_x {
                 let block_x = volume.block_x(x);
                 let start = volume.index(x, 0, z);
-                let column = &density[start..start + volume.size_y as usize];
+                let column = &density[start..start + jcast::index(volume.size_y)];
                 // The column's blocks, top down as Vanilla fills it (the aquifer and the
                 // post-processing marks follow that order).
                 for y in (0..volume.size_y).rev() {
                     let block_y = volume.block_y(y);
-                    let value = column[y as usize];
-                    states[y as usize] = if value > 0.0 {
+                    let value = column[jcast::index(y)];
+                    states[jcast::index(y)] = if value > 0.0 {
                         default_block
                     } else if block_y >= air_from_y {
                         // (Also for a NaN density, which is not solid in the aquifer either.)
@@ -1206,6 +1353,10 @@ impl TerrainGenerator {
 
     /// Sets the blocks of a column block by block, top down, with the heightmap updates of
     /// `doFill` (for a chunk that already holds blocks).
+    #[allow(
+        clippy::unused_self,
+        reason = "Vanilla instance method, kept as a method of its type like in Java"
+    )]
     fn write_column(
         &self,
         chunk: &mut ProtoChunk,
@@ -1214,14 +1365,14 @@ impl TerrainGenerator {
         min_y: i32,
         states: &[BlockState],
     ) {
-        let (lx, lz) = ((block_x & 15) as usize, (block_z & 15) as usize);
+        let (lx, lz) = (jcast::index(block_x & 15), jcast::index(block_z & 15));
         // Below the first block a heightmap matches, its updates change nothing.
         let (mut surface_done, mut ocean_floor_done) = (false, false);
         for (row, &state) in states.iter().enumerate().rev() {
             if state == BlockState::AIR {
                 continue;
             }
-            let block_y = min_y + row as i32;
+            let block_y = min_y + jcast::len(row);
             chunk.set_block_raw(block_x, block_y, block_z, state);
             if !(surface_done && ocean_floor_done) {
                 let flags = facts::block_flags(state.0);
@@ -1237,35 +1388,54 @@ impl TerrainGenerator {
         }
     }
 
-    /// `generateCarvers` and `applyCarvingMask`.
-    fn carve(&self, chunk: &mut ProtoChunk, aquifer: &mut Aquifer, ctx: &mut SamplerContext) {
+    /// `generateCarvingMask`: the carving mask of the carvers of the 17 × 17 chunks around
+    /// `chunk`, `None` if it is empty. Each source chunk's carvers come from the biome of an
+    /// uncached resolver at its corner, queried in Vanilla's loop order.
+    fn carving_mask(
+        &self,
+        chunk: &ProtoChunk,
+        filter: Option<&crate::blending::CarvingFilter>,
+    ) -> Option<CarvingMask> {
+        const RANGE: i32 = 8;
         let pos = chunk.pos();
         let context =
             WorldGenerationContext::for_settings(&self.settings, chunk.min_y(), chunk.height());
-        // The carvers' biomes come from an uncached resolver at each source chunk's corner,
-        // queried in Vanilla's loop order.
         let mut resolver = self
             .biome_source
             .create_uncached_resolver(&self.program, &self.climate);
-        const RANGE: i32 = 8;
         let side = (2 * RANGE + 1) as usize;
         let mut source_carvers: Vec<&[CarverId]> = Vec::with_capacity(side * side);
-        for dx in -RANGE..=RANGE {
-            for dz in -RANGE..=RANGE {
-                let biome = resolver.noise_biome_at_zero(
-                    (pos.x + dx) << 2,
-                    (pos.z + dz) << 2,
-                    &self.carver_climates,
-                );
-                source_carvers.push(&self.biome_carvers[usize::from(biome)]);
+        if let Some(custom) = self.custom_biomes() {
+            let quarts: Vec<[i32; 3]> = (-RANGE..=RANGE)
+                .flat_map(|dx| {
+                    (-RANGE..=RANGE).map(move |dz| [(pos.x + dx) << 2, 0, (pos.z + dz) << 2])
+                })
+                .collect();
+            let mut biomes = vec![BiomeId::default(); quarts.len()];
+            custom.biomes(&quarts, &mut biomes);
+            source_carvers.extend(biomes.into_iter().map(|b| {
+                self.biome_carvers
+                    .get(usize::from(b))
+                    .map_or(&[][..], |c| &c[..])
+            }));
+        } else {
+            for dx in -RANGE..=RANGE {
+                for dz in -RANGE..=RANGE {
+                    let biome = resolver.noise_biome_at_zero(
+                        (pos.x + dx) << 2,
+                        (pos.z + dz) << 2,
+                        &self.carver_climates,
+                    );
+                    source_carvers.push(&self.biome_carvers[usize::from(biome)]);
+                }
             }
         }
         let lookup = |source: ChunkPos| {
-            let dx = (source.x - pos.x + RANGE) as usize;
-            let dz = (source.z - pos.z + RANGE) as usize;
+            let dx = jcast::index(source.x - pos.x + RANGE);
+            let dz = jcast::index(source.z - pos.z + RANGE);
             source_carvers[dx * side + dz]
         };
-        let mask = carve_chunk(
+        let mut mask = carve_chunk(
             &self.carvers,
             &lookup,
             self.seed,
@@ -1273,60 +1443,11 @@ impl TerrainGenerator {
             &context,
             Some(&self.carver_plans),
         );
-        if mask.is_empty() {
-            return;
+        // `mask.applyFilter(blender.getCarvingFilter())`.
+        if let Some(filter) = filter {
+            mask.retain(|x, y, z| filter.test(x, y, z));
         }
-
-        // `biomeManager.withDifferentSource(biomeResolver)`.
-        let resolver = RefCell::new(resolver);
-        let biome_at = |x: i32, y: i32, z: i32| {
-            self.biome_manager
-                .get_biome(x, y, z, &mut *resolver.borrow_mut())
-        };
-        let (min_x, min_z) = (pos.x << 4, pos.z << 4);
-        mask.visit(|x, z, bottom, top| {
-            let mut has_grass = false;
-            let (world_x, world_z) = (min_x + x, min_z + z);
-            for world_y in (bottom..=top).rev() {
-                let current = chunk.block(world_x, world_y, world_z);
-                if self.uncarvable.contains(current) {
-                    continue;
-                }
-                let block = current.block();
-                if block == self.grass_block || block == self.mycelium {
-                    has_grass = true;
-                }
-                let Some(state) =
-                    aquifer.compute_substance(&self.program, ctx, world_x, world_y, world_z, 0.0)
-                else {
-                    continue;
-                };
-                chunk.set_block(world_x, world_y, world_z, state);
-                let fluid = !state.fluid_state().is_empty();
-                if fluid && aquifer.should_schedule_fluid_update() {
-                    chunk.mark_post_processing(world_x, world_y, world_z);
-                }
-                if has_grass && chunk.block(world_x, world_y - 1, world_z).block() == self.dirt {
-                    let top_material = self.material.top_material(
-                        &self.program,
-                        ctx,
-                        chunk,
-                        &self.biomes,
-                        &biome_at,
-                        world_x,
-                        world_y - 1,
-                        world_z,
-                        fluid,
-                    );
-                    if let Some(top_material) = top_material {
-                        chunk.set_block(world_x, world_y - 1, world_z, top_material);
-                        if !top_material.fluid_state().is_empty() {
-                            chunk.mark_post_processing(world_x, world_y - 1, world_z);
-                        }
-                    }
-                }
-            }
-        });
+        (!mask.is_empty()).then_some(mask)
     }
 }
 
@@ -1343,6 +1464,22 @@ struct TerrainScratch {
     density: Vec<f32>,
     /// The states of one column.
     states: Vec<BlockState>,
+    /// The blender bound to `ctx`.
+    blender: Option<Arc<crate::blending::Blender>>,
+    /// The biome zoom of the chunk being built.
+    zoom: soulshale_chunk::biome_zoom::ChunkBiomeZoom,
+}
+
+impl TerrainScratch {
+    /// Binds the chunk's blender (`None`: Vanilla's empty one).
+    fn bind_blender(&mut self, blender: Option<Arc<crate::blending::Blender>>) {
+        self.ctx.set_blender(
+            blender
+                .clone()
+                .map(|b| b as Arc<dyn crate::density::BlendSampler>),
+        );
+        self.blender = blender;
+    }
 }
 
 impl Default for TerrainScratch {
@@ -1353,6 +1490,8 @@ impl Default for TerrainScratch {
             dense: Vec::new(),
             density: Vec::new(),
             states: Vec::new(),
+            blender: None,
+            zoom: soulshale_chunk::biome_zoom::ChunkBiomeZoom::default(),
         }
     }
 }

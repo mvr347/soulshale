@@ -4,7 +4,11 @@
 //! the block actor; Java pots are blocks without a block entity), shulker box facings, piston
 //! arms, decorated pot sherds, campfire items, spawner mobs and the book of lecterns.
 
+use soulshale_base::Direction;
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::{CHEST_TYPE, EXTENDED, FACING, HAS_BOOK, ROTATION};
+use soulshale_data::block::values::ChestType;
+use soulshale_data::registry::qualify;
 use soulshale_nbt::{Compound as JCompound, Tag};
 
 use crate::nbt::Compound;
@@ -125,7 +129,7 @@ pub fn java_pattern(code: &str) -> Option<String> {
     PATTERNS
         .iter()
         .find(|(_, b)| *b == code)
-        .map(|(j, _)| format!("minecraft:{j}"))
+        .map(|(j, _)| qualify(j).into_owned())
 }
 
 /// The dye id of a Java dye item (`minecraft:red_dye` -> 14).
@@ -169,11 +173,16 @@ pub(crate) fn head_textures(nbt: &JCompound) -> Option<String> {
 }
 
 /// The Bedrock facing (`Direction` 3D data value: down, up, north, south, west, east).
-fn facing_id(name: &str) -> Option<u8> {
-    ["down", "up", "north", "south", "west", "east"]
-        .iter()
-        .position(|d| *d == name)
-        .and_then(|i| u8::try_from(i).ok())
+/// The 3D data value of a direction (down, up, north, south, west, east).
+fn facing_id(direction: Direction) -> u8 {
+    match direction {
+        Direction::Down => 0,
+        Direction::Up => 1,
+        Direction::North => 2,
+        Direction::South => 3,
+        Direction::West => 4,
+        Direction::East => 5,
+    }
 }
 
 /// The plain text of a text component in NBT form.
@@ -237,20 +246,85 @@ fn sign_side(side: Option<&JCompound>) -> Compound {
 
 /// The partner of a double chest half: its offset (x, z) and whether this half leads.
 fn chest_pair(state: BlockState) -> Option<([i32; 2], bool)> {
-    let kind = state.value("type")?;
-    let facing = state.value("facing")?;
+    let kind = state.get(CHEST_TYPE)?;
+    let facing = state.get(FACING)?;
     // `ChestBlock.getConnectedDirection`: clockwise of the facing for the left half.
     let clockwise = match facing {
-        "north" => [1, 0],
-        "east" => [0, 1],
-        "south" => [-1, 0],
+        Direction::North => [1, 0],
+        Direction::East => [0, 1],
+        Direction::South => [-1, 0],
         _ => [0, -1],
     };
     match kind {
-        "left" => Some((clockwise, true)),
-        "right" => Some((clockwise.map(|v: i32| v.saturating_neg()), false)),
-        _ => None,
+        ChestType::Left => Some((clockwise, true)),
+        ChestType::Right => Some((clockwise.map(|v: i32| v.saturating_neg()), false)),
+        ChestType::Single => None,
     }
+}
+
+/// The Bedrock `Patterns` layers of a banner's Java `patterns` list.
+fn banner_layers(nbt: Option<&JCompound>) -> Vec<Compound> {
+    let mut layers = Vec::new();
+    if let Some(Tag::List(list)) = nbt.and_then(|n| n.get("patterns")) {
+        for layer in list.0.iter().filter_map(Tag::as_compound).take(MAX_LAYERS) {
+            let pattern = layer
+                .get("pattern")
+                .and_then(Tag::as_str)
+                .map(|p| p.strip_prefix("minecraft:").unwrap_or(p))
+                .and_then(|p| PATTERNS.iter().find(|(j, _)| *j == p))
+                .map(|(_, b)| *b);
+            let color = layer.get("color").and_then(Tag::as_str).and_then(dye);
+            if let (Some(pattern), Some(color)) = (pattern, color) {
+                let mut l = Compound::default();
+                l.string("Pattern", pattern).int(
+                    "Color",
+                    15i32.saturating_sub(i32::try_from(color).unwrap_or(0)),
+                );
+                layers.push(l);
+            }
+        }
+    }
+    layers
+}
+
+/// The campfire's `Item1`..`Item4` slots from its Java `Items` list.
+fn campfire_items(c: &mut Compound, nbt: Option<&JCompound>, palette: &crate::data::Palette) {
+    if let Some(Tag::List(items)) = nbt.and_then(|n| n.get("Items")) {
+        for item in items.0.iter().filter_map(Tag::as_compound).take(4) {
+            let slot = item.get("Slot").and_then(Tag::as_i64).unwrap_or(0);
+            let java = item
+                .get("id")
+                .and_then(Tag::as_str)
+                .and_then(soulshale_data::item::ItemId::by_name);
+            let Some((bedrock, meta)) = java.and_then(|i| palette.items().name(i.0)) else {
+                continue;
+            };
+            let mut stack = Compound::default();
+            stack
+                .string("Name", bedrock)
+                .byte("Count", 1)
+                .short("Damage", i16::try_from(meta).unwrap_or(0));
+            let n = slot.clamp(0, 3).saturating_add(1);
+            c.compound(&format!("Item{n}"), &stack)
+                .int(&format!("ItemTime{n}"), 0);
+        }
+    }
+}
+
+/// The decorated pot's `id` and its four `sherds` (bricks where Java has none).
+fn decorated_pot(c: &mut Compound, nbt: Option<&JCompound>) {
+    let sherds: Vec<String> = match nbt.and_then(|n| n.get("sherds")) {
+        Some(Tag::List(list)) => list
+            .0
+            .iter()
+            .take(4)
+            .map(|t| t.as_str().unwrap_or("minecraft:brick").to_owned())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut all: Vec<&str> = sherds.iter().map(String::as_str).collect();
+    all.resize(4, "minecraft:brick");
+    c.string("id", "DecoratedPot").strings("sherds", &all);
 }
 
 /// The Bedrock block actor data (a root compound) for a Java block entity at `pos` with block
@@ -293,26 +367,7 @@ pub fn translate(
             .byte("color", u8::try_from(color).unwrap_or(14));
     } else if name.ends_with("_banner") {
         let base = dye_prefix(name)?;
-        let mut layers = Vec::new();
-        if let Some(Tag::List(list)) = nbt.and_then(|n| n.get("patterns")) {
-            for layer in list.0.iter().filter_map(Tag::as_compound).take(MAX_LAYERS) {
-                let pattern = layer
-                    .get("pattern")
-                    .and_then(Tag::as_str)
-                    .map(|p| p.strip_prefix("minecraft:").unwrap_or(p))
-                    .and_then(|p| PATTERNS.iter().find(|(j, _)| *j == p))
-                    .map(|(_, b)| *b);
-                let color = layer.get("color").and_then(Tag::as_str).and_then(dye);
-                if let (Some(pattern), Some(color)) = (pattern, color) {
-                    let mut l = Compound::default();
-                    l.string("Pattern", pattern).int(
-                        "Color",
-                        15i32.saturating_sub(i32::try_from(color).unwrap_or(0)),
-                    );
-                    layers.push(l);
-                }
-            }
-        }
+        let layers = banner_layers(nbt);
         c.string("id", "Banner")
             .int(
                 "Base",
@@ -339,8 +394,8 @@ pub fn translate(
     } else if let Some(kind) = skull_type(name) {
         // Floor skulls turn in 16 steps; wall skulls face their wall (the block state).
         let rotation = state
-            .value("rotation")
-            .and_then(|r| r.parse::<u8>().ok())
+            .get(ROTATION)
+            .and_then(|r| u8::try_from(r).ok())
             .map_or(0.0, |r| f32::from(r) * 22.5);
         c.string("id", "Skull")
             .float("Rotation", rotation)
@@ -354,11 +409,11 @@ pub fn translate(
             c.raw_compound("PlantBlock", plant);
         }
     } else if name.ends_with("shulker_box") {
-        let facing = state.value("facing").and_then(facing_id).unwrap_or(1);
+        let facing = state.get(FACING).map_or(1, facing_id);
         c.string("id", "ShulkerBox").byte("facing", facing);
     } else if name == "minecraft:piston" || name == "minecraft:sticky_piston" {
         // A resting piston: its arm out or in (Bedrock draws the arm from the block actor).
-        let out = state.value("extended") == Some("true");
+        let out = state.flag(EXTENDED);
         let (progress, s) = if out { (1.0, 2) } else { (0.0, 0) };
         c.string("id", "PistonArm")
             .float("Progress", progress)
@@ -368,7 +423,7 @@ pub fn translate(
             .byte("Sticky", u8::from(name == "minecraft:sticky_piston"));
     } else if name == "minecraft:lectern" {
         // Java sends the book only to the reader; any book shows on the stand.
-        let has_book = state.value("has_book") == Some("true");
+        let has_book = state.flag(HAS_BOOK);
         c.string("id", "Lectern")
             .byte("hasBook", u8::from(has_book));
         if has_book {
@@ -381,40 +436,10 @@ pub fn translate(
                 .int("totalPages", 1);
         }
     } else if name == "minecraft:decorated_pot" {
-        let sherds: Vec<String> = match nbt.and_then(|n| n.get("sherds")) {
-            Some(Tag::List(list)) => list
-                .0
-                .iter()
-                .take(4)
-                .map(|t| t.as_str().unwrap_or("minecraft:brick").to_owned())
-                .collect(),
-            _ => Vec::new(),
-        };
-        let mut all: Vec<&str> = sherds.iter().map(String::as_str).collect();
-        all.resize(4, "minecraft:brick");
-        c.string("id", "DecoratedPot").strings("sherds", &all);
+        decorated_pot(&mut c, nbt);
     } else if name.ends_with("campfire") {
         c.string("id", "Campfire");
-        if let Some(Tag::List(items)) = nbt.and_then(|n| n.get("Items")) {
-            for item in items.0.iter().filter_map(Tag::as_compound).take(4) {
-                let slot = item.get("Slot").and_then(Tag::as_i64).unwrap_or(0);
-                let java = item
-                    .get("id")
-                    .and_then(Tag::as_str)
-                    .and_then(soulshale_data::item::ItemId::by_name);
-                let Some((bedrock, meta)) = java.and_then(|i| palette.items().name(i.0)) else {
-                    continue;
-                };
-                let mut stack = Compound::default();
-                stack
-                    .string("Name", bedrock)
-                    .byte("Count", 1)
-                    .short("Damage", i16::try_from(meta).unwrap_or(0));
-                let n = slot.clamp(0, 3).saturating_add(1);
-                c.compound(&format!("Item{n}"), &stack)
-                    .int(&format!("ItemTime{n}"), 0);
-            }
-        }
+        campfire_items(&mut c, nbt, palette);
     } else if name == "minecraft:spawner" {
         let entity = nbt
             .and_then(|n| n.get("SpawnData"))
@@ -468,7 +493,7 @@ pub fn piston_facing(state: u32) -> Option<u8> {
     {
         return None;
     }
-    s.value("facing").and_then(facing_id)
+    s.get(FACING).map(facing_id)
 }
 
 /// The unit vector of a 3D direction id (down, up, north, south, west, east).
@@ -493,7 +518,7 @@ pub fn extended_piston(state: u32) -> bool {
                 s.block().name(),
                 "minecraft:piston" | "minecraft:sticky_piston"
             )
-            && s.value("extended") == Some("true")
+            && s.flag(EXTENDED)
     })
 }
 
@@ -540,8 +565,7 @@ mod tests {
         assert_eq!(skull_type("minecraft:piglin_head"), Some(6));
         assert_eq!(skull_type("minecraft:piston_head"), None);
         let pot = soulshale_data::block::BlockId::by_name("minecraft:potted_poppy")
-            .map(|b| u32::from(b.default_state().0))
-            .unwrap_or(0);
+            .map_or(0, |b| u32::from(b.default_state().0));
         let plant = crate::data::V26_60.potted_plant(pot).unwrap_or_default();
         assert!(plant.windows(5).any(|w| w == b"poppy"));
         let actor = translate([0, 64, 0], pot, None, &crate::data::V26_60).unwrap_or_default();
@@ -554,7 +578,7 @@ mod tests {
             let block = soulshale_data::block::BlockId::by_name(name).unwrap();
             let mut s = block.default_state();
             for (k, v) in props {
-                s = s.with(k, v).unwrap();
+                s = s.with_by_name(k, v).unwrap();
             }
             u32::from(s.0)
         };

@@ -6,16 +6,19 @@
 //! build its record once ([`Fire`]), runs the handlers on it in priority order and takes the
 //! changes back.
 
+use crate::lockcheck::{CheckedMutex, CheckedRwLock};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, PoisonError};
 
 use arc_swap::ArcSwap;
+use soulshale_abi as abi;
 use soulshale_abi::events::{self as ev, event};
-use soulshale_abi::{self as abi, status};
 
 use crate::api::events::convert::Conv;
 use crate::context::CallCtx;
-use crate::{Inner, Plugin, SendPtr};
+use crate::user::UserData;
+use crate::{Inner, Plugin};
 
 /// The kinds of the built-in events lie below this (`area << 8 | index`); each has a bit in the
 /// subscription mask.
@@ -23,29 +26,6 @@ const MASK_BITS: u32 = 0x1000;
 
 /// The most plugin event names.
 const MAX_CUSTOM: usize = 1 << 16;
-
-/// A plugin's data for its handler; dropped through the plugin's `drop` when the last snapshot
-/// holding it is gone (a running dispatch may still use it after an unsubscribe).
-#[derive(Debug)]
-pub(crate) struct UserData {
-    ptr: SendPtr,
-    drop: Option<abi::DropFn>,
-    plugin: Weak<Plugin>,
-}
-
-impl Drop for UserData {
-    fn drop(&mut self) {
-        let (Some(drop), Some(plugin)) = (self.drop, self.plugin.upgrade()) else {
-            return;
-        };
-        let ptr = self.ptr;
-        plugin.call_always("dropping an event handler's data", || {
-            // SAFETY: the plugin's drop function takes its own data, once.
-            unsafe { drop(ptr.0) };
-            status::OK
-        });
-    }
-}
 
 /// An event subscription.
 #[derive(Clone, Debug)]
@@ -127,9 +107,9 @@ pub(crate) struct Events {
     mask: Mask,
     /// The subscriptions; writers replace the snapshot under `writer`.
     table: ArcSwap<Table>,
-    writer: Mutex<()>,
+    writer: CheckedMutex<()>,
     /// Names of the plugin events; index `i` is kind `FIRST_CUSTOM + i`.
-    custom: RwLock<Vec<String>>,
+    custom: CheckedRwLock<Vec<String>>,
     /// The last handler id handed out.
     next_id: AtomicU64,
 }
@@ -141,17 +121,6 @@ impl Events {
             .0
             .get((kind / 64) as usize)
             .is_some_and(|m| m.load(Ordering::Relaxed) & (1 << (kind % 64)) != 0)
-    }
-
-    /// Whether `ok` holds for the plugin of every subscription.
-    pub(crate) fn all_subscribers(&self, ok: impl Fn(u32) -> bool) -> bool {
-        let table = self.table.load();
-        table
-            .kinds
-            .iter()
-            .chain(&table.custom)
-            .flat_map(|list| list.iter())
-            .all(|s| ok(s.plugin))
     }
 
     /// The subscribers of a slot.
@@ -232,11 +201,12 @@ impl Events {
                 priority: spec.priority,
                 flags: spec.flags,
                 callback: spec.run,
-                user: Arc::new(UserData {
-                    ptr: SendPtr(spec.user),
-                    drop: spec.drop,
-                    plugin: Arc::downgrade(plugin),
-                }),
+                user: Arc::new(UserData::new(
+                    plugin,
+                    spec.user,
+                    spec.drop,
+                    "dropping an event handler's data",
+                )),
                 id,
             },
         );
@@ -342,7 +312,8 @@ fn valid_flags(flags: u32) -> bool {
     flags
         & !(ev::subscribe_flag::IGNORE_CANCELLED
             | ev::subscribe_flag::NESTED
-            | ev::subscribe_flag::CONCURRENT)
+            | ev::subscribe_flag::CONCURRENT
+            | ev::subscribe_flag::BATCH)
         == 0
 }
 
@@ -363,9 +334,12 @@ impl<F: FnMut(&mut bool, &mut Conv, Handlers<'_>)> Fire for F {
 
 /// Builds a record with `header`, runs the handlers on it and takes back `cancelled`; evaluates
 /// to the record.
+///
+/// The record is laid out field by field in zeroed memory: its padding stays zero, so a change
+/// of its bytes by the handlers counts as a change ([`note_out_write`], [`Inner::fire`]).
 macro_rules! record {
     ($handlers:expr, $cancelled:expr, $kind:expr, $($ty:ident)::+ { $($field:ident $(: $value:expr)?),* $(,)? }) => {{
-        let mut record = $($ty)::+ {
+        let init = $($ty)::+ {
             header: soulshale_abi::EventHeader {
                 #[allow(clippy::cast_possible_truncation, reason = "event records are small")]
                 size: size_of::<$($ty)::+>() as u32,
@@ -374,13 +348,37 @@ macro_rules! record {
             },
             $($field $(: $value)?),*
         };
-        ($handlers)(std::ptr::from_mut(&mut record).cast());
+        let mut slot = std::mem::MaybeUninit::<$($ty)::+>::zeroed();
+        let ptr = slot.as_mut_ptr();
+        // SAFETY: `ptr` points to the zeroed slot; every field is written before the bytes are
+        // read or the handlers run, so all of them (padding too) are initialised, and the
+        // record is plain data: its bitwise copy `before` is initialised as well. The byte
+        // views do not outlive the comparison.
+        let record = unsafe {
+            (&raw mut (*ptr).header).write(init.header);
+            $((&raw mut (*ptr).$field).write(init.$field);)*
+            let mut before = std::mem::MaybeUninit::<$($ty)::+>::uninit();
+            std::ptr::copy_nonoverlapping(ptr.cast_const(), before.as_mut_ptr(), 1);
+            ($handlers)(ptr.cast());
+            let size = size_of::<$($ty)::+>();
+            if std::slice::from_raw_parts(ptr.cast::<u8>(), size)
+                != std::slice::from_raw_parts(before.as_ptr().cast::<u8>(), size)
+            {
+                $crate::events::bus::note_out_write();
+            }
+            slot.assume_init()
+        };
         *$cancelled = record.header.cancelled != 0;
         record
     }};
 }
 
 pub(crate) use record;
+
+pub(super) enum Scope<'a> {
+    Local(Option<&'a mut dyn crate::api::World>),
+    Global(&'a mut dyn crate::GlobalWorlds),
+}
 
 impl Inner {
     /// Delivers an event to the subscribers of its slot (`kind` for logs and crash
@@ -390,47 +388,115 @@ impl Inner {
         &self,
         slot: Slot,
         kind: u32,
-        mut world: Option<&mut dyn crate::api::World>,
+        world: Option<&mut dyn crate::api::World>,
+        except: Option<u32>,
+        cancelled: bool,
+        event: &mut dyn Fire,
+    ) -> bool {
+        let Some(list) = self.events.list(slot) else {
+            return cancelled;
+        };
+        self.fire_list(&list, kind, Scope::Local(world), except, cancelled, event)
+    }
+
+    /// Delivers a batch record of `kind` ([`ev::subscribe_flag::BATCH`]) to the subscribers of
+    /// `slot` when all of them are of one plugin and take batches; whether it did (`false`:
+    /// nothing ran, the caller fires single events).
+    pub(crate) fn fire_batch(
+        &self,
+        slot: Slot,
+        kind: u32,
+        world: Option<&mut dyn crate::api::World>,
+        event: &mut dyn Fire,
+    ) -> bool {
+        let Some(list) = self.events.list(slot) else {
+            return false;
+        };
+        let Some(first) = list.first() else {
+            return false;
+        };
+        if !list
+            .iter()
+            .all(|s| s.plugin == first.plugin && s.flags & ev::subscribe_flag::BATCH != 0)
+        {
+            return false;
+        }
+        self.fire_list(&list, kind, Scope::Local(world), None, false, event);
+        true
+    }
+
+    /// [`Inner::fire`] to the subscribers in `list`.
+    pub(super) fn fire_list(
+        &self,
+        list: &Arc<[Subscriber]>,
+        kind: u32,
+        mut scope: Scope<'_>,
         except: Option<u32>,
         cancelled: bool,
         event: &mut dyn Fire,
     ) -> bool {
         let mut cancelled = cancelled;
-        let Some(list) = self.events.list(slot) else {
-            return cancelled;
-        };
         let Some(first) = list.first() else {
             return cancelled;
         };
-        let here = world.as_deref_mut().map(|w| w.handle());
+        let here = match &mut scope {
+            Scope::Local(world) => world.as_deref_mut().map(|w| w.handle()),
+            Scope::Global(_) => None,
+        };
         let mut conv = Conv::new(self, first.plugin, here);
         let mut handlers = |header: *mut abi::EventHeader| {
-            for subscriber in list.iter() {
-                if Some(subscriber.plugin) != except {
-                    self.call_handler(kind, subscriber, &mut world, header);
+            // A handler of a nested dispatch must not see or end the outer one's take.
+            let outer = TAKE.replace(Take::Closed);
+            let sole = sole_from(list, except);
+            for (i, subscriber) in list.iter().enumerate() {
+                if Some(subscriber.plugin) != except
+                    && self.call_handler(kind, subscriber, &mut scope, header, i >= sole)
+                {
+                    break;
                 }
             }
+            TAKE.set(outer);
         };
+        let before = cancelled;
+        let out_writes = OUT_WRITES.with(Cell::get);
         event.fire(&mut cancelled, &mut conv, &mut handlers);
+        if OUT_WRITES.with(Cell::get) != out_writes || cancelled != before {
+            self.event_changes.fetch_add(1, Ordering::Relaxed);
+        }
         cancelled
     }
 
+    /// Runs one handler; whether it took the rest of the dispatch (`events.take_stages`,
+    /// allowed when `last_plugin`: no other plugin's handler comes after it).
     fn call_handler(
         &self,
         kind: u32,
         subscriber: &Subscriber,
-        world: &mut Option<&mut dyn crate::api::World>,
+        scope: &mut Scope<'_>,
         header: *mut abi::EventHeader,
-    ) {
+        last_plugin: bool,
+    ) -> bool {
         let Some(plugin) = self.plugin(subscriber.plugin) else {
-            return;
+            return false;
         };
         // SAFETY: `header` points to the live record of this dispatch.
         let cancelled = unsafe { (*header).cancelled };
         if cancelled != 0 && subscriber.flags & ev::subscribe_flag::IGNORE_CANCELLED != 0 {
-            return;
+            return false;
         }
-        let mut ctx = CallCtx::new(crate::context::reborrow(world), &plugin);
+        let mut ctx = match scope {
+            Scope::Local(world) => CallCtx::new(crate::context::reborrow(world), &plugin),
+            Scope::Global(worlds) => {
+                let mut ctx = CallCtx::event(*worlds, &plugin);
+                ctx.allow_transfer = kind == ev::event::PLAYER_GAME_MODE_CHANGE;
+                ctx
+            }
+        };
+        TAKE.set(if last_plugin {
+            Take::Open(std::ptr::from_mut(&mut ctx).addr())
+        } else {
+            Take::Closed
+        });
         let nested = subscriber.flags & ev::subscribe_flag::NESTED != 0;
         // Events on no owner may run without a serialized plugin's lock when it asks for it.
         let ownerless = matches!(
@@ -445,13 +511,92 @@ impl Inner {
         plugin.call_event(kind, nested, locked, || {
             // SAFETY: the plugin's handler and user data live as long as its library (the data
             // as long as this snapshot); the record and context are valid for the call.
-            unsafe { (subscriber.callback)(subscriber.user.ptr.0, ctx.as_raw(), header) }
+            unsafe { (subscriber.callback)(subscriber.user.ptr(), ctx.as_raw(), header) }
         });
         if subscriber.priority >= abi::priority::MONITOR {
             // Monitors observe the outcome; they cannot change it.
             // SAFETY: as above.
             unsafe { (*header).cancelled = cancelled };
         }
+        TAKE.replace(Take::Closed) == Take::Taken
+    }
+}
+
+/// Whether the handler running on this thread may take the rest of its dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Take {
+    /// No handler runs, or another plugin's handler comes after it.
+    Closed,
+    /// The handler with the context at this address may take the rest.
+    Open(usize),
+    /// It did: the dispatch ends after it.
+    Taken,
+}
+
+/// The first index of `list` from which every handler still to run (`except`'s run not) is of
+/// one plugin.
+fn sole_from(list: &[Subscriber], except: Option<u32>) -> usize {
+    let mut last = None;
+    for (i, s) in list.iter().enumerate().rev() {
+        if Some(s.plugin) == except {
+            continue;
+        }
+        match last {
+            None => last = Some(s.plugin),
+            Some(p) if p != s.plugin => return i + 1,
+            Some(_) => {}
+        }
+    }
+    0
+}
+
+/// `events.take_stages`: ends the dispatch after the running handler with context `ctx` when
+/// no other plugin's handler comes after it; whether it did.
+pub(crate) fn take_stages(ctx: abi::Ctx) -> bool {
+    TAKE.with(|take| {
+        let open = take.get() == Take::Open(ctx.addr());
+        if open {
+            take.set(Take::Taken);
+        }
+        open
+    })
+}
+
+thread_local! {
+    /// The running handler's right to take the rest of its dispatch ([`take_stages`]).
+    static TAKE: Cell<Take> = const { Cell::new(Take::Closed) };
+    /// Changes of handlers to event records and writes into out records that change the
+    /// simulation (items, command text) on this thread, to find events whose handlers changed
+    /// something.
+    static OUT_WRITES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Notes a handler's change of an event record or write into an out record that changes the
+/// simulation.
+pub(crate) fn note_out_write() {
+    OUT_WRITES.with(|w| w.set(w.get().wrapping_add(1)));
+}
+
+impl crate::PluginHost {
+    /// A count that grows with every plugin call that may have changed a world or a player
+    /// (`[write]` functions and the `[global]` and `[host]` functions of
+    /// [`crate::api::effects::CHANGES`]), every run of a plugin's generator or populator, every event whose handlers changed whether it is cancelled, a
+    /// field of its record or an out record that changes the simulation (packet listeners
+    /// need none: sessions record serverbound packets as the server got them, after them);
+    /// it may also shrink (a reloaded plugin starts again from 0). For session recordings.
+    pub fn interventions(&self) -> u64 {
+        let plugins = self
+            .inner
+            .plugins
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        plugins
+            .iter()
+            .map(|p| p.writes.load(Ordering::Relaxed))
+            .fold(
+                self.inner.event_changes.load(Ordering::Relaxed),
+                u64::wrapping_add,
+            )
     }
 }
 

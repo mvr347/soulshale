@@ -128,16 +128,16 @@ pub enum ArgumentType {
     TemplateRotation,
     /// `minecraft:heightmap`.
     Heightmap,
-    /// `minecraft:loot_table`.
-    LootTable,
+    /// `minecraft:loot_table`; `context` is the loot context key set sent to the client.
+    LootTable { context: &'static str },
     /// `minecraft:loot_predicate`.
     LootPredicate,
     /// `minecraft:loot_modifier`.
     LootModifier,
-    /// `minecraft:context_float_provider`.
-    ContextFloatProvider,
-    /// `minecraft:context_int_provider`.
-    ContextIntProvider,
+    /// `minecraft:context_float_provider` with its loot context key set.
+    ContextFloatProvider { context: &'static str },
+    /// `minecraft:context_int_provider` with its loot context key set.
+    ContextIntProvider { context: &'static str },
     /// `minecraft:slot_source`.
     SlotSource,
     /// `minecraft:dialog`.
@@ -231,6 +231,30 @@ fn too_low(
 ) -> CommandError {
     r.set_cursor(start);
     CommandError::new(key, vec![min, found]).at(r)
+}
+
+/// A number read by `read` and checked against `min` and `max`; `keys` are the errors for a
+/// number below and above them, reported at the number's start.
+fn bounded<'a, T: PartialOrd + Copy + Into<Arg>>(
+    r: &mut StringReader<'a>,
+    read: impl FnOnce(&mut StringReader<'a>) -> Result<T, CommandError>,
+    min: Option<T>,
+    max: Option<T>,
+    [low, big]: [&'static str; 2],
+) -> Result<T, CommandError> {
+    let start = r.cursor();
+    let v = read(r)?;
+    if let Some(m) = min
+        && v < m
+    {
+        return Err(too_low(r, start, low, m.into(), v.into()));
+    }
+    if let Some(m) = max
+        && v > m
+    {
+        return Err(too_low(r, start, big, m.into(), v.into()));
+    }
+    Ok(v)
 }
 
 fn parse_entity(
@@ -356,78 +380,34 @@ impl ArgumentType {
         let limits = ctx.limits;
         Ok(match self {
             Self::Bool => ArgValue::Bool(r.read_boolean()?),
-            Self::Float { min, max } => {
-                let start = r.cursor();
-                let v = r.read_float()?;
-                if let Some(m) = *min
-                    && v < m
-                {
-                    return Err(too_low(r, start, "argument.float.low", m.into(), v.into()));
-                }
-                if let Some(m) = *max
-                    && v > m
-                {
-                    return Err(too_low(r, start, "argument.float.big", m.into(), v.into()));
-                }
-                ArgValue::Float(v)
-            }
-            Self::Double { min, max } => {
-                let start = r.cursor();
-                let v = r.read_double()?;
-                if let Some(m) = *min
-                    && v < m
-                {
-                    return Err(too_low(r, start, "argument.double.low", m.into(), v.into()));
-                }
-                if let Some(m) = *max
-                    && v > m
-                {
-                    return Err(too_low(r, start, "argument.double.big", m.into(), v.into()));
-                }
-                ArgValue::Double(v)
-            }
-            Self::Integer { min, max } => {
-                let start = r.cursor();
-                let v = r.read_int()?;
-                if let Some(m) = *min
-                    && v < m
-                {
-                    return Err(too_low(
-                        r,
-                        start,
-                        "argument.integer.low",
-                        m.into(),
-                        v.into(),
-                    ));
-                }
-                if let Some(m) = *max
-                    && v > m
-                {
-                    return Err(too_low(
-                        r,
-                        start,
-                        "argument.integer.big",
-                        m.into(),
-                        v.into(),
-                    ));
-                }
-                ArgValue::Int(v)
-            }
-            Self::Long { min, max } => {
-                let start = r.cursor();
-                let v = r.read_long()?;
-                if let Some(m) = *min
-                    && v < m
-                {
-                    return Err(too_low(r, start, "argument.long.low", m.into(), v.into()));
-                }
-                if let Some(m) = *max
-                    && v > m
-                {
-                    return Err(too_low(r, start, "argument.long.big", m.into(), v.into()));
-                }
-                ArgValue::Long(v)
-            }
+            Self::Float { min, max } => ArgValue::Float(bounded(
+                r,
+                StringReader::read_float,
+                *min,
+                *max,
+                ["argument.float.low", "argument.float.big"],
+            )?),
+            Self::Double { min, max } => ArgValue::Double(bounded(
+                r,
+                StringReader::read_double,
+                *min,
+                *max,
+                ["argument.double.low", "argument.double.big"],
+            )?),
+            Self::Integer { min, max } => ArgValue::Int(bounded(
+                r,
+                StringReader::read_int,
+                *min,
+                *max,
+                ["argument.integer.low", "argument.integer.big"],
+            )?),
+            Self::Long { min, max } => ArgValue::Long(bounded(
+                r,
+                StringReader::read_long,
+                *min,
+                *max,
+                ["argument.long.low", "argument.long.big"],
+            )?),
             Self::String(StringKind::SingleWord) => {
                 ArgValue::String(r.read_unquoted_string().to_owned())
             }
@@ -510,13 +490,12 @@ impl ArgumentType {
             Self::EntityAnchor => {
                 let start = r.cursor();
                 let name = r.read_unquoted_string();
-                match Anchor::by_name(name) {
-                    Some(a) => ArgValue::Anchor(a),
-                    None => {
-                        let e = CommandError::new("argument.anchor.invalid", vec![Arg::from(name)]);
-                        r.set_cursor(start);
-                        return Err(e.at(r));
-                    }
+                if let Some(a) = Anchor::by_name(name) {
+                    ArgValue::Anchor(a)
+                } else {
+                    let e = CommandError::new("argument.anchor.invalid", vec![Arg::from(name)]);
+                    r.set_cursor(start);
+                    return Err(e.at(r));
                 }
             }
             Self::IntRange => ArgValue::IntRange(bounds::read_int_range(r)?),
@@ -630,36 +609,36 @@ impl ArgumentType {
     pub fn wire(&self) -> Parser {
         let p = |name: &'static str, props: ParserProps| Parser { name, props };
         match self {
-            Self::Bool => Parser::plain("brigadier:bool"),
+            Self::Bool => Parser::plain("minecraft:bool"),
             Self::Float { min, max } => p(
-                "brigadier:float",
+                "minecraft:float",
                 ParserProps::Float {
                     min: *min,
                     max: *max,
                 },
             ),
             Self::Double { min, max } => p(
-                "brigadier:double",
+                "minecraft:double",
                 ParserProps::Double {
                     min: *min,
                     max: *max,
                 },
             ),
             Self::Integer { min, max } => p(
-                "brigadier:integer",
+                "minecraft:integer",
                 ParserProps::Integer {
                     min: *min,
                     max: *max,
                 },
             ),
             Self::Long { min, max } => p(
-                "brigadier:long",
+                "minecraft:long",
                 ParserProps::Long {
                     min: *min,
                     max: *max,
                 },
             ),
-            Self::String(kind) => p("brigadier:string", ParserProps::String(*kind)),
+            Self::String(kind) => Parser::string(*kind),
             Self::Entity {
                 single,
                 players_only,
@@ -673,8 +652,8 @@ impl ArgumentType {
             Self::GameProfile => Parser::plain("minecraft:game_profile"),
             Self::BlockPos => Parser::plain("minecraft:block_pos"),
             Self::ColumnPos => Parser::plain("minecraft:column_pos"),
-            Self::Vec3 { .. } => Parser::plain("minecraft:vec3"),
-            Self::Vec2 { .. } => Parser::plain("minecraft:vec2"),
+            Self::Vec3 { center } => p("minecraft:vec3", ParserProps::Vec { center: *center }),
+            Self::Vec2 { center } => p("minecraft:vec2", ParserProps::Vec { center: *center }),
             Self::Rotation => Parser::plain("minecraft:rotation"),
             Self::Message => Parser::plain("minecraft:message"),
             Self::NbtCompound => Parser::plain("minecraft:nbt_compound_tag"),
@@ -684,7 +663,10 @@ impl ArgumentType {
             Self::Time { min } => p("minecraft:time", ParserProps::Time { min: *min }),
             Self::Uuid => Parser::plain("minecraft:uuid"),
             Self::Identifier => Parser::plain("minecraft:resource_location"),
-            Self::Resource { registry } => p("minecraft:resource", registry_props(registry)),
+            // 26.4 dropped the key-only variants; the client checks the same registry.
+            Self::Resource { registry } | Self::ResourceKey { registry } => {
+                p("minecraft:resource", registry_props(registry))
+            }
             Self::EntityAnchor => Parser::plain("minecraft:entity_anchor"),
             Self::IntRange => Parser::plain("minecraft:int_range"),
             Self::FloatRange => Parser::plain("minecraft:float_range"),
@@ -714,25 +696,36 @@ impl ArgumentType {
             Self::ItemSlots => Parser::plain("minecraft:item_slots"),
             Self::Function => Parser::plain("minecraft:function"),
             Self::Dimension => Parser::plain("minecraft:dimension"),
-            Self::ResourceOrTag { registry } => {
+            Self::ResourceOrTag { registry } | Self::ResourceOrTagKey { registry } => {
                 p("minecraft:resource_or_tag", registry_props(registry))
             }
-            Self::ResourceOrTagKey { registry } => {
-                p("minecraft:resource_or_tag_key", registry_props(registry))
-            }
-            Self::ResourceKey { registry } => p("minecraft:resource_key", registry_props(registry)),
             Self::ResourceSelector { registry } => {
                 p("minecraft:resource_selector", registry_props(registry))
             }
             Self::TemplateMirror => Parser::plain("minecraft:template_mirror"),
             Self::TemplateRotation => Parser::plain("minecraft:template_rotation"),
             Self::Heightmap => Parser::plain("minecraft:heightmap"),
-            Self::LootTable => Parser::plain("minecraft:loot_table"),
-            Self::LootPredicate => Parser::plain("minecraft:loot_predicate"),
-            Self::LootModifier => Parser::plain("minecraft:loot_modifier"),
-            Self::ContextFloatProvider => Parser::plain("minecraft:context_float_provider"),
-            Self::ContextIntProvider => Parser::plain("minecraft:context_int_provider"),
-            Self::SlotSource => Parser::plain("minecraft:slot_source"),
+            Self::LootTable { context } => p("minecraft:loot_table", ParserProps::Context(context)),
+            Self::LootPredicate => p(
+                "minecraft:loot_predicate",
+                ParserProps::Context("minecraft:command_predicate"),
+            ),
+            Self::LootModifier => p(
+                "minecraft:loot_modifier",
+                ParserProps::Context("minecraft:command_modifier"),
+            ),
+            Self::ContextFloatProvider { context } => p(
+                "minecraft:context_float_provider",
+                ParserProps::Context(context),
+            ),
+            Self::ContextIntProvider { context } => p(
+                "minecraft:context_int_provider",
+                ParserProps::Context(context),
+            ),
+            Self::SlotSource => p(
+                "minecraft:slot_source",
+                ParserProps::Context("minecraft:command_slot_source"),
+            ),
             Self::Dialog => Parser::plain("minecraft:dialog"),
             Self::Feature => Parser::plain("minecraft:feature"),
             Self::SwingAnimation => Parser::plain("minecraft:swing_animation"),

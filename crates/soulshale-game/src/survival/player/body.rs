@@ -6,7 +6,7 @@ use super::*;
 /// `hurtArmor` → `doHurtEquipment`: each armour piece takes `hurtAndBreak(max(1, damage / 4))`
 /// (Unbreaking through the `item_damage` effects, the break event of its slot).
 pub(super) fn hurt_armor(
-    entity: &EntityMut<'_>,
+    entity: &mut EntityMut<'_>,
     player: &mut PlayerData,
     env: &mut Env<'_>,
     source: &DamageSource,
@@ -17,13 +17,9 @@ pub(super) fn hurt_armor(
         return;
     }
     let amount = (damage / 4.0).max(1.0) as i32;
-    let owner = crate::gameplay_events::wants_item(env.hooks).then(|| {
-        crate::gameplay_events::ItemOwner::player(env.hooks, env.hook_world, entity.as_ref().uuid())
-    });
+    let listen = env.hooks.wants(crate::hooks::EventKind::ItemDamage);
     for index in slots {
-        let Some(stack) = player.inventory.get_mut(index) else {
-            continue;
-        };
+        let stack = player.inventory.get(index);
         // `doHurtEquipment`: only `equippable` items with `damage_on_hurt` (not elytra) that
         // `canBeHurtBy` the source (`damage_resistant`, e.g. netherite against fire).
         if stack.is_empty()
@@ -33,17 +29,15 @@ pub(super) fn hurt_armor(
         {
             continue;
         }
-        let n = crate::durability::change_by(stack, amount, false, env.random, owner);
+        let n = if listen {
+            let stack = stack.clone();
+            item_damage(entity, player, env, &stack, amount, false)
+        } else {
+            crate::durability::change(env.data, stack, amount, false, env.random)
+        };
         if n != 0 {
-            let d = crate::item::damage(stack) + n;
-            let broke = crate::gameplay_events::apply_damage(owner, stack, |s| {
-                crate::advancements::view::apply_damage(
-                    Some(&mut player.advancements),
-                    Some(&mut player.stats),
-                    s,
-                    d,
-                )
-            });
+            let d = crate::item::damage(player.inventory.get(index)) + n;
+            let broke = apply_item_damage(entity, player, env, index, d);
             let slot = match index {
                 36 => EquipmentSlot::Feet,
                 37 => EquipmentSlot::Legs,
@@ -69,9 +63,7 @@ pub(super) fn exhaustion_events(
     player: &mut PlayerData,
     env: &mut Env<'_>,
 ) {
-    let listen = env
-        .hooks
-        .wants(soulshale_abi::events::event::ENTITY_EXHAUSTION);
+    let listen = env.hooks.wants(crate::hooks::EventKind::EntityExhaustion);
     let pending = player.survival.food.take_pending(listen);
     let uuid = entity.as_ref().uuid();
     for (reason, amount) in pending {
@@ -84,7 +76,11 @@ pub(super) fn exhaustion_events(
 }
 
 /// `updateSwimming`: sprinting under water swims.
-pub(super) fn update_swimming(entity: &mut EntityMut<'_>, player: &PlayerData, env: &Env<'_>) {
+pub(super) fn update_swimming(
+    entity: &mut EntityMut<'_>,
+    player: &mut PlayerData,
+    env: &mut Env<'_>,
+) {
     let flags = entity.as_ref().flags();
     let fluids = player.survival.fluids;
     let sprinting = flags.contains(EntityFlags::SPRINTING);
@@ -94,17 +90,17 @@ pub(super) fn update_swimming(entity: &mut EntityMut<'_>, player: &PlayerData, e
         sprinting && fluids.eye_in_water && fluids.in_water()
     };
     let swimming = swimming && player.game_mode != GameMode::Spectator;
-    // Bukkit's `EntityToggleSwimEvent`: cancelled, the player keeps swimming or not.
-    if swimming != flags.contains(EntityFlags::SWIMMING)
-        && crate::gameplay_events::toggle(
-            env.hooks,
-            env.hook_world,
-            entity.as_ref().uuid(),
-            "minecraft:player",
-            crate::gameplay_events::toggle_kind::SWIM,
-            swimming,
-        )
-    {
+    if swimming == flags.contains(EntityFlags::SWIMMING) {
+        return;
+    }
+    // Bukkit's `EntityToggleSwimEvent` (the world lent with it, [`event_world`]): cancelled,
+    // the player keeps swimming or not.
+    let uuid = entity.as_ref().uuid();
+    let kind = crate::hooks::EventKind::EntityToggle;
+    if event_world_if(env, entity, player, kind, true, |hooks, world| {
+        let swim = crate::gameplay_events::toggle_kind::SWIM;
+        crate::gameplay_events::toggle(hooks, world, uuid, "minecraft:player", swim, swimming)
+    }) {
         entity.set_flags(EntityFlags::SWIMMING, swimming);
     }
 }

@@ -13,7 +13,7 @@ A later start reads the written `soulshale.toml` as usual; delete it to run the 
 | Source | Taken over |
 |---|---|
 | `server.properties` | Read as on any server (Vanilla's keys). Soulshale writes it back with all its keys; the original is kept in `soulshale-migration/server.properties`. |
-| The server's kind | `profile = "paper"` with Paper's `config/` files, else `profile = "spigot"`. |
+| The server's kind | `profile = "balanced"` with Paper's `config/` files, else `profile = "spigot"`. |
 | `bukkit.yml` | `spawn-limits.*` (mob caps), `ticks-per.*-spawns` (spawn intervals), `ticks-per.autosave`, `worlds.<world>.generator` (as `bukkit:<Plugin>[:<id>]`). |
 | `spigot.yml` `world-settings.default` and `world-settings.<world>` | View and simulation distance, `merge-radius`, `item-despawn-rate`, `arrow-despawn-rate`, `entity-activation-range` (ranges, villager immunities, `wake-up-inactive`), `entity-tracking-range` (players, animals, monsters, misc), `ticks-per.hopper-*`, `max-tnt-per-tick`, `max-entity-collisions`. |
 | `spigot.yml` `settings.bungeecord` | `proxy.bungeecord` (BungeeCord forwarding), with the `allowed-tokens` of `plugins/BungeeGuard/config.yml` as `proxy.bungeeguard-tokens` (Soulshale checks them itself). |
@@ -51,8 +51,12 @@ an option Soulshale does not have).
   `bukkit.yml`. A world of Paper 26 is opened in place, in `<level>/dimensions/minecraft/<name>/`,
   with its spawn from Paper's `data/paper/level_overrides.dat`.
 
+- **Worlds older than 1.20** (Spigot and Paper 1.12 to 1.19) are upgraded at the first start
+  (`storage.upgrade-old-worlds`, on by default); the original is kept as a backup. See
+  [worlds of older Minecraft versions](worlds.md#worlds-of-older-minecraft-versions).
+
 ## Plugins
 
-Paper and Spigot plugins in `plugins/` run on the Bukkit layer as on any Soulshale server
-(`plugins.bukkit.auto-setup` installs it on the first start, see [plugins](plugins.md)). The log
+Paper and Spigot plugins in `plugins/` run on the Open Bukkit Layer as on any Soulshale server
+(`plugins.openbukkit.auto-setup` installs it on the first start, see [plugins](plugins.md)). The log
 of the first start lists the plugin jars it found.

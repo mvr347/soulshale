@@ -561,7 +561,7 @@ impl Parser<'_> {
             };
             let min = 1i128
                 .checked_shl(bits.saturating_sub(1))
-                .map(|x| x.saturating_neg())
+                .map(i128::saturating_neg)
                 .ok_or_else(bad)?;
             let max = min
                 .checked_neg()
@@ -635,28 +635,26 @@ fn parse_uuid(s: &str) -> Option<u128> {
     Some(value)
 }
 
-/// Vanilla's UUID layout as four ints, most significant first.
-pub fn uuid_to_ints(u: u128) -> [i32; 4] {
-    let b = u.to_be_bytes();
-    let int = |i: usize| -> i32 {
-        let s = b
-            .get(i..i.saturating_add(4))
-            .and_then(|s| <[u8; 4]>::try_from(s).ok())
-            .unwrap_or_default();
-        i32::from_be_bytes(s)
-    };
-    [int(0), int(4), int(8), int(12)]
-}
+pub use crate::uuid::to_ints as uuid_to_ints;
 
 /// Formats a value as compact SNBT like Vanilla's `Tag.toString()`. Floating values use Rust's
 /// shortest round-trip form, which can differ from Java's in exponent notation.
 pub fn to_string(tag: &Tag) -> String {
     let mut out = String::new();
-    write_tag(tag, &mut out);
+    write_tag(tag, &mut out, false);
     out
 }
 
-fn write_tag(tag: &Tag, out: &mut String) {
+/// [`to_string`] with the keys of every compound sorted by `String.compareTo`, like Vanilla's
+/// `StringTagVisitor` behind `Tag.toString()`: what command errors, macro arguments and codec
+/// messages show of a tag.
+pub fn to_sorted_string(tag: &Tag) -> String {
+    let mut out = String::new();
+    write_tag(tag, &mut out, true);
+    out
+}
+
+fn write_tag(tag: &Tag, out: &mut String, sorted: bool) {
     // `write!` into a String cannot fail.
     let _ = match tag {
         Tag::Byte(v) => write!(out, "{v}b"),
@@ -669,33 +667,38 @@ fn write_tag(tag: &Tag, out: &mut String) {
             quote(s, out);
             Ok(())
         }
-        Tag::ByteArray(v) => write_array(out, "B", v.iter().map(|x| format!("{x}B"))),
-        Tag::IntArray(v) => write_array(out, "I", v.iter().map(i32::to_string)),
-        Tag::LongArray(v) => write_array(out, "L", v.iter().map(|x| format!("{x}L"))),
+        Tag::ByteArray(v) => {
+            write_array(out, "B", v.iter().map(|x| format!("{x}B")));
+            Ok(())
+        }
+        Tag::IntArray(v) => {
+            write_array(out, "I", v.iter().map(i32::to_string));
+            Ok(())
+        }
+        Tag::LongArray(v) => {
+            write_array(out, "L", v.iter().map(|x| format!("{x}L")));
+            Ok(())
+        }
         Tag::List(l) => {
             out.push('[');
             for (i, item) in l.0.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                write_tag(item, out);
+                write_tag(item, out, sorted);
             }
             out.push(']');
             Ok(())
         }
         Tag::Compound(c) => {
             out.push('{');
-            for (i, (k, v)) in c.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                if is_simple_key(k) {
-                    out.push_str(k);
-                } else {
-                    quote(k, out);
-                }
-                out.push(':');
-                write_tag(v, out);
+            if sorted {
+                let mut entries: Vec<(&str, &Tag)> = c.iter().collect();
+                // `String.compareTo` compares UTF-16 code units.
+                entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+                write_entries(entries.into_iter(), out, sorted);
+            } else {
+                write_entries(c.iter(), out, sorted);
             }
             out.push('}');
             Ok(())
@@ -703,11 +706,26 @@ fn write_tag(tag: &Tag, out: &mut String) {
     };
 }
 
-fn write_array(
+fn write_entries<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a Tag)>,
     out: &mut String,
-    prefix: &str,
-    items: impl Iterator<Item = String>,
-) -> std::fmt::Result {
+    sorted: bool,
+) {
+    for (i, (k, v)) in entries.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if is_simple_key(k) {
+            out.push_str(k);
+        } else {
+            quote(k, out);
+        }
+        out.push(':');
+        write_tag(v, out, sorted);
+    }
+}
+
+fn write_array(out: &mut String, prefix: &str, items: impl Iterator<Item = String>) {
     out.push('[');
     out.push_str(prefix);
     out.push(';');
@@ -718,7 +736,6 @@ fn write_array(
         out.push_str(&item);
     }
     out.push(']');
-    Ok(())
 }
 
 fn is_simple_key(k: &str) -> bool {

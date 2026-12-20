@@ -32,6 +32,7 @@ impl Server {
         self.global_pre_phase();
         // Scheduled tasks run while paused too (a nightly backup of an empty server).
         crate::operator::schedule::tick(self);
+        self.tick_updates();
         if joins {
             // A restart scheduled while paused (an update of an empty server) still happens;
             // the empty ticks go on counting while the game time stands.
@@ -44,8 +45,9 @@ impl Server {
 
     /// Ends a tick that ran no world.
     pub(super) fn leave_held_tick(&mut self, started: u64) {
-        let clock = self.global.clock;
-        if self.global.diagnostics.profiler.is_active() {
+        let clock = self.global.ticking.clock;
+        self.step_save_rounds();
+        if self.global.diagnostics.stats.profiler.is_active() {
             // A profile ends while paused too; the held ticks run no world.
             let spent = Duration::from_nanos(clock.now().saturating_sub(started));
             self.profile_tick(crate::profiler::ServerLaps {
@@ -60,12 +62,30 @@ impl Server {
         self.watch.progress.store(clock.now(), Ordering::Relaxed);
     }
 
+    /// Worlds that do not tick still take their running save rounds (the save when the pause
+    /// begins, autosave, `save-all`) from the time left in the tick, so what waits for a
+    /// round (backups, exports, copies) goes on and the server thread never waits for the disk.
+    fn step_save_rounds(&mut self) {
+        let clock = self.global.ticking.clock;
+        let left = Duration::from_nanos(self.next_tick.saturating_sub(clock.now()));
+        for id in self.loaded_worlds() {
+            self.run_in_world(
+                id,
+                Box::new(move |w: &mut ServerWorld| w.step_save_round(left)),
+            );
+        }
+    }
+
     /// Counts the ticks the server is empty, towards `pause-when-empty-seconds`. Plugins'
     /// chunk work (pregeneration) counts as activity; without plugins it never is.
     pub(super) fn count_empty_tick(&mut self) {
-        let plugin_work = self.global.plugin_chunk_work.swap(false, Ordering::Relaxed);
-        if self.global.players.count() == 0
-            && !self.global.tick_rate().is_sprinting()
+        let plugin_work = self
+            .global
+            .plugin
+            .plugin_chunk_work
+            .swap(false, Ordering::Relaxed);
+        if self.global.roster.players.count() == 0
+            && !self.global.ticking.tick_rate().is_sprinting()
             && !plugin_work
         {
             self.empty_ticks += 1;
@@ -111,8 +131,8 @@ impl Server {
         log::debug!("Server empty: releasing memory");
         // Before the release, so what it frees is not filled up to huge pages again.
         self.budget.huge_pages().set_idle(true);
-        self.global.templates.trim();
-        self.global.systems.release_advancements();
+        self.global.world.templates.trim();
+        self.global.systems.game.release_advancements();
         self.compute.release_memory();
         let keep_generators = self.budget.keeps_rebuildable();
         for id in self.loaded_worlds() {
@@ -167,38 +187,45 @@ impl Sleep {
         if cfg!(unix) && !self.supported {
             return;
         }
+        // WebAssembly (the browser's server) never sleeps: its page stops it instead.
+        if cfg!(target_family = "wasm") {
+            return;
+        }
         let Some(seconds) = config.server.sleep.after.get() else {
             log::info!("Sleep mode: off (performance.sleep.after is disabled)");
             return;
         };
-        let p = &config.properties;
-        let plugins = global.plugins.plugins();
-        let blocker = if !cfg!(unix) {
-            Some("(it needs Linux or another Unix system)".to_owned())
-        } else if p.pause_when_empty_seconds <= 0 {
-            // An unpaused empty server ticks on (Vanilla): sleeping would stop its game time.
-            Some(
-                "because pause-when-empty-seconds is 0 (the empty server keeps ticking)".to_owned(),
-            )
-        } else if p.enable_rcon || p.enable_query {
-            Some("while RCON or Query is on".to_owned())
-        } else if config.server.bedrock.enabled {
-            Some("while the Bedrock frontend is on".to_owned())
-        } else if !plugins.is_empty() && !config.server.sleep.with_plugins {
-            Some(format!(
-                "while plugins are loaded ({}); performance.sleep.with-plugins lets it sleep \
-                 with them",
-                plugins.join(", ")
-            ))
-        } else {
-            None
-        };
-        if let Some(why) = blocker {
+        let plugins = global.plugin.plugins.plugins_keeping_awake();
+        if let Some(why) = blocker(config, &plugins) {
             log::info!("Sleep mode: off {why}");
         } else {
             log::info!("Sleep mode: after {} without players", duration(seconds));
             self.after = Some(u64::from(seconds) * 20);
         }
+    }
+}
+
+/// Why the server never sleeps, for the startup log; `None` when it may. `plugins` are the
+/// loaded plugins that keep it awake ([`soulshale_plugin_host::PluginHost::plugins_keeping_awake`]).
+fn blocker(config: &soulshale_config::Config, plugins: &[String]) -> Option<String> {
+    let p = &config.properties;
+    if !cfg!(unix) {
+        Some("(it needs Linux or another Unix system)".to_owned())
+    } else if p.pause_when_empty_seconds <= 0 {
+        // An unpaused empty server ticks on (Vanilla): sleeping would stop its game time.
+        Some("because pause-when-empty-seconds is 0 (the empty server keeps ticking)".to_owned())
+    } else if p.enable_rcon || p.enable_query {
+        Some("while RCON or Query is on".to_owned())
+    } else if config.server.bedrock.enabled {
+        Some("while the Bedrock frontend is on".to_owned())
+    } else if !plugins.is_empty() && !config.server.sleep.with_plugins {
+        Some(format!(
+            "while plugins are loaded ({}); performance.sleep.with-plugins lets it sleep \
+             with them",
+            plugins.join(", ")
+        ))
+    } else {
+        None
     }
 }
 
@@ -226,8 +253,12 @@ impl Server {
             return;
         }
         // Asleep there is no connection to the relay: the tunnel (#673) keeps the server awake.
-        // A scheduled restart would be lost in the sleep: it runs first.
-        if self.tunnel().is_some() || self.global.operator.restart.plan().is_some() {
+        // A scheduled restart would be lost in the sleep: it runs first. A plugin's running
+        // job (`lifecycle.keep_awake`) holds the sleep back like a backup.
+        if self.tunnel().is_some()
+            || self.frame.operator.restart.plan().is_some()
+            || self.global.plugin.plugins.holds_awake()
+        {
             return;
         }
         if self
@@ -235,7 +266,7 @@ impl Server {
             .as_ref()
             .is_some_and(|backup| !backup.is_finished())
             || self
-                .global
+                .frame
                 .operator
                 .pregen
                 .list()
@@ -256,10 +287,10 @@ impl Server {
         let schedule = std::sync::Arc::clone(&self.config.schedule);
         if !schedule.tasks.is_empty() {
             handover.wake_at = self
-                .global
+                .frame
                 .operator
                 .schedule
-                .wake_at(&schedule, self.global.operator.dir());
+                .wake_at(&schedule, self.frame.operator.dir());
         }
         log::info!(
             "Server empty for {} seconds, going to sleep until a player joins{}",
@@ -274,6 +305,10 @@ impl Server {
         self.running = false;
     }
 }
+
+#[cfg(test)]
+#[path = "sleep_tests.rs"]
+mod sleep_tests;
 
 #[cfg(test)]
 #[path = "pause_tests.rs"]

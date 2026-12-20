@@ -1,4 +1,4 @@
-abi 1.9
+abi 1.12
 const set_mode::UPDATE: u32 = 0
 const set_mode::NO_PHYSICS: u32 = 1
 const set_mode::SKIP_BLOCK_ENTITY_DROPS: u32 = 256
@@ -13,6 +13,11 @@ const block_prop::BREWING_RECIPE_TIME: u32 = 7
 const block_prop::SCULK_LISTENER_RANGE: u32 = 8
 const block_prop::CREAKING_HEART_CREAKING: u32 = 9
 const block_prop::ENDER_CHEST_BLOCKED: u32 = 10
+const block_prop::CLEAR_CUSTOM_NAME: u32 = 11
+const block_prop::CLEAR_PROFILE: u32 = 12
+const block_prop::CLEAR_NOTE_BLOCK_SOUND: u32 = 13
+const block_prop::CLEAR_EXIT_PORTAL: u32 = 14
+const block_prop::CLEAR_FLOWER: u32 = 15
 const block_action::JUKEBOX_START: u32 = 1
 const block_action::JUKEBOX_EJECT: u32 = 2
 const block_action::POT_WOBBLE: u32 = 3
@@ -20,6 +25,7 @@ const block_action::CATALYST_BLOOM: u32 = 4
 const block_action::SHRIEKER_SHRIEK: u32 = 5
 const block_action::CREAKING_HEART_SPAWN: u32 = 6
 const block_action::CREAKING_HEART_SPREAD: u32 = 7
+const block_action::BREAK_AS_PLAYER: u32 = 8
 const destroy_flag::DROP_ITEMS: u32 = 1
 const destroy_flag::DROP_XP: u32 = 2
 const destroy_flag::EFFECTS: u32 = 4
@@ -34,6 +40,10 @@ const tick_kind::FLUID: u32 = 2
 const support_type::FULL: u32 = 0
 const support_type::CENTER: u32 = 1
 const support_type::RIGID: u32 = 2
+const heightmap::WORLD_SURFACE: u32 = 0
+const heightmap::OCEAN_FLOOR: u32 = 1
+const heightmap::MOTION_BLOCKING: u32 = 2
+const heightmap::MOTION_BLOCKING_NO_LEAVES: u32 = 3
 struct Light size=8 align=4
   sky: u32 @0
   block: u32 @4
@@ -44,6 +54,14 @@ struct BlockActionSpec size=64 align=8
   target: Uuid @16
   at: BlockPos @32
   data: Str @48
+struct BlockUpdate size=56 align=8
+  size: u32 @0
+  state: BlockState @4
+  mode: u32 @8
+  force: Bool @12
+  identity: u32 @16
+  nbt: Bytes @24
+  remove: Items<Str> @40
 struct ReadKey size=16 align=8
   table: u64 @0
   epoch: u64 @8
@@ -52,7 +70,7 @@ struct BellState size=16 align=4
   shaking_ticks: i32 @4
   resonating: u32 @8
   resonating_ticks: i32 @12
-struct Blocks size=264 align=8
+struct Blocks size=328 align=8
   parse_state(plugin:PluginId,text:Str)->BlockState [global] @8
   state_text(plugin:PluginId,state:BlockState)->Str [global] @16
   state_type(plugin:PluginId,state:BlockState)->Key [global] @24
@@ -85,3 +103,11 @@ struct Blocks size=264 align=8
   set_prop(ctx:Ctx,world:WorldHandle,pos:BlockPos,prop:u32,value:In<Value>) [write(world,pos)] @240
   act(ctx:Ctx,world:WorldHandle,pos:BlockPos,spec:In<BlockActionSpec>)->Value [write(world,pos)] @248
   read_key(ctx:Ctx,world:WorldHandle)->ReadKey [read(world)] @256
+  heights(ctx:Ctx,world:WorldHandle,chunk_x:i32,chunk_z:i32,heightmap:u32,out:ItemsMut<i32>) [read(world)] @264
+  data(ctx:Ctx,world:WorldHandle,pos:BlockPos,key:Str)->Each<DataValue> [read(world,pos)] @272
+  set_data(ctx:Ctx,world:WorldHandle,pos:BlockPos,key:Str,value:In<DataValue>) [write(world,pos)] @280
+  remove_data(ctx:Ctx,world:WorldHandle,pos:BlockPos,key:Str) [write(world,pos)] @288
+  data_keys(ctx:Ctx,world:WorldHandle,pos:BlockPos)->Each<Str> [read(world,pos)] @296
+  entity_nbt_bytes(ctx:Ctx,world:WorldHandle,pos:BlockPos)->Bytes [read(world,pos)] @304
+  merge_entity_nbt_bytes(ctx:Ctx,world:WorldHandle,pos:BlockPos,nbt:Bytes) [write(world,pos)] @312
+  update_state(ctx:Ctx,world:WorldHandle,pos:BlockPos,spec:In<BlockUpdate>)->Bool [write(world,pos)] @320

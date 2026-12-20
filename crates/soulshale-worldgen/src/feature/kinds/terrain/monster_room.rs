@@ -1,17 +1,19 @@
 //! `MonsterRoomFeature`: the dungeon with a spawner and up to two loot chests.
 
 use serde_json::Value;
+use soulshale_base::jcast;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction};
+use soulshale_data::block::property::FACING;
 use soulshale_data::block::{BlockState, ids};
 use soulshale_nbt::{Compound, List, Tag};
 
-use super::{HORIZONTAL, direction_name, is, safe_set_block};
+use super::{HORIZONTAL, is, safe_set_block};
 use crate::Error;
-use crate::behaviour::{is_solid, is_solid_render};
 use crate::blocks::BlockSet;
 use crate::feature::region::{WorldGenRegion, block_entity_type, flags};
 use crate::feature::{FeatureContext, FeatureParser, FeatureType};
+use soulshale_block::{is_solid, is_solid_render};
 
 /// `MOBS`: the spawner's entity, picked uniformly (zombie twice).
 const MOBS: [&str; 4] = [
@@ -125,7 +127,7 @@ impl FeatureType for MonsterRoomFeature {
         if is(level.block(origin), ids::SPAWNER)
             && let Some(spawner) = level.block_entity_mut(origin)
         {
-            let mob = MOBS[random.next_int_bounded(MOBS.len() as i32) as usize];
+            let mob = MOBS[jcast::index(random.next_int_bounded(jcast::len(MOBS.len())))];
             set_spawner_entity_id(spawner, mob);
         }
         true
@@ -149,37 +151,30 @@ fn reorient(level: &WorldGenRegion<'_>, pos: BlockPos, state: BlockState) -> Blo
             solid_neighbour = Some(direction);
         }
     }
-    let facing = match solid_neighbour {
-        Some(direction) => direction.opposite(),
-        None => {
-            let solid = |d: Direction| is_solid_render(level.block(pos.relative(d)));
-            let mut lock = horizontal_facing(state).unwrap_or(Direction::North);
-            if solid(lock) {
-                lock = lock.opposite();
-            }
-            if solid(lock) {
-                lock = clockwise(lock);
-            }
-            if solid(lock) {
-                lock = lock.opposite();
-            }
-            lock
+    let facing = if let Some(direction) = solid_neighbour {
+        direction.opposite()
+    } else {
+        let solid = |d: Direction| is_solid_render(level.block(pos.relative(d)));
+        let mut lock = horizontal_facing(state).unwrap_or(Direction::North);
+        if solid(lock) {
+            lock = lock.opposite();
         }
+        if solid(lock) {
+            lock = clockwise(lock);
+        }
+        if solid(lock) {
+            lock = lock.opposite();
+        }
+        lock
     };
-    state
-        .with("facing", direction_name(facing))
-        .unwrap_or(state)
+    state.set(FACING, facing)
 }
 
 /// The `facing` property of a horizontally facing state.
 fn horizontal_facing(state: BlockState) -> Option<Direction> {
-    Some(match state.value("facing")? {
-        "north" => Direction::North,
-        "south" => Direction::South,
-        "west" => Direction::West,
-        "east" => Direction::East,
-        _ => return None,
-    })
+    state
+        .get(FACING)
+        .filter(|d| !matches!(d, Direction::Up | Direction::Down))
 }
 
 /// `Direction.getClockWise()` for horizontal directions.

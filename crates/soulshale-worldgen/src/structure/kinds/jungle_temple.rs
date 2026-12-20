@@ -3,6 +3,11 @@
 use serde_json::Value;
 use soulshale_base::random::{DecorationRandom, RandomSource};
 use soulshale_base::{BlockPos, ChunkPos, Direction};
+use soulshale_data::block::property::{
+    ATTACHED, EAST, EAST_REDSTONE, FACE, FACING, NORTH, NORTH_REDSTONE, SOUTH, SOUTH_REDSTONE,
+    WEST, WEST_REDSTONE,
+};
+use soulshale_data::block::values::{AttachFace, RedstoneSide};
 use soulshale_data::block::{BlockState, ids};
 
 use soulshale_nbt::Compound;
@@ -73,71 +78,16 @@ impl JungleTemplePiece {
             placed_trap2: false,
         }
     }
-}
 
-/// `JungleTemplePiece.MossStoneSelector`.
-struct MossStoneSelector(BlockState);
-
-impl BlockSelector for MossStoneSelector {
-    fn next(&mut self, random: &mut DecorationRandom, _x: i32, _y: i32, _z: i32, _edge: bool) {
-        self.0 = if random.next_float() < 0.4 {
-            ids::COBBLESTONE.default_state()
-        } else {
-            ids::MOSSY_COBBLESTONE.default_state()
-        };
-    }
-
-    fn get_next(&self) -> BlockState {
-        self.0
-    }
-}
-
-/// `state.setValue(property, value)` for properties every caller's block has.
-fn set(state: BlockState, pairs: &[(&str, &str)]) -> BlockState {
-    pairs
-        .iter()
-        .fold(state, |s, (k, v)| s.with(k, v).unwrap_or(s))
-}
-
-impl StructurePiece for JungleTemplePiece {
-    fn base(&self) -> &PieceBase {
-        &self.scattered.base
-    }
-
-    fn base_mut(&mut self) -> &mut PieceBase {
-        &mut self.scattered.base
-    }
-
-    /// `addAdditionalSaveData`.
-    fn additional_save_data(&self) -> Option<Compound> {
-        Some(
-            self.scattered
-                .save_data()
-                .with("placedMainChest", self.placed_main_chest)
-                .with("placedHiddenChest", self.placed_hidden_chest)
-                .with("placedTrap1", self.placed_trap1)
-                .with("placedTrap2", self.placed_trap2),
-        )
-    }
-
-    fn post_process(
-        &mut self,
-        ctx: &mut PieceContext<'_, '_>,
-        chunk_bb: &mut BoundingBox,
-        _chunk_pos: ChunkPos,
-        _reference: BlockPos,
+    /// `postProcess`, part 1: the temple above ground and the stairs down to the cellar.
+    fn build_temple(
+        &self,
+        level: &mut crate::feature::WorldGenRegion<'_>,
+        bb: &BoundingBox,
+        random: &mut DecorationRandom,
+        stone: &mut MossStoneSelector,
     ) {
-        let level = &mut *ctx.level;
-        let random = &mut *ctx.random;
-        if !self
-            .scattered
-            .update_average_ground_height(level, chunk_bb, 0)
-        {
-            return;
-        }
-        let bb: &BoundingBox = chunk_bb;
         let (width, depth) = (self.scattered.width, self.scattered.depth);
-        let mut stone = MossStoneSelector(BlockState::AIR);
         let mut sel = |this: &Self,
                        level: &mut crate::feature::WorldGenRegion<'_>,
                        random: &mut DecorationRandom,
@@ -147,7 +97,7 @@ impl StructurePiece for JungleTemplePiece {
                        x1: i32,
                        y1: i32,
                        z1: i32| {
-            this.generate_box_with(level, bb, x0, y0, z0, x1, y1, z1, false, random, &mut stone);
+            this.generate_box_with(level, bb, x0, y0, z0, x1, y1, z1, false, random, stone);
         };
         sel(self, level, random, 0, -4, 0, width - 1, 0, depth - 1);
         sel(self, level, random, 2, 1, 2, 9, 2, 2);
@@ -242,13 +192,22 @@ impl StructurePiece for JungleTemplePiece {
         sel(self, level, random, 7, -2, 1, 9, -2, 1);
         sel(self, level, random, 6, -3, 1, 6, -3, 1);
         sel(self, level, random, 6, -1, 1, 6, -1, 1);
+    }
+
+    /// `postProcess`, part 2: the two tripwire traps with their dispensers.
+    fn place_traps(
+        &mut self,
+        level: &mut crate::feature::WorldGenRegion<'_>,
+        bb: &BoundingBox,
+        random: &mut DecorationRandom,
+    ) {
         let hook = ids::TRIPWIRE_HOOK.default_state();
         let tripwire = ids::TRIPWIRE.default_state();
         let wire = ids::REDSTONE_WIRE.default_state();
         let mossy = ids::MOSSY_COBBLESTONE.default_state();
         self.place_block(
             level,
-            set(hook, &[("facing", "east"), ("attached", "true")]),
+            hook.set(FACING, Direction::East).set(ATTACHED, true),
             1,
             -3,
             8,
@@ -256,25 +215,25 @@ impl StructurePiece for JungleTemplePiece {
         );
         self.place_block(
             level,
-            set(hook, &[("facing", "west"), ("attached", "true")]),
+            hook.set(FACING, Direction::West).set(ATTACHED, true),
             4,
             -3,
             8,
             bb,
         );
-        let tripwire_ew = set(
-            tripwire,
-            &[("east", "true"), ("west", "true"), ("attached", "true")],
-        );
+        let tripwire_ew = tripwire.set(EAST, true).set(WEST, true).set(ATTACHED, true);
         self.place_block(level, tripwire_ew, 2, -3, 8, bb);
         self.place_block(level, tripwire_ew, 3, -3, 8, bb);
-        let wire_ns = set(wire, &[("north", "side"), ("south", "side")]);
+        let wire_ns = wire
+            .set(NORTH_REDSTONE, RedstoneSide::Side)
+            .set(SOUTH_REDSTONE, RedstoneSide::Side);
         for z in (2..=7).rev() {
             self.place_block(level, wire_ns, 5, -3, z, bb);
         }
         self.place_block(
             level,
-            set(wire, &[("north", "side"), ("west", "side")]),
+            wire.set(NORTH_REDSTONE, RedstoneSide::Side)
+                .set(WEST_REDSTONE, RedstoneSide::Side),
             5,
             -3,
             1,
@@ -282,7 +241,8 @@ impl StructurePiece for JungleTemplePiece {
         );
         self.place_block(
             level,
-            set(wire, &[("east", "side"), ("west", "side")]),
+            wire.set(EAST_REDSTONE, RedstoneSide::Side)
+                .set(WEST_REDSTONE, RedstoneSide::Side),
             4,
             -3,
             1,
@@ -302,10 +262,10 @@ impl StructurePiece for JungleTemplePiece {
             );
         }
         let vine = ids::VINE.default_state();
-        self.place_block(level, set(vine, &[("south", "true")]), 3, -2, 2, bb);
+        self.place_block(level, vine.set(SOUTH, true), 3, -2, 2, bb);
         self.place_block(
             level,
-            set(hook, &[("facing", "north"), ("attached", "true")]),
+            hook.set(FACING, Direction::North).set(ATTACHED, true),
             7,
             -3,
             1,
@@ -313,22 +273,23 @@ impl StructurePiece for JungleTemplePiece {
         );
         self.place_block(
             level,
-            set(hook, &[("facing", "south"), ("attached", "true")]),
+            hook.set(FACING, Direction::South).set(ATTACHED, true),
             7,
             -3,
             5,
             bb,
         );
-        let tripwire_ns = set(
-            tripwire,
-            &[("north", "true"), ("south", "true"), ("attached", "true")],
-        );
+        let tripwire_ns = tripwire
+            .set(NORTH, true)
+            .set(SOUTH, true)
+            .set(ATTACHED, true);
         self.place_block(level, tripwire_ns, 7, -3, 2, bb);
         self.place_block(level, tripwire_ns, 7, -3, 3, bb);
         self.place_block(level, tripwire_ns, 7, -3, 4, bb);
         self.place_block(
             level,
-            set(wire, &[("east", "side"), ("west", "side")]),
+            wire.set(EAST_REDSTONE, RedstoneSide::Side)
+                .set(WEST_REDSTONE, RedstoneSide::Side),
             8,
             -3,
             6,
@@ -336,7 +297,8 @@ impl StructurePiece for JungleTemplePiece {
         );
         self.place_block(
             level,
-            set(wire, &[("west", "side"), ("south", "side")]),
+            wire.set(WEST_REDSTONE, RedstoneSide::Side)
+                .set(SOUTH_REDSTONE, RedstoneSide::Side),
             9,
             -3,
             6,
@@ -344,7 +306,8 @@ impl StructurePiece for JungleTemplePiece {
         );
         self.place_block(
             level,
-            set(wire, &[("north", "side"), ("south", "up")]),
+            wire.set(NORTH_REDSTONE, RedstoneSide::Side)
+                .set(SOUTH_REDSTONE, RedstoneSide::Up),
             9,
             -3,
             5,
@@ -356,8 +319,85 @@ impl StructurePiece for JungleTemplePiece {
             self.placed_trap2 =
                 self.create_dispenser(level, bb, random, 9, -2, 3, Direction::West, DISPENSER_LOOT);
         }
-        self.place_block(level, set(vine, &[("east", "true")]), 8, -1, 3, bb);
-        self.place_block(level, set(vine, &[("east", "true")]), 8, -2, 3, bb);
+    }
+}
+
+/// `JungleTemplePiece.MossStoneSelector`.
+struct MossStoneSelector(BlockState);
+
+impl BlockSelector for MossStoneSelector {
+    fn next(&mut self, random: &mut DecorationRandom, _x: i32, _y: i32, _z: i32, _edge: bool) {
+        self.0 = if random.next_float() < 0.4 {
+            ids::COBBLESTONE.default_state()
+        } else {
+            ids::MOSSY_COBBLESTONE.default_state()
+        };
+    }
+
+    fn get_next(&self) -> BlockState {
+        self.0
+    }
+}
+
+impl StructurePiece for JungleTemplePiece {
+    fn base(&self) -> &PieceBase {
+        &self.scattered.base
+    }
+
+    fn base_mut(&mut self) -> &mut PieceBase {
+        &mut self.scattered.base
+    }
+
+    /// `addAdditionalSaveData`.
+    fn additional_save_data(&self) -> Option<Compound> {
+        Some(
+            self.scattered
+                .save_data()
+                .with("placedMainChest", self.placed_main_chest)
+                .with("placedHiddenChest", self.placed_hidden_chest)
+                .with("placedTrap1", self.placed_trap1)
+                .with("placedTrap2", self.placed_trap2),
+        )
+    }
+
+    fn post_process(
+        &mut self,
+        ctx: &mut PieceContext<'_, '_>,
+        chunk_bb: &mut BoundingBox,
+        _chunk_pos: ChunkPos,
+        _reference: BlockPos,
+    ) {
+        let level = &mut *ctx.level;
+        let random = &mut *ctx.random;
+        if !self
+            .scattered
+            .update_average_ground_height(level, chunk_bb, 0)
+        {
+            return;
+        }
+        let bb: &BoundingBox = chunk_bb;
+        let mut stone = MossStoneSelector(BlockState::AIR);
+        self.build_temple(level, bb, random, &mut stone);
+        self.place_traps(level, bb, random);
+        let wire = ids::REDSTONE_WIRE.default_state();
+        let mossy = ids::MOSSY_COBBLESTONE.default_state();
+        let vine = ids::VINE.default_state();
+        let wire_ns = wire
+            .set(NORTH_REDSTONE, RedstoneSide::Side)
+            .set(SOUTH_REDSTONE, RedstoneSide::Side);
+        let mut sel = |this: &Self,
+                       level: &mut crate::feature::WorldGenRegion<'_>,
+                       random: &mut DecorationRandom,
+                       x0: i32,
+                       y0: i32,
+                       z0: i32,
+                       x1: i32,
+                       y1: i32,
+                       z1: i32| {
+            this.generate_box_with(level, bb, x0, y0, z0, x1, y1, z1, false, random, &mut stone);
+        };
+        self.place_block(level, vine.set(EAST, true), 8, -1, 3, bb);
+        self.place_block(level, vine.set(EAST, true), 8, -2, 3, bb);
         if !self.placed_main_chest {
             self.placed_main_chest = self.create_chest(level, bb, random, 8, -3, 3, CHEST_LOOT);
         }
@@ -376,10 +416,10 @@ impl StructurePiece for JungleTemplePiece {
         self.place_block(level, chiseled, 8, -2, 11, bb);
         self.place_block(level, chiseled, 9, -2, 11, bb);
         self.place_block(level, chiseled, 10, -2, 11, bb);
-        let lever = set(
-            ids::LEVER.default_state(),
-            &[("facing", "north"), ("face", "wall")],
-        );
+        let lever = ids::LEVER
+            .default_state()
+            .set(FACING, Direction::North)
+            .set(FACE, AttachFace::Wall);
         self.place_block(level, lever, 8, -2, 12, bb);
         self.place_block(level, lever, 9, -2, 12, bb);
         self.place_block(level, lever, 10, -2, 12, bb);
@@ -388,15 +428,11 @@ impl StructurePiece for JungleTemplePiece {
         self.place_block(level, mossy, 10, -2, 9, bb);
         self.place_block(level, wire_ns, 8, -2, 9, bb);
         self.place_block(level, wire_ns, 8, -2, 10, bb);
-        let wire_all = set(
-            wire,
-            &[
-                ("north", "side"),
-                ("south", "side"),
-                ("east", "side"),
-                ("west", "side"),
-            ],
-        );
+        let wire_all = wire
+            .set(NORTH_REDSTONE, RedstoneSide::Side)
+            .set(SOUTH_REDSTONE, RedstoneSide::Side)
+            .set(EAST_REDSTONE, RedstoneSide::Side)
+            .set(WEST_REDSTONE, RedstoneSide::Side);
         self.place_block(level, wire_all, 10, -1, 9, bb);
         let piston = ids::STICKY_PISTON.default_state();
         self.place_block(level, with_facing(piston, Direction::Up), 9, -2, 8, bb);

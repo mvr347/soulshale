@@ -1,15 +1,17 @@
 //! Plugin hits of projectiles: Paper's `Projectile.hitEntity`, `canHitEntity` and
 //! `ThrownPotion.splash`, each with the projectile family's own code.
 
+use crate::actions::{FireworkActions, FishingActions, Game};
+
 use soulshale_base::Vec3;
 use soulshale_world::entity::EntityId;
 
-use crate::entities::Entities;
-use crate::level::Level;
 use crate::mob::MobContext;
 use crate::mob::boss::special::{SpecialData, SpecialTick};
 use crate::mob::missile::{HitWhat, MissileKind, MissileTick};
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 
 /// Where the data of a projectile lives.
 #[derive(Clone, Copy)]
@@ -104,18 +106,22 @@ fn missile_hit(t: &mut MissileTick<'_, '_>, kind: MissileKind, target: EntityId,
     let deflecting = matches!(
         kind,
         MissileKind::Snowball
+            | MissileKind::IceBall
             | MissileKind::Egg
             | MissileKind::ExperienceBottle
             | MissileKind::EnderPearl
             | MissileKind::FireworkRocket
             | MissileKind::Trident
     );
-    if deflecting && crate::mob::missile::deflects(t.ents, target, kind.type_id()) {
+    if deflecting
+        && crate::mob::missile::deflects(t.level.game_data(), t.ents, target, kind.type_id())
+    {
         snowball::deflect(t, target);
         return true;
     }
     match kind {
         MissileKind::Snowball
+        | MissileKind::IceBall
         | MissileKind::Egg
         | MissileKind::ExperienceBottle
         | MissileKind::EnderPearl => snowball::forced_hit(t, target, at),
@@ -123,8 +129,8 @@ fn missile_hit(t: &mut MissileTick<'_, '_>, kind: MissileKind, target: EntityId,
             missiles::forced_hit(t, target, at)
         }
         MissileKind::LlamaSpit => llama::forced_spit_hit(t, target, at),
-        MissileKind::FireworkRocket => crate::firework::forced_hit(t, target, at),
-        MissileKind::FishingBobber => crate::fishing::forced_hit(t.ents, t.id, target),
+        MissileKind::FireworkRocket => Game::firework_forced_hit(t, target, at),
+        MissileKind::FishingBobber => Game::fishing_forced_hit(t.ents, t.id, target),
         MissileKind::Trident => trident::forced_hit(t, target, at),
         MissileKind::WindCharge | MissileKind::BreezeWindCharge => wind::forced_hit(t, target, at),
         // Thrown potions are specials; fangs and eyes of ender are no projectiles.

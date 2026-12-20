@@ -1,134 +1,25 @@
-//! The server's data packs (`MinecraftServer.packRepository`): which packs are selected at
-//! start (`configurePackRepository`) and the asynchronous `reloadResources` of `/reload` and
-//! `/datapack`: packs are opened and loaded on a worker thread, and the results swapped in at
-//! the next global pre-phase. Dynamic registries keep what was loaded at start, like Vanilla.
+//! The asynchronous `reloadResources` of `/reload` and `/datapack`: packs are opened and loaded
+//! on a worker thread, and the results swapped in at the next global pre-phase. Dynamic
+//! registries keep what was loaded at start, like Vanilla. An element of a reloadable registry
+//! that fails to load fails the whole reload (the previous data stays) and the start
+//! ([`checked_game_data`]), like Vanilla's `RegistryDataLoader`. The packs themselves are
+//! command execution's ([`DataPacks`]).
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
-use soulshale_datapack::repository::{self, DataPackConfig, Pack, PackRepository};
+use soulshale_datapack::repository::Pack;
 use soulshale_datapack::{LoadedPacks, OpenedPack};
+use soulshale_gamedata::GameData;
+use soulshale_gamedata::registry_errors::{self, ElementError};
 use soulshale_protocol::packets::common::RegistryTags;
 use soulshale_protocol::text::Component;
-use soulshale_storage::level_dat::LevelData;
 
 use crate::commands::CommandSource;
 use crate::commands::functions::{self, FunctionLibrary};
 use crate::global::Global;
 use crate::systems::RegistryTags as TagMap;
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The pack repository and what reloads need.
-#[derive(Debug)]
-pub(crate) struct DataPacks {
-    repository: Mutex<PackRepository>,
-    /// `WorldData.enabledFeatures`: fixed when the server starts.
-    pub(crate) features: Vec<String>,
-    /// Where zip packs are extracted.
-    cache: PathBuf,
-    /// What was loaded at start; reloads keep its registries. `None` without the Vanilla pack.
-    loaded: Option<Arc<LoadedPacks>>,
-    /// Lets one reload load at a time, so they are applied in order.
-    reloading: Mutex<()>,
-    /// Counts reloads, so a failed one restores the selection only if no other followed.
-    generation: AtomicU64,
-    /// Reloads load on the calling thread (the parity harness, whose ticks must not depend on
-    /// how fast a worker loads); they are still applied at the next global pre-phase.
-    synchronous: bool,
-    /// The recipes plugins added (`soulshale.recipes`), loaded with the packs' recipes.
-    pub(crate) plugin_recipes: crate::plugin_recipes::PluginRecipes,
-}
-
-/// The packs selected at start.
-pub(crate) struct Selected {
-    pub(crate) packs: DataPacks,
-    /// `level.dat`'s new `DataPacks`.
-    pub(crate) config: DataPackConfig,
-    /// The selected packs, opened, in load order.
-    pub(crate) opened: Vec<OpenedPack>,
-}
-
-/// Selects the packs at start (`Main.loadOrCreateConfig` and
-/// `MinecraftServer.configurePackRepository`): `level.dat`'s `DataPacks` and
-/// `enabled_features`, or `initial-enabled-packs`/`initial-disabled-packs` for a new world.
-pub(crate) fn select(
-    vanilla: Option<PathBuf>,
-    level_dir: &Path,
-    cache: &Path,
-    initial: (&str, &str),
-) -> Selected {
-    let defaults = || -> Vec<String> {
-        repository::DEFAULT_FEATURES
-            .iter()
-            .map(|f| (*f).to_owned())
-            .collect()
-    };
-    let (config, features, init) = match LevelData::read(level_dir).ok().flatten() {
-        Some(level) => {
-            let config = level
-                .data_packs()
-                .map_or_else(DataPackConfig::vanilla, |(enabled, disabled)| {
-                    DataPackConfig { enabled, disabled }
-                });
-            let features = level.enabled_features().map_or_else(defaults, |f| {
-                f.into_iter()
-                    .filter(|f| repository::FEATURE_FLAGS.contains(&f.as_str()))
-                    .collect()
-            });
-            (config, features, false)
-        }
-        None => {
-            // `Splitter.on(',').trimResults()`.
-            let split = |s: &str| s.split(',').map(|p| p.trim().to_owned()).collect();
-            let config = DataPackConfig {
-                enabled: split(initial.0),
-                disabled: split(initial.1),
-            };
-            (config, defaults(), true)
-        }
-    };
-    let mut repo = PackRepository::new(vanilla, level_dir.join("datapacks"));
-    let (config, features) = repository::configure(&mut repo, &config, &features, init);
-    let cache = cache.join("datapacks");
-    let opened = open(&repo.packs(repo.selected()), &cache);
-    Selected {
-        packs: DataPacks {
-            repository: Mutex::new(repo),
-            features,
-            cache,
-            loaded: None,
-            reloading: Mutex::new(()),
-            generation: AtomicU64::new(0),
-            synchronous: false,
-            plugin_recipes: crate::plugin_recipes::PluginRecipes::default(),
-        },
-        config,
-        opened,
-    }
-}
-
-/// Opens `packs`; a pack that cannot be opened is left out (logged).
-fn open(packs: &[Pack], cache: &Path) -> Vec<OpenedPack> {
-    packs
-        .iter()
-        .filter_map(|pack| match pack.open(cache) {
-            Ok(opened) => Some(opened),
-            Err(e) => {
-                log::error!("Failed to open data pack {}: {e}", pack.id);
-                None
-            }
-        })
-        .collect()
-}
-
-/// The tags of all registries of `packs` (`GameSystems::set_tags`), shared with `packs`.
-pub(crate) fn registry_tags(packs: &LoadedPacks) -> Arc<TagMap> {
-    packs.all_tags()
-}
+pub(crate) use soulshale_command_exec::packs::{DataPacks, Selected, registry_tags, select};
 
 /// What a reload loaded, ready to be swapped in.
 struct Reloaded {
@@ -138,211 +29,243 @@ struct Reloaded {
     functions: FunctionLibrary,
     /// Loot tables, predicates, item modifiers, recipes and the item and block data read
     /// from tags.
-    game: Option<Arc<soulshale_game::player::play::GameData>>,
-    advancements: soulshale_game::advancements::Advancements,
+    game: Option<Arc<soulshale_gamedata::GameData>>,
+    advancements: Arc<soulshale_game::advancements::Advancements>,
     advancement_roots: Vec<std::path::PathBuf>,
 }
 
-impl DataPacks {
-    /// The packs as loaded at start; `synchronous` reloads load on the calling thread.
-    pub(crate) fn with_loaded(
-        self,
-        loaded: Option<Arc<LoadedPacks>>,
-        synchronous: bool,
-    ) -> DataPacks {
-        DataPacks {
-            loaded,
-            synchronous,
-            ..self
-        }
-    }
-
-    /// Held while a reload or a rebuild of the plugin recipes loads, so they apply in order.
-    pub(crate) fn serial(&self) -> MutexGuard<'_, ()> {
-        lock(&self.reloading)
-    }
-
-    /// Whether reloads load on the calling thread (tests).
-    pub(crate) fn is_synchronous(&self) -> bool {
-        self.synchronous
-    }
-
-    /// The folders of the selected packs, in load order.
-    pub(crate) fn roots(&self) -> Vec<PathBuf> {
-        let packs = {
-            let repo = self.repository();
-            repo.packs(repo.selected())
-        };
-        open(&packs, &self.cache)
-            .into_iter()
-            .flat_map(|p| p.layers)
-            .collect()
-    }
-
-    /// The packs as loaded at start (`None` without the Vanilla pack).
-    pub(crate) fn loaded(&self) -> Option<&Arc<LoadedPacks>> {
-        self.loaded.as_ref()
-    }
-
-    /// The repository, locked for one command.
-    pub(crate) fn repository(&self) -> MutexGuard<'_, PackRepository> {
-        lock(&self.repository)
-    }
-
-    /// Sets the selection and `level.dat`'s `DataPacks`; returns the previous selection.
-    fn select(&self, global: &Global, ids: &[String]) -> Vec<String> {
-        let (previous, config) = {
-            let mut repo = self.repository();
-            let previous = repo.selected().to_vec();
-            repo.set_selected(ids);
-            (previous, repo.config(true))
-        };
-        global.level.set_data_configuration(&config, None);
-        previous
-    }
-
-    /// Loads `packs` (off the tick thread): opens them, loads the tags of the existing
-    /// registries and the functions.
-    fn load(&self, global: &Global, packs: &[Pack]) -> Result<Reloaded, String> {
-        let opened = open(packs, &self.cache);
-        let (tags, game) = match &self.loaded {
-            Some(loaded) => {
-                let reloaded = loaded.reload(&opened).map_err(|e| e.to_string())?;
-                for warning in &reloaded.warnings {
-                    log::warn!("{warning}");
-                }
-                let game =
-                    crate::blocks::game_data_with(Some(&reloaded), self.plugin_recipes.snapshot());
-                (
-                    Some((
-                        registry_tags(&reloaded),
-                        soulshale_net::network_tags(&reloaded),
-                    )),
-                    Some(Arc::new(game)),
-                )
+/// Loads `packs` (off the tick thread): opens them, loads the tags of the existing registries
+/// and the functions.
+fn load(
+    global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
+    packs: &[Pack],
+) -> Result<Reloaded, String> {
+    let data_packs = &global.systems.packs;
+    let opened = data_packs.open(packs);
+    let (tags, game) = match data_packs.loaded() {
+        Some(loaded) => {
+            let reloaded = loaded.reload(&opened).map_err(|e| e.to_string())?;
+            for warning in &reloaded.warnings {
+                log::warn!("{warning}");
             }
-            None => (None, None),
-        };
-        // `ReloadableServerResources`: the functions parse against the new loot data.
-        let functions = functions::load(
-            global,
-            &opened,
-            game.clone(),
-            tags.as_ref().map(|(tags, _)| Arc::clone(tags)),
-        );
-        let advancements =
-            crate::commands::load_advancements(&opened, &global.systems.plugin_advancements());
-        log::info!("Loaded {} advancements", advancements.len());
-        let roots: Vec<std::path::PathBuf> = opened
-            .iter()
-            .flat_map(|p| p.layers.iter().cloned())
-            .collect();
-        Ok(Reloaded {
-            advancement_roots: roots.clone(),
-            template_roots: roots,
-            tags,
-            functions,
-            game,
-            advancements,
-        })
-    }
-
-    /// The end of `reloadResources` on the server thread: the new tags and functions
-    /// (`#minecraft:load` runs next tick); players and joining clients get the tags.
-    fn apply(&self, global: &Global, reloaded: Reloaded, network: Option<&soulshale_net::Network>) {
-        if let Some((tags, network_tags)) = reloaded.tags {
-            global.systems.set_tags(tags);
-            // `PlayerList.reloadResources`.
-            global.players.broadcast(
-                &soulshale_protocol::packets::play::clientbound::UpdateTags {
-                    registries: network_tags.clone(),
-                },
-                None,
+            let game = crate::blocks::game_data_with(
+                Some(&reloaded),
+                data_packs.plugin_recipes.snapshot(),
             );
-            if let Some(network) = network {
-                network.set_tags(
-                    &soulshale_protocol::packets::configuration::clientbound::UpdateTags {
-                        registries: network_tags,
-                    },
-                );
-            }
+            (
+                Some((
+                    registry_tags(&reloaded),
+                    soulshale_net::network_tags(&reloaded),
+                )),
+                Some(Arc::new(game)),
+            )
         }
-        global.systems.set_functions(reloaded.functions);
-        // `StructureTemplateManager.onResourceManagerReload`.
-        global.templates.reload(reloaded.template_roots);
-        if let Some(game) = reloaded.game {
-            // `PlayerList.reloadResources`: the recipes go to every player.
-            let packet = soulshale_protocol::SharedPacket::of(&game.recipes.update_packet());
-            global.set_game(game);
-            *global
-                .recipes_packet
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&packet);
-            global.players.broadcast_shared(&packet, None);
-            crate::plugin_recipes::send_recipe_books(global);
+        None => (None, None),
+    };
+    // `ReloadableServerRegistries` first: the functions parse against the new advancements,
+    // then (`ReloadableServerResources`) against the new loot data.
+    let advancements = Arc::new(crate::commands::load_advancements(
+        &opened,
+        &global.systems.game.plugin_advancements(),
+    ));
+    let mut errors = game.as_deref().map(game_errors).unwrap_or_default();
+    errors.extend_from_slice(advancements.errors());
+    check_registries(&errors)?;
+    log::info!("Loaded {} advancements", advancements.len());
+    let functions = functions::load(
+        &global.parts(),
+        &**frame,
+        &opened,
+        game.clone(),
+        tags.as_ref().map(|(tags, _)| Arc::clone(tags)),
+        Some(Arc::clone(&advancements)),
+    );
+    let roots: Vec<std::path::PathBuf> = opened
+        .iter()
+        .flat_map(|p| p.layers.iter().cloned())
+        .collect();
+    Ok(Reloaded {
+        advancement_roots: roots.clone(),
+        template_roots: roots,
+        tags,
+        functions,
+        game,
+        advancements,
+    })
+}
+
+/// The end of `reloadResources` on the server thread: the new tags and functions
+/// (`#minecraft:load` runs next tick); players and joining clients get the tags.
+fn apply(
+    global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
+    reloaded: Reloaded,
+    network: Option<&soulshale_net::Network>,
+) {
+    if let Some((tags, network_tags)) = reloaded.tags {
+        global.systems.game.set_tags(tags);
+        // `PlayerList.reloadResources`.
+        global.roster.players.broadcast(
+            &soulshale_protocol::packets::play::clientbound::UpdateTags {
+                registries: network_tags.clone(),
+            },
+            None,
+        );
+        if let Some(network) = network {
+            network.set_tags(
+                &soulshale_protocol::packets::configuration::clientbound::UpdateTags {
+                    registries: network_tags,
+                },
+            );
         }
-        // `ServerAdvancementManager` reload; `PlayerAdvancements.reload` per online player.
-        global
-            .systems
-            .set_advancements(reloaded.advancements, reloaded.advancement_roots);
-        crate::progress::reload_advancements(global);
     }
+    global.systems.game.set_functions(reloaded.functions);
+    // `StructureTemplateManager.onResourceManagerReload`.
+    global.world.templates.reload(reloaded.template_roots);
+    if let Some(game) = reloaded.game {
+        // `PlayerList.reloadResources`: the recipes go to every player.
+        let packet = soulshale_protocol::SharedPacket::of(&game.recipes.update_packet());
+        global.world.set_game(game);
+        *global
+            .world
+            .recipes_packet
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&packet);
+        global.roster.players.broadcast_shared(&packet, None);
+        crate::plugin_recipes::send_recipe_books(global, frame);
+    }
+    // `ServerAdvancementManager` reload; `PlayerAdvancements.reload` per online player.
+    global
+        .systems
+        .game
+        .set_advancements(reloaded.advancements, reloaded.advancement_roots);
+    crate::progress::reload_advancements(global, frame);
+    global.systems.packs.mark_applied();
 }
 
 /// `ReloadCommand.reloadPacks` (`MinecraftServer.reloadResources`): selects `ids` at once (so
 /// the next commands see the selection, as after Vanilla's blocking reload), loads them on a
 /// worker thread and swaps the results in at the next global pre-phase. A failure restores
-/// the previous selection, unless another reload followed, and is reported to `source` with
-/// `commands.reload.failure`.
-pub(crate) fn reload(global: &Global, ids: Vec<String>, source: CommandSource) {
+/// the previous selection and `level.dat`'s `DataPacks` (so the failed packs are not disabled
+/// and the next `/reload` tries them again), unless another reload followed, and is reported
+/// to `source` with
+/// `commands.reload.failure`. After the swap plugins get `RESOURCES_RELOADED` with `cause`
+/// (`soulshale_abi::events::reload_cause`).
+pub(crate) fn reload(
+    global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
+    ids: &[String],
+    source: &CommandSource,
+    cause: u32,
+) {
     let Some(global) = global.arc() else {
         return;
     };
-    let packs = global.packs.repository().packs(&ids);
-    let previous = global.packs.select(&global, &ids);
-    let generation = global
-        .packs
-        .generation
-        .fetch_add(1, Ordering::AcqRel)
-        .wrapping_add(1);
+    let packs = global.systems.packs.repository().packs(ids);
+    let previous_config = global.world.level.data_pack_config();
+    let previous = global.systems.packs.select(&global.world, ids);
+    let generation = global.systems.packs.next_generation();
     let failed = move |global: &Global, source: &CommandSource, e: &dyn std::fmt::Display| {
         log::warn!("Failed to execute reload: {e}");
-        if global.packs.generation.load(Ordering::Acquire) == generation {
-            global.packs.select(global, &previous);
+        if global.systems.packs.is_latest(generation) {
+            global.systems.packs.select(&global.world, &previous);
+            if let Some(config) = &previous_config {
+                global.world.level.set_data_configuration(config, None);
+            }
         }
         source.send_failure(
-            global,
+            &global.parts(),
             Component::translatable("commands.reload.failure", vec![]),
         );
     };
     let worker = Arc::clone(&global);
+    let frame = Arc::clone(frame);
     let worker_source = source.clone();
     let worker_failed = failed.clone();
     let work = move || {
         let global = worker;
         // Reloads load one at a time, so their results are applied in order.
-        let _serial = lock(&global.packs.reloading);
-        match global.packs.load(&global, &packs) {
+        let _serial = global.systems.packs.serial();
+        match load(&global, &frame, &packs) {
             Ok(reloaded) => {
-                if let Some(handle) = global.handle.get() {
+                if let Some(handle) = frame.handle.get() {
                     let applied = Arc::clone(&global);
                     handle.run_global(move |server| {
-                        applied.packs.apply(&applied, reloaded, server.network());
+                        let frame = Arc::clone(server.frame());
+                        apply(&applied, &frame, reloaded, server.network());
                         server.release_memory_soon();
+                        applied.plugin.plugins.resources_reloaded(cause);
                     });
                 }
             }
             Err(e) => worker_failed(&global, &worker_source, &e),
         }
     };
-    if global.packs.synchronous {
+    if global.systems.packs.is_synchronous() {
         work();
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("Reload".to_owned())
-        .spawn(work);
+    let spawned = soulshale_platform::thread::named("Reload".to_owned()).spawn(work);
     if let Err(e) = spawned {
-        failed(&global, &source, &e);
+        failed(&global, source, &e);
     }
+}
+
+/// The registry loading errors of the reloadable registries in `game`: loot tables,
+/// predicates, item modifiers, context providers, slot sources and recipes.
+fn game_errors(game: &GameData) -> Vec<ElementError> {
+    let mut errors = game.loot.broken().to_vec();
+    errors.extend_from_slice(&game.recipes.broken);
+    errors
+}
+
+/// `RegistryDataLoader.logErrors`: logs every registry loading error, grouped by registry;
+/// `Err` when there is one.
+fn check_registries(errors: &[ElementError]) -> Result<(), String> {
+    if errors.is_empty() {
+        return Ok(());
+    }
+    log::error!(
+        "Registry loading errors:\n{}",
+        registry_errors::report(errors)
+    );
+    Err(format!(
+        "Failed to load registries due to errors: {} broken data pack files (listed above)",
+        errors.len()
+    ))
+}
+
+/// The game data of the packs loaded at start ([`crate::blocks::game_data`]), with the
+/// advancements of `opened` read meanwhile to check them: registry loading errors stop the
+/// start, like Vanilla's `Main` (`--safeMode` loads the Vanilla data pack only).
+pub(crate) fn checked_game_data(
+    packs: Option<&LoadedPacks>,
+    opened: &[OpenedPack],
+) -> Result<GameData, crate::server::StartError> {
+    let (game, advancement_errors) = std::thread::scope(|scope| {
+        let advancements = scope.spawn(|| {
+            crate::commands::load_advancements(opened, &std::collections::BTreeMap::new())
+                .errors()
+                .to_vec()
+        });
+        let game = crate::blocks::game_data(packs);
+        let errors = advancements
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e));
+        (game, errors)
+    });
+    let mut errors = if packs.is_some() {
+        game_errors(&game)
+    } else {
+        Vec::new()
+    };
+    errors.extend(advancement_errors);
+    check_registries(&errors).map_err(|e| {
+        crate::server::StartError::Io(format!(
+            "{e}. Failed to load datapacks, can't proceed with server load. You can either fix \
+             your datapacks or reset to vanilla with --safeMode"
+        ))
+    })?;
+    Ok(game)
 }

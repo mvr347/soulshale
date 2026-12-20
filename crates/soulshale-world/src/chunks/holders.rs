@@ -141,6 +141,36 @@ impl Holders {
         &mut self.map
     }
 
+    /// Adds the holder of `pos` (a new epoch) and keeps the neighbour counts
+    /// ([`Holder::neighbours`]) of it and of the chunks around it.
+    pub(super) fn insert(&mut self, pos: ChunkPos, mut holder: Holder) -> Option<Holder> {
+        let map = self.map_mut();
+        let old = map.remove(&pos);
+        holder.neighbours = 0;
+        for next in neighbours(pos) {
+            if let Some(other) = map.get_mut(&next) {
+                holder.neighbours += 1;
+                if old.is_none() {
+                    other.neighbours += 1;
+                }
+            }
+        }
+        map.insert(pos, holder);
+        old
+    }
+
+    /// Removes the holder of `pos` (a new epoch), like [`Holders::insert`].
+    pub(super) fn remove(&mut self, pos: ChunkPos) -> Option<Holder> {
+        let map = self.map_mut();
+        let old = map.remove(&pos)?;
+        for next in neighbours(pos) {
+            if let Some(other) = map.get_mut(&next) {
+                other.neighbours -= 1;
+            }
+        }
+        Some(old)
+    }
+
     /// Marks the chunk unsaved ([`Holder::touch`]) without moving the epoch: the mark changes
     /// no block, no chunk and not the set of full chunks, so read keys and the section pointers
     /// threads cached stay valid (the sections live in the chunk, not in the holder).
@@ -150,12 +180,18 @@ impl Holders {
         }
     }
 
+    /// Marks the chunk sent to a player ([`Holder::sent`]) without moving the epoch, like
+    /// [`Holders::touch`]: the mark is no block data.
+    pub(super) fn mark_sent(&mut self, chunk: ChunkPos) {
+        if let Some(holder) = self.map.get_mut(&chunk) {
+            holder.sent = true;
+        }
+    }
+
     /// `incrementInhabitedTime` of a full chunk without moving the epoch, like
     /// [`Holders::touch`]: the time is no block data.
     pub(super) fn add_inhabited(&mut self, chunk: ChunkPos) {
-        if let Some(holder) = self.map.get_mut(&chunk)
-            && holder.is_full()
-        {
+        if let Some(holder) = self.map.get_mut(&chunk) {
             holder.inhabited = holder.inhabited.saturating_add(1);
         }
     }
@@ -282,7 +318,6 @@ impl Holders {
     fn stamp_chunk_slow(&self, chunk: ChunkPos, slot: usize, accessible_only: bool) {
         if let Some(holder) = self.map.get(&chunk)
             && (holder.accessible || !accessible_only)
-            && holder.is_full()
             && holder.level <= FULL_LEVEL
         {
             self.stamp(holder);
@@ -298,10 +333,7 @@ impl Holders {
         section_y: i32,
     ) -> Option<(&Section, bool)> {
         let holder = self.map.get(&chunk)?;
-        let proto = holder
-            .chunk
-            .as_ref()
-            .filter(|c| c.status == ChunkStatus::Full)?;
+        let proto = holder.chunk.as_ref()?;
         let index = usize::try_from(section_y - proto.chunk.min_section()).ok()?;
         let section: &Section = proto.chunk.sections().get(index)?;
         let loaded_now = holder.level <= FULL_LEVEL;
@@ -318,6 +350,14 @@ impl Holders {
         });
         Some((section, loaded_now))
     }
+}
+
+/// The eight chunks around `pos`.
+fn neighbours(pos: ChunkPos) -> impl Iterator<Item = ChunkPos> {
+    (-1..=1)
+        .flat_map(|dz| (-1..=1).map(move |dx| (dx, dz)))
+        .filter(|&d| d != (0, 0))
+        .map(move |(dx, dz)| ChunkPos::new(pos.x.wrapping_add(dx), pos.z.wrapping_add(dz)))
 }
 
 impl Deref for Holders {
@@ -351,10 +391,8 @@ impl super::Chunks {
 
     /// Calls `f` with every full chunk's position (Bukkit's `World.getLoadedChunks`).
     pub fn for_each_full(&self, f: &mut dyn FnMut(ChunkPos)) {
-        for (&pos, holder) in &self.holders.map {
-            if holder.is_full() {
-                f(pos);
-            }
+        for &pos in self.holders.map.keys() {
+            f(pos);
         }
     }
 }

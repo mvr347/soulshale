@@ -1,14 +1,17 @@
 //! Sulfur cube priming and explosion, sounds, knockback and contact damage.
 
-use super::archetypes::SoundSettings;
+use crate::actions::{Game, SpearActions};
+
 use super::{cs, cs_mut, has_body_item};
-use crate::level::Level;
 use crate::mob::{Kind, MobData, Tick};
+use crate::state::Level;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_gamedata::archetypes::SoundSettings;
 use soulshale_world::entity::EntityId;
 
-pub(super) fn is_primed(m: &MobData) -> bool {
+/// `SulfurCube.isPrimed`: the fuse burns.
+pub fn is_primed(m: &MobData) -> bool {
     cs(m).is_some_and(|c| c.fuse >= 0)
 }
 
@@ -29,7 +32,7 @@ pub(super) fn sulfur_tick(t: &mut Tick<'_, '_>) {
         let m = t.mob();
         m.dead = true;
         if t.level.settings.tnt_explodes {
-            let griefing = t.env.rules.bool(crate::survival::rules::Rule::MOB_GRIEFING);
+            let griefing = t.env.rules.bool(crate::rules::Rule::MOB_GRIEFING);
             let p = t.pos();
             let y = p.y + f64::from(t.core().dims().height) * 0.0625;
             let id = t.id;
@@ -73,8 +76,8 @@ pub(super) fn sulfur_tick(t: &mut Tick<'_, '_>) {
 /// `primeTime(imminent)`: lights the fuse (a short random one for explosions).
 pub fn prime(
     level: &Level,
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     id: EntityId,
     imminent: bool,
 ) -> bool {
@@ -104,7 +107,7 @@ pub fn prime(
         ents,
         env,
         id,
-        crate::level::game_event::events().prime_fuse,
+        crate::game_events::events().prime_fuse,
         None,
     );
     true
@@ -112,8 +115,8 @@ pub fn prime(
 
 /// Plays a sound of the cube at full volume and pitch (`playSound(sound)`).
 fn cube_sound(
-    ents: &crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     id: EntityId,
     name: &str,
 ) {
@@ -123,7 +126,7 @@ fn cube_sound(
     if m.silent {
         return;
     }
-    crate::survival::play_sound(
+    crate::output::play_sound(
         env.out,
         None,
         e.pos(),
@@ -131,23 +134,27 @@ fn cube_sound(
         soulshale_protocol::packets::play::clientbound::SoundSource::Neutral,
         1.0,
         1.0,
-        crate::survival::sound_seed(),
+        crate::output::sound_seed(env.seeds),
     );
 }
 
 /// The sound settings of the cube's archetypes (`soundSettings`).
-fn sound_settings(m: &MobData) -> SoundSettings {
+fn sound_settings(game_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> SoundSettings {
     cs(m)
         .and_then(|c| c.traits.sounds)
         .and_then(|i| {
-            let data = crate::player::play::game_data()?;
+            let data = game_data?;
             data.sulfur_archetypes.get(i).map(|a| a.sounds.clone())
         })
         .unwrap_or_default()
 }
 
-fn archetype_sound(m: &MobData, which: &str) -> String {
-    let s = sound_settings(m);
+fn archetype_sound(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &MobData,
+    which: &str,
+) -> String {
+    let s = sound_settings(data, m);
     if which == "hit" { s.hit } else { s.push }
 }
 
@@ -156,13 +163,13 @@ fn archetype_sound(m: &MobData, which: &str) -> String {
 /// cube is invulnerable (`permanentlyInvulnerable`). `None` goes on with the normal damage.
 pub fn sulfur_hurt(
     level: &Level,
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     target: EntityId,
-    source: &crate::survival::damage::DamageSource,
+    source: &crate::state::damage::DamageSource,
     amount: f32,
 ) -> Option<bool> {
-    use crate::survival::damage::tag;
+    use crate::state::damage::tag;
     let m = ents.mob(target)?;
     if m.kind != Kind::SulfurCube {
         return None;
@@ -217,7 +224,7 @@ pub fn sulfur_hurt(
 }
 
 /// The eye position and the look direction of an entity.
-fn eye_and_look(ents: &crate::entities::Entities, id: EntityId) -> Option<(Vec3, Vec3, Vec3)> {
+fn eye_and_look(ents: &crate::state::Entities, id: EntityId) -> Option<(Vec3, Vec3, Vec3)> {
     let e = ents.store.get(id)?;
     let eye = if let Some(m) = ents.mob(id) {
         crate::mob::eye_height(m)
@@ -227,7 +234,8 @@ fn eye_and_look(ents: &crate::entities::Entities, id: EntityId) -> Option<(Vec3,
     };
     let p = e.pos();
     let rot = e.rot();
-    let look = crate::effect::living::view_vector(rot.x_rot, rot.y_rot).normalize();
+    let look = crate::effect::living::view_vector(rot.x_rot, crate::mob::view_y_rot(ents, id, rot))
+        .normalize();
     Some((p, Vec3::new(p.x, p.y + eye, p.z), look))
 }
 
@@ -244,8 +252,8 @@ fn rotate((x, y): (f32, f32), angle: f64) -> (f32, f32) {
 /// turned by where the hit lands. `false` when the default knockback applies.
 #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub fn knockback(
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     target: EntityId,
     power: f64,
     xd: f64,
@@ -329,7 +337,9 @@ pub fn knockback(
         e.set_velocity(Vec3::new(v.x - k.x, v.y + f64::from(vp) * 1.2, v.z - k.z));
         e.set_flags(soulshale_world::entity::EntityFlags::HAS_IMPULSE, true);
     }
-    let hit = ents.mob(target).map(|m| archetype_sound(m, "hit"));
+    let hit = ents
+        .mob(target)
+        .map(|m| archetype_sound(env.data, m, "hit"));
     if let Some(hit) = hit {
         cube_sound(ents, env, target, &hit);
     }
@@ -340,8 +350,8 @@ pub fn knockback(
 /// attacker of its own push).
 pub fn contact_damage(
     level: &Level,
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     cx: &mut crate::mob::MobContext,
     cube: EntityId,
     other: EntityId,
@@ -353,7 +363,7 @@ pub fn contact_damage(
     if contact.is_empty() {
         return;
     }
-    let Some(data) = crate::player::play::game_data() else {
+    let Some(data) = level.game_data() else {
         return;
     };
     for i in contact {
@@ -368,7 +378,7 @@ pub fn contact_damage(
         let source = if damage.attribute_to_source || ents.player(other).is_some() {
             crate::mob::combat::entity_source(ents, kind, cube, cube)
         } else {
-            crate::survival::damage::DamageSource::of(kind)
+            crate::state::damage::DamageSource::of(kind)
         };
         let Some(m) = ents.mob_mut(cube) else {
             return;
@@ -381,8 +391,8 @@ pub fn contact_damage(
 /// `SulfurCube.playerPush`: a player walking into a cube holding a block pushes it.
 pub(super) fn player_push(
     level: &Level,
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     cx: &mut crate::mob::MobContext,
     cube: EntityId,
     player: EntityId,
@@ -394,7 +404,7 @@ pub(super) fn player_push(
         return;
     }
     let resistance = m.attrs.knockback_resistance;
-    let settings = sound_settings(m);
+    let settings = sound_settings(env.data, m);
     let (threshold, cooldown) = (settings.push_impulse_threshold, settings.push_cooldown);
     let passenger = ents.vehicle_of(player).is_some();
     let mut pusher = player;
@@ -421,8 +431,7 @@ pub(super) fn player_push(
     let knockback = (1.0 - resistance).max(0.0);
     let dir = Vec3::new(to.x, 0.0, to.z).normalize() * knockback;
     let scale = if passenger { 0.16_f32 } else { 0.3 };
-    let speed =
-        (crate::spear::known_speed(ents, player).length() * 2.0 * f64::from(scale)).clamp(0.0, 0.5);
+    let speed = (Game::known_speed(ents, player).length() * 2.0 * f64::from(scale)).clamp(0.0, 0.5);
     let y = if on_ground {
         knockback * f64::from(0.3_f32)
     } else {
@@ -438,7 +447,7 @@ pub(super) fn player_push(
         {
             c.push_sound_cooldown = (cooldown * 20.0) as i32;
         }
-        let name = archetype_sound(m, "push");
+        let name = archetype_sound(env.data, m, "push");
         cube_sound(ents, env, cube, &name);
     }
     if let Some(mut e) = ents.store.get_mut(cube) {

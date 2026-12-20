@@ -33,118 +33,18 @@ use super::kinds::{DefaultSound, FarmClimate, Kind};
 use super::path::MalusTable;
 use super::spawn::{BiomeSpawns, Category};
 use super::{Environment, MobContext, MobData, Tick};
-use crate::entities::Entities;
+use crate::entity_data::DataWriter;
 use crate::item::ItemStack;
-use crate::level::Level;
 use crate::level::difficulty::DifficultyInstance;
-use crate::player::encode::DataWriter;
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 
-/// The family of a kind: which module implements it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Family {
-    /// The kinds in `kinds.rs`.
-    Classic,
-    /// Zombie and skeleton variants, small monsters, cubes, phantoms.
-    Undead,
-    /// Raiders, vexes, ghasts, blazes, shulkers.
-    Illager,
-    /// Brain AI mobs: piglins, hoglins, goats, axolotls, frogs, armadillos, sniffers.
-    Brainy,
-    /// Brain AI mounts and helpers: camels, happy ghasts, nautiluses, allays, copper golems,
-    /// breezes, creakings.
-    Mount,
-    /// Horses, llamas, wolves, cats, parrots, foxes, pandas, polar bears, rabbits.
-    Companion,
-    /// Bees, turtles, mooshrooms, striders, golems, bats, squids, dolphins, fish.
-    Wildlife,
-    /// Guardians, the wither, the ender dragon and the warden (`crate::mob::boss`).
-    Boss,
-    /// Armor stands and mannequins: living entities without AI (`crate::decoration::stand`).
-    Decor,
-    /// Villagers and wandering traders (`AbstractVillager`).
-    Village,
-}
-
+pub use crate::mob_kind::Family;
 /// Why a mob spawns (`EntitySpawnReason`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpawnReason {
-    Natural,
-    ChunkGeneration,
-    Spawner,
-    Structure,
-    Breeding,
-    MobSummoned,
-    Jockey,
-    Event,
-    Conversion,
-    Reinforcement,
-    Triggered,
-    Bucket,
-    SpawnItemUse,
-    Command,
-    Dispenser,
-    Patrol,
-    TrialSpawner,
-    Load,
-    DimensionTravel,
-}
-
-impl SpawnReason {
-    /// The plugin code (`soulshale_abi::events::spawn_reason`; `LOAD` never fires an event).
-    pub fn abi(self) -> u32 {
-        use soulshale_abi::events::spawn_reason as r;
-        match self {
-            SpawnReason::Natural => r::NATURAL,
-            SpawnReason::ChunkGeneration => r::CHUNK_GENERATION,
-            SpawnReason::Spawner => r::SPAWNER,
-            SpawnReason::Structure => r::STRUCTURE,
-            SpawnReason::Breeding => r::BREEDING,
-            SpawnReason::MobSummoned => r::MOB_SUMMONED,
-            SpawnReason::Jockey => r::JOCKEY,
-            SpawnReason::Event => r::EVENT,
-            SpawnReason::Conversion => r::CONVERSION,
-            SpawnReason::Reinforcement => r::REINFORCEMENT,
-            SpawnReason::Triggered => r::TRIGGERED,
-            SpawnReason::Bucket => r::BUCKET,
-            SpawnReason::SpawnItemUse => r::SPAWN_ITEM_USE,
-            SpawnReason::Command => r::COMMAND,
-            SpawnReason::Dispenser => r::DISPENSER,
-            SpawnReason::Patrol => r::PATROL,
-            SpawnReason::TrialSpawner => r::TRIAL_SPAWNER,
-            SpawnReason::Load => r::DEFAULT,
-            SpawnReason::DimensionTravel => r::DIMENSION_TRAVEL,
-        }
-    }
-}
-
-/// How a mob that spawns together with another one relates to it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Relation {
-    /// It rides the new mob (a skeleton on a spider).
-    RidesIt,
-    /// The new mob rides it (a baby zombie on a chicken).
-    CarriesIt,
-    /// Spawned next to it.
-    Beside,
-    /// It rides an earlier extra mob (by its index in [`SpawnContext::extra`]): the second
-    /// rider of a camel husk.
-    RidesExtra(usize),
-    /// The new mob rides this existing entity (the mob of the entry is unused).
-    Existing(EntityId),
-}
-
-/// A mob spawned together with the one being finalized (jockeys, the horses of a skeleton
-/// trap).
-#[derive(Debug)]
-pub struct ExtraMob {
-    pub mob: MobData,
-    /// Offset from the new mob's position.
-    pub offset: Vec3,
-    pub relation: Relation,
-}
+pub use crate::spawn_data::{ExtraMob, Relation, SpawnReason};
 
 /// The `SpawnGroupData` a spawn group shares beyond its size: what the first member chose and
 /// the later members take over.
@@ -169,7 +69,7 @@ pub enum GroupData {
     /// member that made it; `TropicalFish.TropicalFishGroupData` with its packed variant.
     School { leader: u32, variant: Option<i32> },
     /// `Spider.SpiderEffectsGroupData`: the effect of the group, if any.
-    Spider(Option<crate::effect::MobEffect>),
+    Spider(Option<soulshale_item::effect::MobEffect>),
     /// `Zombie.ZombieGroupData`: the whole group spawns as babies or as adults.
     Zombie(bool),
 }
@@ -178,6 +78,8 @@ pub enum GroupData {
 /// it adds.
 #[derive(Debug)]
 pub struct SpawnContext<'a> {
+    /// The level's seeds of new entities.
+    pub seeds: crate::seeds::Seeds,
     pub difficulty: Difficulty,
     /// `DifficultyInstance.getSpecialMultiplier`.
     pub special_multiplier: f32,
@@ -210,6 +112,7 @@ impl<'a> SpawnContext<'a> {
     pub fn simple(difficulty: Difficulty, reason: SpawnReason) -> SpawnContext<'static> {
         let instance = DifficultyInstance::new(difficulty, 0, 0, 0.0);
         SpawnContext {
+            seeds: crate::seeds::Seeds::default(),
             difficulty,
             special_multiplier: instance.special_multiplier(),
             effective_difficulty: instance.effective,
@@ -249,7 +152,9 @@ impl<'a> SpawnContext<'a> {
 
 /// `SpecialDates.isHalloween`: October 20 to November 3 (UTC).
 pub fn is_halloween() -> bool {
-    let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+    let Ok(now) =
+        soulshale_platform::time::wall().duration_since(soulshale_platform::time::UNIX_EPOCH)
+    else {
         return false;
     };
     let days = i64::try_from(now.as_secs() / 86_400).unwrap_or(0);
@@ -273,20 +178,8 @@ fn month_day(days: i64) -> (u32, u32) {
     )
 }
 
-/// A player using an item on a mob (`mobInteract`).
-pub struct Interact<'a, 'e> {
-    pub level: &'a Level,
-    pub ents: &'a mut Entities,
-    pub env: &'a mut Env<'e>,
-    pub cx: &'a mut MobContext,
-    pub player: EntityId,
-    pub target: EntityId,
-    pub hand: Hand,
-    pub sneaking: bool,
-    /// The held stack (a copy; change the player's inventory through the helpers in
-    /// `animal.rs`).
-    pub stack: &'a ItemStack,
-}
+pub use crate::state::context::Interact;
+pub use crate::state::mob::fam::{Ext, FamGoal};
 
 impl Interact<'_, '_> {
     /// Bukkit's `PlayerBucketEntityEvent` (`BUCKET_ENTITY`) before the player puts the target
@@ -417,13 +310,16 @@ pub trait FamilyHooks {
     fn jump_in_liquid(_t: &mut Tick<'_, '_>) -> bool {
         false
     }
-    fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
+    fn ambient_sound(
+        _data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+    ) -> Option<&'static str> {
         Some(m.kind.default_sound(DefaultSound::Ambient))
     }
-    fn hurt_sound(m: &MobData) -> &'static str {
+    fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         m.kind.default_sound(DefaultSound::Hurt)
     }
-    fn death_sound(m: &MobData) -> &'static str {
+    fn death_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         m.kind.default_sound(DefaultSound::Death)
     }
     /// `getBaseExperienceReward`.
@@ -481,7 +377,7 @@ pub trait FamilyHooks {
     /// `PlayerRideableJumping.handleStartJump`: the rider's jump key (strength 0 to 100).
     fn rider_jump(_ents: &mut Entities, _env: &mut Env<'_>, _vehicle: EntityId, _strength: i32) {}
     /// The breeding food (`isFood`).
-    fn is_food(_kind: Kind, _item: u16) -> bool {
+    fn is_food(_game_data: Option<&soulshale_gamedata::GameData>, _kind: Kind, _item: u16) -> bool {
         false
     }
 
@@ -495,7 +391,12 @@ pub trait FamilyHooks {
     /// time of the overworld day.
     fn created(_m: &mut MobData, _game_time: i64, _day_time: i64) {}
     /// `finalizeSpawn` (after `Mob.finalizeSpawn`'s follow range bonus and handedness).
-    fn finalize_spawn(_m: &mut MobData, _ctx: &mut SpawnContext<'_>) {}
+    fn finalize_spawn(
+        _data: Option<&soulshale_gamedata::GameData>,
+        _m: &mut MobData,
+        _ctx: &mut SpawnContext<'_>,
+    ) {
+    }
     /// The draws of the kind's `finalizeSpawn` from the mob's own random (`this.random`;
     /// [`FamilyHooks::finalize_spawn`] gets the level's random as `m.random`).
     fn finalize_spawn_own(_m: &mut MobData) {}
@@ -590,6 +491,7 @@ pub trait FamilyHooks {
     }
     /// `getBreedOffspring` setup of a bred baby (variants, colours, genes).
     fn breed_offspring(
+        _data: Option<&soulshale_gamedata::GameData>,
         _parent: &MobData,
         _partner: &MobData,
         _child: &mut MobData,
@@ -615,7 +517,7 @@ pub trait FamilyHooks {
         u8::from(m.using_item >= 0)
     }
     /// `addAdditionalSaveData` of the kind.
-    fn save(_m: &MobData, _out: &mut Compound) {}
+    fn save(_data: Option<&soulshale_gamedata::GameData>, _m: &MobData, _out: &mut Compound) {}
     /// `readAdditionalSaveData` of the kind.
     fn load(_m: &mut MobData, _tag: &Compound) {}
 
@@ -626,7 +528,13 @@ pub trait FamilyHooks {
     /// The projectile's own NBT.
     fn missile_save(_d: &super::missile::MissileData, _out: &mut Compound) {}
     /// Reads the projectile's own NBT.
-    fn missile_load(_d: &mut super::missile::MissileData, _tag: &Compound) {}
+    fn missile_load(
+        _seeds: &crate::seeds::Seeds,
+        _data: Option<&soulshale_gamedata::GameData>,
+        _d: &mut super::missile::MissileData,
+        _tag: &Compound,
+    ) {
+    }
     /// The projectile's synched data (ids 8 and up).
     fn missile_encode(_w: &mut DataWriter<'_>, _d: &super::missile::MissileData) {}
 
@@ -649,37 +557,6 @@ pub trait FamilyHooks {
     fn goal_tick(_t: &mut Tick<'_, '_>, _g: &mut Self::Goal) {}
 }
 
-/// The kind state of a family mob.
-#[derive(Clone, Debug, Default)]
-pub enum Ext {
-    #[default]
-    None,
-    /// A classic kind with state of its own (creeper, sheep, chicken, enderman).
-    Classic(classic::State),
-    Undead(undead::State),
-    Brainy(brainy::State),
-    Mount(mount::State),
-    /// Boxed: the records are large and most mobs are of other families.
-    Illager(Box<illager::State>),
-    Companion(Box<companion::State>),
-    Wildlife(Box<wildlife::State>),
-    /// Armor stands and mannequins.
-    Decor(Box<crate::decoration::stand::State>),
-    Village(Box<village::State>),
-}
-
-/// A goal of a family.
-#[derive(Clone, Copy, Debug)]
-pub enum FamGoal {
-    Undead(undead::Goal),
-    Illager(illager::Goal),
-    Brainy(brainy::Goal),
-    Mount(mount::Goal),
-    Companion(companion::Goal),
-    Wildlife(wildlife::Goal),
-    Village(village::Goal),
-}
-
 /// Calls a hook of the kind's family; `$classic` for the classic kinds.
 macro_rules! by_family {
     ($kind:expr, $classic:expr, $f:ident($($arg:expr),*)) => {
@@ -700,17 +577,17 @@ macro_rules! by_family {
 
 /// Calls a goal hook of the family the goal belongs to.
 macro_rules! by_goal {
-    ($g:expr, $f:ident($($pre:expr,)* @g $(, $post:expr)*)) => {
+    ($g:expr, $f:ident($($pre:expr,)* @g $($post:expr)*)) => {
         match $g {
-            FamGoal::Undead(g) => <undead::Hooks as FamilyHooks>::$f($($pre,)* g $(, $post)*),
-            FamGoal::Illager(g) => <illager::Hooks as FamilyHooks>::$f($($pre,)* g $(, $post)*),
-            FamGoal::Brainy(g) => <brainy::Hooks as FamilyHooks>::$f($($pre,)* g $(, $post)*),
-            FamGoal::Mount(g) => <mount::Hooks as FamilyHooks>::$f($($pre,)* g $(, $post)*),
+            FamGoal::Undead(g) => <undead::Hooks as FamilyHooks>::$f($($pre,)* g $($post)*),
+            FamGoal::Illager(g) => <illager::Hooks as FamilyHooks>::$f($($pre,)* g $($post)*),
+            FamGoal::Brainy(g) => <brainy::Hooks as FamilyHooks>::$f($($pre,)* g $($post)*),
+            FamGoal::Mount(g) => <mount::Hooks as FamilyHooks>::$f($($pre,)* g $($post)*),
             FamGoal::Companion(g) => {
-                <companion::Hooks as FamilyHooks>::$f($($pre,)* g $(, $post)*)
+                <companion::Hooks as FamilyHooks>::$f($($pre,)* g $($post)*)
             }
-            FamGoal::Wildlife(g) => <wildlife::Hooks as FamilyHooks>::$f($($pre,)* g $(, $post)*),
-            FamGoal::Village(g) => <village::Hooks as FamilyHooks>::$f($($pre,)* g $(, $post)*),
+            FamGoal::Wildlife(g) => <wildlife::Hooks as FamilyHooks>::$f($($pre,)* g $($post)*),
+            FamGoal::Village(g) => <village::Hooks as FamilyHooks>::$f($($pre,)* g $($post)*),
         }
     };
 }
@@ -739,6 +616,10 @@ pub fn sensitive_to_water(kind: Kind) -> bool {
 pub fn fall_damage_immune(kind: Kind) -> bool {
     by_family!(kind, false, fall_damage_immune(kind))
 }
+#[allow(
+    dead_code,
+    reason = "the families keep Vanilla's peaceful rule; no spawn path asks for it yet"
+)]
 pub fn allowed_in_peaceful(kind: Kind) -> bool {
     by_family!(kind, true, allowed_in_peaceful(kind))
 }
@@ -781,14 +662,17 @@ pub fn jump_power_bonus(m: &MobData) -> f32 {
 pub fn jump_in_liquid(t: &mut Tick<'_, '_>) -> bool {
     by_family!(t.mob_ref().kind, false, jump_in_liquid(t))
 }
-pub fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
-    by_family!(m.kind, m.kind.ambient_sound(), ambient_sound(m))
+pub fn ambient_sound(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+) -> Option<&'static str> {
+    by_family!(m.kind, m.kind.ambient_sound(), ambient_sound(data, m))
 }
-pub fn hurt_sound(m: &MobData) -> &'static str {
-    by_family!(m.kind, m.kind.hurt_sound(), hurt_sound(m))
+pub fn hurt_sound(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
+    by_family!(m.kind, m.kind.hurt_sound(), hurt_sound(data, m))
 }
-pub fn death_sound(m: &MobData) -> &'static str {
-    by_family!(m.kind, m.kind.death_sound(), death_sound(m))
+pub fn death_sound(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
+    by_family!(m.kind, m.kind.death_sound(), death_sound(data, m))
 }
 pub fn experience_reward(m: &mut MobData) -> i32 {
     let kind = m.kind;
@@ -842,8 +726,8 @@ pub fn rider_jump(ents: &mut Entities, env: &mut Env<'_>, vehicle: EntityId, str
     };
     by_family!(kind, (), rider_jump(ents, env, vehicle, strength));
 }
-pub fn is_food(kind: Kind, item: u16) -> bool {
-    by_family!(kind, false, is_food(kind, item))
+pub fn is_food(data: Option<&soulshale_gamedata::GameData>, kind: Kind, item: u16) -> bool {
+    by_family!(kind, false, is_food(data, kind, item))
 }
 pub fn init(m: &mut MobData) {
     let kind = m.kind;
@@ -877,12 +761,53 @@ pub fn mob_spawn_part_last(kind: Kind) -> bool {
             | Kind::Axolotl
             | Kind::Fox
             | Kind::Panda
+            | Kind::Parrot
+            | Kind::Ocelot
+            | Kind::PolarBear
+            | Kind::Rabbit
+            | Kind::Pillager
+            | Kind::Evoker
+            | Kind::Illusioner
+            | Kind::Ravager
+            | Kind::Witch
+            | Kind::Piglin
+            | Kind::PiglinBrute
+            | Kind::Hoglin
+            | Kind::Zoglin
+            | Kind::Goat
+            | Kind::Frog
+            | Kind::Armadillo
+            | Kind::Sniffer
+            | Kind::HappyGhast
+            | Kind::Nautilus
+            | Kind::ZombieNautilus
+            | Kind::Squid
+            | Kind::GlowSquid
+            | Kind::Dolphin
+            | Kind::Turtle
+            | Kind::Strider
+            | Kind::Bee
+            | Kind::Mooshroom
+            | Kind::Villager
+            | Kind::WanderingTrader
+            | Kind::SulfurCube
     )
 }
 
-pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+/// The kinds with draws of the level random on both sides of `super.finalizeSpawn`
+/// (`AgeableMob`'s babies or `PatrollingMonster`'s leaders before it, variants or equipment
+/// after it): their `finalize_spawn` runs [`crate::mob::kinds::mob_spawn_part`] itself.
+pub fn mob_spawn_part_inside(kind: Kind) -> bool {
+    matches!(kind, Kind::Cat | Kind::Vindicator)
+}
+
+pub fn finalize_spawn(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+) {
     let kind = m.kind;
-    by_family!(kind, (), finalize_spawn(m, ctx));
+    by_family!(kind, (), finalize_spawn(data, m, ctx));
 }
 pub fn finalize_spawn_own(m: &mut MobData) {
     let kind = m.kind;
@@ -997,6 +922,7 @@ pub fn rider_controls_mob(m: &MobData) -> bool {
     by_family!(m.kind, false, rider_controls_mob(m))
 }
 pub fn breed_offspring(
+    data: Option<&soulshale_gamedata::GameData>,
     parent: &MobData,
     partner: &MobData,
     child: &mut MobData,
@@ -1005,7 +931,7 @@ pub fn breed_offspring(
     by_family!(
         parent.kind,
         (),
-        breed_offspring(parent, partner, child, random)
+        breed_offspring(data, parent, partner, child, random)
     );
 }
 pub fn encode_data(w: &mut DataWriter<'_>, m: &MobData) {
@@ -1020,8 +946,8 @@ pub fn wants_to_pick_up(t: &Tick<'_, '_>, stack: &ItemStack) -> bool {
 pub fn living_flags(m: &MobData) -> u8 {
     by_family!(m.kind, u8::from(m.using_item >= 0), living_flags(m))
 }
-pub fn save(m: &MobData, out: &mut Compound) {
-    by_family!(m.kind, (), save(m, out));
+pub fn save(data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
+    by_family!(m.kind, (), save(data, m, out));
 }
 pub fn load(m: &mut MobData, tag: &Compound) {
     let kind = m.kind;
@@ -1055,9 +981,14 @@ pub fn missile_tick(
 pub fn missile_save(d: &super::missile::MissileData, out: &mut Compound) {
     by_missile!(d.kind, missile_save(d, out));
 }
-pub fn missile_load(d: &mut super::missile::MissileData, tag: &Compound) {
+pub fn missile_load(
+    seeds: &crate::seeds::Seeds,
+    data: Option<&soulshale_gamedata::GameData>,
+    d: &mut super::missile::MissileData,
+    tag: &Compound,
+) {
     let kind = d.kind;
-    by_missile!(kind, missile_load(d, tag));
+    by_missile!(kind, missile_load(seeds, data, d, tag));
 }
 pub fn missile_encode(w: &mut DataWriter<'_>, d: &super::missile::MissileData) {
     by_missile!(d.kind, missile_encode(w, d));
@@ -1089,6 +1020,13 @@ pub fn goal_tick(t: &mut Tick<'_, '_>, g: &mut FamGoal) {
 /// (`makeBrain(packed)`): sensors with new random delays from the mob's random, every
 /// behaviour stopped, only the saved memories.
 pub fn reload_brain(m: &mut MobData, tag: &Compound) {
+    // An adult happy ghast keeps the brain its constructor made without using it: the load
+    // still makes it anew (its sensors draw their start delays).
+    if m.kind == Kind::HappyGhast && !m.baby && tag.get("Brain").is_some() {
+        mount::ai::happy_ghast_brain(m);
+        m.brain = None;
+        return;
+    }
     if m.brain.is_none() || tag.get("Brain").is_none() {
         return;
     }
@@ -1162,7 +1100,7 @@ pub(crate) fn set_bucket_data(stack: &mut ItemStack, data: Compound) {
 
 /// `loadDefaultDataFromBucketTag`'s entity flags (`NoGravity`, `Glowing`, `Invulnerable`) of
 /// the bucket's `bucket_entity_data` on the spawned mob.
-pub fn load_bucket_flags(ents: &mut crate::entities::Entities, id: EntityId, stack: &ItemStack) {
+pub fn load_bucket_flags(ents: &mut crate::state::Entities, id: EntityId, stack: &ItemStack) {
     use soulshale_world::entity::EntityFlags;
     let Some(soulshale_nbt::Tag::Compound(tag)) = soulshale_data::registry::DATA_COMPONENT_TYPE
         .id("minecraft:bucket_entity_data")
@@ -1173,7 +1111,7 @@ pub fn load_bucket_flags(ents: &mut crate::entities::Entities, id: EntityId, sta
     };
     let glowing_effect = ents
         .mob(id)
-        .is_some_and(|m| m.effects.has(crate::effect::MobEffect::GLOWING));
+        .is_some_and(|m| m.effects.has(soulshale_item::effect::MobEffect::GLOWING));
     let Some(mut e) = ents.store.get_mut(id) else {
         return;
     };
@@ -1183,7 +1121,7 @@ pub fn load_bucket_flags(ents: &mut crate::entities::Entities, id: EntityId, sta
         ("Glowing", EntityFlags::GLOWING_TAG),
         ("Invulnerable", EntityFlags::INVULNERABLE),
     ] {
-        if let Some(v) = crate::mob::entity_nbt::get_bool(&tag, key) {
+        if let Some(v) = tag.get_bool(key) {
             e.set_flags(flag, v);
         }
     }
@@ -1208,17 +1146,13 @@ pub fn load_from_bucket(m: &mut MobData, stack: &crate::item::ItemStack) {
         Some(soulshale_nbt::Tag::Compound(c)) => c,
         _ => &empty,
     };
-    let flag = |key: &str| match tag.get(key) {
-        Some(soulshale_nbt::Tag::Byte(v)) => Some(*v != 0),
-        _ => None,
-    };
-    if let Some(v) = flag("NoAI") {
+    if let Some(v) = tag.get_bool("NoAI") {
         m.no_ai = v;
     }
-    if let Some(v) = flag("Silent") {
+    if let Some(v) = tag.get_bool("Silent") {
         m.silent = v;
     }
-    if flag("PersistenceRequired") == Some(true) {
+    if tag.get_bool_or("PersistenceRequired", false) {
         m.persistent = true;
     }
     if let Some(soulshale_nbt::Tag::Float(h)) = tag.get("Health") {
@@ -1233,7 +1167,7 @@ pub fn load_from_bucket(m: &mut MobData, stack: &crate::item::ItemStack) {
                 m.age = *age;
                 m.baby = m.age < 0;
             }
-            m.age_locked = flag("AgeLocked").unwrap_or(false);
+            m.age_locked = tag.get_bool_or("AgeLocked", false);
             if let Some(b) = m.brain.as_deref_mut() {
                 let cooldown = super::brain::MemoryType::HasHuntingCooldown;
                 match tag
@@ -1252,14 +1186,14 @@ pub fn load_from_bucket(m: &mut MobData, stack: &crate::item::ItemStack) {
                 s.tadpole_age = *age;
             }
             s.from_bucket = true;
-            m.age_locked = flag("AgeLocked").unwrap_or(false);
+            m.age_locked = tag.get_bool_or("AgeLocked", false);
         }
         Kind::SulfurCube => {
             let age = match tag.get("age") {
                 Some(soulshale_nbt::Tag::Int(age)) => *age,
                 _ => 0,
             };
-            undead::cubes::load_from_bucket(m, age, flag("age_locked").unwrap_or(false));
+            undead::cubes::load_from_bucket(m, age, tag.get_bool_or("age_locked", false));
         }
         _ => {}
     }

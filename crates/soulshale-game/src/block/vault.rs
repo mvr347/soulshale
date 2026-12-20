@@ -11,6 +11,9 @@
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::{OMINOUS, VAULT_STATE};
+pub use soulshale_data::block::values::VaultState;
+use soulshale_data::registry::qualify;
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_world::entity::EntityId;
 
@@ -18,68 +21,22 @@ use super::sound_id;
 use super::trial_spawner::{Detected, detect_players, spawn_item_up, uuid_list, uuid_list_tag};
 use crate::inventory::{stack_from_nbt, stack_to_nbt};
 use crate::item::ItemStack;
-use crate::level::block_entity::BlockEntity;
-use crate::level::{Level, SOUND_BLOCKS, update};
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
+use crate::update;
 
 /// The reward table of a vault without its own (`TRIAL_CHAMBERS_REWARD`).
 const DEFAULT_LOOT_TABLE: &str = "minecraft:chests/trial_chambers/reward";
 /// `MAX_REWARD_PLAYERS`.
 const MAX_REWARD_PLAYERS: usize = 128;
 
-/// `VaultState`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VaultState {
-    Inactive,
-    Active,
-    Unlocking,
-    Ejecting,
+/// `VaultState` of a block state (`inactive` for blocks without it).
+pub fn vault_state(state: BlockState) -> VaultState {
+    state.get(VAULT_STATE).unwrap_or(VaultState::Inactive)
 }
 
-impl VaultState {
-    /// The property value.
-    pub fn name(self) -> &'static str {
-        match self {
-            VaultState::Inactive => "inactive",
-            VaultState::Active => "active",
-            VaultState::Unlocking => "unlocking",
-            VaultState::Ejecting => "ejecting",
-        }
-    }
-
-    /// The state of a block state.
-    pub fn of(state: BlockState) -> VaultState {
-        match state.value("vault_state") {
-            Some("active") => VaultState::Active,
-            Some("unlocking") => VaultState::Unlocking,
-            Some("ejecting") => VaultState::Ejecting,
-            _ => VaultState::Inactive,
-        }
-    }
-}
-
-/// The block entity of a vault.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Vault {
-    // `VaultConfig`.
-    pub loot_table: String,
-    pub activation_range: f64,
-    pub deactivation_range: f64,
-    pub key_item: ItemStack,
-    pub override_loot_table_to_display: Option<String>,
-    // `VaultServerData`.
-    /// `rewardedPlayers`, oldest first.
-    pub rewarded_players: Vec<u128>,
-    pub state_updating_resumes_at: i64,
-    pub items_to_eject: Vec<ItemStack>,
-    pub total_ejections_needed: i32,
-    pub last_insert_fail: i64,
-    server_dirty: bool,
-    // `VaultSharedData`.
-    pub display_item: ItemStack,
-    pub connected_players: Vec<u128>,
-    pub connected_particles_range: f64,
-    shared_dirty: bool,
-}
+pub use crate::state::block::vault::Vault;
 
 fn trial_key() -> ItemStack {
     soulshale_data::registry::ITEM
@@ -117,21 +74,13 @@ fn double(c: &Compound, key: &str) -> Option<f64> {
     }
 }
 
-fn qualify(id: &str) -> String {
-    if id.contains(':') {
-        id.to_owned()
-    } else {
-        format!("minecraft:{id}")
-    }
-}
-
 impl Vault {
     /// `VaultBlockEntity.loadAdditional`.
     pub fn load(nbt: &Compound) -> Vault {
         let mut v = Vault::default();
         if let Some(Tag::Compound(config)) = nbt.get("config") {
             if let Some(t) = config.get("loot_table").and_then(Tag::as_str) {
-                v.loot_table = qualify(t);
+                v.loot_table = qualify(t).into_owned();
             }
             v.activation_range = double(config, "activation_range").unwrap_or(4.0);
             v.deactivation_range = double(config, "deactivation_range").unwrap_or(4.5);
@@ -144,7 +93,7 @@ impl Vault {
             v.override_loot_table_to_display = config
                 .get("override_loot_table_to_display")
                 .and_then(Tag::as_str)
-                .map(qualify);
+                .map(|s| qualify(s).into_owned());
             // `VaultConfig.validate`: an activation range above the deactivation range fails
             // the codec, and the default config applies.
             if v.activation_range > v.deactivation_range {
@@ -365,7 +314,8 @@ fn state_for_connected_players(level: &mut Level, pos: BlockPos, range: f64) -> 
 
 /// A random item of the display loot table (`getRandomDisplayItemFromLootTable`).
 fn random_display_item(level: &mut Level, pos: BlockPos, table: &str) -> ItemStack {
-    let Some(data) = crate::player::play::game_data() else {
+    let level_data = level.game_data_arc().cloned();
+    let Some(data) = level_data.as_deref() else {
         return ItemStack::EMPTY;
     };
     let mut items = Vec::new();
@@ -375,7 +325,13 @@ fn random_display_item(level: &mut Level, pos: BlockPos, table: &str) -> ItemSta
         f64::from(pos.y) + 0.5,
         f64::from(pos.z) + 0.5,
     );
-    data.random_items(table, Some(origin), level.random(), &mut items);
+    data.random_items(
+        level_data.as_deref(),
+        table,
+        Some(origin),
+        level.random(),
+        &mut items,
+    );
     if items.is_empty() {
         return ItemStack::EMPTY;
     }
@@ -399,16 +355,16 @@ fn cycle_display_item(level: &mut Level, pos: BlockPos, state: VaultState) {
         .unwrap_or_else(|| v.loot_table.clone());
     let mut item = random_display_item(level, pos, &table);
     // `VAULT_DISPLAY_ITEM` (Bukkit's `VaultDisplayItemEvent`).
-    if let Some(ev) = super::hook_events::fire(
-        level,
-        soulshale_abi::events::event::VAULT_DISPLAY_ITEM,
-        || crate::hooks::Event {
-            pos,
-            state: Some(level.block(pos)),
-            item: crate::hooks::item_snbt(&item),
-            ..crate::hooks::Event::default()
-        },
-    ) {
+    if let Some(ev) =
+        super::hook_events::fire(level, crate::hooks::EventKind::VaultDisplayItem, |base| {
+            crate::hooks::Event {
+                pos,
+                state: Some(level.block(pos)),
+                item: crate::hooks::item_snbt(&item),
+                ..base
+            }
+        })
+    {
         if ev.cancelled {
             return;
         }
@@ -458,21 +414,19 @@ fn set_vault_state(
     to: VaultState,
     player: u128,
 ) {
-    let from = VaultState::of(block);
-    let ominous = block.value("ominous") == Some("true");
-    if let Some(next) = block.with("vault_state", to.name()) {
+    let from = vault_state(block);
+    let ominous = block.get(OMINOUS) == Some(true);
+    if let Some(next) = block.with(VAULT_STATE, to) {
         // `VAULT_CHANGE_STATE` (Paper's `VaultChangeStateEvent`): cancelled, it stays.
-        if !super::hook_events::passes(
-            level,
-            soulshale_abi::events::event::VAULT_CHANGE_STATE,
-            || crate::hooks::Event {
+        if !super::hook_events::passes(level, crate::hooks::EventKind::VaultChangeState, |base| {
+            crate::hooks::Event {
                 pos,
                 player,
                 key: super::hook_events::state_text(block),
                 state: Some(next),
-                ..crate::hooks::Event::default()
-            },
-        ) {
+                ..base
+            }
+        }) {
             return;
         }
         level.set_block(pos, next, update::ALL);
@@ -531,7 +485,7 @@ fn tick_and_get_next(level: &mut Level, pos: BlockPos, state: VaultState) -> Vau
 /// `VaultBlockEntity.Server.tick`.
 pub fn tick(level: &mut Level, pos: BlockPos, block: BlockState) {
     let time = level.game_time();
-    let state = VaultState::of(block);
+    let state = vault_state(block);
     if time % 20 == 0 && state == VaultState::Active {
         cycle_display_item(level, pos, state);
     }
@@ -564,7 +518,7 @@ pub fn use_item_on(
     stack: &ItemStack,
 ) -> Option<bool> {
     let block = level.block(pos);
-    if stack.is_empty() || VaultState::of(block) != VaultState::Active {
+    if stack.is_empty() || vault_state(block) != VaultState::Active {
         return None;
     }
     let time = level.game_time();

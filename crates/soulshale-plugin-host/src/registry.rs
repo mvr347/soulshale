@@ -2,13 +2,14 @@
 //! (`soulshale.data` 1.7 `modify_registry`, Paper's `RegistryEntryAddEvent`). They are
 //! registered in `load`, run once per start and are freed when their plugin is unloaded.
 
+use crate::lockcheck::CheckedMutex;
 use std::ffi::c_void;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 
 use soulshale_abi::{self as abi, status};
-use soulshale_data::dynamic_registries::{DIMENSION, WORLD};
 
+use crate::user::UserData;
 use crate::{Inner, Plugin, PluginHost};
 
 /// One change a plugin registered.
@@ -19,56 +20,32 @@ pub(crate) struct Modifier {
     /// The one entry it changes; empty for all.
     entry: String,
     run: abi::data::RegistryEntryFn,
-    drop: Option<abi::DropFn>,
-    user: *mut c_void,
+    user: UserData,
 }
 
-impl Drop for Modifier {
-    fn drop(&mut self) {
-        let (Some(drop), Some(plugin)) = (self.drop, self.plugin.upgrade()) else {
-            return;
-        };
-        let user = self.user;
-        plugin.call_always("dropping a registry change's data", || {
-            // SAFETY: the plugin's drop function takes its own data, once.
-            unsafe { drop(user) };
-            status::OK
-        });
-    }
-}
-
-/// The registered changes, in plugin load order.
+/// The registered changes, in plugin load order. Shared: a change runs outside the lock
+/// (its plugin may register further changes from it).
 #[derive(Default)]
 pub(crate) struct Modifiers {
-    list: Mutex<Vec<Modifier>>,
+    list: CheckedMutex<Vec<Arc<Modifier>>>,
 }
-
-// SAFETY: `user` is the plugin's data, which it declares usable from the starting thread (the
-// only one that calls `run`) and its unloading.
-unsafe impl Send for Modifiers {}
-// SAFETY: as above; the list is behind a mutex.
-unsafe impl Sync for Modifiers {}
 
 impl Modifiers {
     pub(crate) fn add(
         &self,
         plugin: &Arc<Plugin>,
         spec: &abi::data::RegistryModifierSpec,
+        registries: &[String],
     ) -> crate::api::Result<()> {
         if (spec.size as usize) < size_of::<abi::data::RegistryModifierSpec>() {
             return Err(crate::api::Error::invalid("the spec is too small"));
         }
         // SAFETY: the plugin's strings are valid for the call.
-        let (registry, entry) = unsafe {
-            (
-                crate::context::str_checked(spec.registry),
-                crate::context::str_checked(spec.entry),
-            )
-        };
+        let (registry, entry) = unsafe { (spec.registry.to_str(), spec.entry.to_str()) };
         let (Some(registry), Some(entry)) = (registry, entry) else {
             return Err(crate::api::Error::invalid("registry or entry is not UTF-8"));
         };
-        if !WORLD.iter().chain(DIMENSION.iter()).any(|r| *r == registry) {
+        if !registries.iter().any(|r| r == registry) {
             return Err(crate::api::Error::not_found(format!(
                 "{registry} is not a data-driven registry"
             )));
@@ -79,8 +56,12 @@ impl Modifiers {
             registry: registry.to_owned(),
             entry: entry.to_owned(),
             run: spec.run,
-            drop: spec.drop,
-            user: spec.user,
+            user: UserData::new(
+                plugin,
+                spec.user,
+                spec.drop,
+                "dropping a registry change's data",
+            ),
         };
         let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
         // Plugins in load order; a plugin's own in registration order.
@@ -88,13 +69,13 @@ impl Modifiers {
             .iter()
             .position(|m| m.local > modifier.local)
             .unwrap_or(list.len());
-        list.insert(at, modifier);
+        list.insert(at, Arc::new(modifier));
         Ok(())
     }
 
     /// Removes (and frees) a plugin's changes.
     pub(crate) fn remove_plugin(&self, local: u32) {
-        let removed: Vec<Modifier> = {
+        let removed: Vec<Arc<Modifier>> = {
             let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
             let (gone, kept) = std::mem::take(&mut *list)
                 .into_iter()
@@ -122,12 +103,17 @@ impl Modifiers {
     }
 
     fn modify(&self, registry: &str, id: &str, json: &str) -> Option<String> {
-        let list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut current: Option<String> = None;
-        for m in list
+        // Taken out of the lock before the plugins run: a change may register another one.
+        let matching: Vec<Arc<Modifier>> = self
+            .list
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|m| m.registry == registry && (m.entry.is_empty() || m.entry == id))
-        {
+            .cloned()
+            .collect();
+        let mut current: Option<String> = None;
+        for m in &matching {
             let Some(plugin) = m.plugin.upgrade() else {
                 continue;
             };
@@ -138,7 +124,7 @@ impl Modifiers {
                 set: set_replacement,
             };
             let seen = current.as_deref().unwrap_or(json);
-            let (run, user) = (m.run, m.user);
+            let (run, user) = (m.run, m.user.ptr());
             let code = plugin.call_always("changing a registry entry", || {
                 // SAFETY: the plugin's function with its own data; the strings and the out
                 // record outlive the call.
@@ -173,7 +159,7 @@ unsafe extern "C" fn set_replacement(state: *mut c_void, text: abi::Str, _format
             return;
         };
         // SAFETY: the plugin's string is valid for the call.
-        if let Some(text) = unsafe { crate::context::str_checked(text) } {
+        if let Some(text) = unsafe { text.to_str() } {
             out.0 = Some(text.to_owned());
         }
     }));
@@ -209,6 +195,7 @@ impl Inner {
                 "registry entries are changed in load",
             ));
         }
-        self.registry_modifiers.add(plugin, spec)
+        self.registry_modifiers
+            .add(plugin, spec, &self.settings.data_registries)
     }
 }

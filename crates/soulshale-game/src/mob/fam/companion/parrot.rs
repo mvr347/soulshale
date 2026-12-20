@@ -8,31 +8,16 @@ use soulshale_world::entity::EntityId;
 use super::{
     G, Goal as FamGoal, Interact, SpawnContext, consume, dirty, event, fam, in_tag, st_mut,
 };
-use crate::level::Level;
 use crate::mob::animal::Interaction;
 use crate::mob::fam::SpawnReason;
 use crate::mob::goals::{flag, reduced};
 use crate::mob::kinds::Kind;
 use crate::mob::nav::{MoveKind, NavKind};
 use crate::mob::{MobData, Tick, nav, randompos};
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Level;
 
-/// The parrot goals.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// `ParrotWanderGoal` (`WaterAvoidingRandomFlyingGoal` preferring trees).
-    Wander { speed: f64, wanted: Vec3 },
-    /// `FollowMobGoal(mob, 1.0, 3.0, 7.0)`.
-    FollowMob {
-        following: Option<EntityId>,
-        recalc: i32,
-    },
-    /// `LandOnOwnersShoulderGoal`.
-    LandOnShoulder {
-        /// `isSittingOnShoulder`.
-        sitting: bool,
-    },
-}
+pub use crate::state::mob::fam::companion::parrot::Goal;
 
 pub fn flags(g: &Goal) -> u8 {
     match g {
@@ -112,6 +97,7 @@ const MOB_SOUNDS: &[(Kind, &str)] = &[
     ),
     (Kind::Endermite, "minecraft:entity.parrot.imitate.endermite"),
     (Kind::Evoker, "minecraft:entity.parrot.imitate.evoker"),
+    (Kind::Frostbite, "minecraft:entity.parrot.imitate.frostbite"),
     (Kind::Ghast, "minecraft:entity.parrot.imitate.ghast"),
     (Kind::HappyGhast, "minecraft:intentionally_empty"),
     (Kind::Guardian, "minecraft:entity.parrot.imitate.guardian"),
@@ -229,7 +215,7 @@ fn imitate_nearby(t: &mut Tick<'_, '_>) {
 /// with the level's `random`: the imitated sound and its pitch, `None` when it plays none
 /// (`ids` is scratch space).
 pub fn imitation(
-    ents: &crate::entities::Entities,
+    ents: &crate::state::Entities,
     area: &soulshale_base::Aabb,
     random: &mut impl RandomSource,
     ids: &mut Vec<EntityId>,
@@ -270,7 +256,13 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         return Interaction::Pass;
     };
     let tame = m.tame;
-    if !tame && in_tag(ix.stack, "minecraft:parrot_food") {
+    if !tame
+        && in_tag(
+            ix.level.game_data(),
+            ix.stack,
+            soulshale_data::tags::item::PARROT_FOOD,
+        )
+    {
         consume(ix);
         let pitch = ix.ents.mob_mut(ix.target).map_or(1.0, |m| {
             1.0 + (m.random.next_float() - m.random.next_float()) * 0.2
@@ -287,7 +279,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
                 super::tame_by(m, o);
             }
             let (target, player) = (ix.target, ix.player);
-            crate::mob::tame::award_tame(ix.ents, target, player);
+            crate::mob::tame::award_tame(ix.level.game_data(), ix.ents, target, player);
             event(ix, 7);
         } else {
             event(ix, 6);
@@ -295,12 +287,21 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         dirty(ix);
         return Interaction::Success;
     }
-    if in_tag(ix.stack, "minecraft:parrot_poisonous_food") {
+    if in_tag(
+        ix.level.game_data(),
+        ix.stack,
+        soulshale_data::tags::item::PARROT_POISONOUS_FOOD,
+    ) {
         consume(ix);
         if let Some(m) = ix.ents.mob_mut(ix.target) {
             crate::effect::living::add_to_mob(
+                ix.level.game_data(),
                 m,
-                crate::effect::EffectInstance::new(crate::effect::MobEffect::POISON, 900, 0),
+                soulshale_item::effect::EffectInstance::new(
+                    soulshale_item::effect::MobEffect::POISON,
+                    900,
+                    0,
+                ),
             );
         }
         let kind = ix.env.types.player_attack;
@@ -367,7 +368,7 @@ fn tree_pos(t: &Tick<'_, '_>) -> Option<Vec3> {
                 let below = t.level.block(BlockPos::new(x, y - 1, z));
                 // `instanceof LeavesBlock || #logs`.
                 let sit = below.block().name().ends_with("_leaves")
-                    || crate::block::place::tags::LOGS.has(below);
+                    || crate::block::place::tags::LOGS.has(t.level.game_data(), below);
                 if sit
                     && t.level.block(pos).is_air()
                     && t.level.block(BlockPos::new(x, y + 1, z)).is_air()
@@ -460,7 +461,7 @@ fn set_on_shoulder(t: &mut Tick<'_, '_>, owner: EntityId) -> bool {
     let Some(core) = t.ents.store.get(t.id) else {
         return false;
     };
-    let tag = crate::mob::nbt::save_mob(&core, t.mob_ref());
+    let tag = crate::mob::nbt::save_mob(t.level.game_data(), &core, t.mob_ref());
     let game_time = t.game_time();
     let Some(p) = t.ents.player_mut(owner) else {
         return false;
@@ -565,7 +566,7 @@ mod tests {
 
     use super::*;
 
-    fn spawn(ents: &mut crate::entities::Entities, kind: Kind, nid: i32, x: f64) -> EntityId {
+    fn spawn(ents: &mut crate::state::Entities, kind: Kind, nid: i32, x: f64) -> EntityId {
         let new = NewEntity::new(kind.type_id(), NetworkId(nid), 0, Vec3::new(x, 64.0, 0.0));
         ents.spawn_mob(new, MobData::new(kind, 1))
     }
@@ -574,7 +575,7 @@ mod tests {
     /// an imitable mob within the area, never of the others, then its pitch.
     #[test]
     fn imitates_only_imitable_mobs() {
-        let mut ents = crate::entities::Entities::default();
+        let mut ents = crate::state::Entities::default();
         spawn(&mut ents, Kind::Cow, 1, 2.0);
         let area = soulshale_base::Aabb::new(-20.0, 44.0, -20.0, 20.0, 84.0, 20.0);
         let mut ids = Vec::new();

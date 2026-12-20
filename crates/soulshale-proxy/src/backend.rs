@@ -84,7 +84,7 @@ pub(crate) struct Player {
     /// The client's compression threshold, offered to backends for a trusted link; `None` if
     /// the link is off.
     pub(crate) link_threshold: Option<i32>,
-    /// [`velocity::Standing::bits`] of the player for the next login (admin, vanished).
+    /// [`velocity::Standing::bits`] of the player for the next login (admin).
     pub(crate) standing: Arc<std::sync::atomic::AtomicU8>,
 }
 
@@ -109,8 +109,7 @@ async fn login(name: Arc<str>, address: &str, player: &Player) -> Result<Backend
     rx.set_state(State::Login);
     let (host, port) = address
         .rsplit_once(':')
-        .map(|(h, p)| (h, p.parse().unwrap_or(25565)))
-        .unwrap_or((address, 25565));
+        .map_or((address, 25565), |(h, p)| (h, p.parse().unwrap_or(25565)));
     let fail = |e: soulshale_protocol::Error| format!("protocol error: {e}");
     let host = match player.forwarding {
         Forwarding::Legacy => legacy_host(host, player, None),
@@ -143,6 +142,7 @@ async fn login(name: Arc<str>, address: &str, player: &Player) -> Result<Backend
     tx.flush(flush_timeout).await.map_err(io)?;
     let mut answer = Vec::new();
     let mut linked = false;
+    let mut threshold = -1;
     loop {
         let packet = loop {
             if let Some(frame) = rx.decoder.next_frame().map_err(fail)? {
@@ -200,11 +200,9 @@ async fn login(name: Arc<str>, address: &str, player: &Player) -> Result<Backend
                     payload: None,
                 })
                 .map_err(fail)?,
-            ClientboundLogin::LoginCompression(c) => {
-                rx.decoder.set_compression(c.threshold);
-                tx.encoder.set_compression(c.threshold);
-            }
-            ClientboundLogin::EncryptionRequest(_) => {
+            // 26.4: announced here, turned on after `login_acknowledged`.
+            ClientboundLogin::SetupCompression(c) => threshold = c.threshold,
+            ClientboundLogin::ApplyOptions(_) | ClientboundLogin::KeyRequest(_) => {
                 return Err(
                     "the server is in online mode without proxy forwarding (configure modern \
                      forwarding with the proxy's secret)"
@@ -221,6 +219,10 @@ async fn login(name: Arc<str>, address: &str, player: &Player) -> Result<Backend
                 }
                 tx.send(&LoginAcknowledged).map_err(fail)?;
                 tx.flush(flush_timeout).await.map_err(io)?;
+                if f.options & soulshale_protocol::packets::login::options::COMPRESSION != 0 {
+                    rx.decoder.set_compression(threshold);
+                    tx.encoder.set_compression(threshold);
+                }
                 // From here on the backend sends configuration and play packets.
                 rx.set_state(State::Play);
                 // Passing frames on is only valid with the threshold the client uses.
@@ -344,7 +346,9 @@ mod tests {
     use std::io::{Read, Write};
 
     use soulshale_protocol::frame::{FrameDecoder, FrameEncoder};
-    use soulshale_protocol::packets::login::{CustomQuery, LoginCompression, LoginFinished};
+    use soulshale_protocol::packets::login::{
+        CustomQuery, LoginFinished, SetupCompression, options,
+    };
     use soulshale_protocol::sets::ServerboundLogin;
     use soulshale_protocol::types::{Identifier, Uuid};
 
@@ -357,6 +361,7 @@ mod tests {
     fn fake_backend(offer: bool, threshold: i32) -> (String, std::thread::JoinHandle<Option<i32>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
+        #[allow(clippy::disallowed_methods, reason = "a test thread")]
         let thread = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             let secret = Secret::new(SECRET).unwrap();
@@ -404,7 +409,7 @@ mod tests {
             }
             socket.write_all(&out).unwrap();
             let mut link = None;
-            for _ in 0..1 + usize::from(offer) {
+            for _ in 0..=usize::from(offer) {
                 let ServerboundLogin::CustomQueryAnswer(answer) =
                     ServerboundLogin::decode(&next(&mut socket, &mut decoder)).unwrap()
                 else {
@@ -420,10 +425,8 @@ mod tests {
             }
             out.clear();
             encoder
-                .packet(&LoginCompression { threshold }, &mut out)
+                .packet(&SetupCompression { threshold }, &mut out)
                 .unwrap();
-            encoder.set_compression(threshold);
-            decoder.set_compression(threshold);
             encoder
                 .packet(
                     &LoginFinished {
@@ -433,6 +436,7 @@ mod tests {
                             properties: Vec::new(),
                         },
                         session_id: Uuid(0),
+                        options: options::COMPRESSION,
                     },
                     &mut out,
                 )
@@ -442,6 +446,8 @@ mod tests {
                 ServerboundLogin::decode(&next(&mut socket, &mut decoder)).unwrap(),
                 ServerboundLogin::LoginAcknowledged(_)
             ));
+            encoder.set_compression(threshold);
+            decoder.set_compression(threshold);
             link
         });
         (address, thread)

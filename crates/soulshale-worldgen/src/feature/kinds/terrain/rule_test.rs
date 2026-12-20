@@ -8,9 +8,10 @@ use soulshale_data::block::{BlockId, BlockState};
 
 use super::state_field;
 use crate::Error;
+use crate::blocks::BlockSet;
 use crate::blocks::parse_block_state;
-use crate::blocks::{BlockSet, qualify};
 use crate::feature::{FeatureParser, field, float_field, int_field};
+use soulshale_data::registry::qualify;
 
 /// A rule test on a block state at a position.
 #[derive(Clone, Debug)]
@@ -124,7 +125,9 @@ impl RuleTest {
                 breaks.push(max_inclusive.saturating_add(1));
             }
             Self::AllOf(rules) | Self::AnyOf(rules) => {
-                rules.iter().for_each(|rule| rule.height_breaks(breaks));
+                for rule in rules {
+                    rule.height_breaks(breaks);
+                }
             }
             Self::Not(rule) => rule.height_breaks(breaks),
             _ => {}

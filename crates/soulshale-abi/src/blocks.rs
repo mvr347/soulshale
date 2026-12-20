@@ -11,7 +11,9 @@ decl! {
         pub mod set_mode: u32 {
             /// Vanilla's `setBlock` with neighbour and shape updates.
             UPDATE = 0,
-            /// Without neighbour and shape updates (no physics); clients still see the change.
+            /// Without physics (Paper API semantics of `Block.setType(type, false)`): no
+            /// neighbour or shape updates and no `onPlace` of the new block (a sponge does not
+            /// absorb, TNT does not prime, fluids do not flow); clients still see the change.
             NO_PHYSICS = 1,
             /// Since 1.8. A bit for `UPDATE` or `NO_PHYSICS`: a block entity the change removes
             /// goes without its side effects (Vanilla's `UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`),
@@ -63,6 +65,16 @@ decl! {
             /// Since 1.7. Whether an ender chest cannot be opened (`EnderChestBlock`: a block
             /// that conducts redstone above it), read only.
             ENDER_CHEST_BLOCKED = 10,
+            /// Since 1.11. Write true to remove the custom name of a block entity.
+            CLEAR_CUSTOM_NAME = 11,
+            /// Since 1.11. Write true to clear a skull's profile.
+            CLEAR_PROFILE = 12,
+            /// Since 1.11. Write true to clear a skull's note block sound.
+            CLEAR_NOTE_BLOCK_SOUND = 13,
+            /// Since 1.11. Write true to clear an end gateway's exit position.
+            CLEAR_EXIT_PORTAL = 14,
+            /// Since 1.11. Write true to clear a beehive's flower position.
+            CLEAR_FLOWER = 15,
         }
         /// Since 1.7. Actions of [`Blocks::act`] on the block at a position. Each says what it
         /// takes from [`BlockActionSpec`] and what it writes; [`status::INVALID_ARGUMENT`] for
@@ -92,6 +104,9 @@ decl! {
             /// Writes where the resin went as a [`value_tag::VEC3`] block position, none when
             /// nowhere.
             CREAKING_HEART_SPREAD = 7,
+            /// Since 1.12. Break as player `target` now. Writes whether removal succeeded.
+            /// Requires exclusive access to both the player and the loaded block.
+            BREAK_AS_PLAYER = 8,
         }
         /// What `destroy` does besides removing the block. Since 1.1.
         pub mod destroy_flag: u32 {
@@ -134,6 +149,18 @@ decl! {
             /// The rim of the face (a bell's support).
             RIGID = 2,
         }
+        /// Since 1.10. The heightmaps of a chunk Vanilla keeps (`Heightmap.Types`) for
+        /// `heights`.
+        pub mod heightmap: u32 {
+            /// The highest block that is not air (`WORLD_SURFACE`).
+            WORLD_SURFACE = 0,
+            /// The highest block that blocks motion (`OCEAN_FLOOR`).
+            OCEAN_FLOOR = 1,
+            /// The highest block that blocks motion or holds a fluid (`MOTION_BLOCKING`).
+            MOTION_BLOCKING = 2,
+            /// As `MOTION_BLOCKING` without leaves (`MOTION_BLOCKING_NO_LEAVES`).
+            MOTION_BLOCKING_NO_LEAVES = 3,
+        }
     }
     structs {
         /// The light at a position.
@@ -157,6 +184,23 @@ decl! {
             pub at: BlockPos,
             /// Text the action takes, empty otherwise.
             pub data: Str,
+        }
+        /// Since 1.12. A single block and optional block entity change.
+        pub struct BlockUpdate {
+            /// Record size in bytes.
+            pub size: u32,
+            /// Target state.
+            pub state: BlockState,
+            /// One of [`set_mode`]. Replacement always suppresses container drops.
+            pub mode: u32,
+            /// Allow changing the block type.
+            pub force: Bool,
+            /// Required live block entity identity, or zero for an unbound snapshot.
+            pub identity: u32,
+            /// Top-level replacements as a binary named compound, or empty.
+            pub nbt: Bytes,
+            /// Top-level fields to remove.
+            pub remove: Items<Str>,
         }
         /// Since 1.9. A world's read key ([`Blocks::read_key`]): opaque, compared only for
         /// equality of both fields.
@@ -188,7 +232,7 @@ interface! {
     /// Blocks on their owner. States are numeric ([`BlockState`]); `parse_state` and
     /// `state_text` convert them from and to text. Block arrays over a [`BlockBox`] are indexed
     /// `((y - min.y) * size_z + (z - min.z)) * size_x + (x - min.x)`.
-    pub interface Blocks = "soulshale.blocks" (1, 9), export soulshale_blocks {
+    pub interface Blocks = "soulshale.blocks" (1, 12), export soulshale_blocks {
         /// The state of a text (`minecraft:stone`, `minecraft:oak_log[axis=x]`).
         fn parse_state(plugin: PluginId, text: Str) -> BlockState [global];
         /// The text of a state, e.g. `minecraft:oak_log[axis=y]`.
@@ -292,6 +336,34 @@ interface! {
         /// players, world generation, other threads), so reads made under one key can be kept
         /// until it changes. A key that differs says something may have changed, not what.
         fn read_key(ctx: Ctx, world: WorldHandle) -> ReadKey [read(world)];
+        /// Since 1.10. A heightmap of the loaded chunk `chunk_x`, `chunk_z` in one call: for
+        /// each of its 256 columns (index `x + z * 16` of the chunk's own coordinates) the
+        /// first Y above the highest matching block (the world's minimum Y for none), as
+        /// Vanilla's `getHeight` answers; Bukkit's `getHighestBlockYAt` is one less. `out`
+        /// holds 256 entries. [`status::NOT_LOADED`] for a chunk that is not loaded.
+        fn heights(ctx: Ctx, world: WorldHandle, chunk_x: i32, chunk_z: i32, heightmap: u32, out: ItemsMut<i32>) [read(world)];
+        /// Since 1.10. A persistent data value (one element) of the block entity at `pos`;
+        /// [`status::NOT_FOUND`] when there is none or no block entity. Keys as for entities;
+        /// saved with the block entity in `PublicBukkitValues` as Bukkit servers save it, so
+        /// values of their worlds stay.
+        fn data(ctx: Ctx, world: WorldHandle, pos: BlockPos, key: Str) -> Each<DataValue> [read(world, pos)];
+        /// Since 1.10. Sets a persistent data value of the block entity at `pos` (no event, no
+        /// block update); [`status::NOT_FOUND`] without a block entity.
+        fn set_data(ctx: Ctx, world: WorldHandle, pos: BlockPos, key: Str, value: In<DataValue>) [write(world, pos)];
+        /// Since 1.10. Removes a persistent data value of the block entity at `pos`; OK when
+        /// there is none.
+        fn remove_data(ctx: Ctx, world: WorldHandle, pos: BlockPos, key: Str) [write(world, pos)];
+        /// Since 1.10. The persistent data keys of the block entity at `pos`.
+        fn data_keys(ctx: Ctx, world: WorldHandle, pos: BlockPos) -> Each<Str> [read(world, pos)];
+        /// Since 1.10. `entity_nbt` as binary NBT (an uncompressed compound with an empty
+        /// name), without formatting text.
+        fn entity_nbt_bytes(ctx: Ctx, world: WorldHandle, pos: BlockPos) -> Bytes [read(world, pos)];
+        /// Since 1.10. `merge_entity_nbt` from binary NBT (an uncompressed compound with an
+        /// empty name).
+        fn merge_entity_nbt_bytes(ctx: Ctx, world: WorldHandle, pos: BlockPos, nbt: Bytes) [write(world, pos)];
+        /// Since 1.12. Commit state and block entity together before physics. False for
+        /// a type or identity mismatch. A later physics change does not undo success.
+        fn update_state(ctx: Ctx, world: WorldHandle, pos: BlockPos, spec: In<BlockUpdate>) -> Bool [write(world, pos)];
     }
 }
 

@@ -19,13 +19,25 @@ pub struct Registry {
     pub sorted: &'static [u16],
 }
 
+pub use crate::ident::{
+    HolderSetRef, MINECRAFT, is_identifier, qualify, qualify_entry, split_identifier,
+};
+
 impl Registry {
-    /// Protocol id of `name`.
+    /// Protocol id of `name`, read as a Vanilla identifier (`Identifier.parse`): without a
+    /// namespace (`stone`, `:stone`) it is `minecraft:stone`.
     pub fn id(&self, name: &str) -> Option<u16> {
-        let i = self
-            .sorted
-            .binary_search_by(|&i| self.entries[usize::from(i)].cmp(name))
-            .ok()?;
+        let (namespace, path) = split_identifier(name);
+        let i = if namespace.len() + 1 + path.len() == name.len() {
+            // Written with its namespace: compare the name as it is.
+            self.sorted
+                .binary_search_by(|&i| self.entries[usize::from(i)].cmp(name))
+        } else {
+            let full = namespace.bytes().chain(*b":").chain(path.bytes());
+            self.sorted
+                .binary_search_by(|&i| self.entries[usize::from(i)].bytes().cmp(full.clone()))
+        }
+        .ok()?;
         Some(self.sorted[i])
     }
 
@@ -50,5 +62,20 @@ impl Registry {
         ALL.binary_search_by(|r| r.name.cmp(name))
             .ok()
             .map(|i| ALL[i])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qualify;
+
+    /// `Identifier.parse`: no namespace or an empty one is `minecraft`.
+    #[test]
+    fn qualify_like_identifier_parse() {
+        assert_eq!(qualify("stone"), "minecraft:stone");
+        assert_eq!(qualify(":stone"), "minecraft:stone");
+        assert_eq!(qualify("minecraft:stone"), "minecraft:stone");
+        assert_eq!(qualify("pack:a/b"), "pack:a/b");
+        assert!(matches!(qualify("pack:a"), std::borrow::Cow::Borrowed(_)));
     }
 }

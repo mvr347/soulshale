@@ -11,6 +11,7 @@ pub(super) fn hurt_and_break(ctx: &mut PlayContext<'_>, hand: Hand, amount: i32)
         Hand::OffHand => ctx.inventory.offhand.clone(),
     };
     let damage = crate::durability::change(
+        Some(ctx.data),
         &stack,
         amount,
         ctx.actor.creative(),
@@ -32,7 +33,7 @@ pub(super) fn hurt_and_break(ctx: &mut PlayContext<'_>, hand: Hand, amount: i32)
     let before = break_event_stack(ctx.hooks, tool);
     let broke = crate::advancements::view::apply_damage(
         ctx.advancements.as_deref_mut(),
-        ctx.stats.as_deref_mut(),
+        ctx.stats.as_mut().map(|s| &mut **s.get_mut()),
         tool,
         new_damage,
     );
@@ -55,7 +56,7 @@ pub(super) fn item_damage_event(
         || original <= 0
         || stack.is_empty()
         || !item::is_damageable(stack)
-        || !ctx.hooks.wants(soulshale_abi::events::event::ITEM_DAMAGE)
+        || !ctx.hooks.wants(crate::hooks::EventKind::ItemDamage)
     {
         return damage;
     }
@@ -70,7 +71,7 @@ pub(super) fn break_event_stack(
     stack: &ItemStack,
 ) -> Option<ItemStack> {
     hooks
-        .wants(soulshale_abi::events::event::ITEM_BREAK)
+        .wants(crate::hooks::EventKind::ItemBreak)
         .then(|| stack.clone())
 }
 
@@ -93,6 +94,6 @@ pub(super) fn equipment_broken(ctx: &mut PlayContext<'_>, hand: Hand) {
     let (network_id, pos) = (ctx.actor.network_id, ctx.actor.pos);
     if let Some(level) = ctx.level.level_mut() {
         let packet = crate::durability::break_packet(network_id, slot);
-        level.output().nearby_packets.push((pos, 128.0, packet));
+        level.output().push_nearby((pos, 128.0, packet));
     }
 }

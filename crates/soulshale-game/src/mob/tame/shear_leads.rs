@@ -32,13 +32,13 @@ pub fn shear_off_all_leash_connections(
     let Some(pos) = ents.store.get(id).map(|e| e.pos()) else {
         return true;
     };
-    let event = crate::level::game_event::events().shear;
+    let event = crate::game_events::events().shear;
     super::super::animal::entity_game_event(ents, env, id, event, player);
     let source = if player.is_some() {
         SoundSource::Players
     } else {
         ents.mob(id)
-            .map_or(SoundSource::Neutral, |m| m.sound_source())
+            .map_or(SoundSource::Neutral, super::super::MobData::sound_source)
     };
     let block = BlockPos::containing(pos.x, pos.y, pos.z);
     let at = Vec3::new(
@@ -46,7 +46,7 @@ pub fn shear_off_all_leash_connections(
         f64::from(block.y) + 0.5,
         f64::from(block.z) + 0.5,
     );
-    let seed = crate::survival::sound_seed();
+    let seed = crate::output::sound_seed(env.seeds);
     play_sound(
         env.out,
         None,

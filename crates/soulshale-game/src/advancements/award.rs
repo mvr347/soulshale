@@ -3,23 +3,15 @@
 //! player's id): queued on the level or the inventory and applied by the server after the
 //! players' tick.
 
-use super::trigger::Event;
-use crate::player::PlayerData;
-use crate::stats::Stat;
+use crate::state::PlayerData;
 
-/// `player.awardStat(stat, count)`, `CriteriaTriggers.X.trigger(player, ...)` or
-/// `player.awardRecipes(recipes)`.
-#[derive(Clone, Debug)]
-pub enum Award {
-    Stat(Stat, i32),
-    Trigger(Event),
-    Recipes(Vec<String>),
-}
+pub use crate::state::advancements::award::Award;
 
 impl Award {
     /// Applies the award to the player (`events`: for Bukkit's `PlayerRecipeDiscoverEvent`).
     pub fn apply(
         self,
+        data: Option<&soulshale_gamedata::GameData>,
         player: &mut PlayerData,
         events: Option<crate::inventory_events::PlayerHooks<'_>>,
     ) {
@@ -28,7 +20,7 @@ impl Award {
             Award::Trigger(event) => player.advancements.trigger(event),
             Award::Recipes(ids) => {
                 let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-                player.unlock_recipes(events, &ids);
+                player.unlock_recipes(data, events, &ids);
             }
         }
     }

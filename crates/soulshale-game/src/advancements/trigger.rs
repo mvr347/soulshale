@@ -4,11 +4,12 @@
 use serde_json::{Map, Value};
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::BlockState;
+use soulshale_data::registry::{MINECRAFT, qualify, split_identifier};
 
 use super::predicate::{
-    Bounds, Condition, Context, DamageEvent, DamagePredicate, DamageSourcePredicate, DamageView,
-    DistancePredicate, EntityView, IdSet, ItemPredicate, LocationPredicate, MobEffectsPredicate,
-    Res, StateMatcher, World, block_matches, object, qualify, string,
+    Bounds, Condition, Context, DamagePredicate, DamageSourcePredicate, DistancePredicate,
+    EntityView, IdSet, ItemPredicate, LocationPredicate, MobEffectsPredicate, Res, StateMatcher,
+    World, block_matches, object, string,
 };
 use crate::inventory::PlayerInventory;
 use crate::item::ItemStack;
@@ -75,9 +76,8 @@ pub const TRIGGERS: [&str; 58] = [
     "fall_after_explosion",
 ];
 
-/// A trigger type: its index in [`TRIGGERS`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TriggerKind(pub u8);
+use crate::state::advancements::trigger::Data;
+pub use crate::state::advancements::trigger::{Conditions, Event, Snapshot, TriggerKind};
 
 impl TriggerKind {
     pub const IMPOSSIBLE: TriggerKind = TriggerKind(0);
@@ -141,8 +141,9 @@ impl TriggerKind {
 
     /// By id (`minecraft:tick` or `tick`).
     pub fn by_name(name: &str) -> Option<TriggerKind> {
-        let path = qualify(name);
-        let path = path.strip_prefix("minecraft:")?;
+        let (MINECRAFT, path) = split_identifier(name) else {
+            return None;
+        };
         TRIGGERS
             .iter()
             .position(|t| *t == path)
@@ -156,149 +157,17 @@ impl TriggerKind {
     }
 }
 
-/// The trigger-specific conditions of a criterion (`TriggerInstance` without `player`).
-#[derive(Clone, Debug, PartialEq)]
-enum Data {
-    /// No conditions besides `player` (`PlayerTrigger`, `StartRidingTrigger`, `impossible`).
-    None,
-    /// `inventory_changed`: occupied, full and empty slot bounds and the items.
-    Inventory {
-        slots: [Bounds; 3],
-        items: Vec<ItemPredicate>,
-    },
-    /// `location` of the block triggers (`ItemUsedOnLocationTrigger`, ...).
-    Location(Option<Box<Condition>>),
-    /// `enter_block`, `slide_down_block`.
-    EnterBlock {
-        blocks: Option<IdSet>,
-        state: Option<StateMatcher>,
-    },
-    /// `recipe_unlocked`, `recipe_crafted`, `crafter_recipe_crafted`.
-    Recipes {
-        recipes: IdSet,
-        ingredients: Vec<ItemPredicate>,
-    },
-    /// `changed_dimension`.
-    Dimension {
-        from: Option<String>,
-        to: Option<String>,
-    },
-    /// `consume_item`, `filled_bucket`, `used_totem`, `shot_crossbow`, `using_item`.
-    Item(Option<ItemPredicate>),
-    /// `KilledTrigger`: `player_killed_entity`, `entity_killed_player`,
-    /// `kill_mob_near_sculk_catalyst`.
-    Killed {
-        entity: Option<Box<Condition>>,
-        killing_blow: Option<DamageSourcePredicate>,
-    },
-    /// `player_hurt_entity`, `entity_hurt_player` (without `entity`).
-    Hurt {
-        damage: Option<DamagePredicate>,
-        entity: Option<Box<Condition>>,
-    },
-    /// `enchanted_item`.
-    Enchanted {
-        item: Option<ItemPredicate>,
-        levels: Bounds,
-    },
-    /// `brewed_potion`: the potion ids (an `effects` collection predicate never matches).
-    Potion {
-        potions: Option<IdSet>,
-        supported: bool,
-    },
-    /// `construct_beacon` levels, `used_ender_eye` distance.
-    Bounds(Bounds),
-    /// `summoned_entity`, `tame_animal`: the entity.
-    Entity(Option<Box<Condition>>),
-    /// `bred_animals`.
-    Bred {
-        parent: Option<Box<Condition>>,
-        partner: Option<Box<Condition>>,
-        child: Option<Box<Condition>>,
-    },
-    /// `cured_zombie_villager`.
-    Cured {
-        zombie: Option<Box<Condition>>,
-        villager: Option<Box<Condition>>,
-    },
-    /// `villager_trade`, `player_interacted_with_entity`, `player_sheared_equipment`,
-    /// `thrown_item_picked_up_by_entity`, `thrown_item_picked_up_by_player`: an entity and an
-    /// item.
-    EntityItem {
-        entity: Option<Box<Condition>>,
-        item: Option<ItemPredicate>,
-    },
-    /// `item_durability_changed`.
-    Durability {
-        item: Option<ItemPredicate>,
-        durability: Bounds,
-        delta: Bounds,
-    },
-    /// `levitation`.
-    Levitation {
-        distance: Option<DistancePredicate>,
-        duration: Bounds,
-    },
-    /// `effects_changed`.
-    Effects {
-        effects: Option<MobEffectsPredicate>,
-        source: Option<Box<Condition>>,
-    },
-    /// `DistanceTrigger` and `fall_after_explosion` (with `cause`).
-    Distance {
-        start: Option<LocationPredicate>,
-        distance: Option<DistancePredicate>,
-        cause: Option<Box<Condition>>,
-    },
-    /// `fishing_rod_hooked`.
-    Fishing {
-        rod: Option<ItemPredicate>,
-        entity: Option<Box<Condition>>,
-        item: Option<ItemPredicate>,
-    },
-    /// `channeled_lightning`, `killed_by_arrow`.
-    Victims {
-        victims: Vec<Condition>,
-        unique_types: Bounds,
-        weapon: Option<ItemPredicate>,
-    },
-    /// `spear_mobs`.
-    Count(Option<i64>),
-    /// `bee_nest_destroyed`.
-    BeeNest {
-        blocks: Option<IdSet>,
-        state: Option<StateMatcher>,
-        item: Option<ItemPredicate>,
-        bees: Bounds,
-    },
-    /// `target_hit`.
-    Target {
-        signal: Bounds,
-        projectile: Option<Box<Condition>>,
-    },
-    /// `player_generates_container_loot`.
-    Loot(IdSet),
-    /// `lightning_strike`.
-    Lightning {
-        lightning: Option<Box<Condition>>,
-        bystander: Option<Box<Condition>>,
-    },
-}
-
-/// The conditions of one criterion.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Conditions {
-    player: Option<Box<Condition>>,
-    data: Data,
-}
-
 /// Boxed: conditions are large and most criteria have none.
 fn condition(o: &Map<String, Value>, key: &str) -> Res<Option<Box<Condition>>> {
     Ok(o.get(key).map(Condition::parse).transpose()?.map(Box::new))
 }
 
-fn item(o: &Map<String, Value>, key: &str) -> Res<Option<ItemPredicate>> {
-    o.get(key).map(ItemPredicate::parse).transpose()
+/// Boxed: item predicates are large and most criteria have none.
+fn item(o: &Map<String, Value>, key: &str) -> Res<Option<Box<ItemPredicate>>> {
+    Ok(o.get(key)
+        .map(ItemPredicate::parse)
+        .transpose()?
+        .map(Box::new))
 }
 
 fn bounds(o: &Map<String, Value>, key: &str) -> Res<Bounds> {
@@ -327,12 +196,12 @@ fn condition_list(o: &Map<String, Value>, key: &str) -> Res<Vec<Condition>> {
 impl Conditions {
     /// Parses the `conditions` of a criterion of `kind`.
     pub fn parse(kind: TriggerKind, v: Option<&Value>) -> Res<Conditions> {
+        type K = TriggerKind;
         let empty = Map::new();
         let o = match v {
             Some(v) => object(v)?,
             None => &empty,
         };
-        type K = TriggerKind;
         let data = match kind {
             K::IMPOSSIBLE
             | K::TICK
@@ -373,8 +242,16 @@ impl Conditions {
                 ingredients: item_list(o, "ingredients")?,
             },
             K::CHANGED_DIMENSION => Data::Dimension {
-                from: o.get("from").map(string).transpose()?.map(qualify),
-                to: o.get("to").map(string).transpose()?.map(qualify),
+                from: o
+                    .get("from")
+                    .map(string)
+                    .transpose()?
+                    .map(|s| qualify(s).into_owned()),
+                to: o
+                    .get("to")
+                    .map(string)
+                    .transpose()?
+                    .map(|s| qualify(s).into_owned()),
             },
             K::CONSUME_ITEM
             | K::FILLED_BUCKET
@@ -387,11 +264,16 @@ impl Conditions {
                     killing_blow: o
                         .get("killing_blow")
                         .map(DamageSourcePredicate::parse)
-                        .transpose()?,
+                        .transpose()?
+                        .map(Box::new),
                 }
             }
             K::PLAYER_HURT_ENTITY | K::ENTITY_HURT_PLAYER => Data::Hurt {
-                damage: o.get("damage").map(DamagePredicate::parse).transpose()?,
+                damage: o
+                    .get("damage")
+                    .map(DamagePredicate::parse)
+                    .transpose()?
+                    .map(Box::new),
                 entity: condition(o, "entity")?,
             },
             K::ENCHANTED_ITEM => Data::Enchanted {
@@ -434,68 +316,7 @@ impl Conditions {
                 entity: condition(o, "entity")?,
                 item: item(o, "item")?,
             },
-            K::ITEM_DURABILITY_CHANGED => Data::Durability {
-                item: item(o, "item")?,
-                durability: bounds(o, "durability")?,
-                delta: bounds(o, "delta")?,
-            },
-            K::LEVITATION => Data::Levitation {
-                distance: o
-                    .get("distance")
-                    .map(DistancePredicate::parse)
-                    .transpose()?,
-                duration: bounds(o, "duration")?,
-            },
-            K::EFFECTS_CHANGED => Data::Effects {
-                effects: o
-                    .get("effects")
-                    .map(MobEffectsPredicate::parse)
-                    .transpose()?,
-                source: condition(o, "source")?,
-            },
-            K::NETHER_TRAVEL
-            | K::FALL_FROM_HEIGHT
-            | K::RIDE_ENTITY_IN_LAVA
-            | K::FALL_AFTER_EXPLOSION => Data::Distance {
-                start: o
-                    .get("start_position")
-                    .map(LocationPredicate::parse)
-                    .transpose()?,
-                distance: o
-                    .get("distance")
-                    .map(DistancePredicate::parse)
-                    .transpose()?,
-                cause: condition(o, "cause")?,
-            },
-            K::FISHING_ROD_HOOKED => Data::Fishing {
-                rod: item(o, "rod")?,
-                entity: condition(o, "entity")?,
-                item: item(o, "item")?,
-            },
-            K::CHANNELED_LIGHTNING | K::KILLED_BY_ARROW => Data::Victims {
-                victims: condition_list(o, "victims")?,
-                unique_types: bounds(o, "unique_entity_types")?,
-                weapon: item(o, "fired_from_weapon")?,
-            },
-            K::SPEAR_MOBS => Data::Count(o.get("count").and_then(Value::as_i64)),
-            K::BEE_NEST_DESTROYED => Data::BeeNest {
-                blocks: o.get("blocks").map(IdSet::parse).transpose()?,
-                state: o.get("state").map(StateMatcher::parse).transpose()?,
-                item: item(o, "item")?,
-                bees: bounds(o, "num_bees_inside")?,
-            },
-            K::TARGET_HIT => Data::Target {
-                signal: bounds(o, "signal_strength")?,
-                projectile: condition(o, "projectile")?,
-            },
-            K::PLAYER_GENERATES_CONTAINER_LOOT => Data::Loot(IdSet::parse(
-                o.get("loot_tables").ok_or("missing loot_tables")?,
-            )?),
-            K::LIGHTNING_STRIKE => Data::Lightning {
-                lightning: condition(o, "lightning")?,
-                bystander: condition(o, "bystander")?,
-            },
-            _ => return Err(format!("unknown trigger {}", kind.0)),
+            _ => parse_more_data(kind, o)?,
         };
         Ok(Conditions {
             player: condition(o, "player")?,
@@ -504,98 +325,76 @@ impl Conditions {
     }
 }
 
-/// An entity of an event (`EntityPredicate.createContext(player, entity)`), as it was then.
-pub type Snapshot = Box<EntityView<'static>>;
-
-/// A trigger with its data (the arguments of `CriterionTrigger.trigger`).
-#[derive(Clone, Debug)]
-pub enum Event {
-    /// `tick`: every player tick.
-    Tick,
-    /// `location`: every 20 ticks.
-    Location,
-    /// A `PlayerTrigger` or `started_riding` without data: `slept_in_bed`,
-    /// `hero_of_the_village`, `voluntary_exile`, `avoid_vibration`, `started_riding`.
-    Player(TriggerKind),
-    /// `inventory_changed` with the stack of the changed slot.
-    InventoryChanged(ItemStack),
-    /// `placed_block` at `pos` with the used stack.
-    PlacedBlock(BlockPos, ItemStack),
-    /// `item_used_on_block` at `pos` with the stack before its use.
-    ItemUsedOnBlock(BlockPos, ItemStack),
-    /// `allay_drop_item_on_block` at `pos` with the dropped stack.
-    AllayDropItemOnBlock(BlockPos, ItemStack),
-    /// `default_block_use` at `pos`.
-    DefaultBlockUse(BlockPos),
-    /// `any_block_use` at `pos` with the held stack.
-    AnyBlockUse(BlockPos, ItemStack),
-    /// `enter_block` with the state the player is inside.
-    EnterBlock(BlockState),
-    /// `slide_down_block` with the honey block state.
-    SlideDownBlock(BlockState),
-    /// `recipe_crafted` with the recipe id and the used ingredients.
-    RecipeCrafted(String, Vec<ItemStack>),
-    /// `crafter_recipe_crafted` with the recipe id and the used ingredients.
-    CrafterRecipeCrafted(String, Vec<ItemStack>),
-    /// `recipe_unlocked` with the recipe id.
-    RecipeUnlocked(String),
-    /// `changed_dimension` from, to.
-    ChangedDimension(String, String),
-    /// `consume_item`, `filled_bucket`, `used_totem`, `shot_crossbow`, `using_item` with the
-    /// stack.
-    Item(TriggerKind, ItemStack),
-    /// `KilledTrigger` (`player_killed_entity`, `entity_killed_player`,
-    /// `kill_mob_near_sculk_catalyst`): the other entity and the killing blow.
-    Killed(TriggerKind, Snapshot, Box<DamageView>),
-    /// `player_hurt_entity`: the victim and the damage.
-    PlayerHurtEntity(Snapshot, Box<DamageEvent>),
-    /// `entity_hurt_player`: the damage.
-    EntityHurtPlayer(Box<DamageEvent>),
-    /// `enchanted_item`: the stack and the spent levels.
-    EnchantedItem(ItemStack, i32),
-    /// `brewed_potion`: the potion id of the taken stack (`None` without one).
-    BrewedPotion(Option<String>),
-    /// `construct_beacon` with the beacon levels.
-    ConstructBeacon(i32),
-    /// `used_ender_eye` with the squared horizontal distance to the found structure.
-    UsedEnderEye(f64),
-    /// `summoned_entity`, `tame_animal`: the entity.
-    Entity(TriggerKind, Snapshot),
-    /// `bred_animals`: parent, partner and the child (if any).
-    BredAnimals(Snapshot, Snapshot, Option<Snapshot>),
-    /// `cured_zombie_villager`: the zombie and the villager.
-    CuredZombieVillager(Snapshot, Snapshot),
-    /// `villager_trade`, `player_interacted_with_entity`, `player_sheared_equipment`,
-    /// `thrown_item_picked_up_by_entity`, `thrown_item_picked_up_by_player`: the entity (none
-    /// for an item picked up by nobody known) and the stack.
-    EntityItem(TriggerKind, Option<Snapshot>, ItemStack),
-    /// `item_durability_changed`: the stack (before) and the new damage value.
-    ItemDurabilityChanged(ItemStack, i32),
-    /// `levitation`: where it started and how long it lasts.
-    Levitation(Vec3, i32),
-    /// `effects_changed` with the entity that caused the change.
-    EffectsChanged(Option<Snapshot>),
-    /// `nether_travel`, `fall_from_height`, `ride_entity_in_lava`: the start position.
-    Distance(TriggerKind, Vec3),
-    /// `fall_after_explosion`: the start position and the cause.
-    FallAfterExplosion(Vec3, Option<Snapshot>),
-    /// `fishing_rod_hooked`: the rod, the hooked entity (or the hook), the stack of a hooked
-    /// item entity and the caught items.
-    FishingRodHooked(ItemStack, Snapshot, Option<ItemStack>, Vec<ItemStack>),
-    /// `channeled_lightning`: the struck entities.
-    ChanneledLightning(Vec<EntityView<'static>>),
-    /// `killed_by_arrow`: the victims, the number of their types and the weapon.
-    KilledByArrow(Vec<EntityView<'static>>, i32, Option<ItemStack>),
-    /// `spear_mobs`: how many mobs a spear hit.
-    SpearMobs(i32),
-    /// `bee_nest_destroyed`: the block, the tool and the bees inside.
-    BeeNestDestroyed(BlockState, ItemStack, i32),
-    /// `target_hit`: the projectile and the signal strength.
-    TargetHit(Snapshot, i32),
-    /// `player_generates_container_loot` with the loot table id.
-    GenerateLoot(String),
-    /// `lightning_strike`: the bolt and the entities around it.
-    LightningStrike(Snapshot, Vec<EntityView<'static>>),
+/// The data of the criteria of the remaining kinds of `Conditions::parse`.
+fn parse_more_data(kind: TriggerKind, o: &Map<String, Value>) -> Res<Data> {
+    type K = TriggerKind;
+    Ok(match kind {
+        K::ITEM_DURABILITY_CHANGED => Data::Durability {
+            item: item(o, "item")?,
+            durability: bounds(o, "durability")?,
+            delta: bounds(o, "delta")?,
+        },
+        K::LEVITATION => Data::Levitation {
+            distance: o
+                .get("distance")
+                .map(DistancePredicate::parse)
+                .transpose()?
+                .map(Box::new),
+            duration: bounds(o, "duration")?,
+        },
+        K::EFFECTS_CHANGED => Data::Effects {
+            effects: o
+                .get("effects")
+                .map(MobEffectsPredicate::parse)
+                .transpose()?,
+            source: condition(o, "source")?,
+        },
+        K::NETHER_TRAVEL
+        | K::FALL_FROM_HEIGHT
+        | K::RIDE_ENTITY_IN_LAVA
+        | K::FALL_AFTER_EXPLOSION => Data::Distance {
+            start: o
+                .get("start_position")
+                .map(LocationPredicate::parse)
+                .transpose()?
+                .map(Box::new),
+            distance: o
+                .get("distance")
+                .map(DistancePredicate::parse)
+                .transpose()?
+                .map(Box::new),
+            cause: condition(o, "cause")?,
+        },
+        K::FISHING_ROD_HOOKED => Data::Fishing {
+            rod: item(o, "rod")?,
+            entity: condition(o, "entity")?,
+            item: item(o, "item")?,
+        },
+        K::CHANNELED_LIGHTNING | K::KILLED_BY_ARROW => Data::Victims {
+            victims: condition_list(o, "victims")?,
+            unique_types: bounds(o, "unique_entity_types")?,
+            weapon: item(o, "fired_from_weapon")?,
+        },
+        K::SPEAR_MOBS => Data::Count(o.get("count").and_then(Value::as_i64)),
+        K::BEE_NEST_DESTROYED => Data::BeeNest {
+            blocks: o.get("blocks").map(IdSet::parse).transpose()?,
+            state: o.get("state").map(StateMatcher::parse).transpose()?,
+            item: item(o, "item")?,
+            bees: bounds(o, "num_bees_inside")?,
+        },
+        K::TARGET_HIT => Data::Target {
+            signal: bounds(o, "signal_strength")?,
+            projectile: condition(o, "projectile")?,
+        },
+        K::PLAYER_GENERATES_CONTAINER_LOOT => Data::Loot(IdSet::parse(
+            o.get("loot_tables").ok_or("missing loot_tables")?,
+        )?),
+        K::LIGHTNING_STRIKE => Data::Lightning {
+            lightning: condition(o, "lightning")?,
+            bystander: condition(o, "bystander")?,
+        },
+        _ => return Err(format!("unknown trigger {}", kind.0)),
+    })
 }
 
 impl Event {
@@ -615,7 +414,7 @@ impl Event {
             Event::PlacedBlock(..) => K::PLACED_BLOCK,
             Event::ItemUsedOnBlock(..) => K::ITEM_USED_ON_BLOCK,
             Event::AllayDropItemOnBlock(..) => K::ALLAY_DROP_ITEM_ON_BLOCK,
-            Event::DefaultBlockUse(_) => K::DEFAULT_BLOCK_USE,
+            Event::DefaultBlockUse(..) => K::DEFAULT_BLOCK_USE,
             Event::AnyBlockUse(..) => K::ANY_BLOCK_USE,
             Event::EnterBlock(_) => K::ENTER_BLOCK,
             Event::SlideDownBlock(_) => K::SLIDE_DOWN_BLOCK,
@@ -705,6 +504,65 @@ impl<'a> TriggerContext<'a> {
     }
 }
 
+/// The world with the block at `pos` as it was when a location trigger fired.
+struct BlockAt<'a> {
+    world: &'a dyn World,
+    pos: BlockPos,
+    state: BlockState,
+}
+
+impl World for BlockAt<'_> {
+    fn dimension(&self) -> &str {
+        self.world.dimension()
+    }
+    fn block(&self, pos: BlockPos) -> Option<BlockState> {
+        if pos == self.pos {
+            Some(self.state)
+        } else {
+            self.world.block(pos)
+        }
+    }
+    fn biome(&self, pos: BlockPos) -> Option<String> {
+        self.world.biome(pos)
+    }
+    fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool {
+        self.world.in_tag(registry, tag, id)
+    }
+    fn structure_at(&self, pos: BlockPos, structures: &IdSet) -> bool {
+        self.world.structure_at(pos, structures)
+    }
+    fn block_entity_nbt(&self, pos: BlockPos) -> Option<soulshale_nbt::Compound> {
+        self.world.block_entity_nbt(pos)
+    }
+    fn block_components(&self, pos: BlockPos) -> Option<Vec<(u16, Box<[u8]>)>> {
+        self.world.block_components(pos)
+    }
+    fn smokey(&self, pos: BlockPos) -> bool {
+        self.world.smokey(pos)
+    }
+    fn light(&self, pos: BlockPos) -> i32 {
+        self.world.light(pos)
+    }
+    fn can_see_sky(&self, pos: BlockPos) -> bool {
+        self.world.can_see_sky(pos)
+    }
+    fn progress(
+        &self,
+    ) -> Option<&dyn soulshale_gamedata::advancements::predicate::AdvancementProgress> {
+        self.world.progress()
+    }
+    fn looking_at(&self) -> Option<&EntityView<'static>> {
+        self.world.looking_at()
+    }
+    fn loot_condition(
+        &self,
+        condition: &serde_json::Value,
+        origin: Option<soulshale_base::Vec3>,
+    ) -> bool {
+        self.world.loot_condition(condition, origin)
+    }
+}
+
 /// The world with the progress of the player whose triggers run ([`World::progress`]).
 pub struct WithProgress<'a> {
     pub world: &'a dyn World,
@@ -748,7 +606,9 @@ impl World for WithProgress<'_> {
     fn can_see_sky(&self, pos: BlockPos) -> bool {
         self.world.can_see_sky(pos)
     }
-    fn progress(&self) -> Option<&super::PlayerAdvancements> {
+    fn progress(
+        &self,
+    ) -> Option<&dyn soulshale_gamedata::advancements::predicate::AdvancementProgress> {
         Some(self.progress)
     }
     fn looking_at(&self) -> Option<&EntityView<'static>> {
@@ -791,78 +651,98 @@ fn center(pos: BlockPos) -> Vec3 {
 
 impl Conditions {
     /// The `player` condition (`EntityPredicate.createContext(player, player)`).
-    fn player_matches(&self, ctx: &TriggerContext<'_>) -> bool {
+    fn player_matches(
+        &self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        ctx: &TriggerContext<'_>,
+    ) -> bool {
         self.player.as_ref().is_none_or(|c| {
-            c.test(&Context {
-                world: ctx.world,
-                this: Some(ctx.player),
-                origin: Some(ctx.player.pos),
-                block_state: None,
-                tool: None,
-            })
+            c.test(
+                game_data,
+                &Context {
+                    world: ctx.world,
+                    this: Some(ctx.player),
+                    origin: Some(ctx.player.pos),
+                    block_state: None,
+                    tool: None,
+                },
+            )
         })
     }
 
     /// Whether the criterion is met by `event` (`TriggerInstance.matches` and `player`).
-    pub fn matches(&self, event: &Event, ctx: &TriggerContext<'_>) -> bool {
-        self.data_matches(event, ctx) && self.player_matches(ctx)
+    pub fn matches(
+        &self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        event: &Event,
+        ctx: &TriggerContext<'_>,
+    ) -> bool {
+        self.data_matches(game_data, event, ctx) && self.player_matches(game_data, ctx)
     }
 
-    fn data_matches(&self, event: &Event, ctx: &TriggerContext<'_>) -> bool {
+    fn data_matches(
+        &self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        event: &Event,
+        ctx: &TriggerContext<'_>,
+    ) -> bool {
         let world = ctx.world;
         let origin = ctx.player.pos;
-        let location = |c: &Option<Box<Condition>>, pos: BlockPos, tool: Option<&ItemStack>| {
+        // `ItemUsedOnLocationTrigger.trigger`: the state at `pos` is the one when the trigger
+        // fired (`level.getBlockState(pos)` then), not the one when the queue is evaluated.
+        let location = |c: &Option<Box<Condition>>,
+                        pos: BlockPos,
+                        state: BlockState,
+                        tool: Option<&ItemStack>| {
             c.as_ref().is_none_or(|c| {
-                c.test(&Context {
-                    world,
-                    this: Some(ctx.player),
-                    origin: Some(center(pos)),
-                    block_state: world.block(pos),
-                    tool,
-                })
+                c.test(
+                    game_data,
+                    &Context {
+                        world: &BlockAt { world, pos, state },
+                        this: Some(ctx.player),
+                        origin: Some(center(pos)),
+                        block_state: Some(state),
+                        tool,
+                    },
+                )
             })
         };
         // `EntityPredicate.createContext(player, entity)`: the entity at the player's position.
-        let entity_test = |c: &Condition, e: Option<&EntityView<'_>>| {
-            c.test(&Context {
-                world,
-                this: e,
-                origin: Some(origin),
-                block_state: None,
-                tool: None,
-            })
-        };
+        let entity_test =
+            |c: &Condition, e: Option<&EntityView<'_>>| test_entity(game_data, ctx, c, e);
         let entity = |c: &Option<Box<Condition>>, e: Option<&EntityView<'_>>| {
             c.as_ref().is_none_or(|c| entity_test(c, e))
         };
-        let item = |p: &Option<ItemPredicate>, stack: &ItemStack| {
-            p.as_ref().is_none_or(|p| p.test(stack, world))
+        let item = |p: &Option<Box<ItemPredicate>>, stack: &ItemStack| {
+            p.as_ref().is_none_or(|p| p.test(game_data, stack, world))
         };
         let ingredients_match = |ingredients: &[ItemPredicate], used: &[ItemStack]| {
             let mut remaining: Vec<&ItemStack> = used.iter().collect();
-            ingredients
-                .iter()
-                .all(|p| match remaining.iter().position(|s| p.test(s, world)) {
+            ingredients.iter().all(|p| {
+                match remaining.iter().position(|s| p.test(game_data, s, world)) {
                     Some(i) => {
                         remaining.remove(i);
                         true
                     }
                     None => false,
-                })
+                }
+            })
         };
         match (&self.data, event) {
             (Data::None, Event::Tick | Event::Location | Event::Player(_)) => true,
             (Data::Inventory { slots, items }, Event::InventoryChanged(changed)) => {
-                inventory_matches(slots, items, changed, ctx)
+                inventory_matches(game_data, slots, items, changed, ctx)
             }
             (
                 Data::Location(c),
-                Event::PlacedBlock(pos, tool)
-                | Event::ItemUsedOnBlock(pos, tool)
-                | Event::AllayDropItemOnBlock(pos, tool)
-                | Event::AnyBlockUse(pos, tool),
-            ) => location(c, *pos, Some(tool)),
-            (Data::Location(c), Event::DefaultBlockUse(pos)) => location(c, *pos, None),
+                Event::PlacedBlock(pos, state, tool)
+                | Event::ItemUsedOnBlock(pos, state, tool)
+                | Event::AllayDropItemOnBlock(pos, state, tool)
+                | Event::AnyBlockUse(pos, state, tool),
+            ) => location(c, *pos, *state, Some(tool)),
+            (Data::Location(c), Event::DefaultBlockUse(pos, state)) => {
+                location(c, *pos, *state, None)
+            }
             (
                 Data::EnterBlock { blocks, state },
                 Event::EnterBlock(s) | Event::SlideDownBlock(s),
@@ -893,16 +773,18 @@ impl Conditions {
             ) => {
                 killing_blow
                     .as_ref()
-                    .is_none_or(|k| k.matches(source, world, origin))
+                    .is_none_or(|k| k.matches(game_data, source, world, origin))
                     && entity(c, Some(victim))
             }
             (Data::Hurt { damage, entity: c }, Event::PlayerHurtEntity(victim, d)) => {
-                damage.as_ref().is_none_or(|p| p.matches(d, world, origin))
+                damage
+                    .as_ref()
+                    .is_none_or(|p| p.matches(game_data, d, world, origin))
                     && entity(c, Some(victim))
             }
-            (Data::Hurt { damage, .. }, Event::EntityHurtPlayer(d)) => {
-                damage.as_ref().is_none_or(|p| p.matches(d, world, origin))
-            }
+            (Data::Hurt { damage, .. }, Event::EntityHurtPlayer(d)) => damage
+                .as_ref()
+                .is_none_or(|p| p.matches(game_data, d, world, origin)),
             (Data::Enchanted { item: p, levels }, Event::EnchantedItem(stack, spent)) => {
                 item(p, stack) && levels.matches(f64::from(*spent))
             }
@@ -917,6 +799,28 @@ impl Conditions {
             (Data::Bounds(levels), Event::ConstructBeacon(n)) => levels.matches(f64::from(*n)),
             (Data::Bounds(distance), Event::UsedEnderEye(sqr)) => distance.matches_sqr(*sqr),
             (Data::Entity(c), Event::Entity(_, e)) => entity(c, Some(e)),
+            _ => self.data_matches_entities(game_data, event, ctx),
+        }
+    }
+
+    /// `data_matches` for the breeding, curing, item, movement and fishing triggers.
+    fn data_matches_entities(
+        &self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        event: &Event,
+        ctx: &TriggerContext<'_>,
+    ) -> bool {
+        let world = ctx.world;
+        let origin = ctx.player.pos;
+        let entity_test =
+            |c: &Condition, e: Option<&EntityView<'_>>| test_entity(game_data, ctx, c, e);
+        let entity = |c: &Option<Box<Condition>>, e: Option<&EntityView<'_>>| {
+            c.as_ref().is_none_or(|c| entity_test(c, e))
+        };
+        let item = |p: &Option<Box<ItemPredicate>>, stack: &ItemStack| {
+            p.as_ref().is_none_or(|p| p.test(game_data, stack, world))
+        };
+        match (&self.data, event) {
             (
                 Data::Bred {
                     parent,
@@ -978,7 +882,9 @@ impl Conditions {
                     Event::FallAfterExplosion(_, by) => by.as_deref(),
                     _ => None,
                 };
-                start.as_ref().is_none_or(|l| l.matches(world, *at))
+                start
+                    .as_ref()
+                    .is_none_or(|l| l.matches(game_data, world, *at))
                     && distance.as_ref().is_none_or(|d| d.matches(*at, origin))
                     && cause
                         .as_ref()
@@ -995,10 +901,33 @@ impl Conditions {
                 item(rod, used)
                     && entity(c, Some(hooked))
                     && p.as_ref().is_none_or(|p| {
-                        hooked_item.as_ref().is_some_and(|s| p.test(s, world))
-                            || caught.iter().any(|s| p.test(s, world))
+                        hooked_item
+                            .as_ref()
+                            .is_some_and(|s| p.test(game_data, s, world))
+                            || caught.iter().any(|s| p.test(game_data, s, world))
                     })
             }
+            _ => self.data_matches_rest(game_data, event, ctx),
+        }
+    }
+
+    /// `data_matches` for the victims, bee nest, target, loot and lightning triggers.
+    fn data_matches_rest(
+        &self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        event: &Event,
+        ctx: &TriggerContext<'_>,
+    ) -> bool {
+        let world = ctx.world;
+        let entity_test =
+            |c: &Condition, e: Option<&EntityView<'_>>| test_entity(game_data, ctx, c, e);
+        let entity = |c: &Option<Box<Condition>>, e: Option<&EntityView<'_>>| {
+            c.as_ref().is_none_or(|c| entity_test(c, e))
+        };
+        let item = |p: &Option<Box<ItemPredicate>>, stack: &ItemStack| {
+            p.as_ref().is_none_or(|p| p.test(game_data, stack, world))
+        };
+        match (&self.data, event) {
             (Data::Victims { victims, .. }, Event::ChanneledLightning(struck)) => victims
                 .iter()
                 .all(|c| struck.iter().any(|e| entity_test(c, Some(e)))),
@@ -1010,22 +939,22 @@ impl Conditions {
                 },
                 Event::KilledByArrow(killed, types, fired_from),
             ) => {
-                weapon
-                    .as_ref()
-                    .is_none_or(|w| fired_from.as_ref().is_some_and(|s| w.test(s, world)))
-                    && {
-                        let mut left: Vec<&EntityView<'_>> = killed.iter().collect();
-                        victims.iter().all(|c| {
-                            match left.iter().position(|e| entity_test(c, Some(e))) {
-                                Some(i) => {
-                                    left.remove(i);
-                                    true
-                                }
-                                None => false,
+                weapon.as_ref().is_none_or(|w| {
+                    fired_from
+                        .as_ref()
+                        .is_some_and(|s| w.test(game_data, s, world))
+                }) && {
+                    let mut left: Vec<&EntityView<'_>> = killed.iter().collect();
+                    victims.iter().all(|c| {
+                        match left.iter().position(|e| entity_test(c, Some(e))) {
+                            Some(i) => {
+                                left.remove(i);
+                                true
                             }
-                        })
-                    }
-                    && unique_types.matches(f64::from(*types))
+                            None => false,
+                        }
+                    })
+                } && unique_types.matches(f64::from(*types))
             }
             (Data::Count(required), Event::SpearMobs(n)) => {
                 required.is_none_or(|r| i64::from(*n) >= r)
@@ -1066,8 +995,28 @@ impl Conditions {
     }
 }
 
+/// `EntityPredicate.createContext(player, entity)`: the entity at the player's position.
+fn test_entity(
+    data: Option<&soulshale_gamedata::GameData>,
+    ctx: &TriggerContext<'_>,
+    c: &Condition,
+    e: Option<&EntityView<'_>>,
+) -> bool {
+    c.test(
+        data,
+        &Context {
+            world: ctx.world,
+            this: e,
+            origin: Some(ctx.player.pos),
+            block_state: None,
+            tool: None,
+        },
+    )
+}
+
 /// `InventoryChangeTrigger.TriggerInstance.matches`.
 fn inventory_matches(
+    data: Option<&soulshale_gamedata::GameData>,
     slots: &[Bounds; 3],
     items: &[ItemPredicate],
     changed: &ItemStack,
@@ -1083,7 +1032,7 @@ fn inventory_matches(
     }
     match items {
         [] => true,
-        [single] => !changed.is_empty() && single.test(changed, ctx.world),
+        [single] => !changed.is_empty() && single.test(data, changed, ctx.world),
         _ => {
             let mut left: Vec<&ItemPredicate> = items.iter().collect();
             for stack in inventory_slots(ctx.inventory) {
@@ -1091,7 +1040,7 @@ fn inventory_matches(
                     return true;
                 }
                 if !stack.is_empty() {
-                    left.retain(|p| !p.test(stack, ctx.world));
+                    left.retain(|p| !p.test(data, stack, ctx.world));
                 }
             }
             left.is_empty()

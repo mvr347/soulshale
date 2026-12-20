@@ -4,8 +4,8 @@
 use soulshale_world::entity::{EntityFlags, EntityMut};
 
 use super::Env;
-use crate::player::PlayerData;
-use crate::survival::damage::{DamageSource, tag};
+use crate::state::PlayerData;
+use crate::state::damage::{DamageSource, tag};
 
 /// `EnchantmentHelper.getDamageProtection` of a player's equipment.
 pub(super) fn protection(
@@ -14,12 +14,13 @@ pub(super) fn protection(
     env: &mut Env<'_>,
     source: &DamageSource,
 ) -> f32 {
+    let data = env.data;
     with_damage_context(
         entity,
         player,
         env,
         source,
-        |enchants, equipment, cx, random| enchants.damage_protection(equipment, cx, random),
+        |enchants, equipment, cx, random| enchants.damage_protection(data, equipment, cx, random),
     )
     .unwrap_or(0.0)
 }
@@ -33,6 +34,7 @@ pub(super) fn protection_preview(
     env: &mut Env<'_>,
     source: &DamageSource,
 ) -> f32 {
+    let data = env.data;
     let types = env.types;
     if types.is(source.kind, tag::BYPASSES_EFFECTS)
         || types.is(source.kind, tag::BYPASSES_ENCHANTMENTS)
@@ -40,7 +42,12 @@ pub(super) fn protection_preview(
         return 0.0;
     }
     with_damage_context(entity, player, env, source, |enchants, equipment, cx, _| {
-        enchants.damage_protection(equipment, cx, &mut crate::enchant::MetChances)
+        enchants.damage_protection(
+            data,
+            equipment,
+            cx,
+            &mut soulshale_gamedata::enchant::MetChances,
+        )
     })
     .unwrap_or(0.0)
 }
@@ -52,12 +59,13 @@ pub(super) fn immune_to_damage(
     env: &mut Env<'_>,
     source: &DamageSource,
 ) -> bool {
+    let data = env.data;
     with_damage_context(
         entity,
         player,
         env,
         source,
-        |enchants, equipment, cx, random| enchants.immune_to_damage(equipment, cx, random),
+        |enchants, equipment, cx, random| enchants.immune_to_damage(data, equipment, cx, random),
     )
     .unwrap_or(false)
 }
@@ -70,15 +78,15 @@ fn with_damage_context<R>(
     env: &mut Env<'_>,
     source: &DamageSource,
     f: impl FnOnce(
-        &crate::enchant::Enchantments,
+        &soulshale_gamedata::enchant::Enchantments,
         &[(crate::item::EquipmentSlot, &crate::item::ItemStack)],
-        &crate::enchant::EnchantContext<'_>,
-        &mut dyn crate::enchant::FloatRandom,
+        &soulshale_gamedata::enchant::EnchantContext<'_>,
+        &mut dyn soulshale_gamedata::enchant::FloatRandom,
     ) -> R,
 ) -> Option<R> {
-    let data = crate::player::play::game_data()?;
+    let data = env.data?;
     let equipment: Vec<(crate::item::EquipmentSlot, &crate::item::ItemStack)> =
-        crate::player::encode::EQUIPMENT_SLOTS
+        crate::entity_data::EQUIPMENT_SLOTS
             .iter()
             .map(|&s| (s, player.inventory.equipment(s)))
             .filter(|(_, s)| !s.is_empty())
@@ -87,7 +95,7 @@ fn with_damage_context<R>(
         return None;
     }
     let flags = entity.as_ref().flags();
-    let this = crate::predicate::EntityFacts {
+    let this = soulshale_gamedata::predicate::EntityFacts {
         kind: Some(entity.as_ref().kind()),
         on_fire: player.survival.fire_ticks > 0,
         baby: false,
@@ -101,14 +109,14 @@ fn with_damage_context<R>(
         villager_variant: None,
         ..Default::default()
     };
-    let cx = crate::enchant::EnchantContext {
+    let cx = soulshale_gamedata::enchant::EnchantContext {
         types: env.types,
-        tags: &*data,
+        tags: data,
         this: Some(this),
         attacker: None,
         direct_attacker: None,
         attacking_player: None,
-        source: Some(crate::predicate::SourceFacts {
+        source: Some(soulshale_gamedata::predicate::SourceFacts {
             kind: source.kind,
             is_direct: source.cause.is_some() && source.cause == source.direct,
             direct: None,

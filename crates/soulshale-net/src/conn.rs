@@ -2,14 +2,15 @@
 //! play read loop that validates and forwards packets to the world.
 
 use crate::Shared;
-use crate::auth::{AuthResult, is_valid_player_name, server_hash};
+use crate::auth::{AuthResult, is_valid_player_name};
 use crate::connections::{Holds, LoginProfile};
-use crate::limits::{ByteBudget, ConnectionGuard, RateLimiter};
+use crate::limits::{ByteBudget, ConnectionGuard, RateLimiter, admit_bytes, operator_exempt};
 use crate::outbound::{Out, Outbound};
 use crate::player::{Injected, Latency, LoginAnswer, LoginCheck};
 use crate::velocity;
 
 mod forwarded;
+use soulshale_platform::time::{Duration, UNIX_EPOCH};
 use soulshale_protocol::frame::{FrameDecoder, Limits};
 use soulshale_protocol::packets::common::{ClientInfo, ResourcePackAction};
 use soulshale_protocol::packets::handshake::Intent;
@@ -20,11 +21,10 @@ use soulshale_protocol::sets::{
 use soulshale_protocol::tap::{PacketTap, Peer, Verdict};
 use soulshale_protocol::text::{Component, JsonComponent, style};
 use soulshale_protocol::types::{GameProfile, Identifier, RawBytes, Uuid};
-use soulshale_protocol::{Bucket, Direction, Error, State};
+use soulshale_protocol::{Bucket, Direction, Error, InboundSender, State};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -56,7 +56,7 @@ type Result<T> = std::result::Result<T, End>;
 
 enum Source {
     Tcp {
-        read: tokio::net::tcp::OwnedReadHalf,
+        read: soulshale_platform::net::tcp::OwnedReadHalf,
         decoder: Box<FrameDecoder>,
         buf: Box<[u8]>,
     },
@@ -85,6 +85,14 @@ impl Source {
                 }
             },
             Self::Virtual { rx, .. } => rx.recv().await.map_or(Read::Eof(None), Read::Frame),
+        }
+    }
+
+    /// Heap bytes of the receive buffers.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Tcp { decoder, buf, .. } => decoder.heap_bytes().saturating_add(buf.len()),
+            Self::Virtual { .. } => 0,
         }
     }
 
@@ -148,7 +156,7 @@ pub(crate) struct Conn {
     /// The profile an identity plugin gives the login (Floodgate).
     login_profile: Arc<LoginProfile>,
     /// Protocol, brand and packet counts for `/soulshale debug`.
-    details: Arc<crate::player::ClientDetails>,
+    pub(crate) details: Arc<crate::player::ClientDetails>,
     /// [`crate::Shared::detach`].
     detach: tokio::sync::watch::Receiver<Option<Component>>,
     /// The profile and client information it joined with (for a handover).
@@ -166,6 +174,9 @@ pub(crate) use handover::{adopt, unix_millis};
 mod playing;
 
 mod handshake_tap;
+mod ping;
+use ping::status_hook;
+mod legacy_login;
 #[cfg(test)]
 use handshake_tap::handshake_protocol;
 use handshake_tap::tap_handshake;
@@ -191,21 +202,16 @@ fn tap_in(
 /// Decodes a received body and returns it from `recv_packet`, unless a packet listener
 /// cancelled it; a listener's replacement is decoded and validated like the client's packet.
 macro_rules! deliver {
-    ($conn:ident, $decode:ident, $body:expr) => {{
+    ($conn:ident, $decode:ident, $play:ident, $body:expr) => {{
         let body: &[u8] = $body;
-        let tap = &$conn.shared.config.tap;
+        let config = &$conn.shared.config;
+        let tap = &config.tap;
         match $conn.out.inbound(tap, || {
-            tap_in(
-                tap,
-                $conn.peer,
-                $conn.state,
-                body,
-                &$conn.shared.config.multiversion,
-            )
+            tap_in(tap, $conn.peer, $conn.state, body, &config.multiversion)
         }) {
             Verdict::Pass => return Ok(Some($decode(body)?)),
             Verdict::Replace(replaced) => return Ok(Some($decode(&replaced)?)),
-            Verdict::Drop => {}
+            Verdict::Drop => playing::note_drop($play, body),
         }
     }};
 }
@@ -253,7 +259,7 @@ impl Conn {
     pub(crate) fn tcp(
         shared: Arc<Shared>,
         addr: SocketAddr,
-        read: tokio::net::tcp::OwnedReadHalf,
+        read: soulshale_platform::net::tcp::OwnedReadHalf,
         out: Outbound,
         guard: ConnectionGuard,
     ) -> Self {
@@ -534,7 +540,7 @@ impl Conn {
     /// Receives and decodes the next packet and counts it for `rate-limit`.
     async fn recv<T>(&mut self, decode: fn(&[u8]) -> soulshale_protocol::Result<T>) -> Result<T> {
         loop {
-            if let Some(packet) = self.recv_or_released(decode).await? {
+            if let Some(packet) = self.recv_or_released(decode, None).await? {
                 return Ok(packet);
             }
         }
@@ -544,13 +550,14 @@ impl Conn {
     async fn recv_or_released<T>(
         &mut self,
         decode: fn(&[u8]) -> soulshale_protocol::Result<T>,
+        play: Option<&InboundSender>,
     ) -> Result<Option<T>> {
-        let Some(packet) = self.recv_packet(decode).await? else {
-            return Ok(None);
-        };
-        self.details.count_received();
-        self.count_packet()?;
-        Ok(Some(packet))
+        let packet = self.recv_packet(decode, play).await?;
+        if packet.is_some() {
+            self.details.count_received();
+            self.count_packet()?;
+        }
+        Ok(packet)
     }
 
     /// `Connection.tickSecond` of `RateKickingConnection`: once per second the average is
@@ -563,7 +570,11 @@ impl Conn {
         let r = &mut self.packet_rate;
         let elapsed = Instant::now().saturating_duration_since(r.second).as_secs();
         if elapsed > 0 {
-            #[allow(clippy::as_conversions, reason = "a packet count, exact up to 2^24")]
+            #[allow(
+                clippy::as_conversions,
+                clippy::cast_precision_loss,
+                reason = "a packet count, exact up to 2^24"
+            )]
             let received = r.received as f32;
             r.average += 0.75 * (received - r.average);
             // Seconds without packets.
@@ -575,7 +586,11 @@ impl Conn {
                 .second
                 .checked_add(Duration::from_secs(elapsed))
                 .unwrap_or(r.second);
-            #[allow(clippy::as_conversions, reason = "at most `i32::MAX`")]
+            #[allow(
+                clippy::as_conversions,
+                clippy::cast_precision_loss,
+                reason = "a limit far below 2^24, exact as a float"
+            )]
             if r.average > limit as f32 {
                 log::warn!(
                     "Player exceeded rate-limit (sent {} packets per second)",
@@ -614,6 +629,7 @@ impl Conn {
     async fn recv_packet<T>(
         &mut self,
         decode: fn(&[u8]) -> soulshale_protocol::Result<T>,
+        play: Option<&InboundSender>,
     ) -> Result<Option<T>> {
         loop {
             // Packets a plugin fed in: validated and counted like the client's own.
@@ -621,29 +637,29 @@ impl Conn {
                 if skip_listeners {
                     return Ok(Some(decode(&body)?));
                 }
-                deliver!(self, decode, &body);
+                deliver!(self, decode, play, &body);
                 self.cancelled()?;
                 continue;
             }
             // Packets the multi-version layer added to the last one come first.
             if let Some(t) = self.adapter.as_mut().and_then(|a| a.pending()) {
-                deliver!(self, decode, t);
+                deliver!(self, decode, play, t);
                 self.cancelled()?;
                 continue;
             }
             if let Source::Tcp { decoder, .. } = &mut self.source
                 && let Some(frame) = decoder.next_frame()?
             {
-                if self.bytes.as_mut().is_some_and(|b| !b.take(frame.len())) {
+                if !admit_bytes(&mut self.bytes, frame.len(), self.details.rate_exempt()).await {
                     log::warn!("{} exceeded the inbound byte limit", self.who());
                     return Err(exceeded_rate());
                 }
                 match &mut self.adapter {
-                    None => deliver!(self, decode, frame),
+                    None => deliver!(self, decode, play, frame),
                     // Packets the translation drops count against the rate limits too.
                     Some(a) => {
                         if let Some(t) = a.translate(frame)? {
-                            deliver!(self, decode, t);
+                            deliver!(self, decode, play, t);
                         }
                     }
                 }
@@ -664,22 +680,24 @@ impl Conn {
                 r = self.source.read() => {
                     self.last_read = Instant::now();
                     match r {
-                        Read::Bytes => {}
+                        Read::Bytes => {
+                            self.out.buffers().read.store(self.source.heap_bytes(), std::sync::atomic::Ordering::Relaxed);
+                        }
                         Read::Eof(e) => return Err(End::Closed(e)),
                         Read::Frame(f) => {
                             let max = match &self.source { Source::Virtual { max, .. } => *max, Source::Tcp { .. } => 0 };
                             if f.len() > max {
                                 return Err(Error::TooLong { what: "frame", len: f.len(), max }.into());
                             }
-                            if self.bytes.as_mut().is_some_and(|b| !b.take(f.len())) {
+                            if !admit_bytes(&mut self.bytes, f.len(), self.details.rate_exempt()).await {
                                 log::warn!("{} exceeded the inbound byte limit", self.who());
                                 return Err(exceeded_rate());
                             }
                             match &mut self.adapter {
-                                None => deliver!(self, decode, &f),
+                                None => deliver!(self, decode, play, &f),
                                 Some(a) => {
                                     if let Some(t) = a.translate(&f)? {
-                                        deliver!(self, decode, t);
+                                        deliver!(self, decode, play, t);
                                     }
                                 }
                             }
@@ -734,10 +752,9 @@ impl Conn {
             {
                 Err(End::Timeout)
             }
-            Some(_) => Ok(()),
             None if now >= self.keepalive.next => {
                 let id = i64::try_from(
-                    SystemTime::now()
+                    soulshale_platform::time::wall()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis(),
@@ -754,7 +771,7 @@ impl Conn {
                 }
                 Ok(())
             }
-            None => Ok(()),
+            Some(_) | None => Ok(()),
         }
     }
 
@@ -780,7 +797,8 @@ impl Conn {
     }
 
     fn rate(&mut self, cost: (soulshale_protocol::Bucket, u16)) -> Result<()> {
-        if self.rate.take(cost.0, cost.1) {
+        if (operator_exempt(cost.0) && self.details.rate_exempt()) || self.rate.take(cost.0, cost.1)
+        {
             Ok(())
         } else {
             log::warn!(
@@ -806,7 +824,7 @@ impl Conn {
         match hs.intent {
             // `repliesToStatus`: without it the connection is closed at once.
             Intent::Status if !self.shared.config.enable_status => Err(End::Done),
-            Intent::Status => self.status(hs.protocol_version).await,
+            Intent::Status => self.status(hs.protocol_version, &hs.host, hs.port).await,
             Intent::Login | Intent::Transfer => {
                 self.enter(State::Login, Some(self.shared.config.login_timeout));
                 self.details.set_protocol(hs.protocol_version);
@@ -820,6 +838,14 @@ impl Conn {
                 {
                     self.install_adapter(adapter);
                 } else if hs.protocol_version != soulshale_protocol::PROTOCOL_VERSION {
+                    log::info!(
+                        "{} refused: client protocol {}, this server speaks {} ({}); older \
+                         clients join only with multiversion.versions",
+                        self.shown(),
+                        hs.protocol_version,
+                        soulshale_protocol::PROTOCOL_VERSION,
+                        soulshale_protocol::VERSION_ID
+                    );
                     let key = if hs.protocol_version < 754 {
                         "multiplayer.disconnect.outdated_client"
                     } else {
@@ -830,7 +856,9 @@ impl Conn {
                         vec![Component::text(soulshale_protocol::VERSION_ID)],
                     )));
                 }
-                if hs.intent == Intent::Transfer && !self.shared.config.accepts_transfers {
+                if hs.intent == Intent::Transfer
+                    && !self.shared.takes_transfer(&self.details, self.addr.ip())
+                {
                     return Err(kick(Component::translatable(
                         "multiplayer.disconnect.transfers_disabled",
                         vec![],
@@ -861,7 +889,7 @@ impl Conn {
         }
     }
 
-    async fn status(&mut self, protocol: i32) -> Result<()> {
+    async fn status(&mut self, protocol: i32, host: &str, port: u16) -> Result<()> {
         self.enter(State::Status, Some(self.shared.config.status_timeout));
         let mut answered = false;
         loop {
@@ -874,6 +902,11 @@ impl Conn {
                         self.shared.hint_join();
                     }
                     let json = self.shared.status.get();
+                    let hook = self.shared.config.status_hook.clone();
+                    let request = (self.addr, protocol, host.to_owned(), port);
+                    let Some(json) = status_hook(hook, request, json).await else {
+                        return Err(End::Done);
+                    };
                     // Clients of an accepted older version see the server as compatible.
                     let json = if protocol != soulshale_protocol::PROTOCOL_VERSION
                         && self.shared.config.multiversion.version(protocol).is_some()
@@ -945,62 +978,10 @@ impl Conn {
                 profile.name
             );
             profile
-        } else if let Some(keys) = shared.keys.as_ref() {
-            let should_verify = if shared.config.online_mode {
-                true
-            } else {
-                let auth = Arc::clone(&self.shared.authenticator);
-                let name = hello.name.clone();
-                let acquire = self.shared.auth_permits.acquire();
-                let _permit = match self.deadline {
-                    Some(deadline) => tokio::time::timeout_at(deadline, acquire)
-                        .await
-                        .map_err(|_| End::Timeout)?,
-                    None => acquire.await,
-                }
-                .map_err(|_| End::Closed(None))?;
-                tokio::task::spawn_blocking(move || auth.is_premium_username(&name))
-                    .await
-                    .unwrap_or(false)
-            };
-            if should_verify {
-                let challenge: [u8; 4] = rand_bytes();
-                self.out.send(&login::EncryptionRequest {
-                    server_id: String::new(),
-                    public_key: RawBytes(keys.public_der().to_vec()),
-                    challenge: RawBytes(challenge.to_vec()),
-                    should_authenticate: true,
-                });
-                // The client asks the session server now; open our connection to it meanwhile.
-                let auth = Arc::clone(&self.shared.authenticator);
-                drop(tokio::task::spawn_blocking(move || auth.prepare()));
-                let key = match self.recv(ServerboundLogin::decode).await? {
-                    ServerboundLogin::Key(key) => key,
-                    other => return Err(unexpected_login(&other, "expected key")),
-                };
-                // RSA off the I/O threads, bounded in number and by the login deadline.
-                let rsa = Arc::clone(&shared);
-                let secret = crate::auth::off_io(&shared.rsa_permits, self.deadline, move || {
-                    let keys = rsa.keys.as_ref().ok_or("key pair")?;
-                    keys.decrypt_response(&key.shared_secret.0, &key.challenge.0, &challenge)
-                })
-                .await
-                .ok_or(End::Timeout)?
-                .map_err(Error::Invalid)?;
-                if let Source::Tcp { decoder, .. } = &mut self.source {
-                    decoder.enable_encryption(&secret);
-                }
-                self.out.control(Out::Encryption(secret));
-                let hash = server_hash("", &secret, keys.public_der());
-                self.authenticate(hello.name, hash).await?
-            } else {
-                log::debug!("{}: offline-mode login of {}", self.shown(), hello.name);
-                GameProfile {
-                    id: Uuid::offline(&hello.name),
-                    name: hello.name,
-                    properties: Vec::new(),
-                }
-            }
+        } else if shared.keys.is_some() && self.adapter.is_some() {
+            self.legacy_encrypted_login(hello.name).await?
+        } else if shared.keys.is_some() {
+            self.encrypted_login(hello.name).await?
         } else {
             log::debug!("{}: offline-mode login of {}", self.shown(), hello.name);
             GameProfile {
@@ -1011,21 +992,34 @@ impl Conn {
         };
 
         let overridden = self.verify_login(&profile).await?;
-        if threshold >= 0 && self.vouched.is_none() {
-            self.out.send(&login::LoginCompression { threshold });
-            self.out.control(Out::Compression(threshold));
-            if let Source::Tcp { decoder, .. } = &mut self.source {
-                decoder.set_compression(threshold);
-            }
+        // 26.4: `setup_compression` only announces the threshold; both ends turn compression
+        // on after `login_acknowledged` (the flag in `login_finished`).
+        let compress = threshold >= 0 && self.vouched.is_none();
+        // Clients of older versions (the multi-version layer) turn compression on as soon as
+        // the threshold arrives.
+        let early = compress && self.adapter.is_some();
+        if compress {
+            self.out.send(&login::SetupCompression { threshold });
+        }
+        if early {
+            self.compress(threshold);
         }
         self.out.send(&login::LoginFinished {
             profile: profile.clone(),
             session_id: self.shared.session_id,
+            options: if compress {
+                login::options::COMPRESSION
+            } else {
+                0
+            },
         });
         // Answers to requests we never send are protocol errors, like in Vanilla.
         match self.recv(ServerboundLogin::decode).await? {
             ServerboundLogin::LoginAcknowledged(_) => {}
             other => return Err(unexpected_login(&other, "unexpected login packet")),
+        }
+        if compress && !early {
+            self.compress(threshold);
         }
         log::info!(
             "{} ({}) logged in from {}",
@@ -1034,6 +1028,53 @@ impl Conn {
             self.shown()
         );
         Ok((profile, overridden))
+    }
+
+    /// The online-mode login of 26.4 (`ServerLoginPacketListenerImpl.handleHello` to
+    /// `handleOptionsEnabled`): X25519 key exchange, the client's integrity proof, the session
+    /// server join with the authentication digest, then encryption on both ends once the
+    /// client confirmed `apply_options`.
+    async fn encrypted_login(&mut self, name: String) -> Result<GameProfile> {
+        let exchange = soulshale_protocol::session::Exchange::server(
+            soulshale_protocol::PROTOCOL_VERSION,
+            true,
+        )
+        .map_err(|_| Error::Invalid("key exchange"))?;
+        self.out.send(&login::KeyRequest {
+            salt: exchange.salt(),
+            server_id: soulshale_protocol::session::SERVER_NAME.to_owned(),
+            server_key: RawBytes(exchange.public_key().to_vec()),
+            should_authenticate: true,
+        });
+        // The client asks the session server now; open our connection to it meanwhile.
+        let auth = Arc::clone(&self.shared.authenticator);
+        drop(tokio::task::spawn_blocking(move || auth.prepare()));
+        let key = match self.recv(ServerboundLogin::decode).await? {
+            ServerboundLogin::Key(key) => key,
+            other => return Err(unexpected_login(&other, "expected key")),
+        };
+        let keys = exchange
+            .finish(&key.client_key.0, &name)
+            .map_err(|_| Error::Invalid("client key"))?;
+        if !keys.verify_integrity(&key.signature.0) {
+            log::warn!("{}: key signature mismatch", self.shown());
+            return Err(Error::Invalid("key signature").into());
+        }
+        let profile = self.authenticate(name, keys.auth_digest()).await?;
+        self.out.send(&login::ApplyOptions {
+            options: login::options::ENCRYPTION,
+        });
+        match self.recv(ServerboundLogin::decode).await? {
+            ServerboundLogin::OptionsApplied(_) => {}
+            other => return Err(unexpected_login(&other, "expected options_applied")),
+        }
+        let (s2c, c2s) = keys.ivs();
+        if let Source::Tcp { decoder, .. } = &mut self.source {
+            decoder.enable_encryption_iv(keys.client_to_server(), &c2s);
+        }
+        self.out
+            .control(Out::Encryption(*keys.server_to_client(), s2c));
+        Ok(profile)
     }
 
     /// `verifyLoginAndFinishConnectionSetup`: the server thread admits or refuses the player
@@ -1135,7 +1176,7 @@ impl Conn {
         };
         loop {
             let Some(packet) = self
-                .recv_or_released(ServerboundConfiguration::decode)
+                .recv_or_released(ServerboundConfiguration::decode, None)
                 .await?
             else {
                 if task == Task::Plugins && self.holds.is_free() {
@@ -1357,7 +1398,7 @@ fn unexpected_login(packet: &ServerboundLogin, what: &'static str) -> End {
 pub fn rand_bytes<const N: usize>() -> [u8; N] {
     use rsa::rand_core::Rng;
     let mut b = [0u8; N];
-    rsa::rand_core::UnwrapErr(getrandom::SysRng).fill_bytes(&mut b);
+    rsa::rand_core::UnwrapErr(soulshale_platform::random::SystemRng::default()).fill_bytes(&mut b);
     b
 }
 

@@ -3,34 +3,24 @@
 //! water or rain, launch the player into a spin attack (`startAutoSpinAttack`) that hits the
 //! first living entity it touches (`checkAutoSpinAttack`).
 
+use crate::actions::{Game, PlayerActions};
+
 use soulshale_base::{Aabb, Vec3};
 use soulshale_config::GameMode;
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds};
 
-use crate::entities::Entities;
 use crate::item::{self, ItemStack};
-use crate::level::Level;
 use crate::mob::MobContext;
 use crate::mob::missile::{MissileData, MissileKind};
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 
 /// `TridentItem.THROW_THRESHOLD_TIME`.
 const THROW_THRESHOLD: i32 = 10;
 
-/// A riptide spin (`autoSpinAttackTicks`, `autoSpinAttackDmg`, `autoSpinAttackItemStack`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SpinAttack {
-    pub ticks: i32,
-    pub damage: f32,
-    pub item: ItemStack,
-    /// The inventory slot of the trident (`autoSpinAttackItemStack` is that very stack).
-    pub index: usize,
-    /// The box the player swept through in its last travel.
-    pub swept: Aabb,
-    /// `horizontalCollision` of that travel.
-    pub horizontal_collision: bool,
-}
+pub use crate::state::trident::SpinAttack;
 
 /// `AABB.minmax`.
 pub fn minmax(a: Aabb, b: Aabb) -> Aabb {
@@ -55,10 +45,16 @@ fn next_damage_breaks(stack: &ItemStack) -> bool {
 }
 
 /// `EnchantmentHelper.getTridentSpinAttackStrength`.
-pub fn riptide_strength(stack: &ItemStack) -> f32 {
-    let combat = crate::mob::attack::combat_data();
+pub fn riptide_strength(
+    seeds: &crate::seeds::Seeds,
+    data: Option<&soulshale_gamedata::GameData>,
+    stack: &ItemStack,
+) -> f32 {
+    let combat = crate::mob::attack::combat_data(data);
     let enchants = &combat.enchants;
-    crate::experience_orb::with_entity_random(|r| enchants.trident_spin_attack_strength(stack, r))
+    crate::experience_orb::with_entity_random(seeds, |r| {
+        enchants.trident_spin_attack_strength(stack, r)
+    })
 }
 
 /// `isInWaterOrRain` of a player.
@@ -84,7 +80,7 @@ pub fn can_start(ents: &Entities, env: &Env<'_>, player: EntityId, stack: &ItemS
     if next_damage_breaks(stack) {
         return false;
     }
-    !(riptide_strength(stack) > 0.0 && !in_water_or_rain(ents, env, player))
+    !(riptide_strength(env.seeds, env.data, stack) > 0.0 && !in_water_or_rain(ents, env, player))
 }
 
 /// `TridentItem.releaseUsing` after `held` ticks: throws the trident or launches the riptide.
@@ -105,7 +101,7 @@ pub fn release(
     else {
         return;
     };
-    let riptide = riptide_strength(&stack);
+    let riptide = riptide_strength(env.seeds, env.data, &stack);
     let riding = ents.vehicle_of(player).is_some();
     if riptide > 0.0 && !(in_water_or_rain(ents, env, player) && !riding) {
         return;
@@ -123,7 +119,7 @@ pub fn release(
     {
         return;
     }
-    let combat = crate::mob::attack::combat_data();
+    let combat = crate::mob::attack::combat_data(env.data);
     let enchants = &combat.enchants;
     let sound = enchants
         .trident_sound(&stack)
@@ -161,7 +157,7 @@ pub fn release(
         let eye = crate::mob::missile::eye_height(ents, player);
         let start = Vec3::new(pos.x, pos.y + eye - f64::from(0.1_f32), pos.z);
         let mut data = MissileData::new(MissileKind::Trident);
-        data.ints[3] = crate::mob::fam::undead::trident::loyalty(&thrown);
+        data.ints[3] = crate::mob::fam::undead::trident::loyalty(env.seeds, env.data, &thrown);
         data.foil = crate::mob::fam::undead::trident::has_foil(&thrown);
         // `AbstractArrow`: an `intangible_projectile` stack makes it creative only, like a
         // creative player's throw.
@@ -169,6 +165,7 @@ pub fn release(
         data.item = thrown;
         data.pickup = if creative || intangible { 2 } else { 1 };
         let id = crate::mob::missile::spawn_from_rotation(
+            env.seeds,
             ents,
             network_ids,
             player,
@@ -180,6 +177,7 @@ pub fn release(
         );
         if let Some(id) = id {
             crate::survival::play_entity_sound(
+                env.seeds,
                 env.out,
                 ents,
                 None,
@@ -231,8 +229,13 @@ pub fn release(
     if on_ground && simulated {
         // `move(SELF, (0, 1.2, 0))`.
         crate::survival::player::lift_player(ents, env, player, f64::from(1.199_999_9_f32));
+    } else if on_ground && let Some(p) = ents.player_mut(player) {
+        // The client lifts itself; the server's move up leaves nothing below the player
+        // (`verticalCollisionBelow`) for the floating check of its next moves.
+        p.connection.movement.floating.player_below = false;
     }
     crate::survival::play_entity_sound(
+        env.seeds,
         env.out,
         ents,
         None,
@@ -254,7 +257,7 @@ fn hurt_without_breaking(ents: &mut Entities, env: &mut Env<'_>, player: EntityI
         .player(player)
         .is_some_and(|p| p.game_mode == soulshale_config::GameMode::Creative);
     let owner = crate::gameplay_events::ItemOwner::of(ents, env.hooks, env.hook_world, player);
-    let change = crate::durability::change_by(&stack, 1, creative, env.random, owner);
+    let change = crate::durability::change_by(env.data, &stack, 1, creative, env.random, owner);
     if change == 0 {
         return;
     }
@@ -318,9 +321,7 @@ pub fn check_spin_attack(
     // `getEntities(this, box)`: no spectators.
     let mut found = Vec::new();
     ents.store.for_each_in(&spin.swept, false, |e| {
-        let spectator = ents
-            .player(e)
-            .is_some_and(crate::player::PlayerData::unseen);
+        let spectator = ents.player(e).is_some_and(crate::state::PlayerData::unseen);
         if e != player && !spectator {
             found.push(e);
         }
@@ -347,7 +348,7 @@ pub fn check_spin_attack(
         // `doAutoAttackOnTouch`: `Player.attack(target)` with the riptide trident, behind
         // Paper's `PrePlayerAttackEntityEvent` (cancelled: no attack, the spin ends).
         if attack_allowed(ents, env, player, target) {
-            crate::player::item_use::attack_entity(level, ents, env, cx, player, target);
+            Game::attack_entity(level, ents, env, cx, player, target);
         }
         ticks = 0;
         if let Some(mut e) = ents.store.get_mut(player) {
@@ -375,7 +376,7 @@ pub fn check_spin_attack(
 /// Paper's `PrePlayerAttackEntityEvent` (`PLAYER_ATTACK_ENTITY`) of `player` about to attack
 /// `target` with the stack in its main hand: whether no plugin cancelled it.
 fn attack_allowed(ents: &Entities, env: &Env<'_>, player: EntityId, target: EntityId) -> bool {
-    let kind = soulshale_abi::events::event::PLAYER_ATTACK_ENTITY;
+    let kind = crate::hooks::EventKind::PlayerAttackEntity;
     if !env.hooks.wants(kind) {
         return true;
     }

@@ -16,6 +16,7 @@ pub mod phase;
 #[cfg(test)]
 pub(crate) mod sim_tests;
 
+use soulshale_base::jcast;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_chunk::HeightmapKind;
@@ -24,14 +25,14 @@ use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::data;
-use crate::entities::Entities;
-use crate::level::Level;
 use crate::mob::{MobContext, Tick, WorldAction, combat};
-use crate::survival::damage::{DamageSource, tag};
-use crate::survival::player::Env;
-use crate::survival::rules::Rule;
+use crate::rules::Rule;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::{DamageSource, tag};
 
-pub use crystal::{Crystal, Fireball, tick_crystal, tick_fireball};
+pub use crystal::{Crystal, tick_crystal, tick_fireball};
 pub use fight::{DragonEvent, FightView};
 pub use phase::Phase;
 
@@ -55,12 +56,7 @@ pub const BODY: usize = 2;
 pub const WING1: usize = 6;
 pub const WING2: usize = 7;
 
-/// `DragonFlightHistory`: the last 64 heights and yaws.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FlightHistory {
-    samples: [(f64, f32); 64],
-    head: i32,
-}
+pub use crate::state::mob::boss::dragon::{FlightHistory, State};
 
 impl Default for FlightHistory {
     fn default() -> Self {
@@ -81,41 +77,13 @@ impl FlightHistory {
         if self.head == 64 {
             self.head = 0;
         }
-        self.samples[self.head as usize] = (y, y_rot);
+        self.samples[jcast::index(self.head)] = (y, y_rot);
     }
 
     /// `get(delay)`.
     pub fn get(&self, delay: i32) -> (f64, f32) {
-        self.samples[((self.head - delay) & 63) as usize]
+        self.samples[jcast::index((self.head - delay) & 63)]
     }
-}
-
-/// The dragon's state.
-#[derive(Clone, Debug)]
-pub struct State {
-    pub phase: Phase,
-    pub phases: phase::Phases,
-    pub history: FlightHistory,
-    /// Part positions (feet).
-    pub parts: [Vec3; 8],
-    pub flap_time: f32,
-    pub o_flap_time: f32,
-    pub in_wall: bool,
-    pub death_time: i32,
-    pub y_rot_a: f32,
-    pub nearest_crystal: Option<EntityId>,
-    /// `fightOrigin`.
-    pub fight_origin: BlockPos,
-    /// Paper's podium override (`setPodium`; not saved): the dragon lands there instead.
-    pub podium: Option<BlockPos>,
-    /// `dragonFight != null`: this dragon belongs to the world's fight.
-    pub in_fight: bool,
-    pub sitting_damage_received: f32,
-    pub graph: Option<path::Graph>,
-    /// The part the next hit lands on (`hurt(part, ...)`); the body when unset.
-    pub hit_part: Option<usize>,
-    /// Health before the current hit, for the sitting damage.
-    health_before: f32,
 }
 
 impl Default for State {
@@ -236,6 +204,13 @@ pub fn view_vector(x_rot: f32, y_rot: f32) -> Vec3 {
     let j = soulshale_base::math::cos(f64::from(f));
     let k = soulshale_base::math::sin(f64::from(f));
     Vec3::new(f64::from(i * j), f64::from(-k), f64::from(h * j))
+}
+
+/// `getViewVector(1.0F)` of the dragon: its pitch and its head yaw (`yHeadRot`, which
+/// `BodyRotationControl` keeps within 75° of the body), not its body yaw.
+pub fn look_vector(t: &Tick<'_, '_>) -> Vec3 {
+    let rot = t.core().rot();
+    view_vector(rot.x_rot, rot.y_head_rot)
 }
 
 fn sin_deg(deg: f32) -> f32 {
@@ -380,7 +355,7 @@ pub fn ai_step(t: &mut Tick<'_, '_>) {
             ydd = (ydd / horizontal_dist).clamp(f64::from(-max), f64::from(max));
         }
         let v = t.velocity();
-        t.set_velocity(Vec3::new(v.x, v.y + ydd * 0.01, v.z));
+        t.set_velocity(Vec3::new(v.x, v.y + ydd * 0.1, v.z));
         let yr = soulshale_base::math::wrap_degrees_f(y_rot(t));
         set_y_rot(t, yr);
         let aim = (target - t.pos()).normalize();
@@ -502,7 +477,7 @@ fn move_parts(t: &mut Tick<'_, '_>) {
         let dd = (i + 1) as f32 * 2.0;
         set(
             t,
-            3 + i as usize,
+            3 + jcast::index(i),
             f64::from(-(ss1 * 1.5 + ss * dd) * cc_tilt),
             p0.0 - p1.0 - f64::from((dd + 1.5) * ss_tilt) + 1.5,
             f64::from((cc1 * 1.5 + cc * dd) * cc_tilt),
@@ -707,12 +682,19 @@ fn check_walls(t: &mut Tick<'_, '_>, b: Aabb, removed: &mut Vec<BlockPos>) -> bo
                     continue;
                 }
                 if griefing && !tags.dragon_immune.contains(state) {
-                    // `removeBlock(pos, false)`: the block becomes the fluid it holds.
+                    // `removeBlock(pos, false)`: the block becomes the fluid it holds; it
+                    // only counts as destroyed when that changes the block (a water source
+                    // stays water).
                     let fluid: BlockState = state.fluid_state().block_state();
-                    t.cx.actions
-                        .push(WorldAction::SetBlock(pos, fluid, crate::level::update::ALL));
-                    removed.push(pos);
-                    destroyed = true;
+                    if fluid != state {
+                        t.cx.actions.push(WorldAction::SetBlock(
+                            pos,
+                            fluid,
+                            crate::level::update::ALL,
+                        ));
+                        removed.push(pos);
+                        destroyed = true;
+                    }
                 } else {
                     hit_wall = true;
                 }
@@ -759,7 +741,7 @@ pub fn tick_death(t: &mut Tick<'_, '_>) -> bool {
     #[allow(clippy::cast_possible_truncation, reason = "Java's primitive cast")]
     if death_time > 150 && death_time % 5 == 0 && drops {
         let pos = t.pos();
-        let amount = (xp as f32 * 0.08).floor() as i32;
+        let amount = (jcast::i2f(xp) * 0.08).floor() as i32;
         combat::award_experience(t.env, pos, amount);
     }
     if death_time == 1 && !t.mob_ref().silent {
@@ -777,7 +759,7 @@ pub fn tick_death(t: &mut Tick<'_, '_>) -> bool {
         if drops {
             let pos = t.pos();
             #[allow(clippy::cast_possible_truncation, reason = "Java's primitive cast")]
-            let amount = (xp as f32 * 0.2).floor() as i32;
+            let amount = (jcast::i2f(xp) * 0.2).floor() as i32;
             combat::award_experience(t.env, pos, amount);
         }
         if st_ref(t).in_fight {
@@ -812,7 +794,7 @@ pub fn kill(ents: &mut Entities, cx: &mut MobContext, id: EntityId) -> bool {
     cx.discarded.push(id);
     cx.actions
         .push(WorldAction::Level(super::warden::LevelAction::GameEvent {
-            event: crate::level::game_event::events().entity_die,
+            event: crate::game_events::events().entity_die,
             pos,
             context: crate::level::game_event::GameEventContext::of(Some(id)),
         }));
@@ -840,9 +822,10 @@ pub fn filter_hurt(
     amount: f32,
 ) -> Result<f32, bool> {
     let _ = (level, cx);
-    let is_arrow_or_charge = source
-        .direct
-        .is_some_and(|d| crate::mob::projectile::is_arrow_or_wind_charge(ents, d));
+    // `AbstractDragonSittingPhase.onHurt`: `source.is(#cannot_hurt_perching_ender_dragon)`.
+    let is_arrow_or_charge = env
+        .types
+        .is(source.kind, tag::CANNOT_HURT_PERCHING_ENDER_DRAGON);
     let cause_is_player = source.cause.is_some_and(|c| ents.player(c).is_some());
     let sitting = ents
         .mob(target)
@@ -886,6 +869,7 @@ pub fn part_damage(part: usize, damage: f32) -> f32 {
 }
 
 /// The experience the dying dragon drops at `death_time` (`first_kill`: the fight's first).
+#[cfg(test)]
 pub fn death_xp(first_kill: bool, death_time: i32) -> i32 {
     let xp: f32 = if first_kill { 12_000.0 } else { 500.0 };
     let mut out = 0;
@@ -968,11 +952,9 @@ pub fn ignores_knockback(ents: &Entities, id: EntityId) -> bool {
 }
 
 /// The seeds the eight `EnderDragonPart`s take from the entity seed stream: the dragon's
-/// constructor creates them right after the dragon took its own.
-pub fn part_seeds() {
-    for _ in 0..PARTS.len() {
-        crate::mob::new_entity_seed();
-    }
+/// constructor creates them right after the dragon took its own, which its UUID comes from.
+pub fn part_seeds(seeds: &crate::seeds::Seeds) {
+    seeds.inner_entity_seeds(PARTS.len());
 }
 
 /// The part a network id names (`dragon id + 1 ..= + 8`), if `target` is a dragon.
@@ -993,19 +975,16 @@ pub fn on_crystal_destroyed(
     crystal: EntityId,
     source: &DamageSource,
 ) {
-    let player = match source.cause.filter(|c| ents.player(*c).is_some()) {
-        Some(p) => Some(p),
-        None => {
-            // `getNearestPlayer(CRYSTAL_DESTROY_TARGETING, pos)`: without a targeter the range
-            // does not apply; nobody in peaceful.
-            let pos = ents.store.get(crystal).map(|e| {
-                let p = e.pos();
-                Vec3::new(p.x.floor(), p.y.floor(), p.z.floor())
-            });
-            pos.and_then(|pos| {
-                phase::nearest_player(ents, env, pos, None, phase::Targeting::default())
-            })
-        }
+    let player = if let Some(p) = source.cause.filter(|c| ents.player(*c).is_some()) {
+        Some(p)
+    } else {
+        // `getNearestPlayer(CRYSTAL_DESTROY_TARGETING, pos)`: without a targeter the range
+        // does not apply; nobody in peaceful.
+        let pos = ents.store.get(crystal).map(|e| {
+            let p = e.pos();
+            Vec3::new(p.x.floor(), p.y.floor(), p.z.floor())
+        });
+        pos.and_then(|pos| phase::nearest_player(ents, env, pos, None, phase::Targeting::default()))
     };
     let nearest = ents
         .mob(dragon)
@@ -1041,8 +1020,8 @@ pub fn on_crystal_destroyed(
 }
 
 /// A fresh dragon of the fight at `origin` (`EnderDragonFight.createNewDragon`).
-pub fn new_dragon(seed: i64, origin: BlockPos) -> crate::mob::MobData {
-    let mut m = crate::mob::MobData::new(crate::mob::Kind::EnderDragon, seed);
+pub fn new_dragon(seed: i64, origin: BlockPos) -> crate::state::MobData {
+    let mut m = crate::state::MobData::new(crate::mob::Kind::EnderDragon, seed);
     if let Some(s) = m.boss.dragon_mut() {
         s.fight_origin = origin;
         s.in_fight = true;

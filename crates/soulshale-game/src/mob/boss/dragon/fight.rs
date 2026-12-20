@@ -25,40 +25,14 @@ use super::super::special::SpecialData;
 use super::{height, live};
 use crate::block::portal;
 use crate::boss_bar::BossBar;
-use crate::level::Level;
 use crate::level::explosion::BlockInteraction;
-use crate::mob::{Kind, MobContext, random_uuid};
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
-use crate::survival::rules::Rule;
+use crate::mob::{Kind, MobContext};
+use crate::rules::Rule;
+use crate::seeds::random_uuid;
+use crate::state::Level;
+use crate::state::context::Env;
 
-/// What the dragon reads of its fight.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FightView {
-    pub dragon_uuid: Option<u128>,
-    pub alive_crystals: i32,
-    pub previously_killed: bool,
-}
-
-/// What the dragon and the crystals tell the fight (handled right after their tick).
-#[derive(Clone, Debug, PartialEq)]
-pub enum DragonEvent {
-    /// `updateDragon`: the bar's progress (and the custom name), the dragon was seen.
-    Update {
-        uuid: u128,
-        progress: f32,
-        name: Option<soulshale_protocol::text::Component>,
-    },
-    /// `setDragonKilled`.
-    Killed { uuid: u128 },
-    /// `onCrystalDestroyed`.
-    CrystalDestroyed {
-        crystal: EntityId,
-        uuid: u128,
-        pos: BlockPos,
-        source: DamageSource,
-    },
-}
+pub use crate::state::mob::boss::dragon::fight::{DragonEvent, FightView};
 
 /// `DragonRespawnStage`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,37 +139,13 @@ pub fn gateway_pos(index: i32) -> BlockPos {
     )
 }
 
-fn uuid_tag(uuid: u128) -> Tag {
-    Tag::IntArray(vec![
-        (uuid >> 96) as i32,
-        (uuid >> 64) as i32,
-        (uuid >> 32) as i32,
-        uuid as i32,
-    ])
-}
-
-fn uuid_of(tag: &Tag) -> Option<u128> {
-    match tag {
-        Tag::IntArray(a) if a.len() == 4 => Some(
-            a.iter()
-                .fold(0_u128, |acc, &v| (acc << 32) | u128::from(v as u32)),
-        ),
-        _ => None,
-    }
-}
-
 impl DragonFight {
     /// The saved data id.
     pub const ID: &'static str = "minecraft:ender_dragon_fight";
 
     /// The fight from its saved data (`CODEC`, defaults for a new world) and `init`.
     pub fn new(saved: Option<&Compound>, seed: i64, bar_random: &mut LegacyRandom) -> DragonFight {
-        let flag = |k: &str, d: bool| {
-            saved
-                .and_then(|c| c.get(k))
-                .and_then(Tag::as_i64)
-                .map_or(d, |v| v != 0)
-        };
+        let flag = |k: &str, d: bool| saved.and_then(|c| c.get_bool(k)).unwrap_or(d);
         let get = |k: &str| saved.and_then(|c| c.get(k));
         let pos = |t: Option<&Tag>| match t {
             Some(Tag::IntArray(a)) if a.len() == 3 => Some(BlockPos::new(a[0], a[1], a[2])),
@@ -216,7 +166,7 @@ impl DragonFight {
             dirty = true;
         }
         let respawn_crystals = match get("respawn_crystals") {
-            Some(Tag::List(l)) => l.0.iter().filter_map(uuid_of).collect(),
+            Some(Tag::List(l)) => l.0.iter().filter_map(Tag::as_uuid).collect(),
             _ => Vec::new(),
         };
         let bar_uuid = random_uuid(bar_random);
@@ -243,7 +193,7 @@ impl DragonFight {
                 .and_then(Tag::as_i64)
                 .and_then(|v| i32::try_from(v).ok())
                 .unwrap_or(0),
-            dragon_uuid: get("dragon_uuid").and_then(uuid_of),
+            dragon_uuid: get("dragon_uuid").and_then(Tag::as_uuid),
             exit_portal: pos(get("exit_portal_location")),
             gateways,
             respawn_crystals,
@@ -276,7 +226,7 @@ impl DragonFight {
         }
         c.insert("respawn_time", Tag::Int(self.respawn_time));
         if let Some(u) = self.dragon_uuid {
-            c.insert("dragon_uuid", uuid_tag(u));
+            c.insert("dragon_uuid", Tag::uuid(u));
         }
         if let Some(p) = self.exit_portal {
             c.insert("exit_portal_location", Tag::IntArray(vec![p.x, p.y, p.z]));
@@ -289,7 +239,10 @@ impl DragonFight {
             c.insert(
                 "respawn_crystals",
                 Tag::List(List(
-                    self.respawn_crystals.iter().map(|&u| uuid_tag(u)).collect(),
+                    self.respawn_crystals
+                        .iter()
+                        .map(|&u| Tag::uuid(u))
+                        .collect(),
                 )),
             );
         }
@@ -369,6 +322,12 @@ impl DragonFight {
     /// The boss bar, for plugins.
     pub fn bar_mut(&mut self) -> &mut BossBar {
         &mut self.bar
+    }
+
+    /// The player scan counter as after the first tick of a new fight, which scans at once
+    /// (parity scenarios after their warm-up ticks, `ScenarioRecorder.freshDragonFights`).
+    pub fn fresh_player_scan(&mut self) {
+        self.ticks_since_last_player_scan = 0;
     }
 
     /// `EnderDragonFight.tick`.
@@ -454,7 +413,8 @@ impl DragonFight {
             let chunk = ChunkPos::new(x, c.z + 8);
             // `LevelChunk.getFullStatus` follows the holder's ticket level, which tickets added
             // since the chunk system's last run do not change yet; `getChunk(x, z, FULL,
-            // false)` loads or generates the chunk while the world thread waits.
+            // false)` loads or generates the chunk while the world thread waits, which
+            // `dragon-arena-in-background` leaves to the chunk system's background work.
             if level
                 .chunks
                 .holder_level(chunk)
@@ -462,7 +422,13 @@ impl DragonFight {
             {
                 return false;
             }
-            level.load_chunk(chunk);
+            if level.settings.dragon_arena_in_background {
+                if !level.chunks.is_full(chunk) {
+                    return false;
+                }
+            } else {
+                level.load_chunk(chunk);
+            }
         }
         (-1..=1)
             .all(|dx| (-1..=1).all(|dz| level.entities_loaded(ChunkPos::new(c.x + dx, c.z + dz))))
@@ -513,6 +479,10 @@ impl DragonFight {
 
     /// `hasActiveExitPortal`: an end portal block entity in the chunks -8..=8 around the
     /// centre (of the loaded ones; Vanilla loads them).
+    #[allow(
+        clippy::unused_self,
+        reason = "Vanilla instance method, kept as a method of its type like in Java"
+    )]
     fn has_active_exit_portal(&mut self, level: &Level) -> bool {
         (-8..=8).any(|x| {
             (-8..=8).any(|z| {
@@ -575,9 +545,9 @@ impl DragonFight {
     /// `createNewDragon`: a dragon in its holding pattern 128 above the origin.
     fn create_new_dragon(&mut self, level: &mut Level, _env: &mut Env<'_>) -> Option<EntityId> {
         let yaw = level.random().next_float() * 360.0;
-        let seed = crate::mob::new_entity_seed();
-        super::part_seeds();
-        let uuid = crate::mob::new_uuid();
+        let seed = crate::seeds::new_entity_seed(&level.seeds);
+        super::part_seeds(&level.seeds);
+        let uuid = crate::seeds::new_uuid(&level.seeds);
         let mob = super::new_dragon(seed, self.origin);
         let pos = Vec3::new(
             f64::from(self.origin.x),
@@ -598,7 +568,7 @@ impl DragonFight {
             },
             mob,
         );
-        if !level.spawned(id, soulshale_abi::events::spawn_reason::EVENT, 0) {
+        if !level.spawned(id, crate::hooks::codes::spawn_reason::EVENT, 0) {
             return None;
         }
         self.dragon_uuid = Some(uuid);
@@ -690,7 +660,7 @@ impl DragonFight {
             // `DRAGON_EGG_FORM` (Paper's `DragonEggFormEvent`).
             crate::block::hook_events::set_block_and_update(
                 level,
-                soulshale_abi::events::event::DRAGON_EGG_FORM,
+                crate::hooks::EventKind::DragonEggForm,
                 BlockPos::new(self.origin.x, y, self.origin.z),
                 ids::DRAGON_EGG.default_state(),
             );
@@ -711,24 +681,23 @@ impl DragonFight {
 
     /// `spawnExitPortal(activated)`.
     fn spawn_exit_portal(&mut self, level: &mut Level, active: bool) {
-        let at = match self.exit_portal {
-            Some(p) => p,
-            None => {
-                let y = height(
-                    level,
-                    HeightmapKind::MotionBlockingNoLeaves,
-                    self.origin.x,
-                    self.origin.z,
-                );
-                let mut p = BlockPos::new(self.origin.x, y - 1, self.origin.z);
-                while level.block(p).block() == ids::BEDROCK && p.y > 63 {
-                    p = p.offset(0, -1, 0);
-                }
-                let p = BlockPos::new(p.x, p.y.max(level.min_y() + 1), p.z);
-                self.exit_portal = Some(p);
-                self.dirty = true;
-                p
+        let at = if let Some(p) = self.exit_portal {
+            p
+        } else {
+            let y = height(
+                level,
+                HeightmapKind::MotionBlockingNoLeaves,
+                self.origin.x,
+                self.origin.z,
+            );
+            let mut p = BlockPos::new(self.origin.x, y - 1, self.origin.z);
+            while level.block(p).block() == ids::BEDROCK && p.y > 63 {
+                p = p.offset(0, -1, 0);
             }
+            let p = BlockPos::new(p.x, p.y.max(level.min_y() + 1), p.z);
+            self.exit_portal = Some(p);
+            self.dirty = true;
+            p
         };
         portal::place_podium(level, at, active);
     }
@@ -775,16 +744,15 @@ impl DragonFight {
         if !self.dragon_killed || self.respawn_stage.is_some() {
             return;
         }
-        let location = match self.exit_portal {
-            Some(p) => p,
-            None => {
-                if self.find_exit_portal(level).is_none() {
-                    self.spawn_exit_portal(level, true);
-                }
-                match self.exit_portal {
-                    Some(p) => p,
-                    None => return,
-                }
+        let location = if let Some(p) = self.exit_portal {
+            p
+        } else {
+            if self.find_exit_portal(level).is_none() {
+                self.spawn_exit_portal(level, true);
+            }
+            match self.exit_portal {
+                Some(p) => p,
+                None => return,
             }
         };
         let center = location.offset(0, 1, 0);
@@ -830,7 +798,7 @@ impl DragonFight {
             self.dragon_killed = false;
             if let Some(dragon) = self.create_new_dragon(level, env) {
                 let players = self.bar.players().to_vec();
-                crate::mob::animal::award_summoned(&mut level.entities, &players, dragon);
+                crate::mob::animal::award_summoned(env.data, &mut level.entities, &players, dragon);
             }
         } else {
             self.respawn_stage = Some(stage);
@@ -1035,11 +1003,11 @@ pub fn use_end_crystal(
     );
     // Bukkit's `EntityPlaceEvent`: cancelled, nothing is placed and the item stays.
     if !level.place_event(crate::gameplay_actions::action::ENTITY_PLACE, id, placing)
-        || !level.spawned(id, soulshale_abi::events::spawn_reason::DEFAULT, 0)
+        || !level.spawned(id, crate::hooks::codes::spawn_reason::DEFAULT, 0)
     {
         return false;
     }
-    let place = crate::level::game_event::events().entity_place;
+    let place = crate::game_events::events().entity_place;
     level.game_event_at(player, place, above);
     level.output().try_dragon_respawn = true;
     true

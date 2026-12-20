@@ -4,8 +4,9 @@
 //! like a native plugin's, while its hosting plugin runs its lifecycle and calls into the host
 //! with the child's id. Removing a child drops what it registered as an unload does.
 
+use crate::lockcheck::CheckedMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
 
 use soulshale_abi::hosting::{ChildPlugin, child_state, hosting_limits};
 use soulshale_abi::{self as abi, status};
@@ -60,6 +61,7 @@ fn manifest(spec: &ChildPlugin) -> Result<Manifest> {
             .collect(),
         website: text(spec.website, MAX_SHORT, "website")?,
         id,
+        sleep_safe: false,
     })
 }
 
@@ -100,7 +102,7 @@ impl Inner {
             .filter(|l| *l <= 0xffff)
             .ok_or_else(|| Error::new(status::LIMIT, "too many plugins"))?;
         let data_dir = parent.data_dir.join(&manifest.id);
-        std::fs::create_dir_all(&data_dir)
+        soulshale_platform::fs::create_dir_all(&data_dir)
             .map_err(|e| Error::new(status::ERROR, format!("{}: {e}", data_dir.display())))?;
         let tag = crash::Tag::new(&manifest.id, &sha256);
         plugins.push(Arc::new(Plugin {
@@ -112,13 +114,15 @@ impl Inner {
             tag,
             serialized: None,
             enabled: AtomicBool::new(true),
-            config: Mutex::new(None),
-            refused: Mutex::default(),
+            config: CheckedMutex::new("host.config", None),
+            refused: CheckedMutex::new("host.refused", std::collections::HashSet::new()),
             timing: timing::Timing::default(),
             parent: Some(Arc::clone(parent)),
             group: (!group.is_empty()).then_some(group),
             child_loading: AtomicBool::new(true),
             removed: AtomicBool::new(false),
+            writes: std::sync::atomic::AtomicU64::new(0),
+            keeps_awake: AtomicBool::new(false),
             manifest,
         }));
         Ok((u32::from(self.index) << 16) | local)
@@ -185,5 +189,7 @@ impl Inner {
         self.commands.drop_plugin(child.local);
         self.commands.request_rebuild();
         child.removed.store(true, Ordering::Release);
+        // Again after the flag: a report set meanwhile got in before `set` saw it.
+        crate::hang_report::remove_plugin(child.abi_id);
     }
 }

@@ -1,7 +1,7 @@
 //! Load bot: many headless offline-mode clients in one process, one tokio task per bot.
 //!
 //! ```text
-//! loadbot --host <host> --port <port> [--join-rate <per s>] [--join-concurrency <n>]
+//! loadbot --host <host> --port <port> [--address <host>] [--join-rate <per s>] [--join-concurrency <n>]
 //!         [--source-ips <n>] [--radius <blocks>] [--chat-interval <s>] [--view-distance <chunks>]
 //!         [--prefix <name>] [--seed <n>] [--movement <spec>] [--check]
 //! ```
@@ -12,11 +12,24 @@
 //! preset: `walk`, `sprint`, `elytra`, `boat`), turning to a new random direction every
 //! `<turn s>` seconds if given (a change from one straight mode to another keeps the direction); `spread:<radius>` flies at boat speed to a random point within
 //! the radius around the point where the mode started and hovers there; `still` stands where
-//! the server put the bot (e.g. after a `/tp`); `survival` plays like a survival player near
+//! the server put the bot (e.g. after a `/tp`) and sends its position every 20 ticks like an idle
+//! client; `survival` plays like a survival player near
 //! the point where the mode started: it walks on the ground within the radius, every few
 //! seconds places the block in its first hotbar slot next to it and breaks it again (give it
 //! blocks, e.g. `/give @a dirt 64`), chases and attacks mobs near it and respawns after
-//! death. Flight cruises at y = 300, above all overworld
+//! death. Movement patterns of real players (flight at `<speed>`, a number or a preset):
+//! `zigzag:<speed>:<s>` flies 45° left and right of a random heading in turns, switching every
+//! `<s>` seconds; `circle:<speed>:<radius>` circles the point where the mode started;
+//! `backforth:<speed>:<blocks>` flies out along a random heading and back over the same chunks
+//! (they come from disk the second time); `glide` flies like an elytra: the heading drifts and
+//! dives speed it up (13 to 54 blocks per second, 20 s a dive); `hop:<blocks>:<s>` sends
+//! `/tp @s ~<dx> ~ ~<dz>` (`<blocks>` in a random direction) every `<s>` seconds, like a
+//! teleport, an ender pearl or a nether portal, and hovers in between (the bots must be op);
+//! `to:<speed>:<dx>:<dz>` flies to the point `<dx>`, `<dz>` blocks from where the mode started
+//! and hovers there (`to_ms`: from the start until it is there with its whole view);
+//! `look` stands and turns its head all the time; `mix` gives each bot one of four: a random
+//! walk, creative flight (21.6 blocks per second), a glide or a zigzag at boat speed (by its
+//! index). Flight cruises at y = 300, above all overworld
 //! terrain, with `on_ground` false: the server needs `allow-flight=true`. `--check` only
 //! validates the arguments.
 //!
@@ -30,6 +43,9 @@
 //! with Vanilla gravity while claiming `on_ground`; `cheat:timer` walks at walking speed per
 //! movement packet but sends them every 33 ms instead of 50 ms.
 //!
+//! A transfer packet makes a bot join the address it names with a transfer handshake, like a
+//! client; stderr notes the transfer and the time until the bot is back in the world.
+//!
 //! Control on stdin, one command per line: `target <n>` raises the number of bots to `n`
 //! (bots join at the join rate), `movement <spec>` switches the movement of all bots,
 //! `rate <joins per s> [<concurrent logins>]` changes the join rate (the concurrency can only
@@ -38,13 +54,24 @@
 //! breaking that block, `!use <x> <y> <z> [face]` right-clicks it with the held item,
 //! `!slot <0-8>` selects a hotbar slot), `quit` ends the process. With `--log-chat` every
 //! received chat message, action bar, title, tab list header/footer and kick goes to stdout as
-//! one JSON line `{"bot", "kind", "json"}` (the component as JSON; player chat also `name`). Every second one JSON line with the
+//! one JSON line `{"bot", "kind", "json"}` (the component as JSON; player chat also `name`), and
+//! `say !view` prints what each bot sees of the per-player views (kind `view`, see [`views`]).
+//! Every second one JSON line with the
 //! metrics of that second goes to stdout (see [`Metrics::report`]). Driven by
 //! `cargo xtask loadtest`.
+#![forbid(unsafe_code)]
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    reason = "a load-test client: positions and statistics need no exact conversions"
+)]
 
 mod bot;
 mod control;
 mod near;
+mod views;
 
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -54,11 +81,47 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Semaphore, watch};
 
+/// A map keyed by chunk position, with a cheap hash: SipHash was a noticeable share of the
+/// bots' CPU time at thousands of bots, and the keys come from the benchmarked server, not from
+/// an attacker.
+pub type ChunkMap<V> = HashMap<(i32, i32), V, std::hash::BuildHasherDefault<ChunkHasher>>;
+
+/// The hasher of [`ChunkMap`]: multiply and rotate per word, like the compiler's own maps.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ChunkHasher(u64);
+
+impl ChunkHasher {
+    const K: u64 = 0xf135_7aea_2e62_a9c5;
+
+    fn add(&mut self, word: u64) {
+        self.0 = self.0.wrapping_add(word).wrapping_mul(Self::K);
+    }
+}
+
+impl std::hash::Hasher for ChunkHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.add(u64::from(*b));
+        }
+    }
+
+    fn write_i32(&mut self, i: i32) {
+        self.add(u64::from(i as u32));
+    }
+
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+}
+
 /// Bot settings shared by all bots.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub host: String,
     pub port: u16,
+    /// The server address the bots name in their handshake (a relay routes by it); empty =
+    /// `host`.
+    pub address: String,
     /// Bot joins started per second.
     pub join_rate: f64,
     /// Bots logging in at the same time (servers limit pending connections per address).
@@ -90,8 +153,27 @@ pub enum Movement {
     Straight { speed: f64, turn: f64 },
     /// Flight to a random point within `radius` blocks, then hovering there.
     Spread { radius: f64 },
-    /// No movement at all.
+    /// No movement; like an idle client it sends its position every 20 ticks.
     Still,
+    /// Flight at `speed`, 45° left and right of a random heading in turns of `period` seconds.
+    Zigzag { speed: f64, period: f64 },
+    /// Flight at `speed` around the point where the mode started, `radius` blocks away.
+    Circle { speed: f64, radius: f64 },
+    /// Flight at `speed` out along a random heading for `length` blocks and back, in turns.
+    BackForth { speed: f64, length: f64 },
+    /// Elytra flight: a drifting heading, dives that speed it up.
+    Glide,
+    /// A `/tp` of `distance` blocks in a random direction every `every` seconds; hovering in
+    /// between.
+    Hop { distance: f64, every: f64 },
+    /// Flight at `speed` to the point `dx`, `dz` blocks from where the mode started, then
+    /// hovering there.
+    To { speed: f64, dx: f64, dz: f64 },
+    /// Standing and looking around.
+    Look,
+    /// Per bot one of a random walk, creative flight, a glide and a zigzag at boat speed
+    /// ([`Movement::for_bot`]).
+    Mix,
     /// Walking on the ground within the radius, building, breaking and fighting mobs.
     Survival,
     /// A typical cheat, for testing anti-cheat plugins.
@@ -137,24 +219,116 @@ impl Movement {
     ];
     /// Highest speed: 100 blocks per tick. Above 150 blocks per second (7.5 per tick plus the
     /// climb) a move exceeds Vanilla's "moved too quickly" limit of 10 blocks per movement
-    /// packet: the server needs `movement.too-fast-check = false` (like a speed mod's player).
+    /// packet: the server needs the game rule `player_movement_check` off (like a speed mod's player).
     const MAX_SPEED: f64 = 2000.0;
+    /// Longest hop: far below the protocol's coordinate limits.
+    const MAX_HOP: f64 = 100_000.0;
 
-    /// `random`, `still`, `survival`, `spread:<radius>`, `straight:<speed or preset>[:<turn s>]`
-    /// or `cheat:<fly|speed|reach|killaura|nofall|timer>`.
+    /// Creative flight speed (sprinting): `mix`'s flyers.
+    const CREATIVE_FLIGHT: f64 = 21.6;
+    /// `mix`'s zigzag: boat speed, turns every 10 s.
+    const MIX_ZIGZAG: Movement = Movement::Zigzag {
+        speed: 72.7,
+        period: 10.0,
+    };
+
+    /// The movement of bot `index`: [`Movement::Mix`] gives each bot one of its four, the
+    /// others are the same for every bot.
+    #[must_use]
+    pub fn for_bot(self, index: u64) -> Movement {
+        match (self, index % 4) {
+            (Movement::Mix, 0) => Movement::Random,
+            (Movement::Mix, 1) => Movement::Straight {
+                speed: Self::CREATIVE_FLIGHT,
+                turn: 0.0,
+            },
+            (Movement::Mix, 2) => Movement::Glide,
+            (Movement::Mix, _) => Self::MIX_ZIGZAG,
+            (other, _) => other,
+        }
+    }
+
+    /// Whether the bots fly at cruise altitude and wait where their chunks end.
+    pub fn flies(self) -> bool {
+        matches!(
+            self,
+            Movement::Straight { .. }
+                | Movement::Spread { .. }
+                | Movement::Zigzag { .. }
+                | Movement::Circle { .. }
+                | Movement::BackForth { .. }
+                | Movement::Glide
+                | Movement::To { .. }
+        )
+    }
+
+    /// A speed: a preset name or blocks per second up to [`Self::MAX_SPEED`].
+    fn speed(text: &str) -> Option<f64> {
+        Self::PRESETS
+            .iter()
+            .find(|(name, _)| *name == text)
+            .map(|(_, v)| *v)
+            .or_else(|| text.parse().ok())
+            .filter(|v: &f64| *v > 0.0 && *v <= Self::MAX_SPEED)
+    }
+
+    /// `random`, `still`, `survival`, `spread:<radius>`, `straight:<speed or preset>[:<turn s>]`,
+    /// `zigzag:<speed>:<s>`, `circle:<speed>:<radius>`, `backforth:<speed>:<blocks>`, `glide`,
+    /// `hop:<blocks>:<s>`, `to:<speed>:<dx>:<dz>`, `look`, `mix` or
+    /// `cheat:<fly|speed|reach|killaura|nofall|timer>`.
     pub fn parse(spec: &str) -> Result<Self, String> {
         let bad = || {
             format!(
                 "movement {spec:?}: expected random, still, survival, spread:<radius>, \
-                 straight:<blocks per s|walk|sprint|elytra|boat>[:<turn s>] with a speed up to {} \
-                 or cheat:<fly|speed|reach|killaura|nofall|timer>",
+                 straight:<blocks per s|walk|sprint|elytra|boat>[:<turn s>] with a speed up to {}, \
+                 zigzag:<speed>:<s>, circle:<speed>:<radius>, backforth:<speed>:<blocks>, glide, \
+                 hop:<blocks>:<s>, to:<speed>:<dx>:<dz>, look, mix or \
+                 cheat:<fly|speed|reach|killaura|nofall|timer>",
                 Self::MAX_SPEED
             )
+        };
+        let positive = |text: &str| {
+            text.parse()
+                .ok()
+                .filter(|v: &f64| *v > 0.0 && v.is_finite())
+                .ok_or_else(bad)
         };
         let parts: Vec<&str> = spec.split(':').collect();
         match parts.as_slice() {
             ["random"] => Ok(Self::Random),
             ["still"] => Ok(Self::Still),
+            ["glide"] => Ok(Self::Glide),
+            ["look"] => Ok(Self::Look),
+            ["mix"] => Ok(Self::Mix),
+            ["zigzag", speed, period] => Ok(Self::Zigzag {
+                speed: Self::speed(speed).ok_or_else(bad)?,
+                period: positive(period)?,
+            }),
+            ["circle", speed, radius] => Ok(Self::Circle {
+                speed: Self::speed(speed).ok_or_else(bad)?,
+                radius: positive(radius)?,
+            }),
+            ["backforth", speed, length] => Ok(Self::BackForth {
+                speed: Self::speed(speed).ok_or_else(bad)?,
+                length: positive(length)?,
+            }),
+            ["hop", distance, every] => Ok(Self::Hop {
+                distance: positive(distance)?.min(Self::MAX_HOP),
+                every: positive(every)?,
+            }),
+            ["to", speed, dx, dz] => {
+                let offset = |text: &str| {
+                    text.parse()
+                        .ok()
+                        .filter(|v: &f64| v.is_finite() && v.abs() <= Self::MAX_HOP)
+                        .ok_or_else(bad)
+                };
+                Ok(Self::To {
+                    speed: Self::speed(speed).ok_or_else(bad)?,
+                    dx: offset(dx)?,
+                    dz: offset(dz)?,
+                })
+            }
             ["survival"] => Ok(Self::Survival),
             ["cheat", kind] => Cheat::NAMES
                 .iter()
@@ -168,13 +342,7 @@ impl Movement {
                 .map(|radius| Self::Spread { radius })
                 .ok_or_else(bad),
             ["straight", speed, turn @ ..] if turn.len() <= 1 => {
-                let speed = Self::PRESETS
-                    .iter()
-                    .find(|(name, _)| name == speed)
-                    .map(|(_, v)| *v)
-                    .or_else(|| speed.parse().ok())
-                    .filter(|v: &f64| *v > 0.0 && *v <= Self::MAX_SPEED)
-                    .ok_or_else(bad)?;
+                let speed = Self::speed(speed).ok_or_else(bad)?;
                 let turn = match turn.first() {
                     Some(t) => t.parse().ok().filter(|t: &f64| *t >= 0.0).ok_or_else(bad)?,
                     None => 0.0,
@@ -185,6 +353,14 @@ impl Movement {
         }
     }
 }
+
+/// A chunk forgotten this soon after it arrived counts as short-lived.
+pub const SHORT_LIVED: Duration = Duration::from_secs(1);
+/// The chunks around a bot (a square, in each direction) a far chunk must not overtake.
+pub const ORDER_NEAR: i32 = 3;
+/// How many chunks farther than the nearest missing one an arriving chunk must be to count as
+/// out of order.
+pub const ORDER_SLACK: f64 = 2.0;
 
 /// Counters shared by all bots; the reporter turns them into one JSON line per second.
 #[derive(Debug, Default)]
@@ -212,6 +388,10 @@ pub struct Metrics {
     /// missing (holes near the players).
     pub near_checked: AtomicU64,
     pub near_missing: AtomicU64,
+    /// The same for every chunk within the view distance (a circle): a probe interval in
+    /// which `view_missing` did not grow means every bot had its whole view.
+    pub view_checked: AtomicU64,
+    pub view_missing: AtomicU64,
     pub bytes_in: AtomicU64,
     pub bytes_out: AtomicU64,
     pub packets_in: AtomicU64,
@@ -238,6 +418,24 @@ pub struct Metrics {
     pub flown_cm: AtomicU64,
     pub flight_ticks: AtomicU64,
     pub stalled_ticks: AtomicU64,
+    /// Chunks that arrived while the bot had them already (no forget in between): sent twice.
+    pub chunks_duplicate: AtomicU64,
+    /// Chunks forgotten less than [`SHORT_LIVED`] after they arrived: sent too late to be of
+    /// use, the view had moved on.
+    pub chunks_short_lived: AtomicU64,
+    /// Chunks that arrived while a chunk within [`ORDER_NEAR`] of the bot was missing and at
+    /// least [`ORDER_SLACK`] chunks nearer than them: a far chunk before a near one it needed.
+    pub chunks_out_of_order: AtomicU64,
+    /// Times from a hop (`hop`, or a `/tp` sent with `say`) until every chunk within 2 of the
+    /// bot arrived, in milliseconds since the last report.
+    pub hop_ms: Mutex<Vec<f64>>,
+    /// The same until the first chunk within the view distance of the new position arrived,
+    /// and until every chunk within it (a circle) arrived.
+    pub hop_first_ms: Mutex<Vec<f64>>,
+    pub hop_view_ms: Mutex<Vec<f64>>,
+    /// `to`: times from the start of the mode until the bot was at its point with every chunk
+    /// within the view distance, in milliseconds since the last report.
+    pub to_ms: Mutex<Vec<f64>>,
     /// Round trips of `ping_request` in milliseconds since the last report.
     pub rtt_ms: Mutex<Vec<f64>>,
     /// Failure and disconnect reasons since the last report.
@@ -268,7 +466,7 @@ impl Metrics {
             .map(|mut e| std::mem::take(&mut *e))
             .unwrap_or_default();
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "t": start.elapsed().as_secs_f64(),
             "target": target,
             "online": load(&self.online),
@@ -286,11 +484,16 @@ impl Metrics {
             "deaths": load(&self.deaths),
             "near_checked": load(&self.near_checked),
             "near_missing": load(&self.near_missing),
+            "view_checked": load(&self.view_checked),
+            "view_missing": load(&self.view_missing),
             "view_entered": load(&self.view_entered),
             "view_missed": load(&self.view_missed),
             "flown_cm": load(&self.flown_cm),
             "flight_ticks": load(&self.flight_ticks),
             "stalled_ticks": load(&self.stalled_ticks),
+            "chunks_duplicate": load(&self.chunks_duplicate),
+            "chunks_short_lived": load(&self.chunks_short_lived),
+            "chunks_out_of_order": load(&self.chunks_out_of_order),
             "bytes_in": load(&self.bytes_in),
             "bytes_out": load(&self.bytes_out),
             "packets_in": load(&self.packets_in),
@@ -301,9 +504,15 @@ impl Metrics {
             "full_view_ms": take(&self.full_view_ms),
             "chunk_ms": take(&self.chunk_ms),
             "near_chunk_ms": take(&self.near_chunk_ms),
+            "hop_ms": take(&self.hop_ms),
             "rtt_ms": take(&self.rtt_ms),
             "errors": errors,
-        })
+        });
+        // Apart from the rest: one more key would exceed `json!`'s recursion limit.
+        report["hop_first_ms"] = take(&self.hop_first_ms).into();
+        report["hop_view_ms"] = take(&self.hop_view_ms).into();
+        report["to_ms"] = take(&self.to_ms).into();
+        report
     }
 }
 
@@ -328,6 +537,7 @@ fn parse_args() -> Result<(Config, bool), String> {
     let mut config = Config {
         host: "127.0.0.1".into(),
         port: 25565,
+        address: String::new(),
         join_rate: 20.0,
         join_concurrency: 32,
         source_ips: 64,
@@ -346,8 +556,9 @@ fn parse_args() -> Result<(Config, bool), String> {
         let mut value = || it.next().ok_or_else(|| format!("{arg} needs a value"));
         let bad = |e: &dyn std::fmt::Display| format!("{arg}: {e}");
         match arg.as_str() {
-            "--host" => config.host = value()?.clone(),
+            "--host" => config.host.clone_from(value()?),
             "--port" => config.port = value()?.parse().map_err(|e| bad(&e))?,
+            "--address" => config.address.clone_from(value()?),
             "--join-rate" => config.join_rate = value()?.parse().map_err(|e| bad(&e))?,
             "--join-concurrency" => {
                 config.join_concurrency = value()?.parse().map_err(|e| bad(&e))?;
@@ -356,7 +567,7 @@ fn parse_args() -> Result<(Config, bool), String> {
             "--radius" => config.radius = value()?.parse().map_err(|e| bad(&e))?,
             "--chat-interval" => config.chat_interval = value()?.parse().map_err(|e| bad(&e))?,
             "--view-distance" => config.view_distance = value()?.parse().map_err(|e| bad(&e))?,
-            "--prefix" => config.prefix = value()?.clone(),
+            "--prefix" => config.prefix.clone_from(value()?),
             "--seed" => config.seed = value()?.parse().map_err(|e| bad(&e))?,
             "--movement" => config.movement = Movement::parse(value()?)?,
             "--log-chat" => config.log_chat = true,

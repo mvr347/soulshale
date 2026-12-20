@@ -28,14 +28,13 @@ pub enum Kind {
 pub enum Profile {
     /// Vanilla behaviour, as exact as possible. Deviates only for security.
     Vanilla,
-    /// Vanilla plus what technical players need.
-    Technical,
-    /// Paper's defaults (the default, #319): behaves like a default Paper server.
+    /// The default (#319, #1223): faster than Vanilla without changing anything players notice;
+    /// redstone, farms and plugins keep working, known exploits are off.
     #[default]
-    Paper,
+    Balanced,
     /// Spigot's defaults.
     Spigot,
-    /// `paper` plus Soulshale's strongest optimizations that change Vanilla behaviour only a
+    /// `balanced` plus Soulshale's strongest optimizations that change Vanilla behaviour only a
     /// little (activation range, merge radii, spawn and despawn tuning, overload protection, ...).
     Performance,
     /// `performance` plus crowd mode (`performance.crowd`): far players move less smoothly and
@@ -43,12 +42,21 @@ pub enum Profile {
     Crowd,
 }
 
+/// Profile names that were renamed or removed, with the profile that has their values now.
+/// A `soulshale.toml` that still selects one is rewritten on the next start; the variable
+/// `SOULSHALE_PROFILE` is still accepted with a warning.
+pub const RETIRED_PROFILES: &[(&str, Profile)] = &[
+    // Renamed (#1223): not a copy of Paper's defaults, but Soulshale's balanced default.
+    ("paper", Profile::Balanced),
+    // Removed (#1223): it had Vanilla's value for every rule.
+    ("technical", Profile::Vanilla),
+];
+
 impl Profile {
     /// All profiles, in documentation order.
-    pub const ALL: [Profile; 6] = [
+    pub const ALL: [Profile; 5] = [
         Profile::Vanilla,
-        Profile::Technical,
-        Profile::Paper,
+        Profile::Balanced,
         Profile::Spigot,
         Profile::Performance,
         Profile::Crowd,
@@ -58,8 +66,7 @@ impl Profile {
     pub fn name(self) -> &'static str {
         match self {
             Profile::Vanilla => "vanilla",
-            Profile::Technical => "technical",
-            Profile::Paper => "paper",
+            Profile::Balanced => "balanced",
             Profile::Spigot => "spigot",
             Profile::Performance => "performance",
             Profile::Crowd => "crowd",
@@ -70,21 +77,34 @@ impl Profile {
     pub fn summary(self) -> &'static str {
         match self {
             Profile::Vanilla => "reproduces Vanilla behaviour as exactly as possible",
-            Profile::Technical => "Vanilla plus what technical players need",
-            Profile::Paper => "behaves like a default Paper server",
+            Profile::Balanced => "faster than Vanilla without changing anything players notice",
             Profile::Spigot => "behaves like a default Spigot server",
             Profile::Performance => {
-                "paper plus Soulshale's strongest optimizations, deviates a little from Vanilla"
+                "balanced plus Soulshale's strongest optimizations, deviates a little from Vanilla"
             }
             Profile::Crowd => "performance plus crowd mode for very many players in one place",
         }
     }
 
-    /// Parses a profile name (case-insensitive).
+    /// Parses a profile name (case-insensitive). Retired names are not accepted here, see
+    /// [`Profile::retired`].
     pub fn parse(name: &str) -> Option<Profile> {
         Profile::ALL
             .into_iter()
             .find(|p| p.name().eq_ignore_ascii_case(name.trim()))
+    }
+
+    /// The profile that replaced the retired name `name` ([`RETIRED_PROFILES`]).
+    pub fn retired(name: &str) -> Option<Profile> {
+        RETIRED_PROFILES
+            .iter()
+            .find(|(old, _)| old.eq_ignore_ascii_case(name.trim()))
+            .map(|&(_, profile)| profile)
+    }
+
+    /// Parses a profile name like [`Profile::parse`], also accepting a retired name.
+    pub fn parse_or_retired(name: &str) -> Option<Profile> {
+        Profile::parse(name).or_else(|| Profile::retired(name))
     }
 }
 
@@ -246,6 +266,11 @@ macro_rules! integer_rule_value {
             fn to_toml(&self) -> toml::Value {
                 toml::Value::Integer(i64::from(*self))
             }
+            #[allow(
+                clippy::cast_lossless,
+                clippy::cast_precision_loss,
+                reason = "one body for every integer type; the nearest double is the meant value"
+            )]
             fn numeric(&self) -> Option<f64> {
                 Some(*self as f64)
             }
@@ -259,6 +284,10 @@ impl RuleValue for f64 {
     fn from_toml(value: &toml::Value) -> Result<Self, String> {
         match value {
             toml::Value::Float(f) => Ok(*f),
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "an integer written for a number option means its nearest double"
+            )]
             toml::Value::Integer(i) => Ok(*i as f64),
             _ => Err(format!("expected a number, found {value}")),
         }
@@ -462,7 +491,8 @@ impl RuleValue for RedstoneImplementation {
 /// Which build loads the plugins (`plugins.runtime`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum PluginRuntime {
-    /// The static build starts `soulshale-gnu` in its place when there are plugins.
+    /// The static build starts `soulshale-gnu` in its place when there are plugins (downloading
+    /// it from its own release when it is missing; without it the server does not start).
     #[default]
     Auto,
     /// The static build always starts `soulshale-gnu`.
@@ -523,6 +553,41 @@ impl RuleValue for WorldFormat {
         let name = match self {
             WorldFormat::Soulshale => "soulshale",
             WorldFormat::Anvil => "anvil",
+        };
+        toml::Value::String(name.to_owned())
+    }
+}
+
+/// Whose keys hold the data Vanilla has no place for: when players played and the Nether's and
+/// End's own spawn (`storage.extra-data`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ExtraData {
+    /// Soulshale's own keys: a Vanilla world keeps only what Vanilla writes.
+    Soulshale,
+    /// Spigot's: `bukkit` in the player files.
+    Spigot,
+    /// Paper's: `bukkit` and `Paper` in the player files, `data/paper/level_overrides.dat`.
+    #[default]
+    Paper,
+}
+
+impl RuleValue for ExtraData {
+    const SHAPE: ValueShape = ValueShape::one_of(&["soulshale", "spigot", "paper"]);
+    fn from_toml(value: &toml::Value) -> Result<Self, String> {
+        match value.as_str().map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("soulshale") => Ok(ExtraData::Soulshale),
+            Some(s) if s.eq_ignore_ascii_case("spigot") => Ok(ExtraData::Spigot),
+            Some(s) if s.eq_ignore_ascii_case("paper") => Ok(ExtraData::Paper),
+            _ => Err(format!(
+                "expected \"soulshale\", \"spigot\" or \"paper\", found {value}"
+            )),
+        }
+    }
+    fn to_toml(&self) -> toml::Value {
+        let name = match self {
+            ExtraData::Soulshale => "soulshale",
+            ExtraData::Spigot => "spigot",
+            ExtraData::Paper => "paper",
         };
         toml::Value::String(name.to_owned())
     }
@@ -631,6 +696,43 @@ impl RuleValue for ColdChunks {
             _ => Err(format!(
                 "expected \"off\", \"lz4\" or \"zstd\", found {value}"
             )),
+        }
+    }
+    fn to_toml(&self) -> toml::Value {
+        toml::Value::String(self.name().to_owned())
+    }
+}
+
+/// The shape of the full chunks around a player (`performance.chunks.full-ring-shape`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum FullRingShape {
+    /// Vanilla's square.
+    #[default]
+    Square,
+    /// The client's view circle.
+    Circle,
+}
+
+impl FullRingShape {
+    const NAMES: [&'static str; 2] = ["square", "circle"];
+
+    /// Its name in the configuration.
+    pub fn name(self) -> &'static str {
+        Self::NAMES[self as usize]
+    }
+}
+
+impl RuleValue for FullRingShape {
+    const SHAPE: ValueShape = ValueShape::one_of(&Self::NAMES);
+    fn from_toml(value: &toml::Value) -> Result<Self, String> {
+        match value
+            .as_str()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("square") => Ok(FullRingShape::Square),
+            Some("circle") => Ok(FullRingShape::Circle),
+            _ => Err(format!("expected \"square\" or \"circle\", found {value}")),
         }
     }
     fn to_toml(&self) -> toml::Value {
@@ -863,7 +965,7 @@ impl<T: RuleValue> RuleValue for DisabledOr<T> {
 ///         chunks: ChunkRules = "performance.chunks" {
 ///             /// Chunks sent to one player per tick.
 ///             send_rate: u32 = "send-rate", Performance, range = [1, 1024],
-///                 vanilla = 16, paper = 8;
+///                 vanilla = 16, balanced = 8;
 ///             /// Worker threads; read once at startup.
 ///             threads: u16 = "threads", Setting, restart = true, vanilla = 0;
 ///         }
@@ -873,7 +975,7 @@ impl<T: RuleValue> RuleValue for DisabledOr<T> {
 ///
 /// The TOML key of a rule is `<group key>.<key>`; hot paths read plain fields
 /// (`rules.chunks.send_rate`). Profiles not given take the `vanilla` value, except
-/// `performance`, which builds on `paper` (the `paper` value, then the `vanilla` one), and
+/// `performance`, which builds on `balanced` (the `balanced` value, then the `vanilla` one), and
 /// `crowd`, which builds on `performance`. `range` bounds
 /// numeric values (inclusive, checked on load); `restart = true` marks rules that are read only at
 /// startup, all others are hot-reloadable; `secret = true` keeps the value out of logs.
@@ -892,8 +994,7 @@ macro_rules! rules {
                             $(, restart = $restart:literal)?
                             $(, secret = $secret:literal)?
                             , vanilla = $vanilla:expr
-                            $(, technical = $technical:expr)?
-                            $(, paper = $paper:expr)?
+                            $(, balanced = $balanced:expr)?
                             $(, spigot = $spigot:expr)?
                             $(, performance = $performance:expr)?
                             $(, crowd = $crowd:expr)?
@@ -966,21 +1067,19 @@ macro_rules! rules {
                             $(
                                 $field: match profile {
                                     $crate::Profile::Vanilla => $vanilla,
-                                    $crate::Profile::Technical =>
-                                        $crate::__rules_pick!($($technical)? ; $vanilla),
-                                    $crate::Profile::Paper =>
-                                        $crate::__rules_pick!($($paper)? ; $vanilla),
+                                    $crate::Profile::Balanced =>
+                                        $crate::__rules_pick!($($balanced)? ; $vanilla),
                                     $crate::Profile::Spigot =>
                                         $crate::__rules_pick!($($spigot)? ; $vanilla),
                                     $crate::Profile::Performance => $crate::__rules_pick!(
                                         $($performance)? ;
-                                        $crate::__rules_pick!($($paper)? ; $vanilla)
+                                        $crate::__rules_pick!($($balanced)? ; $vanilla)
                                     ),
                                     $crate::Profile::Crowd => $crate::__rules_pick!(
                                         $($crowd)? ;
                                         $crate::__rules_pick!(
                                             $($performance)? ;
-                                            $crate::__rules_pick!($($paper)? ; $vanilla)
+                                            $crate::__rules_pick!($($balanced)? ; $vanilla)
                                         )
                                     ),
                                 },

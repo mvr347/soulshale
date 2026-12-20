@@ -4,13 +4,14 @@
 //! Climate values are floats quantized to `long`s (`value * 10000`, truncated); every comparison
 //! and distance works on the quantized values with Java's wrapping `long` arithmetic.
 
+use soulshale_base::jcast;
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 
-use super::rtree::RTree;
+use super::rtree::{RTree, RankSearch};
 use crate::Error;
 use crate::density::{FnId, Program, SamplerContext};
 
@@ -20,13 +21,13 @@ const QUANTIZATION_FACTOR: f32 = 10000.0;
 /// `Climate.quantizeCoord(coord)`: `(long)(coord * 10000.0F)` (saturating, NaN gives 0).
 #[inline]
 pub fn quantize_coord(coord: f32) -> i64 {
-    (coord * QUANTIZATION_FACTOR) as i64
+    jcast::f2l(coord * QUANTIZATION_FACTOR)
 }
 
 /// `Climate.unquantizeCoord(coord)`.
 #[inline]
 pub fn unquantize_coord(coord: i64) -> f32 {
-    coord as f32 / QUANTIZATION_FACTOR
+    jcast::l2f(coord) / QUANTIZATION_FACTOR
 }
 
 /// `Climate.target(temperature, humidity, continentalness, erosion, depth, weirdness)`.
@@ -74,16 +75,18 @@ impl Parameter {
         })
     }
 
-    /// `distance(target)`: how far `target` lies outside the interval (0 inside).
-    #[inline]
+    /// `distance(target)`: how far `target` lies outside the half-open interval `[min, max)`
+    /// (0 inside).
+    #[inline(always)]
     pub fn distance(&self, target: i64) -> i64 {
-        let above = target.wrapping_sub(self.max);
+        let above = target.wrapping_sub(self.max).wrapping_add(1);
         let below = self.min.wrapping_sub(target);
         if above > 0 { above } else { below.max(0) }
     }
 
     /// `span(other)`: the smallest interval containing both.
     #[inline]
+    #[must_use]
     pub fn union(&self, other: &Self) -> Self {
         Self {
             min: self.min.min(other.min),
@@ -199,7 +202,7 @@ impl ParameterPoint {
 
 /// A JSON number as Java's `Codec.FLOAT` reads it.
 pub(crate) fn json_f32(v: &Value) -> Option<f32> {
-    v.as_f64().map(|f| f as f32)
+    v.as_f64().map(jcast::d2f)
 }
 
 /// `ExtraCodecs.intervalCodec` bounds: a number, `[min, max]` or `{"min", "max"}`.
@@ -213,7 +216,7 @@ pub(crate) fn parameter_bounds(v: &Value) -> Option<(f32, f32)> {
 }
 
 /// `Node.distance(target)` / `ParameterPoint.fitness`: sum of squared per-axis distances.
-#[inline]
+#[inline(always)]
 pub(crate) fn distance(space: &[Parameter; 7], target: &[i64; 7]) -> i64 {
     let mut distance = 0i64;
     for i in 0..7 {
@@ -233,6 +236,8 @@ pub(crate) fn distance(space: &[Parameter; 7], target: &[i64; 7]) -> i64 {
 /// repeat them. Sharded so threads rarely meet; a full shard is cleared.
 pub struct ClimateCache {
     shards: Box<[Mutex<ClimateShard>]>,
+    /// Columns per shard before it is cleared.
+    max_per_shard: usize,
 }
 
 /// Climates and recent searches by quart column.
@@ -258,8 +263,15 @@ impl ClimateCache {
 
     /// An empty cache.
     pub fn new() -> Self {
+        Self::with_shift(0)
+    }
+
+    /// An empty cache that keeps `1 / 2^shift` of the columns of [`Self::new`] (small memory
+    /// limits); a column it no longer holds is sampled again, with the same result.
+    pub fn with_shift(shift: u32) -> Self {
         Self {
             shards: (0..Self::SHARDS).map(|_| Mutex::default()).collect(),
+            max_per_shard: (Self::MAX_PER_SHARD >> shift).max(1),
         }
     }
 
@@ -274,9 +286,9 @@ impl ClimateCache {
         sample: impl FnOnce() -> TargetPoint,
         search: impl FnOnce(&TargetPoint, Option<u32>) -> u32,
     ) -> u32 {
-        let hash = (quart_x as u32 as u64)
+        let hash = u64::from(quart_x.cast_unsigned())
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add((quart_z as u32 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
+            .wrapping_add(u64::from(quart_z.cast_unsigned()).wrapping_mul(0xC2B2_AE3D_27D4_EB4F));
         let shard = &self.shards[(hash >> 59) as usize % Self::SHARDS];
         let key = (quart_x, quart_z);
         let hint_key = hint_key(hint);
@@ -296,7 +308,7 @@ impl ClimateCache {
         };
         let result = search(&target, hint);
         let mut map = shard.lock().unwrap_or_else(PoisonError::into_inner);
-        if map.len() >= Self::MAX_PER_SHARD && !map.contains_key(&key) {
+        if map.len() >= self.max_per_shard && !map.contains_key(&key) {
             map.clear();
         }
         let entry = map.entry(key).or_insert(ClimateEntry {
@@ -377,18 +389,26 @@ const SAFE_COORDINATE: i64 = 1 << 29;
 /// The entries of a list grouped by their depth parameter.
 #[derive(Debug)]
 struct DepthClasses {
+    /// The depth parameter of each class.
+    depths: Vec<Parameter>,
     classes: Vec<DepthClass>,
+    /// The search trees with the depth parameter of the class they were built for. Classes
+    /// whose entries have the same spaces apart from depth, in the same order (the overworld
+    /// has each surface biome at two depths), share one: distances to their entries differ
+    /// only by the depth term, which a column search takes out.
+    trees: Vec<(Parameter, RTree)>,
 }
 
 /// The entries with one depth parameter.
 #[derive(Debug)]
 struct DepthClass {
-    depth: Parameter,
-    /// A search tree over the entries of the class.
-    tree: RTree,
-    /// Per leaf of `tree`: the entry's index in the list.
+    /// The index of the class's search tree in [`DepthClasses::trees`]; its leaf `i` is the
+    /// class's entry `i`.
+    tree: usize,
+    /// Per leaf of the tree: the entry's index in the list.
     entries: Vec<u32>,
-    /// Per leaf of `tree`: the entry's depth-first position in the list's tree.
+    /// Per node of `tree`: the lowest depth-first position in the list's tree of its
+    /// entries ([`RTree::node_ranks`]; a leaf's is its entry's).
     ranks: Vec<u32>,
 }
 
@@ -404,6 +424,12 @@ pub struct ColumnSearch {
     key: [i64; 5],
     /// Per depth class: the distance without the depth term, the entry and its rank.
     best: [(i64, u32, u32); MAX_DEPTH_CLASSES],
+    /// Per depth class: the leaf of the class tree found, the start of the next column's
+    /// search (neighbouring columns mostly have the same closest entries).
+    leaves: [u32; MAX_DEPTH_CLASSES],
+    /// The last previous result checked for a tie, with its distance without the depth term
+    /// (`u32::MAX`: none yet).
+    previous: (u32, i64),
 }
 
 /// The coordinates of a target other than its depth.
@@ -440,8 +466,17 @@ impl<T> ParameterList<T> {
     }
 
     /// The column search for the column of `target` (any of its targets), if the list supports
-    /// it and the target is in the range where distances cannot overflow.
-    pub fn column_search(&self, target: &TargetPoint) -> Option<ColumnSearch> {
+    /// it and the target is in the range where distances cannot overflow. `near` is the search
+    /// of another column, best a neighbouring one: it only speeds the search up.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
+    pub fn column_search(
+        &self,
+        target: &TargetPoint,
+        near: Option<&ColumnSearch>,
+    ) -> Option<ColumnSearch> {
         let classes = self.depth_classes.as_ref()?;
         let mut target = target.to_parameter_array();
         if target.iter().any(|c| c.abs() > SAFE_COORDINATE) {
@@ -449,13 +484,60 @@ impl<T> ParameterList<T> {
         }
         let key = column_key(&target);
         let mut best = [(i64::MAX, 0, u32::MAX); MAX_DEPTH_CLASSES];
-        for (class, best) in classes.classes.iter().zip(&mut best) {
-            // Inside the class's depth interval, so the depth adds nothing.
-            target[DEPTH] = class.depth.min;
-            let (leaf, distance) = class.tree.search_lowest_rank(&target, &class.ranks);
-            *best = (distance, class.entries[leaf], class.ranks[leaf]);
+        let mut leaves = [0; MAX_DEPTH_CLASSES];
+        for (t, (depth, tree)) in classes.trees.iter().enumerate() {
+            // The same depth term for every entry of the tree: searched at the minimum depth
+            // of its class and taken out again.
+            target[DEPTH] = depth.min;
+            let depth_term = depth.distance(depth.min);
+            let depth_term = depth_term * depth_term;
+            let mut group = [0; MAX_DEPTH_CLASSES];
+            let mut count = 0;
+            for (i, class) in classes.classes.iter().enumerate() {
+                if class.tree == t {
+                    group[count] = i;
+                    count += 1;
+                }
+            }
+            let group = &group[..count];
+            // Each search starts from the best of the previous column's leaves of the group.
+            let mut seeds = [(0, i64::MAX); MAX_DEPTH_CLASSES];
+            if let Some(near) = near {
+                for (seed, &i) in seeds.iter_mut().zip(group) {
+                    let leaf = near.leaves[i] as usize;
+                    *seed = (leaf, tree.leaf_distance(leaf, &target));
+                }
+            }
+            let mut searches: [RankSearch<'_>; MAX_DEPTH_CLASSES] = std::array::from_fn(|k| {
+                let ranks = group
+                    .get(k)
+                    .map_or(&[][..], |&i| &classes.classes[i].ranks[..]);
+                let mut best = (0, i64::MAX, u32::MAX);
+                let seeds = if k < count { &seeds[..count] } else { &[] };
+                for &(leaf, distance) in seeds {
+                    if distance < best.1 || (distance == best.1 && ranks[leaf] < best.2) {
+                        best = (leaf, distance, ranks[leaf]);
+                    }
+                }
+                RankSearch { ranks, best }
+            });
+            tree.search_lowest_ranks(&target, &mut searches[..count]);
+            for (search, &i) in searches.iter().zip(group) {
+                let (leaf, distance, rank) = search.best;
+                best[i] = (
+                    distance.wrapping_sub(depth_term),
+                    classes.classes[i].entries[leaf],
+                    rank,
+                );
+                leaves[i] = leaf as u32;
+            }
         }
-        Some(ColumnSearch { key, best })
+        Some(ColumnSearch {
+            key,
+            best,
+            leaves,
+            previous: (u32::MAX, 0),
+        })
     }
 
     /// `tree.search(target, cache)` for a target of the column `column` was made for: the index
@@ -464,33 +546,81 @@ impl<T> ParameterList<T> {
     #[inline]
     pub fn search_in_column(
         &self,
-        column: &ColumnSearch,
+        column: &mut ColumnSearch,
         target: &TargetPoint,
         cache: &mut SearchCache,
     ) -> Option<u32> {
-        let classes = self.depth_classes.as_ref()?;
         let target = target.to_parameter_array();
-        if column_key(&target) != column.key || target[DEPTH].abs() > SAFE_COORDINATE {
+        if column_key(&target) != column.key {
+            return None;
+        }
+        self.search_in_column_at(column, target[DEPTH], cache)
+    }
+
+    /// [`Self::search_in_column`] for the target of the column with the quantized depth
+    /// `depth`.
+    #[inline]
+    pub fn search_in_column_at(
+        &self,
+        column: &mut ColumnSearch,
+        depth: i64,
+        cache: &mut SearchCache,
+    ) -> Option<u32> {
+        let closest = self.column_closest(column, depth)?;
+        Some(self.settle_in_column(column, depth, closest, cache))
+    }
+
+    /// The closest entry of the column's target with the quantized depth `depth` as
+    /// `(distance, entry)`, before the previous result is considered: the first closest in
+    /// depth-first order. `None` if the list has no depth classes or the depth is out of range.
+    #[inline]
+    pub fn column_closest(&self, column: &ColumnSearch, depth: i64) -> Option<(i64, u32)> {
+        let classes = self.depth_classes.as_ref()?;
+        if depth.abs() > SAFE_COORDINATE {
             return None;
         }
         let mut closest = (i64::MAX, 0, u32::MAX);
-        for (class, &(base, entry, rank)) in classes.classes.iter().zip(&column.best) {
-            let depth = class.depth.distance(target[DEPTH]);
-            let total = base + depth * depth;
+        for (class_depth, &(base, entry, rank)) in classes.depths.iter().zip(&column.best) {
+            let d = class_depth.distance(depth);
+            let total = base + d * d;
             if total < closest.0 || (total == closest.0 && rank < closest.2) {
                 closest = (total, entry, rank);
             }
         }
-        let mut index = closest.1;
+        Some((closest.0, closest.1))
+    }
+
+    /// The search result for the column's target with the quantized depth `depth` whose
+    /// [`Self::column_closest`] is `closest`: the previous result in `cache` if it is as close
+    /// (Vanilla's search keeps its candidate on ties), else the closest; updates `cache`.
+    #[inline]
+    pub fn settle_in_column(
+        &self,
+        column: &mut ColumnSearch,
+        depth: i64,
+        (distance_to, closest): (i64, u32),
+        cache: &mut SearchCache,
+    ) -> u32 {
+        let mut index = closest;
         if let Some(previous) = cache.0
             && previous != index
             && (previous as usize) < self.values.len()
-            && distance(self.tree.leaf_space(previous as usize), &target) == closest.0
         {
-            index = previous;
+            // The distance apart from depth is the same along the column.
+            let space = self.tree.leaf_space(previous as usize);
+            let depth_term = space[DEPTH].distance(depth);
+            let depth_term = depth_term * depth_term;
+            if column.previous.0 != previous {
+                let [t, h, c, e, w] = column.key;
+                let target = [t, h, c, e, depth, w, 0];
+                column.previous = (previous, distance(space, &target) - depth_term);
+            }
+            if column.previous.1 + depth_term == distance_to {
+                index = previous;
+            }
         }
         cache.0 = Some(index);
-        Some(index)
+        index
     }
 
     /// `values()`.
@@ -500,6 +630,10 @@ impl<T> ParameterList<T> {
 
     /// `tree.search(target, hint)`: the index of the closest value, the search starting from
     /// the leaf `hint` (a previous result).
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     pub fn search_index(&self, target: &TargetPoint, hint: Option<u32>) -> u32 {
         self.tree
             .search(&target.to_parameter_array(), hint.map(|i| i as usize)) as u32
@@ -517,6 +651,10 @@ impl<T> ParameterList<T> {
     /// does. With an empty cache the result is the first closest leaf in tree order. Use one cache
     /// per list.
     #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     pub fn find_value(&self, target: &TargetPoint, cache: &mut SearchCache) -> &T {
         let index = self
             .tree
@@ -542,6 +680,10 @@ impl<T> ParameterList<T> {
 
 impl DepthClasses {
     /// Groups the entries (`spaces`, searched by `tree`) by depth parameter.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     fn build(spaces: &[[Parameter; 7]], tree: &RTree) -> Option<Self> {
         let mut depths: Vec<Parameter> = Vec::new();
         for space in spaces {
@@ -561,23 +703,45 @@ impl DepthClasses {
             return None;
         }
         let all_ranks = tree.depth_first_ranks();
-        let classes = depths
-            .into_iter()
-            .map(|depth| {
-                let entries: Vec<u32> = (0..spaces.len() as u32)
-                    .filter(|&i| spaces[i as usize][DEPTH] == depth)
-                    .collect();
+        // The spaces of an entry apart from depth.
+        let rest = |i: u32| {
+            let mut space = spaces[i as usize];
+            space[DEPTH] = Parameter { min: 0, max: 0 };
+            space
+        };
+        let mut trees: Vec<(Parameter, RTree)> = Vec::new();
+        let mut classes: Vec<DepthClass> = Vec::with_capacity(depths.len());
+        for &depth in &depths {
+            let entries: Vec<u32> = (0..spaces.len() as u32)
+                .filter(|&i| spaces[i as usize][DEPTH] == depth)
+                .collect();
+            let twin = classes.iter().find(|c| {
+                c.entries.len() == entries.len()
+                    && c.entries
+                        .iter()
+                        .zip(&entries)
+                        .all(|(&a, &b)| rest(a) == rest(b))
+            });
+            let tree_index = if let Some(twin) = twin {
+                twin.tree
+            } else {
                 let class_spaces: Vec<[Parameter; 7]> =
                     entries.iter().map(|&i| spaces[i as usize]).collect();
-                DepthClass {
-                    depth,
-                    tree: RTree::build(&class_spaces, 6),
-                    ranks: entries.iter().map(|&i| all_ranks[i as usize]).collect(),
-                    entries,
-                }
-            })
-            .collect();
-        Some(Self { classes })
+                trees.push((depth, RTree::build(&class_spaces, 6)));
+                trees.len() - 1
+            };
+            let leaf_ranks: Vec<u32> = entries.iter().map(|&i| all_ranks[i as usize]).collect();
+            classes.push(DepthClass {
+                tree: tree_index,
+                ranks: trees[tree_index].1.node_ranks(&leaf_ranks),
+                entries,
+            });
+        }
+        Some(Self {
+            depths,
+            classes,
+            trees,
+        })
     }
 }
 
@@ -648,7 +812,9 @@ mod tests {
     fn parameter_distance() {
         let p = Parameter { min: -10, max: 20 };
         assert_eq!(p.distance(0), 0);
-        assert_eq!(p.distance(25), 5);
+        assert_eq!(p.distance(19), 0);
+        assert_eq!(p.distance(20), 1);
+        assert_eq!(p.distance(25), 6);
         assert_eq!(p.distance(-12), 2);
     }
 }

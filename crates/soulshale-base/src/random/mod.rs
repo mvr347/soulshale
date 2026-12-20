@@ -29,6 +29,7 @@ pub trait RandomSource {
     /// Re-seeds the generator, as `setSeed(long)`.
     fn set_seed(&mut self, seed: i64);
     /// A new independent generator seeded from this one (`fork()`).
+    #[must_use]
     fn fork(&mut self) -> Self
     where
         Self: Sized;
@@ -68,6 +69,18 @@ pub trait RandomSource {
 
     /// `consumeCount(count)`: advances the generator as Vanilla does.
     fn consume_count(&mut self, count: i32);
+}
+
+/// `Mth.nextInt(random, min, max)`: `min` without a roll when `min >= max`, else uniform in
+/// `[min, max]`. A range wider than an int, where Java's `nextInt` throws, gives `min`.
+pub fn mth_next_int<R: RandomSource + ?Sized>(random: &mut R, min: i32, max: i32) -> i32 {
+    if min >= max {
+        return min;
+    }
+    match max.checked_sub(min).and_then(|d| d.checked_add(1)) {
+        Some(bound) => random.next_int_bounded(bound).wrapping_add(min),
+        None => min,
+    }
 }
 
 /// Vanilla's `PositionalRandomFactory`.

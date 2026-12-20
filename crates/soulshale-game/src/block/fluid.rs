@@ -6,28 +6,25 @@
 //! to water turns into obsidian, cobblestone or (over soul soil next to blue ice) basalt; lava
 //! flowing down into water makes stone.
 
+use soulshale_data::block::property::{LEVEL, LIT, SLAB_TYPE, WATERLOGGED};
+use soulshale_data::block::values::SlabType;
 use std::sync::OnceLock;
 
 use soulshale_base::hash::FxHashMap;
 use soulshale_base::{BlockPos, Direction};
+use soulshale_block::{PosExt, StateExt};
+use soulshale_block::{is_full_block, merged_face_occludes};
 use soulshale_data::block::{BLOCK_COUNT, BLOCKS, BlockId, BlockKind, BlockState, PROPERTIES, ids};
 use soulshale_data::fluid::{FLUID_STATES, FluidState};
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
-use soulshale_worldgen::behaviour::{is_full_block, merged_face_occludes};
 
 use super::{block_tags, drops, is_liquid, is_solid};
-use crate::level::{Level, update};
+use crate::state::level::Level;
+use crate::update;
 
-/// `Fluids.EMPTY`.
-pub const EMPTY: u16 = 0;
-/// `Fluids.FLOWING_WATER`.
-pub const FLOWING_WATER: u16 = 1;
-/// `Fluids.WATER`.
-pub const WATER: u16 = 2;
-/// `Fluids.FLOWING_LAVA`.
-pub const FLOWING_LAVA: u16 = 3;
-/// `Fluids.LAVA`.
-pub const LAVA: u16 = 4;
+/// `Fluids.WATER` (source and flowing states).
+pub const WATER: u16 = 1;
+/// `Fluids.LAVA` (source and flowing states).
+pub const LAVA: u16 = 2;
 
 /// `Direction.Plane.HORIZONTAL`.
 const HORIZONTAL: [Direction; 4] = [
@@ -59,8 +56,8 @@ enum Kind {
 impl Kind {
     fn of(fluid: u16) -> Option<Kind> {
         match fluid {
-            FLOWING_WATER | WATER => Some(Kind::Water),
-            FLOWING_LAVA | LAVA => Some(Kind::Lava),
+            WATER => Some(Kind::Water),
+            LAVA => Some(Kind::Lava),
             _ => None,
         }
     }
@@ -70,18 +67,22 @@ impl Kind {
         Kind::of(fluid.info().fluid) == Some(self)
     }
 
-    fn source(self) -> u16 {
+    /// Registry id of the fluid.
+    fn id(self) -> u16 {
         match self {
             Kind::Water => WATER,
             Kind::Lava => LAVA,
         }
     }
 
-    fn flowing(self) -> u16 {
-        match self {
-            Kind::Water => FLOWING_WATER,
-            Kind::Lava => FLOWING_LAVA,
-        }
+    /// `getSource()`.
+    fn source_state(self) -> FluidState {
+        fluid_state(self.id(), 8, true)
+    }
+
+    /// `getFlowing(amount)`: amount 8 is falling.
+    fn flowing_state(self, amount: i32) -> FluidState {
+        fluid_state(self.id(), amount, false)
     }
 
     /// `getDropOff`.
@@ -126,28 +127,24 @@ pub fn tick_delay(level: &Level, fluid: u16) -> i32 {
     }
 }
 
-/// The fluid state with these values (`getSource(falling)` / `getFlowing(amount, falling)`).
-fn fluid_state(fluid: u16, amount: i32, falling: bool) -> FluidState {
+/// The fluid state with these values (`source` and `level` of `FlowingFluid`).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "redstone power, levels, map bytes and frequencies are small bounded values (0..=255)"
+)]
+fn fluid_state(fluid: u16, amount: i32, source: bool) -> FluidState {
     static TABLE: OnceLock<FxHashMap<(u16, u8, bool), FluidState>> = OnceLock::new();
     let table = TABLE.get_or_init(|| {
         FLUID_STATES
             .iter()
             .enumerate()
-            .map(|(id, info)| {
-                (
-                    (info.fluid, info.amount, info.falling),
-                    FluidState(id as u8),
-                )
-            })
+            .map(|(id, info)| ((info.fluid, info.amount, info.source), FluidState(id as u8)))
             .collect()
     });
-    let amount = if matches!(fluid, WATER | LAVA) {
-        8
-    } else {
-        amount.clamp(0, 8) as u8
-    };
+    let amount = amount.clamp(0, 8) as u8;
     table
-        .get(&(fluid, amount, falling))
+        .get(&(fluid, amount, source))
         .copied()
         .unwrap_or(FluidState::EMPTY)
 }
@@ -187,6 +184,10 @@ enum Container {
     Closed,
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "redstone power, levels, map bytes and frequencies are small bounded values (0..=255)"
+)]
 fn container(block: BlockId) -> Container {
     static TABLE: OnceLock<Box<[Container]>> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -223,11 +224,11 @@ fn can_hold_any_fluid(state: BlockState) -> bool {
 }
 
 /// `canHoldSpecificFluid(level, pos, state, fluid)`.
-fn can_hold_specific_fluid(state: BlockState, fluid: u16) -> bool {
+fn can_hold_specific_fluid(state: BlockState, fluid: FluidState) -> bool {
     match container(state.block()) {
         Container::None => true,
-        // `SimpleWaterloggedBlock.canPlaceLiquid`: `type == Fluids.WATER`.
-        Container::Waterlogged => fluid == WATER,
+        // `SimpleWaterloggedBlock.canPlaceLiquid`: `isSourceOfType(Fluids.WATER)`.
+        Container::Waterlogged => fluid.is_source_of(WATER),
         Container::Closed => false,
     }
 }
@@ -284,7 +285,7 @@ fn is_water_hole(kind: Kind, top: BlockState, bottom: BlockState) -> bool {
         return false;
     }
     kind.is_same(bottom.fluid_state())
-        || can_hold_any_fluid(bottom) && can_hold_specific_fluid(bottom, kind.flowing())
+        || can_hold_any_fluid(bottom) && can_hold_specific_fluid(bottom, kind.flowing_state(8))
 }
 
 /// `canMaybePassThrough(level, sourcePos, sourceState, direction, testPos, testState, testFluid)`.
@@ -316,7 +317,7 @@ fn new_liquid(level: &Level, kind: Kind, pos: BlockPos, state: BlockState) -> Fl
     if sources >= 2 && kind.can_convert_to_source(level) {
         let below = level.block(pos.below());
         if is_solid(below) || kind.is_source_of(below.fluid_state()) {
-            return fluid_state(kind.source(), 8, false);
+            return kind.source_state();
         }
     }
     let above = level.block(pos.above());
@@ -325,13 +326,13 @@ fn new_liquid(level: &Level, kind: Kind, pos: BlockPos, state: BlockState) -> Fl
         && kind.is_same(above_fluid)
         && can_pass_through_wall(Direction::Up, state, above)
     {
-        return fluid_state(kind.flowing(), 8, true);
+        return kind.flowing_state(8);
     }
     let amount = highest - kind.drop_off(level);
     if amount <= 0 {
         FluidState::EMPTY
     } else {
-        fluid_state(kind.flowing(), amount, false)
+        kind.flowing_state(amount)
     }
 }
 
@@ -349,7 +350,7 @@ pub fn tick(level: &mut Level, pos: BlockPos, state: BlockState, fluid: FluidSta
         if (new.is_empty() || new != fluid)
             && !super::hook_events::allows(
                 level,
-                soulshale_abi::events::event::FLUID_LEVEL_CHANGE,
+                crate::hooks::EventKind::FluidLevelChange,
                 pos,
                 if new.is_empty() {
                     BlockState::AIR
@@ -382,7 +383,7 @@ fn spread_delay(
     old: FluidState,
     new: FluidState,
 ) -> i32 {
-    let delay = tick_delay(level, kind.source());
+    let delay = tick_delay(level, kind.id());
     if kind == Kind::Lava
         && !old.is_empty()
         && !new.is_empty()
@@ -413,7 +414,7 @@ fn spread(level: &mut Level, kind: Kind, pos: BlockPos, state: BlockState, fluid
             below_pos,
             new_type,
             Direction::Down,
-        ) && can_hold_specific_fluid(below, new_type)
+        ) && can_hold_specific_fluid(below, new)
         {
             if !may_flow(level, pos, below_pos, new) {
                 return;
@@ -466,18 +467,18 @@ fn spread_to_sides(
 /// Whether plugins let the fluid at `from` flow into `to` as `new` (`BLOCK_FLUID_FLOW`,
 /// Bukkit's `BlockFromToEvent`). `true` when no plugin listens.
 #[inline]
-fn may_flow(level: &Level, from: BlockPos, to: BlockPos, new: FluidState) -> bool {
-    let Some(hooks) = level.hooks_for(soulshale_abi::events::event::BLOCK_FLUID_FLOW) else {
+fn may_flow(level: &mut Level, from: BlockPos, to: BlockPos, new: FluidState) -> bool {
+    let Some(hooks) = level.hooks_for(crate::hooks::EventKind::BlockFluidFlow) else {
         return true;
     };
     let mut ev = crate::hooks::Event {
-        from: crate::hooks::Place::at(crate::level::game_event::center(from)),
+        from: crate::hooks::Place::at(crate::game_events::center(from)),
         pos: to,
-        key: super::hook_events::state_text(level.block(to)),
+        key_state: Some(level.block(to)),
         state: Some(new.block_state()),
-        ..crate::hooks::Event::new(soulshale_abi::events::event::BLOCK_FLUID_FLOW)
+        ..crate::hooks::Event::new(crate::hooks::EventKind::BlockFluidFlow)
     };
-    hooks.event(crate::hooks::HookWorld::of(level), &mut ev);
+    hooks.event_level(&mut crate::hooks::LentLevel::plugin_data(level), &mut ev);
     !ev.cancelled
 }
 
@@ -499,7 +500,7 @@ fn get_spread(
             continue;
         }
         let new = new_liquid(level, kind, test_pos, test);
-        if !can_hold_specific_fluid(test, new.info().fluid) {
+        if !can_hold_specific_fluid(test, new) {
             continue;
         }
         let context = context.get_or_insert_with(SpreadContext::new);
@@ -555,7 +556,7 @@ fn slope_distance(
         let test = context.block(level, test_pos);
         // `canPassThrough(level, getFlowing(), ...)`.
         if !(can_maybe_pass_through(kind, state, direction, test)
-            && can_hold_specific_fluid(test, kind.flowing()))
+            && can_hold_specific_fluid(test, kind.flowing_state(8)))
         {
             continue;
         }
@@ -590,12 +591,7 @@ fn spread_to(
     if kind == Kind::Lava && direction == Direction::Down && Kind::Water.is_same(level.fluid(pos)) {
         if is_liquid(state) {
             let stone = ids::STONE.default_state();
-            if !super::hook_events::allows(
-                level,
-                soulshale_abi::events::event::BLOCK_FORM,
-                pos,
-                stone,
-            ) {
+            if !super::hook_events::allows(level, crate::hooks::EventKind::BlockForm, pos, stone) {
                 return;
             }
             level.set_block_and_update(pos, stone);
@@ -610,17 +606,12 @@ fn spread_to(
         Container::Closed => {}
         Container::None => {
             if !state.is_air() {
-                // `beforeDestroyingBlock`.
-                match kind {
-                    Kind::Water => drops::drop_resources_by(
-                        level,
-                        pos,
-                        state,
-                        None,
-                        Some(pos.relative(direction.opposite())),
-                    ),
-                    Kind::Lava => level.level_event(None, LAVA_FIZZ, pos, 0),
+                // `beforeDestroyingBlock` (lava fizzes), then 26.4 `level.destroyBlock(pos,
+                // true)`: break particles, drops and updates for both fluids.
+                if kind == Kind::Lava {
+                    level.level_event(None, LAVA_FIZZ, pos, 0);
                 }
+                level.destroy_block(pos, true, None);
             }
             level.set_block_and_update(pos, target.block_state());
         }
@@ -643,24 +634,24 @@ pub fn place_liquid(
     {
         return false;
     }
-    let Some(waterlogged) = state.with("waterlogged", "true") else {
+    let Some(waterlogged) = state.with(WATERLOGGED, true) else {
         return false;
     };
     let kind = state.block().info().kind;
-    let lit = state.value("lit") == Some("true");
+    let lit = state.get(LIT) == Some(true);
     if kind == BlockKind::CampfireBlock {
-        let unlit = waterlogged.with("lit", "false").unwrap_or(waterlogged);
+        let unlit = waterlogged.with(LIT, false).unwrap_or(waterlogged);
         if lit {
             level.play_block_sound(
                 None,
                 pos,
                 super::sound_id("block.fire.extinguish"),
-                crate::level::SOUND_BLOCKS,
+                crate::output::SOUND_BLOCKS,
                 1.0,
                 1.0,
             );
             // `douse`: the particles are client side.
-            level.game_event_at(None, crate::level::game_event::events().block_change, pos);
+            level.game_event_at(None, crate::game_events::events().block_change, pos);
         }
         level.set_block_and_update(pos, unlit);
     } else if kind == BlockKind::CandleBlock && lit {
@@ -673,14 +664,14 @@ pub fn place_liquid(
     // `DriedGhastBlock.placeLiquid`.
     if state.block() == ids::DRIED_GHAST {
         let sound = super::sound_id("block.dried_ghast.place_in_water");
-        level.play_block_sound(None, pos, sound, crate::level::SOUND_BLOCKS, 1.0, 1.0);
+        level.play_block_sound(None, pos, sound, crate::output::SOUND_BLOCKS, 1.0, 1.0);
     }
     true
 }
 
 /// A `SlabBlock` of `type=double` (`canPlaceLiquid`/`placeLiquid` refuse it).
 pub fn is_double_slab(state: BlockState) -> bool {
-    state.value("type") == Some("double")
+    state.get(SLAB_TYPE) == Some(SlabType::Double)
         && matches!(
             state.block().info().kind,
             BlockKind::SlabBlock | BlockKind::WeatheringCopperSlabBlock
@@ -699,13 +690,13 @@ pub fn is_lava(fluid: FluidState) -> bool {
 
 /// The `waterlogged` property.
 pub fn waterlogged(state: BlockState) -> bool {
-    state.value("waterlogged") == Some("true")
+    state.get(WATERLOGGED) == Some(true)
 }
 
 /// The random tick of fluids: only lava ticks randomly, to set fire (`LavaFluid.randomTick`).
 pub fn random_tick(level: &mut Level, pos: BlockPos, fluid: FluidState) {
     let kind = fluid.info().fluid;
-    if kind == LAVA || kind == FLOWING_LAVA {
+    if kind == LAVA {
         super::fire::lava_random_tick(level, pos, fluid);
     }
 }
@@ -748,17 +739,34 @@ fn schedule_if_spreading(level: &mut Level, state: BlockState, pos: BlockPos) {
     }
 }
 
-/// `LiquidBlock.shouldSpreadLiquid`: lava touching water hardens (plugins may cancel it:
-/// `BLOCK_FORM`).
+/// `LiquidBlock.shouldSpreadLiquid`: lava touching water hardens, water beside blue ice turns
+/// into brittle ice (26.4; plugins may cancel both: `BLOCK_FORM`). Its neighbour reads are
+/// `getBlockState`, which loads a neighbour chunk that is not accessible: a liquid at the
+/// border of a full chunk keeps the chunk beside it loaded for a tick.
 fn should_spread_liquid(level: &mut Level, state: BlockState, pos: BlockPos) -> bool {
-    use soulshale_abi::events::event::BLOCK_FORM as FORM;
+    use crate::hooks::EventKind::BlockForm as FORM;
+    if Kind::Water.is_same(state.fluid_state()) {
+        for direction in HORIZONTAL {
+            if level
+                .block_loading(pos.relative(direction.opposite()))
+                .is(ids::BLUE_ICE)
+            {
+                let ice = ids::BRITTLE_ICE.default_state();
+                if super::hook_events::allows(level, FORM, pos, ice) {
+                    level.set_block_and_update(pos, ice);
+                }
+                return false;
+            }
+        }
+        return true;
+    }
     if !Kind::Lava.is_same(state.fluid_state()) {
         return true;
     }
     let over_soul_soil = level.block(pos.below()).is(ids::SOUL_SOIL);
     for direction in POSSIBLE_FLOW_DIRECTIONS {
         let neighbour = pos.relative(direction.opposite());
-        if Kind::Water.is_same(level.fluid(neighbour)) {
+        if Kind::Water.is_same(level.block_loading(neighbour).fluid_state()) {
             let block = if level.fluid(pos).info().source {
                 ids::OBSIDIAN
             } else {
@@ -770,7 +778,7 @@ fn should_spread_liquid(level: &mut Level, state: BlockState, pos: BlockPos) -> 
             }
             return false;
         }
-        if over_soul_soil && level.block(neighbour).is(ids::BLUE_ICE) {
+        if over_soul_soil && level.block_loading(neighbour).is(ids::BLUE_ICE) {
             let basalt = ids::BASALT.default_state();
             if super::hook_events::allows(level, FORM, pos, basalt) {
                 level.set_block_and_update(pos, basalt);
@@ -814,7 +822,7 @@ pub fn wet_sponge_on_place(
         None,
         pos,
         super::sound_id("block.wet_sponge.dries"),
-        crate::level::SOUND_BLOCKS,
+        crate::output::SOUND_BLOCKS,
         1.0,
         pitch,
     );
@@ -835,7 +843,7 @@ pub fn sponge_neighbor_changed(
 /// turns wet.
 fn try_absorb_water(level: &mut Level, start: BlockPos) {
     if level
-        .hooks_for(soulshale_abi::events::event::SPONGE_ABSORB)
+        .hooks_for(crate::hooks::EventKind::SpongeAbsorb)
         .is_some()
     {
         try_absorb_water_with_event(level, start);
@@ -865,7 +873,7 @@ fn try_absorb_water(level: &mut Level, start: BlockPos) {
     if count > 1 {
         level.set_block(start, ids::WET_SPONGE.default_state(), update::CLIENTS);
         let sound = super::sound_id("block.sponge.absorb");
-        level.play_block_sound(None, start, sound, crate::level::SOUND_BLOCKS, 1.0, 1.0);
+        level.play_block_sound(None, start, sound, crate::output::SOUND_BLOCKS, 1.0, 1.0);
     }
 }
 
@@ -900,11 +908,11 @@ fn try_absorb_water_with_event(level: &mut Level, start: BlockPos) {
     if found.is_empty() {
         return;
     }
-    let ev = super::hook_events::fire(level, soulshale_abi::events::event::SPONGE_ABSORB, || {
+    let ev = super::hook_events::fire(level, crate::hooks::EventKind::SpongeAbsorb, |base| {
         crate::hooks::Event {
             pos: start,
             text: crate::hooks::positions_text(found.iter()),
-            ..crate::hooks::Event::default()
+            ..base
         }
     });
     if let Some(ev) = &ev {
@@ -925,7 +933,7 @@ fn try_absorb_water_with_event(level: &mut Level, start: BlockPos) {
     if taken > 0 {
         level.set_block(start, ids::WET_SPONGE.default_state(), update::CLIENTS);
         let sound = super::sound_id("block.sponge.absorb");
-        level.play_block_sound(None, start, sound, crate::level::SOUND_BLOCKS, 1.0, 1.0);
+        level.play_block_sound(None, start, sound, crate::output::SOUND_BLOCKS, 1.0, 1.0);
     }
 }
 
@@ -956,7 +964,7 @@ fn absorb(level: &mut Level, start: BlockPos, pos: BlockPos, apply: bool) -> boo
     }
     // `BucketPickup.pickupBlock`.
     if is_liquid(state) {
-        if state.value("level") == Some("0") {
+        if state.get(LEVEL) == Some(0) {
             level.set_block(pos, BlockState::AIR, update::ALL_IMMEDIATE);
             return true;
         }
@@ -968,7 +976,7 @@ fn absorb(level: &mut Level, start: BlockPos, pos: BlockPos, apply: bool) -> boo
         && waterlogged(state)
         && !state.is(ids::BARRIER)
     {
-        if let Some(dry) = state.with("waterlogged", "false") {
+        if let Some(dry) = state.with(WATERLOGGED, false) {
             level.set_block_and_update(pos, dry);
             if !level.can_survive(dry, pos) {
                 level.destroy_block(pos, true, None);

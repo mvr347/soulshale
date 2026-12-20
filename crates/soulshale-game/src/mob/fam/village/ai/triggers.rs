@@ -16,8 +16,8 @@ use crate::mob::{Kind, Tick, WorldAction, randompos};
 use crate::poi::{Occupancy, PoiType};
 use soulshale_base::BlockPos;
 use soulshale_base::random::RandomSource;
+use soulshale_data::block::property::OCCUPIED;
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 pub fn behavior_stop(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) {
     match b {
@@ -216,6 +216,14 @@ pub fn behavior_trigger(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> boo
             true
         }
         Behavior::PlayTag => play_tag(t),
+        _ => trigger_stroll_and_village(t, b, now),
+    }
+}
+
+/// `behavior_trigger` continued: strolling, homes, shelter, villages and the bell meeting.
+#[inline]
+fn trigger_stroll_and_village(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> bool {
+    match b {
         Behavior::VillageStroll { speed, xz, y } => {
             let pos = t.block_pos();
             let land = if is_village(t, pos) {
@@ -258,7 +266,9 @@ pub fn behavior_trigger(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> boo
                 }
             }
             // `Collections.shuffle(list)`: a random of its own, not the mob's.
-            let mut own = soulshale_base::random::LegacyRandom::new(crate::mob::new_shuffle_seed());
+            let mut own = soulshale_base::random::LegacyRandom::new(
+                crate::seeds::new_shuffle_seed(&t.level.seeds),
+            );
             crate::poi::shuffle(&mut list, &mut own);
             let dims = t.core().dims();
             let mut scratch = Vec::new();
@@ -331,6 +341,14 @@ pub fn behavior_trigger(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> boo
             }
             true
         }
+        _ => trigger_panic_and_hiding(t, b, now),
+    }
+}
+
+/// `behavior_trigger` continued: calming down, ringing the bell, open sky and hiding places.
+#[inline]
+fn trigger_panic_and_hiding(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> bool {
+    match b {
         Behavior::CalmDown => {
             let hurt_by_near = brain_ref(t)
                 .entity(M::HurtByEntity)
@@ -434,6 +452,14 @@ pub fn behavior_trigger(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> boo
             }
             true
         }
+        _ => trigger_raid_and_breed(t, b, now),
+    }
+}
+
+/// `behavior_trigger` continued: raid reset, hidden state and breeding.
+#[inline]
+fn trigger_raid_and_breed(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> bool {
+    match b {
         Behavior::ResetRaidStatus => {
             if t.env.random.next_int_bounded(20) != 0 {
                 return false;
@@ -502,10 +528,10 @@ pub fn behavior_trigger(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> boo
 /// `loadedAndEntityCanStandOn(pos, entity)`.
 fn stand_on(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
     let state = t.level.block(pos);
-    soulshale_worldgen::behaviour::is_face_sturdy(
+    soulshale_block::is_face_sturdy(
         state,
         soulshale_base::Direction::Up,
-        soulshale_worldgen::behaviour::SupportType::Full,
+        soulshale_block::SupportType::Full,
     )
 }
 
@@ -534,7 +560,7 @@ pub(crate) fn door(
     *last_node = Some(next);
     if let Some(from) = prev {
         let state = t.level.block(from);
-        if is_mob_door(state) {
+        if is_mob_door(t.level.game_data(), state) {
             if !is_open(state) {
                 set_door(t, from, true);
             }
@@ -542,7 +568,7 @@ pub(crate) fn door(
         }
     }
     let state = t.level.block(next);
-    if is_mob_door(state) && !is_open(state) {
+    if is_mob_door(t.level.game_data(), state) && !is_open(state) {
         set_door(t, next, true);
         remember_door(t, next);
     }
@@ -571,8 +597,9 @@ fn validate_poi(t: &mut Tick<'_, '_>, memory: M) -> bool {
         return true;
     }
     let state = t.level.block(pos);
-    let occupied =
-        v::is_villager_bed(state) && state.flag("occupied") && !v::is_sleeping(t.mob_ref());
+    let occupied = v::is_villager_bed(t.level.game_data(), state)
+        && state.flag(OCCUPIED)
+        && !v::is_sleeping(t.mob_ref());
     if occupied {
         brain(t).erase(memory);
         // `bedIsOccupiedByVillager`: a sleeping villager in the bed's block.
@@ -658,7 +685,7 @@ fn acquire_poi(t: &mut Tick<'_, '_>, which: Acquire, next_start: &mut i64, now: 
     if which == Acquire::Home {
         picked.retain(|&(_, pos)| {
             let s = t.level.block(pos);
-            v::is_villager_bed(s) && !s.flag("occupied")
+            v::is_villager_bed(t.level.game_data(), s) && !s.flag(OCCUPIED)
         });
     }
     let reach = picked

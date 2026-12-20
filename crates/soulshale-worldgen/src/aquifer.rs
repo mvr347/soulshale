@@ -11,6 +11,7 @@
 //! whether a value comes from a cache or is computed anew, the calls here happen in exactly
 //! Vanilla's order with the context of the chunk.
 
+use soulshale_base::jcast;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustc_hash::FxHashMap;
@@ -360,18 +361,36 @@ fn adjust_surface_level(level: i32) -> i32 {
 /// ([`AquiferFunctions::surface_level_position_only`]): the aquifers of neighbouring chunks
 /// sample the same positions (each chunk needs the levels of 11 × 11 quart columns around it,
 /// of which 4 × 4 are its own).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SurfaceLevelCache {
     levels: Mutex<FxHashMap<i64, i32>>,
     /// Fluid statuses of aquifer cells by the packed position of their centre, where a status
     /// depends on the position alone (point-exact cell functions and position-only levels):
     /// the aquifers of neighbouring chunks share most of their cells.
     statuses: Mutex<FxHashMap<i64, FluidStatus>>,
+    /// Most levels and most statuses kept; a full map starts over.
+    max: usize,
+}
+
+impl Default for SurfaceLevelCache {
+    fn default() -> Self {
+        Self::with_shift(0)
+    }
 }
 
 impl SurfaceLevelCache {
-    /// Most levels kept (about a megabyte); a full cache starts over.
+    /// Most levels (and statuses) kept by default: about 2 MiB per map once full.
     const MAX: usize = 1 << 16;
+
+    /// An empty cache that keeps `1 / 2^shift` of the default entries (small memory limits);
+    /// what it no longer holds is computed again, with the same result.
+    pub fn with_shift(shift: u32) -> Self {
+        Self {
+            levels: Mutex::default(),
+            statuses: Mutex::default(),
+            max: (Self::MAX >> shift).max(1),
+        }
+    }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, FxHashMap<i64, i32>> {
         self.levels.lock().unwrap_or_else(PoisonError::into_inner)
@@ -391,7 +410,7 @@ impl SurfaceLevelCache {
     /// Adds sampled levels.
     fn insert_all(&self, entries: &[(i64, i32)]) {
         let mut levels = self.lock();
-        if levels.len() + entries.len() > Self::MAX {
+        if levels.len() + entries.len() > self.max {
             levels.clear();
         }
         levels.extend(entries.iter().copied());
@@ -409,7 +428,7 @@ impl SurfaceLevelCache {
     /// Adds the computed status of the cell centred at `location`.
     fn insert_status(&self, location: i64, status: FluidStatus) {
         let mut statuses = self.lock_statuses();
-        if statuses.len() >= Self::MAX {
+        if statuses.len() >= self.max {
             statuses.clear();
         }
         statuses.insert(location, status);
@@ -522,7 +541,7 @@ impl NoiseBasedAquifer {
         let min_grid_z = grid_z(volume.min_z + -5);
         let max_grid_z = grid_z(volume.max_z() + -5) + 1;
         let grid_size_z = max_grid_z - min_grid_z + 1;
-        let total = (grid_size_x * grid_size_y * grid_size_z) as usize;
+        let total = jcast::index(grid_size_x * grid_size_y * grid_size_z);
         let mut aquifer = Self {
             functions,
             positional,
@@ -680,7 +699,7 @@ impl NoiseBasedAquifer {
         let x = grid_x - self.min_grid_x;
         let y = grid_y - self.min_grid_y;
         let z = grid_z - self.min_grid_z;
-        ((y * self.grid_size_z + z) * self.grid_size_x + x) as usize
+        jcast::index((y * self.grid_size_z + z) * self.grid_size_x + x)
     }
 
     #[inline]
@@ -744,9 +763,9 @@ impl NoiseBasedAquifer {
             grid_y(block_y + 1),
             grid_z(block_z + -5),
         );
-        if self.anchor != Some(anchor) {
-            self.set_anchor(anchor);
-        }
+        // The cells are loaded only where they are searched: the summary of an anchor decides
+        // most blocks without them.
+        self.anchor = Some(anchor);
         if self.functions.cells_point_exact
             && let Some(summary) = self.anchor_summary(program, ctx, anchor)
         {
@@ -789,18 +808,8 @@ impl NoiseBasedAquifer {
                 }
             }
         }
-        let mut distance_sqr = [i32::MAX; 4];
-        let mut closest = [0_usize; 4];
-        for &(x, y, z, index) in self.anchor_cells() {
-            let dx = x.wrapping_sub(block_x);
-            let dy = y.wrapping_sub(block_y);
-            let dz = z.wrapping_sub(block_z);
-            let new_distance = dx
-                .wrapping_mul(dx)
-                .wrapping_add(dy.wrapping_mul(dy))
-                .wrapping_add(dz.wrapping_mul(dz));
-            insert_closest(&mut distance_sqr, &mut closest, new_distance, index);
-        }
+        self.load_cells();
+        let (distance_sqr, closest) = self.closest_cells(block_x, block_y, block_z);
 
         let status1 = self.aquifer_status(program, ctx, closest[0]);
         let similarity12 = similarity(distance_sqr[0], distance_sqr[1]);
@@ -897,6 +906,25 @@ impl NoiseBasedAquifer {
         Some(fluid_state)
     }
 
+    /// The four cells of the current anchor closest to the block: their squared distances
+    /// (ascending) and their indices alongside (`computeSubstance`'s search).
+    #[inline(always)]
+    fn closest_cells(&self, block_x: i32, block_y: i32, block_z: i32) -> ([i32; 4], [usize; 4]) {
+        let mut distance_sqr = [i32::MAX; 4];
+        let mut closest = [0_usize; 4];
+        for &(x, y, z, index) in self.anchor_cells() {
+            let dx = x.wrapping_sub(block_x);
+            let dy = y.wrapping_sub(block_y);
+            let dz = z.wrapping_sub(block_z);
+            let new_distance = dx
+                .wrapping_mul(dx)
+                .wrapping_add(dy.wrapping_mul(dy))
+                .wrapping_add(dz.wrapping_mul(dz));
+            insert_closest(&mut distance_sqr, &mut closest, new_distance, index);
+        }
+        (distance_sqr, closest)
+    }
+
     /// `shouldScheduleFluidUpdate()` after the block at `(block_x, block_y, block_z)` was
     /// found to be air above every fluid level of the current anchor (its cells are all
     /// resolved): what `compute_fluid_substance` sets on that path, where the fluid is air
@@ -904,7 +932,8 @@ impl NoiseBasedAquifer {
     fn air_schedules_update(&self, block_x: i32, block_y: i32, block_z: i32) -> bool {
         let mut distance_sqr = [i32::MAX; 4];
         let mut closest = [0_usize; 4];
-        for &(x, y, z, index) in self.anchor_cells() {
+        let cells = self.current_cells();
+        for &(x, y, z, index) in &cells {
             let dx = x.wrapping_sub(block_x);
             let dy = y.wrapping_sub(block_y);
             let dz = z.wrapping_sub(block_z);
@@ -951,6 +980,7 @@ impl NoiseBasedAquifer {
             }
             AnchorState::Asked(_) => {}
         }
+        self.load_cells();
         let cells = *self.anchor_cells();
         let first = self.aquifer_status(program, ctx, cells[0].3);
         let mut summary = AnchorSummary {
@@ -968,11 +998,42 @@ impl NoiseBasedAquifer {
         Some(summary)
     }
 
-    /// Moves to grid anchor `(x_anchor, y_anchor, z_anchor)`: the centres of its 12 cells
-    /// (`aquiferLocationCache`, computed on first use) in Vanilla's search order.
-    fn set_anchor(&mut self, (x_anchor, y_anchor, z_anchor): (i32, i32, i32)) {
-        let anchor = Some((x_anchor, y_anchor, z_anchor));
-        self.anchor = anchor;
+    /// The cells of the current anchor, also when they are not loaded: then from the
+    /// location cache, which holds them once the anchor has its summary (the only case in
+    /// which they are asked without being loaded).
+    fn current_cells(&self) -> AnchorCells {
+        let slot = &self.anchor_slots[self.current_slot];
+        if slot.0 == self.anchor {
+            return slot.1;
+        }
+        let Some((x_anchor, y_anchor, z_anchor)) = self.anchor else {
+            return slot.1;
+        };
+        let mut cells = [(0, 0, 0, 0); 12];
+        let mut cell = 0;
+        for x1 in 0..=1 {
+            for y1 in -1..=1 {
+                for z1 in 0..=1 {
+                    let index = self.index(x_anchor + x1, y_anchor + y1, z_anchor + z1);
+                    let pos = BlockPos::from_long(self.location_cache[index]);
+                    cells[cell] = (pos.x, pos.y, pos.z, index);
+                    cell += 1;
+                }
+            }
+        }
+        cells
+    }
+
+    /// Loads the centres of the 12 cells of the current anchor (`aquiferLocationCache`,
+    /// computed on first use) in Vanilla's search order.
+    fn load_cells(&mut self) {
+        let anchor = self.anchor;
+        if self.anchor_slots[self.current_slot].0 == anchor {
+            return;
+        }
+        let Some((x_anchor, y_anchor, z_anchor)) = anchor else {
+            return;
+        };
         if let Some(slot) = self.anchor_slots.iter().position(|(a, _)| *a == anchor) {
             self.current_slot = slot;
             return;
@@ -990,9 +1051,7 @@ impl NoiseBasedAquifer {
                     let spaced_z = z_anchor + z1;
                     let index = self.index(spaced_x, spaced_y, spaced_z);
                     let existing = self.location_cache[index];
-                    let location = if existing != NO_LOCATION {
-                        existing
-                    } else {
+                    let location = if existing == NO_LOCATION {
                         let mut random = self.positional.at(spaced_x, spaced_y, spaced_z);
                         let lx = from_grid_x(spaced_x, random.next_int_bounded(10));
                         let ly = from_grid_y(spaced_y, random.next_int_bounded(9));
@@ -1000,6 +1059,8 @@ impl NoiseBasedAquifer {
                         let location = BlockPos::new(lx, ly, lz).as_long();
                         self.location_cache[index] = location;
                         location
+                    } else {
+                        existing
                     };
                     let pos = BlockPos::from_long(location);
                     self.anchor_slots[slot].1[cell] = (pos.x, pos.y, pos.z, index);

@@ -144,6 +144,21 @@ decl! {
         }
     }
     structs {
+        /// A chat message of a chat type ([`Players::send_chat`]). Since 1.16.
+        pub struct ChatSpec {
+            /// Size of this record in bytes.
+            pub size: u32,
+            /// The chat type, e.g. `minecraft:chat`, `minecraft:say_command` or a data
+            /// pack's.
+            pub chat_type: Str,
+            /// The message.
+            pub message: Text,
+            /// The sender's name as the type shows it.
+            pub sender: Text,
+            /// The target's name for types that show one (`minecraft:msg_command_incoming`);
+            /// an empty text for none.
+            pub target: Text,
+        }
         /// A title for `send_title`.
         pub struct TitleSpec {
             /// Size of this record in bytes.
@@ -343,6 +358,16 @@ decl! {
             /// Bits of [`position_flag`].
             pub flags: u32,
         }
+        /// Since 1.15. A player the server has data of (`known`).
+        pub struct KnownPlayer {
+            /// Size of this record in bytes.
+            pub size: u32,
+            /// The player.
+            pub player: Uuid,
+            /// Its name as the server's user cache, operator, whitelist or ban lists know it;
+            /// empty when none does.
+            pub name: Str,
+        }
     }
 }
 
@@ -350,7 +375,7 @@ output_by_pointer!(PlayerInfo, PlayerState, PlayTimes, PlayerPosition);
 
 interface! {
     /// Online players.
-    pub interface Players = "soulshale.players" (1, 11), export soulshale_players {
+    pub interface Players = "soulshale.players" (1, 19), export soulshale_players {
         /// The online players.
         fn online(plugin: PluginId) -> Each<Uuid> [global];
         /// The UUID of an online player by name (case-insensitive); [`status::NOT_FOUND`] for
@@ -411,7 +436,7 @@ interface! {
         /// (`Player.hideEntity` / `showEntity`), in any world, also one whose
         /// [`super::entities::prop::VISIBLE_BY_DEFAULT`] is off. Kept with the player while it
         /// is online; the entity leaves or enters the player's view with the next tick. Since
-        /// 2.4 a hidden player also leaves the viewer's player list, also when it joins later.
+        /// 1.4 a hidden player also leaves the viewer's player list, also when it joins later.
         fn set_entity_hidden(ctx: Ctx, player: Uuid, entity: Uuid, hidden: Bool) [write(player)];
         /// Since 1.2. Shows the player a dialog, as `/dialog show`: a registered dialog's id
         /// (e.g. `minecraft:server_links`) or an inline dialog definition as SNBT (a compound,
@@ -504,6 +529,64 @@ interface! {
         /// `set_profile` takes and shows at once. `textures` carries the skin from the
         /// session server or the proxy. [`status::NOT_FOUND`] for a player that is not online.
         fn profile_properties(plugin: PluginId, player: Uuid) -> Str [global];
+        /// Since 1.12. Reads the online player's saved data again over it (Paper's
+        /// `Player.loadData`, `Entity.load` of its data file, after the server's queued writes
+        /// of it): motion, on-ground, rotation, the survival state (health, food, experience,
+        /// effects, attributes, abilities, respawn point, ...), inventory, equipment, selected
+        /// slot, ender chest, recipe book, tags and persistent data replace the live ones.
+        /// Game modes, statistics and advancements stay (they are read at the join only), the
+        /// player stays in its world; a saved position other than the live one moves the
+        /// player there as the server corrects a client that is elsewhere (a teleport of cause
+        /// `UNKNOWN` with its event). Clients learn the changes as the server's ticks send
+        /// them. Nothing changes for a player without saved data. Reads the file on the
+        /// calling thread. [`status::NOT_FOUND`] for a player not in this world.
+        fn load_data(ctx: Ctx, player: Uuid) [write(player)];
+
+        /// Since 1.13. The player's own client sees the player anew (Paper's
+        /// `CraftPlayer.refreshPlayer`): with `respawn` it first respawns into the same world
+        /// keeping all data (a new client player, which shows the current profile's skin) and
+        /// gets its place again (a teleport without event, the player does not move); then,
+        /// with or without `respawn`, its world's spawn point, difficulty, border, time and
+        /// weather, its abilities, health, food and experience, inventory
+        /// and selected slot, effects, operator level and commands, and its vehicle. Without
+        /// `respawn` it repairs the client after a plugin sent its own respawn packet.
+        fn refresh(ctx: Ctx, player: Uuid, respawn: Bool) [write(player)];
+
+        /// Since 1.14. Writes the online player's data file from its live state now (Paper's
+        /// `Player.saveData`, `PlayerDataStorage.save`): position, rotation, game mode and
+        /// what [`load_data`](Self::load_data) reads; statistics and advancements are not part
+        /// of it. Returns after the data file has been written.
+        /// [`status::NOT_FOUND`] for a player not in this world.
+        fn save_live(ctx: Ctx, player: Uuid) [write(player)];
+
+        /// Since 1.15. Every player with saved data in the default world
+        /// (`players/data/<uuid>.dat`, Bukkit's `getOfflinePlayers`), online ones included,
+        /// in one call; reads the folder, not the files, on the calling thread. `play_times`
+        /// and `saved_data` tell more of one.
+        fn known(plugin: PluginId) -> Each<KnownPlayer> [global];
+
+        /// Since 1.16. Sends a chat message the player's client shows as chat of a chat type
+        /// (Adventure's `sendMessage(message, ChatType.Bound)`): unsigned, decorated by the
+        /// type's translation with the sender's name and, for types that have one, the
+        /// target's. [`status::NOT_FOUND`] for an unknown chat type.
+        fn send_chat(plugin: PluginId, player: Uuid, chat: In<ChatSpec>) [global];
+        /// Since 1.16. The player's client removes a signed chat message it shows (Paper's
+        /// `deleteMessage`): `signature` the message's 256-byte signature.
+        /// [`status::INVALID`] for another length.
+        fn delete_chat(plugin: PluginId, player: Uuid, signature: Bytes) [global];
+        /// Since 1.17. Sends the open menu, including the carried stack, again.
+        fn resend_inventory(ctx: Ctx, player: Uuid) [write(player)];
+        /// Since 1.17. Requests a dead player's respawn through the normal client request path.
+        fn request_respawn(ctx: Ctx, player: Uuid) [write(player)];
+        /// Since 1.17. Entity the player spectates, `NOT_FOUND` for the player's own view.
+        fn spectator_target(ctx: Ctx, player: Uuid) -> Uuid [read(player)];
+        /// Since 1.18. Moves a player to another loaded world before returning. Requires an
+        /// exclusive task. Cancellation or redirection to a different world fails without
+        /// moving the player. Never queues a move.
+        fn move_now(ctx: Ctx, player: Uuid, to: In<Location>) [host];
+        /// Since 1.19. Online players whose `VISIBLE_BY_DEFAULT` is off, before any
+        /// viewer-specific overrides. Collected in one call without world access.
+        fn hidden_by_default(plugin: PluginId) -> Each<Uuid> [global];
     }
 }
 

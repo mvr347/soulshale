@@ -13,53 +13,25 @@
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{Aabb, BlockPos, Vec3};
+use soulshale_block::{PosExt, StateExt};
 use soulshale_config::GameMode;
 use soulshale_nbt::Compound;
 use soulshale_protocol::packets::play::clientbound::{EntityEvent, SoundSource};
 use soulshale_protocol::packets::play::serverbound::Hand;
 use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds, Rotation};
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
 
-use crate::entities::Entities;
+use crate::entity_data::DataWriter;
 use crate::item::{self, ItemStack};
-use crate::level::Level;
 use crate::mob::MobContext;
 use crate::mob::missile::{self, MissileData, MissileKind, MissileTick};
 use crate::mob::physics::{self, Blocks};
-use crate::player::encode::DataWriter;
-use crate::player::item_use::Used;
-use crate::survival::play_sound;
-use crate::survival::player::Env;
+use crate::output::play_sound;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::using::Used;
 
-/// `FishHookState`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HookState {
-    #[default]
-    Flying,
-    HookedInEntity,
-    Bobbing,
-}
-
-/// The state of a fishing bobber.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Bobber {
-    pub state: HookState,
-    pub biting: bool,
-    pub open_water: bool,
-    /// Ticks on the ground (`life`).
-    pub ground_life: i32,
-    pub nibble: i32,
-    pub time_until_lured: i32,
-    pub time_until_hooked: i32,
-    pub out_of_water_time: i32,
-    pub fish_angle: f32,
-    pub luck: i32,
-    pub lure_speed: i32,
-    /// `hookedIn`.
-    pub hooked: Option<EntityId>,
-    /// The hooked entity's network id plus one (`DATA_HOOKED_ENTITY`).
-    pub hooked_network: i32,
-}
+pub use crate::state::fishing::{Bobber, HookState};
 
 /// Paper's `PlayerFishEvent` of a fish (`CAUGHT_FISH`) about to drop with `amount`
 /// experience: the experience, `None` when cancelled.
@@ -72,7 +44,7 @@ fn catch_event(
     stack: &ItemStack,
     amount: i32,
 ) -> Option<i32> {
-    if !env.hooks.wants(soulshale_abi::events::event::PLAYER_FISH) {
+    if !env.hooks.wants(crate::hooks::EventKind::PlayerFish) {
         return Some(amount);
     }
     catch.caught = item;
@@ -133,7 +105,7 @@ pub fn use_rod(
             SoundSource::Neutral,
             1.0,
             pitch,
-            crate::survival::sound_seed(),
+            crate::output::sound_seed(env.seeds),
         );
         return Used::Success;
     }
@@ -158,18 +130,18 @@ pub fn use_rod(
         SoundSource::Neutral,
         0.5,
         pitch,
-        crate::survival::sound_seed(),
+        crate::output::sound_seed(env.seeds),
     );
-    let combat = crate::mob::attack::combat_data();
+    let combat = crate::mob::attack::combat_data(env.data);
     let enchants = &combat.enchants;
-    let (lure, luck) = crate::experience_orb::with_entity_random(|r| {
+    let (lure, luck) = crate::experience_orb::with_entity_random(env.seeds, |r| {
         (
-            enchants.fishing_time_reduction(stack, r),
-            enchants.fishing_luck_bonus(stack, r),
+            enchants.fishing_time_reduction(env.data, stack, r),
+            enchants.fishing_luck_bonus(env.data, stack, r),
         )
     });
     let lure_speed = (lure * 20.0) as i32;
-    cast(ents, network_ids, player, luck, lure_speed);
+    cast(env.seeds, ents, network_ids, player, luck, lure_speed);
     if let Some(p) = ents.player_mut(player) {
         p.stats.award(
             crate::stats::Stat::of(crate::stats::StatType::Used, stack.item),
@@ -180,14 +152,21 @@ pub fn use_rod(
 }
 
 /// `new FishingHook(player, level, luck, lureSpeed)` and `addFreshEntity`.
-fn cast(ents: &mut Entities, network_ids: &NetworkIds, player: EntityId, luck: i32, lure: i32) {
+fn cast(
+    seeds: &crate::seeds::Seeds,
+    ents: &mut Entities,
+    network_ids: &NetworkIds,
+    player: EntityId,
+    luck: i32,
+    lure: i32,
+) {
     let Some(e) = ents.store.get(player) else {
         return;
     };
     let (pos, rot, uuid) = (e.pos(), e.rot(), e.uuid());
     let eye = missile::eye_height(ents, player);
-    let mut own = LegacyRandom::new(crate::mob::new_entity_seed());
-    let hook_uuid = crate::mob::new_uuid();
+    let mut own = LegacyRandom::new(crate::seeds::new_entity_seed(seeds));
+    let hook_uuid = crate::seeds::new_uuid(seeds);
     let rad = crate::mob::DEG_TO_RAD;
     let pi = std::f32::consts::PI;
     let sin = |a: f32| soulshale_base::math::sin(f64::from(a));
@@ -225,6 +204,7 @@ fn cast(ents: &mut Entities, network_ids: &NetworkIds, player: EntityId, luck: i
         open_water: true,
         luck: luck.max(0),
         lure_speed: lure.max(0),
+        synced_state: LegacyRandom::new(0).state(),
         ..Bobber::default()
     }));
     let id = missile::spawn(ents, network_ids, hook_uuid, start, m, r, d);
@@ -246,7 +226,7 @@ fn hurt_rod(
         .player(player)
         .is_some_and(|p| p.game_mode == GameMode::Creative);
     let owner = crate::gameplay_events::ItemOwner::of(ents, env.hooks, env.hook_world, player);
-    let points = crate::durability::change_by(rod, damage, creative, env.random, owner);
+    let points = crate::durability::change_by(env.data, rod, damage, creative, env.random, owner);
     if points == 0 {
         return;
     }
@@ -340,8 +320,7 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
         e.uuid(),
     );
     let mut v = e.velocity();
-    // `syncronizedRandom.setSeed(uuid.leastSignificantBits ^ gameTime)`.
-    let mut synced = LegacyRandom::new((uuid as u64 as i64) ^ t.env.game_time);
+    let mut synced = LegacyRandom::from_state(b.synced_state);
     let mut own = LegacyRandom::from_state(d.random_state);
     // `Projectile.tick`: `checkLeftOwner`.
     if !d.left_owner {
@@ -374,61 +353,14 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
     let mut data_dirty = false;
     match b.state {
         HookState::Flying => {
-            if b.hooked.is_some() {
-                set_velocity(t, Vec3::ZERO);
-                b.state = HookState::HookedInEntity;
+            let Some(dirty) = tick_flying(t, &d, &mut b, pos, aabb, in_water, &mut v) else {
                 store(t, d, b, &own);
                 return;
-            }
-            if in_water {
-                set_velocity(t, v.multiply(0.3, 0.2, 0.3));
-                b.state = HookState::Bobbing;
-                store(t, d, b, &own);
-                return;
-            }
-            // `checkCollision`: the first block or entity on the way.
-            match find_hit(t, &d, pos, v, aabb) {
-                Hit::Entity(target) => {
-                    // `Projectile.onHit`: a `#redirectable_projectile` it hits flies off along
-                    // the owner's look.
-                    crate::mob::attack::aim_deflect(t.ents, target, d.owner, d.owner);
-                    b.hooked = Some(target);
-                    b.hooked_network = t.ents.store.get(target).map_or(0, |e| e.network_id().0 + 1);
-                    data_dirty = true;
-                }
-                Hit::Block(block, at) => {
-                    // `Projectile.onHitBlock`: the block's `onProjectileHit` (target blocks,
-                    // bells, dripleaves, …) first.
-                    missile::hit_block(t.level, t.cx, t.id, block, at);
-                    // `onHitBlock`: `normalize().scale(hitResult.distanceTo(this))`, a squared
-                    // distance.
-                    let len = v.length();
-                    v = if len < 1.0e-5 {
-                        Vec3::ZERO
-                    } else {
-                        Vec3::new(v.x / len, v.y / len, v.z / len) * at.distance_to_sqr(pos)
-                    };
-                }
-                Hit::Miss => {}
-            }
+            };
+            data_dirty = dirty;
         }
         HookState::HookedInEntity => {
-            let target = b
-                .hooked
-                .and_then(|h| t.ents.store.get(h).map(|e| (e.pos(), e.dims().height)));
-            match target {
-                Some((p, h)) if alive(t.ents, b.hooked) => {
-                    if let Some(mut e) = t.ents.store.get_mut(id) {
-                        e.set_pos(Vec3::new(p.x, p.y + f64::from(h) * 0.8, p.z));
-                    }
-                }
-                _ => {
-                    b.hooked = None;
-                    b.hooked_network = 0;
-                    b.state = HookState::Flying;
-                    data_dirty = true;
-                }
-            }
+            data_dirty = follow_hooked(t, &mut b);
             store(t, d, b, &own);
             if data_dirty && let Some(mut e) = t.ents.store.get_mut(id) {
                 e.mark_data_dirty();
@@ -438,7 +370,7 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
         HookState::Bobbing => {
             let mut force = pos.y + v.y - f64::from(block.y) - f64::from(liquid);
             if force.abs() < 0.01 {
-                force += force.signum() * 0.1;
+                force += soulshale_base::math::signum(force) * 0.1;
             }
             v = Vec3::new(
                 v.x * 0.9,
@@ -454,11 +386,14 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
             if in_water {
                 b.out_of_water_time = (b.out_of_water_time - 1).max(0);
                 if b.biting {
+                    // `setSynchronizedRandomSeed`: uuid.leastSignificantBits ^ gameTime.
+                    synced = LegacyRandom::new((uuid as u64 as i64) ^ t.env.game_time);
                     let dy = -0.1 * f64::from(synced.next_float()) * f64::from(synced.next_float());
                     v = v + Vec3::new(0.0, dy, 0.0);
                 }
                 set_velocity(t, v);
                 data_dirty |= catching_fish(t, &mut b, &mut own, &mut synced, block);
+                b.synced_state = synced.state();
                 v = t.core().map_or(v, |e| e.velocity());
             } else {
                 b.out_of_water_time = (b.out_of_water_time + 1).min(10);
@@ -490,19 +425,7 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
         if vertical { 0.0 } else { v.y },
         if z_hit { 0.0 } else { v.z },
     );
-    // `updateRotation`.
-    let h = (after.x * after.x + after.z * after.z).sqrt();
-    let new_rot = Rotation {
-        y_rot: crate::mob::projectile::lerp_rotation(
-            rot.y_rot,
-            crate::mob::atan2_deg(after.x, after.z) as f32,
-        ),
-        x_rot: crate::mob::projectile::lerp_rotation(
-            rot.x_rot,
-            crate::mob::atan2_deg(after.y, h) as f32,
-        ),
-        y_head_rot: 0.0,
-    };
+    let new_rot = update_rotation(rot, after);
     if b.state == HookState::Flying && (landed || x_hit || z_hit) {
         after = Vec3::ZERO;
     }
@@ -517,6 +440,98 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
         }
     }
     store(t, d, b, &own);
+}
+
+/// The `Flying` state of `FishingHook.tick`: hooked or in water it changes the state and
+/// the tick ends (`None`); otherwise the first hit on the way. `Some(data_dirty)`.
+#[inline]
+fn tick_flying(
+    t: &mut MissileTick<'_, '_>,
+    d: &MissileData,
+    b: &mut Bobber,
+    pos: Vec3,
+    aabb: Aabb,
+    in_water: bool,
+    v: &mut Vec3,
+) -> Option<bool> {
+    let mut dirty = false;
+    if b.hooked.is_some() {
+        set_velocity(t, Vec3::ZERO);
+        b.state = HookState::HookedInEntity;
+        return None;
+    }
+    if in_water {
+        set_velocity(t, v.multiply(0.3, 0.2, 0.3));
+        b.state = HookState::Bobbing;
+        return None;
+    }
+    // `checkCollision`: the first block or entity on the way.
+    match find_hit(t, d, pos, *v, aabb) {
+        Hit::Entity(target) => {
+            // `Projectile.onHit`: a `#redirectable_projectile` it hits flies off along
+            // the owner's look.
+            crate::mob::attack::aim_deflect(t.ents, target, d.owner, d.owner);
+            b.hooked = Some(target);
+            b.hooked_network = t.ents.store.get(target).map_or(0, |e| e.network_id().0 + 1);
+            dirty = true;
+        }
+        Hit::Block(block, at) => {
+            // `Projectile.onHitBlock`: the block's `onProjectileHit` (target blocks,
+            // bells, dripleaves, …) first.
+            missile::hit_block(t.level, t.cx, t.id, block, at);
+            // `onHitBlock`: `normalize().scale(hitResult.distanceTo(this))`, a squared
+            // distance.
+            let len = v.length();
+            *v = if len < 1.0e-5 {
+                Vec3::ZERO
+            } else {
+                Vec3::new(v.x / len, v.y / len, v.z / len) * at.distance_to_sqr(pos)
+            };
+        }
+        Hit::Miss => {}
+    }
+    Some(dirty)
+}
+
+/// The `HookedInEntity` state of `FishingHook.tick`: the hook sits on the hooked entity, or
+/// flies again once it is gone. Whether the entity data changed.
+#[inline]
+fn follow_hooked(t: &mut MissileTick<'_, '_>, b: &mut Bobber) -> bool {
+    let mut dirty = false;
+    let target = b
+        .hooked
+        .and_then(|h| t.ents.store.get(h).map(|e| (e.pos(), e.dims().height)));
+    match target {
+        Some((p, h)) if alive(t.ents, b.hooked) => {
+            if let Some(mut e) = t.ents.store.get_mut(t.id) {
+                e.set_pos(Vec3::new(p.x, p.y + f64::from(h) * 0.8, p.z));
+            }
+        }
+        _ => {
+            b.hooked = None;
+            b.hooked_network = 0;
+            b.state = HookState::Flying;
+            dirty = true;
+        }
+    }
+    dirty
+}
+
+/// `updateRotation`: the rotation turned towards the motion `after`.
+#[inline]
+fn update_rotation(rot: Rotation, after: Vec3) -> Rotation {
+    let h = (after.x * after.x + after.z * after.z).sqrt();
+    Rotation {
+        y_rot: crate::mob::projectile::lerp_rotation(
+            rot.y_rot,
+            crate::mob::atan2_deg(after.x, after.z) as f32,
+        ),
+        x_rot: crate::mob::projectile::lerp_rotation(
+            rot.x_rot,
+            crate::mob::atan2_deg(after.y, h) as f32,
+        ),
+        y_head_rot: 0.0,
+    }
 }
 
 /// `pullEntity`: a tenth of `delta` (the hook to its owner) onto the entity's motion; only
@@ -805,7 +820,7 @@ fn catching_fish(
                 SoundSource::Neutral,
                 0.25,
                 pitch,
-                crate::survival::sound_seed(),
+                crate::output::sound_seed(&t.level.seeds),
             );
             let y = pos.y + 0.5;
             let count = (1.0 + width * 20.0) as i32;
@@ -929,10 +944,18 @@ fn catch_orb(
     amount: i32,
 ) {
     let owner_uuid = ents.store.get(owner).map_or(0, |e| e.uuid());
-    let reason = soulshale_abi::entities::xp_orb_reason::FISHING;
-    let cause = crate::paper_more::orb_cause(reason, 0, owner_uuid);
+    let reason = crate::hooks::codes::xp_orb_reason::FISHING;
+    let cause = crate::output::orb_cause(reason, 0, owner_uuid);
     ents.with_orb_cause(cause, |ents| {
-        crate::experience_orb::spawn(ents, Some(level), network_ids, pos, Vec3::ZERO, amount);
+        crate::experience_orb::spawn(
+            &level.seeds,
+            ents,
+            Some(level),
+            network_ids,
+            pos,
+            Vec3::ZERO,
+            amount,
+        );
     });
 }
 
@@ -1005,20 +1028,21 @@ fn retrieve(
     let mut damage = 0;
     if let Some(hooked) = b.hooked {
         pull(ents, hooked, opos - bpos);
-        let view = crate::advancements::view::snapshot(ents, hooked);
+        let view = crate::advancements::view::snapshot(env.data, ents, hooked);
         let hooked_item = ents.item(hooked).map(|i| i.stack.clone());
         if let Some(view) = view
             && let Some(p) = ents.player_mut(owner)
         {
-            p.advancements
-                .trigger(crate::advancements::trigger::Event::FishingRodHooked(
+            p.advancements.trigger(
+                crate::state::advancements::trigger::Event::FishingRodHooked(
                     rod.clone(),
                     view,
                     hooked_item,
                     Vec::new(),
-                ));
+                ),
+            );
         }
-        env.out.push(crate::survival::Effect::Tracking {
+        env.out.push(crate::output::Effect::Tracking {
             entity: bobber,
             with_self: false,
             packet: soulshale_protocol::SharedPacket::of(&EntityEvent {
@@ -1029,20 +1053,21 @@ fn retrieve(
         damage = if ents.item(hooked).is_some() { 3 } else { 5 };
     } else if b.nibble > 0 {
         let items = fishing_loot(level, ents, env.types, bobber, owner, rod, &b, bpos);
-        if let Some(view) = crate::advancements::view::snapshot(ents, bobber)
+        if let Some(view) = crate::advancements::view::snapshot(env.data, ents, bobber)
             && let Some(p) = ents.player_mut(owner)
         {
-            p.advancements
-                .trigger(crate::advancements::trigger::Event::FishingRodHooked(
+            p.advancements.trigger(
+                crate::state::advancements::trigger::Event::FishingRodHooked(
                     rod.clone(),
                     view,
                     None,
                     items.clone(),
-                ));
+                ),
+            );
         }
         let mut own = LegacyRandom::from_state(d.random_state);
         for stack in items {
-            let (item_uuid, y_rot, _, item_random) = crate::mob::new_item_entity();
+            let (item_uuid, y_rot, _, item_random) = crate::seeds::new_item_entity(env.seeds);
             let amount = own.next_int_bounded(6) + 1;
             let world = crate::hooks::HookWorld::split(level, ents);
             let Some(amount) = catch_event(env, world, uuid, &mut catch, item_uuid, &stack, amount)
@@ -1059,9 +1084,12 @@ fn retrieve(
                 ya * 0.1 + (xa * xa + ya * ya + za * za).sqrt().sqrt() * 0.08,
                 za * 0.1,
             );
-            let fish = crate::player::play::game_data()
-                .is_some_and(|data| data.item_in_tag(stack.item, "minecraft:fishes"));
-            env.out.push(crate::survival::Effect::DropItem {
+            let fish = level.game_data().is_some_and(|data| {
+                data.tags
+                    .item(stack.item, soulshale_data::tags::item::FISHES)
+            });
+            env.out.push(crate::output::Effect::DropItem {
+                dropper: None,
                 random: item_random,
                 uuid,
                 pos: bpos,
@@ -1095,14 +1123,14 @@ fn retrieve(
 fn fishing_loot(
     level: &Level,
     ents: &Entities,
-    types: &crate::survival::damage::DamageTypes,
+    types: &crate::state::damage::DamageTypes,
     bobber: EntityId,
     owner: EntityId,
     rod: &ItemStack,
     b: &Bobber,
     origin: Vec3,
 ) -> Vec<ItemStack> {
-    let Some(data) = crate::player::play::game_data() else {
+    let Some(data) = level.game_data() else {
         return Vec::new();
     };
     let table = "minecraft:gameplay/fishing";
@@ -1118,7 +1146,7 @@ fn fishing_loot(
     let item_in_tag = |item: u16, tag: &str| data.item_in_tag(item, tag);
     let holder_set = |registry: &str, entry: &str| data.holder_set(registry, entry);
     let enchant_level = |name: &str| data.enchantment_level(rod, name);
-    let this = crate::predicate::EntityFacts {
+    let this = soulshale_gamedata::predicate::EntityFacts {
         kind: Some(soulshale_data::entity::ids::FISHING_BOBBER),
         fishing_hook: Some(b.open_water),
         ..Default::default()
@@ -1131,7 +1159,7 @@ fn fishing_loot(
         last_damage_player: None,
         source: None,
         types,
-        tags: &*data,
+        tags: data,
         attacker_enchantment_level: &none_level,
         ids: crate::loot::LootEntities::default(),
     };
@@ -1153,10 +1181,16 @@ fn fishing_loot(
     };
     let mut out = Vec::new();
     match data.loot.random_sequence(table) {
-        Some(key) => level.with_random_sequence(key, |r| data.loot.roll(table, &ctx, r, &mut out)),
-        None => data
-            .loot
-            .roll(table, &ctx, &mut LegacyRandom::new(0), &mut out),
+        Some(key) => level.with_random_sequence(key, |r| {
+            data.loot.roll(level.game_data(), table, &ctx, r, &mut out);
+        }),
+        None => data.loot.roll(
+            level.game_data(),
+            table,
+            &ctx,
+            &mut LegacyRandom::new(0),
+            &mut out,
+        ),
     }
     out
 }
@@ -1173,12 +1207,9 @@ pub fn encode(w: &mut DataWriter<'_>, d: &MissileData) {
         .bobber
         .as_deref()
         .map_or((0, false), |b| (b.hooked_network, b.biting));
-    w.raw(
-        8,
-        crate::player::encode::serializer::INT,
-        hooked == 0,
-        |o| soulshale_protocol::codec::write_varint(o, hooked),
-    );
+    w.raw(8, crate::entity_data::serializer::INT, hooked == 0, |o| {
+        soulshale_protocol::codec::write_varint(o, hooked);
+    });
     w.boolean(9, biting, false);
 }
 

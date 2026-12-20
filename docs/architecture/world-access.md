@@ -25,12 +25,12 @@ parity, so pick it by the Vanilla call it models.
   nothing: a ticket lives on exactly when its chunk was read since the last purge. Soulshale
   keeps that as one atomic flag per ticket (`Chunks::unknown`), so reads may run in any order
   and on any thread. Once every ticket was read in a tick, reads have no side effect at all
-  (`Chunks::reads_are_pure`) and memos and palette shortcuts may skip them (#427).
+  (`Chunks::reads_are_pure`) and memos and palette shortcuts may skip them.
 - Vanilla adds that ticket on every such read, also of chunks that are accessible already.
   It changes no level while other tickets keep the chunk at full level, so reads only stamp
   their chunk with the current purge (on a miss of the per-thread section cache, whose
   tracked entries change with every purge) and the real ticket is made once a chunk read in
-  the last two purges would leave full level without it (`Chunks::keep_read_chunks`, #432).
+  the last two purges would leave full level without it (`Chunks::keep_read_chunks`).
   Memos and palette shortcuts that skip reads while reads are pure skip these stamps too;
   that only matters for a chunk nothing else read in the tick that loses its other tickets.
 - Known difference: Vanilla's collision reads and `getChunkNow` put the chunk into the chunk
@@ -72,7 +72,9 @@ region mode need. Do not hand an entity tick `&mut Level`.
   where Vanilla checks `hasChunkAt`, `isLoaded` or `getChunkNow` first. Everything else reads
   without loading: `Level::block` (air when the chunk is not live) or the read view.
 - A guard may only be added where Vanilla has one; removing a load that Vanilla does changes
-  the result of the read.
+  the result of the read. The one exception is a profile rule that documents the deviation:
+  `performance.chunks.dragon-arena-in-background` lets the dragon fight wait for its arena
+  chunks instead of generating them while the End's tick waits.
 - Making the wait cheaper (priority for the chunk's jobs, the waiting thread running them) is
   allowed and changes nothing in the game.
 - Counter: `Chunks::sync_loads` (count and time waited); every load is logged at debug level

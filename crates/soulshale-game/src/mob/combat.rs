@@ -7,6 +7,10 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{
+    ArmorStand, DecorationActions, Game, MinecartActions, PlayerActions, VehicleActions,
+};
+
 use soulshale_base::Vec3;
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_protocol::SharedPacket;
@@ -14,22 +18,23 @@ use soulshale_protocol::packets::play::clientbound::DamageEvent;
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::{Kind, MobContext, kinds};
-use crate::advancements::predicate::EntityView;
 use crate::advancements::trigger::{Event, TriggerKind};
 use crate::advancements::view;
-use crate::entities::Entities;
-use crate::level::Level;
-use crate::survival::damage::{DamageKind, DamageSource, tag};
+use crate::rules::Rule;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::damage::{DamageKind, DamageSource, tag};
 use crate::survival::player::{self, Env};
-use crate::survival::rules::Rule;
 use crate::survival::{Effect, play_sound};
+use soulshale_gamedata::advancements::predicate::EntityView;
 
+mod hit;
+pub use hit::MobHurt;
 mod names;
 
-pub use names::{attacker_name, custom_name_of, own_type_name_key, source_names, type_name_key};
+pub use names::{attacker_name, custom_name_of, own_type_name_key, source_names};
 pub(crate) use names::{custom_named_item, mob_name};
 mod knock;
-pub use knock::apply_knockback;
 pub use knock::apply_knockback_by;
 pub use knock::knockback;
 use knock::knockback_event;
@@ -38,6 +43,7 @@ mod death;
 pub use death::*;
 
 mod tracker;
+use crate::loot::RollLoot as _;
 pub use tracker::current as combat_tracker;
 
 /// A damage source caused by an entity (`damageSources().mobAttack(mob)` and friends): the
@@ -65,43 +71,63 @@ pub fn entity_source(
 /// the damage to apply, `None` when a plugin cancelled it.
 pub(crate) fn plugin_damage(
     level: Option<&Level>,
-    ents: &Entities,
+    ents: &mut Entities,
     env: &Env<'_>,
     target: EntityId,
     source: &DamageSource,
     amount: f32,
 ) -> Option<f32> {
+    damage_event(
+        crate::hooks::DamageWorld::Split(level, ents),
+        env.hooks,
+        env.data,
+        env.types,
+        target,
+        source,
+        amount,
+    )
+}
+
+fn damage_event(
+    world: crate::hooks::DamageWorld<'_>,
+    hooks: &dyn crate::hooks::GameHooks,
+    data: Option<&soulshale_gamedata::GameData>,
+    types: &crate::state::damage::DamageTypes,
+    target: EntityId,
+    source: &DamageSource,
+    amount: f32,
+) -> Option<f32> {
+    let ents = world.read().entities?;
     let Some(e) = ents.store.get(target) else {
         return Some(amount);
     };
     let uuid_of = |id: Option<EntityId>| id.and_then(|i| ents.store.get(i)).map(|e| e.uuid());
-    let world = match level {
-        Some(level) => crate::hooks::HookWorld::split(level, ents),
-        None => crate::hooks::HookWorld::entities(ents),
-    };
     // `getDamageAfterMagicAbsorb`'s protection, for the event's modifiers
-    let bypasses = env.types.is(source.kind, tag::BYPASSES_EFFECTS)
-        || env.types.is(source.kind, tag::BYPASSES_ENCHANTMENTS);
-    let protection = if bypasses || !env.hooks.wants(soulshale_abi::events::event::ENTITY_DAMAGE) {
+    let bypasses = types.is(source.kind, tag::BYPASSES_EFFECTS)
+        || types.is(source.kind, tag::BYPASSES_ENCHANTMENTS);
+    let protection = if bypasses || !hooks.wants(crate::hooks::EventKind::EntityDamage) {
         0.0
     } else {
         protection_with(
+            data,
             ents,
-            env.types,
+            types,
             target,
             source,
-            &mut crate::enchant::MetChances,
+            &mut soulshale_gamedata::enchant::MetChances,
         )
     };
-    env.hooks.entity_damage(
+    let (uuid, name) = (e.uuid(), e.kind().name());
+    let (cause, direct) = (uuid_of(source.cause), uuid_of(source.direct));
+    hooks.entity_damage(
         world,
-        e.uuid(),
-        e.kind().name(),
-        &env.types.get(source.kind).id,
+        uuid,
+        name,
+        &types.get(source.kind).id,
         amount,
         protection,
-        uuid_of(source.cause),
-        uuid_of(source.direct),
+        cause,
+        direct,
     )
 }
 
@@ -110,7 +136,7 @@ pub(crate) fn plugin_damage(
 /// check). The mob stops idling all the same (`noActionTime = 0`).
 fn within_cooldown(
     ents: &mut Entities,
-    types: &crate::survival::damage::DamageTypes,
+    types: &crate::state::damage::DamageTypes,
     target: EntityId,
     kind: DamageKind,
     amount: f32,
@@ -184,7 +210,7 @@ pub fn hurt(
         return super::boss::special::hurt(ents, env, cx, target, &source, amount);
     }
     if ents.decor(target).is_some() {
-        return crate::decoration::hurt(level, ents, env, cx, target, &source, amount);
+        return Game::decoration_hurt(level, ents, env, cx, target, &source, amount);
     }
     if ents
         .missile(target)
@@ -217,16 +243,74 @@ pub fn hurt(
     }
     // `VehicleEntity.hurtServer`.
     if ents.minecart(target).is_some() {
-        return crate::minecart::hurt(ents, env, cx, target, source, amount);
+        return Game::minecart_hurt(ents, env, cx, target, source, amount);
     }
     if ents.boat(target).is_some() {
-        return crate::vehicle::hurt_boat(ents, env, cx, target, source, amount);
+        return Game::hurt_boat(ents, env, cx, target, source, amount);
     }
     if ents.player(target).is_none() {
         return false;
     }
+    let Some(source) = player_source(ents, env, target, source) else {
+        return false;
+    };
+    let armor =
+        super::attack::armor_effectiveness(env.seeds, env.data, ents, env.types, target, &source);
+    let attackers = if player::wants_attackers(env.hooks) {
+        let uuid_of = |id: Option<EntityId>| id.and_then(|i| ents.store.get(i)).map(|e| e.uuid());
+        (uuid_of(source.cause), uuid_of(source.direct))
+    } else {
+        (None, None)
+    };
+    let names = source_names(ents, env, &source);
+    // The plugins' events of the hurt (damage, knockback, armour, death) see the whole world
+    // with the player in it, as in its own tick.
+    let hurt = player::lend_player(
+        Some(level),
+        ents,
+        env,
+        &mut cx.lend_spares,
+        target,
+        |entity, data, env| {
+            let alive = !data.survival.is_dead_or_dying();
+            let hurt = player::hurt_with(
+                entity,
+                data,
+                env,
+                source,
+                amount,
+                armor.as_deref(),
+                attackers,
+                names,
+            );
+            let died = alive && data.survival.is_dead_or_dying();
+            (hurt, died, data.survival.blocked_by_item.take())
+        },
+    );
+    let Some((hurt, died, blocked_by_item)) = hurt else {
+        return false;
+    };
+    after_player_hit(
+        level,
+        ents,
+        env,
+        cx,
+        target,
+        died,
+        source
+            .direct
+            .filter(|_| source.own_blocked_by_item && blocked_by_item.is_some()),
+    );
+    hurt
+}
+
+pub(super) fn player_source(
+    ents: &Entities,
+    env: &Env<'_>,
+    target: EntityId,
+    source: DamageSource,
+) -> Option<DamageSource> {
     let mut source = with_blocking_facts(ents, source);
-    let attacker_of_block = source.direct.filter(|_| source.own_blocked_by_item);
     // `resolvePlayerResponsibleForDamage`: the causing player, or a tame wolf's owner.
     source.responsible_player = source.cause.and_then(|c| {
         if ents.player(c).is_some() {
@@ -249,38 +333,20 @@ pub fn hurt(
                 .filter(|&o| ents.player(o).is_some())
         });
     if harmer.is_some_and(|h| !super::attack::can_harm_player(ents, env, target, h)) {
-        return false;
+        return None;
     }
-    let armor = super::attack::armor_effectiveness(ents, env.types, target, &source);
-    let attackers = if player::wants_attackers(env.hooks) {
-        let uuid_of = |id: Option<EntityId>| id.and_then(|i| ents.store.get(i)).map(|e| e.uuid());
-        (uuid_of(source.cause), uuid_of(source.direct))
-    } else {
-        (None, None)
-    };
-    let names = source_names(ents, env, &source);
-    let Some(uuid) = ents.store.get(target).map(|e| e.uuid()) else {
-        return false;
-    };
-    // The plugins' damage, resurrect and death events between the steps see the whole world,
-    // the entities released.
-    let mut steps = player::PlayerHurt::new(uuid, source, amount, attackers, names);
-    let mut was_alive = None;
-    let (hurt, died, blocked_by_item) = loop {
-        let Some((mut entity, data)) = ents.player_entity_mut(target) else {
-            return false;
-        };
-        let alive = *was_alive.get_or_insert(!data.survival.is_dead_or_dying());
-        if let Some(hurt) = steps.step(&mut entity, data, env, armor.as_deref()) {
-            let died = alive && data.survival.is_dead_or_dying();
-            break (hurt, died, data.survival.blocked_by_item.take());
-        }
-        steps.ask(
-            env.hooks,
-            env.types,
-            crate::hooks::HookWorld::split(level, ents),
-        );
-    };
+    Some(source)
+}
+
+pub(super) fn after_player_hit(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    cx: &mut MobContext,
+    target: EntityId,
+    died: bool,
+    attacker_of_block: Option<EntityId>,
+) {
     // The killer's type while it is still there (`ENTITY_KILLED_BY`).
     if died {
         let mut credit = None;
@@ -303,12 +369,10 @@ pub fn hurt(
             create_wither_rose(level, ents, env, cx, pos, credit);
         }
     }
-    crate::player::chorus::apply_pending_teleports(ents, env, target);
-    view::resolve_combat(ents, env.types, target);
+    Game::apply_pending_teleports(ents, env, target);
+    view::resolve_combat(env.data, ents, env.types, target);
     // `blockUsingItem` → the attacker's own `blockedByItem`.
-    if blocked_by_item.is_some()
-        && let Some(attacker) = attacker_of_block
-    {
+    if let Some(attacker) = attacker_of_block {
         let mut t = super::Tick {
             level,
             ents,
@@ -329,7 +393,6 @@ pub fn hurt(
     if died && env.rules.bool(Rule::FORGIVE_DEAD_PLAYERS) {
         super::common::tell_neutral_mobs_player_died(ents, target);
     }
-    hurt
 }
 
 /// What `applyItemBlocking` of a player needs of the entities: whether a piercing arrow hit
@@ -389,6 +452,7 @@ fn with_projectile_motion(ents: &Entities, mut source: DamageSource) -> DamageSo
                 | "minecraft:wind_charge"
                 | "minecraft:breeze_wind_charge"
                 | "minecraft:snowball"
+                | "minecraft:ice_ball"
                 | "minecraft:egg"
                 | "minecraft:ender_pearl"
                 | "minecraft:experience_bottle"
@@ -428,8 +492,9 @@ fn invulnerable_to(
             && !creative
         || types.is(kind, tag::IS_FIRE)
             && (e.kind().info().fire_immune
-                || m.effects.has(crate::effect::MobEffect::FIRE_RESISTANCE))
-        || types.is(kind, tag::IS_FALL) && m.kind.fall_damage_immune()
+                || m.effects
+                    .has(soulshale_item::effect::MobEffect::FIRE_RESISTANCE))
+        || types.is(kind, tag::IS_FALL) && m.kind.fall_damage_immune(env.data)
 }
 
 /// `LivingEntity.hurtServer` of a mob.
@@ -442,39 +507,21 @@ pub fn hurt_mob(
     source: DamageSource,
     amount: f32,
 ) -> bool {
-    let source = with_projectile_motion(ents, source);
-    // `EnderMan.hurtServer`: after `super.hurtServer`, whatever it returned (also while
-    // invulnerable after a hit), damage not caused by a living entity makes it teleport.
-    // A projectile (not while riding) makes it dodge instead; a thrown potion only hurts with
-    // water and then always makes it try to teleport away (`repeatedlyTryToTeleport`).
-    let enderman_after = ents.mob(target).is_some_and(|m| m.kind == Kind::Enderman)
-        && !(env.types.is(source.kind, tag::IS_PROJECTILE) && ents.vehicle_of(target).is_none())
-        && !invulnerable_to(ents, env, target, &source)
-        && !immune_to_damage(ents, env, target, &source);
-    let thrown_potion = if enderman_after {
-        crate::effect::thrown::enderman_potion_hurts(ents, source.direct)
-    } else {
-        None
-    };
-    let warden = ents.mob(target).is_some_and(|m| m.kind == Kind::Warden);
-    let took = hurt_mob_inner(level, ents, env, cx, target, source, amount);
-    // `Warden.hurtServer`: the anger after `super.hurtServer`, whatever it returned.
-    if warden {
-        super::boss::warden::after_hurt(ents, env, target, &source);
-    }
-    match (enderman_after, thrown_potion) {
-        (true, None) => kinds::after_hurt(level, ents, env, cx, target, source),
-        (true, Some(true)) => kinds::enderman_dodge(level, ents, env, cx, target),
-        _ => {}
-    }
-    took
+    let mut hit = MobHurt::start(level, ents, env, cx, target, source, amount);
+    hit.ask(
+        crate::hooks::DamageWorld::Split(Some(level), ents),
+        env.hooks,
+        env.data,
+        env.types,
+    );
+    hit.finish(level, ents, env, cx)
 }
 
 #[allow(
     clippy::too_many_lines,
     reason = "ports Vanilla's `LivingEntity.hurt` in one piece for parity review"
 )]
-fn hurt_mob_inner(
+fn apply_hit(
     level: &Level,
     ents: &mut Entities,
     env: &mut Env<'_>,
@@ -485,83 +532,14 @@ fn hurt_mob_inner(
 ) -> bool {
     let kind = source.kind;
     let types = env.types;
-    if ents.mob(target).is_some_and(|m| m.kind == Kind::ArmorStand) {
-        return crate::decoration::stand::hurt(level, ents, env, cx, target, &source, amount);
-    }
-    if super::entity_nbt::invulnerable_to(ents, types, target, &source) {
-        return false;
-    }
-    if let Some(took) =
-        super::fam::undead::cubes::sulfur_hurt(level, ents, env, target, &source, amount)
-    {
-        return took;
-    }
-    if invulnerable_to(ents, env, target, &source) || immune_to_damage(ents, env, target, &source) {
-        return false;
-    }
-    if ents.mob(target).is_some_and(|m| m.is_dead_or_dying()) {
-        return false;
-    }
-    let amount = match super::boss::filter_hurt(level, ents, env, cx, target, &source, amount) {
-        Ok(amount) => amount,
-        Err(took) => return took,
-    };
+    let max = ents.max_damage_cooldown_of(target);
     let Some(m) = ents.mob_mut(target) else {
         return false;
     };
     if m.is_dead_or_dying() {
         return false;
     }
-    if types.is(kind, tag::IS_FIRE) && m.effects.has(crate::effect::MobEffect::FIRE_RESISTANCE) {
-        return false;
-    }
     let mob_kind = m.kind;
-    let mut amount = amount;
-    // `EnderMan.hurtServer`: a thrown potion only hurts with water and always makes it try to
-    // teleport away.
-    let thrown_potion = if mob_kind == Kind::Enderman {
-        crate::effect::thrown::enderman_potion_hurts(ents, source.direct)
-    } else {
-        None
-    };
-    if mob_kind == Kind::Enderman
-        && types.is(kind, tag::IS_PROJECTILE)
-        && ents.vehicle_of(target).is_none()
-    {
-        // `EnderMan.hurtServer`: projectiles make it teleport instead (not while riding).
-        kinds::enderman_dodge(level, ents, env, cx, target);
-        return false;
-    }
-    if thrown_potion == Some(false) {
-        kinds::enderman_dodge(level, ents, env, cx, target);
-        return false;
-    }
-    if mob_kind.family() != super::Family::Classic {
-        let mut h = super::fam::Hurt {
-            level,
-            ents,
-            env,
-            cx,
-            target,
-            source,
-        };
-        match super::fam::hurt_filter(&mut h, mob_kind, amount) {
-            Some(a) => amount = a,
-            None => return false,
-        }
-    }
-    if within_cooldown(ents, types, target, kind, amount) {
-        return false;
-    }
-    // Plugins see the damage after the kind's own filters.
-    match plugin_damage(Some(level), ents, env, target, &source, amount) {
-        Some(changed) => amount = changed,
-        None => return false,
-    }
-    let max = ents.max_damage_cooldown_of(target);
-    let Some(m) = ents.mob_mut(target) else {
-        return false;
-    };
     m.no_action_time = 0;
     let mut damage = amount.max(0.0);
     // `#damages_helmet` with a helmet on: three quarters (`hurtHelmet` wears only players').
@@ -608,8 +586,8 @@ fn hurt_mob_inner(
     // `resolveMobResponsibleForDamage` / `resolvePlayerResponsibleForDamage`.
     if let Some(cause) = source.cause {
         let is_player = ents.player(cause).is_some();
-        let living =
-            (is_player || ents.mob(cause).is_some()) && angers(ents, env.types, target, &source);
+        let living = (is_player || ents.mob(cause).is_some())
+            && angers(env.data, ents, env.types, target, &source);
         // `resolvePlayerResponsibleForDamage`: a tame wolf's hit counts for its owner (none
         // without an owner).
         let wolf_owner = ents
@@ -679,7 +657,9 @@ fn hurt_mob_inner(
     if dying {
         if !mob_totem(level, ents, env, cx, target, source.kind) {
             if took_full {
-                let sound = ents.mob(target).map(kinds::death_sound);
+                let sound = ents
+                    .mob(target)
+                    .map(|m| kinds::death_sound(level.game_data(), m));
                 if let Some(sound) = sound {
                     mob_sound(ents, env, target, sound);
                 }
@@ -690,28 +670,39 @@ fn hurt_mob_inner(
         let vehicle = !ents.passengers_of(target).is_empty();
         let sound = ents.mob_mut(target).map(|m| {
             m.ambient_sound_time = -kinds::ambient_sound_interval(m.kind, vehicle);
-            kinds::hurt_sound(m)
+            kinds::hurt_sound(env.data, m)
         });
         if let Some(sound) = sound {
             mob_sound(ents, env, target, sound);
         }
     }
-    if let Some(m) = ents.mob_mut(target) {
+    let removed = dying && (ents.store.detached(target) || !ents.store.contains(target));
+    if !removed && let Some(m) = ents.mob_mut(target) {
         m.last_damage = Some((kind, env.game_time));
         m.last_damage_cause = source.cause;
     }
     // `onMobHurt` of the effects (Infested).
     let view = ents.store.get(target).map(|e| (e.rot(), e.dims().height));
-    if let Some((rot, height)) = view
+    if !removed
+        && let Some((rot, height)) = view
         && let Some(m) = ents.mob_mut(target).filter(|m| !m.effects.is_empty())
     {
-        let look = crate::effect::living::view_vector(rot.x_rot, rot.y_rot);
+        let look = crate::effect::living::view_vector(rot.x_rot, rot.y_head_rot);
         let fx = std::mem::take(&mut m.effects);
-        crate::effect::living::on_hurt(&fx, &mut m.random, env.random, pos, height, look, env.out);
+        crate::effect::living::on_hurt(
+            env.seeds,
+            &fx,
+            &mut m.random,
+            env.random,
+            pos,
+            height,
+            look,
+            env.out,
+        );
         m.effects = fx;
     }
     // What the kinds' `hurtServer` overrides do after `super.hurtServer` (even when it died).
-    if mob_kind.family() == super::Family::Classic {
+    if !removed && mob_kind.family() == super::Family::Classic {
         if mob_kind == Kind::Zombie {
             // `Zombie.hurtServer`: reinforcements on Hard.
             let mut h = super::fam::Hurt {
@@ -724,7 +715,7 @@ fn hurt_mob_inner(
             };
             super::fam::undead::zombies::reinforcements(&mut h);
         }
-    } else {
+    } else if !removed {
         let mut h = super::fam::Hurt {
             level,
             ents,
@@ -739,11 +730,11 @@ fn hurt_mob_inner(
     if let Some(player) = source.cause.filter(|&c| ents.player(c).is_some()) {
         let types = env.types;
         view::fire(ents, player, TriggerKind::PLAYER_HURT_ENTITY, |ents| {
-            let victim = view::snapshot(ents, target)
+            let victim = view::snapshot(env.data, ents, target)
                 .unwrap_or_else(|| Box::new(EntityView::new(mob_kind.name(), pos)));
             Event::PlayerHurtEntity(
                 victim,
-                view::damage_event(ents, types, &source, damage, damage, false),
+                view::damage_event(env.data, ents, types, &source, damage, damage, false),
             )
         });
     }
@@ -799,12 +790,12 @@ pub fn knock_mob(
     {
         return;
     }
-    apply_knockback_by(ents, target, power, xd, zd, by.map(|b| b.0));
+    apply_knockback_by(env.data, ents, target, power, xd, zd, by.map(|b| b.0));
 }
 
 /// The armour and armour toughness of a mob: its attributes with the modifiers of its
 /// equipment.
-fn mob_armor_values(m: &super::MobData) -> (f32, f32) {
+fn mob_armor_values(data: Option<&soulshale_gamedata::GameData>, m: &super::MobData) -> (f32, f32) {
     let mut armor = Vec::new();
     let mut toughness = Vec::new();
     for slot in (0..8).filter_map(crate::item::EquipmentSlot::from_ordinal) {
@@ -812,8 +803,14 @@ fn mob_armor_values(m: &super::MobData) -> (f32, f32) {
         if stack.is_empty() {
             continue;
         }
-        crate::item::attribute_modifiers(stack, slot, "minecraft:armor", &mut armor);
-        crate::item::attribute_modifiers(stack, slot, "minecraft:armor_toughness", &mut toughness);
+        crate::item::attribute_modifiers(data, stack, slot, "minecraft:armor", &mut armor);
+        crate::item::attribute_modifiers(
+            data,
+            stack,
+            slot,
+            "minecraft:armor_toughness",
+            &mut toughness,
+        );
     }
     let value = |base: f64, mods: &[_], max: f64| {
         if mods.is_empty() {
@@ -836,16 +833,17 @@ fn mob_protection(
     target: EntityId,
     source: &DamageSource,
 ) -> f32 {
-    protection_with(ents, env.types, target, source, env.random)
+    protection_with(env.data, ents, env.types, target, source, env.random)
 }
 
 /// [`mob_protection`] drawing from `random`.
 fn protection_with(
+    data: Option<&soulshale_gamedata::GameData>,
     ents: &Entities,
-    types: &crate::survival::damage::DamageTypes,
+    types: &crate::state::damage::DamageTypes,
     target: EntityId,
     source: &DamageSource,
-    random: &mut dyn crate::enchant::FloatRandom,
+    random: &mut dyn soulshale_gamedata::enchant::FloatRandom,
 ) -> f32 {
     let Some(m) = ents.mob(target) else {
         return 0.0;
@@ -858,28 +856,31 @@ fn protection_with(
     if equipment.is_empty() {
         return 0.0;
     }
-    let combat = super::attack::combat_data();
-    let tags: &dyn crate::predicate::EntityTags = &*combat;
-    let cx = super::attack::damage_context(ents, types, tags, target, source);
-    combat.enchants.damage_protection(&equipment, &cx, random)
+    let combat = super::attack::combat_data(data);
+    let tags: &dyn soulshale_gamedata::predicate::EntityTags = combat;
+    let cx = super::attack::damage_context(data, ents, types, tags, target, source);
+    combat
+        .enchants
+        .damage_protection(data, &equipment, &cx, random)
 }
 
 /// `EnchantmentHelper.processMobExperience`: the `mob_experience` effects of a living
 /// killer's equipment change the experience of the killed mob.
 fn mob_experience(
+    data: Option<&soulshale_gamedata::GameData>,
     ents: &mut Entities,
-    types: &crate::survival::damage::DamageTypes,
+    types: &crate::state::damage::DamageTypes,
     killed: EntityId,
     killer: Option<EntityId>,
     amount: i32,
 ) -> i32 {
     use crate::item::{EquipmentSlot, ItemStack};
-    let combat = super::attack::combat_data();
+    let combat = super::attack::combat_data(data);
     let Some(killer) = killer.filter(|_| combat.enchants.has_mob_experience()) else {
         return amount;
     };
     let equipment: Vec<(EquipmentSlot, ItemStack)> = if let Some(p) = ents.player(killer) {
-        crate::player::encode::EQUIPMENT_SLOTS
+        crate::entity_data::EQUIPMENT_SLOTS
             .iter()
             .map(|&s| (s, p.inventory.equipment(s).clone()))
             .collect()
@@ -896,12 +897,12 @@ fn mob_experience(
         .filter(|(_, s)| !s.is_empty())
         .map(|(slot, s)| (*slot, s))
         .collect();
-    let tags: &dyn crate::predicate::EntityTags = &*combat;
+    let tags: &dyn soulshale_gamedata::predicate::EntityTags = combat;
     // `Enchantment.entityContext`: only the killed mob and its position.
-    let cx = crate::enchant::EnchantContext {
+    let cx = soulshale_gamedata::enchant::EnchantContext {
         types,
         tags,
-        this: super::attack::facts(ents, killed),
+        this: super::attack::facts(data, ents, killed),
         attacker: None,
         direct_attacker: None,
         attacking_player: None,
@@ -917,19 +918,20 @@ fn mob_experience(
     };
     combat
         .enchants
-        .mob_experience(&equipment, &cx, &mut m.random, amount)
+        .mob_experience(data, &equipment, &cx, &mut m.random, amount)
 }
 
 /// `EnchantmentHelper.processEquipmentDropChance` for each slot with a drop chance: the
 /// `equipment_drops` effects (Looting) of a living killer's equipment change the chances.
 fn equipment_drop_chances(
+    data: Option<&soulshale_gamedata::GameData>,
     ents: &mut Entities,
-    types: &crate::survival::damage::DamageTypes,
+    types: &crate::state::damage::DamageTypes,
     source: &DamageSource,
     chances: [f32; 8],
 ) -> [f32; 8] {
     use crate::item::{EquipmentSlot, ItemStack};
-    let combat = super::attack::combat_data();
+    let combat = super::attack::combat_data(data);
     let Some(killer) = source
         .cause
         .filter(|_| combat.enchants.has_equipment_drops())
@@ -937,7 +939,7 @@ fn equipment_drop_chances(
         return chances;
     };
     let equipment: Vec<(EquipmentSlot, ItemStack)> = if let Some(p) = ents.player(killer) {
-        crate::player::encode::EQUIPMENT_SLOTS
+        crate::entity_data::EQUIPMENT_SLOTS
             .iter()
             .map(|&s| (s, p.inventory.equipment(s).clone()))
             .collect()
@@ -954,10 +956,11 @@ fn equipment_drop_chances(
         .filter(|(_, s)| !s.is_empty())
         .map(|(slot, s)| (*slot, s))
         .collect();
-    let tags: &dyn crate::predicate::EntityTags = &*combat;
+    let tags: &dyn soulshale_gamedata::predicate::EntityTags = combat;
     // `Enchantment.damageContext` with the killer as the entity (as Vanilla passes it).
-    let cx = super::attack::damage_context(ents, types, tags, killer, source);
-    let random: &mut dyn crate::enchant::FloatRandom = if ents.player(killer).is_some() {
+    let cx = super::attack::damage_context(data, ents, types, tags, killer, source);
+    let random: &mut dyn soulshale_gamedata::enchant::FloatRandom = if ents.player(killer).is_some()
+    {
         match ents.player_mut(killer) {
             Some(p) => &mut p.survival.random,
             None => return chances,
@@ -974,7 +977,7 @@ fn equipment_drop_chances(
         } else {
             combat
                 .enchants
-                .equipment_drop_chance(&equipment, &cx, random, c)
+                .equipment_drop_chance(data, &equipment, &cx, random, c)
         }
     })
 }
@@ -997,12 +1000,12 @@ fn immune_to_damage(
     if equipment.is_empty() {
         return false;
     }
-    let combat = super::attack::combat_data();
-    let tags: &dyn crate::predicate::EntityTags = &*combat;
-    let cx = super::attack::damage_context(ents, env.types, tags, target, source);
+    let combat = super::attack::combat_data(env.data);
+    let tags: &dyn soulshale_gamedata::predicate::EntityTags = combat;
+    let cx = super::attack::damage_context(env.data, ents, env.types, tags, target, source);
     combat
         .enchants
-        .immune_to_damage(&equipment, &cx, env.random)
+        .immune_to_damage(env.data, &equipment, &cx, env.random)
 }
 
 /// `LivingEntity.actuallyHurt` of a mob: armour, then health.
@@ -1014,7 +1017,8 @@ fn actually_hurt(
     damage: f32,
 ) {
     let types = env.types;
-    let effectiveness = super::attack::armor_effectiveness(ents, types, target, &source);
+    let effectiveness =
+        super::attack::armor_effectiveness(env.seeds, env.data, ents, types, target, &source);
     // `EnchantmentHelper.getDamageProtection` of the mob's equipment.
     let protection = if types.is(source.kind, tag::BYPASSES_EFFECTS)
         || types.is(source.kind, tag::BYPASSES_ENCHANTMENTS)
@@ -1031,7 +1035,7 @@ fn actually_hurt(
     let mut damage = damage;
     if !types.is(source.kind, tag::BYPASSES_ARMOR) {
         // `getArmorValue` and `ARMOR_TOUGHNESS` with the equipment's modifiers.
-        let (armor, toughness) = mob_armor_values(m);
+        let (armor, toughness) = mob_armor_values(env.data, m);
         damage = crate::survival::combat::damage_after_absorb_with(
             damage,
             armor,
@@ -1072,7 +1076,7 @@ fn actually_hurt(
         if let Some(mut e) = ents.store.get_mut(target) {
             e.mark_data_dirty();
         }
-        let event = crate::level::game_event::events().entity_damage;
+        let event = crate::game_events::events().entity_damage;
         super::animal::entity_game_event(ents, env, target, event, Some(target));
     }
     // `DAMAGE_DEALT_RESISTED` and `DAMAGE_DEALT_ABSORBED` of the player that caused it.
@@ -1091,14 +1095,16 @@ fn actually_hurt(
 /// `resolveMobResponsibleForDamage` / `resolvePlayerResponsibleForDamage` without damage
 /// (`Creaking.blameSourceForDamage`): the responsible player, if any.
 pub fn blame(
+    data: Option<&soulshale_gamedata::GameData>,
     ents: &mut Entities,
-    types: &crate::survival::damage::DamageTypes,
+    types: &crate::state::damage::DamageTypes,
     target: EntityId,
     source: &DamageSource,
 ) -> Option<EntityId> {
     let cause = source.cause?;
     let is_player = ents.player(cause).is_some();
-    let living = (is_player || ents.mob(cause).is_some()) && angers(ents, types, target, source);
+    let living =
+        (is_player || ents.mob(cause).is_some()) && angers(data, ents, types, target, source);
     let m = ents.mob_mut(target)?;
     if living {
         m.last_hurt_by_mob = Some(cause);
@@ -1114,19 +1120,45 @@ pub fn blame(
 /// The conditions of `resolveMobResponsibleForDamage` on the damage: not `#no_anger`
 /// (`mob_attack_no_aggro`), and no wind charge damage to a `#no_anger_from_wind_charge` mob.
 fn angers(
+    data: Option<&soulshale_gamedata::GameData>,
     ents: &Entities,
-    types: &crate::survival::damage::DamageTypes,
+    types: &crate::state::damage::DamageTypes,
     target: EntityId,
     source: &DamageSource,
 ) -> bool {
-    if types.is(source.kind, crate::survival::damage::tag::NO_ANGER) {
+    if types.is(source.kind, crate::state::damage::tag::NO_ANGER) {
         return false;
     }
     let id = types.get(source.kind).id.as_str();
     !(id == "minecraft:wind_charge"
         && ents.store.get(target).is_some_and(|e| {
-            crate::effect::entity_in_tag(e.kind(), "minecraft:no_anger_from_wind_charge")
+            crate::status::entity_in_tag(
+                data,
+                e.kind(),
+                soulshale_data::tags::entity_type::NO_ANGER_FROM_WIND_CHARGE,
+            )
         }))
+}
+
+/// `getVoicePitch`: two draws around 1 (1.5 for babies, 2 for baby zombie villagers), the
+/// bat's a little lower; the happy ghast's is constant (no draws).
+pub fn voice_pitch(m: &mut super::MobData) -> f32 {
+    if m.kind == Kind::HappyGhast {
+        return 1.0;
+    }
+    let a = m.random.next_float();
+    let b = m.random.next_float();
+    let base = match (m.baby, m.kind) {
+        (true, Kind::ZombieVillager) => 2.0,
+        (true, _) => 1.5,
+        (false, _) => 1.0,
+    };
+    let pitch = (a - b) * 0.2 + base;
+    if m.kind == Kind::Bat {
+        pitch * 0.95
+    } else {
+        pitch
+    }
 }
 
 /// Plays a mob's sound at its position with its volume and voice pitch (`makeSound`).
@@ -1138,34 +1170,22 @@ pub fn mob_sound(ents: &mut Entities, env: &mut Env<'_>, id: EntityId, sound: &s
         return;
     };
     let volume = super::fam::mob_sound_volume(m);
-    // `getVoicePitch`: the happy ghast's is constant (no draws), the bat's a little lower.
-    let pitch = if m.kind == Kind::HappyGhast {
-        1.0
-    } else {
-        let a = m.random.next_float();
-        let b = m.random.next_float();
-        let pitch = if m.baby {
-            (a - b) * 0.2 + 1.5
-        } else {
-            (a - b) * 0.2 + 1.0
-        };
-        if m.kind == Kind::Bat {
-            pitch * 0.95
-        } else {
-            pitch
-        }
-    };
+    let pitch = voice_pitch(m);
     // `playSound` checks `isSilent` after the pitch is drawn.
     if m.silent {
         return;
     }
     let source = m.sound_source();
-    let seed = crate::survival::sound_seed();
+    let seed = crate::output::sound_seed(env.seeds);
     play_sound(env.out, None, pos, sound, source, volume, pitch, seed);
 }
 
 /// `Mob.doHurtTarget`: a melee hit with the mob's attack damage.
-pub fn mob_attack(t: &mut super::Tick<'_, '_>, target: EntityId) -> bool {
+pub fn mob_attack(
+    data: Option<&soulshale_gamedata::GameData>,
+    t: &mut super::Tick<'_, '_>,
+    target: EntityId,
+) -> bool {
     // `Creeper.doHurtTarget`: a creeper's melee hit does nothing.
     if t.mob_ref().kind == Kind::Creeper {
         return true;
@@ -1175,16 +1195,17 @@ pub fn mob_attack(t: &mut super::Tick<'_, '_>, target: EntityId) -> bool {
     {
         return r;
     }
-    base_mob_attack(t, target)
+    base_mob_attack(data, t, target)
 }
 
 /// `Mob.doHurtTarget` itself (families call it from their override).
 /// `getAttributeValue(ATTACK_DAMAGE)`: the mob's attack damage with the attribute modifiers of
 /// its equipment (a vex's iron sword, a vindicator's axe).
-pub fn attack_damage(m: &super::MobData) -> f32 {
+pub fn attack_damage(data: Option<&soulshale_gamedata::GameData>, m: &super::MobData) -> f32 {
     let mut mods = Vec::new();
     for slot in (0..8).filter_map(crate::item::EquipmentSlot::from_ordinal) {
         crate::item::attribute_modifiers(
+            data,
             m.equipment.get(slot),
             slot,
             "minecraft:attack_damage",
@@ -1200,8 +1221,12 @@ pub fn attack_damage(m: &super::MobData) -> f32 {
     value as f32
 }
 
-pub fn base_mob_attack(t: &mut super::Tick<'_, '_>, target: EntityId) -> bool {
-    use crate::predicate::EntityTags;
+pub fn base_mob_attack(
+    data: Option<&soulshale_gamedata::GameData>,
+    t: &mut super::Tick<'_, '_>,
+    target: EntityId,
+) -> bool {
+    use soulshale_gamedata::predicate::EntityTags;
     let weapon = t
         .mob_ref()
         .equipment
@@ -1209,20 +1234,21 @@ pub fn base_mob_attack(t: &mut super::Tick<'_, '_>, target: EntityId) -> bool {
         .clone();
     // `weapon.getDamageSource(this)`: the weapon's `damage_type`, else `mob_attack`.
     let kind = crate::item::damage_type(&weapon)
+        .as_deref()
         .and_then(|n| t.env.types.kind(n))
         .unwrap_or(t.env.types.mob_attack);
     let source = entity_source(t.ents, kind, t.id, t.id);
-    let combat = super::attack::combat_data();
-    let tags: &dyn EntityTags = &*combat;
+    let combat = super::attack::combat_data(data);
+    let tags: &dyn EntityTags = combat;
     // `EnchantmentHelper.modifyDamage` of the weapon.
-    let damage = attack_damage(t.mob_ref());
+    let damage = attack_damage(data, t.mob_ref());
     let damage = if weapon.is_empty() {
         damage
     } else {
-        let ecx = super::attack::damage_context(t.ents, t.env.types, tags, target, &source);
+        let ecx = super::attack::damage_context(data, t.ents, t.env.types, tags, target, &source);
         combat
             .enchants
-            .modify_damage(&weapon, &ecx, t.env.random, damage)
+            .modify_damage(data, &weapon, &ecx, t.env.random, damage)
     };
     let hurt_ok = hurt(t.level, t.ents, t.env, t.cx, target, source, damage);
     if hurt_ok {
@@ -1231,10 +1257,11 @@ pub fn base_mob_attack(t: &mut super::Tick<'_, '_>, target: EntityId) -> bool {
         let kb = if weapon.is_empty() {
             base
         } else {
-            let ecx = super::attack::damage_context(t.ents, t.env.types, tags, target, &source);
+            let ecx =
+                super::attack::damage_context(data, t.ents, t.env.types, tags, target, &source);
             combat
                 .enchants
-                .modify_knockback(&weapon, &ecx, t.env.random, base)
+                .modify_knockback(data, &weapon, &ecx, t.env.random, base)
         } / 2.0;
         let living = t.ents.mob(target).is_some() || t.ents.player(target).is_some();
         if kb > 0.0 && living {
@@ -1345,37 +1372,41 @@ fn named_table_loot(
     table: &str,
     seed: i64,
 ) -> Option<Vec<crate::item::ItemStack>> {
-    let data = crate::player::play::game_data()?;
+    let data = level.game_data()?;
     if !data.loot.contains(table) {
         return None;
     }
-    let this = super::attack::facts(ents, target)?;
-    let attacker = source.cause.and_then(|c| super::attack::facts(ents, c));
-    let direct = source.direct.and_then(|c| super::attack::facts(ents, c));
+    let this = super::attack::facts(env.data, ents, target)?;
+    let attacker = source
+        .cause
+        .and_then(|c| super::attack::facts(env.data, ents, c));
+    let direct = source
+        .direct
+        .and_then(|c| super::attack::facts(env.data, ents, c));
     let m = ents.mob(target)?;
     let last_player = m
         .last_hurt_by_player
         .filter(|_| m.last_hurt_by_player_time > 0)
-        .and_then(|p| super::attack::facts(ents, p));
-    let weapon = source
+        .and_then(|p| super::attack::facts(env.data, ents, p));
+    // `ATTACKING_ENTITY`'s equipment: a mob killer's Looting counts like a player's.
+    let killer_equipment = source
         .cause
-        .and_then(|c| ents.player(c))
-        .map(|p| p.inventory.selected_item().clone())
+        .map(|c| super::attack::equipment(ents, c))
         .unwrap_or_default();
-    let ench_level = |name: &str| data.enchantment_level(&weapon, name);
+    let ench_level = |name: &str| data.equipment_enchantment_level(&killer_equipment, name);
     let entity = crate::loot::EntityLootContext {
         this,
         attacker,
         direct_attacker: direct,
         last_damage_player: last_player,
-        source: Some(crate::predicate::SourceFacts {
+        source: Some(soulshale_gamedata::predicate::SourceFacts {
             kind: source.kind,
             is_direct: source.cause.is_some() && source.cause == source.direct,
             direct,
             cause: attacker,
         }),
         types: env.types,
-        tags: &*data,
+        tags: data,
         attacker_enchantment_level: &ench_level,
         ids: crate::loot::LootEntities {
             attacker: source.cause,
@@ -1412,7 +1443,8 @@ fn named_table_loot(
             .roll_table(level, table, &ctx, env.random, &mut out);
     } else {
         let mut random = soulshale_base::random::LegacyRandom::new(seed);
-        data.loot.table_drops(table, &ctx, &mut random, &mut out);
+        data.loot
+            .table_drops(env.data, table, &ctx, &mut random, &mut out);
     }
     Some(out)
 }

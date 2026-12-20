@@ -3,13 +3,16 @@
 //! Sections are `Arc`s: a worker snapshots a section by cloning the `Arc`, a write copies only if
 //! a snapshot still holds the old version. Block entities, ticks and entities live in the world.
 
+use soulshale_base::jcast;
 use std::sync::Arc;
 
+use crate::container::PalettedContainer;
 use crate::dense::{DenseBlocks, SectionBlocks};
 use crate::facts::{self, BiomeId, BlockStateId};
 use crate::heightmap::{Heightmap, HeightmapKind, Heightmaps};
 use crate::light::ChunkLight;
 use crate::section::Section;
+use crate::sky_sources::SkySources;
 
 /// Highest number of sections a dimension can have (4064 blocks).
 pub const MAX_SECTIONS: usize = 254;
@@ -25,11 +28,13 @@ pub struct Chunk {
     /// The blocks while the chunk is generated ([`Self::set_dense`] to [`Self::pack_blocks`]);
     /// the sections' block containers are air meanwhile and must not be read.
     dense: Option<DenseBlocks>,
+    /// The light engine's lowest sky light sources per column, while it keeps them.
+    sky_sources: SkySources,
 }
 
 impl PartialEq for Chunk {
     fn eq(&self, other: &Self) -> bool {
-        // `hot` is a cache of the sections.
+        // `hot` and `sky_sources` are caches of the blocks.
         self.min_section == other.min_section
             && self.sections == other.sections
             && self.light == other.light
@@ -102,7 +107,11 @@ impl Chunk {
             + self.light.heap_bytes()
             + size_of::<Heightmaps>()
             + self.heightmaps.heap_bytes()
-            + self.dense.as_ref().map_or(0, |d| d.heap_bytes())
+            + self
+                .dense
+                .as_ref()
+                .map_or(0, super::dense::DenseBlocks::heap_bytes)
+            + self.sky_sources.heap_bytes()
     }
 
     /// An empty chunk (air, one biome) from `min_y` with `height` blocks; both multiples of 16.
@@ -124,6 +133,7 @@ impl Chunk {
             light: ChunkLight::new(count),
             heightmaps: Heightmaps::new(height, &HeightmapKind::LIVE),
             dense: None,
+            sky_sources: SkySources::default(),
         }
     }
 
@@ -175,7 +185,7 @@ impl Chunk {
             sections.len() + 2,
             "light needs sections + 2 layers"
         );
-        let height = (sections.len() * 16) as u32;
+        let height = 16 * u32::try_from(sections.len()).unwrap_or(u32::MAX);
         let hot = match dense {
             // Nothing known about the blocks: may tick, not all conductors.
             Some(_) => HotSections {
@@ -192,6 +202,7 @@ impl Chunk {
             light,
             heightmaps: Heightmaps::new(height, &HeightmapKind::LIVE),
             dense,
+            sky_sources: SkySources::default(),
         };
         let mut prime = [false; 6];
         for kind in HeightmapKind::LIVE {
@@ -219,6 +230,10 @@ impl Chunk {
 
     /// Height in blocks.
     #[inline]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "at most `MAX_SECTIONS` sections, checked on creation"
+    )]
     pub fn height(&self) -> u32 {
         (self.sections.len() * 16) as u32
     }
@@ -259,6 +274,17 @@ impl Chunk {
         self.dense.is_some()
     }
 
+    /// The lowest sky light sources per column the light engine keeps with the chunk.
+    #[inline]
+    pub fn sky_sources(&self) -> &SkySources {
+        &self.sky_sources
+    }
+
+    /// Gives back the memory of [`Self::sky_sources`].
+    pub fn forget_sky_sources(&mut self) {
+        self.sky_sources.forget();
+    }
+
     /// The dense blocks, if the chunk is dense.
     #[inline]
     pub fn dense_blocks(&self) -> Option<&DenseBlocks> {
@@ -273,8 +299,14 @@ impl Chunk {
             return false;
         };
         for (index, section) in self.sections.iter_mut().enumerate() {
-            let blocks = dense.pack_section(index);
-            *section = Arc::new(Section::from_containers(blocks, section.biomes().clone()));
+            // The biomes move over unless a snapshot shares the section.
+            match Arc::get_mut(section) {
+                Some(own) => {
+                    let biomes = std::mem::replace(own.biomes_mut(), PalettedContainer::new(0));
+                    *own = dense.pack_section(index, biomes);
+                }
+                None => *section = Arc::new(dense.pack_section(index, section.biomes().clone())),
+            }
         }
         self.hot = HotSections::of(&self.sections);
         true
@@ -296,6 +328,14 @@ impl Chunk {
         true
     }
 
+    /// Takes the sky light sources `other`, a copy of this chunk with the same blocks, keeps
+    /// ([`Self::sky_sources`]) if this chunk keeps none.
+    pub fn adopt_sky_sources(&mut self, other: &mut Chunk) {
+        if self.sky_sources.get().is_none() {
+            self.sky_sources = std::mem::take(&mut other.sky_sources);
+        }
+    }
+
     /// Copies the arrays of the chunk that nothing else shares into new allocations; the
     /// contents stay the same. For memory: arrays kept long on allocator pages whose other
     /// blocks were freed keep those pages resident, the copies share pages.
@@ -312,6 +352,7 @@ impl Chunk {
             })
             .collect();
         self.light.compact();
+        self.sky_sources.forget();
         self.heightmaps = self.heightmaps.clone();
         if let Some(dense) = &mut self.dense {
             dense.compact();
@@ -320,6 +361,7 @@ impl Chunk {
 
     /// The section list, for swapping whole sections (cold chunks).
     pub(crate) fn sections_mut(&mut self) -> &mut [Arc<Section>] {
+        self.sky_sources.forget();
         &mut self.sections
     }
 
@@ -330,7 +372,17 @@ impl Chunk {
     pub fn section_mut(&mut self, index: usize) -> &mut Section {
         assert!(self.dense.is_none(), "sections of a dense chunk");
         self.hot.forget(index);
+        self.sky_sources.forget();
         Arc::make_mut(&mut self.sections[index])
+    }
+
+    /// The biomes of section `index`, also while the chunk is dense (biomes do not affect
+    /// the section's summary).
+    pub fn biomes_mut(
+        &mut self,
+        index: usize,
+    ) -> &mut crate::container::PalettedContainer<crate::BlockBiomes> {
+        Arc::make_mut(&mut self.sections[index]).biomes_mut()
     }
 
     /// The first section at or above `from` that ticks randomly (`isRandomlyTicking`), found
@@ -412,7 +464,7 @@ impl Chunk {
     #[inline]
     pub fn prefetch_block(&self, x: u32, y: i32, z: u32) {
         if let Some(index) = self.section_index(y) {
-            self.sections[index].prefetch_block(x, (y & 15) as u32, z);
+            self.sections[index].prefetch_block(x, (y & 15).cast_unsigned(), z);
         }
     }
 
@@ -470,10 +522,10 @@ impl Chunk {
     pub fn block(&self, x: u32, y: i32, z: u32) -> Option<BlockStateId> {
         let index = self.section_index(y)?;
         if let Some(dense) = &self.dense {
-            let row = (y - self.min_y()) as usize;
-            return Some(dense.get(dense.index(x as i32, row, z as i32)));
+            let row = jcast::index(y - self.min_y());
+            return Some(dense.get(dense.index(x.cast_signed(), row, z.cast_signed())));
         }
-        Some(self.sections[index].block(x, (y & 15) as u32, z))
+        Some(self.sections[index].block(x, (y & 15).cast_unsigned(), z))
     }
 
     /// Sets a block state at local x/z and world y like `LevelChunk.setBlockState`: summary and
@@ -486,17 +538,18 @@ impl Chunk {
         state: BlockStateId,
     ) -> Option<BlockStateId> {
         let index = self.section_index(y)?;
-        let local_y = (y & 15) as u32;
+        let local_y = (y & 15).cast_unsigned();
         let state_flags = facts::block_flags(state);
         if let Some(dense) = &mut self.dense {
-            let row = (y - self.min_section * 16) as usize;
-            let at = dense.index(x as i32, row, z as i32);
+            let row = jcast::index(y - self.min_section * 16);
+            let at = dense.index(x.cast_signed(), row, z.cast_signed());
             if (dense.non_air(index) == 0 && state_flags & facts::AIR != 0)
                 || dense.get(at) == state
             {
                 return None;
             }
             let old = dense.set(index, at, state);
+            self.sky_sources.changed((x + z * 16) as usize, row);
             for kind in HeightmapKind::LIVE {
                 self.update_heightmap(kind, x, y, z, state_flags);
             }
@@ -511,6 +564,8 @@ impl Chunk {
         let section = Arc::make_mut(&mut self.sections[index]);
         let old = section.set_block(x, local_y, z, state);
         self.hot.refresh(index, section);
+        self.sky_sources
+            .changed((x + z * 16) as usize, jcast::index(y - self.min_y()));
         for kind in HeightmapKind::LIVE {
             self.update_heightmap(kind, x, y, z, state_flags);
         }
@@ -523,7 +578,7 @@ impl Chunk {
         let Some(map) = self.heightmaps.get(kind) else {
             return;
         };
-        let first_available = map.get(x, z) as i32 + min_y;
+        let first_available = map.get(x, z).cast_signed() + min_y;
         if y <= first_available - 2 {
             return;
         }
@@ -539,27 +594,27 @@ impl Chunk {
             return;
         };
         if let Some(map) = self.heightmaps.get_mut(kind) {
-            map.set(x, z, (new_height - min_y) as u32);
+            map.set(x, z, (new_height - min_y).cast_unsigned());
         }
     }
 
     /// Highest Y at or below `from` in column x/z whose block matches `kind`; skips empty sections.
     fn highest_matching(&self, kind: HeightmapKind, x: u32, z: u32, from: i32) -> Option<i32> {
-        let top = self.section_index(from.min(self.min_y() + self.height() as i32 - 1))?;
+        let top = self.section_index(from.min(self.min_y() + self.height().cast_signed() - 1))?;
         for index in (0..=top).rev() {
             let section = self.section_blocks(index);
             if section.is_empty() {
                 continue;
             }
-            let base = (self.min_section + index as i32) * 16;
+            let base = (self.min_section + jcast::len(index)) * 16;
             let start = if index == top {
-                (from - base) as u32
+                (from - base).cast_unsigned()
             } else {
                 15
             };
             for local_y in (0..=start).rev() {
                 if kind.matches(facts::block_flags(section.block(x, local_y, z))) {
-                    return Some(base + local_y as i32);
+                    return Some(base + local_y.cast_signed());
                 }
             }
         }
@@ -605,6 +660,16 @@ impl Chunk {
         }
         if !changed {
             return false;
+        }
+        if self.sky_sources.get().is_some() {
+            for (word, mut bits) in (0usize..).zip(writes) {
+                while bits != 0 {
+                    let entry = (word << 6) | bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    self.sky_sources
+                        .changed(entry & 255, index * 16 + (entry >> 8));
+                }
+            }
         }
         if let Some(dense) = &mut self.dense {
             let (states, count) = dense.section_mut(index);
@@ -669,7 +734,12 @@ impl Chunk {
                         for (i, kind) in kinds.iter().enumerate() {
                             if !found[i] && kind.matches(flags) {
                                 found[i] = true;
-                                heights[i][column] = (index * 16) as u32 + local_y + 1;
+                                #[allow(
+                                    clippy::cast_possible_truncation,
+                                    reason = "a section index below `MAX_SECTIONS`"
+                                )]
+                                let base = (index * 16) as u32;
+                                heights[i][column] = base + local_y + 1;
                                 remaining -= 1;
                             }
                         }
@@ -698,7 +768,13 @@ mod tests {
     use crate::test_support::{self, AIR, FLOWER, LEAVES, STONE, WATER};
 
     fn height(chunk: &Chunk, kind: HeightmapKind, x: u32, z: u32) -> i32 {
-        chunk.heightmaps().get(kind).unwrap().get(x, z) as i32 + chunk.min_y()
+        chunk
+            .heightmaps()
+            .get(kind)
+            .unwrap()
+            .get(x, z)
+            .cast_signed()
+            + chunk.min_y()
     }
 
     #[test]

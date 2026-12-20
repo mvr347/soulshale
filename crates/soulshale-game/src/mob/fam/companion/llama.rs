@@ -6,14 +6,14 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{ExperienceOrbActions, Game};
+
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::entity::ids;
 use soulshale_world::entity::{EntityId, Rotation};
 
 use super::{G, Goal as FamGoal, SpawnContext, TemptItems, common, fam, st, st_mut};
-use crate::entities::Entities;
-use crate::level::Level;
 use crate::mob::animal::Interaction;
 use crate::mob::common::{CommonGoal, TargetFilter};
 use crate::mob::fam::{GroupData, Interact, SpawnReason};
@@ -22,24 +22,10 @@ use crate::mob::kinds::Kind;
 use crate::mob::missile::{MissileData, MissileKind, MissileTick};
 use crate::mob::physics::{self, Blocks};
 use crate::mob::{MobData, Tick, nav};
+use crate::state::Entities;
+use crate::state::Level;
 
-/// The llama goals.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// `LlamaFollowCaravanGoal`.
-    FollowCaravan { speed: f64, dist_check: i32 },
-    /// `LlamaAttackWolfGoal`: untamed wolves within a quarter of the follow range.
-    AttackWolf {
-        state: TargetState,
-        found: Option<EntityId>,
-    },
-    /// `TraderLlamaDefendWanderingTraderGoal`.
-    DefendTrader {
-        state: TargetState,
-        timestamp: i32,
-        found: Option<EntityId>,
-    },
-}
+pub use crate::state::mob::fam::companion::llama::Goal;
 
 pub fn flags(g: &Goal) -> u8 {
     match g {
@@ -63,7 +49,7 @@ fn zombie_not_piglin(t: &Tick<'_, '_>, id: EntityId) -> bool {
     t.ents.mob(id).is_some_and(|m| {
         matches!(
             m.kind,
-            Kind::Zombie | Kind::Husk | Kind::Drowned | Kind::ZombieVillager
+            Kind::Zombie | Kind::Husk | Kind::Frostbite | Kind::Drowned | Kind::ZombieVillager
         )
     })
 }
@@ -101,7 +87,10 @@ pub fn register_goals(m: &mut MobData) {
     g.add(4, G::breed(1.0));
     g.add(
         5,
-        G::tempt(1.25, TemptItems::Tag("minecraft:llama_tempt_items")),
+        G::tempt(
+            1.25,
+            TemptItems::Tag(soulshale_data::tags::item::LLAMA_TEMPT_ITEMS),
+        ),
     );
     g.add(
         6,
@@ -185,7 +174,7 @@ pub fn spit(t: &mut Tick<'_, '_>, target: EntityId, _power: f32) {
     let zd = o.pos.z - p.z;
     let yo = (xd * xd + zd * zd).sqrt() * f64::from(0.2_f32);
     let dir = Vec3::new(xd, yd + yo, zd);
-    let mut own = crate::mob::missile::new_projectile_random();
+    let mut own = crate::mob::missile::new_projectile_random(&t.level.seeds);
     let (velocity, rot) = crate::mob::projectile::shoot(&mut own, dir, 1.5, 10.0);
     let data = MissileData::new(MissileKind::LlamaSpit);
     crate::mob::missile::spawn_shot(t, start, velocity, rot, data);
@@ -267,7 +256,8 @@ pub fn spit_tick(t: &mut MissileTick<'_, '_>) {
         aabb.min_x, aabb.min_y, aabb.min_z, aabb.max_x, aabb.max_y, aabb.max_z,
     );
     let touches = touches_block(t.level, &new_box);
-    let in_water = crate::mob::is_water(t.level.block(BlockPos::containing(pos.x, pos.y, pos.z)));
+    // `isInWater()`: water reaches into the box (`baseTick` of this tick, before the move).
+    let in_water = Game::touching_water(t.level, &aabb);
     if touches || in_water {
         if let Some(m) = t.ents.missile_mut(t.id) {
             m.removed = true;

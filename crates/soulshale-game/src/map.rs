@@ -11,14 +11,19 @@
 //! wear map-invisibility equipment), refreshed by each player's own inventory tick: the
 //! players may live on other world threads.
 
-use std::collections::HashMap;
+#[cfg(feature = "embedding")]
+use soulshale_base::session;
+#[cfg(not(feature = "embedding"))]
+use soulshale_base::session::fixed as session;
+
+use soulshale_base::jcast;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use soulshale_base::BlockPos;
 use soulshale_chunk::HeightmapKind;
 use soulshale_data::block::BlockState;
 use soulshale_nbt::{Compound, Tag};
-use soulshale_protocol::codec::{Reader, write_varint};
+use soulshale_protocol::codec::Reader;
 use soulshale_protocol::components::ids as components;
 
 mod data;
@@ -26,10 +31,12 @@ mod data;
 use soulshale_protocol::text::Component;
 
 use crate::item::ItemStack;
-use crate::level::{BlockEntity, Level};
+use crate::state::level::{Level, block_entity::BlockEntity};
+pub use soulshale_item::components::{
+    MAX_SCALE, PostProcessing, add_target_decoration, decorations_nbt, map_id, set_map_id,
+    set_post_processing, take_exploration_map,
+};
 
-/// `MapItemSavedData.MAX_SCALE`.
-pub const MAX_SCALE: i8 = 4;
 /// `TRACKED_DECORATION_LIMIT`.
 const TRACKED_DECORATION_LIMIT: i32 = 256;
 
@@ -116,14 +123,8 @@ const DYE_COLORS: [&str; 16] = [
     "black",
 ];
 
-/// A banner marker (`MapBanner`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Banner {
-    pub pos: BlockPos,
-    /// `DyeColor` id.
-    pub color: u8,
-    pub name: Option<Component>,
-}
+pub use crate::state::map::{Banner, Carrier, Decoration, Frame, Loader, MapData, Maps};
+use crate::state::map::{Holder, Inner};
 
 impl Banner {
     /// `getId()`.
@@ -198,14 +199,6 @@ impl Banner {
     }
 }
 
-/// An item frame marker (`MapFrame`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Frame {
-    pub pos: BlockPos,
-    pub rotation: i32,
-    pub entity_id: i32,
-}
-
 impl Frame {
     fn load(c: &Compound) -> Option<Frame> {
         let pos = match c.get("pos") {
@@ -233,48 +226,6 @@ impl Frame {
         c.insert("entity_id", Tag::Int(self.entity_id));
         Tag::Compound(c)
     }
-}
-
-/// A decoration on a map (`MapDecoration`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Decoration {
-    /// `minecraft:map_decoration_type` id.
-    pub kind: u16,
-    pub x: i8,
-    pub y: i8,
-    /// 0–15.
-    pub rot: i8,
-    pub name: Option<Component>,
-}
-
-/// What a map knows of a player carrying it (`HoldingPlayer` and the player fields
-/// `tickCarriedBy` reads).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Carrier {
-    pub uuid: u128,
-    /// `getPlainTextName`.
-    pub name: String,
-    pub dimension: String,
-    pub x: f64,
-    pub z: f64,
-    pub y_rot: f32,
-    /// `getInventory().contains(mapMatcher)`, and not removed from the world.
-    pub has_map: bool,
-    /// `hasMapInvisibilityItemEquipped`.
-    pub invisible: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Holder {
-    carrier: Carrier,
-    dirty_data: bool,
-    min_x: i32,
-    min_y: i32,
-    max_x: i32,
-    max_y: i32,
-    dirty_decorations: bool,
-    tick: i32,
-    step: i32,
 }
 
 impl Holder {
@@ -308,60 +259,8 @@ impl Holder {
     }
 }
 
-/// One map (`MapItemSavedData`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct MapData {
-    /// `dimension`.
-    pub dimension: String,
-    /// `xCenter`.
-    pub x_center: i32,
-    /// `zCenter`.
-    pub z_center: i32,
-    /// `scale` (0–4).
-    pub scale: i8,
-    /// `trackingPosition`.
-    pub tracking_position: bool,
-    /// `unlimitedTracking`.
-    pub unlimited_tracking: bool,
-    /// `locked`.
-    pub locked: bool,
-    /// `colors` (128 × 128).
-    pub colors: Vec<i8>,
-    /// `bannerMarkers`.
-    pub banners: Vec<Banner>,
-    /// `frameMarkers`.
-    pub frames: Vec<Frame>,
-    /// `decorations`, in insertion order.
-    decorations: Vec<(String, Decoration)>,
-    tracked_count: i32,
-    /// `carriedBy`.
-    holders: Vec<Holder>,
-    /// `setDirty`: the map is saved with the next save.
-    pub dirty: bool,
-    /// A plugin draws the map (Bukkit's renderers): no colour patches go out. Not saved.
-    pub plugin_drawn: bool,
-}
-
 fn frame_key(entity_id: i32) -> String {
     format!("frame-{entity_id}")
-}
-
-/// Loads the stored `data` compound of a saved data id.
-pub type Loader = Box<dyn Fn(&str) -> Option<Compound> + Send + Sync>;
-
-#[derive(Default)]
-struct Inner {
-    /// Loaded maps (`None`: no data for that id).
-    maps: HashMap<i32, Option<Arc<Mutex<MapData>>>>,
-    /// `MapIndex.lastMapId` once read.
-    last_id: Option<i32>,
-    index_dirty: bool,
-}
-
-/// The maps of the server.
-pub struct Maps {
-    loader: Loader,
-    inner: Mutex<Inner>,
 }
 
 impl std::fmt::Debug for Maps {
@@ -458,38 +357,6 @@ impl Maps {
     }
 }
 
-/// `MapPostProcessing`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PostProcessing {
-    /// `LOCK`.
-    Lock,
-    /// `SCALE`.
-    Scale,
-}
-
-/// The `map_id` of a stack.
-pub fn map_id(stack: &ItemStack) -> Option<i32> {
-    stack
-        .component(components::MAP_ID)
-        .and_then(|v| Reader::new(v).varint().ok())
-}
-
-/// Sets the `map_id` of a stack.
-pub fn set_map_id(stack: &mut ItemStack, id: i32) {
-    let mut out = Vec::with_capacity(5);
-    write_varint(&mut out, id);
-    stack.set_component(components::MAP_ID, out.into_boxed_slice());
-}
-
-/// Sets `map_post_processing`.
-pub fn set_post_processing(stack: &mut ItemStack, value: PostProcessing) {
-    let id = match value {
-        PostProcessing::Lock => 0,
-        PostProcessing::Scale => 1,
-    };
-    stack.set_component(components::MAP_POST_PROCESSING, Box::new([id]));
-}
-
 /// Whether the item is a `MapItem`: `filled_map` and the explorer map items
 /// (`buried_treasure_map`, `woodland_mansion_map`, ...), not the empty `map`.
 pub fn is_map_item(item: u16) -> bool {
@@ -558,72 +425,16 @@ pub fn static_decorations(stack: &ItemStack) -> Vec<(String, u16, f64, f64, f32)
             let Some(Tag::String(kind)) = e.get("type") else {
                 return None;
             };
-            let kind = if kind.contains(':') {
-                kind.clone()
-            } else {
-                format!("minecraft:{kind}")
-            };
-            let kind = soulshale_data::registry::MAP_DECORATION_TYPE.id(&kind)?;
+            let kind = soulshale_data::registry::MAP_DECORATION_TYPE.id(kind)?;
             Some((
                 key.to_string(),
                 kind,
                 number(e.get("x")),
                 number(e.get("z")),
-                number(e.get("rotation")) as f32,
+                jcast::d2f(number(e.get("rotation"))),
             ))
         })
         .collect()
-}
-
-/// The stack's `map_decorations` as a compound (empty without).
-fn decorations_nbt(stack: &ItemStack) -> Compound {
-    use soulshale_protocol::codec::DecodeLimited;
-    stack
-        .component(components::MAP_DECORATIONS)
-        .and_then(|v| {
-            soulshale_protocol::types::Nbt::decode_limited(&mut Reader::new(v), 1 << 21).ok()
-        })
-        .and_then(|n| match n.0 {
-            Some(Tag::Compound(c)) => Some(c),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
-/// Copies the `map_id` of `from` onto `stack` and adds `from`'s decorations to the stack's
-/// (`ExplorationMapFunction.run` on a stack that is not empty: its item stays).
-pub fn take_exploration_map(stack: &mut ItemStack, from: &ItemStack) {
-    use soulshale_protocol::codec::Encode;
-    if let Some(id) = from.component(components::MAP_ID) {
-        stack.set_component(components::MAP_ID, id.into());
-    }
-    let added = decorations_nbt(from);
-    if added.is_empty() {
-        return;
-    }
-    let mut c = decorations_nbt(stack);
-    for (k, v) in added.iter() {
-        c.insert(k, v.clone());
-    }
-    let mut out = Vec::new();
-    soulshale_protocol::types::Nbt(Some(Tag::Compound(c))).encode(&mut out);
-    stack.set_component(components::MAP_DECORATIONS, out.into_boxed_slice());
-}
-
-/// `MapItemSavedData.addTargetDecoration`: a decoration at `pos` in the stack's
-/// `map_decorations`.
-pub fn add_target_decoration(stack: &mut ItemStack, pos: BlockPos, key: &str, kind: &str) {
-    use soulshale_protocol::codec::Encode;
-    let mut c = decorations_nbt(stack);
-    let mut entry = Compound::new();
-    entry.insert("type", Tag::String(kind.to_owned()));
-    entry.insert("x", Tag::Double(f64::from(pos.x)));
-    entry.insert("z", Tag::Double(f64::from(pos.z)));
-    entry.insert("rotation", Tag::Float(180.0));
-    c.insert(key, Tag::Compound(entry));
-    let mut out = Vec::new();
-    soulshale_protocol::types::Nbt(Some(Tag::Compound(c))).encode(&mut out);
-    stack.set_component(components::MAP_DECORATIONS, out.into_boxed_slice());
 }
 
 /// Scale and lock state of a map (what the cartography table reads).
@@ -677,7 +488,7 @@ pub fn on_crafted(level: &mut Level, stack: &mut ItemStack) {
 /// `MapItem.useOn` on a banner: toggles its marker. `None` when the block is no banner (the
 /// default use goes on), else whether it succeeded.
 pub fn use_on_banner(level: &Level, stack: &ItemStack, pos: BlockPos) -> Option<bool> {
-    if !crate::block::decor::is_banner(level.block(pos).block()) {
+    if !crate::block_types::is_banner(level.block(pos).block()) {
         return None;
     }
     let Some(id) = map_id(stack) else {
@@ -701,10 +512,10 @@ fn map_color(state: BlockState) -> u8 {
 fn fluid_corrected(state: BlockState) -> BlockState {
     let fluid = state.fluid_state();
     if !fluid.is_empty()
-        && !soulshale_worldgen::behaviour::is_face_sturdy(
+        && !soulshale_block::is_face_sturdy(
             state,
             soulshale_base::Direction::Up,
-            soulshale_worldgen::behaviour::SupportType::Full,
+            soulshale_block::SupportType::Full,
         )
     {
         fluid.block_state()
@@ -884,10 +695,10 @@ pub fn render_biome_preview(
                 sample_y,
                 (start_z + row) * scale,
             );
-            is_watery[(row * 128 + column) as usize] = watery(pos);
+            is_watery[jcast::index(row * 128 + column)] = watery(pos);
         }
     }
-    let at = |x: i32, z: i32| is_watery[(z * 128 + x) as usize];
+    let at = |x: i32, z: i32| is_watery[jcast::index(z * 128 + x)];
     for mx in 1..127 {
         for mz in 1..127 {
             let mut water = 0;
@@ -904,7 +715,7 @@ pub fn render_biome_preview(
                 new = color::COLOR_ORANGE;
                 if water > 7 && mz % 2 == 0 {
                     let wave =
-                        (mx + (soulshale_base::math::sin(f64::from(mz)) * 7.0) as i32) / 8 % 5;
+                        (mx + jcast::f2i(soulshale_base::math::sin(f64::from(mz)) * 7.0)) / 8 % 5;
                     match wave {
                         0 | 4 => brightness = Brightness::Low,
                         1 | 3 => brightness = Brightness::Normal,
@@ -933,23 +744,16 @@ pub fn render_biome_preview(
     }
 }
 
-/// What exploration maps need of the server: the structure search and the biome tags.
+/// What exploration maps need of the server: the structures of a destination and the biome
+/// tags.
 pub trait Explorer: Send + Sync {
-    /// `ChunkGenerator.findNearestMapStructure(level, structures, origin, radius, skipKnown)`
-    /// (`destination`: structure ids and `#tag`s); with
-    /// `known` (`skipKnownStructures`) it first claims the start the origin is in
-    /// (`claimStructureAt`) and finds and references only unreferenced starts.
-    #[allow(clippy::too_many_arguments, reason = "Vanilla's method parameters")]
-    fn nearest_structure(
+    /// The structures of a destination (structure ids and `#tag`s), as
+    /// `findNearestMapStructure` searches them.
+    fn structures(
         &self,
         terrain: &soulshale_worldgen::generator::TerrainGenerator,
         destination: &[String],
-        origin: BlockPos,
-        radius: i32,
-        min_y: i32,
-        height: i32,
-        known: Option<&crate::level::structure_refs::StructureReferences>,
-    ) -> Option<BlockPos>;
+    ) -> Vec<soulshale_worldgen::structure::StructureId>;
     /// A test whether the biome at a position is in `#water_on_map_outlines`.
     fn water_on_map_outlines<'a>(
         &'a self,
@@ -957,7 +761,7 @@ pub trait Explorer: Send + Sync {
     ) -> Box<dyn FnMut(BlockPos) -> bool + 'a>;
 }
 
-static EXPLORER: std::sync::OnceLock<Box<dyn Explorer>> = std::sync::OnceLock::new();
+static EXPLORER: session::Table<Box<dyn Explorer>> = session::Table::new();
 
 /// Installs the structure search of exploration maps; later calls are ignored.
 pub fn install_explorer(explorer: Box<dyn Explorer>) {
@@ -967,18 +771,21 @@ pub fn install_explorer(explorer: Box<dyn Explorer>) {
 /// `ExplorationMapFunction.run` with level access: a map around the nearest structure of the
 /// destination tag with its biome preview and target decoration, if one is found. `skip_known`
 /// is the request's `skip_existing_chunks` after the server's switches
-/// ([`crate::level::StructureSearchSettings::skip_known`]).
+/// ([`crate::level::StructureSearchSettings::skip_known`]); `hooks` are the world's for the
+/// search's plugin event ([`crate::locate::search_with_event`]), whose handlers read
+/// nothing of the world.
 #[allow(clippy::too_many_arguments, reason = "Vanilla's method parameters")]
 pub fn exploration_map(
-    generation: &crate::level::Generation,
+    generation: &crate::state::level::generation::Generation,
     maps: &Maps,
     min_y: i32,
     height: i32,
     sea_level: i32,
-    request: &crate::loot::ExplorationMap,
+    request: &soulshale_gamedata::loot::ExplorationMap,
     origin: soulshale_base::Vec3,
-    refs: &crate::level::structure_refs::StructureReferences,
+    refs: &crate::state::level::structure_refs::StructureReferences,
     skip_known: bool,
+    hooks: Option<std::sync::Arc<dyn crate::hooks::GameHooks + Send>>,
 ) -> Option<ItemStack> {
     let explorer = EXPLORER.get()?;
     if !generation.structures {
@@ -990,14 +797,27 @@ pub fn exploration_map(
         soulshale_base::math::floor(origin.z),
     );
     let terrain = generation.terrain();
-    let found = explorer.nearest_structure(
+    let wanted = explorer.structures(&terrain, &request.destination);
+    if wanted.is_empty() {
+        return None;
+    }
+    let level = soulshale_worldgen::structure::LevelHeight { min_y, height };
+    if skip_known {
+        crate::locate::claim_structure_at(&terrain, &wanted, at, level, refs);
+    }
+    let search = crate::locate::Search {
+        wanted,
+        origin: at,
+        radius: request.search_radius,
+        find_unexplored: skip_known,
+    };
+    let (found, _) = crate::locate::search_with_event(
+        hooks,
+        crate::hooks::HookWorld::NONE,
         &terrain,
-        &request.destination,
-        at,
-        request.search_radius,
-        min_y,
-        height,
-        skip_known.then_some(refs),
+        search,
+        level,
+        refs,
     )?;
     let mut map = create(
         maps,
@@ -1011,10 +831,16 @@ pub fn exploration_map(
     let id = map_id(&map)?;
     let mut watery = explorer.water_on_map_outlines(&terrain);
     maps.with(id, |data| {
-        render_biome_preview(data, sea_level, &mut *watery)
+        render_biome_preview(data, sea_level, &mut *watery);
     });
     add_target_decoration(&mut map, found, "+", &request.decoration);
     Some(map)
+}
+
+/// Retire the loaded packs after the server and its workers have stopped.
+#[cfg(feature = "embedding")]
+pub fn retire() {
+    EXPLORER.clear();
 }
 
 #[cfg(test)]

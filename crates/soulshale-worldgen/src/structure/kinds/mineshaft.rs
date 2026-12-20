@@ -11,12 +11,13 @@ use serde_json::Value;
 use soulshale_base::random::{DecorationRandom, LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, ChunkPos, Direction};
 use soulshale_chunk::HeightmapKind;
+use soulshale_data::block::property::{EAST, RAIL_SHAPE, WEST};
+use soulshale_data::block::values::RailShape;
 use soulshale_data::block::{BlockState, ids};
 use soulshale_nbt::{Compound, List, Tag};
 
-use super::legacy::{is_falling_block, place_spawner, with_props};
+use super::legacy::{is_falling_block, place_spawner};
 use crate::Error;
-use crate::behaviour::{self, SupportType};
 use crate::feature::field;
 use crate::feature::region::{WorldGenRegion, entity_tag};
 use crate::structure::piece::{PieceContext, data_2d, with_facing};
@@ -25,6 +26,7 @@ use crate::structure::{
     StructurePiecesBuilder, StructureType,
 };
 use crate::template::BoundingBox;
+use soulshale_block::SupportType;
 
 /// `MAX_DEPTH`: pieces deeper than this get no children.
 const MAX_DEPTH: i32 = 8;
@@ -726,7 +728,8 @@ impl MineshaftPiece {
     ) {
         if self.is_interior(level, x, y, z, chunk_bb) {
             let pos = self.world_pos(x, y, z);
-            if !behaviour::is_face_sturdy(level.block(pos), Direction::Up, SupportType::Full) {
+            if !soulshale_block::is_face_sturdy(level.block(pos), Direction::Up, SupportType::Full)
+            {
                 level.set_block(pos, planks, 2);
             }
         }
@@ -969,10 +972,12 @@ impl MineshaftPiece {
             self.place_double_lower_or_upper_support(level, bb, 0, -1, length - 2);
         }
         if has_rails {
-            let rail = with_props(ids::RAIL.default_state(), &[("shape", "north_south")]);
+            let rail = ids::RAIL
+                .default_state()
+                .set(RAIL_SHAPE, RailShape::NorthSouth);
             for z in 0..=length {
                 let floor = self.get_block(level, 1, -1, z, bb);
-                if !floor.is_air() && behaviour::is_solid_render(floor) {
+                if !floor.is_air() && soulshale_block::is_solid_render(floor) {
                     let probability = if self.is_interior(level, 1, 0, z, bb) {
                         0.7
                     } else {
@@ -1004,11 +1009,11 @@ impl MineshaftPiece {
             return false;
         }
         let shape = if random.next_boolean() {
-            "north_south"
+            RailShape::NorthSouth
         } else {
-            "east_west"
+            RailShape::EastWest
         };
-        let rail = with_props(ids::RAIL.default_state(), &[("shape", shape)]);
+        let rail = ids::RAIL.default_state().set(RAIL_SHAPE, shape);
         self.place_block(level, rail, x, y, z, bb);
         // The chest minecart with `setLootTable(ABANDONED_MINESHAFT, random.nextLong())`.
         let seed = random.next_long();
@@ -1072,7 +1077,7 @@ impl MineshaftPiece {
                 let empty_below =
                     self.is_replaceable_by_structures(below) && below.block() != ids::LAVA;
                 if !empty_below
-                    && behaviour::is_face_sturdy(below, Direction::Up, SupportType::Full)
+                    && soulshale_block::is_face_sturdy(below, Direction::Up, SupportType::Full)
                 {
                     fill_column_between(level, pillar, origin, world_y - distance + 1, world_y);
                     return;
@@ -1084,7 +1089,7 @@ impl MineshaftPiece {
                 let above = level.block(pos);
                 let empty_above = self.is_replaceable_by_structures(above);
                 if !empty_above
-                    && behaviour::can_support_center(level, pos, Direction::Down)
+                    && soulshale_block::can_support_center(level, pos, Direction::Down)
                     && !is_falling_block(above)
                 {
                     level.set_block(at(world_y + 1), self.mineshaft_type.fence(), 2);
@@ -1122,8 +1127,8 @@ impl MineshaftPiece {
         let air = ids::CAVE_AIR.default_state();
         let planks = self.mineshaft_type.planks();
         let fence = self.mineshaft_type.fence();
-        let west = with_props(fence, &[("west", "true")]);
-        let east = with_props(fence, &[("east", "true")]);
+        let west = fence.set(WEST, true);
+        let east = fence.set(EAST, true);
         self.generate_box(level, bb, x0, y0, z, x0, y1 - 1, z, west, air, false);
         self.generate_box(level, bb, x1, y0, z, x1, y1 - 1, z, east, air, false);
         if random.next_int_bounded(4) == 0 {
@@ -1190,7 +1195,7 @@ impl MineshaftPiece {
         for direction in Direction::ALL {
             let neighbour = pos.relative(direction);
             if bb.is_inside(neighbour)
-                && behaviour::is_face_sturdy(
+                && soulshale_block::is_face_sturdy(
                     level.block(neighbour),
                     direction.opposite(),
                     SupportType::Full,
@@ -1230,6 +1235,10 @@ impl StructurePiece for MineshaftPiece {
     }
 
     /// `addAdditionalSaveData`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Vanilla's (float)/(double)/(byte) casts of small counters and indices, bit for bit"
+    )]
     fn additional_save_data(&self) -> Option<Compound> {
         let mut tag = Compound::new();
         tag.insert("MST", Tag::Int(self.mineshaft_type.ordinal()));
@@ -1318,7 +1327,7 @@ impl StructurePiece for MineshaftPiece {
         while self.is_replaceable_by_structures(level.block(pos)) && pos.y > level.min_y() + 1 {
             pos = pos.relative(Direction::Down);
         }
-        if behaviour::is_face_sturdy(level.block(pos), Direction::Up, SupportType::Full) {
+        if soulshale_block::is_face_sturdy(level.block(pos), Direction::Up, SupportType::Full) {
             while pos.y < start.y {
                 pos = pos.relative(Direction::Up);
                 level.set_block(pos, state, 2);

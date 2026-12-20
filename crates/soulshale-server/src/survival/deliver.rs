@@ -13,8 +13,7 @@ use soulshale_base::{ChunkPos, Vec3};
 use soulshale_data::entity::ids;
 use soulshale_game::entities::Entities;
 use soulshale_game::player::PacketSink;
-use soulshale_game::survival::Effect;
-use soulshale_game::survival::rules::Rule;
+use soulshale_game::survival::{Effect, Rule};
 use soulshale_protocol::tap::BatchMark;
 use soulshale_world::entity::{EntityFlags, EntityId};
 use std::sync::Arc;
@@ -39,40 +38,104 @@ impl WorldSurvival {
                     sent_radius: 0,
                 },
                 pos,
-                sees: player.connection.chunks.vanish.sees,
             });
         }
         self.grid.retain(|_, list| !list.is_empty());
     }
 
-    /// Sends what the survival logic produced to its receivers. Each receiver lookup visits
-    /// the players near the source only: all players when there are few, else the chunks in
-    /// range.
-    pub(crate) fn deliver(&mut self, world: &mut soulshale_game::level::Level, global: &Global) {
+    /// What the effects since the last call do besides their packets, at the end of every
+    /// entity's tick of the entity phase (and before every delivery): tracking effects of
+    /// entities the tracker has not paired yet wait for it, game events join the queue, and
+    /// drops (items, experience orbs, mobs) enter the world. The packets of the settled
+    /// effects go out with the next [`Self::deliver`].
+    pub(crate) fn settle(
+        &mut self,
+        world: &mut soulshale_game::level::Level,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+    ) {
+        if !self.unsettled(world) {
+            return;
+        }
         if !world.tracking_effects.is_empty() {
             self.effects.append(&mut world.tracking_effects);
         }
-        if self.effects.is_empty() {
+        if self.settled >= self.effects.len() {
             return;
         }
         let (entities, _, _) = world.entity_parts();
-        let mut effects = std::mem::take(&mut self.effects);
+        let mut fresh = self.effects.split_off(self.settled);
+        // `ServerPlayer.die` → `tellNeutralMobsThatIDied` with `forgive_dead_players`, before
+        // the drops (`dropAllDeathLoot`): right after the tick that killed the player.
+        if global.world.level.rules().bool(Rule::FORGIVE_DEAD_PLAYERS) {
+            for effect in &fresh {
+                if let Effect::Died { victim, .. } = effect
+                    && entities.player(*victim).is_some()
+                {
+                    soulshale_game::mob::tell_neutral_mobs_player_died(entities, *victim);
+                }
+            }
+        }
         // `addEntity` pairs an entity at once: what it does before the tracker paired it
         // waits for that, so its viewers get it after the entity.
         let tracker = &*self.tracker;
         let later = &mut self.later;
-        effects.retain(|effect| {
+        fresh.retain(|effect| {
             let entity = match effect {
                 Effect::Tracking { entity, .. } | Effect::TrackingAt { entity, .. } => *entity,
                 _ => return true,
             };
-            let waits = !tracker.tracks(entity) && entities.store.get(entity).is_some();
+            // One paired at entry goes to the players it was paired with (`pair_now`).
+            let waits = !tracker.tracks(entity)
+                && entities.store.get(entity).is_some()
+                && !entities.paired_at_entry(entity);
             if waits {
                 later.push(effect.clone());
             }
             !waits
         });
-        collect_game_events(&effects, &mut self.game_events);
+        collect_game_events(&fresh, &mut self.game_events);
+        let mut random = world.lend_random();
+        let seeds = world.seeds.clone();
+        world.with_spawn_world(|entities, level, ids| {
+            spawn_drops(
+                &seeds,
+                &fresh,
+                entities,
+                level,
+                ids,
+                &mut random,
+                global,
+                frame,
+            );
+        });
+        world.restore_random(random);
+        self.effects.append(&mut fresh);
+        self.settled = self.effects.len();
+    }
+
+    /// Whether [`Self::settle`] has anything to do.
+    #[inline]
+    pub(crate) fn unsettled(&self, world: &soulshale_game::level::Level) -> bool {
+        !world.tracking_effects.is_empty() || self.settled < self.effects.len()
+    }
+
+    /// Sends what the survival logic produced to its receivers ([`Self::settle`] first).
+    /// Each receiver lookup visits the players near the source only: all players when there
+    /// are few, else the chunks in range.
+    pub(crate) fn deliver(
+        &mut self,
+        world: &mut soulshale_game::level::Level,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+    ) {
+        self.settle(world, global, frame);
+        if self.effects.is_empty() {
+            return;
+        }
+        let (entities, _, _) = world.entity_parts();
+        let effects = std::mem::take(&mut self.effects);
+        self.settled = 0;
         self.build_grid(entities);
         let mut out = std::mem::take(&mut self.outgoing);
         out.begin(entities);
@@ -81,16 +144,13 @@ impl WorldSurvival {
                 && self.receivers.len() >= PARALLEL_RECEIVERS
                 && effects.len().saturating_mul(self.receivers.len()) >= PARALLEL_PAIRS
         }) {
-            Some(compute) => self.deliver_parts(&effects, entities, global, &mut out, &compute),
+            Some(compute) => {
+                self.deliver_parts(&effects, entities, global, &mut out, &compute);
+            }
             None => self.deliver_serial(&effects, entities, global, &mut out),
         }
         out.flush(entities);
         self.outgoing = out;
-        let mut random = world.lend_random();
-        world.with_spawn_world(|entities, level, ids| {
-            spawn_drops(&effects, entities, level, ids, &mut random, global);
-        });
-        world.restore_random(random);
     }
 
     /// [`WorldSurvival::deliver`] to a crowd: the packets are framed once on the tick thread,
@@ -113,18 +173,18 @@ impl WorldSurvival {
         for effect in effects {
             let (reach, packet) = match effect {
                 Effect::Tracking { packet, .. } | Effect::TrackingAt { packet, .. } => {
-                    let Some((entity, pos, hidden, with_self)) = tracking(entities, effect) else {
+                    let Some((entity, pos, with_self)) = tracking(entities, effect) else {
                         continue;
                     };
                     let start = rows.len();
-                    self.tracking_rows(entities, entity, pos, hidden, &mut near);
+                    self.tracking_rows(entities, entity, pos, &mut near);
                     rows.extend_from_slice(&near);
                     if with_self
                         && entities
                             .store
                             .get(entity)
                             .is_some_and(|s| s.kind() == ids::PLAYER)
-                        && let Some(row) = entities.player_index(entity)
+                        && let Some(row) = entities.player_row(entity)
                     {
                         rows.push(row);
                     }
@@ -145,12 +205,11 @@ impl WorldSurvival {
                         pos: *pos,
                         range: *range,
                         except: *except,
-                        hidden: hidden_player(entities, *except),
                     };
                     (reach, packet)
                 }
                 Effect::To { player, packet } if entities.player(*player).is_some() => {
-                    match entities.player_index(*player) {
+                    match entities.player_row(*player) {
                         Some(row) => (Reach::Row(row), packet),
                         None => continue,
                     }
@@ -240,12 +299,7 @@ impl WorldSurvival {
                             add(row, frame);
                         }
                     }
-                    Reach::Nearby {
-                        pos,
-                        range,
-                        except,
-                        hidden,
-                    } => {
+                    Reach::Nearby { pos, range, except } => {
                         near_rows(grid, receivers.len(), pos, range, &mut near);
                         for &row in &near {
                             if !rows.contains(&(row as usize)) {
@@ -254,12 +308,11 @@ impl WorldSurvival {
                             let Some(&Receiver {
                                 view,
                                 pos: Some(at),
-                                sees,
                             }) = receivers.get(row as usize)
                             else {
                                 continue;
                             };
-                            if Some(view.entity) == except || hidden && !sees {
+                            if Some(view.entity) == except {
                                 continue;
                             }
                             let d = at - pos;
@@ -290,6 +343,7 @@ impl WorldSurvival {
         &mut self,
         world: &mut soulshale_game::level::Level,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
     ) {
         if !self.later.is_empty() {
             let mut later = std::mem::take(&mut self.later);
@@ -300,31 +354,31 @@ impl WorldSurvival {
                 }
                 _ => false,
             });
+            // They were settled when they started to wait.
+            self.settled += later.len();
             later.append(&mut self.effects);
             self.effects = later;
         }
-        self.deliver(world, global);
+        self.deliver(world, global, frame);
     }
 
     /// The rows of the players that get a tracking effect of `entity` at `pos` but `entity`
     /// itself (`sendToTrackingPlayers`): those that saw it at the last tracker update, or for
     /// an entity added since (`ChunkMap.addEntity` pairs it at once) the players within its
     /// tracking range whose view holds its chunk.
-    fn tracking_rows(
-        &self,
-        entities: &Entities,
-        entity: EntityId,
-        pos: Vec3,
-        hidden: bool,
-        out: &mut Vec<u32>,
-    ) {
+    fn tracking_rows(&self, entities: &Entities, entity: EntityId, pos: Vec3, out: &mut Vec<u32>) {
         out.clear();
-        if self.tracker.tracks(entity) {
-            let seen_by = self.tracker.seen_by(entity).iter();
+        let paired = if self.tracker.tracks(entity) {
+            Some(self.tracker.seen_by(entity))
+        } else {
+            entities.pair_now(entity)
+        };
+        if let Some(seen_by) = paired {
             out.extend(
                 seen_by
+                    .iter()
                     .filter(|&&viewer| viewer != entity)
-                    .filter_map(|&viewer| entities.player_index(viewer)),
+                    .filter_map(|&viewer| entities.player_row(viewer)),
             );
             return;
         }
@@ -345,7 +399,6 @@ impl WorldSurvival {
                 };
                 let d = at - pos;
                 r.view.entity != entity
-                    && (r.sees || !hidden)
                     && r.view.sees_chunk(chunk)
                     && d.x * d.x + d.z * d.z <= range * range
             })
@@ -364,10 +417,10 @@ impl WorldSurvival {
         for effect in effects {
             match effect {
                 Effect::Tracking { packet, .. } | Effect::TrackingAt { packet, .. } => {
-                    let Some((entity, pos, hidden, with_self)) = tracking(entities, effect) else {
+                    let Some((entity, pos, with_self)) = tracking(entities, effect) else {
                         continue;
                     };
-                    self.tracking_rows(entities, entity, pos, hidden, &mut receivers);
+                    self.tracking_rows(entities, entity, pos, &mut receivers);
                     out.packet(packet);
                     for &row in &receivers {
                         out.send_row(entities, row, packet);
@@ -390,17 +443,15 @@ impl WorldSurvival {
                         &mut receivers,
                     );
                     out.packet(packet);
-                    let hidden = hidden_player(entities, *except);
                     for &row in &receivers {
                         let Some(&Receiver {
                             view,
                             pos: Some(at),
-                            sees,
                         }) = self.receivers.get(row as usize)
                         else {
                             continue;
                         };
-                        if Some(view.entity) == *except || hidden && !sees {
+                        if Some(view.entity) == *except {
                             continue;
                         }
                         let d = at - *pos;
@@ -412,30 +463,26 @@ impl WorldSurvival {
                 Effect::Broadcast(message) => {
                     out.flush(entities);
                     global
+                        .roster
                         .players
                         .broadcast_system(message.clone(), false, None);
                 }
                 Effect::Died {
                     victim,
+                    removed_victim,
                     killer,
                     killer_kind,
                     message,
                 } => {
                     out.flush(entities);
-                    // `ServerPlayer.die`: `tellNeutralMobsThatIDied` with `forgive_dead_players`.
-                    if entities.player(*victim).is_some()
-                        && global.level.rules().bool(Rule::FORGIVE_DEAD_PLAYERS)
-                    {
-                        soulshale_game::mob::common::tell_neutral_mobs_player_died(
-                            entities, *victim,
-                        );
-                    }
+                    // Its world part ran when it settled ([`Self::settle`]).
                     crate::scoreboard::died(
-                        global,
+                        &global.parts(),
+                        &|m| log::info!("System chat: {}", global.edge.english(m)),
                         entities,
                         *victim,
-                        *killer,
-                        *killer_kind,
+                        *removed_victim,
+                        (*killer, *killer_kind),
                         message.as_ref(),
                     );
                 }
@@ -487,50 +534,42 @@ fn near_rows(
     }
 }
 
-/// The source of a tracking effect: the entity, where it is, whether it is a hidden player and
-/// whether it gets the packet itself; `None` for an entity gone before the delivery.
-fn tracking(entities: &Entities, effect: &Effect) -> Option<(EntityId, Vec3, bool, bool)> {
+/// The source of a tracking effect: the entity, where it is and whether it gets the packet
+/// itself; `None` for an entity gone before the delivery.
+fn tracking(entities: &Entities, effect: &Effect) -> Option<(EntityId, Vec3, bool)> {
     match effect {
         Effect::Tracking {
             entity, with_self, ..
-        } => entities.store.get(*entity).map(|source| {
-            let hidden = hidden_player(entities, Some(*entity));
-            (*entity, source.pos(), hidden, *with_self)
-        }),
-        Effect::TrackingAt { entity, pos, .. } => Some((*entity, *pos, false, false)),
+        } => entities
+            .store
+            .get(*entity)
+            .map(|source| (*entity, source.pos(), *with_self)),
+        Effect::TrackingAt { entity, pos, .. } => Some((*entity, *pos, false)),
         _ => None,
     }
 }
 
-/// Whether `entity` is a vanished player: what it causes reaches only the players that see
-/// vanished players.
-fn hidden_player(entities: &Entities, entity: Option<EntityId>) -> bool {
-    entity
-        .and_then(|e| entities.player(e))
-        .is_some_and(soulshale_game::player::PlayerData::vanished)
-}
-
 /// Effects of a command, delivered by looking at all players of the world.
 /// `random` is the level random.
+#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub(super) fn deliver_simple(
+    seeds: &soulshale_game::seeds::Seeds,
     effects: &[Effect],
     entities: &mut Entities,
     level: Option<&soulshale_game::level::Level>,
     network_ids: &soulshale_world::entity::NetworkIds,
     random: &mut LegacyRandom,
     global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
 ) {
     for effect in effects {
         match effect {
             Effect::Tracking { packet, .. } | Effect::TrackingAt { packet, .. } => {
-                let Some((entity, pos, hidden, with_self)) = tracking(entities, effect) else {
+                let Some((entity, pos, with_self)) = tracking(entities, effect) else {
                     continue;
                 };
                 let chunk = chunk_of(pos);
                 for (id, p) in entities.all_players() {
-                    if id != entity && hidden && !p.connection.chunks.vanish.sees {
-                        continue;
-                    }
                     let sees = soulshale_world::tracking::Viewer {
                         entity: id,
                         view_center: p.chunk_view.center,
@@ -549,9 +588,8 @@ pub(super) fn deliver_simple(
                 except,
                 packet,
             } => {
-                let hidden = hidden_player(entities, *except);
                 for (id, p) in entities.all_players() {
-                    if Some(id) == *except || hidden && !p.connection.chunks.vanish.sees {
+                    if Some(id) == *except {
                         continue;
                     }
                     if let Some(e) = entities.store.get(id) {
@@ -564,27 +602,30 @@ pub(super) fn deliver_simple(
             }
             Effect::Broadcast(message) => {
                 global
+                    .roster
                     .players
                     .broadcast_system(message.clone(), false, None);
             }
             Effect::Died {
                 victim,
+                removed_victim,
                 killer,
                 killer_kind,
                 message,
             } => {
                 // `ServerPlayer.die`: `tellNeutralMobsThatIDied` with `forgive_dead_players`.
                 if entities.player(*victim).is_some()
-                    && global.level.rules().bool(Rule::FORGIVE_DEAD_PLAYERS)
+                    && global.world.level.rules().bool(Rule::FORGIVE_DEAD_PLAYERS)
                 {
-                    soulshale_game::mob::common::tell_neutral_mobs_player_died(entities, *victim);
+                    soulshale_game::mob::tell_neutral_mobs_player_died(entities, *victim);
                 }
                 crate::scoreboard::died(
-                    global,
+                    &global.parts(),
+                    &|m| log::info!("System chat: {}", global.edge.english(m)),
                     entities,
                     *victim,
-                    *killer,
-                    *killer_kind,
+                    *removed_victim,
+                    (*killer, *killer_kind),
                     message.as_ref(),
                 );
             }
@@ -606,5 +647,14 @@ pub(super) fn deliver_simple(
             | Effect::DyingVelocity { .. } => {}
         }
     }
-    spawn_drops(effects, entities, level, network_ids, random, global);
+    spawn_drops(
+        seeds,
+        effects,
+        entities,
+        level,
+        network_ids,
+        random,
+        global,
+        frame,
+    );
 }

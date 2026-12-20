@@ -9,19 +9,26 @@
 //! ([`start_open`], [`stop_open`]): lid block events, sounds, the barrel's `open` state and the
 //! trapped chest's signal follow the viewer count like Vanilla's `ContainerOpenersCounter`.
 
+use crate::actions::{BlockNbt, Game, MobMount};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
+use soulshale_block::PosExt;
+use soulshale_data::block::property::{CHEST_TYPE, FACING, LEVEL, OPEN};
+use soulshale_data::block::values::ChestType;
 use soulshale_data::block::{BlockId, BlockKind, BlockState};
-use soulshale_nbt::{Compound, List, Tag};
+use soulshale_nbt::Compound;
 use soulshale_protocol::text::Component;
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
 
 use super::{BlockBehaviour, Interaction, UseContext, sound_id};
 use crate::item::ItemStack;
-use crate::level::{BlockEntity, Level};
-use crate::menu::container::{MenuKind, MenuRequest, Storage};
 use crate::recipe::CookingKind;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
+use crate::state::menu::container::MenuRequest;
+use crate::state::menu::container::Storage;
+use crate::state::menu::container::kind::MenuKind;
 
 mod shulker;
 
@@ -30,49 +37,13 @@ pub(crate) use shulker::shulker_tick;
 
 mod access;
 pub use access::*;
+#[cfg(test)]
+mod access_tests;
 
 /// `SoundSource.BLOCKS`.
 const BLOCKS: u8 = 4;
 
-/// The stacks and name of a container block entity (`RandomizableContainerBlockEntity`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Container {
-    /// The stacks.
-    pub items: Box<[ItemStack]>,
-    /// `CustomName`.
-    pub custom_name: Option<Component>,
-    /// `LootTable`: the loot table that fills the container when it is first opened.
-    pub loot_table: Option<String>,
-    /// `LootTableSeed`.
-    pub loot_seed: i64,
-    /// Players that have it open (`ContainerOpenersCounter.openCount`).
-    pub openers: i32,
-    /// `lock` (`LockCode`).
-    pub lock: Option<soulshale_nbt::Tag>,
-    /// The lid of a shulker box (`ShulkerBoxBlockEntity`); `None` for every other container.
-    pub lid: Option<ShulkerLid>,
-    /// A plugin keeps the lid open (Paper's `openersCounter.opened`; not saved): it counts
-    /// as one more viewer.
-    pub plugin_open: bool,
-}
-
-/// `ShulkerBoxBlockEntity.AnimationStatus`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LidStatus {
-    #[default]
-    Closed,
-    Opening,
-    Opened,
-    Closing,
-}
-
-/// The lid animation of a shulker box: its status and `progress` / `progressOld`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ShulkerLid {
-    pub status: LidStatus,
-    pub progress: f32,
-    pub progress_old: f32,
-}
+pub use crate::state::block::container::{Container, LidStatus, ShulkerLid};
 
 impl Container {
     /// An empty container with `size` slots.
@@ -307,12 +278,12 @@ pub fn has_pending_loot(level: &Level, pos: BlockPos) -> bool {
     ) {
         return false;
     }
-    let side = match state.value("type") {
-        Some("left") => soulshale_worldgen::behaviour::clockwise,
-        Some("right") => soulshale_worldgen::behaviour::counter_clockwise,
+    let side = match state.get(CHEST_TYPE) {
+        Some(ChestType::Left) => soulshale_block::clockwise,
+        Some(ChestType::Right) => soulshale_block::counter_clockwise,
         _ => return false,
     };
-    let facing = state.direction("facing").unwrap_or(Direction::North);
+    let facing = state.get(FACING).unwrap_or(Direction::North);
     super::chest_loot::has_loot(level, pos.relative(side(facing)))
 }
 
@@ -401,25 +372,9 @@ fn menu_provider_for(
     spectator: bool,
 ) -> Option<MenuRequest> {
     let kind = kind_of(state.block())?;
-    let named = |default: &str| -> Component {
-        match level.block_entity(pos) {
-            Some(BlockEntity::Container(c)) => c.custom_name.clone(),
-            Some(BlockEntity::Hopper(h)) => h.custom_name.clone(),
-            Some(BlockEntity::Furnace(f)) => f.custom_name.clone(),
-            Some(BlockEntity::BrewingStand(b)) => b.custom_name.clone(),
-            Some(BlockEntity::Beacon(b)) => b.custom_name.clone(),
-            Some(BlockEntity::EnchantingTable(name)) => name.as_deref().cloned(),
-            _ => None,
-        }
-        .unwrap_or_else(|| title(default))
-    };
-    let request = |menu: MenuKind, storage: Storage, title: Component| MenuRequest {
-        player: None,
-        menu,
-        storage,
-        title,
-        pos,
-        block: state.block(),
+    let named = |default: &str| custom_title(level, pos, default);
+    let request = |menu: MenuKind, storage: Storage, title: Component| {
+        menu_request(state, pos, menu, storage, title)
     };
     match kind {
         Kind::Chest | Kind::TrappedChest => {
@@ -434,7 +389,7 @@ fn menu_provider_for(
                         return None;
                     }
                     // `FIRST` (the right half) holds slots 0–26.
-                    let right_first = state.value("type") == Some("right");
+                    let right_first = state.get(CHEST_TYPE) == Some(ChestType::Right);
                     let (first, second) = if right_first {
                         (pos, other)
                     } else {
@@ -453,8 +408,16 @@ fn menu_provider_for(
                         title,
                     ))
                 }
+                // `ChestBlockEntity.createMenu`: a jukebox below makes it the playlist menu.
                 None => Some(request(
-                    MenuKind::Generic { rows: 3 },
+                    if matches!(
+                        level.block_entity(pos.below()),
+                        Some(BlockEntity::Jukebox(_))
+                    ) {
+                        MenuKind::Jukebox
+                    } else {
+                        MenuKind::Generic { rows: 3 }
+                    },
                     Storage::Block(pos),
                     named("container.chest"),
                 )),
@@ -514,6 +477,24 @@ fn menu_provider_for(
                 title("container.enderchest"),
             ))
         }
+        _ => local_menu_provider(level, state, pos, kind),
+    }
+}
+
+/// `menu_provider_for` for furnaces and the blocks with a menu of their own (crafting table,
+/// enchanting table, brewing stand, stonecutter, anvil, grindstone, smithing table, loom,
+/// beacon, cartography table).
+fn local_menu_provider(
+    level: &Level,
+    state: BlockState,
+    pos: BlockPos,
+    kind: Kind,
+) -> Option<MenuRequest> {
+    let named = |default: &str| custom_title(level, pos, default);
+    let request = |menu: MenuKind, storage: Storage, title: Component| {
+        menu_request(state, pos, menu, storage, title)
+    };
+    match kind {
         Kind::Furnace(cooking) => {
             let key = match cooking {
                 CookingKind::Blasting => "container.blast_furnace",
@@ -576,6 +557,41 @@ fn menu_provider_for(
             Storage::Local,
             title("container.cartography_table"),
         )),
+        // The others are handled by `menu_provider_for`.
+        Kind::Chest | Kind::TrappedChest | Kind::Barrel | Kind::ShulkerBox => None,
+        Kind::Dispenser | Kind::Dropper | Kind::Hopper | Kind::EnderChest => None,
+    }
+}
+
+/// The custom name of the block entity at `pos`, else the title `default`.
+fn custom_title(level: &Level, pos: BlockPos, default: &str) -> Component {
+    match level.block_entity(pos) {
+        Some(BlockEntity::Container(c)) => c.custom_name.clone(),
+        Some(BlockEntity::Hopper(h)) => h.custom_name.clone(),
+        Some(BlockEntity::Furnace(f)) => f.custom_name.clone(),
+        Some(BlockEntity::BrewingStand(b)) => b.custom_name.clone(),
+        Some(BlockEntity::Beacon(b)) => b.custom_name.clone(),
+        Some(BlockEntity::EnchantingTable(name)) => name.as_deref().cloned(),
+        _ => None,
+    }
+    .unwrap_or_else(|| title(default))
+}
+
+/// The menu request of the block `state` at `pos`.
+fn menu_request(
+    state: BlockState,
+    pos: BlockPos,
+    menu: MenuKind,
+    storage: Storage,
+    title: Component,
+) -> MenuRequest {
+    MenuRequest {
+        player: None,
+        menu,
+        storage,
+        title,
+        pos,
+        block: state.block(),
     }
 }
 
@@ -598,7 +614,7 @@ pub fn chest_blocked(level: &Level, pos: BlockPos) -> bool {
 /// [`chest_blocked`] with the entities `ents` (a mob's tick holds them).
 pub(crate) fn chest_blocked_with(
     level: &Level,
-    ents: &crate::entities::Entities,
+    ents: &crate::state::Entities,
     pos: BlockPos,
 ) -> bool {
     let above = pos.above();
@@ -606,26 +622,26 @@ pub(crate) fn chest_blocked_with(
 }
 
 /// `isCatSittingOnChest`: a cat in its sitting pose in the block above.
-fn cat_sitting_on(ents: &crate::entities::Entities, pos: BlockPos) -> bool {
+fn cat_sitting_on(ents: &crate::state::Entities, pos: BlockPos) -> bool {
     let (x, y, z) = (f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
     let above = soulshale_base::Aabb::new(x, y + 1.0, z, x + 1.0, y + 2.0, z + 1.0);
     let mut sitting = false;
     ents.store.for_each_in(&above, false, |id| {
         sitting |= ents
             .mob(id)
-            .is_some_and(|m| m.kind == crate::mob::Kind::Cat && m.in_sitting_pose);
+            .is_some_and(|m| m.kind == crate::mob_kind::Kind::Cat && m.in_sitting_pose);
     });
     sitting
 }
 
 /// The other half of a double chest (`ChestBlock.getConnectedBlockPos`), if it is there.
 pub fn double_chest_partner(level: &Level, state: BlockState, pos: BlockPos) -> Option<BlockPos> {
-    let kind = state.value("type")?;
-    if kind == "single" {
+    let kind = state.get(CHEST_TYPE)?;
+    if kind == ChestType::Single {
         return None;
     }
-    let facing = state.direction("facing")?;
-    let connected = if kind == "left" {
+    let facing = state.get(FACING)?;
+    let connected = if kind == ChestType::Left {
         clockwise(facing)
     } else {
         clockwise(facing).opposite()
@@ -633,9 +649,9 @@ pub fn double_chest_partner(level: &Level, state: BlockState, pos: BlockPos) -> 
     let other = pos.relative(connected);
     let other_state = level.block(other);
     (other_state.block() == state.block()
-        && other_state.value("type") != Some("single")
-        && other_state.value("type") != Some(kind)
-        && other_state.value("facing") == state.value("facing")
+        && other_state.get(CHEST_TYPE) != Some(ChestType::Single)
+        && other_state.get(CHEST_TYPE) != Some(kind)
+        && other_state.get(FACING) == state.get(FACING)
         && matches!(level.block_entity(other), Some(BlockEntity::Container(_))))
     .then_some(other)
 }
@@ -643,7 +659,7 @@ pub fn double_chest_partner(level: &Level, state: BlockState, pos: BlockPos) -> 
 /// `ShulkerBoxBlock.canOpen` for a closed box: the half block the lid opens into must be
 /// free of block collisions.
 fn shulker_lid_blocked(level: &Level, state: BlockState, pos: BlockPos) -> bool {
-    let facing = state.direction("facing").unwrap_or(Direction::Up);
+    let facing = state.get(FACING).unwrap_or(Direction::Up);
     let [dx, dy, dz] = facing.normal();
     let (x, y, z) = (f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
     // `Shulker.getProgressDeltaAabb(1, facing, 0, 0.5)`: the block box moved 0–0.5 blocks
@@ -728,7 +744,8 @@ pub fn set_changed(level: &mut Level, pos: BlockPos) {
 /// `BlockEntity.preRemoveSideEffects` of containers: the stacks drop (`Containers
 /// .dropContents`); shulker boxes keep theirs (their item carries them); furnaces also pop
 /// the experience of their recipes.
-pub fn pre_remove_side_effects(
+pub(crate) fn pre_remove_side_effects(
+    drops: &mut super::drops::BreakDrops,
     level: &mut Level,
     pos: BlockPos,
     old: BlockState,
@@ -756,13 +773,22 @@ pub fn pre_remove_side_effects(
     // Every slot draws its drop position, empty ones too.
     let items: Vec<ItemStack> = items.to_vec();
     for stack in items {
-        drop_item_stack(level, pos, stack);
+        drop_into(level, pos, stack, drops);
     }
 }
 
 /// `Containers.dropItemStack` at the block: the stack splits into item entities of 10–30
 /// items.
-pub fn drop_item_stack(level: &mut Level, pos: BlockPos, mut stack: ItemStack) {
+pub fn drop_item_stack(level: &mut Level, pos: BlockPos, stack: ItemStack) {
+    drop_into(level, pos, stack, &mut super::drops::BreakDrops::default());
+}
+
+fn drop_into(
+    level: &mut Level,
+    pos: BlockPos,
+    mut stack: ItemStack,
+    drops: &mut super::drops::BreakDrops,
+) {
     // `EntityTypes.ITEM` is 0.25 wide.
     let size = 0.25;
     let center_range = 1.0 - size;
@@ -783,13 +809,12 @@ pub fn drop_item_stack(level: &mut Level, pos: BlockPos, mut stack: ItemStack) {
         let vx = triangle(level, 0.0);
         let vy = triangle(level, 0.2);
         let vz = triangle(level, 0.0);
-        super::drops::spawn_item(
+        drops.spawn(
             level,
             Vec3::new(xo, yo, zo),
             part,
-            Vec3::new(vx, vy, vz),
+            Some(Vec3::new(vx, vy, vz)),
             0,
-            None,
         );
     }
 }
@@ -798,7 +823,7 @@ pub fn drop_item_stack(level: &mut Level, pos: BlockPos, mut stack: ItemStack) {
 
 /// The `level` of a composter state.
 fn composter_level(state: BlockState) -> i32 {
-    state.int("level").unwrap_or(0)
+    state.get(LEVEL).unwrap_or(0)
 }
 
 // --- Viewers ---------------------------------------------------------------------------------
@@ -808,11 +833,6 @@ fn composter_level(state: BlockState) -> i32 {
 pub fn start_open(level: &mut Level, pos: BlockPos, spectator: bool, source: Option<EntityId>) {
     if spectator {
         return;
-    }
-    if let Some(player) = source
-        && level.block_log_on()
-    {
-        level.log_container_open(player, pos);
     }
     let state = level.block(pos);
     if !counts_viewers(state) {
@@ -906,10 +926,10 @@ fn recheck_open(level: &mut Level, state: BlockState, pos: BlockPos) {
         }
     }
     for (id, m) in level.entities.all_mobs() {
-        if m.kind != crate::mob::Kind::CopperGolem || !near(level, id) {
+        if m.kind != crate::mob_kind::Kind::CopperGolem || !near(level, id) {
             continue;
         }
-        let golem = crate::mob::fam::mount::copper_golem::golem(m);
+        let golem = Game::golem(m);
         let open = golem.opened_chest.is_some_and(|(opened, c)| {
             opened == pos || matches!(c, ContainerRef::Double(a, b) if a == pos || b == pos)
         });
@@ -1042,7 +1062,7 @@ fn openers_changed(
     };
     let opened = previous == 0 && current > 0;
     let closed = previous > 0 && current == 0;
-    let events = crate::level::game_event::events();
+    let events = crate::game_events::events();
     if opened {
         level.game_event_at(source, events.container_open, pos);
         // `ContainerOpenersCounter.scheduleRecheck`.
@@ -1080,7 +1100,7 @@ fn openers_changed(
         }
         Kind::Barrel => {
             if opened || closed {
-                let facing = state.direction("facing").unwrap_or(Direction::North);
+                let facing = state.get(FACING).unwrap_or(Direction::North);
                 let [dx, dy, dz] = facing.normal();
                 let sound = if opened {
                     "block.barrel.open"
@@ -1098,7 +1118,7 @@ fn openers_changed(
                     0.5,
                     pitch,
                 );
-                level.set_block_and_update(pos, state.set_flag("open", opened));
+                level.set_block_and_update(pos, state.set(OPEN, opened));
             }
         }
         Kind::ShulkerBox => {
@@ -1119,15 +1139,15 @@ fn openers_changed(
 
 /// `ChestBlockEntity.playSound`: once per double chest, between the halves.
 fn chest_sound(level: &mut Level, state: BlockState, pos: BlockPos, open: bool) {
-    let kind = state.value("type").unwrap_or("single");
-    if kind == "left" {
+    let kind = state.get(CHEST_TYPE).unwrap_or(ChestType::Single);
+    if kind == ChestType::Left {
         return;
     }
     let mut x = f64::from(pos.x) + 0.5;
     let y = f64::from(pos.y) + 0.5;
     let mut z = f64::from(pos.z) + 0.5;
-    if kind == "right"
-        && let Some(facing) = state.direction("facing")
+    if kind == ChestType::Right
+        && let Some(facing) = state.get(FACING)
     {
         let [dx, _, dz] = clockwise(facing).opposite().normal();
         x += f64::from(dx) * 0.5;
@@ -1232,7 +1252,8 @@ pub fn apply_item_components(level: &mut Level, pos: BlockPos, stack: &ItemStack
 
 /// `ShulkerBoxBlock.playerWillDestroy` for a creative player: a box with contents drops as
 /// an item with them.
-pub fn creative_shulker_drop(
+pub(crate) fn creative_shulker_drop(
+    drops: &mut super::drops::BreakDrops,
     level: &mut Level,
     pos: BlockPos,
     state: BlockState,
@@ -1252,63 +1273,22 @@ pub fn creative_shulker_drop(
     let mut stack = ItemStack::new(item, 1);
     // `collectComponents`: the kept components, then the implicit ones.
     if let Some(kept) = level.block_entities.kept_components(pos) {
-        let patch = crate::item_nbt::patch_from_nbt(kept);
+        let patch = soulshale_item::item_nbt::patch_from_nbt(kept);
         for (id, value) in patch.added {
             stack.set_component(id, value);
         }
     }
     for id in [ids::CUSTOM_NAME, ids::LOCK, ids::CONTAINER] {
-        if let Some(value) = crate::level::block_entity::collect_component(entity, id) {
+        if let Some(value) = Game::collect_component(entity, id) {
             stack.set_component(id, value);
         }
     }
-    super::drops::spawn_item_moving(level, super::furnace::center(pos), stack, None, 10, None);
+    drops.spawn(level, super::furnace::center(pos), stack, None, 10);
 }
 
 // --- Persistence -----------------------------------------------------------------------------
 
-/// `ContainerHelper.saveAllItems`: the non-empty stacks with their slot.
-pub fn save_items(items: &[ItemStack], out: &mut Compound) {
-    let mut list = List::new();
-    for (i, stack) in items.iter().enumerate() {
-        if stack.is_empty() {
-            continue;
-        }
-        let mut c = crate::inventory::stack_to_nbt(stack);
-        c.insert("Slot", i8::try_from(i).unwrap_or(0));
-        list.0.push(Tag::Compound(c));
-    }
-    if !list.0.is_empty() {
-        out.insert("Items", list);
-    }
-}
-
-/// `ContainerHelper.saveAllItems(output, items, true)`: `Items` even when empty.
-pub fn save_items_always(items: &[ItemStack], out: &mut Compound) {
-    save_items(items, out);
-    if out.get("Items").is_none() {
-        out.insert("Items", List::new());
-    }
-}
-
-/// `ContainerHelper.loadAllItems`.
-pub fn load_items(nbt: &Compound, items: &mut [ItemStack]) {
-    let Some(Tag::List(list)) = nbt.get("Items") else {
-        return;
-    };
-    for tag in &list.0 {
-        let Some(c) = tag.as_compound() else {
-            continue;
-        };
-        let slot = c.get("Slot").and_then(Tag::as_i64).unwrap_or(-1);
-        // `Slot` is an unsigned byte.
-        let slot = slot & 255;
-        if let Some(target) = usize::try_from(slot).ok().and_then(|s| items.get_mut(s)) {
-            *target = crate::inventory::stack_from_nbt(c);
-        }
-    }
-}
-
+pub use crate::inventory::{load_items, save_items, save_items_always};
 /// Reads `CustomName`.
 pub fn load_name(nbt: &Compound) -> Option<Component> {
     nbt.get("CustomName").map(Component::from_nbt)

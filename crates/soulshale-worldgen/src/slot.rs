@@ -14,6 +14,7 @@
 //! they did while they were placed, so the generator keeps every start it made (or regenerated
 //! for a chunk from storage; starts are a function of the seed) by chunk.
 
+use soulshale_base::jcast;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustc_hash::FxHashMap;
@@ -24,10 +25,11 @@ use soulshale_chunk::slots::{
     self, BlockEntityData, ChunkGenerator, ChunkStatus, FeatureSteps, GenerationState, Neighbours,
     SavedTick, TerrainChunk, TerrainHook, TerrainSteps, WorldInfo,
 };
-use soulshale_chunk::{Chunk, Heightmap, HeightmapKind, Section};
+use soulshale_chunk::{Biomes, Chunk, Heightmap, HeightmapKind, PalettedContainer, Section};
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_data::registry::BLOCK_ENTITY_TYPE;
 
+use crate::blending::Area;
 use crate::feature::region::FarBlocks;
 use crate::generator::TerrainMemo;
 use crate::proto::ProtoTick;
@@ -35,6 +37,9 @@ use crate::structure::long_set::LongOpenHashSet;
 use crate::structure::start::ChunkStarts;
 use crate::structure::{NeighbourStarts, ReferencedStarts, StructureRegistry};
 use crate::{NeighbourBiomes, ProtoChunk, TerrainGenerator, TerrainJob};
+
+mod in_flight;
+use in_flight::{InFlight, Job};
 
 /// Chunks whose starts the generator keeps at most; beyond, it forgets them all and regenerates
 /// them when they are needed again.
@@ -55,10 +60,21 @@ pub struct SharedTerrain(Arc<TerrainSlot>);
 
 struct TerrainSlot {
     build: Option<Build>,
+    /// Only held briefly: never while the generator is built, so releasing it or asking
+    /// whether it is there never waits for a build (a background build runs at the workers'
+    /// lower OS priority and can take long on a busy host).
     current: Mutex<Option<Arc<TerrainGenerator>>>,
+    /// Held while the generator is built, so one build runs at a time and the callers of
+    /// [`SharedTerrain::get`] that come meanwhile wait for it.
+    building: Mutex<()>,
+    /// Changes (under `current`) when what a build must start from changes
+    /// ([`SharedTerrain::set_custom_biomes`]): a build that started before is not kept.
+    epoch: std::sync::atomic::AtomicU64,
     memo: Mutex<TerrainMemo>,
     /// Where the memo is kept across starts ([`SharedTerrain::persist_memo`]).
     memo_file: Mutex<Option<MemoFile>>,
+    /// A plugin's biome source ([`SharedTerrain::set_custom_biomes`]).
+    custom_biomes: std::sync::OnceLock<Arc<dyn slots::CustomBiomes>>,
 }
 
 /// The file a memo is kept in, the key of the generator, and whether the file holds the rings.
@@ -83,8 +99,11 @@ impl From<TerrainGenerator> for SharedTerrain {
         Self(Arc::new(TerrainSlot {
             build: None,
             current: Mutex::new(Some(Arc::new(generator))),
+            building: Mutex::default(),
+            epoch: std::sync::atomic::AtomicU64::new(0),
             memo: Mutex::default(),
             memo_file: Mutex::default(),
+            custom_biomes: std::sync::OnceLock::new(),
         }))
     }
 }
@@ -99,8 +118,11 @@ impl SharedTerrain {
         Ok(Self(Arc::new(TerrainSlot {
             build: Some(Box::new(build)),
             current: Mutex::new(Some(Arc::new(generator))),
+            building: Mutex::default(),
+            epoch: std::sync::atomic::AtomicU64::new(0),
             memo: Mutex::default(),
             memo_file: Mutex::default(),
+            custom_biomes: std::sync::OnceLock::new(),
         })))
     }
 
@@ -116,8 +138,11 @@ impl SharedTerrain {
         Self(Arc::new(TerrainSlot {
             build: Some(Box::new(build)),
             current: Mutex::new(None),
+            building: Mutex::default(),
+            epoch: std::sync::atomic::AtomicU64::new(0),
             memo: Mutex::default(),
             memo_file: Mutex::default(),
+            custom_biomes: std::sync::OnceLock::new(),
         }))
     }
 
@@ -132,22 +157,79 @@ impl SharedTerrain {
         reason = "documented: only a rebuildable generator is released, and it is rebuilt from the data that built it at startup"
     )]
     pub fn get(&self) -> Arc<TerrainGenerator> {
+        use std::sync::atomic::Ordering;
+        loop {
+            if let Some(generator) = self.current() {
+                return generator;
+            }
+            let _building = self
+                .0
+                .building
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let epoch = {
+                let current = self
+                    .0
+                    .current
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                // Built by the caller this one waited for.
+                if let Some(generator) = &*current {
+                    return Arc::clone(generator);
+                }
+                self.0.epoch.load(Ordering::Acquire)
+            };
+            let build = self.0.build.as_ref().expect("only rebuildable is released");
+            let generator = match build() {
+                Ok(generator) => Arc::new(generator),
+                Err(e) => panic!("cannot build the terrain generator: {e}"),
+            };
+            generator.restore(&self.0.memo.lock().unwrap_or_else(PoisonError::into_inner));
+            let mut current = self
+                .0
+                .current
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.0.epoch.load(Ordering::Acquire) != epoch {
+                // A plugin's biomes came meanwhile: built again with them.
+                continue;
+            }
+            if let Some(biomes) = self.0.custom_biomes.get() {
+                generator.set_custom_biomes(Arc::clone(biomes));
+            }
+            *current = Some(Arc::clone(&generator));
+            return generator;
+        }
+    }
+
+    /// Makes a plugin's biomes the generator's biome source outside the biome step (Bukkit's
+    /// custom biome source), once before the first chunk. What was searched with the built-in
+    /// biomes (stronghold rings) is searched again and no longer kept across starts: the
+    /// plugin's answers have no key.
+    pub fn set_custom_biomes(&self, biomes: Arc<dyn slots::CustomBiomes>) {
+        if self.0.custom_biomes.set(Arc::clone(&biomes)).is_err() {
+            return;
+        }
+        *self.0.memo.lock().unwrap_or_else(PoisonError::into_inner) = TerrainMemo::default();
+        *self
+            .0
+            .memo_file
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         let mut current = self
             .0
             .current
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(generator) = &*current {
-            return Arc::clone(generator);
+        if self.0.build.is_some() {
+            // Built again with the plugin's biomes and nothing searched yet.
+            *current = None;
+            self.0
+                .epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        } else if let Some(generator) = &*current {
+            generator.set_custom_biomes(biomes);
         }
-        let build = self.0.build.as_ref().expect("only rebuildable is released");
-        let generator = match build() {
-            Ok(generator) => Arc::new(generator),
-            Err(e) => panic!("cannot build the terrain generator: {e}"),
-        };
-        generator.restore(&self.0.memo.lock().unwrap_or_else(PoisonError::into_inner));
-        *current = Some(Arc::clone(&generator));
-        generator
     }
 
     /// Keeps what the generator searched for (stronghold rings, spawn origin) in `path` across
@@ -155,7 +237,7 @@ impl SharedTerrain {
     /// the searches' results: seed, packs, dimension, this code). Takes the file's memo over now
     /// if it was written for `key`, so the next start searches for nothing.
     pub fn persist_memo(&self, path: std::path::PathBuf, key: u64) {
-        let loaded = std::fs::read(&path)
+        let loaded = soulshale_platform::fs::read(&path)
             .ok()
             .and_then(|bytes| TerrainMemo::decode(&bytes, key));
         let current = loaded.as_ref().is_some_and(TerrainMemo::has_rings);
@@ -192,9 +274,9 @@ impl SharedTerrain {
         let written = file
             .path
             .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&temp, memo.encode(file.key)))
-            .and_then(|()| std::fs::rename(&temp, &file.path));
+            .map_or(Ok(()), soulshale_platform::fs::create_dir_all)
+            .and_then(|()| soulshale_platform::fs::write(&temp, memo.encode(file.key)))
+            .and_then(|()| soulshale_platform::fs::rename(&temp, &file.path));
         if let Err(e) = written {
             log::debug!(
                 "cannot keep the generator memo in {}: {e}",
@@ -253,6 +335,8 @@ pub struct VanillaChunkGenerator {
     original_mobs: std::sync::OnceLock<bool>,
     /// The plugins' structure hook of the world, set once when it starts.
     structure_hook: std::sync::OnceLock<Arc<dyn slots::StructureHook>>,
+    /// The jobs running and their chunk copies.
+    in_flight: InFlight,
 }
 
 impl VanillaChunkGenerator {
@@ -266,10 +350,12 @@ impl VanillaChunkGenerator {
             starts: Mutex::default(),
             original_mobs: std::sync::OnceLock::new(),
             structure_hook: std::sync::OnceLock::new(),
+            in_flight: InFlight::default(),
         }
     }
 
     /// Whether structures are generated (`generate_structures` of the world).
+    #[must_use]
     pub fn with_structures(mut self, enabled: bool) -> Self {
         self.structures = enabled;
         self
@@ -291,13 +377,26 @@ impl VanillaChunkGenerator {
     }
 }
 
-/// The generation state of a runtime chunk.
-/// The chunks around a features area, read as they are ([`FarBlocks`]).
-struct FarNeighbours<'n, 'a>(&'n Neighbours<'a>);
+/// The chunks around a features area ([`FarBlocks`]): those the decorations of a group took
+/// so far as they are now, the others as the job got them.
+struct FarNeighbours<'n, 'a> {
+    working: &'n FxHashMap<ChunkPos, ProtoChunk>,
+    targets: &'n [slots::ProtoChunk],
+    neighbours: &'n Neighbours<'a>,
+}
 
 impl FarBlocks for FarNeighbours<'_, '_> {
     fn far_block(&self, pos: BlockPos) -> Option<BlockState> {
-        let chunk = self.0.get(ChunkPos::new(pos.x >> 4, pos.z >> 4))?;
+        let at = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        if let Some(proto) = self.working.get(&at) {
+            // Outside the build height a `ProtoChunk` answers void air.
+            return Some(if proto.is_outside(pos.y) {
+                crate::proto::void_air()
+            } else {
+                proto.block(pos.x, pos.y, pos.z)
+            });
+        }
+        let chunk = chunk_at(self.targets, self.neighbours, at)?;
         let (x, z) = ((pos.x & 15).cast_unsigned(), (pos.z & 15).cast_unsigned());
         Some(match chunk.chunk.block(x, pos.y, z) {
             Some(state) => BlockState(state),
@@ -308,11 +407,23 @@ impl FarBlocks for FarNeighbours<'_, '_> {
     }
 }
 
+/// The chunk at `pos` among the targets of a step and their neighbours.
+fn chunk_at<'c>(
+    targets: &'c [slots::ProtoChunk],
+    neighbours: &'c Neighbours<'_>,
+    pos: ChunkPos,
+) -> Option<&'c slots::ProtoChunk> {
+    targets
+        .iter()
+        .find(|target| target.pos == pos)
+        .or_else(|| neighbours.get(pos))
+}
+
 fn state(chunk: &slots::ProtoChunk) -> Option<&ProtoChunk> {
     chunk
         .generation
         .as_ref()
-        .and_then(|g| g.0.downcast_ref::<ProtoChunk>())
+        .and_then(|g| g.state.downcast_ref::<ProtoChunk>())
 }
 
 /// The stored tags of a chunk ([`slots::ProtoChunk::extra`]) as a compound.
@@ -332,59 +443,93 @@ fn extra(chunk: &slots::ProtoChunk) -> Compound {
 
 /// The runtime's chunk as a proto chunk: its sections plus the generation state it carries, or
 /// (for chunks that come from storage) one derived from its blocks. Without the starts and
-/// references of chunks from storage; [`VanillaChunkGenerator::take`] adds them.
-fn take(chunk: &slots::ProtoChunk) -> ProtoChunk {
-    // A dense chunk's sections hold only its biomes; its blocks are shared until written.
+/// references of chunks from storage; [`VanillaChunkGenerator::take`] adds them. `job` counts
+/// the sections' bytes (a write copies a section).
+fn take(chunk: &slots::ProtoChunk, job: &Job<'_>) -> ProtoChunk {
+    // A dense chunk's sections hold only its biomes; sections and dense blocks are shared
+    // until written.
     let dense = chunk.chunk.dense_blocks().cloned();
-    let sections: Vec<Section> = chunk
-        .chunk
-        .biome_sections()
-        .iter()
-        .map(|s| Section::clone(s))
-        .collect();
-    match chunk
+    let sections: Vec<Arc<Section>> = chunk.chunk.biome_sections().to_vec();
+    job.hold(sections.iter().map(|s| s.heap_bytes()).sum());
+    if let Some(state) = chunk
         .generation
         .as_ref()
-        .and_then(|g| g.0.downcast_ref::<ProtoChunk>())
+        .and_then(|g| g.state.downcast_ref::<ProtoChunk>())
     {
-        Some(state) => {
-            let mut proto = state.clone();
-            proto.set_sections(sections);
-            proto.set_dense(dense);
-            proto
-        }
-        None => {
-            debug_assert!(dense.is_none(), "dense chunk without generation state");
-            let mut proto = ProtoChunk::from_sections(
-                chunk.pos,
-                chunk.chunk.min_y(),
-                sections,
-                chunk.status >= ChunkStatus::Terrain,
-            );
+        let mut proto = state.clone();
+        proto.set_sections(sections);
+        proto.set_dense(dense);
+        proto.set_noise_biome_sections(noise_biomes(chunk));
+        proto
+    } else {
+        debug_assert!(dense.is_none(), "dense chunk without generation state");
+        let mut proto = ProtoChunk::from_sections(
+            chunk.pos,
+            chunk.chunk.min_y(),
+            sections,
+            chunk.status >= ChunkStatus::Terrain,
+        );
+        if chunk.biome_retrogen {
+            proto.prime_wg_heightmaps();
+        } else {
             proto.defer_wg_heightmaps();
-            for tick in &chunk.block_ticks {
-                proto
-                    .block_ticks_mut()
-                    .schedule(BlockId(tick.kind), tick.pos, tick.priority);
-            }
-            for tick in &chunk.fluid_ticks {
-                proto
-                    .fluid_ticks_mut()
-                    .schedule(tick.kind, tick.pos, tick.priority);
-            }
-            for pos in &chunk.post_processing {
-                proto.mark_post_processing(pos.x, pos.y, pos.z);
-            }
-            proto
         }
+        proto.set_noise_biome_sections(noise_biomes(chunk));
+        for tick in &chunk.block_ticks {
+            proto
+                .block_ticks_mut()
+                .schedule(BlockId(tick.kind), tick.pos, tick.priority);
+        }
+        for tick in &chunk.fluid_ticks {
+            proto
+                .fluid_ticks_mut()
+                .schedule(tick.kind, tick.pos, tick.priority);
+        }
+        for pos in &chunk.post_processing {
+            proto.mark_post_processing(pos.x, pos.y, pos.z);
+        }
+        proto
     }
 }
 
-/// Hands a proto chunk back to the runtime's chunk: the sections (light kept), its block
-/// entities and the rest as generation state.
+/// The noise biomes of the runtime's chunk, if it has them.
+fn noise_biomes(chunk: &slots::ProtoChunk) -> Vec<PalettedContainer<Biomes>> {
+    chunk
+        .noise_biomes
+        .as_deref()
+        .map_or_else(Vec::new, <[_]>::to_vec)
+}
+
+/// Hands a proto chunk back to the runtime's chunk: the sections (light kept), its noise
+/// biomes, its block entities and the rest as generation state.
 fn put(chunk: &mut slots::ProtoChunk, mut proto: ProtoChunk) {
+    // Generation ticks are stored with delay 0 (`ProtoChunkTicks`); the ones the chunk was
+    // loaded with keep their delay (the first of a kind and position, as `ProtoChunkTicks.load`).
+    fn delays(ticks: &[SavedTick]) -> FxHashMap<(u16, BlockPos), i32> {
+        let mut delays = FxHashMap::default();
+        if ticks.iter().any(|t| t.delay != 0) {
+            for t in ticks {
+                delays.entry((t.kind, t.pos)).or_insert(t.delay);
+            }
+        }
+        delays
+    }
+    fn saved<T>(
+        delays: &FxHashMap<(u16, BlockPos), i32>,
+        kind: u16,
+        tick: &ProtoTick<T>,
+    ) -> SavedTick {
+        SavedTick {
+            kind,
+            pos: tick.pos,
+            delay: delays.get(&(kind, tick.pos)).copied().unwrap_or(0),
+            priority: tick.priority,
+        }
+    }
+    let noise = proto.take_noise_biomes();
+    chunk.noise_biomes = (!noise.is_empty()).then(|| Arc::from(noise));
     // Heightmaps the proto chunk kept exact need no new prime from the blocks.
-    let height = proto.height() as u32;
+    let height = proto.height().cast_unsigned();
     let stored = std::array::from_fn(|id| {
         let kind = *HeightmapKind::ALL
             .iter()
@@ -396,14 +541,13 @@ fn put(chunk: &mut slots::ProtoChunk, mut proto: ProtoChunk) {
                 map.set(
                     x,
                     z,
-                    (heights[(x + z * 16) as usize] - proto.min_y()) as u32,
+                    (heights[(x + z * 16) as usize] - proto.min_y()).cast_unsigned(),
                 );
             }
         }
         Some(map)
     });
     let (sections, dense) = proto.take_parts();
-    let sections = sections.into_iter().map(Arc::new).collect();
     let (min_section, light) = (chunk.chunk.min_section(), chunk.chunk.light().clone());
     chunk.chunk = match dense {
         Some(dense) => Chunk::from_dense(min_section, sections, dense, light, stored),
@@ -411,7 +555,11 @@ fn put(chunk: &mut slots::ProtoChunk, mut proto: ProtoChunk) {
     };
     let block_entity_of = |chunk: &Chunk, pos: BlockPos| {
         chunk
-            .block((pos.x & 15) as u32, pos.y, (pos.z & 15) as u32)
+            .block(
+                (pos.x & 15).cast_unsigned(),
+                pos.y,
+                (pos.z & 15).cast_unsigned(),
+            )
             .map(|state| BlockState(state).block().info().block_entity)
             .filter(|&kind| kind != u16::MAX)
     };
@@ -458,33 +606,29 @@ fn put(chunk: &mut slots::ProtoChunk, mut proto: ProtoChunk) {
     chunk
         .block_entities
         .retain(|b| b.kind.is_some() && block_entity_of(&chunk.chunk, b.pos) == b.kind);
-    // Generation ticks are stored with delay 0 (`ProtoChunkTicks`).
-    fn saved<T>(kind: u16, tick: &ProtoTick<T>) -> SavedTick {
-        SavedTick {
-            kind,
-            pos: tick.pos,
-            delay: 0,
-            priority: tick.priority,
-        }
-    }
+    let block_delays = delays(&chunk.block_ticks);
     chunk.block_ticks = proto
         .block_ticks()
         .ticks()
         .iter()
-        .map(|t| saved(t.kind.0, t))
+        .map(|t| saved(&block_delays, t.kind.0, t))
         .collect();
+    let fluid_delays = delays(&chunk.fluid_ticks);
     chunk.fluid_ticks = proto
         .fluid_ticks()
         .ticks()
         .iter()
-        .map(|t| saved(t.kind, t))
+        .map(|t| saved(&fluid_delays, t.kind, t))
         .collect();
     chunk.post_processing = proto
         .post_processing()
         .iter()
         .map(|&(x, y, z)| BlockPos::new(x, y, z))
         .collect();
-    chunk.generation = Some(GenerationState(Arc::new(proto)));
+    chunk.generation = Some(GenerationState {
+        heap_bytes: proto.state_heap_bytes(),
+        state: Arc::new(proto),
+    });
 }
 
 /// `packStructureData`: the chunk's `structures` tag.
@@ -493,7 +637,7 @@ fn structure_data(registry: &StructureRegistry, proto: &ProtoChunk) -> Compound 
     for (structure, start) in proto.structure_starts() {
         starts.insert(
             registry.structure(*structure).name.as_str(),
-            start.create_tag(registry),
+            start.create_tag(),
         );
     }
     let mut references = Compound::new();
@@ -518,29 +662,24 @@ fn neighbour_biomes(target: &slots::ProtoChunk, neighbours: &Neighbours<'_>) -> 
         reason = "the scheduler runs the terrain stage only once the neighbours have biomes"
     )]
     let chunks = std::array::from_fn(|i| {
-        let (dx, dz) = (i as i32 % 3 - 1, i as i32 / 3 - 1);
-        let chunk: &Chunk = if (dx, dz) == (0, 0) {
-            &target.chunk
+        let (dx, dz) = (jcast::len(i) % 3 - 1, jcast::len(i) / 3 - 1);
+        let chunk: &slots::ProtoChunk = if (dx, dz) == (0, 0) {
+            target
         } else {
             let pos = ChunkPos::new(target.pos.x + dx, target.pos.z + dz);
-            &neighbours
+            neighbours
                 .get(pos)
                 .unwrap_or_else(|| panic!("terrain of {:?} needs biomes of {pos:?}", target.pos))
-                .chunk
         };
-        chunk
-            .biome_sections()
-            .iter()
-            .map(|s| s.biomes().clone())
-            .collect()
+        soulshale_chunk::biome_zoom::noise_sections(chunk)
     });
     NeighbourBiomes::new(target.chunk.min_section(), chunks)
 }
 
 impl VanillaChunkGenerator {
     /// [`take`] plus the starts and references of a chunk from storage.
-    fn take(&self, chunk: &slots::ProtoChunk) -> ProtoChunk {
-        let mut proto = take(chunk);
+    fn take(&self, chunk: &slots::ProtoChunk, job: &Job<'_>) -> ProtoChunk {
+        let mut proto = take(chunk, job);
         if state(chunk).is_none() && chunk.status >= ChunkStatus::StructureStarts {
             for (structure, start) in self.starts_of(chunk) {
                 proto.set_start_for_structure(structure, start);
@@ -554,6 +693,18 @@ impl VanillaChunkGenerator {
 
     /// [`put`] plus the chunk's structure data and generation entities in its stored tags.
     fn put(&self, chunk: &mut slots::ProtoChunk, proto: ProtoChunk) {
+        // References are final after their step and only starts carry pieces that change while
+        // they are placed: without starts and new entities the tags an earlier step of this
+        // generation stored stay as they are.
+        if chunk.status >= ChunkStatus::StructureReferences
+            && chunk.extra.is_some()
+            && state(chunk).is_some()
+            && proto.structure_starts().is_empty()
+            && proto.entities().is_empty()
+        {
+            put(chunk, proto);
+            return;
+        }
         let mut tags = extra(chunk);
         tags.insert(
             "structures",
@@ -648,21 +799,16 @@ impl VanillaChunkGenerator {
         kept.entry(pos).or_insert(starts).clone()
     }
 
-    /// The start of `structure` in the chunk at `pos`, which is `target` or one of the
-    /// neighbours.
+    /// The start of `structure` in the chunk at `pos`, which is one of the targets or one of
+    /// the neighbours.
     fn start_at(
         &self,
-        target: &slots::ProtoChunk,
+        targets: &[slots::ProtoChunk],
         neighbours: &Neighbours<'_>,
         pos: ChunkPos,
         structure: crate::structure::StructureId,
     ) -> Option<Arc<crate::structure::StructureStart>> {
-        let chunk = if pos == target.pos {
-            target
-        } else {
-            neighbours.get(pos)?
-        };
-        self.starts_of(chunk)
+        self.starts_of(chunk_at(targets, neighbours, pos)?)
             .into_iter()
             .find(|(s, _)| *s == structure)
             .map(|(_, start)| start)
@@ -683,6 +829,10 @@ impl ChunkGenerator for VanillaChunkGenerator {
 
     fn tables_in_memory(&self) -> bool {
         self.terrain.is_built()
+    }
+
+    fn jobs_in_flight(&self) -> (usize, usize) {
+        self.in_flight.get()
     }
 
     fn trim_idle(&self) {
@@ -713,10 +863,17 @@ impl ChunkGenerator for VanillaChunkGenerator {
     ) {
         match status {
             ChunkStatus::Biomes => {
-                let mut batch: Vec<ProtoChunk> = targets.iter().map(take).collect();
-                self.terrain.get().generate_biomes(&mut batch);
-                for (target, mut chunk) in targets.iter_mut().zip(batch) {
-                    let sections = chunk.take_sections().into_iter().map(Arc::new).collect();
+                let terrain = self.terrain.get();
+                for target in targets.iter_mut() {
+                    let job = self.in_flight.start();
+                    let mut chunk = take(target, &job);
+                    let blender = terrain.blender(&Area {
+                        center: target,
+                        neighbours,
+                    });
+                    terrain.generate_biomes_blended(&mut chunk, blender.as_deref());
+                    target.noise_biomes = Some(Arc::from(chunk.take_noise_biomes()));
+                    let sections = chunk.take_sections();
                     target.chunk = Chunk::from_sections(
                         target.chunk.min_section(),
                         sections,
@@ -726,7 +883,8 @@ impl ChunkGenerator for VanillaChunkGenerator {
             }
             ChunkStatus::StructureStarts => {
                 for target in targets.iter_mut() {
-                    let mut proto = self.take(target);
+                    let job = self.in_flight.start();
+                    let mut proto = self.take(target, &job);
                     if self.structures {
                         self.terrain
                             .get()
@@ -751,7 +909,8 @@ impl ChunkGenerator for VanillaChunkGenerator {
                                 .map_or_else(ChunkStarts::new, |chunk| self.starts_of(chunk)),
                         }
                     });
-                    let mut proto = self.take(target);
+                    let job = self.in_flight.start();
+                    let mut proto = self.take(target, &job);
                     self.terrain
                         .get()
                         .generate_structure_references(&mut proto, &starts);
@@ -760,12 +919,7 @@ impl ChunkGenerator for VanillaChunkGenerator {
                 }
             }
             ChunkStatus::Terrain => self.terrain_step(targets, neighbours, None),
-            ChunkStatus::Features => {
-                // One target at a time: the features of a chunk write into its 3×3 area.
-                for target in targets.iter_mut() {
-                    self.decorate(target, neighbours, FeatureSteps::ALL);
-                }
-            }
+            ChunkStatus::Features => self.decorate(targets, neighbours, FeatureSteps::ALL),
             _ => {}
         }
     }
@@ -784,15 +938,21 @@ impl ChunkGenerator for VanillaChunkGenerator {
         let _ = self.structure_hook.set(hook);
     }
 
+    fn set_custom_biomes(&self, biomes: Arc<dyn slots::CustomBiomes>) {
+        self.terrain.set_custom_biomes(biomes);
+    }
+
     fn generate_features_steps(
         &self,
         targets: &mut [slots::ProtoChunk],
         neighbours: &mut Neighbours<'_>,
         steps: FeatureSteps,
     ) {
-        for target in targets.iter_mut() {
-            self.decorate(target, neighbours, steps);
-        }
+        self.decorate(targets, neighbours, steps);
+    }
+
+    fn generates_groups(&self) -> bool {
+        true
     }
 }
 
@@ -808,7 +968,11 @@ impl TerrainChunk for HookChunk<'_> {
         let (min_y, base) = (self.0.min_y(), self.0.pos());
         let (bx, bz) = (base.x << 4, base.z << 4);
         for (i, slot) in out.iter_mut().enumerate() {
-            let (x, z, y) = ((i % 16) as i32, ((i / 16) % 16) as i32, (i / 256) as i32);
+            let (x, z, y) = (
+                jcast::len(i % 16),
+                jcast::len((i / 16) % 16),
+                jcast::len(i / 256),
+            );
             *slot = u32::from(self.0.block(bx + x, min_y + y, bz + z).0);
         }
     }
@@ -824,7 +988,11 @@ impl TerrainChunk for HookChunk<'_> {
             if !state.is_valid() {
                 continue;
             }
-            let (x, z, y) = ((i % 16) as i32, ((i / 16) % 16) as i32, (i / 256) as i32);
+            let (x, z, y) = (
+                jcast::len(i % 16),
+                jcast::len((i / 16) % 16),
+                jcast::len(i / 256),
+            );
             let (x, y, z) = (bx + x, min_y + y, bz + z);
             if self.0.block(x, y, z) != state {
                 self.0.set_block(x, y, z, state);
@@ -836,7 +1004,11 @@ impl TerrainChunk for HookChunk<'_> {
         let (qmin, base) = (self.0.min_y() >> 2, self.0.pos());
         let (qx0, qz0) = (base.x << 2, base.z << 2);
         for (i, slot) in out.iter_mut().enumerate() {
-            let (x, z, y) = ((i % 4) as i32, ((i / 4) % 4) as i32, (i / 16) as i32);
+            let (x, z, y) = (
+                jcast::len(i % 4),
+                jcast::len((i / 4) % 4),
+                jcast::len(i / 16),
+            );
             *slot = u32::from(self.0.noise_biome(qx0 + x, qmin + y, qz0 + z));
         }
     }
@@ -850,17 +1022,23 @@ impl VanillaChunkGenerator {
         neighbours: &mut Neighbours<'_>,
         hook: Option<(TerrainSteps, TerrainHook<'_>)>,
     ) {
+        let terrain = self.terrain.get();
+        let job = self.in_flight.start();
         let mut batch: Vec<TerrainJob> = targets
             .iter()
             .map(|target| {
-                let chunk = self.take(target);
+                let chunk = self.take(target, &job);
                 let structures = ReferencedStarts::collect_with(&chunk, |pos, s| {
-                    self.start_at(target, neighbours, pos, s)
+                    self.start_at(std::slice::from_ref(target), neighbours, pos, s)
                 });
                 TerrainJob {
                     chunk,
                     neighbours: neighbour_biomes(target, neighbours),
                     structures,
+                    blender: terrain.blender(&Area {
+                        center: target,
+                        neighbours,
+                    }),
                 }
             })
             .collect();
@@ -870,8 +1048,8 @@ impl VanillaChunkGenerator {
                 self.terrain
                     .get()
                     .generate_terrain_steps(&mut batch, steps, &mut |step, chunk| {
-                        hook(step, &mut HookChunk(chunk))
-                    })
+                        hook(step, &mut HookChunk(chunk));
+                    });
             }
         }
         for (target, job) in targets.iter_mut().zip(batch) {
@@ -879,10 +1057,13 @@ impl VanillaChunkGenerator {
         }
     }
 
-    /// `applyBiomeDecoration` for `target` with its 3×3 area (only the parts of `steps`).
+    /// `applyBiomeDecoration` for every target in order, each with its 3×3 area (only the
+    /// parts of `steps`). A chunk is taken into the generator's working form once, by the first
+    /// decoration that writes into it, and put back once after the last: the targets of a group
+    /// share their areas, and a target sees what the decorations before it wrote.
     fn decorate(
         &self,
-        target: &mut slots::ProtoChunk,
+        targets: &mut [slots::ProtoChunk],
         neighbours: &mut Neighbours<'_>,
         steps: FeatureSteps,
     ) {
@@ -891,26 +1072,68 @@ impl VanillaChunkGenerator {
             structures: steps.structures && self.structures,
             ..steps
         };
+        let job = self.in_flight.start();
+        let mut working: FxHashMap<ChunkPos, ProtoChunk> = FxHashMap::default();
+        for index in 0..targets.len() {
+            let into_finished =
+                self.decorate_one(index, targets, neighbours, &mut working, &job, steps);
+            // What went straight into the sections of finished chunks (ores) stays there.
+            for (pos, state) in into_finished {
+                if let Some(chunk) = neighbours.get_mut(ChunkPos::new(pos.x >> 4, pos.z >> 4)) {
+                    let (x, z) = ((pos.x & 15).cast_unsigned(), (pos.z & 15).cast_unsigned());
+                    let _ = chunk.chunk.set_block(x, pos.y, z, state.0);
+                }
+            }
+        }
+        if working.is_empty() {
+            return;
+        }
+        let mut working: Vec<(ChunkPos, ProtoChunk)> = working.into_iter().collect();
+        working.sort_unstable_by_key(|(pos, _)| *pos);
+        for (pos, proto) in working {
+            if let Some(target) = targets.iter_mut().find(|t| t.pos == pos) {
+                self.put(target, proto);
+            } else if let Some(chunk) = neighbours.get_mut(pos) {
+                self.put(chunk, proto);
+            }
+        }
+    }
+
+    /// The decoration of `targets[index]`: its area comes from `working` or is taken, and goes
+    /// back into `working` (but finished neighbours, which only read). Returns the blocks
+    /// written straight into finished chunks.
+    fn decorate_one(
+        &self,
+        index: usize,
+        targets: &mut [slots::ProtoChunk],
+        neighbours: &mut Neighbours<'_>,
+        working: &mut FxHashMap<ChunkPos, ProtoChunk>,
+        job: &Job<'_>,
+        steps: FeatureSteps,
+    ) -> Vec<(BlockPos, BlockState)> {
+        let target = &targets[index];
         let center = target.pos;
         let positions: [ChunkPos; 9] = std::array::from_fn(|i| {
-            ChunkPos::new(center.x + i as i32 % 3 - 1, center.z + i as i32 / 3 - 1)
+            ChunkPos::new(
+                center.x + jcast::len(i) % 3 - 1,
+                center.z + jcast::len(i) / 3 - 1,
+            )
         });
         #[allow(
             clippy::panic,
             reason = "the scheduler runs the features stage only once the neighbours are there"
         )]
-        let mut area: [ProtoChunk; 9] =
-            std::array::from_fn(|i| {
-                if i == 4 {
-                    self.take(target)
-                } else {
-                    self.take(neighbours.get(positions[i]).unwrap_or_else(|| {
-                        panic!("features of {center:?} need {:?}", positions[i])
-                    }))
-                }
-            });
+        let mut area: [ProtoChunk; 9] = std::array::from_fn(|i| {
+            working.remove(&positions[i]).unwrap_or_else(|| {
+                let chunk = chunk_at(targets, neighbours, positions[i])
+                    .unwrap_or_else(|| panic!("features of {center:?} need {:?}", positions[i]));
+                self.take(chunk, job)
+            })
+        });
+        // `dropNoiseBiomes`: the chunk's biomes per block are final.
+        area[4].take_noise_biomes();
         let structures = ReferencedStarts::collect_with(&area[4], |pos, s| {
-            self.start_at(target, neighbours, pos, s)
+            self.start_at(targets, neighbours, pos, s)
         });
         // Finished neighbours are read-only, as in Vanilla (`ImposterProtoChunk` of a chunk
         // stored or promoted as `full`, #774): nothing of the decoration lands in them.
@@ -921,7 +1144,11 @@ impl VanillaChunkGenerator {
                     .is_some_and(|chunk| chunk.status == ChunkStatus::Full)
         });
         let [a0, a1, a2, a3, a4, a5, a6, a7, a8] = &mut area;
-        let far = FarNeighbours(neighbours);
+        let far = FarNeighbours {
+            working,
+            targets,
+            neighbours,
+        };
         let into_finished = self.terrain.get().generate_features_steps(
             [a0, a1, a2, a3, a4, a5, a6, a7, a8],
             &structures,
@@ -932,21 +1159,27 @@ impl VanillaChunkGenerator {
                 finished,
             ),
         );
+        if target.blending.is_some() {
+            let area_of = Area {
+                center: target,
+                neighbours,
+            };
+            self.terrain
+                .get()
+                .generate_border_ticks(&area_of, &mut area[4]);
+        }
         for (i, proto) in area.into_iter().enumerate() {
-            if i == 4 {
-                self.put(target, proto);
-            } else if !finished[i]
-                && let Some(chunk) = neighbours.get_mut(positions[i])
-            {
+            if finished[i] {
+                continue;
+            }
+            if targets.len() > 1 {
+                working.insert(positions[i], proto);
+            } else if i == 4 {
+                self.put(&mut targets[index], proto);
+            } else if let Some(chunk) = neighbours.get_mut(positions[i]) {
                 self.put(chunk, proto);
             }
         }
-        // What went straight into the sections of finished chunks (ores) stays there.
-        for (pos, state) in into_finished {
-            if let Some(chunk) = neighbours.get_mut(ChunkPos::new(pos.x >> 4, pos.z >> 4)) {
-                let (x, z) = ((pos.x & 15).cast_unsigned(), (pos.z & 15).cast_unsigned());
-                let _ = chunk.chunk.set_block(x, pos.y, z, state.0);
-            }
-        }
+        into_finished
     }
 }

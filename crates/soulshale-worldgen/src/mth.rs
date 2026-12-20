@@ -3,6 +3,8 @@
 //!
 //! Keep Vanilla's operation order, never use `mul_add`, and convert with the helpers below.
 
+use soulshale_base::jcast;
+
 /// Java `Math.min(float, float)`: NaN if either is NaN, and `-0.0 < 0.0`.
 #[inline]
 pub fn min_f(a: f32, b: f32) -> f32 {
@@ -37,6 +39,23 @@ pub fn clamp_f(value: f32, min: f32, max: f32) -> f32 {
 #[inline]
 pub fn lerp_f(alpha: f32, p0: f32, p1: f32) -> f32 {
     p0 + alpha * (p1 - p0)
+}
+
+/// `Upscaler.Coefficients.computeTable`'s alpha of `i` in a cell of `cell_size`:
+/// `(float) i / cellSize`.
+#[inline]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "cell sizes are in 1..=64 and i below them: exact as f32"
+)]
+pub fn upscale_alpha(i: i32, cell_size: i32) -> f32 {
+    i as f32 / cell_size as f32
+}
+
+/// `Upscaler.Coefficients.Linear(1 - alpha, alpha).multiply`: `c1 * a + c2 * b`.
+#[inline]
+pub fn upscale_linear(alpha: f32, a: f32, b: f32) -> f32 {
+    (1.0 - alpha) * a + alpha * b
 }
 
 /// `Mth.lerp2(float…)`.
@@ -86,13 +105,13 @@ pub fn cube_f(x: f32) -> f32 {
 /// `Mth.sqrt(float)`: `(float) Math.sqrt(x)`.
 #[inline]
 pub fn sqrt_f(x: f32) -> f32 {
-    f64::from(x).sqrt() as f32
+    jcast::d2f(f64::from(x).sqrt())
 }
 
 /// `Mth.floor(float)`: `(int) Math.floor(v)`.
 #[inline]
 pub fn floor_f(v: f32) -> i32 {
-    f64::from(v).floor() as i32
+    jcast::d2i(f64::from(v).floor())
 }
 
 /// `Mth.length(float, float)`: `(float) Math.sqrt(lengthSquared)`.
@@ -127,7 +146,7 @@ pub fn round_f(x: f32) -> i32 {
     let floor = x.floor();
     let diff = x - floor;
     let r = if diff >= 0.5 { floor + 1.0 } else { floor };
-    r as i32
+    jcast::f2i(r)
 }
 
 /// `Mth.roundToward(input, multiple)`: rounds `input` up to a multiple of `multiple`.

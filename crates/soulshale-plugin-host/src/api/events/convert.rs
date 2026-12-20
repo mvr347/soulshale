@@ -52,6 +52,11 @@ impl Conv {
         keys::intern(name).unwrap_or(key::NONE)
     }
 
+    /// The block state the server gave as one (`id`), else that of its text.
+    pub(crate) fn state_or(&self, id: Option<u32>, text: &str) -> BlockState {
+        id.unwrap_or_else(|| self.state(text))
+    }
+
     /// The block state of its text; [`block_state::NONE`] for none.
     pub(crate) fn state(&self, text: &str) -> BlockState {
         if text.is_empty() {
@@ -216,12 +221,13 @@ unsafe extern "C" fn set_items(state: *mut c_void, items: Items<ItemStack>) {
         let Some(data) = (unsafe { state.cast::<ItemsData>().as_mut() }) else {
             return;
         };
+        crate::events::bus::note_out_write();
         let (Some(server), Some(plugin)) = (data.server.as_ref(), data.plugin.as_ref()) else {
             return;
         };
         let caller = Caller::new(plugin);
         // SAFETY: the plugin passes `len` stacks valid for the call.
-        let stacks = unsafe { crate::api::generate::items_arg(items) };
+        let stacks = unsafe { items.as_slice() };
         let mut list = String::from("[");
         for &stack in stacks {
             let Ok(snbt) = ItemsGlobal::to_snbt(server.api(), &caller, stack) else {

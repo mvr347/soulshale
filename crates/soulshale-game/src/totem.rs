@@ -9,21 +9,24 @@ use soulshale_protocol::codec::Reader;
 use soulshale_protocol::packets::play::clientbound::EntityEvent;
 use soulshale_world::entity::EntityId;
 
-use crate::effect::EffectHost;
-use crate::effect::consume::ConsumeEffect;
 use crate::item::{self, EquipmentSlot, ItemStack};
-use crate::survival::Effect;
-use crate::survival::damage::{DamageKind, DamageTypes, tag};
+use crate::output::Effect;
+use crate::status::EffectHost;
+use crate::status::consume::ConsumeEffect;
+use soulshale_item::damage::{DamageKind, DamageTypes, tag};
 
 /// The death effects of a stack's `death_protection` component, `None` without one.
-pub fn death_protection(stack: &ItemStack) -> Option<Vec<ConsumeEffect>> {
+pub fn death_protection(
+    data: Option<&soulshale_gamedata::GameData>,
+    stack: &ItemStack,
+) -> Option<Vec<ConsumeEffect>> {
     if stack.is_empty() {
         return None;
     }
     let id = soulshale_data::registry::DATA_COMPONENT_TYPE.id("minecraft:death_protection")?;
     if let Some(p) = stack.patch() {
         if let Some(v) = p.get(id) {
-            return Some(decode_effects(v));
+            return Some(decode_effects(data, v));
         }
         if p.is_removed(id) {
             return None;
@@ -32,12 +35,12 @@ pub fn death_protection(stack: &ItemStack) -> Option<Vec<ConsumeEffect>> {
     item::item_id(stack)
         .info()
         .death_protection
-        .map(crate::consumable::default_effects)
+        .map(soulshale_item::consumable::default_effects)
 }
 
 /// `DeathProtection.STREAM_CODEC`: the list of consume effects.
-fn decode_effects(bytes: &[u8]) -> Vec<ConsumeEffect> {
-    crate::consumable::read_effects(&mut Reader::new(bytes)).unwrap_or_default()
+fn decode_effects(data: Option<&soulshale_gamedata::GameData>, bytes: &[u8]) -> Vec<ConsumeEffect> {
+    soulshale_item::consumable::read_effects(data, &mut Reader::new(bytes)).unwrap_or_default()
 }
 
 /// Whether damage of `kind` may be survived with a totem.
@@ -47,12 +50,13 @@ pub fn can_protect(types: &DamageTypes, kind: DamageKind) -> bool {
 
 /// The first hand (main, then off hand) that holds a death protection item, with its effects.
 pub fn protecting_hand(
+    data: Option<&soulshale_gamedata::GameData>,
     main: &ItemStack,
     off: &ItemStack,
 ) -> Option<(EquipmentSlot, Vec<ConsumeEffect>)> {
-    death_protection(main)
+    death_protection(data, main)
         .map(|e| (EquipmentSlot::MainHand, e))
-        .or_else(|| death_protection(off).map(|e| (EquipmentSlot::OffHand, e)))
+        .or_else(|| death_protection(data, off).map(|e| (EquipmentSlot::OffHand, e)))
 }
 
 /// `DeathProtection.applyEffects` on an effect host (`random` rolls the probabilities): the
@@ -60,6 +64,7 @@ pub fn protecting_hand(
 /// (`PlaySoundConsumeEffect`) and `teleport_randomly` (diameter, directional particles)
 /// through `teleport`.
 pub fn apply_effects(
+    data: Option<&soulshale_gamedata::GameData>,
     effects: &[ConsumeEffect],
     kind: soulshale_data::entity::EntityTypeId,
     host: &mut dyn EffectHost,
@@ -71,12 +76,13 @@ pub fn apply_effects(
         match effect {
             ConsumeEffect::PlaySound(name) => sound(name),
             &ConsumeEffect::Teleport(diameter, particles) => teleport(diameter, particles),
-            _ => crate::effect::consume::apply_status_by(
+            _ => crate::status::consume::apply_status_by(
+                data,
                 effect,
                 kind,
                 host,
                 random,
-                Some(crate::effect::active::effect_cause::TOTEM),
+                Some(crate::status::active::effect_cause::TOTEM),
             ),
         }
     }
@@ -85,12 +91,13 @@ pub fn apply_effects(
 /// `PlaySoundConsumeEffect.apply`: `playSound(null, entity.blockPosition(), sound,
 /// entity.getSoundSource(), 1, 1)`.
 pub fn play_consume_sound(
+    seeds: &crate::seeds::Seeds,
     out: &mut Vec<Effect>,
     pos: soulshale_base::Vec3,
     sound: &str,
     source: soulshale_protocol::packets::play::clientbound::SoundSource,
 ) {
-    crate::survival::play_sound(
+    crate::output::play_sound(
         out,
         None,
         soulshale_base::Vec3::new(
@@ -102,7 +109,7 @@ pub fn play_consume_sound(
         source,
         1.0,
         1.0,
-        crate::survival::sound_seed(),
+        crate::output::sound_seed(seeds),
     );
 }
 

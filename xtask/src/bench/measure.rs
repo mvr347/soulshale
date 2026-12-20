@@ -6,7 +6,8 @@ use super::{
 };
 use crate::Result;
 use crate::loadtest::{
-    self, Options, Session, Target, bench_cmd, bench_json, install, round, show,
+    self, BOTS_SATURATED_PERCENT, Options, Session, Target, bench_cmd, bench_json, install, round,
+    show,
 };
 use serde_json::{Value, json};
 use servers::target_of;
@@ -19,9 +20,6 @@ const EXTRA_RUNS: usize = 2;
 /// Repeated runs whose headlines differ by more than this share of their median (max − min) are
 /// marked unreliable: the benchmark server (a VM on a shared host) did not hold still.
 const MAX_DEVIATION_PERCENT: f64 = 30.0;
-/// Load bots busier than this share (in percent) of each of their CPUs cannot drive more
-/// players: what a step then measures is the load generator.
-const BOTS_SATURATED_PERCENT: f64 = 90.0;
 
 /// One run of a scenario on a server: the result with its limits, the host load during it and
 /// the headline; the instance is stopped afterwards.
@@ -53,6 +51,9 @@ fn measure_once(ctx: &mut Ctx, scenario: &Scenario, server: &str) -> Value {
             "   host overloaded during the run (load {} per CPU, steal {} %): unreliable",
             result["load"]["host_load_per_cpu"], result["load"]["steal_percent"],
         );
+    }
+    if scenario.name == "join-storm" {
+        result["bot_cpus"] = ctx.hardware["bots"]["cpus"].clone();
     }
     result["headline"] = headline(scenario, &result);
     println!(
@@ -121,6 +122,50 @@ pub(super) fn measure(ctx: &mut Ctx, scenario: &Scenario, server: &str, repeat: 
             println!("   run again on a quiet host");
         }
     }
+    summarize(scenario, runs)
+}
+
+fn summarize(scenario: &Scenario, mut runs: Vec<Value>) -> Value {
+    let Kind::Weak { steps, .. } = &scenario.kind else {
+        return select_run(scenario, runs);
+    };
+    // Preserve attempt order, including overloaded and incomplete runs, before median selection.
+    let mut samples = Vec::with_capacity(runs.len());
+    for (i, run) in runs.iter_mut().enumerate() {
+        let mut phases = match run
+            .as_object_mut()
+            .and_then(|obj| obj.shift_remove("phases"))
+        {
+            Some(Value::Array(phases)) => phases,
+            _ => Vec::new(),
+        };
+        for &(_, movement, _) in steps.iter().skip(phases.len()) {
+            phases.push(json!({
+                "movement": movement, "mspt": null, "tick_ns": null, "cpu_stat": null,
+                "max_received_ms": null, "nr_periods": null, "nr_throttled": null, "throttled_usec": null,
+            }));
+        }
+        for phase in &phases {
+            println!(
+                "   run {} {}: MSPT p99 {} max {} ms, throttled {} us",
+                i + 1,
+                phase["movement"].as_str().unwrap_or("-"),
+                show(&phase["mspt"]["p99"]),
+                show(&phase["mspt"]["max"]),
+                show(&phase["throttled_usec"]),
+            );
+        }
+        samples.push(json!({
+            "run": i + 1, "status": run["status"], "load": run["load"],
+            "max_mspt": run["max_mspt"], "phases": phases,
+        }));
+    }
+    let mut result = select_run(scenario, runs);
+    result["weak_runs"] = Value::Array(samples);
+    result
+}
+
+fn select_run(scenario: &Scenario, mut runs: Vec<Value>) -> Value {
     if runs.len() == 1 {
         return runs.pop().unwrap_or(Value::Null);
     }
@@ -232,6 +277,7 @@ fn run_one(ctx: &mut Ctx, scenario: &Scenario, server: &str) -> Result<Value> {
         Kind::Built { setup, cycle } => built(ctx, server, target, *setup, *cycle),
         Kind::Pregen => pregen(ctx, target),
         Kind::Save => save(ctx, server, target),
+        Kind::Chunks => super::chunks::chunks(ctx, server, target, profile),
         Kind::Weak {
             limits,
             steps,
@@ -262,10 +308,17 @@ fn weak(
         let idle = bench_json(&ctx.host, &["idle", target.name(), "30"])?;
         let mut o = options(steps, settle, hold);
         o.join_rate = 1.0;
+        o.tick_samples = true;
         let mut session = Session::open(&ctx.host, target, &o, &[])?;
         let measured = loadtest::ramp(&o, &mut session);
+        let phases = std::mem::take(&mut session.phases);
         session.close();
-        let measured = measured?;
+        let measured = match measured {
+            Ok(steps) => steps,
+            Err(e) => {
+                return Ok(json!({"status": "error", "note": first_line(&e), "phases": phases}));
+            }
+        };
         let max_mspt = measured
             .iter()
             .filter_map(|s| s["mspt"]["max"].as_f64())
@@ -274,6 +327,7 @@ fn weak(
             .iter()
             .filter_map(|s| s["bots"]["teleports"].as_u64())
             .sum();
+        let bot_cpus = ctx.hardware["bots"]["cpus"].as_f64();
         let mut result = json!({
             "cpu_quota_percent": ctx.limits["cpu_quota_percent"],
             "memory_limit_mib": ctx.limits["memory_max_mib"],
@@ -281,8 +335,9 @@ fn weak(
             "idle_rss_mib": idle["rss_mib"],
             "idle_cpu_percent": idle["cpu_percent"],
             "max_mspt": round(max_mspt),
+            "phases": phases,
             "teleports": teleports,
-            "steps": measured.iter().map(compact_step).collect::<Vec<_>>(),
+            "steps": measured.iter().map(|s| compact_step(s, bot_cpus)).collect::<Vec<_>>(),
         });
         if measured.len() < o.steps.len() {
             result["status"] = json!("failed");
@@ -306,12 +361,26 @@ pub(super) fn reset(ctx: &mut Ctx, name: &str, limits: &str) -> Result<()> {
 /// asked for: a run in another profile measures another configuration under this one's name
 /// (#656: `soulshale-paper` rows that ran the `vanilla` profile).
 fn start(host: &str, target: Target, profile: Option<&str>) -> Result<Value> {
+    start_with(host, target, profile, &[])
+}
+
+/// [`start`] with environment variables for this start of Soulshale (`NAME=value`).
+pub(super) fn start_with(
+    host: &str,
+    target: Target,
+    profile: Option<&str>,
+    env: &[&str],
+) -> Result<Value> {
     if target == Target::Soulshale {
         // A load test's rules drop-in sorts after the bench's profile drop-in and would win.
         crate::loadtest::clear_rules(host)?;
     }
     let mut args = vec!["start", target.name()];
-    args.extend(profile);
+    if profile.is_some() || !env.is_empty() {
+        // `start` reads the environment after the profile.
+        args.push(profile.unwrap_or("vanilla"));
+        args.extend(env);
+    }
     let started = bench_json(host, &args)?;
     if let (Target::Soulshale, Some(want)) = (target, profile) {
         let used = used_profile(host)?;
@@ -372,7 +441,61 @@ pub(super) fn fresh_start(
             started["version"].as_str().unwrap_or("?"),
         ));
     }
+    // Velocity answers a status ping of an unknown client with the newest protocol it knows;
+    // an older one refuses every bot (outdated_client) and the ramp only ends at 0 players.
+    if matches!(target, Target::Velocity)
+        && started["protocol"].as_i64().is_none_or(|p| p < expected)
+    {
+        return Err(format!(
+            "unsupported: Velocity knows protocols up to {}, the bots speak {expected}: pin a \
+             newer VELOCITY_JAR in scripts/bench/references.env and provision the host",
+            started["protocol"],
+        ));
+    }
     Ok(started)
+}
+
+/// Before the first scenario: the jars of the Java reference servers among `servers` (Vanilla,
+/// Paper) must speak the bots' protocol, read from the jars without starting them. Fails the
+/// whole run when one does not: measured against an older Minecraft version, every scenario of
+/// that server would only end as unsupported. Keeps each jar's name, version and release
+/// channel for the published environment.
+pub(super) fn check_references(ctx: &mut Ctx, servers: &[&str]) -> Result<()> {
+    let expected = protocol(ctx.root)?;
+    let mut wrong = Vec::new();
+    for server in servers {
+        let (target, _) = target_of(server)?;
+        if !matches!(target, Target::Paper | Target::Vanilla) {
+            continue;
+        }
+        let jar = bench_json(&ctx.host, &["jar", target.name()]).map_err(|e| {
+            format!("{server}: cannot read its jar ({e}); check the benchmark host")
+        })?;
+        let name = jar["jar"].as_str().unwrap_or("?").to_owned();
+        println!(
+            "{server}: {name}, Minecraft {}, protocol {}",
+            jar["version"].as_str().unwrap_or("?"),
+            jar["protocol"]
+        );
+        if jar["protocol"].as_i64() != Some(expected) {
+            wrong.push(format!(
+                "{server}: {name} speaks protocol {} (Minecraft {}), the bots speak {expected}",
+                jar["protocol"],
+                jar["version"].as_str().unwrap_or("?"),
+            ));
+        }
+        ctx.jars.insert((*server).to_owned(), jar);
+    }
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the comparison servers on {} do not match the pinned Minecraft version \
+         (data/vanilla/version.toml):\n- {}\nPin Paper with `cargo xtask bench pins` (Vanilla \
+         follows data/vanilla/version.toml), then update the benchmark host.",
+        ctx.host,
+        wrong.join("\n- ")
+    ))
 }
 
 fn startup(ctx: &mut Ctx, server: &str, target: Target, profile: Option<&str>) -> Result<Value> {
@@ -398,6 +521,7 @@ pub(super) fn options(steps: &[Step], settle: u64, hold: u64) -> Options {
         steps: steps.iter().map(|s| s.0).collect(),
         movements: steps.iter().map(|s| s.1.to_owned()).collect(),
         rates: steps.iter().map(|s| s.2).collect(),
+        tick_samples: false,
         hold: Duration::from_secs(hold),
         settle: Duration::from_secs(settle),
         join_rate: 20.0,
@@ -425,9 +549,7 @@ fn players(
     hold: u64,
 ) -> Result<Value> {
     fresh_start(ctx, server, target, profile)?;
-    if steps
-        .iter()
-        .any(|s| s.1.starts_with("straight") || s.1.starts_with("spread"))
+    if steps.iter().any(|s| fast_movement(s.1))
         && !matches!(target, Target::Velocity | Target::SoulshaleProxy)
     {
         // Fast flight is not a cheat here: no server teleports the bots back. A server
@@ -446,9 +568,10 @@ fn players(
     let last = measured.last().cloned().unwrap_or_default();
     let wanted = *o.steps.last().unwrap_or(&0);
     let reached = last["players"].as_u64().unwrap_or(0);
+    let bot_cpus = ctx.hardware["bots"]["cpus"].as_f64();
     let mut result = json!({
-        "max_players_under_50ms": loadtest::max_players_under(&measured, 50.0),
-        "steps": measured.iter().map(compact_step).collect::<Vec<_>>(),
+        "max_players_under_50ms": loadtest::max_players_under(&measured, 50.0, bot_cpus),
+        "steps": measured.iter().map(|s| compact_step(s, bot_cpus)).collect::<Vec<_>>(),
     });
     if measured.len() < o.steps.len() || reached * 100 < wanted * 95 {
         let failed_at = o
@@ -460,7 +583,7 @@ fn players(
         // crashed or dropped them has none left).
         let peak = last["peak_players"].as_u64().unwrap_or(reached);
         // The steps before stand when the load generator was the limit: the server did not fail.
-        if let Some(why) = generator_limit(&last, ctx.hardware["bots"]["cpus"].as_f64()) {
+        if let Some(why) = generator_limit(&last, bot_cpus) {
             result["note"] = json!(format!(
                 "ramp ended at {failed_at} players ({peak} online): {why}, a limit of the \
                  benchmark machine, not of the server"
@@ -480,15 +603,30 @@ fn players(
     Ok(result)
 }
 
+/// Whether bots with the movement `spec` move faster than Vanilla's movement check allows:
+/// fast flight and hops.
+fn fast_movement(spec: &str) -> bool {
+    let mode = spec.split(':').next().unwrap_or_default();
+    matches!(
+        mode,
+        "straight" | "spread" | "zigzag" | "circle" | "backforth" | "glide" | "hop" | "mix"
+    )
+}
+
 /// Why a step that was not reached measured the load generator instead of the server: its load
 /// bot ended, or the bots used (almost) all of their `bot_cpus` CPUs while it ramped or held.
-/// A server that stopped failed whatever the bots did.
+/// A server that stopped failed whatever the bots did, and so did one that refused or timed out
+/// logins: busy bots there are a symptom of the overloaded server (resent movement, corrections),
+/// not the reason the ramp ended.
 fn generator_limit(step: &Value, bot_cpus: Option<f64>) -> Option<String> {
     if step["server_stopped"] == true {
         return None;
     }
     if let Some(status) = step["bots_ended"].as_str() {
         return Some(format!("the load bot ended ({status})"));
+    }
+    if step["bots"]["failed"].as_u64().unwrap_or(0) > 0 {
+        return None;
     }
     if let Some(why) = step["bots_saturated"].as_str() {
         return Some(why.to_owned());
@@ -502,8 +640,9 @@ fn generator_limit(step: &Value, bot_cpus: Option<f64>) -> Option<String> {
         .then(|| format!("the load bots used {busiest:.0} % of their {cpus} CPUs"))
 }
 
-/// The step metrics kept in the published results.
-fn compact_step(step: &Value) -> Value {
+/// The step metrics kept in the published results; `invalid` says why the step measured the
+/// load bots instead of the server ([`loadtest::step_invalid`]).
+fn compact_step(step: &Value, bot_cpus: Option<f64>) -> Value {
     let pick = |path: &[&str]| {
         let mut v = step;
         for p in path {
@@ -511,7 +650,7 @@ fn compact_step(step: &Value) -> Value {
         }
         v.clone()
     };
-    json!({
+    let mut compact = json!({
         "target": step["target"],
         "players": step["players"],
         "movement": step["movement"],
@@ -541,8 +680,20 @@ fn compact_step(step: &Value) -> Value {
         "flight_blocks_per_s_per_bot": pick(&["bots", "flight_blocks_per_s_per_bot"]),
         "stalled_percent": pick(&["bots", "stalled_percent"]),
         "teleports": pick(&["bots", "teleports"]),
+        "chunks_duplicate_percent": pick(&["bots", "chunks_duplicate_percent"]),
+        "chunks_short_lived_percent": pick(&["bots", "chunks_short_lived_percent"]),
+        "chunks_out_of_order_percent": pick(&["bots", "chunks_out_of_order_percent"]),
+        "hop_ms_p50": pick(&["bots", "hop_ms_p50"]),
+        "hop_ms_p95": pick(&["bots", "hop_ms_p95"]),
+        // Soulshale only: its chunk work for nothing in the step.
+        "chunk_work": pick(&["server", "chunk_work"]),
         // Server CPU per chunk the bots received: steadier than wall time on a busy machine.
         "cpu_ms_per_chunk": match (step["server"]["cpu_percent"].as_f64(), step["bots"]["chunks_per_s"].as_f64()) {
+            (Some(cpu), Some(chunks)) if chunks > 0.0 => round(Some(cpu * 10.0 / chunks)),
+            _ => Value::Null,
+        },
+        // The same per chunk that was of use (not sent twice, not gone again within a second).
+        "cpu_ms_per_useful_chunk": match (step["server"]["cpu_percent"].as_f64(), step["bots"]["useful_chunks_per_s"].as_f64()) {
             (Some(cpu), Some(chunks)) if chunks > 0.0 => round(Some(cpu * 10.0 / chunks)),
             _ => Value::Null,
         },
@@ -556,6 +707,45 @@ fn compact_step(step: &Value) -> Value {
         "ramp_bots_cpu_percent": step["ramp_bots_cpu_percent"],
         "bots_ended": step["bots_ended"],
         "bots_saturated": step["bots_saturated"],
+        "invalid": loadtest::step_invalid(step, bot_cpus),
         "errors": step["errors"],
-    })
+    });
+    compact["ramp_complete"] = step["ramp_complete"].clone();
+    compact
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weak_preserves_spikes_outside_the_median_run() {
+        let scenario = super::super::SCENARIOS
+            .iter()
+            .find(|s| s.name == "weak")
+            .unwrap();
+        let mut spike = json!({
+            "status": "ok", "max_mspt": 12.43, "headline": 12.43,
+            "phases": [
+                {"movement": "straight:sprint", "mspt": {"max": 7.0}},
+                {"movement": "straight:10", "mspt": {"max": 12.43, "p99": 6.2},
+                 "tick_ns": [6200000, 12430000], "throttled_usec": 0}
+            ]
+        });
+        let single = summarize(scenario, vec![spike.clone()]);
+        assert!(single.get("repeats").is_none());
+        assert_eq!(single["weak_runs"][0]["phases"], spike["phases"]);
+        spike["load"] = json!({"unreliable": true});
+        let quiet = json!({"status": "ok", "max_mspt": 8.5, "headline": 8.5});
+        let result = summarize(scenario, vec![spike.clone(), quiet]);
+        assert_eq!(result["headline"], 8.5);
+        assert_eq!(result["repeats"]["headlines"], json!([12.43, 8.5]));
+        assert_eq!(result["repeats"]["quiet_runs"], 1);
+        assert_eq!(result["weak_runs"][0]["phases"], spike["phases"]);
+        assert_eq!(
+            result["weak_runs"][1]["phases"][1]["movement"],
+            "straight:10"
+        );
+        assert!(result["weak_runs"][1]["phases"][1]["throttled_usec"].is_null());
+    }
 }

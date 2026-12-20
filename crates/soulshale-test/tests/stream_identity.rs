@@ -3,14 +3,13 @@
 //! stale blocks is caught ([`soulshale_test::stream_identity`]).
 
 #[test]
-#[ignore = "quick tier: cargo xtask parity quick"]
 fn stream_identity_16_players() {
     let summary = soulshale_test::stream_identity::check(16).unwrap_or_else(|e| panic!("{e}"));
     println!("{summary}");
 }
 
 #[test]
-#[ignore = "nightly (scripts/testserver/nightly.sh)"]
+#[ignore = "nightly"]
 fn stream_identity_64_players() {
     let summary = soulshale_test::stream_identity::check(64).unwrap_or_else(|e| panic!("{e}"));
     println!("{summary}");

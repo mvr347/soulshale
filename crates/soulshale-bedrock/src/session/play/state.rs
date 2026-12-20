@@ -246,6 +246,8 @@ impl Session {
             E::WIN_GAME => self.java_win_game(),
             // `PLAY_ARROW_HIT_SOUND`: the ding of an arrow hitting another player.
             6 => self.own_sound("minecraft:entity.arrow.hit_player", 0.18, 0.45),
+            // `PUFFER_FISH_STING` (Bedrock has no sting sound: the closest one).
+            9 => self.own_sound("minecraft:entity.puffer_fish.sting", 1.0, 1.0),
             // `GUARDIAN_ELDER_EFFECT`: the elder guardian's curse in front of the camera.
             10 => {
                 let own = self.own_runtime();
@@ -418,7 +420,7 @@ impl Session {
         let own = self.own_runtime();
         let dims = if same {
             // Bedrock drops its chunks only on a dimension change: pass through another one.
-            [Some(if dim == 0 { 1 } else { 0 }), Some(dim)]
+            [Some(i32::from(dim == 0)), Some(dim)]
         } else {
             [Some(dim), None]
         };

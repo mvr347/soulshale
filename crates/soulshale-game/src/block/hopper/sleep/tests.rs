@@ -4,8 +4,8 @@
 
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
 use soulshale_data::block::ids;
+use soulshale_data::block::property::{ENABLED, FACING};
 use soulshale_data::item::ids as items;
-use soulshale_worldgen::behaviour::StateExt;
 
 use crate::block::container::items_mut;
 use crate::item::ItemStack;
@@ -18,21 +18,21 @@ const BELOW: BlockPos = BlockPos::new(4, -60, 4);
 const ABOVE: BlockPos = BlockPos::new(4, -58, 4);
 const EAST: BlockPos = BlockPos::new(5, -59, 4);
 
-/// A world with sleeping hoppers and one without.
-struct Twin([Level; 2]);
+/// A world with sleeping hoppers and one without (boxed: a level is large).
+struct Twin([Box<Level>; 2]);
 
 impl Twin {
     fn new() -> Twin {
         let mut awake = flat_level();
         awake.settings.hopper_sleep = false;
-        let mut twin = Twin([flat_level(), awake]);
+        let mut twin = Twin([Box::new(flat_level()), Box::new(awake)]);
         twin.apply(|l| place(l, HOPPER, ids::HOPPER));
         twin
     }
 
     fn apply(&mut self, f: impl Fn(&mut Level)) {
         for level in &mut self.0 {
-            f(level);
+            f(level.as_mut());
         }
     }
 
@@ -203,7 +203,7 @@ fn block_changes_wake() {
     twin.ticks(12);
     assert!(twin.asleep());
     twin.apply(|l| {
-        let state = l.block(HOPPER).set_direction("facing", Direction::East);
+        let state = l.block(HOPPER).set(FACING, Direction::East);
         l.set_block(HOPPER, state, update::ALL);
     });
     twin.tick();
@@ -211,12 +211,12 @@ fn block_changes_wake() {
     // Powered and unpowered again without any other change: still nothing to do.
     twin.ticks(40);
     twin.apply(|l| {
-        let state = l.block(HOPPER).set_flag("enabled", false);
+        let state = l.block(HOPPER).set(ENABLED, false);
         l.set_block(HOPPER, state, update::CLIENTS);
     });
     twin.ticks(3);
     twin.apply(|l| {
-        let state = l.block(HOPPER).set_flag("enabled", true);
+        let state = l.block(HOPPER).set(ENABLED, true);
         l.set_block(HOPPER, state, update::CLIENTS);
     });
     twin.ticks(3);
@@ -292,5 +292,46 @@ fn cooldowns_run_on() {
     twin.apply(|l| put(l, ABOVE, 0, items::STONE, 3));
     twin.ticks(60);
     assert_eq!(count(&twin.0[0], BELOW), 3);
+    assert!(twin.asleep());
+}
+
+/// Neighbours that tick without changing a slot (a burning furnace above, a shulker box lid
+/// below) let the hopper sleep; the furnace's next result wakes it.
+#[test]
+fn busy_neighbours_let_it_sleep() {
+    let data = crate::menu::tests::install_data();
+    let mut twin = Twin::new();
+    twin.apply(|l| l.set_game_data(Some(std::sync::Arc::clone(&data))));
+    twin.apply(|l| {
+        place(l, BELOW, ids::SHULKER_BOX);
+        place(l, ABOVE, ids::FURNACE);
+        put(l, ABOVE, 0, items::COBBLESTONE, 2);
+        put(l, ABOVE, 1, items::COAL, 1);
+    });
+    // Set without its cook time, the first item is done at once and goes through.
+    twin.ticks(20);
+    let moved = |twin: &Twin| count(&twin.0[0], BELOW) + twin.hopper_items();
+    assert_eq!(moved(&twin), 1);
+    assert!(twin.asleep(), "the furnace burns, nothing to pull yet");
+    twin.ticks(100);
+    assert!(twin.asleep(), "the furnace still burns");
+    twin.ticks(100);
+    assert_eq!(moved(&twin), 2, "the next result went through");
+    twin.ticks(20);
+    assert!(twin.asleep());
+}
+
+/// A mob standing on the hopper (neither a container nor an item) lets it sleep.
+#[test]
+fn mobs_let_it_sleep() {
+    let mut twin = Twin::new();
+    twin.apply(|l| {
+        place(l, BELOW, ids::CHEST);
+        load(
+            l,
+            "{id:\"minecraft:cow\",UUID:[I;1,2,3,5],Pos:[4.5d,-58.0d,4.5d]}",
+        );
+    });
+    twin.ticks(5);
     assert!(twin.asleep());
 }

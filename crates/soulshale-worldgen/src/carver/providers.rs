@@ -9,8 +9,10 @@
 //! everything else dispatches on `type`.
 
 use serde_json::Value;
+use soulshale_base::jcast;
 use soulshale_base::math::{clamp_f, clamp_i};
 use soulshale_base::random::RandomSource;
+use soulshale_base::random::mth_next_int as next_int;
 
 use crate::Error;
 pub use crate::anchor::{VerticalAnchor, WorldGenerationContext};
@@ -247,7 +249,11 @@ impl IntProvider {
             } => {
                 // `(int) Mth.clamp(Mth.normal(…), (float) min, (float) max)`.
                 let value = normal(random, *mean, *deviation);
-                clamp_f(value, *min_inclusive as f32, *max_inclusive as f32) as i32
+                jcast::f2i(clamp_f(
+                    value,
+                    jcast::i2f(*min_inclusive),
+                    jcast::i2f(*max_inclusive),
+                ))
             }
             Self::Trapezoid {
                 min_inclusive,
@@ -620,20 +626,9 @@ pub fn random_between<R: RandomSource>(random: &mut R, min: f32, max_exclusive: 
     random.next_float() * (max_exclusive - min) + min
 }
 
-/// `Mth.nextInt(random, minInclusive, maxInclusive)`.
-pub fn next_int<R: RandomSource>(random: &mut R, min_inclusive: i32, max_inclusive: i32) -> i32 {
-    if min_inclusive >= max_inclusive {
-        min_inclusive
-    } else {
-        random
-            .next_int_bounded(max_inclusive.wrapping_sub(min_inclusive).wrapping_add(1))
-            .wrapping_add(min_inclusive)
-    }
-}
-
 /// `Mth.normal(random, mean, deviation)`: `mean + (float) random.nextGaussian() * deviation`.
 pub fn normal<R: RandomSource>(random: &mut R, mean: f32, deviation: f32) -> f32 {
-    mean + random.next_gaussian() as f32 * deviation
+    mean + jcast::d2f(random.next_gaussian()) * deviation
 }
 
 fn field<'v>(json: &'v Value, name: &str) -> Result<&'v Value, Error> {
@@ -661,7 +656,7 @@ fn int_field(json: &Value, name: &str) -> Result<i32, Error> {
 /// `Codec.FLOAT`: the JSON number narrowed to `float`.
 fn float_value(json: &Value, what: &str) -> Result<f32, Error> {
     json.as_f64()
-        .map(|v| v as f32)
+        .map(jcast::d2f)
         .ok_or_else(|| Error::new(format!("{what}: not a number: {json}")))
 }
 

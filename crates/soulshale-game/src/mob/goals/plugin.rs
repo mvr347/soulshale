@@ -1,4 +1,4 @@
-//! Plugin goals (`soulshale_abi::GoalSpec`): goals a plugin adds to one mob. The mob's goal or
+//! Plugin goals ([`PluginGoal`]): goals a plugin adds to one mob. The mob's goal or
 //! target selector runs them after its Vanilla goals, as Paper appends custom goals to
 //! `GoalSelector.availableGoals`: with the same priorities, `Goal.Flag` locks and
 //! `canUse`/`canContinueToUse`/`start`/`stop`/`tick` calls. A plugin goal's tick says what
@@ -8,22 +8,22 @@
 //! The goals live out of line in [`PluginGoals`] of the world's entities: a mob without plugin
 //! goals keeps Vanilla's goal list, order and random draws, and a world without any costs one
 //! emptiness check per selector tick. They are dropped (freeing the plugin's data) when the
-//! mob is removed or unloaded ([`crate::entities::Entities::despawn`]).
+//! mob is removed or unloaded ([`crate::state::Entities::despawn`]).
 
-use soulshale_abi::{
-    ai::goal_action, ai::goal_clear, ai::goal_flag, events::event, events::target_reason,
-};
+use crate::actions::{ArmorStand, Game};
+
+use crate::hooks::EventKind;
+use crate::hooks::codes::{goal_action, goal_clear, goal_flag, target_reason};
 use soulshale_base::Vec3;
 use std::sync::Arc;
 
-use soulshale_base::hash::FxHashMap;
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::{NO_SLOT, Unit, Which};
-use crate::entities::Entities;
 use crate::hooks::{GameHooks, GoalAction, GoalMob, PluginGoal};
 use crate::mob::brain::MemoryType;
 use crate::mob::{MobData, Tick, nav};
+use crate::state::Entities;
 
 /// The most plugin goals one selector of a mob takes.
 pub const MAX_GOALS: usize = 64;
@@ -34,27 +34,8 @@ const MAX_SPEED: f64 = 100.0;
 /// How far from the origin a goal may send its mob or look (the world border's limit).
 const MAX_COORD: f64 = 3.0e7;
 
-/// One plugin goal of a mob (`WrappedGoal`).
-#[derive(Debug)]
-struct Slot {
-    id: u64,
-    goal: Arc<dyn PluginGoal>,
-    running: bool,
-}
-
-/// The plugin goals of one mob and the Vanilla goals a plugin cleared.
-#[derive(Debug, Default)]
-struct MobGoals {
-    goals: Vec<Slot>,
-    targets: Vec<Slot>,
-    /// `goal_clear` bits of the Vanilla goals to remove with the mob's next selector tick
-    /// (stopping a running goal needs the tick).
-    clear: u32,
-    /// Keys of Vanilla goals of the goal selector to remove with its next tick.
-    remove_goals: Vec<String>,
-    /// Keys of Vanilla goals of the target selector to remove with its next tick.
-    remove_targets: Vec<String>,
-}
+pub use crate::state::mob::goals::plugin::PluginGoals;
+use crate::state::mob::goals::plugin::{MobGoals, Slot};
 
 impl MobGoals {
     fn list(&self, which: Which) -> &Vec<Slot> {
@@ -85,14 +66,6 @@ impl MobGoals {
             && self.remove_goals.is_empty()
             && self.remove_targets.is_empty()
     }
-}
-
-/// The plugin goals of the mobs of one world.
-#[derive(Debug, Default)]
-pub struct PluginGoals {
-    mobs: FxHashMap<EntityId, MobGoals>,
-    /// The last goal id handed out.
-    next_id: u64,
 }
 
 impl PluginGoals {
@@ -134,11 +107,13 @@ fn flags_of(goal: &dyn PluginGoal) -> u8 {
 }
 
 /// Adds a plugin goal to a mob (`GoalSelector.addGoal`, after its Vanilla goals); returns its
-/// id. `None` when `mob` is no mob or the selector is full ([`MAX_GOALS`]); the goal is then
-/// dropped.
-pub fn add(ents: &mut Entities, mob: EntityId, goal: Box<dyn PluginGoal>) -> Option<u64> {
-    let which = which_of(goal.as_ref());
-    let m = ents.mob(mob)?;
+/// id. When `mob` is no mob or the selector is full ([`MAX_GOALS`]) the goal comes back
+/// unchanged: the caller decides who frees its data (a refused plugin registration must not).
+pub fn add<G: PluginGoal + 'static>(ents: &mut Entities, mob: EntityId, goal: G) -> Result<u64, G> {
+    let which = which_of(&goal);
+    let Some(m) = ents.mob(mob) else {
+        return Err(goal);
+    };
     let vanilla = match which {
         Which::Goals => m.goals.slots.len(),
         Which::Targets => m.targets.slots.len(),
@@ -151,16 +126,16 @@ pub fn add(ents: &mut Entities, mob: EntityId, goal: Box<dyn PluginGoal>) -> Opt
         if entry.is_empty() {
             all.mobs.remove(&mob);
         }
-        return None;
+        return Err(goal);
     }
     all.next_id += 1;
     let id = all.next_id;
     list.push(Slot {
         id,
-        goal: Arc::from(goal),
+        goal: Arc::new(goal),
         running: false,
     });
-    Some(id)
+    Ok(id)
 }
 
 /// Removes a plugin goal of the mob `t` ticks (`GoalSelector.removeGoal`: a running goal
@@ -207,7 +182,7 @@ pub fn remove(t: &mut Tick<'_, '_>, id: u64) -> bool {
         if let Some(view) = view(t) {
             slot.goal.stop(t, &view);
         }
-        let hooks = t.level.hooks_for(event::ENTITY_TARGET);
+        let hooks = t.level.hooks_for(EventKind::EntityTarget);
         stopped(
             hooks.as_deref(),
             t.ents,
@@ -431,7 +406,7 @@ pub(super) fn stop(t: &mut Tick<'_, '_>, which: Which, j: usize) {
     if !t.exists() {
         return;
     }
-    let hooks = t.level.hooks_for(event::ENTITY_TARGET);
+    let hooks = t.level.hooks_for(EventKind::EntityTarget);
     stopped(hooks.as_deref(), t.ents, t.id, which, flags);
 }
 
@@ -510,7 +485,7 @@ fn act(t: &mut Tick<'_, '_>, action: &GoalAction) {
             }
         };
         if target != target_of(t.ents.mob(t.id)) {
-            let hooks = t.level.hooks_for(event::ENTITY_TARGET);
+            let hooks = t.level.hooks_for(EventKind::EntityTarget);
             change_target(
                 hooks.as_deref(),
                 t.ents,
@@ -528,7 +503,9 @@ pub fn goal_mob(ents: &Entities, mob: EntityId, game_time: i64) -> Option<GoalMo
     let m = ents.mob(mob)?;
     let (pos, rot) = (e.pos(), e.rot());
     let target = target_of(Some(m)).and_then(|id| ents.store.get(id));
-    let target_pos = target.as_ref().map_or(Vec3::ZERO, |t| t.pos());
+    let target_pos = target
+        .as_ref()
+        .map_or(Vec3::ZERO, soulshale_world::entity::EntityRef::pos);
     Some(GoalMob {
         mob: e.uuid(),
         pos: [pos.x, pos.y, pos.z],
@@ -537,7 +514,9 @@ pub fn goal_mob(ents: &Entities, mob: EntityId, game_time: i64) -> Option<GoalMo
         health: m.health,
         on_ground: e.flags().contains(EntityFlags::ON_GROUND),
         navigating: m.nav.is_in_progress(),
-        target: target.as_ref().map_or(0, |t| t.uuid()),
+        target: target
+            .as_ref()
+            .map_or(0, soulshale_world::entity::EntityRef::uuid),
         target_pos: [target_pos.x, target_pos.y, target_pos.z],
         game_time,
     })
@@ -562,10 +541,10 @@ pub fn valid_target(ents: &Entities, mob: EntityId, target: EntityId) -> bool {
         return !p.survival.is_dead_or_dying() && !p.unseen_or_creative();
     }
     ents.mob(target)
-        .is_some_and(|m| m.is_alive() && crate::decoration::stand::attackable(m))
+        .is_some_and(|m| m.is_alive() && Game::stand_attackable(m))
 }
 
-/// `Mob.setTarget` with the plugins' target event ([`event::ENTITY_TARGET`], `reason` from
+/// `Mob.setTarget` with the plugins' target event ([`EventKind::EntityTarget`], `reason` from
 /// `target_reason`): brain mobs take it as their attack target memory. Returns `false` when a
 /// plugin cancelled it (the mob keeps its target) or `mob` is no mob. `hooks` are the level's
 /// hooks for the event, if a plugin listens.
@@ -593,7 +572,7 @@ pub fn change_target(
             other,
             other_type,
             cause: reason,
-            ..crate::hooks::Event::new(event::ENTITY_TARGET)
+            ..crate::hooks::Event::new(EventKind::EntityTarget)
         };
         hooks.event(crate::hooks::HookWorld::entities(ents), &mut ev);
         if ev.cancelled {
@@ -615,7 +594,7 @@ pub fn change_target(
     true
 }
 
-/// The plugin goal flags as `Goal.Flag` bits: the ABI's `goal_flag` has the same bits.
+/// The plugin goal flags ([`goal_flag`]) are `Goal.Flag` bits.
 const _: () = assert!(
     goal_flag::MOVE == 1 && goal_flag::LOOK == 2 && goal_flag::JUMP == 4 && goal_flag::TARGET == 8
 );

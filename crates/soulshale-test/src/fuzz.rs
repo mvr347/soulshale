@@ -8,7 +8,15 @@
 //! The client simulation is deliberately simple (axis-aligned collision with the blocks the
 //! generator placed, gravity, drag in fluids): when it is wrong, the server corrects the
 //! player like a real one (moved wrongly, teleports), the same on both sides.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "statistics, timings and test data: counts and durations stay far below 2^52 and the target ranges"
+)]
 
+use soulshale_base::jcast;
 use std::collections::HashMap;
 
 use serde_json::{Value, json};
@@ -52,7 +60,7 @@ impl Rng {
 
     /// A number in `lo..=hi`.
     pub fn range(&mut self, lo: i32, hi: i32) -> i32 {
-        lo + self.below(u32::try_from(hi - lo + 1).unwrap_or(1)) as i32
+        lo + (self.below(u32::try_from(hi - lo + 1).unwrap_or(1))).cast_signed()
     }
 
     pub fn chance(&mut self, p: f64) -> bool {
@@ -295,9 +303,9 @@ impl Client {
         let (x0, x1) = (p[0] - 0.3, p[0] + 0.3);
         let (y0, y1) = (p[1], p[1] + self.height());
         let (z0, z1) = (p[2] - 0.3, p[2] + 0.3);
-        for x in x0.floor() as i32..=(x1 - 1e-7).floor() as i32 {
-            for z in z0.floor() as i32..=(z1 - 1e-7).floor() as i32 {
-                for y in (y0.floor() as i32 - 1)..=(y1 - 1e-7).floor() as i32 {
+        for x in jcast::d2i(x0.floor())..=jcast::d2i((x1 - 1e-7).floor()) {
+            for z in jcast::d2i(z0.floor())..=jcast::d2i((z1 - 1e-7).floor()) {
+                for y in (jcast::d2i(y0.floor()) - 1)..=jcast::d2i((y1 - 1e-7).floor()) {
                     if let Cell::Solid(h) = self.cell(x, y, z) {
                         let top = f64::from(y) + h;
                         if top > y0 + 1e-7 && f64::from(y) < y1 - 1e-7 {
@@ -314,9 +322,9 @@ impl Client {
     fn landing(&self, from: f64, to: f64) -> Option<f64> {
         let p = self.pos;
         let mut best: Option<f64> = None;
-        for x in (p[0] - 0.3).floor() as i32..=(p[0] + 0.3 - 1e-7).floor() as i32 {
-            for z in (p[2] - 0.3).floor() as i32..=(p[2] + 0.3 - 1e-7).floor() as i32 {
-                for y in (to.floor() as i32 - 1)..=from.floor() as i32 {
+        for x in jcast::d2i((p[0] - 0.3).floor())..=jcast::d2i((p[0] + 0.3 - 1e-7).floor()) {
+            for z in jcast::d2i((p[2] - 0.3).floor())..=jcast::d2i((p[2] + 0.3 - 1e-7).floor()) {
+                for y in (jcast::d2i(to.floor()) - 1)..=jcast::d2i(from.floor()) {
                     if let Cell::Solid(h) = self.cell(x, y, z) {
                         let top = f64::from(y) + h;
                         if top <= from + 1e-7 && top >= to - 1e-7 {
@@ -332,9 +340,9 @@ impl Client {
     fn feet_cell(&self) -> Cell {
         let p = self.pos;
         self.cell(
-            p[0].floor() as i32,
-            (p[1] + 0.1).floor() as i32,
-            p[2].floor() as i32,
+            jcast::d2i(p[0].floor()),
+            jcast::d2i((p[1] + 0.1).floor()),
+            jcast::d2i(p[2].floor()),
         )
     }
 
@@ -510,8 +518,8 @@ impl Client {
         let eye = [self.pos[0], self.pos[1] + 1.62, self.pos[2]];
         let (dx, dy, dz) = (at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]);
         let flat = (dx * dx + dz * dz).sqrt();
-        self.yaw = ((-dx).atan2(dz).to_degrees() as f32 * 64.0).round() / 64.0;
-        self.pitch = ((-dy.atan2(flat).to_degrees()) as f32 * 64.0).round() / 64.0;
+        self.yaw = (jcast::d2f((-dx).atan2(dz).to_degrees()) * 64.0).round() / 64.0;
+        self.pitch = (jcast::d2f(-dy.atan2(flat).to_degrees()) * 64.0).round() / 64.0;
     }
 
     fn next_sequence(&mut self) -> i32 {
@@ -695,58 +703,59 @@ fn pick_by<'a, T>(rng: &mut Rng, list: &'a [T], weights: Option<&[u32]>) -> &'a 
     }
 }
 
-/// The scenario of `seed`.
-pub fn generate(seed: u64) -> Value {
-    generate_biased(seed, None)
+/// A setup step `op` of `block` at `p` and the cell it makes.
+fn put(
+    setup: &mut Vec<Value>,
+    cells: &mut HashMap<(i32, i32, i32), (Cell, String)>,
+    op: &str,
+    p: [i32; 3],
+    block: &str,
+    cell: Cell,
+) {
+    setup.push(json!({"op": op, "pos": p, "block": block}));
+    cells.insert(
+        (p[0], p[1], p[2]),
+        (cell, block.split('[').next().unwrap_or(block).to_owned()),
+    );
 }
 
-/// The scenario of `seed`, its choices weighted by `bias` if given.
-pub fn generate_biased(seed: u64, bias: Option<&Bias>) -> Value {
-    let mut rng = Rng::new(seed);
-    let mut setup = Vec::new();
-    let mut cells: HashMap<(i32, i32, i32), (Cell, String)> = HashMap::new();
-    let put = |setup: &mut Vec<Value>,
-               cells: &mut HashMap<(i32, i32, i32), (Cell, String)>,
-               op: &str,
-               p: [i32; 3],
-               block: &str,
-               cell: Cell| {
-        setup.push(json!({"op": op, "pos": p, "block": block}));
-        cells.insert(
-            (p[0], p[1], p[2]),
-            (cell, block.split('[').next().unwrap_or(block).to_owned()),
-        );
-    };
-    // Towers to fall from, with something to land on beside them.
+/// Towers to fall from (their tops), with something to land on beside them.
+fn towers(
+    rng: &mut Rng,
+    bias: Option<&Bias>,
+    setup: &mut Vec<Value>,
+    cells: &mut HashMap<(i32, i32, i32), (Cell, String)>,
+) -> Vec<[i32; 3]> {
     let mut tops = Vec::new();
     for _ in 0..rng.range(0, 3) {
         let (x, z) = (rng.range(2, 13), rng.range(2, 13));
         let h = *rng.pick(&[2, 3, 4, 5, 8, 12, 16, 22]);
         let (block, _) = *rng.pick(&BLOCKS[..8]);
         for y in GROUND_TOP + 1..=GROUND_TOP + h {
-            put(
-                &mut setup,
-                &mut cells,
-                "set",
-                [x, y, z],
-                block,
-                Cell::Solid(1.0),
-            );
+            put(setup, cells, "set", [x, y, z], block, Cell::Solid(1.0));
         }
         tops.push([x, GROUND_TOP + h + 1, z]);
         if rng.chance(0.6) {
             let (dx, dz) = *rng.pick(&[(1, 0), (-1, 0), (0, 1), (0, -1)]);
             let pad = [x + dx, GROUND_TOP + 1, z + dz];
             if rng.chance(0.5) {
-                let (b, h) = *pick_by(&mut rng, BLOCKS, bias.map(|b| b.blocks.as_slice()));
-                put(&mut setup, &mut cells, "set", pad, b, Cell::Solid(h));
+                let (b, h) = *pick_by(rng, BLOCKS, bias.map(|b| b.blocks.as_slice()));
+                put(setup, cells, "set", pad, b, Cell::Solid(h));
             } else {
-                let b = *pick_by(&mut rng, SOFT, bias.map(|b| b.soft.as_slice()));
-                put(&mut setup, &mut cells, "set", pad, b, Cell::Open);
+                let b = *pick_by(rng, SOFT, bias.map(|b| b.soft.as_slice()));
+                put(setup, cells, "set", pad, b, Cell::Open);
             }
         }
     }
-    // A pool of water or lava in the ground.
+    tops
+}
+
+/// A pool of water or lava in the ground.
+fn pool(
+    rng: &mut Rng,
+    setup: &mut Vec<Value>,
+    cells: &mut HashMap<(i32, i32, i32), (Cell, String)>,
+) {
     if rng.chance(0.35) {
         let (x0, z0) = (rng.range(1, 11), rng.range(1, 11));
         let (w, d) = (rng.range(1, 3), rng.range(1, 3));
@@ -755,14 +764,7 @@ pub fn generate_biased(seed: u64, bias: Option<&Bias>) -> Value {
         for x in x0..=x0 + w {
             for z in z0..=z0 + d {
                 for y in GROUND_TOP - depth + 1..=GROUND_TOP {
-                    put(
-                        &mut setup,
-                        &mut cells,
-                        "set",
-                        [x, y, z],
-                        "minecraft:air",
-                        Cell::Open,
-                    );
+                    put(setup, cells, "set", [x, y, z], "minecraft:air", Cell::Open);
                 }
             }
         }
@@ -774,12 +776,20 @@ pub fn generate_biased(seed: u64, bias: Option<&Bias>) -> Value {
         for x in x0..=x0 + w {
             for z in z0..=z0 + d {
                 for y in GROUND_TOP - depth + 1..=GROUND_TOP {
-                    put(&mut setup, &mut cells, "place", [x, y, z], fluid, cell);
+                    put(setup, cells, "place", [x, y, z], fluid, cell);
                 }
             }
         }
     }
-    // Loose blocks, some of them floating (falling blocks).
+}
+
+/// Loose blocks, some of them floating (falling blocks).
+fn loose_blocks(
+    rng: &mut Rng,
+    bias: Option<&Bias>,
+    setup: &mut Vec<Value>,
+    cells: &mut HashMap<(i32, i32, i32), (Cell, String)>,
+) {
     for _ in 0..rng.range(0, 8) {
         let p = [
             rng.range(0, 15),
@@ -790,13 +800,70 @@ pub fn generate_biased(seed: u64, bias: Option<&Bias>) -> Value {
             continue;
         }
         if rng.chance(0.7) {
-            let (b, h) = *pick_by(&mut rng, BLOCKS, bias.map(|b| b.blocks.as_slice()));
-            put(&mut setup, &mut cells, "set", p, b, Cell::Solid(h));
+            let (b, h) = *pick_by(rng, BLOCKS, bias.map(|b| b.blocks.as_slice()));
+            put(setup, cells, "set", p, b, Cell::Solid(h));
         } else {
-            let b = *pick_by(&mut rng, SOFT, bias.map(|b| b.soft.as_slice()));
-            put(&mut setup, &mut cells, "set", p, b, Cell::Open);
+            let b = *pick_by(rng, SOFT, bias.map(|b| b.soft.as_slice()));
+            put(setup, cells, "set", p, b, Cell::Open);
         }
     }
+}
+
+/// The mobs near the player at `start` into `entities`, their names and positions into
+/// `mob_names`.
+fn mobs(
+    rng: &mut Rng,
+    bias: Option<&Bias>,
+    start: [f64; 3],
+    cells: &HashMap<(i32, i32, i32), (Cell, String)>,
+    entities: &mut Vec<Value>,
+    mob_names: &mut Vec<(String, [f64; 3])>,
+) {
+    for i in 0..rng.range(0, 3) {
+        let kind = *pick_by(rng, MOBS, bias.map(|b| b.mobs.as_slice()));
+        let name = format!("m{i}");
+        let x = (start[0] + f64::from(rng.range(-4, 4)))
+            .clamp(0.5, 15.5)
+            .floor()
+            + 0.5;
+        let z = (start[2] + f64::from(rng.range(-4, 4)))
+            .clamp(0.5, 15.5)
+            .floor()
+            + 0.5;
+        let mut y = GROUND_TOP + 1;
+        while cells
+            .get(&(jcast::d2i(x.floor()), y, jcast::d2i(z.floor())))
+            .is_some_and(|(c, _)| !matches!(c, Cell::Open))
+        {
+            y += 1;
+        }
+        let mut mob = json!({
+            "name": name, "type": kind, "pos": [x, y, z],
+            "rot": [(rng.below(4) * 90) as f32, 0.0], "seed": rng.range(1, 1_000_000),
+        });
+        // Mostly without `finalizeSpawn`: its known divergences (scenarios/divergences/
+        // fuzz_*) would hide everything after tick 0.
+        if rng.chance(0.8) {
+            mob["finalize"] = json!(false);
+        }
+        entities.push(mob);
+        mob_names.push((name, [x, f64::from(y), z]));
+    }
+}
+
+/// The scenario of `seed`.
+pub fn generate(seed: u64) -> Value {
+    generate_biased(seed, None)
+}
+
+/// The scenario of `seed`, its choices weighted by `bias` if given.
+pub fn generate_biased(seed: u64, bias: Option<&Bias>) -> Value {
+    let mut rng = Rng::new(seed);
+    let mut setup = Vec::new();
+    let mut cells: HashMap<(i32, i32, i32), (Cell, String)> = HashMap::new();
+    let tops = towers(&mut rng, bias, &mut setup, &mut cells);
+    pool(&mut rng, &mut setup, &mut cells);
+    loose_blocks(&mut rng, bias, &mut setup, &mut cells);
 
     // The player: on a tower or on the ground.
     let start = if !tops.is_empty() && rng.chance(0.6) {
@@ -819,7 +886,7 @@ pub fn generate_biased(seed: u64, bias: Option<&Bias>) -> Value {
     };
     let mut hotbar: [Option<(String, i32)>; 9] = Default::default();
     let mut inventory = Vec::new();
-    let stacks = rng.range(1, 6) as usize;
+    let stacks = jcast::index(rng.range(1, 6));
     for (slot, held) in hotbar.iter_mut().enumerate().take(stacks) {
         let (item, count) = *pick_by(&mut rng, ITEMS, bias.map(|b| b.items.as_slice()));
         *held = Some((item.to_owned(), count));
@@ -840,36 +907,7 @@ pub fn generate_biased(seed: u64, bias: Option<&Bias>) -> Value {
     }
     let mut entities = vec![player];
     let mut mob_names = Vec::new();
-    for i in 0..rng.range(0, 3) {
-        let kind = *pick_by(&mut rng, MOBS, bias.map(|b| b.mobs.as_slice()));
-        let name = format!("m{i}");
-        let x = (start[0] + f64::from(rng.range(-4, 4)))
-            .clamp(0.5, 15.5)
-            .floor()
-            + 0.5;
-        let z = (start[2] + f64::from(rng.range(-4, 4)))
-            .clamp(0.5, 15.5)
-            .floor()
-            + 0.5;
-        let mut y = GROUND_TOP + 1;
-        while cells
-            .get(&(x.floor() as i32, y, z.floor() as i32))
-            .is_some_and(|(c, _)| !matches!(c, Cell::Open))
-        {
-            y += 1;
-        }
-        let mut mob = json!({
-            "name": name, "type": kind, "pos": [x, y, z],
-            "rot": [(rng.below(4) * 90) as f32, 0.0], "seed": rng.range(1, 1_000_000),
-        });
-        // Mostly without `finalizeSpawn`: its known divergences (scenarios/divergences/
-        // fuzz_*) would hide everything after tick 0.
-        if rng.chance(0.8) {
-            mob["finalize"] = json!(false);
-        }
-        entities.push(mob);
-        mob_names.push((name, [x, f64::from(y), z]));
-    }
+    mobs(&mut rng, bias, start, &cells, &mut entities, &mut mob_names);
     if rng.chance(0.15) {
         let x = (start[0] + 1.5).min(15.5);
         entities.push(json!({
@@ -879,7 +917,7 @@ pub fn generate_biased(seed: u64, bias: Option<&Bias>) -> Value {
         mob_names.push(("cart".to_owned(), [x, f64::from(GROUND_TOP + 1), start[2]]));
     }
 
-    let ticks = rng.range(40, 160) as u32;
+    let ticks = rng.range(40, 160).cast_unsigned();
     let mut w = Writer {
         ticks,
         actions: Vec::new(),
@@ -931,6 +969,17 @@ pub fn generate_biased(seed: u64, bias: Option<&Bias>) -> Value {
 /// steps and entities. `first` is the tick of the first divergence.
 pub fn shrink_candidates(scenario: &Value, first: u32, granularity: usize) -> Vec<Value> {
     let mut out = Vec::new();
+    visit_shrink_candidates(scenario, first, granularity, |s| out.push(s));
+    out
+}
+
+/// Emit candidates in order without holding every copy of a large recording at once.
+pub fn visit_shrink_candidates(
+    scenario: &Value,
+    first: u32,
+    granularity: usize,
+    mut emit: impl FnMut(Value),
+) {
     let ticks = scenario["ticks"].as_u64().unwrap_or(0) as u32;
     if first < ticks {
         let mut s = scenario.clone();
@@ -942,8 +991,8 @@ pub fn shrink_candidates(scenario: &Value, first: u32, granularity: usize) -> Ve
                     .is_some_and(|t| t <= u64::from(first.max(1)))
             });
         }
-        out.push(s);
-        return out;
+        emit(s);
+        return;
     }
     for key in ["actions", "setup", "entities"] {
         let Some(list) = scenario[key].as_array() else {
@@ -982,7 +1031,7 @@ pub fn shrink_candidates(scenario: &Value, first: u32, granularity: usize) -> Ve
                 }
             }
             s[key] = Value::Array(kept);
-            out.push(s);
+            emit(s);
         }
     }
     // Drop the player's start inventory stack by stack.
@@ -996,11 +1045,10 @@ pub fn shrink_candidates(scenario: &Value, first: u32, granularity: usize) -> Ve
                 if let Some(list) = s["entities"][i]["inventory"].as_array_mut() {
                     list.remove(j);
                 }
-                out.push(s);
+                emit(s);
             }
         }
     }
-    out
 }
 
 /// A short signature of a divergence (what differs, without the values), so shrinking keeps

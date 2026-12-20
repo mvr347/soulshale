@@ -10,15 +10,20 @@
 //! `SOULSHALE_SCENARIO_SHARD=<k>/<n>` runs only part k of n (CI jobs side by side): the
 //! scenarios in name order, every n-th from the k-th on, so the parts together run all of them.
 //!
-//! [`check_quick`] is the quick tier (`cargo xtask parity quick`, part of the quick check): the
+//! [`check_quick`] is the quick tier (`cargo xtask parity quick`): the
 //! fast scenarios without the slow ones listed in `scenarios/quick-skip.txt`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+
+use soulshale_base::{BlockPos, ChunkPos, jcast};
+use soulshale_chunk::{BlockStates, PalettedContainer};
+use soulshale_data::block::BlockState;
 
 use crate::golden::{self, Keys};
 use crate::scenario::{OpKind, Scenario, Tier};
 use crate::trace::{Blocks, Frame, Trace};
-use crate::world::{Execution, ScenarioWorld, WorldFactory, parse_state, state_name};
+use crate::world::{Execution, ScenarioWorld, SectionRead, WorldFactory, parse_state, state_name};
 
 /// Differences listed per failing scenario.
 const DIFF_LIMIT: usize = 30;
@@ -59,18 +64,25 @@ pub fn stream(
     let mut cache = vec![u32::MAX; 1 << 16];
     // Each frame shares the unchanged blocks of the frame before (see `Frame::blocks`).
     let mut volume = Vec::new();
+    let mut sections = Sections::new();
     let frame = observe(
         world.as_mut(),
         scenario,
         &mut trace,
-        (&mut cache, &mut volume, &Blocks::default()),
+        (&mut cache, &mut volume, &Blocks::default(), &mut sections),
         0,
     )?;
+    // The actions in tick order (stable: in their order within a tick); a long session
+    // replay has thousands.
+    let mut actions: Vec<&crate::scenario::Op> = scenario.actions.iter().collect();
+    actions.sort_by_key(|a| a.tick);
+    let mut actions = actions.into_iter().peekable();
     let mut last = frame.blocks.clone();
     if !sink(&trace, frame)? {
         return Ok(trace);
     }
     for tick in 1..=scenario.ticks {
+        crate::watchdog::tick(tick);
         for (i, spec) in scenario.entities.iter().enumerate() {
             if spec.join == Some(tick) {
                 world.join(spec, i)?;
@@ -79,24 +91,33 @@ pub fn stream(
         world.client_begin()?;
         let mut acted = false;
         let mut feedback = Vec::new();
-        for op in scenario.actions.iter().filter(|a| a.tick == tick) {
+        while actions.peek().is_some_and(|a| a.tick < tick) {
+            actions.next();
+        }
+        while let Some(op) = actions.next_if(|a| a.tick == tick) {
             apply_in(world.as_mut(), scenario, op, true, &mut feedback)?;
             acted = true;
         }
+        world.client_end()?;
+        // Vanilla handles a packet action at once, before the light of the tick's actions
+        // settles; this world handles the packets with the clients' tick end, so their block
+        // changes (a placed torch) settle after it.
         if acted {
             world.settle_light();
         }
-        world.client_end()?;
         world.step();
         let mut frame = observe(
             world.as_mut(),
             scenario,
             &mut trace,
-            (&mut cache, &mut volume, &last),
+            (&mut cache, &mut volume, &last, &mut sections),
             tick,
         )?;
         if scenario.world.feedback {
-            frame.feedback = feedback;
+            frame.feedback = feedback
+                .into_iter()
+                .map(crate::trace::canonical_feedback)
+                .collect();
         }
         last.clone_from(&frame.blocks);
         if !sink(&trace, frame)? {
@@ -134,6 +155,10 @@ fn apply(
     action: bool,
     feedback: &mut Vec<String>,
 ) -> Result<(), String> {
+    // The actions of a tick run in their order: what the clients sent before is handled first.
+    if op.packet.is_none() {
+        world.handle_pending_packets()?;
+    }
     if let Some(hurt) = &op.hurt {
         return world.hurt(hurt);
     }
@@ -195,33 +220,34 @@ fn apply(
     Ok(())
 }
 
+/// What the frame before saw of each section of the region (chunk x, section y, chunk z):
+/// its block container, `None` while its chunk was not loaded ([`ScenarioWorld::section_blocks`]).
+type Sections = HashMap<(i32, i32, i32), Option<PalettedContainer<BlockStates>>>;
+
 fn observe(
     world: &mut dyn ScenarioWorld,
     scenario: &Scenario,
     trace: &mut Trace,
-    (cache, blocks, last): (&mut [u32], &mut Vec<u32>, &Blocks),
+    (cache, blocks, last, sections): (&mut [u32], &mut Vec<u32>, &Blocks, &mut Sections),
     tick: u32,
 ) -> Result<Frame, String> {
     let light = scenario.world.observe_light;
     let volume: usize = trace.size().iter().product();
-    blocks.clear();
-    for i in 0..volume {
-        let pos = trace.pos_of(i);
-        let index = if world.is_loaded(pos) {
-            let state = world.block(pos);
-            let slot = &mut cache[usize::from(state.0)];
-            if *slot == u32::MAX {
-                *slot = trace.intern(&state_name(state));
-            }
-            *slot
-        } else {
-            trace.intern(crate::scenario::UNLOADED)
-        };
-        blocks.push(index);
-    }
+    let blocks = if last.len() == volume {
+        rescan(&*world, trace, cache, last, sections)
+    } else {
+        blocks.clear();
+        for i in 0..volume {
+            let pos = trace.pos_of(i);
+            let read = read_block(&*world, pos);
+            blocks.push(index_of(trace, cache, read));
+        }
+        remember_sections(&*world, trace, sections);
+        Blocks::new(blocks, last)
+    };
     let mut frame = Frame {
         tick,
-        blocks: Blocks::new(blocks, last),
+        blocks,
         ..Frame::default()
     };
     world.block_ticks(trace.min, trace.max, &mut frame.block_ticks);
@@ -239,8 +265,16 @@ fn observe(
         world.scores(&mut frame.scores);
         frame.scores.sort_unstable();
     }
-    if scenario.world.client_view {
+    let classes = &scenario.world.client_classes;
+    if scenario.world.client_view || !classes.is_empty() {
         frame.view = world.client_view()?;
+    }
+    if scenario.world.client_packets {
+        frame.wire = world.client_wire();
+    }
+    if !classes.is_empty() {
+        frame.classes = world.client_classes();
+        classes.retain_lines(&mut frame.classes);
     }
     for view in &scenario.world.views {
         world.select_dimension(&view.dimension)?;
@@ -250,6 +284,111 @@ fn observe(
         world.select_dimension(&scenario.world.dimension)?;
     }
     Ok(frame)
+}
+
+/// What a position of the region reads as: its block state, `None` in a chunk that is not
+/// loaded ([`crate::scenario::UNLOADED`]).
+fn read_block(world: &dyn ScenarioWorld, pos: BlockPos) -> Option<BlockState> {
+    world.is_loaded(pos).then(|| world.block(pos))
+}
+
+/// The palette index of a read ([`read_block`]), adding the state to the palette if new.
+fn index_of(trace: &mut Trace, cache: &mut [u32], read: Option<BlockState>) -> u32 {
+    match read {
+        Some(state) => {
+            let slot = &mut cache[usize::from(state.0)];
+            if *slot == u32::MAX {
+                *slot = trace.intern(&state_name(state));
+            }
+            *slot
+        }
+        None => trace.intern(crate::scenario::UNLOADED),
+    }
+}
+
+/// The sections of the region, as chunk x, section y, chunk z.
+fn region_sections(trace: &Trace) -> impl Iterator<Item = (i32, i32, i32)> {
+    let (min, max) = (trace.min, trace.max);
+    ((min.z >> 4)..=(max.z >> 4)).flat_map(move |cz| {
+        ((min.x >> 4)..=(max.x >> 4))
+            .flat_map(move |cx| ((min.y >> 4)..=(max.y >> 4)).map(move |cy| (cx, cy, cz)))
+    })
+}
+
+/// Takes what every section of the region holds as the frame's ([`Sections`]).
+fn remember_sections(world: &dyn ScenarioWorld, trace: &Trace, sections: &mut Sections) {
+    sections.clear();
+    for key in region_sections(trace) {
+        match world.section_blocks(ChunkPos::new(key.0, key.2), key.1) {
+            SectionRead::Unknown => {}
+            SectionRead::Unloaded => {
+                sections.insert(key, None);
+            }
+            SectionRead::Blocks(now) => {
+                sections.insert(key, Some(now.clone()));
+            }
+        }
+    }
+}
+
+/// The blocks of the frame after `last`: only the sections whose content changed (or is not
+/// known) are read again; equal containers read the same. New palette entries are added in
+/// y, z, x order of their blocks, as a full read adds them.
+fn rescan(
+    world: &dyn ScenarioWorld,
+    trace: &mut Trace,
+    cache: &mut [u32],
+    last: &Blocks,
+    sections: &mut Sections,
+) -> Blocks {
+    let [sx, _, sz] = trace.size();
+    let (min, max) = (trace.min, trace.max);
+    let mut blocks = last.clone();
+    let mut changed: Vec<(usize, Option<BlockState>)> = Vec::new();
+    for key in region_sections(trace) {
+        let now = match world.section_blocks(ChunkPos::new(key.0, key.2), key.1) {
+            SectionRead::Unknown => {
+                sections.remove(&key);
+                None
+            }
+            SectionRead::Unloaded => Some(None),
+            SectionRead::Blocks(blocks) => Some(Some(blocks)),
+        };
+        if let Some(now) = now {
+            if sections
+                .get(&key)
+                .is_some_and(|before| before.as_ref() == now)
+            {
+                continue;
+            }
+            sections.insert(key, now.cloned());
+        }
+        let (cx, cy, cz) = key;
+        for y in min.y.max(cy << 4)..=max.y.min((cy << 4) + 15) {
+            for z in min.z.max(cz << 4)..=max.z.min((cz << 4) + 15) {
+                for x in min.x.max(cx << 4)..=max.x.min((cx << 4) + 15) {
+                    let read = read_block(world, BlockPos::new(x, y, z));
+                    let i = (jcast::index(y - min.y) * sz + jcast::index(z - min.z)) * sx
+                        + jcast::index(x - min.x);
+                    let known = match read {
+                        Some(state) => cache[usize::from(state.0)],
+                        None => u32::MAX,
+                    };
+                    if known == u32::MAX || last.get(i) != Some(known) {
+                        changed.push((i, read));
+                    }
+                }
+            }
+        }
+    }
+    changed.sort_unstable_by_key(|c| c.0);
+    for (i, read) in changed {
+        let index = index_of(trace, cache, read);
+        if last.get(i) != Some(index) {
+            let _ = blocks.set(i, index);
+        }
+    }
+    blocks
 }
 
 /// Path of the Vanilla golden of a scenario (repository or bulk tier).
@@ -330,14 +469,34 @@ fn read_trace(path: &std::path::Path) -> Result<Trace, String> {
     Trace::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Writes both traces of a verify-mode difference to the system's temporary directory (rare
+/// differences, often only under load, can then be read in full); names where.
+fn keep_verify_traces(name: &str, serial: &Trace, parallel: &Trace) -> String {
+    let dir = std::env::temp_dir().join("soulshale-parity-verify");
+    let write = |side: &str, trace: &Trace| {
+        std::fs::write(dir.join(format!("{name}.{side}.json")), trace.to_json())
+    };
+    if std::fs::create_dir_all(&dir).is_err()
+        || write("serial", serial).is_err()
+        || write("parallel", parallel).is_err()
+    {
+        return String::new();
+    }
+    format!(" (both traces in {})", dir.display())
+}
+
 /// Runs a scenario in verify mode and compares it with its golden (or blesses it).
 pub fn check(scenario: &Scenario, factory: WorldFactory) -> Result<(), String> {
+    crate::watchdog::run("serial");
     let serial = record(scenario, factory, Execution::Serial)?;
+    crate::watchdog::run("parallel");
     let parallel = record(scenario, factory, Execution::Parallel)?;
+    crate::watchdog::run("compare");
     let diff = serial.diff(&parallel, DIFF_LIMIT);
     if !diff.is_empty() {
         return Err(format!(
-            "verify mode: the parallel run differs from the serial run:\n  {}",
+            "verify mode: the parallel run differs from the serial run{}:\n  {}",
+            keep_verify_traces(&scenario.name, &serial, &parallel),
             diff.join("\n  ")
         ));
     }
@@ -364,6 +523,9 @@ pub fn check(scenario: &Scenario, factory: WorldFactory) -> Result<(), String> {
         }
     }
     let mut serial = serial;
+    for trace in &mut expected {
+        scenario.world.client_classes.retain(trace);
+    }
     if scenario.world.client_view && !scenario.world.view_events {
         // Level and entity events only count where the scenario asks for them.
         for trace in expected.iter_mut().chain([&mut serial]) {
@@ -387,7 +549,7 @@ pub fn check(scenario: &Scenario, factory: WorldFactory) -> Result<(), String> {
         .expect("a golden");
     let known = scenario.diverges.as_ref();
     if first == known.map(|d| d.tick) {
-        return Ok(());
+        return crate::packet_stream::check(scenario, expected, &serial, &parallel);
     }
     let diff = expected.diff(&serial, DIFF_LIMIT);
     match (known, first) {
@@ -511,21 +673,48 @@ fn check_where(tier: Tier, factory: WorldFactory, skip: &[&str]) -> Vec<String> 
         .map(str::to_owned);
     // Scenarios are independent: run them on all cores, report in name order.
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let limit = match crate::watchdog::limit(tier) {
+        Ok(l) => l,
+        Err(e) => return vec![e],
+    };
+    // One watchdog slot per worker and one for the data pack scenarios run here.
+    let slots = threads.min(todo.len()) + 1;
+    crate::watchdog::Watchdog::guard(limit, slots, |watchdog| {
+        run_all(&todo, &alone, test.as_deref(), threads, factory, watchdog)
+    })
+}
+
+/// Runs `todo` on `threads` workers and the data pack scenarios `alone` (in processes of
+/// their own when the test is named `test`); returns one message per failing scenario, in
+/// name order.
+fn run_all(
+    todo: &[&Scenario],
+    alone: &[&Scenario],
+    test: Option<&str>,
+    threads: usize,
+    factory: WorldFactory,
+    watchdog: Option<&crate::watchdog::Watchdog>,
+) -> Vec<String> {
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = threads.min(todo.len());
     let (mut results, alone_failed) = std::thread::scope(|scope| {
-        let alone_run = test.as_deref().filter(|_| !alone.is_empty()).map(|t| {
-            let alone = &alone;
-            scope.spawn(move || check_alone(alone, t, threads))
-        });
-        let workers: Vec<_> = (0..threads.min(todo.len()))
-            .map(|_| {
-                scope.spawn(|| {
+        let alone_run = test
+            .filter(|_| !alone.is_empty())
+            .map(|t| scope.spawn(move || check_alone(alone, t, threads)));
+        let workers: Vec<_> = (0..workers)
+            .map(|w| {
+                let next = &next;
+                scope.spawn(move || {
+                    if let Some(watchdog) = watchdog {
+                        watchdog.enter(w);
+                    }
                     let mut failed = Vec::new();
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(s) = todo.get(i) else {
                             return failed;
                         };
+                        let _running = crate::watchdog::begin(&s.name);
                         if let Err(e) = check(s, factory) {
                             failed.push((i, format!("{}: {e}", s.name)));
                         }
@@ -544,9 +733,15 @@ fn check_where(tier: Tier, factory: WorldFactory, skip: &[&str]) -> Vec<String> 
     // Here, one after the other, when this process is one of `check_alone`'s (or the test has
     // no name to run it by).
     let alone_failed = alone_failed.unwrap_or_else(|| {
+        if let Some(watchdog) = watchdog {
+            watchdog.enter(workers);
+        }
         alone
             .iter()
-            .filter_map(|s| check(s, factory).err().map(|e| format!("{}: {e}", s.name)))
+            .filter_map(|s| {
+                let _running = crate::watchdog::begin(&s.name);
+                check(s, factory).err().map(|e| format!("{}: {e}", s.name))
+            })
             .collect()
     });
     for (i, f) in alone_failed.into_iter().enumerate() {

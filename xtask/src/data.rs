@@ -30,6 +30,16 @@ pub fn store_full(root: &Path, x: &Extracted) -> Result<PathBuf> {
     })
 }
 
+/// The pin of the native version `x` (`data/vanilla/version.toml`): its info and the SHA-256 of
+/// its inner server jar, without which the server downloads the whole jar on a first start.
+pub fn pin_toml(x: &Extracted) -> Result<String> {
+    let inner_sha256 = sha256_file(&x.inner_jar)?;
+    Ok(format!(
+        "{}server_inner_jar_sha256 = \"{inner_sha256}\"\n",
+        x.info.to_toml()
+    ))
+}
+
 /// `cargo xtask vanilla update [<version>] [--jar <server.jar>]`: extracts a version, stores
 /// its data in the cache, pins it in `data/vanilla/version.toml` and prints a change report.
 pub fn update(root: &Path, version: Option<&str>, local_jar: Option<&Path>) -> Result<()> {
@@ -45,14 +55,7 @@ pub fn update(root: &Path, version: Option<&str>, local_jar: Option<&Path>) -> R
         None,
     )?;
     let dir = store_full(root, &x)?;
-    let inner_sha256 = sha256_file(&x.inner_jar)?;
-    write(
-        &root.join("data/vanilla/version.toml"),
-        &format!(
-            "{}server_inner_jar_sha256 = \"{inner_sha256}\"\n",
-            x.info.to_toml()
-        ),
-    )?;
+    write(&root.join("data/vanilla/version.toml"), &pin_toml(&x)?)?;
     let after = Snapshot::load(&dir);
 
     let report = normalize::change_report(&before, &after);
@@ -105,9 +108,19 @@ pub fn export(root: &Path, args: &[&str]) -> Result<()> {
     };
     let out = PathBuf::from(dir);
     vanilla::remove_dir(&out)?;
-    copy_dir(&cache::current(root)?, &out.join("vanilla"))?;
     let jobs = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
-    for (pin, data) in cache::kept_pins(root)?.iter().zip(cache::kept(root, jobs)?) {
+    // The current version extracts beside the older ones (each entry has its own work folder):
+    // on a missing cache their extractions overlap instead of running one after the other.
+    let (current, kept) = std::thread::scope(|s| {
+        let current = s.spawn(|| cache::current(root));
+        let kept = cache::kept(root, jobs);
+        let current = current
+            .join()
+            .unwrap_or_else(|_| Err("the extraction of the current version panicked".to_owned()));
+        (current, kept)
+    });
+    copy_dir(&current?, &out.join("vanilla"))?;
+    for (pin, data) in cache::kept_pins(root)?.iter().zip(kept?) {
         copy_dir(&data, &out.join("multiversion").join(&pin.id))?;
     }
     println!("vanilla data exported to {}", out.display());

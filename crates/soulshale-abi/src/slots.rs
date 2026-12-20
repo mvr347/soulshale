@@ -1,5 +1,5 @@
-//! `soulshale.slots`: providers of replaceable systems: chunk generators, chunk populators and
-//! the permission provider. Providers see numeric block state and biome ids of the data version
+//! `soulshale.slots`: providers of replaceable systems: chunk generators, chunk populators, the
+//! permission provider and the player data store. Providers see numeric block state and biome ids of the data version
 //! they declare in [`PluginInfo::data_version`](crate::PluginInfo::data_version).
 
 use super::prelude::*;
@@ -25,6 +25,33 @@ decl! {
             step: u32,
             chunks: Items<GenChunk>,
         ) -> Status;
+        /// Since 1.3. Replaces the POPULATE call to `run_step`. Each synchronous sink write
+        /// on the calling thread adds one entity as UTF-8 SNBT with id and absolute Pos
+        /// inside a supplied area. The sink is valid only during the call.
+        pub type GeneratorPopulateFn = unsafe extern "C" fn(
+            instance: *mut c_void,
+            chunks: Items<GenChunk>,
+            entities: *const ByteSink,
+        ) -> Status;
+        /// Since 1.5. Like `GeneratorPopulateFn`, with the existing block entities of the
+        /// supplied areas. The records and their contents are read-only for the duration
+        /// of the callback. Reading a record requires no write to the sink.
+        pub type GeneratorPopulateDataFn = unsafe extern "C" fn(
+            instance: *mut c_void,
+            chunks: Items<GenChunk>,
+            blocks: Items<GenBlockEntity>,
+            entities: *const ByteSink,
+        ) -> Status;
+        /// Writes the biomes the plugin's biome step gives at `positions` to `out` (one
+        /// [`GenWorld::biomes`] id per position; `out` is pre-filled with the world's default
+        /// biome). Positions are the lowest corners of 4×4×4 cells, which the built-in
+        /// structures check (starts, stronghold rings) as Bukkit's custom biome source answers
+        /// them. Called from many threads at once.
+        pub type GeneratorBiomesFn = unsafe extern "C" fn(
+            instance: *mut c_void,
+            positions: Items<BlockPos>,
+            out: ItemsMut<u32>,
+        ) -> Status;
         /// Populates a batch of generated chunks: their blocks are filled in, changes are kept.
         pub type PopulateFn = unsafe extern "C" fn(
             user: *mut c_void,
@@ -34,6 +61,47 @@ decl! {
         /// A permission provider: writes one of [`commands::permission`] to `out`.
         pub type PermissionFn =
             unsafe extern "C" fn(user: *mut c_void, player: Uuid, node: Str, out: *mut u32) -> Status;
+        /// Since 1.6. Like `PermissionFn`, with the checked player's original location
+        /// for a command, or null outside a player command source. Valid only during the call.
+        pub type PermissionWithLocationFn = unsafe extern "C" fn(
+            user: *mut c_void,
+            player: Uuid,
+            node: Str,
+            location: *const Location,
+            out: *mut u32,
+        ) -> Status;
+        /// Since 1.2. Opens the player data store for the server's world, once at startup
+        /// before any other call (again after `close` when the server starts anew in the same
+        /// process). A failure stops the start.
+        pub type PlayerDataOpenFn =
+            unsafe extern "C" fn(user: *mut c_void, world: *const PlayerDataWorld) -> Status;
+        /// Since 1.2. Writes the record `record` ([`player_record`]) of `player` to `out`
+        /// (in one or more pieces). [`status::OK`] with nothing written: the player has no
+        /// such record. Any other status is a failure, never "no record": the player's join is
+        /// refused and nothing is written over the record. [`status::UNSUPPORTED`] for a
+        /// record kind the store does not know. From any thread, also while a write runs.
+        pub type PlayerDataReadFn = unsafe extern "C" fn(
+            user: *mut c_void,
+            player: Uuid,
+            record: u32,
+            out: *const ByteSink,
+        ) -> Status;
+        /// Since 1.2. Replaces the record `record` of `player` with `data` (valid for the
+        /// call). Writes come one after another in the server's order, from one thread that is
+        /// never a tick's.
+        pub type PlayerDataWriteFn = unsafe extern "C" fn(
+            user: *mut c_void,
+            player: Uuid,
+            record: u32,
+            data: Bytes,
+        ) -> Status;
+        /// Since 1.2. Pushes every player with a [`player_record::DATA`] record to `out`. From
+        /// any thread.
+        pub type PlayerDataKnownFn =
+            unsafe extern "C" fn(user: *mut c_void, out: *const ListSink<Uuid>) -> Status;
+        /// Since 1.2. The server stops: called once after the last write, which the store
+        /// answers until then (also after the plugin's `disable`, which comes first).
+        pub type PlayerDataCloseFn = unsafe extern "C" fn(user: *mut c_void);
     }
     consts {
         /// When a chunk populator runs ([`PopulatorSpec::stage`]).
@@ -55,7 +123,8 @@ decl! {
             CAVES = 4,
             /// The features, before the plugin's `POPULATE` (built-in only).
             DECORATIONS = 8,
-            /// The structures: starts, and their pieces with the features (built-in only).
+            /// The structures: starts, and their pieces with the features, so only together
+            /// with `DECORATIONS` (as Bukkit; built-in only).
             STRUCTURES = 16,
             /// The first animals of new chunks (built-in only).
             MOBS = 32,
@@ -68,6 +137,16 @@ decl! {
             /// The plugin's bedrock after its surface (plugin only).
             BEDROCK = 256,
         }
+        /// Since 1.2. The records of a player in a player data store.
+        pub mod player_record: u32 {
+            /// Its data: named NBT (uncompressed) in Vanilla's player file layout, in any data
+            /// version (the server upgrades what it reads and writes the current one).
+            DATA = 1,
+            /// Its statistics: UTF-8 JSON (`stats/<uuid>.json`).
+            STATS = 2,
+            /// Its advancements: UTF-8 JSON (`advancements/<uuid>.json`).
+            ADVANCEMENTS = 3,
+        }
         /// Flags of [`GeneratorSpec::flags`].
         pub mod generator_flag: u32 {
             /// Fills the `chunk-generator` slot: it generates every world that does not choose
@@ -75,6 +154,11 @@ decl! {
             /// it the generator is named and only worlds that choose it with
             /// `generator = "plugin:<name>[:<id>]"` use it.
             REPLACE = 1,
+            /// Since 1.4. The populate sink also accepts UTF-8 SNBT records with
+            /// integer chunk coordinates `cx`, `cz` of a supplied center and a `block_entity`
+            /// compound containing id and absolute integer x, y, z inside that area.
+            /// The final block must have the given block entity type.
+            BLOCK_ENTITIES = 2,
         }
     }
     structs {
@@ -138,6 +222,19 @@ decl! {
             /// has none.
             pub biomes: ItemsMut<u32>,
         }
+        /// Since 1.5. An existing block entity belonging to one population area.
+        pub struct GenBlockEntity {
+            /// Record size in bytes.
+            pub size: u32,
+            /// Zero-based index into the batch of generation chunks.
+            pub area: u32,
+            /// Absolute position in that area.
+            pub pos: BlockPos,
+            /// Block entity type key of the block at this position.
+            pub kind: Str,
+            /// Uncompressed network NBT (compound tag without a root name).
+            pub nbt: Bytes,
+        }
         /// A chunk generator.
         pub struct GeneratorSpec {
             /// Size of this record in bytes.
@@ -158,6 +255,15 @@ decl! {
             /// Runs the plugin's part of a step right after its built-in part (in its place
             /// when that does not run). Called from many threads at once.
             pub run_step: GeneratorStepFn,
+            /// The biomes of the plugin's biome step at single cells, for the built-in
+            /// structures of an instance with its own `BIOMES` part and built-in `STRUCTURES`;
+            /// null: those ask the built-in biome source. Records that end before this field
+            /// have none.
+            pub biomes: Option<GeneratorBiomesFn>,
+            /// Since 1.3. Optional population with entities. Older records use `run_step`.
+            pub populate: Option<GeneratorPopulateFn>,
+            /// Since 1.5. Takes precedence over `populate` when present.
+            pub populate_with_data: Option<GeneratorPopulateDataFn>,
         }
         /// A chunk populator: runs on generated chunks after a stage of the built-in
         /// generation, from many threads at once.
@@ -171,12 +277,39 @@ decl! {
             /// Populates a batch of chunks.
             pub populate: PopulateFn,
         }
+        /// Since 1.2. The world whose players a player data store keeps (one per server).
+        pub struct PlayerDataWorld {
+            /// Size of this record in bytes.
+            pub size: u32,
+            /// `level-name`.
+            pub name: Str,
+            /// The world's folder.
+            pub dir: Str,
+        }
+        /// Since 1.2. A player data store: where the server keeps its players' records
+        /// ([`player_record`]) instead of its world's files.
+        pub struct PlayerDataSpec {
+            /// Size of this record in bytes.
+            pub size: u32,
+            /// Passed to every function; never freed.
+            pub user: *mut c_void,
+            /// Opens the store.
+            pub open: PlayerDataOpenFn,
+            /// Reads a record.
+            pub read: PlayerDataReadFn,
+            /// Writes a record.
+            pub write: PlayerDataWriteFn,
+            /// Lists the players with data.
+            pub known: PlayerDataKnownFn,
+            /// Closes the store; null: nothing to do.
+            pub close: Option<PlayerDataCloseFn>,
+        }
     }
 }
 
 interface! {
     /// Providers of replaceable systems.
-    pub interface Slots = "soulshale.slots" (1, 0), export soulshale_slots {
+    pub interface Slots = "soulshale.slots" (1, 6), export soulshale_slots {
         /// Adds a chunk generator (`load` only); [`status::ERROR`] when the name or the slot is
         /// taken.
         fn generator(plugin: PluginId, spec: In<GeneratorSpec>) [host];
@@ -184,6 +317,13 @@ interface! {
         fn populator(plugin: PluginId, spec: In<PopulatorSpec>) [host];
         /// Becomes the permission provider (`load` only; one per server).
         fn permissions(plugin: PluginId, provider: PermissionFn, user: Ptr) [host];
+        /// Since 1.2. Becomes the server's player data store (`load` only; declare
+        /// `provides = ["player-data"]`; one per server): the players' data, statistics and
+        /// advancements are read and written through it instead of the world's files.
+        /// [`status::ERROR`] when the slot is taken.
+        fn player_data(plugin: PluginId, spec: In<PlayerDataSpec>) [host];
+        /// Since 1.6. Registers a location-aware provider in the same slot as `permissions`.
+        fn permissions_with_location(plugin: PluginId, provider: PermissionWithLocationFn, user: Ptr) [host];
     }
 }
 

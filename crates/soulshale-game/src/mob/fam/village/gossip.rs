@@ -64,14 +64,8 @@ impl GossipType {
     }
 }
 
-/// The gossip about one entity (`EntityGossips`).
-#[derive(Clone, Debug, PartialEq)]
-struct Target {
-    uuid: u128,
-    values: [Option<i32>; 5],
-    /// Insertion order in the map.
-    seq: u64,
-}
+pub use crate::state::mob::fam::village::gossip::Gossips;
+use crate::state::mob::fam::village::gossip::Target;
 
 impl Target {
     fn is_empty(&self) -> bool {
@@ -86,15 +80,6 @@ impl Target {
             .filter_map(|(t, v)| v.map(|v| v * t.weight()))
             .sum()
     }
-}
-
-/// `GossipContainer`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Gossips {
-    targets: Vec<Target>,
-    /// `HashMap` table length (0 before the first insertion; never shrinks).
-    capacity: usize,
-    seq: u64,
 }
 
 /// `UUID.hashCode` spread like `HashMap.hash`.
@@ -281,15 +266,9 @@ impl Gossips {
             .entries()
             .into_iter()
             .map(|e| {
-                let uuid = vec![
-                    (e.target >> 96) as i32,
-                    (e.target >> 64) as i32,
-                    (e.target >> 32) as i32,
-                    e.target as i32,
-                ];
                 Tag::Compound(
                     Compound::new()
-                        .with("Target", Tag::IntArray(uuid))
+                        .with("Target", Tag::uuid(e.target))
                         .with("Type", e.kind.id())
                         .with("Value", e.value),
                 )
@@ -305,8 +284,8 @@ impl Gossips {
             return g;
         };
         for c in list.0.iter().filter_map(Tag::as_compound) {
-            let (Some(Tag::IntArray(u)), Some(kind), Some(Tag::Int(value))) = (
-                c.get("Target"),
+            let (Some(uuid), Some(kind), Some(Tag::Int(value))) = (
+                c.get_uuid("Target"),
                 c.get("Type")
                     .and_then(Tag::as_str)
                     .and_then(GossipType::by_id),
@@ -314,12 +293,9 @@ impl Gossips {
             ) else {
                 continue;
             };
-            if u.len() != 4 || *value <= 0 {
+            if *value <= 0 {
                 continue;
             }
-            let uuid = u
-                .iter()
-                .fold(0u128, |a, &x| (a << 32) | u128::from(x as u32));
             let i = g.get_or_create(uuid);
             g.targets[i].values[kind as usize] = Some(*value);
         }
@@ -341,7 +317,7 @@ mod tests {
         g.add(7, GossipType::MinorNegative, 25);
         assert_eq!(g.reputation(7, |_| true), 0);
         g.add(8, GossipType::Trading, 1);
-        assert!(g.reputation(8, |_| true) == 0);
+        assert_eq!(g.reputation(8, |_| true), 0);
     }
 
     #[test]

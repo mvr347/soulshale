@@ -5,7 +5,7 @@ use super::super::fam::classic;
 use super::super::goals::{Goal, MeleeKind};
 use super::super::{equipment, fam};
 use super::{FarmClimate, Kind, farm_variants, sound_variant_names};
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
 use soulshale_base::Vec3;
 use soulshale_base::random::{LegacyRandom, RandomSource};
 
@@ -26,57 +26,7 @@ pub fn register_goals(m: &mut MobData) {
             m.nav.kind = super::super::nav::NavKind::WallClimber;
             fam::undead::arthropods::register_goals(m);
         }
-        Kind::Skeleton => {
-            g.add(2, Goal::RestrictSun);
-            g.add(
-                3,
-                Goal::FleeSun {
-                    speed: 1.0,
-                    wanted: Vec3::ZERO,
-                },
-            );
-            g.add(
-                3,
-                Goal::Common(
-                    super::super::common::CommonGoal::avoid(
-                        |t, id| super::super::common::mob_of(t, id, Kind::Wolf),
-                        6.0,
-                        1.0,
-                        1.2,
-                    )
-                    .of_kinds(&super::super::common::WOLVES),
-                ),
-            );
-            g.add(5, Goal::stroll(1.0));
-            g.add(6, Goal::look_at_player(8.0));
-            g.add(6, Goal::random_look());
-            tg.add(1, Goal::hurt_by(false));
-            tg.add(2, Goal::nearest_player(true));
-            tg.add(
-                3,
-                Goal::Common(
-                    super::super::common::CommonGoal::nearest(
-                        10,
-                        true,
-                        super::super::common::iron_golem,
-                    )
-                    .of_kinds(&super::super::common::IRON_GOLEMS),
-                ),
-            );
-            tg.add(
-                3,
-                Goal::Common(
-                    super::super::common::CommonGoal::nearest(
-                        10,
-                        true,
-                        super::super::common::baby_turtle_on_land,
-                    )
-                    .of_kinds(&super::super::common::TURTLES),
-                ),
-            );
-            // The constructor's `reassessWeaponGoal` (no bow yet): the melee goal.
-            g.add(4, fam::undead::skeletons::melee_goal());
-        }
+        Kind::Skeleton => register_skeleton_goals(m),
         Kind::Creeper => {
             g.add(1, Goal::Float);
             g.add(2, Goal::Swell);
@@ -107,48 +57,7 @@ pub fn register_goals(m: &mut MobData) {
             tg.add(2, Goal::hurt_by(false));
             m.nav.can_float = true;
         }
-        Kind::Enderman => {
-            g.add(0, Goal::Float);
-            g.add(1, Goal::EndermanFreeze { target: None });
-            g.add(2, Goal::melee(MeleeKind::Plain, 1.0, false));
-            g.add(7, Goal::stroll_with(1.0, 0.0));
-            g.add(8, Goal::look_at_player(8.0));
-            g.add(8, Goal::random_look());
-            g.add(10, Goal::EndermanLeaveBlock);
-            g.add(11, Goal::EndermanTakeBlock);
-            tg.add(
-                1,
-                Goal::EndermanStare {
-                    state: super::super::goals::TargetState {
-                        must_see: false,
-                        unseen_ticks: 0,
-                        unseen_memory: 60,
-                        target_mob: None,
-                    },
-                    pending: None,
-                    aggro_time: 0,
-                    teleport_time: 0,
-                },
-            );
-            tg.add(2, Goal::hurt_by(false));
-            tg.add(
-                3,
-                Goal::Common(
-                    super::super::common::CommonGoal::nearest(10, true, |t, id| {
-                        super::super::common::mob_of(t, id, Kind::Endermite)
-                    })
-                    .of_kinds(&super::super::common::ENDERMITES),
-                ),
-            );
-            tg.add(
-                4,
-                Goal::Common(super::super::common::CommonGoal::ResetUniversalAnger {
-                    alert_same_type: false,
-                    last_hurt: 0,
-                }),
-            );
-            m.nav.can_float = true;
-        }
+        Kind::Enderman => register_enderman_goals(m),
         Kind::Cow | Kind::Pig | Kind::Sheep | Kind::Chicken => {
             use super::super::goals::TemptItems;
             let follow = |speed| Goal::FollowParent {
@@ -204,10 +113,108 @@ pub fn register_goals(m: &mut MobData) {
     // Goals are kept sorted by insertion like Vanilla's linked set; nothing to do here.
 }
 
+/// `Skeleton.registerGoals` (see [`register_goals`]).
+fn register_skeleton_goals(m: &mut MobData) {
+    let g = &mut m.goals;
+    let tg = &mut m.targets;
+    g.add(2, Goal::RestrictSun);
+    g.add(
+        3,
+        Goal::FleeSun {
+            speed: 1.0,
+            wanted: Vec3::ZERO,
+        },
+    );
+    g.add(
+        3,
+        Goal::Common(
+            super::super::common::CommonGoal::avoid(
+                |t, id| super::super::common::mob_of(t, id, Kind::Wolf),
+                6.0,
+                1.0,
+                1.2,
+            )
+            .of_kinds(&super::super::common::WOLVES),
+        ),
+    );
+    g.add(5, Goal::stroll(1.0));
+    g.add(6, Goal::look_at_player(8.0));
+    g.add(6, Goal::random_look());
+    tg.add(1, Goal::hurt_by(false));
+    tg.add(2, Goal::nearest_player(true));
+    tg.add(
+        3,
+        Goal::Common(
+            super::super::common::CommonGoal::nearest(10, true, super::super::common::iron_golem)
+                .of_kinds(&super::super::common::IRON_GOLEMS),
+        ),
+    );
+    tg.add(
+        3,
+        Goal::Common(
+            super::super::common::CommonGoal::nearest(
+                10,
+                true,
+                super::super::common::baby_turtle_on_land,
+            )
+            .of_kinds(&super::super::common::TURTLES),
+        ),
+    );
+    // The constructor's `reassessWeaponGoal` (no bow yet): the melee goal.
+    g.add(4, fam::undead::skeletons::melee_goal());
+}
+
+/// `EnderMan.registerGoals` (see [`register_goals`]).
+fn register_enderman_goals(m: &mut MobData) {
+    let g = &mut m.goals;
+    let tg = &mut m.targets;
+    g.add(0, Goal::Float);
+    g.add(1, Goal::EndermanFreeze { target: None });
+    g.add(2, Goal::melee(MeleeKind::Plain, 1.0, false));
+    g.add(7, Goal::stroll_with(1.0, 0.0));
+    g.add(8, Goal::look_at_player(8.0));
+    g.add(8, Goal::random_look());
+    g.add(10, Goal::EndermanLeaveBlock);
+    g.add(11, Goal::EndermanTakeBlock);
+    tg.add(
+        1,
+        Goal::EndermanStare {
+            state: super::super::goals::TargetState {
+                must_see: false,
+                unseen_ticks: 0,
+                unseen_memory: 60,
+                target_mob: None,
+            },
+            pending: None,
+            aggro_time: 0,
+            teleport_time: 0,
+        },
+    );
+    tg.add(2, Goal::hurt_by(false));
+    tg.add(
+        3,
+        Goal::Common(
+            super::super::common::CommonGoal::nearest(10, true, |t, id| {
+                super::super::common::mob_of(t, id, Kind::Endermite)
+            })
+            .of_kinds(&super::super::common::ENDERMITES),
+        ),
+    );
+    tg.add(
+        4,
+        Goal::Common(super::super::common::CommonGoal::ResetUniversalAnger {
+            alert_same_type: false,
+            last_hurt: 0,
+        }),
+    );
+    m.nav.can_float = true;
+}
+
 /// `finalizeSpawn`: the random spawn bonus, babies, colours and variants. Vanilla draws them
 /// from the level's random (`ServerLevelAccessor.getRandom()`), passed as `random`: while it
 /// runs, the mob's `random` is that random.
 pub fn finalize_spawn(
+    data: Option<&soulshale_gamedata::GameData>,
     m: &mut MobData,
     ctx: &mut fam::SpawnContext<'_>,
     random: &mut soulshale_base::random::LegacyRandom,
@@ -217,14 +224,28 @@ pub fn finalize_spawn(
     }
     std::mem::swap(&mut m.random, random);
     ctx.own_state = random.state();
-    finalize_spawn_inner(m, ctx);
+    finalize_spawn_inner(data, m, ctx);
     if ctx.own_state != random.state() {
         *random = soulshale_base::random::LegacyRandom::from_state(ctx.own_state);
     }
     std::mem::swap(&mut m.random, random);
 }
 
-fn finalize_spawn_inner(m: &mut MobData, ctx: &mut fam::SpawnContext<'_>) {
+/// `Mob.finalizeSpawn`'s own part: the follow range bonus and left-handedness, drawn from
+/// the random [`finalize_spawn`] lends the mob.
+pub fn mob_spawn_part(m: &mut MobData) {
+    let bonus = m.random.triangle(0.0, 0.114_850_000_000_000_01);
+    m.attrs.follow_range *= 1.0 + bonus;
+    m.nav.update_max_visited_nodes(m.attrs.follow_range);
+    m.spawn_bonus = bonus;
+    m.left_handed = m.random.next_float() < 0.05;
+}
+
+fn finalize_spawn_inner(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &mut fam::SpawnContext<'_>,
+) {
     if m.kind == Kind::CaveSpider
         || m.kind == Kind::Axolotl && ctx.reason == fam::SpawnReason::Bucket
     {
@@ -233,19 +254,19 @@ fn finalize_spawn_inner(m: &mut MobData, ctx: &mut fam::SpawnContext<'_>) {
         return;
     }
     // `Mob.finalizeSpawn`: follow range bonus and left-handedness; the kinds that call
-    // `super.finalizeSpawn` after their own draws run it last.
-    let mob_part = |m: &mut MobData| {
-        let bonus = m.random.triangle(0.0, 0.114_850_000_000_000_01);
-        m.attrs.follow_range *= 1.0 + bonus;
-        m.spawn_bonus = bonus;
-        m.left_handed = m.random.next_float() < 0.05;
-    };
+    // `super.finalizeSpawn` after their own draws run it last, the kinds with draws on both
+    // sides of it run it themselves.
+    let mob_part = mob_spawn_part;
     if !m.kind.classic() {
+        if fam::mob_spawn_part_inside(m.kind) {
+            fam::finalize_spawn(data, m, ctx);
+            return;
+        }
         let last = fam::mob_spawn_part_last(m.kind);
         if !last {
             mob_part(m);
         }
-        fam::finalize_spawn(m, ctx);
+        fam::finalize_spawn(data, m, ctx);
         if last {
             mob_part(m);
         }
@@ -262,15 +283,16 @@ fn finalize_spawn_inner(m: &mut MobData, ctx: &mut fam::SpawnContext<'_>) {
             classic::sheep_mut(m).color = color;
         } else {
             let (variant, sound) = farm_variants(m.kind);
-            if let Some(v) = super::super::variants::pick(variant, ctx, &mut m.random) {
+            if let Some(v) = super::super::variants::pick(data, variant, ctx, &mut m.random) {
                 m.variant = v;
             }
             // `*SoundVariants.pickRandomSoundVariant`: any entry of the registry.
             let sounds = sound_variant_names(m.kind).len();
-            m.sound_variant = super::super::variants::random_sound(sound, &mut m.random, sounds);
+            m.sound_variant =
+                super::super::variants::random_sound(data, sound, &mut m.random, sounds);
         }
         if group_index > 0 && m.random.next_float() <= 0.05 {
-            m.age = -24000;
+            m.age = crate::mob::age_lock::baby_start_age(m.kind);
             m.baby = true;
         }
         mob_part(m);
@@ -280,7 +302,7 @@ fn finalize_spawn_inner(m: &mut MobData, ctx: &mut fam::SpawnContext<'_>) {
     match m.kind {
         Kind::Zombie => {
             // `Zombie.finalizeSpawn`, shared with the zombie variants.
-            fam::undead::zombies::finalize_spawn(m, ctx);
+            fam::undead::zombies::finalize_spawn(data, m, ctx);
         }
         Kind::Skeleton => {
             // `populateDefaultEquipmentSlots`: armour and the bow.
@@ -289,31 +311,36 @@ fn finalize_spawn_inner(m: &mut MobData, ctx: &mut fam::SpawnContext<'_>) {
                 crate::item::EquipmentSlot::MainHand,
                 equipment::stack("minecraft:bow"),
             );
-            equipment::populate_default_enchantments(m, ctx.special_multiplier);
+            equipment::populate_default_enchantments(data, m, ctx.special_multiplier);
             fam::undead::skeletons::reassess_weapon_goal(m, difficulty);
             m.can_pick_up_loot = m.random.next_float() < 0.55 * ctx.special_multiplier;
             halloween_head(m);
         }
-        Kind::Spider => spider_finalize(m, ctx),
+        Kind::Spider => spider_finalize(data, m, ctx),
         _ => {}
     }
 }
 
 /// `Spider.finalizeSpawn` (after `Mob.finalizeSpawn`): 1 % carry a skeleton, and on hard the
 /// first spider of a group may choose a lasting effect for the whole group.
-fn spider_finalize(m: &mut MobData, ctx: &mut fam::SpawnContext<'_>) {
+fn spider_finalize(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &mut fam::SpawnContext<'_>,
+) {
     use crate::effect::{EffectInstance, MobEffect};
     if m.random.next_int_bounded(100) == 0 {
-        let seed = crate::mob::new_entity_seed();
+        let seed = crate::seeds::new_entity_seed(&ctx.seeds);
         let mut rider = MobData::new(Kind::Skeleton, seed);
         let mut inner = fam::SpawnContext {
+            seeds: ctx.seeds.clone(),
             group: fam::GroupData::None,
             group_index: 0,
             extra: Vec::new(),
             ride: None,
             ..*ctx
         };
-        finalize_spawn(&mut rider, &mut inner, &mut m.random);
+        finalize_spawn(data, &mut rider, &mut inner, &mut m.random);
         ctx.extra.push(fam::ExtraMob {
             mob: rider,
             offset: Vec3::ZERO,
@@ -345,7 +372,15 @@ fn spider_finalize(m: &mut MobData, ctx: &mut fam::SpawnContext<'_>) {
 
 /// `Zombie.finalizeSpawn`'s chicken jockey of a baby: 5 % ride a free chicken nearby, else
 /// 5 % a new chicken.
-pub fn zombie_chicken_jockey(m: &mut MobData, ctx: &mut fam::SpawnContext<'_>) {
+#[allow(
+    clippy::same_functions_in_if_condition,
+    reason = "Vanilla draws a new random number in each condition"
+)]
+pub fn zombie_chicken_jockey(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &mut fam::SpawnContext<'_>,
+) {
     if m.random.next_float() < 0.05 {
         let p = ctx.pos;
         let center = Vec3::new(f64::from(p.x) + 0.5, f64::from(p.y), f64::from(p.z) + 0.5);
@@ -373,15 +408,16 @@ pub fn zombie_chicken_jockey(m: &mut MobData, ctx: &mut fam::SpawnContext<'_>) {
             }
         }
     } else if m.random.next_float() < 0.05 {
-        let seed = crate::mob::new_entity_seed();
+        let seed = crate::seeds::new_entity_seed(&ctx.seeds);
         let mut chicken = MobData::new(Kind::Chicken, seed);
         let mut inner = fam::SpawnContext {
+            seeds: ctx.seeds.clone(),
             reason: fam::SpawnReason::Jockey,
             extra: Vec::new(),
             ride: None,
             ..*ctx
         };
-        finalize_spawn(&mut chicken, &mut inner, &mut m.random);
+        finalize_spawn(data, &mut chicken, &mut inner, &mut m.random);
         classic::chicken_mut(&mut chicken).jockey = true;
         ctx.extra.push(fam::ExtraMob {
             mob: chicken,

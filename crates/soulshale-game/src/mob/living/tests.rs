@@ -1,5 +1,6 @@
 use super::*;
 use soulshale_data::block::ids;
+use soulshale_data::block::property::LEVEL;
 
 /// A water source at the origin flowing east into a level 1 block, on stone.
 struct Stream;
@@ -12,7 +13,7 @@ impl Blocks for Stream {
             let water = ids::WATER.default_state();
             match pos.x {
                 0 => return water,
-                1 => return water.with("level", "1").unwrap_or(water),
+                1 => return water.with(LEVEL, 1).unwrap_or(water),
                 _ => {}
             }
         }
@@ -21,14 +22,8 @@ impl Blocks for Stream {
 }
 
 fn facts() -> crate::survival::blocks::BlockFacts {
-    use crate::block::fluid::{FLOWING_LAVA, FLOWING_WATER, LAVA, WATER};
-    crate::survival::blocks::BlockFacts::new(
-        &[],
-        &[],
-        &[],
-        [FLOWING_WATER, WATER],
-        [FLOWING_LAVA, LAVA],
-    )
+    use crate::block::fluid::{LAVA, WATER};
+    crate::survival::blocks::BlockFacts::new(&[], &[], &[], [WATER, WATER], [LAVA, LAVA])
 }
 
 #[test]

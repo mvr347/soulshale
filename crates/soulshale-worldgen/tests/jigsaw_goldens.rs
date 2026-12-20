@@ -4,10 +4,17 @@
 //! ground level delta and junctions).
 //! The decoration areas of `structure_decoration.json` centred on jigsaw structures must match
 //! Vanilla block for block.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "test data: golden counts, indices and hashes fit the target types"
+)]
 
 mod common;
 
+use soulshale_base::jcast;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::sync::Mutex;
 
 use serde_json::{Value, json};
@@ -147,27 +154,29 @@ struct Start {
     pieces: Vec<Value>,
 }
 
-#[test]
-fn jigsaw_starts_match_vanilla() {
-    let golden = common::golden("structure_starts");
-    let worlds = golden["worlds"].as_array().expect("worlds");
+/// Golden jigsaw starts per world and chunk, by structure name.
+type ExpectedStarts = HashMap<(usize, ChunkPos), BTreeMap<String, Start>>;
+/// Every golden start's structure per world and chunk (any type).
+type GoldenStructures = HashMap<(usize, ChunkPos), Vec<String>>;
+
+/// The golden starts: the jigsaw ones by world and chunk, and every start's structure.
+fn expected_starts(golden: &Value) -> (ExpectedStarts, GoldenStructures) {
     // Golden jigsaw starts per world and chunk, by structure name.
-    let mut expected: HashMap<(usize, ChunkPos), BTreeMap<String, Start>> = HashMap::new();
+    let mut expected: ExpectedStarts = HashMap::new();
     // Every golden start's structure per world and chunk (any type).
-    let mut golden_structures: HashMap<(usize, ChunkPos), Vec<String>> = HashMap::new();
+    let mut golden_structures: GoldenStructures = HashMap::new();
     for start in golden["starts"].as_array().expect("starts") {
         golden_structures
             .entry((
                 start["w"].as_u64().expect("world") as usize,
                 ChunkPos::new(
-                    start["chunk"][0].as_i64().expect("x") as i32,
-                    start["chunk"][1].as_i64().expect("z") as i32,
+                    jcast::l2i(start["chunk"][0].as_i64().expect("x")),
+                    jcast::l2i(start["chunk"][1].as_i64().expect("z")),
                 ),
             ))
             .or_default()
             .push(start["structure"].as_str().expect("structure").to_owned());
     }
-    let mut displaced = Vec::new();
     for start in golden["starts"].as_array().expect("starts") {
         let pieces = start["pieces"].as_array().expect("pieces");
         if pieces.first().is_none_or(|p| p[0] != "minecraft:jigsaw") {
@@ -175,8 +184,8 @@ fn jigsaw_starts_match_vanilla() {
         }
         let w = start["w"].as_u64().expect("world") as usize;
         let chunk = ChunkPos::new(
-            start["chunk"][0].as_i64().expect("x") as i32,
-            start["chunk"][1].as_i64().expect("z") as i32,
+            jcast::l2i(start["chunk"][0].as_i64().expect("x")),
+            jcast::l2i(start["chunk"][1].as_i64().expect("z")),
         );
         let structure = start["structure"].as_str().expect("structure").to_owned();
         expected.entry((w, chunk)).or_default().insert(
@@ -188,68 +197,172 @@ fn jigsaw_starts_match_vanilla() {
             },
         );
     }
-    let mut matched = 0;
-    let mut failures = Vec::new();
-    let mut per_structure: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    (expected, golden_structures)
+}
+
+/// The chunks of a golden world: its area (row by row), then its extra chunks.
+fn world_chunks(world: &Value) -> Vec<ChunkPos> {
+    let area: Vec<i32> = world["area"]
+        .as_array()
+        .expect("area")
+        .iter()
+        .map(|v| jcast::l2i(v.as_i64().expect("int")))
+        .collect();
+    let mut chunks = Vec::new();
+    for z in area[1]..area[1] + area[3] {
+        for x in area[0]..area[0] + area[2] {
+            chunks.push(ChunkPos::new(x, z));
+        }
+    }
+    for chunk in world["chunks"].as_array().expect("chunks") {
+        chunks.push(ChunkPos::new(
+            jcast::l2i(chunk[0].as_i64().expect("x")),
+            jcast::l2i(chunk[1].as_i64().expect("z")),
+        ));
+    }
+    chunks
+}
+
+/// Generates the structure starts of `chunks` in parallel and keeps the jigsaw ones of each
+/// chunk that has any.
+fn generated_jigsaw_starts(
+    generator: &TerrainGenerator,
+    chunks: &[ChunkPos],
+) -> HashMap<ChunkPos, BTreeMap<String, Start>> {
+    let actual: Mutex<Vec<(ChunkPos, BTreeMap<String, Start>)>> = Mutex::new(Vec::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&pos) = chunks.get(index) else {
+                        break;
+                    };
+                    let mut batch = [generator.new_chunk(pos)];
+                    generator.generate_structure_starts(&mut batch);
+                    let mut starts = BTreeMap::new();
+                    for (id, start) in batch[0].structure_starts() {
+                        let structure = generator.structures().structure(*id);
+                        if !matches!(structure.kind, StructureKind::Jigsaw(_)) {
+                            continue;
+                        }
+                        let pieces = start.pieces();
+                        starts.insert(
+                            structure.name.clone(),
+                            Start {
+                                structure: structure.name.clone(),
+                                bb: bb_json(&start.bounding_box()),
+                                pieces: pieces.iter().map(|p| piece_json(&**p)).collect(),
+                            },
+                        );
+                    }
+                    if !starts.is_empty() {
+                        actual.lock().unwrap().push((pos, starts));
+                    }
+                }
+            });
+        }
+    });
+    actual.into_inner().unwrap().into_iter().collect()
+}
+
+/// The comparison results over all worlds.
+#[derive(Default)]
+struct StartTally {
+    matched: usize,
+    failures: Vec<String>,
+    displaced: Vec<String>,
+    per_structure: BTreeMap<String, (usize, usize)>,
+}
+
+/// Compares one chunk's expected and generated jigsaw starts of world `w`.
+fn compare_chunk_starts(
+    tally: &mut StartTally,
+    generator: &TerrainGenerator,
+    golden_structures: &GoldenStructures,
+    (w, chunk): (usize, ChunkPos),
+    want: &BTreeMap<String, Start>,
+    got: &BTreeMap<String, Start>,
+) {
+    let names: std::collections::BTreeSet<&String> = want.keys().chain(got.keys()).collect();
+    for name in names {
+        let counts = tally.per_structure.entry(name.clone()).or_default();
+        counts.1 += 1;
+        match (want.get(name), got.get(name)) {
+            (Some(want), Some(got)) => {
+                let first_diff = want
+                    .pieces
+                    .iter()
+                    .zip(&got.pieces)
+                    .position(|(a, b)| a != b);
+                if want.bb == got.bb
+                    && want.pieces.len() == got.pieces.len()
+                    && first_diff.is_none()
+                {
+                    tally.matched += 1;
+                    counts.0 += 1;
+                } else {
+                    let detail = match first_diff {
+                        Some(i) => format!(
+                            "piece {i}:\n  want {}\n  got  {}",
+                            want.pieces[i], got.pieces[i]
+                        ),
+                        None => format!(
+                            "bb want {} got {}, pieces want {} got {}",
+                            want.bb,
+                            got.bb,
+                            want.pieces.len(),
+                            got.pieces.len()
+                        ),
+                    };
+                    tally.failures.push(format!(
+                        "world {w} {} at {chunk:?}: {detail}",
+                        want.structure
+                    ));
+                }
+            }
+            (Some(want), None) => tally.failures.push(format!(
+                "world {w} {} at {chunk:?}: missing",
+                want.structure
+            )),
+            (None, Some(got)) => {
+                // A structure of the same set that Vanilla generated here but the port
+                // does not generate yet lets the set try this one instead.
+                let shares_set = golden_structures.get(&(w, chunk)).is_some_and(|names| {
+                    names
+                        .iter()
+                        .any(|other| shares_set(generator, other, &got.structure))
+                });
+                if shares_set {
+                    counts.1 -= 1;
+                    tally
+                        .displaced
+                        .push(format!("world {w} {} at {chunk:?}", got.structure));
+                } else {
+                    tally.failures.push(format!(
+                        "world {w} {} at {chunk:?}: unexpected start",
+                        got.structure
+                    ));
+                }
+            }
+            (None, None) => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn jigsaw_starts_match_vanilla() {
+    let golden = common::golden("structure_starts");
+    let worlds = golden["worlds"].as_array().expect("worlds");
+    let (expected, golden_structures) = expected_starts(&golden);
+    let mut tally = StartTally::default();
     for (w, world) in worlds.iter().enumerate() {
         let dimension = world["dimension"].as_str().expect("dimension");
         let generator = generator(dimension, world["seed"].as_i64().expect("seed"));
-        let area: Vec<i32> = world["area"]
-            .as_array()
-            .expect("area")
-            .iter()
-            .map(|v| v.as_i64().expect("int") as i32)
-            .collect();
-        let mut chunks = Vec::new();
-        for z in area[1]..area[1] + area[3] {
-            for x in area[0]..area[0] + area[2] {
-                chunks.push(ChunkPos::new(x, z));
-            }
-        }
-        for chunk in world["chunks"].as_array().expect("chunks") {
-            chunks.push(ChunkPos::new(
-                chunk[0].as_i64().expect("x") as i32,
-                chunk[1].as_i64().expect("z") as i32,
-            ));
-        }
-        let actual: Mutex<Vec<(ChunkPos, BTreeMap<String, Start>)>> = Mutex::new(Vec::new());
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    loop {
-                        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&pos) = chunks.get(index) else {
-                            break;
-                        };
-                        let mut batch = [generator.new_chunk(pos)];
-                        generator.generate_structure_starts(&mut batch);
-                        let mut starts = BTreeMap::new();
-                        for (id, start) in batch[0].structure_starts() {
-                            let structure = generator.structures().structure(*id);
-                            if !matches!(structure.kind, StructureKind::Jigsaw(_)) {
-                                continue;
-                            }
-                            let pieces = start.pieces();
-                            starts.insert(
-                                structure.name.clone(),
-                                Start {
-                                    structure: structure.name.clone(),
-                                    bb: bb_json(&start.bounding_box()),
-                                    pieces: pieces.iter().map(|p| piece_json(&**p)).collect(),
-                                },
-                            );
-                        }
-                        if !starts.is_empty() {
-                            actual.lock().unwrap().push((pos, starts));
-                        }
-                    }
-                });
-            }
-        });
-        let mut actual: HashMap<ChunkPos, BTreeMap<String, Start>> =
-            actual.into_inner().unwrap().into_iter().collect();
+        let chunks = world_chunks(world);
+        let mut actual = generated_jigsaw_starts(&generator, &chunks);
         let mut keys: Vec<ChunkPos> = expected
             .keys()
             .filter(|(ew, _)| *ew == w)
@@ -262,71 +375,22 @@ fn jigsaw_starts_match_vanilla() {
             let empty = BTreeMap::new();
             let want = expected.get(&(w, chunk)).unwrap_or(&empty);
             let got = actual.remove(&chunk).unwrap_or_default();
-            let names: std::collections::BTreeSet<&String> =
-                want.keys().chain(got.keys()).collect();
-            for name in names {
-                let counts = per_structure.entry(name.clone()).or_default();
-                counts.1 += 1;
-                match (want.get(name), got.get(name)) {
-                    (Some(want), Some(got)) => {
-                        let first_diff = want
-                            .pieces
-                            .iter()
-                            .zip(&got.pieces)
-                            .position(|(a, b)| a != b);
-                        if want.bb == got.bb
-                            && want.pieces.len() == got.pieces.len()
-                            && first_diff.is_none()
-                        {
-                            matched += 1;
-                            counts.0 += 1;
-                        } else {
-                            let detail = match first_diff {
-                                Some(i) => format!(
-                                    "piece {i}:\n  want {}\n  got  {}",
-                                    want.pieces[i], got.pieces[i]
-                                ),
-                                None => format!(
-                                    "bb want {} got {}, pieces want {} got {}",
-                                    want.bb,
-                                    got.bb,
-                                    want.pieces.len(),
-                                    got.pieces.len()
-                                ),
-                            };
-                            failures.push(format!(
-                                "world {w} {} at {chunk:?}: {detail}",
-                                want.structure
-                            ));
-                        }
-                    }
-                    (Some(want), None) => failures.push(format!(
-                        "world {w} {} at {chunk:?}: missing",
-                        want.structure
-                    )),
-                    (None, Some(got)) => {
-                        // A structure of the same set that Vanilla generated here but the port
-                        // does not generate yet lets the set try this one instead.
-                        let shares_set = golden_structures.get(&(w, chunk)).is_some_and(|names| {
-                            names
-                                .iter()
-                                .any(|other| shares_set(&generator, other, &got.structure))
-                        });
-                        if shares_set {
-                            counts.1 -= 1;
-                            displaced.push(format!("world {w} {} at {chunk:?}", got.structure));
-                        } else {
-                            failures.push(format!(
-                                "world {w} {} at {chunk:?}: unexpected start",
-                                got.structure
-                            ));
-                        }
-                    }
-                    (None, None) => unreachable!(),
-                }
-            }
+            compare_chunk_starts(
+                &mut tally,
+                &generator,
+                &golden_structures,
+                (w, chunk),
+                want,
+                &got,
+            );
         }
     }
+    let StartTally {
+        matched,
+        failures,
+        displaced,
+        per_structure,
+    } = tally;
     let total: usize = per_structure.values().map(|c| c.1).sum();
     for (name, (ok, all)) in &per_structure {
         eprintln!("{name}: {ok}/{all}");
@@ -426,7 +490,7 @@ impl Snapshot {
         });
         let mut post_processing = vec![(0_i64, 0_i64); chunk.sections().len()];
         for &(x, y, z) in chunk.post_processing() {
-            let packed = ((x & 15) | ((y & 15) << 4) | ((z & 15) << 8)) as i16;
+            let packed = jcast::i2s((x & 15) | ((y & 15) << 4) | ((z & 15) << 8));
             let entry = &mut post_processing[chunk.section_index(y)];
             entry.0 += 1;
             entry.1 = entry.1.wrapping_mul(31).wrapping_add(i64::from(packed));
@@ -448,7 +512,10 @@ impl Snapshot {
             heightmaps,
             post_processing,
             block_entities,
-            block_ticks: tick_hash(chunk.block_ticks().ticks(), |b| b.name()),
+            block_ticks: tick_hash(
+                chunk.block_ticks().ticks(),
+                soulshale_data::block::BlockId::name,
+            ),
             fluid_ticks: tick_hash(chunk.fluid_ticks().ticks(), |f| {
                 soulshale_data::registry::FLUID.name(f).unwrap_or("")
             }),
@@ -465,9 +532,9 @@ impl Snapshot {
                 .iter()
                 .map(|v| {
                     (
-                        int(&v[0]) as i32,
-                        int(&v[1]) as i32,
-                        int(&v[2]) as i32,
+                        jcast::l2i(int(&v[0])),
+                        jcast::l2i(int(&v[1])),
+                        jcast::l2i(int(&v[2])),
                         v[3].as_str().unwrap_or_default().to_owned(),
                     )
                 })
@@ -481,10 +548,10 @@ impl Snapshot {
     fn diff(&self, expected: &Self, pos: ChunkPos, min_y: i32, out: &mut Vec<Diff>) {
         let at = format!("chunk [{}, {}]", pos.x, pos.z);
         let (x, z) = (pos.min_block_x(), pos.min_block_z());
-        let max_y = min_y + self.sections.len() as i32 * 16 - 1;
+        let max_y = min_y + jcast::len(self.sections.len()) * 16 - 1;
         let column = BoundingBox::new(x, min_y, z, x + 15, max_y, z + 15);
         let section = |index: usize| {
-            let y = min_y + index as i32 * 16;
+            let y = min_y + jcast::len(index) * 16;
             BoundingBox::new(x, y, z, x + 15, y + 15, z + 15)
         };
         for (index, (a, e)) in self.sections.iter().zip(&expected.sections).enumerate() {
@@ -492,7 +559,7 @@ impl Snapshot {
                 out.push(Diff {
                     text: format!(
                         "{at} section {index} (y {}): blocks differ",
-                        min_y + index as i32 * 16
+                        min_y + jcast::len(index) * 16
                     ),
                     region: section(index),
                 });
@@ -628,8 +695,8 @@ fn jigsaw_decoration_matches_vanilla() {
             continue;
         }
         total += 1;
-        let center = ChunkPos::new(int(&area["x"]) as i32, int(&area["z"]) as i32);
-        let min_y = int(&area["min_y"]) as i32;
+        let center = ChunkPos::new(jcast::l2i(int(&area["x"])), jcast::l2i(int(&area["z"])));
+        let min_y = jcast::l2i(int(&area["min_y"]));
         let (jigsaw, other): (Vec<_>, Vec<_>) =
             decorate_area(generator, center, min_y, list(&area["chunks"]))
                 .into_iter()
@@ -670,12 +737,12 @@ fn jigsaw_decoration_matches_vanilla() {
     );
     let mut text = String::new();
     for (label, diffs) in &failures {
-        text += &format!("\n{label}:");
+        let _ = write!(text, "\n{label}:");
         for diff in diffs.iter().take(12) {
-            text += &format!("\n    {diff}");
+            let _ = write!(text, "\n    {diff}");
         }
         if diffs.len() > 12 {
-            text += &format!("\n    ... {} more", diffs.len() - 12);
+            let _ = write!(text, "\n    ... {} more", diffs.len() - 12);
         }
     }
     assert!(
@@ -736,7 +803,7 @@ fn decorate_area(
         }
     }
     generator.generate_biomes(&mut biomes);
-    let at = |dx: i32, dz: i32| ((dz + 3) * 7 + dx + 3) as usize;
+    let at = |dx: i32, dz: i32| jcast::index((dz + 3) * 7 + dx + 3);
     let mut jobs = Vec::new();
     for dz in -2..=2 {
         for dx in -2..=2 {
@@ -747,6 +814,7 @@ fn decorate_area(
                 chunk,
                 neighbours,
                 structures,
+                blender: None,
             });
         }
     }

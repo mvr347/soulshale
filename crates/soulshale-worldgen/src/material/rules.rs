@@ -11,13 +11,15 @@
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 use soulshale_chunk::BiomeId;
+use soulshale_data::block::BlockState;
 use soulshale_datapack::LoadedPacks;
 
 use super::condition::{BiomeSet, CondId, Condition};
 use super::rule::{OreVein, Rule, RuleId};
 use crate::Error;
 use crate::anchor::{VerticalAnchor, codec_int};
-use crate::blocks::{parse_block_state, qualify};
+use crate::blocks::parse_block_state;
+use soulshale_data::registry::{HolderSetRef, qualify};
 
 /// The `worldgen/material_rule` registry.
 const RULE_REGISTRY: &str = "minecraft:worldgen/material_rule";
@@ -73,6 +75,19 @@ impl MaterialRules {
         Ok(parser.out)
     }
 
+    /// The block the rule tree ends in unconditionally (the last rule of the root sequence, as
+    /// far down as sequences go), if it is a block rule: the solid block of 26.4 settings.
+    pub(crate) fn trailing_block(&self) -> Option<BlockState> {
+        let mut id = self.root;
+        loop {
+            match self.rules.get(id as usize)? {
+                Rule::Block(state) => return Some(*state),
+                Rule::Sequence(members) => id = *members.last()?,
+                _ => return None,
+            }
+        }
+    }
+
     /// Per biome set: the constant its `BiomeCondition` compiles to for a chunk whose biomes
     /// are all in `possible` (none when not given).
     pub(crate) fn biome_folds(&self, possible: Option<&[BiomeId]>) -> Vec<Option<bool>> {
@@ -94,6 +109,10 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     /// `MaterialRule.CODEC`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     fn rule(&mut self, json: &Value) -> Result<RuleId, Error> {
         if let Value::String(id) = json {
             return self.reference(RULE_REGISTRY, id, Self::rule);
@@ -137,6 +156,10 @@ impl Parser<'_> {
     }
 
     /// `MaterialCondition.CODEC`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     fn condition(&mut self, json: &Value) -> Result<CondId, Error> {
         if let Value::String(id) = json {
             return self.reference(CONDITION_REGISTRY, id, Self::condition);
@@ -148,7 +171,7 @@ impl Parser<'_> {
                 Condition::Biome(self.out.biome_sets.len() as u32 - 1)
             }
             "minecraft:noise_threshold" => {
-                let id = qualify(string(json, "noise")?);
+                let id = qualify(string(json, "noise")?).into_owned();
                 if self
                     .packs
                     .registry(NOISE_REGISTRY)
@@ -178,7 +201,7 @@ impl Parser<'_> {
             "minecraft:vertical_gradient" => {
                 self.out
                     .random_names
-                    .push(qualify(string(json, "random_name")?));
+                    .push(qualify(string(json, "random_name")?).into_owned());
                 Condition::VerticalGradient {
                     random: self.out.random_names.len() as u32 - 1,
                     true_at_and_below: VerticalAnchor::parse(field(json, "true_at_and_below")?)?,
@@ -231,7 +254,7 @@ impl Parser<'_> {
         id: &str,
         parse: fn(&mut Self, &Value) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let id = qualify(id);
+        let id = qualify(id).into_owned();
         if self.references.contains(&id) || self.references.len() >= MAX_DEPTH {
             return Err(Error::new(format!("{registry}: reference cycle at {id}")));
         }
@@ -259,17 +282,18 @@ impl Parser<'_> {
             Ok(())
         };
         match json {
-            Value::String(tag) if tag.starts_with('#') => {
-                let tag = qualify(&tag[1..]);
-                let entries = self
-                    .packs
-                    .tags(BIOME_REGISTRY)
-                    .and_then(|tags| tags.get(&tag));
-                for name in entries.into_iter().flatten() {
-                    add(name)?;
+            Value::String(name) => match HolderSetRef::parse(name) {
+                HolderSetRef::Tag(tag) => {
+                    let entries = self
+                        .packs
+                        .tags(BIOME_REGISTRY)
+                        .and_then(|tags| tags.get(&*tag));
+                    for name in entries.into_iter().flatten() {
+                        add(name)?;
+                    }
                 }
-            }
-            Value::String(name) => add(name)?,
+                HolderSetRef::Id(_) => add(name)?,
+            },
             Value::Array(names) => {
                 for name in names {
                     add(name
@@ -289,7 +313,7 @@ fn field<'v>(json: &'v Value, name: &str) -> Result<&'v Value, Error> {
 }
 
 fn type_of(json: &Value) -> Result<String, Error> {
-    Ok(qualify(string(json, "type")?))
+    Ok(qualify(string(json, "type")?).into_owned())
 }
 
 fn string<'v>(json: &'v Value, name: &str) -> Result<&'v str, Error> {
@@ -351,6 +375,10 @@ mod tests {
     use super::*;
     use crate::test_support::packs;
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     fn biome_id(name: &str) -> Option<BiomeId> {
         packs()
             .registry(BIOME_REGISTRY)

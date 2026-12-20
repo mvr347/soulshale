@@ -2,7 +2,7 @@
 
 use soulshale_game::level::Level;
 use soulshale_game::mob::Environment;
-use soulshale_game::survival::weather::LevelWeather;
+use soulshale_game::survival::LevelWeather;
 
 use super::sea_level;
 use crate::scenario::WorldSpec;
@@ -27,6 +27,6 @@ pub(super) fn environment(
         has_sky_light: true,
         ..Environment::default()
     };
-    env.set_attributes(&level.attribute_inputs);
+    env.set_attributes(level.game_data(), &level.attribute_inputs);
     env
 }

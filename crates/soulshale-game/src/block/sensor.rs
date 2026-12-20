@@ -4,14 +4,19 @@
 //! The level has no day cycle yet: [`sky_darken`] and [`sun_angle`] are the seams the time of
 //! day fills in; until then it is always noon (no darkening, sun angle 0°).
 
+use soulshale_base::jcast;
 use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_block::StateExt;
+use soulshale_data::block::property::INVERTED;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{BlockBehaviour, Interaction, UseContext};
-use crate::level::signal::{power, with_power};
-use crate::level::{BlockEntity, Level, update};
+use crate::signal::power;
+use crate::signal::with_power;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
+use crate::update;
 
 /// Fills the target and daylight detector behaviours of `block`.
 pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
@@ -50,17 +55,15 @@ pub fn target_projectile_hit(
     }
     let mut strength = target_strength(face, hit);
     // `TARGET_HIT` (Paper's `TargetHitEvent`): cancelled, no signal; plugins may change it.
-    if let Some(ev) =
-        super::hook_events::fire(level, soulshale_abi::events::event::TARGET_HIT, || {
-            crate::hooks::Event {
-                pos,
-                entity: super::hook_events::uuid(level, Some(projectile)),
-                cause: face as u32,
-                value: i64::from(strength),
-                ..crate::hooks::Event::default()
-            }
-        })
-    {
+    if let Some(ev) = super::hook_events::fire(level, crate::hooks::EventKind::TargetHit, |base| {
+        crate::hooks::Event {
+            pos,
+            entity: super::hook_events::uuid(level, Some(projectile)),
+            cause: face as u32,
+            value: i64::from(strength),
+            ..base
+        }
+    }) {
         if ev.cancelled {
             return 0;
         }
@@ -80,8 +83,10 @@ pub fn target_projectile_hit(
     });
     if let Some(owner) = owner {
         level.award_stat(owner, crate::stats::custom::TARGET_HIT, 1);
-        if let Some(view) = crate::advancements::view::snapshot(&level.entities, projectile) {
-            let event = crate::advancements::trigger::Event::TargetHit(view, strength);
+        if let Some(view) =
+            crate::advancements::view::snapshot(level.game_data(), &level.entities, projectile)
+        {
+            let event = crate::state::advancements::trigger::Event::TargetHit(view, strength);
             level.trigger(owner, event);
         }
     }
@@ -98,7 +103,7 @@ fn target_strength(face: Direction, hit: Vec3) -> i32 {
         Direction::West | Direction::East => dy.max(dz),
     };
     let scaled = 15.0 * ((0.5 - distance) / 0.5).clamp(0.0, 1.0);
-    1.max(scaled.ceil() as i32)
+    1.max(jcast::d2i(scaled.ceil()))
 }
 
 /// `tick`: the output resets.
@@ -139,8 +144,8 @@ pub fn sky_darken(level: &Level) -> i32 {
 /// The `SUN_ANGLE` environment attribute at `pos` in degrees.
 pub fn sun_angle(level: &Level, pos: BlockPos) -> f32 {
     level.float_attribute_at(
-        crate::environment::attr::SUN_ANGLE,
-        crate::level::attributes::center(pos),
+        soulshale_gamedata::environment::attr::SUN_ANGLE,
+        crate::game_events::center(pos),
         level.spawner_env.env.sun_angle,
     )
 }
@@ -150,7 +155,7 @@ fn update_signal_strength(level: &mut Level, state: BlockState, pos: BlockPos) {
     // `getEffectiveSkyBrightness`.
     let mut target = (level.light(pos).0 - sky_darken(level)).max(0);
     let mut angle = sun_angle(level, pos) * (std::f32::consts::PI / 180.0);
-    if state.flag("inverted") {
+    if state.flag(INVERTED) {
         target = 15 - target;
     } else if target > 0 {
         let offset = if angle < std::f32::consts::PI {
@@ -160,7 +165,7 @@ fn update_signal_strength(level: &mut Level, state: BlockState, pos: BlockPos) {
         };
         angle += (offset - angle) * 0.2;
         // `Math.round(float)`.
-        target = (target as f32 * mth_cos(angle) + 0.5).floor() as i32;
+        target = jcast::f2i((jcast::i2f(target) * mth_cos(angle) + 0.5).floor());
     }
     let target = target.clamp(0, 15);
     if power(state) != target {
@@ -178,15 +183,10 @@ fn daylight_use(
     if !context.may_build {
         return Interaction::Pass;
     }
-    let new_state = state.set_flag("inverted", !state.flag("inverted"));
+    let new_state = state.set(INVERTED, !state.flag(INVERTED));
     level.set_block(pos, new_state, update::CLIENTS);
-    let context =
-        crate::level::game_event::GameEventContext::with_state(Some(context.player), new_state);
-    level.game_event_block(
-        crate::level::game_event::events().block_change,
-        pos,
-        context,
-    );
+    let context = crate::output::GameEventContext::with_state(Some(context.player), new_state);
+    level.game_event_block(crate::game_events::events().block_change, pos, context);
     update_signal_strength(level, new_state, pos);
     Interaction::Success
 }
@@ -204,7 +204,7 @@ pub fn daylight_detector_tick(level: &mut Level, pos: BlockPos, state: BlockStat
     }
 }
 
-/// `Mth.cos(value)`: Vanilla's 65536 entry sine table.
+/// `Mth.cos(value)`: Vanilla's sine table.
 fn mth_cos(value: f32) -> f32 {
     soulshale_base::math::cos(f64::from(value))
 }

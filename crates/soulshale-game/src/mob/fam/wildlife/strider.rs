@@ -4,30 +4,36 @@
 //! They stand on lava (`canStandOnFluid`): lava sources collide with their lower half in the
 //! strider's movement ([`crate::mob::physics::collide_for`]).
 
+use crate::actions::{Game, RidingActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_world::entity::EntityFlags;
 
 use super::{Goal, block_tags, st, st_mut};
 use crate::item::EquipmentSlot;
-use crate::level::Level;
 use crate::mob::animal::{Interaction, animal_interact, use_item};
 use crate::mob::common::MoveToBlock;
 use crate::mob::fam::{ExtraMob, FamGoal, Interact, Relation, SpawnContext, SpawnReason};
 use crate::mob::goals::{Goal as MobGoal, TemptItems};
 use crate::mob::kinds::{self, Kind};
 use crate::mob::{Attrs, MobData, Tick, combat, equipment, is_lava};
+use crate::state::Level;
 
 /// `Strider.registerGoals` (`LookAtPlayerGoal(Strider.class)` looks at players only here).
 pub(super) fn register_goals(m: &mut MobData) {
     // `canStandOnFluid(lava)` and `StriderPathNavigation`.
     m.nav.stands_on_lava = true;
+    m.nav.variant = crate::mob::nav::NavVariant::Strider;
     let g = &mut m.goals;
     g.add(1, MobGoal::panic(1.65));
     g.add(2, MobGoal::breed(1.0));
     g.add(
         3,
-        MobGoal::tempt(1.4, TemptItems::Tag("minecraft:strider_tempt_items")),
+        MobGoal::tempt(
+            1.4,
+            TemptItems::Tag(soulshale_data::tags::item::STRIDER_TEMPT_ITEMS),
+        ),
     );
     g.add(
         4,
@@ -74,22 +80,27 @@ pub(super) fn spawn_rules(level: &Level, pos: BlockPos) -> bool {
 }
 
 /// `Strider.finalizeSpawn`: jockeys (a zombified piglin or a baby strider) and babies.
-pub(super) fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+pub(super) fn finalize_spawn(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+) {
     if m.baby {
         return;
     }
     // `level.isSpawningMonsters()`.
     if m.random.next_int_bounded(30) == 0 && ctx.level.is_none_or(|l| l.settings.spawning_monsters)
     {
-        let seed = crate::mob::new_entity_seed();
+        let seed = crate::seeds::new_entity_seed(&ctx.seeds);
         let mut rider = MobData::new(Kind::ZombifiedPiglin, seed);
         let mut inner = SpawnContext {
+            seeds: ctx.seeds.clone(),
             reason: SpawnReason::Jockey,
             extra: Vec::new(),
             ride: None,
             ..*ctx
         };
-        kinds::finalize_spawn(&mut rider, &mut inner, &mut m.random);
+        kinds::finalize_spawn(data, &mut rider, &mut inner, &mut m.random);
         rider.equipment.set(
             EquipmentSlot::MainHand,
             equipment::stack("minecraft:warped_fungus_on_a_stick"),
@@ -103,17 +114,18 @@ pub(super) fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
             relation: Relation::RidesIt,
         });
     } else if m.random.next_int_bounded(10) == 0 {
-        let seed = crate::mob::new_entity_seed();
+        let seed = crate::seeds::new_entity_seed(&ctx.seeds);
         let mut rider = MobData::new(Kind::Strider, seed);
-        rider.age = -24000;
+        rider.age = crate::mob::age_lock::baby_start_age(rider.kind);
         rider.baby = true;
         let mut inner = SpawnContext {
+            seeds: ctx.seeds.clone(),
             reason: SpawnReason::Jockey,
             extra: Vec::new(),
             ride: None,
             ..*ctx
         };
-        kinds::finalize_spawn(&mut rider, &mut inner, &mut m.random);
+        kinds::finalize_spawn(data, &mut rider, &mut inner, &mut m.random);
         ctx.extra.push(ExtraMob {
             mob: rider,
             offset: Vec3::ZERO,
@@ -189,14 +201,14 @@ pub(super) fn after_tick(t: &mut Tick<'_, '_>) {
 
 /// `Strider.mobInteract`: get on a saddled strider, feed it, or saddle it.
 pub(super) fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
-    let food = crate::mob::fam::is_food(Kind::Strider, ix.stack.item);
+    let food = crate::mob::fam::is_food(ix.level.game_data(), Kind::Strider, ix.stack.item);
     let Some(m) = ix.ents.mob(ix.target) else {
         return Interaction::Pass;
     };
     let saddled = !m.equipment.get(EquipmentSlot::Saddle).is_empty();
     let ridden = !ix.ents.passengers_of(ix.target).is_empty();
     if !food && saddled && !ridden && !ix.sneaking {
-        crate::riding::start_riding(ix.ents, ix.env, ix.player, ix.target, false);
+        Game::start_riding(ix.ents, ix.env, ix.player, ix.target, false);
         return Interaction::Success;
     }
     let r = animal_interact(ix.ents, ix.env, ix.player, ix.target, ix.hand, ix.stack);
@@ -261,7 +273,7 @@ fn broadcast_equipment(ix: &mut Interact<'_, '_>) {
             .map(|&s| (s.ordinal(), m.equipment.get(s).clone()))
             .collect(),
     };
-    ix.env.out.push(crate::survival::Effect::Tracking {
+    ix.env.out.push(crate::output::Effect::Tracking {
         entity: ix.target,
         with_self: false,
         packet: soulshale_protocol::SharedPacket::of(&packet),

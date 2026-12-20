@@ -14,7 +14,8 @@ use soulshale_nbt::Compound;
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{EntityFlags, EntityId, Pose};
 
-use super::{SpawnContext, entity_event, nbt_bool, spec, state, state_mut, voice_pitch};
+use super::{SpawnContext, entity_event, spec, state, state_mut};
+use crate::entity_data::DataWriter;
 use crate::mob::animal::Interaction;
 use crate::mob::brain::behavior::{Shape, Spec};
 use crate::mob::brain::memory::MemoryStatus as S;
@@ -25,7 +26,6 @@ use crate::mob::brain::{
 use crate::mob::fam::Interact;
 use crate::mob::path::{MalusTable, PathType};
 use crate::mob::{Kind, MobData, Tick, nav};
-use crate::player::encode::DataWriter;
 
 /// `setPathfindingMalus`: powder snow is off limits.
 pub const MALUS: &MalusTable = &[
@@ -33,35 +33,7 @@ pub const MALUS: &MalusTable = &[
     (PathType::OnTopOfPowderSnow, -1.0),
 ];
 
-/// Which jumper's sounds and landing rules a long jump uses.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Jumper {
-    Goat,
-    Frog,
-}
-
-/// The goat behaviours (and the long jumps frogs share).
-#[derive(Clone, Copy, Debug)]
-pub enum Behavior {
-    /// `PrepareRamNearestTarget`.
-    PrepareRam {
-        candidate: Option<(BlockPos, BlockPos, EntityId)>,
-        reached_at: Option<i64>,
-    },
-    /// `RamTarget`.
-    Ram { direction: Vec3 },
-    /// `LongJumpMidJump(timeBetween, landingSound)`.
-    MidJump { jumper: Jumper },
-    /// `LongJumpToRandomPos` / `LongJumpToPreferredBlock`.
-    LongJump {
-        jumper: Jumper,
-        initial: Option<Vec3>,
-        chosen: Option<Vec3>,
-        tries: i32,
-        prepare_start: i64,
-        wanting_preferred: bool,
-    },
-}
+pub use crate::state::mob::fam::brainy::goat::{Behavior, Jumper};
 
 fn goat(b: Behavior) -> Spec {
     spec(super::Behavior::Goat(b))
@@ -204,7 +176,7 @@ pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
         }
     }
     if ctx.group_index > 0 && m.random.next_float() <= 0.05 {
-        m.age = -24000;
+        m.age = crate::mob::age_lock::baby_start_age(m.kind);
         m.baby = true;
     }
     age_boundary(m);
@@ -263,7 +235,9 @@ pub fn ai_step(t: &mut Tick<'_, '_>) {
     let m = t.mob();
     let expected = if m.baby { 1.0 } else { 2.0 };
     #[allow(clippy::float_cmp, reason = "Vanilla compares these floats exactly")]
-    if m.attrs.attack_damage != expected && !m.effects.has(crate::effect::MobEffect::STRENGTH) {
+    if m.attrs.attack_damage != expected
+        && !m.effects.has(soulshale_item::effect::MobEffect::STRENGTH)
+    {
         age_boundary(m);
     }
 }
@@ -280,8 +254,8 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
             "minecraft:entity.goat.milk"
         };
         if let Some(pos) = ix.ents.store.get(ix.player).map(|e| e.pos()) {
-            let seed = crate::survival::sound_seed();
-            crate::survival::play_sound(
+            let seed = crate::output::sound_seed(&ix.level.seeds);
+            crate::output::play_sound(
                 ix.env.out,
                 None,
                 pos,
@@ -295,7 +269,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         crate::mob::animal::fill_held_pub(ix, "minecraft:milk_bucket");
         return Interaction::Success;
     }
-    let food = crate::mob::animal::is_food(Kind::Goat, ix.stack.item);
+    let food = crate::mob::animal::is_food(ix.level.game_data(), Kind::Goat, ix.stack.item);
     let r = crate::mob::animal::animal_interact_pub(ix);
     if r.consumes() && food {
         let screaming = ix.ents.mob(ix.target).is_some_and(|m| state(m).screaming);
@@ -307,6 +281,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         if ix.ents.store.get(ix.target).is_some() {
             let pitch = 0.8 + ix.env.random.next_float() * 0.4;
             crate::survival::play_entity_sound(
+                &ix.level.seeds,
                 ix.env.out,
                 ix.ents,
                 None,
@@ -339,9 +314,9 @@ pub fn save(m: &MobData, out: &mut Compound) {
 
 pub fn load(m: &mut MobData, tag: &Compound) {
     let s = state_mut(m);
-    s.screaming = nbt_bool(tag, "IsScreamingGoat", false);
-    s.left_horn = nbt_bool(tag, "HasLeftHorn", true);
-    s.right_horn = nbt_bool(tag, "HasRightHorn", true);
+    s.screaming = tag.get_bool_or("IsScreamingGoat", false);
+    s.left_horn = tag.get_bool_or("HasLeftHorn", true);
+    s.right_horn = tag.get_bool_or("HasRightHorn", true);
     age_boundary(m);
 }
 
@@ -413,8 +388,7 @@ fn time_between_jumps(jumper: Jumper) -> (i32, i32) {
 fn ram_targetable(t: &mut Tick<'_, '_>, id: EntityId) -> bool {
     let kind = t.ents.mob(id).map(|m| m.kind);
     if kind == Some(Kind::Goat)
-        || kind == Some(Kind::ArmorStand)
-            && !t.env.rules.bool(crate::survival::rules::Rule::MOB_GRIEFING)
+        || kind == Some(Kind::ArmorStand) && !t.env.rules.bool(crate::rules::Rule::MOB_GRIEFING)
     {
         return false;
     }
@@ -584,7 +558,7 @@ pub fn tick(b: &mut Behavior, t: &mut Tick<'_, '_>, now: i64) {
                     let boost = t
                         .mob_ref()
                         .effects
-                        .amplifier(crate::effect::MobEffect::JUMP_BOOST)
+                        .amplifier(soulshale_item::effect::MobEffect::JUMP_BOOST)
                         .map_or(0.0, |a| 0.1 * (f64::from(a) + 1.0));
                     let v = jump * ((len + boost) / len);
                     t.set_velocity(v);
@@ -733,7 +707,7 @@ fn prepare_ram_tick(
             } else {
                 "minecraft:entity.goat.prepare_ram"
             };
-            let pitch = voice_pitch(t.mob());
+            let pitch = crate::mob::combat::voice_pitch(t.mob());
             super::entity_sound_at(t, sound, SoundSource::Neutral, 1.0, pitch);
             *candidate = None;
         }
@@ -776,10 +750,10 @@ fn ram_tick(t: &mut Tick<'_, '_>, direction: Vec3) {
         }
         let fx = &t.mob_ref().effects;
         let speed_level = fx
-            .amplifier(crate::effect::MobEffect::SPEED)
+            .amplifier(soulshale_item::effect::MobEffect::SPEED)
             .map_or(0, |a| a + 1);
         let slow_level = fx
-            .amplifier(crate::effect::MobEffect::SLOWNESS)
+            .amplifier(soulshale_item::effect::MobEffect::SLOWNESS)
             .map_or(0, |a| a + 1);
         let boost = 0.25 * (speed_level - slow_level) as f32;
         let factor = (t.mob_ref().speed * 1.65).clamp(0.2, 3.0) + boost;
@@ -877,9 +851,14 @@ fn drop_horn(t: &mut Tick<'_, '_>) -> bool {
     let dy = f64::from(0.3 + r.next_float() * 0.4);
     let dz = f64::from(-0.2 + r.next_float() * 0.4);
     let pos = t.pos();
-    let (uuid, y_rot, item_random) = crate::mob::new_item_entity_with_motion();
-    let stack = create_horn(t.core().uuid(), state(t.mob_ref()).screaming);
-    t.env.out.push(crate::survival::Effect::DropItem {
+    let (uuid, y_rot, item_random) = crate::seeds::new_item_entity_with_motion(&t.level.seeds);
+    let stack = create_horn(
+        t.level.game_data(),
+        t.core().uuid(),
+        state(t.mob_ref()).screaming,
+    );
+    t.env.out.push(crate::output::Effect::DropItem {
+        dropper: None,
         random: item_random,
         uuid,
         pos,
@@ -1007,7 +986,8 @@ fn pick_candidate(
 /// draws from a random of its own, not from the level's or the mob's.
 fn optimal_jump(t: &mut Tick<'_, '_>, target: Vec3) -> Option<Vec3> {
     let mut angles = [65, 70, 75, 80];
-    let mut random = soulshale_base::random::LegacyRandom::new(crate::mob::new_shuffle_seed());
+    let mut random =
+        soulshale_base::random::LegacyRandom::new(crate::seeds::new_shuffle_seed(&t.level.seeds));
     for i in (1..angles.len()).rev() {
         let j = usize::try_from(random.next_int_bounded(i32::try_from(i + 1).unwrap_or(1)))
             .unwrap_or(0);
@@ -1115,16 +1095,18 @@ fn clear_transition(t: &Tick<'_, '_>, dims: crate::mob::Dimensions, a: Vec3, b: 
 
 /// `Goat.createHorn`: a goat horn with an instrument of `#regular_goat_horns` or
 /// `#screaming_goat_horns`, picked by a random seeded from the goat's UUID hash.
-fn create_horn(uuid: u128, screaming: bool) -> crate::item::ItemStack {
+fn create_horn(
+    data: Option<&soulshale_gamedata::GameData>,
+    uuid: u128,
+    screaming: bool,
+) -> crate::item::ItemStack {
     let mut stack = crate::mob::equipment::stack("minecraft:goat_horn");
     let tag = if screaming {
         "#minecraft:screaming_goat_horns"
     } else {
         "#minecraft:regular_goat_horns"
     };
-    let Some(ids) =
-        crate::player::play::game_data().map(|d| d.holder_set("minecraft:instrument", tag))
-    else {
+    let Some(ids) = data.map(|d| d.holder_set("minecraft:instrument", tag)) else {
         return stack;
     };
     if ids.is_empty() {

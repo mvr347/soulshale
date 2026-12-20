@@ -3,8 +3,8 @@
 //! `check` compares the pinned version (`data/vanilla/version.toml`) with the latest release in
 //! Mojang's version manifest. `update <id>` runs the whole data pipeline for another version
 //! (release or pre-release) in a separate git worktree `target/version/<id>/tree/` (data,
-//! generated code, goldens, test run) and writes a change report that lists what changed and
-//! which code areas need work. `--final` does the same in this checkout, for the real switch.
+//! generated code, block tags, packet test vectors, version texts, goldens, test run) and writes
+//! a change report that lists what changed, which code areas need work and the hand work left. `--final` does the same in this checkout, for the real switch.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -47,6 +47,22 @@ fn pinned(root: &Path) -> Result<String> {
         .ok_or_else(|| "version.toml: `id` is missing".to_owned())
 }
 
+/// A newer release the switch is being prepared for (`data/vanilla/port.toml`, `version = "<id>"`):
+/// `check` reports it as a warning instead of failing while the port is under way.
+fn port(root: &Path) -> Result<Option<String>> {
+    let path = root.join("data/vanilla/port.toml");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let port: toml::Table = read(&path)?
+        .parse()
+        .map_err(|e| format!("port.toml: {e}"))?;
+    port.get("version")
+        .and_then(|v| v.as_str())
+        .map(|v| Some(v.to_owned()))
+        .ok_or_else(|| "port.toml: `version` is missing".to_owned())
+}
+
 fn release_time<'a>(manifest: &'a Value, id: &str) -> Option<&'a str> {
     manifest["versions"]
         .as_array()?
@@ -56,7 +72,8 @@ fn release_time<'a>(manifest: &'a Value, id: &str) -> Option<&'a str> {
 }
 
 /// `cargo xtask version check`: fails when Mojang has released a newer version than the pinned
-/// one. In GitHub Actions it also sets the step output `newer=<id>`.
+/// one, unless `data/vanilla/port.toml` names that very release (then a warning). In GitHub
+/// Actions a failure also sets the step output `newer=<id>`.
 pub fn check(root: &Path) -> Result<()> {
     let pinned = pinned(root)?;
     let manifest = vanilla::manifest()?;
@@ -64,6 +81,20 @@ pub fn check(root: &Path) -> Result<()> {
     let snapshot = str_at(&manifest, &["latest", "snapshot"])?;
     let pinned_time = release_time(&manifest, &pinned).unwrap_or_default();
     let latest_time = release_time(&manifest, latest).unwrap_or_default();
+    if latest != pinned && latest_time > pinned_time && port(root)?.as_deref() == Some(latest) {
+        // A warning annotation on the run, not a failure: the switch to this release is under
+        // way. A release newer than the one named in port.toml still fails below.
+        let prefix = if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            "::warning::"
+        } else {
+            "warning: "
+        };
+        println!(
+            "{prefix}Minecraft {latest} was released {latest_time}; Soulshale is pinned to \
+             {pinned}, the switch to {latest} is in progress (data/vanilla/port.toml)."
+        );
+        return Ok(());
+    }
     if latest != pinned && latest_time > pinned_time {
         if let Some(out) = std::env::var_os("GITHUB_OUTPUT") {
             use std::io::Write as _;
@@ -90,15 +121,19 @@ pub fn check(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `cargo xtask version update <id> [--final] [--bulk] [--no-test]`.
+/// `cargo xtask version update <id> [--final [--allow-snapshot]] [--bulk] [--no-test]`.
+///
+/// `--allow-snapshot` lets `--final` pin a pre-release or release candidate, for a switch
+/// prepared on its own branch that only lands once the release is out.
 pub fn update(root: &Path, args: &[&str]) -> Result<()> {
     let mut id = None;
-    let (mut finalise, mut bulk, mut test) = (false, false, true);
+    let (mut finalise, mut bulk, mut test, mut snapshot) = (false, false, true, false);
     for a in args {
         match *a {
             "--final" => finalise = true,
             "--bulk" => bulk = true,
             "--no-test" => test = false,
+            "--allow-snapshot" => snapshot = true,
             v if !v.starts_with('-') && id.is_none() => id = Some(v.to_owned()),
             _ => return Err(crate::USAGE.to_owned()),
         }
@@ -131,9 +166,10 @@ pub fn update(root: &Path, args: &[&str]) -> Result<()> {
         vanilla::Extractor::Full,
         None,
     )?;
-    if finalise && new.kind != "release" {
+    if finalise && new.kind != "release" && !snapshot {
         return Err(format!(
-            "{id} is a {}; only a release can become the pinned version",
+            "{id} is a {}; only a release can become the pinned version \
+             (`--allow-snapshot` pins it anyway, on a branch that must not land before the release)",
             new.kind
         ));
     }
@@ -159,12 +195,26 @@ pub fn update(root: &Path, args: &[&str]) -> Result<()> {
     let mut data = None;
     let data_ok = steps.run("normalise the data", || {
         data = Some(crate::data::store_full(root, &new)?);
-        write(&tree.join("data/vanilla/version.toml"), &new.info.to_toml())
+        write(
+            &tree.join("data/vanilla/version.toml"),
+            &crate::data::pin_toml(&new)?,
+        )?;
+        // The port this switch finishes no longer needs the version check's exemption.
+        if finalise && port(root)?.as_deref() == Some(id.as_str()) {
+            let path = root.join("data/vanilla/port.toml");
+            std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(())
     }) && steps.run("codegen", || {
         crate::codegen::generate(data.as_deref().ok_or("no data")?).map(|_| ())
-    }) && steps.run("eggs and Minecraft versions", || {
-        crate::egg::run(&tree, &[])
-    });
+    }) && (snapshot // the egg and version lists take releases only; redone with the release
+        || steps.run("eggs and Minecraft versions", || {
+            crate::egg::run(&tree, &[])
+        }));
+    if data_ok {
+        let data = data.as_deref().unwrap_or(root);
+        regenerate(&mut steps, &tree, &new, data, &pinned);
+    }
     let after = data.as_deref().map(Snapshot::load).unwrap_or_default();
 
     // Goldens recorded with the new version, then the test suite against them.
@@ -183,6 +233,115 @@ pub fn update(root: &Path, args: &[&str]) -> Result<()> {
     };
 
     let mut r = String::new();
+    report_intro(&mut r, &pinned, &id, &new, finalise, root, &tree);
+    steps_section(&mut r, &steps, &new);
+
+    let mut areas = Areas::default();
+    r.push_str("\n## Protocol and packet fields\n\n");
+    packet_report(root, &old, &new, &mut r, &mut areas)?;
+    r.push_str("\n## Data pack (built-in, `data/` in the server jar)\n\n");
+    datapack_report(&old, &new, &mut r, &mut areas)?;
+    r.push('\n');
+    data_section(root, &before, &after, &mut r, &mut areas)?;
+
+    goldens_section(
+        &mut r, &mut areas, root, &tree, finalise, data_ok, goldens_ok,
+    );
+    for (step, result) in &steps.0 {
+        if let Err(e) = result {
+            for line in e.lines().take(2) {
+                areas.add(
+                    "tools/extractor (golden harness), xtask",
+                    format!("step `{step}`: {line}"),
+                );
+            }
+        }
+    }
+    r.push_str("\n## Build and tests against the new data\n\n");
+    match &tests {
+        Some(t) => t.report(root, &tree, &mut r, &mut areas),
+        None => r.push_str("not run\n"),
+    }
+
+    r.push_str("\n## Affected code areas\n\n");
+    areas.report(&mut r);
+    checklist(
+        &mut r,
+        &Switch {
+            old: &old,
+            new: &new,
+            before: &before,
+            after: &after,
+        },
+        &steps,
+        &areas,
+        finalise,
+    );
+
+    let report = out_dir.join("change-report.md");
+    write(&report, &r)?;
+    println!("{r}");
+    println!("change report: {}", report.display());
+    match steps.0.iter().find(|s| s.1.is_err()) {
+        Some((step, _)) => Err(format!(
+            "step `{step}` failed; the report says what is missing"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Files written by hand once but derived from the data: regenerated for the new version
+/// instead of left for the checklist.
+fn regenerate(steps: &mut Steps, tree: &Path, new: &Extracted, data: &Path, pinned: &str) {
+    steps.run("built-in block tags", || {
+        crate::place_tags::regen(tree, &new.inner_jar, &data.join("registries.json")).map(|_| ())
+    });
+    steps.run("version strings", || {
+        version_strings(tree, pinned, &new.info.id)
+    });
+    steps.run("packet test vectors", || crate::vectors::capture(tree));
+    // Paper often publishes its first build of a release days later: then the checklist asks
+    // for `bench pins` again instead of failing the switch.
+    steps.run("benchmark Paper pin", || {
+        match crate::bench::pin_paper(tree, Some(&new.info.id)) {
+            Ok(pinned) => println!("version: pinned {pinned}"),
+            Err(e) => println!("version: Paper not pinned: {e}"),
+        }
+        Ok(())
+    });
+}
+
+/// The change report's sections on the data tables, with the areas they touch.
+fn data_section(
+    root: &Path,
+    before: &Snapshot,
+    after: &Snapshot,
+    r: &mut String,
+    areas: &mut Areas,
+) -> Result<()> {
+    let data_report = normalize::change_report(before, after);
+    data_areas(&data_report, before, after, areas);
+    // The data report's own headings go one level down.
+    for line in data_report.lines().skip(1) {
+        if line.starts_with('#') {
+            r.push('#');
+        }
+        r.push_str(line);
+        r.push('\n');
+    }
+    removed_names(root, before, after, r, areas)
+}
+
+/// The change report's title and summary.
+fn report_intro(
+    r: &mut String,
+    pinned: &str,
+    id: &str,
+    new: &Extracted,
+    finalise: bool,
+    root: &Path,
+    tree: &Path,
+) {
     let _ = writeln!(
         r,
         "# Minecraft {pinned} → {id}: change report\n\n\
@@ -198,10 +357,14 @@ pub fn update(root: &Path, args: &[&str]) -> Result<()> {
         } else {
             format!(
                 " The pinned version was not changed; the new data, code and goldens are in `{}`.",
-                rel(root, &tree)
+                rel(root, tree)
             )
         }
     );
+}
+
+/// The change report's pipeline steps with their results.
+fn steps_section(r: &mut String, steps: &Steps, new: &Extracted) {
     r.push_str("## Pipeline steps\n\n");
     for (step, result) in &steps.0 {
         match result {
@@ -226,25 +389,172 @@ pub fn update(root: &Path, args: &[&str]) -> Result<()> {
             "none published (unobfuscated jar)"
         }
     );
+}
 
-    let mut areas = Areas::default();
-    r.push_str("\n## Protocol and packet fields\n\n");
-    packet_report(root, &old, &new, &mut r, &mut areas)?;
-    r.push_str("\n## Data pack (built-in, `data/` in the server jar)\n\n");
-    datapack_report(&old, &new, &mut r, &mut areas)?;
-    r.push('\n');
-    let data_report = normalize::change_report(&before, &after);
-    data_areas(&data_report, &before, &after, &mut areas);
-    // The data report's own headings go one level down.
-    for line in data_report.lines().skip(1) {
-        if line.starts_with('#') {
-            r.push('#');
-        }
-        r.push_str(line);
-        r.push('\n');
+/// Replaces the pinned version where texts name the supported one: the README (badge, join
+/// text, feature list) and the release and Docker examples of the workflows and the
+/// development guide. Other mentions of a version (history, comparisons) stay.
+fn version_strings(tree: &Path, old: &str, new: &str) -> Result<()> {
+    if old == new {
+        return Ok(());
     }
-    removed_names(root, &before, &after, &mut r, &mut areas)?;
+    let mut files = vec![tree.join("README.md"), tree.join("docs/development.md")];
+    let workflows = tree.join(".github/workflows");
+    if let Ok(entries) = std::fs::read_dir(&workflows) {
+        files.extend(
+            entries
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "yml")),
+        );
+    }
+    let pairs = [
+        ("mc", ""),
+        ("Minecraft-", "-"),
+        ("Minecraft ", ""),
+        ("Java Edition ", ""),
+    ];
+    for file in files.iter().filter(|f| f.exists()) {
+        let text = read(file)?;
+        let mut out = text.clone();
+        for (prefix, suffix) in pairs {
+            out = replace_version(
+                &out,
+                &format!("{prefix}{old}{suffix}"),
+                &format!("{prefix}{new}{suffix}"),
+            );
+        }
+        if out != text {
+            write(file, &out)?;
+        }
+    }
+    Ok(())
+}
 
+/// Replaces `from` by `to` where `from` is not part of a longer version (`26.4` in `26.4.1` or
+/// `26.41`) or of a longer word (`mc` in `xmc26.4`).
+fn replace_version(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(from) {
+        let before = text[..text.len() - rest.len() + at].chars().last();
+        let after = &rest[at + from.len()..];
+        let longer = after.starts_with(|c: char| c.is_ascii_digit())
+            || (after.starts_with('.') && after[1..].starts_with(|c: char| c.is_ascii_digit()));
+        let inside = before.is_some_and(char::is_alphanumeric);
+        out.push_str(&rest[..at]);
+        out.push_str(if longer || inside { from } else { to });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The two versions of a switch: extractor outputs and data snapshots.
+struct Switch<'a> {
+    old: &'a Extracted,
+    new: &'a Extracted,
+    before: &'a Snapshot,
+    after: &'a Snapshot,
+}
+
+/// The change report's closing checklist: what the command did, and the hand work still left,
+/// derived from the changes found above.
+fn checklist(r: &mut String, s: &Switch<'_>, steps: &Steps, areas: &Areas, finalise: bool) {
+    let (old, new) = (&s.old.info.id, &s.new.info.id);
+    r.push_str("\n## Hand work checklist\n\n");
+    let done: Vec<&str> = steps
+        .0
+        .iter()
+        .filter(|x| x.1.is_ok())
+        .map(|x| x.0)
+        .collect();
+    let _ = writeln!(r, "Done by this command: {}.\n", done.join(", "));
+    let mut item = |text: String| {
+        let _ = writeln!(r, "- [ ] {text}");
+    };
+    for (step, result) in &steps.0 {
+        if result.is_err() {
+            item(format!(
+                "Fix the failed step `{step}` (see the pipeline steps; usually tools/extractor \
+                 or the golden harness against the changed game code) and run the command again."
+            ));
+        }
+    }
+    if !areas.0.is_empty() {
+        item(format!(
+            "Work through the {} affected code areas above until the build and `cargo test` pass \
+             against the new goldens; the decompiled Vanilla classes show the changed behaviour.",
+            areas.0.len()
+        ));
+    }
+    if s.old.info.protocol != s.new.info.protocol {
+        item(format!(
+            "Multi-version step for clients of {old}: \
+             `crates/soulshale-multiversion/src/v{}.rs` translates the packet, field, registry \
+             and chunk changes above between {old} and {new}; add it to the chain, then \
+             `cargo test -p soulshale-multiversion` and `cargo xtask multiversion real-clients`.",
+            old.replace(['.', '-'], "_")
+        ));
+    }
+    if s.before.data_version() != s.after.data_version() {
+        item(format!(
+            "World upgrade: port Vanilla's data fixes of data versions {} to {} into \
+             `crates/soulshale-storage/src/datafix/` (chunks, block entities, items, entities).",
+            s.before.data_version(),
+            s.after.data_version()
+        ));
+    }
+    for (what, names) in s.before.added_names(s.after) {
+        if names.is_empty() {
+            continue;
+        }
+        let guard = if what == "blocks" {
+            " `cargo test -p soulshale-worldgen behaviour::class` names the blocks of Vanilla \
+             classes the generation class table does not know yet."
+        } else {
+            ""
+        };
+        item(format!(
+            "Behaviour of the {} new {what}: {}.{guard}",
+            names.len(),
+            names_list(&names)
+        ));
+    }
+    item(format!(
+        "Bedrock: regenerate `crates/soulshale-bedrock/data/` with `tools/bedrock-data/generate.py` \
+         once the Java and Bedrock mappings for {new} are published; \
+         `cargo test -p soulshale-bedrock` fails until the tables cover every Java block state \
+         and item."
+    ));
+    item(format!(
+        "Open Bukkit Layer: a layer release built against the {new} server, pinned with \
+         `scripts/release/pin-openbukkit.sh <layer version>`."
+    ));
+    item(format!(
+        "Benchmark comparison servers: Vanilla follows `data/vanilla/version.toml`, Paper is \
+         pinned by `cargo xtask bench pins` (run it again while PaperMC has no build of {new}); \
+         then update the benchmark servers before the next run. `cargo xtask bench` refuses to start while Vanilla or Paper speak another protocol than the bots."
+    ));
+    item("`cargo xtask lints` and `cargo xtask parity quick`.".to_owned());
+    item(if finalise {
+        "Commit the pins (`data/**/version.toml`), goldens, packet test vectors, block tags and \
+         version strings."
+            .to_owned()
+    } else {
+        format!("Switch for real: `cargo xtask version update {new} --final`.")
+    });
+}
+
+/// The change report's section on the goldens recorded with the new version.
+fn goldens_section(
+    r: &mut String,
+    areas: &mut Areas,
+    root: &Path,
+    tree: &Path,
+    finalise: bool,
+    data_ok: bool,
+    goldens_ok: bool,
+) {
     r.push_str("\n## Goldens\n\n");
     if data_ok {
         if !goldens_ok {
@@ -254,38 +564,9 @@ pub fn update(root: &Path, args: &[&str]) -> Result<()> {
                  that.\n\n",
             );
         }
-        golden_report(root, &tree, finalise, &mut r, &mut areas)?;
+        golden_report(root, tree, finalise, r, areas);
     } else {
         r.push_str("not recorded (see the pipeline steps)\n");
-    }
-    for (step, result) in &steps.0 {
-        if let Err(e) = result {
-            for line in e.lines().take(2) {
-                areas.add(
-                    "tools/extractor (golden harness), xtask",
-                    format!("step `{step}`: {line}"),
-                );
-            }
-        }
-    }
-    r.push_str("\n## Build and tests against the new data\n\n");
-    match &tests {
-        Some(t) => t.report(root, &tree, &mut r, &mut areas),
-        None => r.push_str("not run\n"),
-    }
-
-    r.push_str("\n## Affected code areas\n\n");
-    areas.report(&mut r);
-
-    let report = out_dir.join("change-report.md");
-    write(&report, &r)?;
-    println!("{r}");
-    println!("change report: {}", report.display());
-    match steps.0.iter().find(|s| s.1.is_err()) {
-        Some((step, _)) => Err(format!(
-            "step `{step}` failed; the report says what is missing"
-        )),
-        None => Ok(()),
     }
 }
 
@@ -582,8 +863,7 @@ fn jar_data(jar: &Path) -> Result<BTreeMap<String, u32>> {
 fn datapack_group(path: &str) -> (String, String) {
     let parts: Vec<&str> = path.split('/').collect();
     let (body, ns) = match parts.as_slice() {
-        ["data", ns, rest @ ..] => (rest.to_vec(), *ns),
-        ["assets", ns, rest @ ..] => (rest.to_vec(), *ns),
+        ["data" | "assets", ns, rest @ ..] => (rest.to_vec(), *ns),
         _ => (parts.clone(), ""),
     };
     let depth = match body.first() {
@@ -614,13 +894,13 @@ fn datapack_report(
     r: &mut String,
     areas: &mut Areas,
 ) -> Result<()> {
-    let (o, n) = (jar_data(&old.inner_jar)?, jar_data(&new.inner_jar)?);
     #[derive(Default)]
     struct Diff {
         added: Vec<String>,
         removed: Vec<String>,
         changed: Vec<String>,
     }
+    let (o, n) = (jar_data(&old.inner_jar)?, jar_data(&new.inner_jar)?);
     let mut groups: BTreeMap<String, Diff> = BTreeMap::new();
     for path in o.keys().chain(n.keys()).collect::<BTreeSet<_>>() {
         let (group, name) = datapack_group(path);
@@ -833,16 +1113,10 @@ fn removed_names(
 // ---------------------------------------------------------------------------------------------
 // Goldens
 
-fn golden_report(
-    root: &Path,
-    tree: &Path,
-    finalise: bool,
-    r: &mut String,
-    areas: &mut Areas,
-) -> Result<()> {
+fn golden_report(root: &Path, tree: &Path, finalise: bool, r: &mut String, areas: &mut Areas) {
     if finalise {
         r.push_str("recorded in place; `git diff --stat` shows which goldens changed\n");
-        return Ok(());
+        return;
     }
     for (dir, area) in GOLDEN_DIRS {
         let list = |base: &Path| -> BTreeMap<String, String> {
@@ -899,7 +1173,6 @@ fn golden_report(
          `target/goldens/`.",
         rel(root, tree)
     );
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -3,12 +3,16 @@
 from besides Soulshale itself, for the release archives, the bare binaries (embedded through
 SOULSHALE_THIRD_PARTY_LICENSES, see crates/soulshale/build.rs) and the Docker images.
 
-    scripts/release/third-party-licenses.py [--crate soulshale|soulshale-proxy]
+    scripts/release/third-party-licenses.py
+        [--crate soulshale|soulshale-proxy|soulshale-web|soulshale-trim|soulshale-voice|soulshale-tablist|soulshale-distant]
         [--target <triple>]... [--output <file>]
 
 The crates come from the dependency graph of `soulshale` (all release features; with --crate
-soulshale-proxy: of the proxy binary) for the given targets (default: every release target),
-read with cargo-about. Their licences must be in the
+soulshale-proxy: of the proxy binary, soulshale-web: of the web bundle's module, soulshale-trim:
+of the trim plugin's library, soulshale-voice: of the voice chat plugin's library,
+soulshale-tablist: of the tab-list numbers plugin's library, soulshale-distant: of the distant
+terrain plugin's library) for the given
+targets (default: every release target), read with cargo-about. Their licences must be in the
 allow list of deny.toml: a crate without a readable licence or with another one fails, so a new
 dependency cannot ship without its notice. Bundled C sources and the C library linked into the
 static builds are added from their own licence files.
@@ -26,6 +30,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE_TARGETS = [
+    "i686-unknown-linux-gnu",
+    "i686-pc-windows-msvc",
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
     "x86_64-unknown-linux-gnu",
@@ -47,7 +53,13 @@ RULE = "=" * 79
 # The binaries: their manifest, their release features and the name used in the header.
 BINARIES = {
     "soulshale": ("crates/soulshale/Cargo.toml", ["--features", "release-allocator"], "server"),
+    "soulshale-embed": ("crates/soulshale-embed/Cargo.toml", [], "embedded server"),
     "soulshale-proxy": ("crates/soulshale-proxy/Cargo.toml", [], "proxy"),
+    "soulshale-web": ("crates/soulshale-web/Cargo.toml", [], "browser server (WebAssembly)"),
+    "soulshale-trim": ("plugins/soulshale-trim/Cargo.toml", [], "trim plugin"),
+    "soulshale-voice": ("plugins/soulshale-voice/Cargo.toml", [], "voice chat plugin"),
+    "soulshale-tablist": ("plugins/soulshale-tablist/Cargo.toml", [], "tab-list numbers plugin"),
+    "soulshale-distant": ("plugins/soulshale-distant/Cargo.toml", [], "distant terrain plugin"),
 }
 
 
@@ -131,14 +143,21 @@ def main():
         listing.append(f"{p['name']} {p['version']}  ({c['license']})\n    {where}")
     listing.append("Rust standard library  (MIT OR Apache-2.0)\n    https://github.com/rust-lang/rust")
     musl = any("musl" in t for t in targets)
+    # wasi-libc (WASI SDK), linked into the WebAssembly builds; much of it comes from musl.
+    wasi = any(t.startswith("wasm32-wasi") for t in targets)
     if musl:
         listing.append("musl libc, statically linked into the Linux builds  (MIT)\n    https://musl.libc.org")
+    if wasi:
+        listing.append("wasi-libc, linked into the WebAssembly build  (MIT, BSD-2-Clause, BSD-3-Clause, CC0)\n"
+                       "    https://github.com/WebAssembly/wasi-libc")
     out.append(section("Components", "\n".join(listing)))
 
     release = ROOT / "scripts/release/licenses"
     out.append(section("Rust standard library", (release / "rust.txt").read_text(encoding="utf-8")))
-    if musl:
+    if musl or wasi:
         out.append(section("musl libc", (release / "musl.txt").read_text(encoding="utf-8")))
+    if wasi:
+        out.append(section("wasi-libc", (release / "wasi-libc.txt").read_text(encoding="utf-8")))
 
     dirs = manifest_dirs(args.binary)
     for c in crates:

@@ -2,36 +2,30 @@
 //! water mounts tamed with their food, dashing under water with a saddle, drying out on land
 //! (nautiluses), zombie variants by biome; their brain is in [`super::ai`].
 
+use crate::actions::{Game, RidingActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_nbt::Compound;
 use soulshale_world::entity::EntityId;
 
 use super::{SpawnContext, State, encode_ageable, load_ageable, save_ageable};
-use crate::entities::Entities;
+use crate::entity_data::DataWriter;
+use crate::entity_data::serializer;
 use crate::item::EquipmentSlot;
-use crate::level::Level;
 use crate::mob::animal::{self, Interaction};
 use crate::mob::fam::{Hurt, Interact};
 use crate::mob::nav::{LookKind, MoveKind, NavKind};
 use crate::mob::{Environment, Kind, MobData, Tick};
-use crate::player::encode::{DataWriter, serializer};
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 
 /// `DASH_COOLDOWN_TICKS`.
 const DASH_COOLDOWN_TICKS: i32 = 40;
 
-/// The nautilus part of a mob.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Nautilus {
-    /// `DASH`.
-    pub dash: bool,
-    pub dash_cooldown: i32,
-    /// The zombie nautilus variant (`minecraft:zombie_nautilus_variant` id: 0 temperate,
-    /// 1 warm).
-    pub variant: i32,
-}
+pub use crate::state::mob::fam::mount::nautilus::Nautilus;
 
 pub(crate) fn nautilus(m: &MobData) -> Nautilus {
     match super::state(m) {
@@ -123,9 +117,14 @@ pub fn check_spawn_rules(level: &Level, env: &Environment, pos: BlockPos) -> boo
 }
 
 /// `finalizeSpawn`: the attack cooldown memory and the zombie variant by biome.
-pub fn finalize(m: &mut MobData, ctx: &SpawnContext<'_>) {
+pub fn finalize(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &SpawnContext<'_>,
+) {
     if m.kind == Kind::ZombieNautilus
         && let Some(v) = crate::mob::variants::pick(
+            data,
             crate::mob::variants::Variant::ZombieNautilus,
             ctx,
             &mut m.random,
@@ -291,7 +290,7 @@ pub fn handle_start_jump(ents: &mut Entities, env: &mut Env<'_>, id: EntityId, s
     }
     let s = sound(m, "dash");
     crate::mob::combat::mob_sound(ents, env, id, s);
-    let event = crate::level::game_event::events().entity_action;
+    let event = crate::game_events::events().entity_action;
     crate::mob::animal::entity_game_event(ents, env, id, event, Some(id));
     if let Some(m) = ents.mob_mut(id) {
         let n = nautilus_mut(m);
@@ -306,13 +305,13 @@ pub fn handle_start_jump(ents: &mut Entities, env: &mut Env<'_>, id: EntityId, s
 }
 
 /// `isFood`: taming items for wild adults, the food else.
-fn is_food(m: &MobData, item: u16) -> bool {
+fn is_food(data: Option<&soulshale_gamedata::GameData>, m: &MobData, item: u16) -> bool {
     let tag = if !m.tame && !m.baby {
-        "minecraft:nautilus_taming_items"
+        soulshale_data::tags::item::NAUTILUS_TAMING_ITEMS
     } else {
-        "minecraft:nautilus_food"
+        soulshale_data::tags::item::NAUTILUS_FOOD
     };
-    crate::player::play::game_data().is_some_and(|d| d.item_in_tag(item, tag))
+    data.is_some_and(|d| d.tags.item(item, tag))
 }
 
 /// `AbstractNautilus.mobInteract`.
@@ -328,7 +327,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         crate::mob::fam::companion::horse::open_inventory_screen(ix);
         return Interaction::Success;
     }
-    let food = is_food(m, ix.stack.item);
+    let food = is_food(ix.level.game_data(), m, ix.stack.item);
     if !ix.stack.is_empty() {
         if !tame && food {
             use_food(ix);
@@ -354,7 +353,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         }
     }
     if tame && !ix.sneaking && !food {
-        if crate::riding::start_riding(ix.ents, ix.env, ix.player, ix.target, false)
+        if Game::start_riding(ix.ents, ix.env, ix.player, ix.target, false)
             && let Some(m) = ix.ents.mob_mut(ix.target)
         {
             m.restrict_radius = -1;
@@ -366,8 +365,12 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
 
 /// `usePlayerItem`: bucket food leaves a water bucket.
 fn use_food(ix: &mut Interact<'_, '_>) {
-    let bucket = crate::player::play::game_data()
-        .is_some_and(|d| d.item_in_tag(ix.stack.item, "minecraft:nautilus_bucket_food"));
+    let bucket = ix.level.game_data().is_some_and(|d| {
+        d.tags.item(
+            ix.stack.item,
+            soulshale_data::tags::item::NAUTILUS_BUCKET_FOOD,
+        )
+    });
     if bucket {
         if let Some(water) = soulshale_data::registry::ITEM.id("minecraft:water_bucket") {
             animal::fill_held(
@@ -397,7 +400,7 @@ fn try_to_tame(ix: &mut Interact<'_, '_>) {
     {
         crate::mob::tame::tame(m, uuid);
         m.nav.stop();
-        crate::mob::tame::award_tame(ix.ents, ix.target, ix.player);
+        crate::mob::tame::award_tame(ix.level.game_data(), ix.ents, ix.target, ix.player);
     }
     animal::entity_event(ix.ents, ix.env, ix.target, if tamed { 7 } else { 6 });
     let s = ix.ents.mob(ix.target).map(|m| sound(m, "eat"));

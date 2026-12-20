@@ -13,6 +13,8 @@
 //! - The result is plain structs ([`ServerRules`], [`WorldRules`]); hot paths read fields.
 //!   A reload builds a new [`Config`]; the server swaps it at a tick boundary.
 
+#![forbid(unsafe_code)]
+
 mod catalogue;
 pub mod edit;
 pub mod migrate;
@@ -20,6 +22,7 @@ mod overrides;
 pub mod properties;
 mod rule;
 pub mod schedule;
+mod trim_section;
 
 pub use catalogue::*;
 pub use overrides::{KEEP, Override, property_override};
@@ -27,16 +30,19 @@ pub use properties::{
     Difficulty, GameMode, PropertyInfo, PropertyKind, RegionFileCompression, ServerProperties,
 };
 pub use rule::{
-    AntiXrayMode, AutoOr, BackupFormat, ColdChunks, DisabledOr, GeneratorEngine, HardwareClass,
-    HugePages, Kind, PluginRuntime, Profile, RedstoneImplementation, RuleInfo, RuleSet, RuleValue,
-    StorageLayout, ValueShape, ValueType, VanillaOr, WorldFormat,
+    AntiXrayMode, AutoOr, BackupFormat, ColdChunks, DisabledOr, ExtraData, FullRingShape,
+    GeneratorEngine, HardwareClass, HugePages, Kind, PluginRuntime, Profile,
+    RedstoneImplementation, RuleInfo, RuleSet, RuleValue, StorageLayout, ValueShape, ValueType,
+    VanillaOr, WorldFormat,
 };
 pub use toml;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::{fmt, fs, io};
+use std::{fmt, io};
+
+use soulshale_platform::fs;
 
 /// File name of the Vanilla properties.
 pub const PROPERTIES_FILE: &str = "server.properties";
@@ -45,26 +51,6 @@ pub const SOULSHALE_FILE: &str = "soulshale.toml";
 /// File name of the configuration before the project was renamed (#480): read when
 /// [`SOULSHALE_FILE`] is missing and renamed to it on the first start.
 pub const LEGACY_FILE: &str = "vanillite.toml";
-/// Prefix of the environment variables before the rename (#480), still accepted.
-pub const LEGACY_ENV_PREFIX: &str = "VANILLITE_";
-
-/// Accepts the environment variables of the old name (#480): every `VANILLITE_<KEY>` becomes
-/// `SOULSHALE_<KEY>` unless that is set. Call it first thing in `main`, before any thread starts.
-pub fn adopt_legacy_env() {
-    for (name, value) in std::env::vars_os() {
-        let Some(key) = name
-            .to_str()
-            .and_then(|n| n.strip_prefix(LEGACY_ENV_PREFIX))
-        else {
-            continue;
-        };
-        let new = format!("SOULSHALE_{key}");
-        if std::env::var_os(&new).is_none() {
-            // SAFETY: called at the start of `main`, while the process has a single thread.
-            unsafe { std::env::set_var(new, value) };
-        }
-    }
-}
 
 /// The loaded configuration of a server.
 #[derive(Clone, Debug)]
@@ -181,7 +167,7 @@ impl ExtraWorld {
 }
 
 /// The named plugin generator a `generator` value chooses: `plugin:<name>[:<id>]` gives
-/// `(name, id)`, `bukkit:<Plugin>[:<id>]` the Bukkit layer's generator `bukkit` with the id
+/// `(name, id)`, `bukkit:<Plugin>[:<id>]` the Open Bukkit Layer's generator `bukkit` with the id
 /// `<Plugin>[:<id>]`. `None` for any other value (a world type or a dimension key); an error
 /// for a malformed name.
 pub fn plugin_generator(value: &str) -> Option<Result<(&str, &str), String>> {
@@ -211,6 +197,171 @@ pub fn plugin_generator(value: &str) -> Option<Result<(&str, &str), String>> {
     })
 }
 
+/// Keys of removed features, with the reason: a `soulshale.toml` that still sets one (at the
+/// top or in a world's section) loses it on the next start, with a note in the log.
+const RETIRED_KEYS: &[(&str, &str)] = &[
+    (
+        "performance.region-threading.entity-lanes",
+        "entity lanes were removed: a world's entities tick on the world's thread",
+    ),
+    (
+        "debug.replay-library",
+        "the in-game replay viewer was removed: session recordings replay with `cargo xtask parity replay`",
+    ),
+    (
+        "maintenance",
+        "maintenance mode was removed: a plugin can provide one",
+    ),
+    ("backup.skip-forks", "forks of worlds were removed"),
+];
+
+/// Removes the [`RETIRED_KEYS`] that `text` sets from the file at `path`; returns the text
+/// without them (unchanged if it does not parse: loading reports that).
+fn drop_retired_keys(path: &Path, mut text: String) -> String {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return text;
+    };
+    let worlds = table.get("worlds").and_then(toml::Value::as_table);
+    let sections = std::iter::once(Vec::new()).chain(
+        worlds
+            .into_iter()
+            .flat_map(|w| w.keys().map(|d| vec!["worlds".to_owned(), d.clone()])),
+    );
+    let mut changed = false;
+    for section in sections {
+        for (key, why) in RETIRED_KEYS {
+            let mut parts = section.clone();
+            parts.extend(key.split('.').map(str::to_owned));
+            match edit::drop_in_text(&text, &parts) {
+                Ok(Some(edited)) => {
+                    text = edited;
+                    changed = true;
+                    log::info!("{SOULSHALE_FILE}: removed {} ({why})", parts.join("."));
+                }
+                Ok(None) => {}
+                Err(e) => log::warn!(
+                    "{SOULSHALE_FILE}: cannot remove the retired key {} ({e})",
+                    parts.join(".")
+                ),
+            }
+        }
+    }
+    if changed && let Err(e) = write_private(path, &text) {
+        log::warn!("{SOULSHALE_FILE} cannot be written ({e}): it keeps its retired keys");
+    }
+    text
+}
+
+/// The id of the voice chat plugin, which took over the built-in voice chat's `[voice]` section.
+pub const VOICE_PLUGIN: &str = "soulshale-voice";
+
+/// The voice chat became the plugin [`VOICE_PLUGIN`]: a `[voice]` section of the file at `path`
+/// moves into the plugin's `config.toml` (`plugins/soulshale-voice/`) when that does not exist
+/// yet, without `enabled` (the plugin runs when it is installed), and leaves the file, with one
+/// line in the log. Returns the text (unchanged if it does not parse, has no `[voice]` or the
+/// move fails, with a warning then).
+fn move_voice_section(dir: &Path, path: &Path, text: String) -> String {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return text;
+    };
+    let Some(voice) = table.get("voice").and_then(toml::Value::as_table) else {
+        return text;
+    };
+    let folder = dir.join("plugins").join(VOICE_PLUGIN);
+    let target = folder.join("config.toml");
+    let mut settings = voice.clone();
+    settings.remove("enabled");
+    let mut moved = String::new();
+    if !settings.is_empty() && !target.exists() {
+        let written = toml::to_string(&settings)
+            .map_err(|e| io::Error::other(e.to_string()))
+            .and_then(|body| {
+                fs::create_dir_all(&folder)?;
+                write_private(&target, body)
+            });
+        if let Err(e) = written {
+            log::warn!(
+                "{SOULSHALE_FILE}: cannot move [voice] to {} ({e}); it stays here",
+                target.display()
+            );
+            return text;
+        }
+        moved = format!(", its settings to plugins/{VOICE_PLUGIN}/config.toml");
+    }
+    let edited = edit::drop_in_text(&text, &["voice".to_owned()]);
+    match edited.map(|e| e.map(|e| write_private(path, &e).map(|()| e))) {
+        Ok(Some(Ok(edited))) => {
+            log::info!(
+                "{SOULSHALE_FILE}: removed [voice]{moved}: the voice chat is the plugin \
+                 {VOICE_PLUGIN} now; put its package into plugins/ to run it (docs/voice.md)"
+            );
+            edited
+        }
+        Ok(Some(Err(e))) => {
+            log::warn!("{SOULSHALE_FILE} cannot be written ({e}): it keeps [voice]");
+            text
+        }
+        Ok(None) => text,
+        Err(e) => {
+            log::warn!("{SOULSHALE_FILE}: cannot remove [voice] ({e})");
+            text
+        }
+    }
+}
+
+/// A note in the log when the environment still sets the built-in voice chat's switch
+/// (`SOULSHALE_VOICE__ENABLED`, a hosting panel's variable): the plugin [`VOICE_PLUGIN`] reads
+/// its `SOULSHALE_VOICE__*` variables itself, the server none of them.
+fn note_voice_variables() {
+    if variable("SOULSHALE_VOICE__ENABLED").is_some() {
+        log::info!(
+            "SOULSHALE_VOICE__ENABLED is no server setting any more: the voice chat is the \
+             plugin {VOICE_PLUGIN} now; put its package into plugins/ to run it (docs/voice.md)"
+        );
+    }
+}
+
+/// Rewrites a retired `profile` name ([`rule::RETIRED_PROFILES`]) in the file at `path` to the
+/// profile that replaced it, with one line in the log; returns the text (unchanged if it does not
+/// parse or sets no retired name: loading handles those).
+fn migrate_retired_profile(path: &Path, text: String) -> String {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return text;
+    };
+    let Some(old) = table.get("profile").and_then(toml::Value::as_str) else {
+        return text;
+    };
+    if Profile::parse(old).is_some() {
+        return text;
+    }
+    let Some(profile) = Profile::retired(old) else {
+        return text;
+    };
+    let edited = edit::KeyPath::parse("profile").and_then(|key| {
+        edit::set_in_text(&text, &key, &toml::Value::String(profile.name().to_owned()))
+    });
+    match edited.map(|edited| write_private(path, &edited).map(|()| edited)) {
+        Ok(Ok(edited)) => {
+            log::info!(
+                "{SOULSHALE_FILE}: the profile \"{old}\" is retired, rewrote it to \
+                 \"{profile}\" (same behaviour)"
+            );
+            edited
+        }
+        Ok(Err(e)) => {
+            log::warn!(
+                "{SOULSHALE_FILE} cannot be written ({e}): profile \"{old}\" is read as \
+                 \"{profile}\""
+            );
+            text
+        }
+        Err(e) => {
+            log::warn!("{SOULSHALE_FILE}: cannot rewrite profile \"{old}\" ({e})");
+            text
+        }
+    }
+}
+
 impl Config {
     /// Loads both files from `dir`, writing `server.properties` back with all keys and creating
     /// a commented `soulshale.toml` if it is missing.
@@ -231,7 +382,7 @@ impl Config {
         if !toml_path.exists() && legacy_path.exists() {
             if write {
                 fs::rename(&legacy_path, &toml_path)
-                    .map_err(|e| ConfigError::io(&legacy_path, e))?;
+                    .map_err(|e| ConfigError::io(&legacy_path, &e))?;
                 log::info!("Migrated the legacy config file to {SOULSHALE_FILE}");
             } else {
                 read_path = &legacy_path;
@@ -240,37 +391,45 @@ impl Config {
         let existing = match fs::read_to_string(read_path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(ConfigError::io(read_path, e)),
+            Err(e) => return Err(ConfigError::io(read_path, &e)),
         };
         let migrating = existing.is_none() && migrate::is_bukkit_folder(dir);
         if migrating && write {
             backup_properties(dir)?;
         }
         let properties = load_properties(&dir.join(PROPERTIES_FILE), write)?;
-        let text = match existing {
-            Some(text) => text,
-            None => {
-                let migration = migrating
-                    .then(|| migrate::migrate(dir, &properties))
-                    .flatten();
-                let text = migration
-                    .as_ref()
-                    .map_or_else(default_soulshale_toml, |m| m.toml.clone());
-                if write {
-                    write_private(&toml_path, &text).map_err(|e| ConfigError::io(&toml_path, e))?;
-                    for line in migration.iter().flat_map(|m| &m.log) {
-                        log::info!("{line}");
-                    }
+        let text = if let Some(text) = existing {
+            text
+        } else {
+            let migration = migrating
+                .then(|| migrate::migrate(dir, &properties))
+                .flatten();
+            let text = migration
+                .as_ref()
+                .map_or_else(default_soulshale_toml, |m| m.toml.clone());
+            if write {
+                write_private(&toml_path, &text).map_err(|e| ConfigError::io(&toml_path, &e))?;
+                for line in migration.iter().flat_map(|m| &m.log) {
+                    log::info!("{line}");
                 }
-                text
             }
+            text
+        };
+        let text = if write {
+            let text = move_voice_section(dir, &toml_path, text);
+            note_voice_variables();
+            let text = drop_retired_keys(&toml_path, text);
+            let text = trim_section::move_to_plugin(dir, &toml_path, text);
+            migrate_retired_profile(&toml_path, text)
+        } else {
+            text
         };
         let mut table: toml::Table = text.parse().map_err(|e: toml::de::Error| ConfigError {
             path: toml_path.clone(),
             message: e.to_string(),
         })?;
         if !table.contains_key("profile") {
-            // Written before `paper` became the default (#319): the server keeps Vanilla.
+            // Written before a non-Vanilla default existed (#319): the server keeps Vanilla.
             table.insert(
                 "profile".to_owned(),
                 toml::Value::String("vanilla".to_owned()),
@@ -315,13 +474,33 @@ impl Config {
         match fs::write(path, with_vanilla_profile(text)) {
             Ok(()) => log::info!(
                 "{SOULSHALE_FILE} sets no profile: wrote profile = \"vanilla\" into it, so \
-                     this server keeps its Vanilla behaviour (new servers default to \"paper\")"
+                     this server keeps its Vanilla behaviour (new servers default to \"balanced\")"
             ),
             Err(e) => log::warn!(
                 "{SOULSHALE_FILE} sets no profile and cannot be written ({e}): using \
-                     \"vanilla\" for this run (new servers default to \"paper\")"
+                     \"vanilla\" for this run (new servers default to \"balanced\")"
             ),
         }
+    }
+
+    /// The profile `name` selects. A retired name ([`rule::RETIRED_PROFILES`]) selects the
+    /// profile that replaced it, with a warning when it comes from `SOULSHALE_PROFILE` (the
+    /// file's is rewritten on start, see [`migrate_retired_profile`]).
+    fn profile_named(name: &str, from_env: bool) -> Result<Profile, String> {
+        if let Some(profile) = Profile::parse(name) {
+            return Ok(profile);
+        }
+        let profile = Profile::retired(name).ok_or_else(|| {
+            let names: Vec<&str> = Profile::ALL.iter().map(|p| p.name()).collect();
+            format!("unknown profile {name:?} ({})", names.join(", "))
+        })?;
+        if from_env {
+            log::warn!(
+                "SOULSHALE_PROFILE={name} is a retired profile name: using \"{profile}\"; set \
+                 SOULSHALE_PROFILE={profile}"
+            );
+        }
+        Ok(profile)
     }
 
     /// Builds the configuration from parsed parts. Unknown keys are logged as warnings;
@@ -364,11 +543,7 @@ impl Config {
             },
         };
         let profile = match profile_name {
-            Some(name) => Profile::parse(&name).ok_or_else(|| {
-                format!(
-                    "unknown profile {name:?} (vanilla, technical, paper, spigot, performance or crowd)"
-                )
-            })?,
+            Some(name) => Self::profile_named(&name, env.profile.is_some())?,
             None => Profile::default(),
         };
         let extra_worlds = match table.remove("extra-worlds") {
@@ -398,7 +573,9 @@ impl Config {
                 | set_rule(&mut world_defaults, &key, value).map_err(|e| format!("{key}: {e}"))?;
             if known {
                 explicit.extend(rule_keys(&key));
-            } else {
+            } else if !key.starts_with("voice.") {
+                // `[voice]` moves to the voice chat plugin on start ([`move_voice_section`]);
+                // a look at the file before that (`Config::peek`) does not call it unknown.
                 log::warn!("{SOULSHALE_FILE}: unknown key {key:?} is ignored");
             }
         }
@@ -603,7 +780,15 @@ pub struct EnvOverrides {
 impl EnvOverrides {
     /// Reads the overrides of the current process.
     pub fn from_process() -> EnvOverrides {
-        Self::from_vars(std::env::vars())
+        #[cfg(feature = "embedding")]
+        if let Some(values) = HOST
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return Self::from_vars(values.clone());
+        }
+        Self::from_vars(soulshale_platform::env::vars())
     }
 
     /// Reads the overrides from `(name, value)` pairs. Empty values are ignored, and so is
@@ -680,19 +865,52 @@ fn flatten(table: &toml::Table) -> Vec<(String, &toml::Value)> {
     out
 }
 
-/// Loads `server.properties` and writes it back with every known key (Vanilla does the same).
-fn load_properties(path: &Path, write: bool) -> Result<ServerProperties, ConfigError> {
+/// The bytes of `server.properties` and its text (`None` while it does not exist).
+fn read_properties(path: &Path) -> Result<(Option<Vec<u8>>, Option<String>), ConfigError> {
     let raw = match fs::read(path) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(ConfigError::io(path, e)),
+        Err(e) => return Err(ConfigError::io(path, &e)),
     };
     // Java reads `.properties` as ISO-8859-1 unless escaped; accept UTF-8 as well.
-    let text_ok = raw.as_ref().is_none_or(|b| std::str::from_utf8(b).is_ok());
-    let existing: Option<String> = raw.as_ref().map(|bytes| match std::str::from_utf8(bytes) {
+    let text = raw.as_ref().map(|bytes| match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
         Err(_) => bytes.iter().copied().map(char::from).collect(),
     });
+    Ok((raw, text))
+}
+
+/// Sets keys of `server.properties` in `dir` (written atomically with every known key, like
+/// the start does), for programs that edit the settings of a stopped server (the web shell's
+/// `settings set`). Every key must be a known one and every value valid as written: a value
+/// the server would replace or clamp is refused, and nothing is written.
+pub fn set_properties(dir: &Path, values: &[(&str, String)]) -> Result<(), ConfigError> {
+    let path = dir.join(PROPERTIES_FILE);
+    let (_, text) = read_properties(&path)?;
+    let mut map = text.as_deref().map(properties::parse).unwrap_or_default();
+    for (key, value) in values {
+        if !ServerProperties::KEYS.contains(key) {
+            return Err(ConfigError::new(&path, format!("unknown key {key}")));
+        }
+        map.insert((*key).to_owned(), value.clone());
+    }
+    let mut written = map.clone();
+    ServerProperties::from_map(&map).write_to_map(&mut written);
+    for (key, value) in values {
+        if written.get(*key) != Some(value) {
+            return Err(ConfigError::new(
+                &path,
+                format!("invalid value for {key}: {value:?}"),
+            ));
+        }
+    }
+    edit::write_atomic(&path, &properties::render(&written)).map_err(|e| ConfigError::io(&path, &e))
+}
+
+/// Loads `server.properties` and writes it back with every known key (Vanilla does the same).
+fn load_properties(path: &Path, write: bool) -> Result<ServerProperties, ConfigError> {
+    let (raw, existing) = read_properties(path)?;
+    let text_ok = raw.as_ref().is_none_or(|b| std::str::from_utf8(b).is_ok());
     let read = existing
         .as_deref()
         .map(properties::parse)
@@ -717,7 +935,7 @@ fn load_properties(path: &Path, write: bool) -> Result<ServerProperties, ConfigE
     // `SOULSHALE_<KEY>` (e.g. `SOULSHALE_SERVER_PORT`) overrides a key for this run only; the
     // file keeps its own value. An empty variable is ignored, so is `default` for keys with a
     // fixed set of values. A replaced value of the file is logged.
-    let vars = overrides::property_vars(|name| std::env::var(name).ok());
+    let vars = overrides::property_vars(variable);
     let (properties, report) = overrides::apply_properties(&typed, &vars);
     for o in &report {
         o.log();
@@ -750,8 +968,8 @@ fn keep_damaged_properties(
     if replaced.is_empty() && !garbage && text_ok {
         return;
     }
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let secs = soulshale_platform::time::wall()
+        .duration_since(soulshale_platform::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let name = path.file_name().map_or_else(
         || "server.properties".to_owned(),
@@ -794,45 +1012,33 @@ pub(crate) fn loggable(key: &str, value: &toml::Value) -> String {
 /// owner (on Unix), since configuration files may hold secrets; an existing file keeps its
 /// permissions.
 pub fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut file = fs::OpenOptions::new()
+    use std::io::Write as _;
+    let mut file = fs::owner_only(
+        fs::OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(contents.as_ref())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, contents)
-    }
+            .truncate(true),
+    )
+    .open(path)?;
+    file.write_all(contents.as_ref())
 }
 
 /// Logs a warning when `path`, which holds `secrets`, is readable by every user of the machine
 /// (Unix).
 pub fn warn_if_world_readable(path: &Path, secrets: &str) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o004 != 0) {
-            log::warn!(
-                "{} holds {secrets} and is readable by every user of this machine: restrict it \
-                 (chmod 600)",
-                path.display()
-            );
-        }
+    if fs::metadata(path).is_ok_and(|m| fs::readable_by_everyone(&m)) {
+        log::warn!(
+            "{} holds {secrets} and is readable by every user of this machine: restrict it \
+             (chmod 600)",
+            path.display()
+        );
     }
-    #[cfg(not(unix))]
-    let _ = (path, secrets);
 }
 
 /// The comment above `profile` in `soulshale.toml`.
 const PROFILE_HINT: &str = "# \"vanilla\" reproduces Vanilla behaviour as exactly as possible; \
-                            \"paper\" (default) behaves like a default Paper server.\n";
+                            \"balanced\" (default) is faster than Vanilla without changing \
+                            anything players notice.\n";
 
 /// `text` with `profile = "vanilla"` after its leading comments (top-level keys must come
 /// before the first table).
@@ -863,15 +1069,13 @@ fn backup_properties(dir: &Path) -> Result<(), ConfigError> {
     if !from.is_file() || to.exists() {
         return Ok(());
     }
-    fs::create_dir_all(&backup).map_err(|e| ConfigError::io(&backup, e))?;
+    fs::create_dir_all(&backup).map_err(|e| ConfigError::io(&backup, &e))?;
     // Readable by the owner only: the file holds the RCON password.
     let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut source = fs::File::open(&from).map_err(|e| ConfigError::io(&from, e))?;
-    let mut copy = options.open(&to).map_err(|e| ConfigError::io(&to, e))?;
-    io::copy(&mut source, &mut copy).map_err(|e| ConfigError::io(&to, e))?;
+    fs::owner_only(options.write(true).create_new(true));
+    let mut source = fs::File::open(&from).map_err(|e| ConfigError::io(&from, &e))?;
+    let mut copy = options.open(&to).map_err(|e| ConfigError::io(&to, &e))?;
+    io::copy(&mut source, &mut copy).map_err(|e| ConfigError::io(&to, &e))?;
     log::info!(
         "Kept the original {PROPERTIES_FILE} in {}/",
         migrate::BACKUP_DIR
@@ -907,8 +1111,8 @@ pub(crate) fn soulshale_toml(
     let mut out = String::from(
         "# Soulshale configuration. Vanilla's options are in server.properties.\n\
          #\n\
-         # A profile presets every rule: vanilla, technical, paper, spigot,\n\
-         # performance (paper plus Soulshale's optimizations that deviate a little from\n\
+         # A profile presets every rule: vanilla, balanced, spigot,\n\
+         # performance (balanced plus Soulshale's optimizations that deviate a little from\n\
          # Vanilla) or crowd (performance plus crowd mode, for thousands of players in\n\
          # one place).\n\
          # Uncomment a key to override the profile. Per-world overrides go into\n\
@@ -967,10 +1171,17 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    fn io(path: &Path, error: io::Error) -> ConfigError {
+    fn io(path: &Path, error: &io::Error) -> ConfigError {
         ConfigError {
             path: path.to_owned(),
             message: error.to_string(),
+        }
+    }
+
+    fn new(path: &Path, message: String) -> ConfigError {
+        ConfigError {
+            path: path.to_owned(),
+            message,
         }
     }
 }
@@ -982,3 +1193,26 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+#[cfg(feature = "embedding")]
+static HOST: std::sync::RwLock<Option<BTreeMap<String, String>>> = std::sync::RwLock::new(None);
+
+/// Freeze the host's configuration for this run, including edits and reloads.
+#[cfg(feature = "embedding")]
+pub fn host_variables(values: Option<BTreeMap<String, String>>) {
+    *HOST
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = values;
+}
+
+fn variable(name: &str) -> Option<String> {
+    #[cfg(feature = "embedding")]
+    if let Some(values) = HOST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        return values.get(name).cloned();
+    }
+    soulshale_platform::env::var(name).ok()
+}

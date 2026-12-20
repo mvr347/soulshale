@@ -7,7 +7,7 @@ use std::sync::{Arc, PoisonError};
 
 use soulshale_command::Parsed;
 use soulshale_command::error::CommandError;
-use soulshale_game::commands::{CommandId, SoulshaleOp};
+use soulshale_command_exec::syntax::{CommandId, SoulshaleOp};
 use soulshale_protocol::text::style::{self, Rating};
 use soulshale_protocol::text::{ClickEvent, Component};
 
@@ -33,11 +33,11 @@ pub(super) fn run(
 ) -> Result<i32, CommandError> {
     match op {
         SoulshaleOp::LagStop => {
-            if !global.diagnostics.profiler.stop(Kind::Lag) {
+            if !global.diagnostics.stats.profiler.stop(Kind::Lag) {
                 return Err(err("lag.not_running", "No lag measurement is running"));
             }
             source.send_system(
-                global,
+                &global.parts(),
                 style::text(t(
                     "lag.stopping",
                     "Stopping the measurement, the report follows...",
@@ -58,6 +58,7 @@ pub(super) fn run(
             let page = usize::try_from(page).unwrap_or(1);
             let report = global
                 .diagnostics
+                .stats
                 .lag
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -69,7 +70,7 @@ pub(super) fn run(
                     )
                 })?;
             for line in view_lines(&report, view, page) {
-                source.send_system(global, line);
+                source.send_system(&global.parts(), line);
             }
             Ok(i32::try_from(report.rows(view).len()).unwrap_or(i32::MAX))
         }
@@ -87,6 +88,7 @@ fn start(
     let seconds = u32::try_from(seconds).unwrap_or(1).max(1);
     if !global
         .diagnostics
+        .stats
         .profiler
         .start(source.clone(), Kind::Lag, seconds)
     {
@@ -95,9 +97,9 @@ fn start(
             "A measurement is already running (/soulshale lag stop ends it)",
         ));
     }
-    global.plugins.start_timings();
+    global.plugin.plugins.start_timings();
     source.send_system(
-        global,
+        &global.parts(),
         style::text(t(
             "lag.started",
             "Measuring for %s s, the report follows... ",
@@ -121,11 +123,12 @@ pub(crate) fn lag_finished(
     let report = Arc::new(lag::report(finished, worlds));
     *global
         .diagnostics
+        .stats
         .lag
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&report));
     for line in summary_lines(&report) {
-        finished.source.send_system(global, line);
+        finished.source.send_system(&global.parts(), line);
     }
 }
 
@@ -274,7 +277,10 @@ mod tests {
 
     #[test]
     fn summary_and_pages() {
-        let mut world = WorldProfile::new((0, Duration::ZERO));
+        let mut world = WorldProfile::new(
+            (0, Duration::ZERO),
+            soulshale_world::chunks::Relights::default(),
+        );
         let zombie = soulshale_data::entity::EntityTypeId::by_name("minecraft:zombie").unwrap();
         for x in 0..12 {
             world.entities.by.insert(

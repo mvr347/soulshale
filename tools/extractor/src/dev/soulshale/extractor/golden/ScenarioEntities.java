@@ -34,6 +34,7 @@ import net.minecraft.world.entity.ai.goal.WrappedGoal;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
+import net.minecraft.world.food.FoodData;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
 import net.minecraft.world.level.pathfinder.Node;
@@ -60,11 +61,16 @@ final class ScenarioEntities {
   boolean loadingPlayers;
   /** Frames hold the players' food and hands ({@code "player_state": true}). */
   boolean playerState;
+  /** Frames hold the client players' own random ({@code "player_rng": true}). */
+  boolean playerRng;
   /**
    * The harness sends {@code client_tick_end} after each tick ({@code "client_tick_end"}, default
    * true; session replays have the recorded ones among their packets).
    */
   boolean clientTickEnd = true;
+
+  /** The view distance the players' clients ask for (the scenario's {@code view_distance}). */
+  int viewDistance = 2;
 
   /**
    * Frames hold the players' sleeping position, sleep timer, pose id and respawn point ({@code
@@ -85,6 +91,21 @@ final class ScenarioEntities {
   private Map<String, Integer> packetIds;
   /** Every scenario player, for their connection tick. */
   private final List<ServerPlayer> tickedPlayers = new ArrayList<>();
+  /**
+   * Client players that left the recorded session ({@code left} of their spec): they stay where
+   * they were like on the Soulshale side and do not float, so Vanilla does not kick an idle body
+   * the recorded server already let go.
+   */
+  private final java.util.Set<String> left = new java.util.HashSet<>();
+
+  /** The scenario tick being run, for the failures. */
+  int tick;
+
+  /** The client player {@code name} left the recorded session at this tick. */
+  void leave(String name) {
+    left.add(name);
+  }
+
   /** The channel of every scenario player's connection, by name ({@code "client_view"}). */
   private final Map<String, EmbeddedChannel> channels = new LinkedHashMap<>();
   /** Vanilla's clientbound play codec, for {@link #packets()}. */
@@ -104,11 +125,49 @@ final class ScenarioEntities {
   /** Also records the sound and hand swing packets ({@code "client_effects"}). */
   boolean clientEffects;
 
+  /** Also records the recipe book packets ({@code "client_recipes"}). */
+  boolean clientRecipes;
+
+  private static final java.util.Set<String> RECIPE_PACKETS =
+      java.util.Set.of(
+          "recipe_book_add", "recipe_book_remove", "recipe_book_settings", "place_ghost_recipe");
+
+  /** Also records the particle and block event packets ({@code "client_particles"}). */
+  boolean clientParticles;
+
   /** Also records the locator bar packets ({@code "client_waypoints"}). */
   boolean clientWaypoints;
 
+  /**
+   * Also records every clientbound play packet in the order sent ({@code "client_packets"},
+   * {@code "wire"} in the frames, see {@code packet_stream.rs} in {@code soulshale-test}).
+   */
+  boolean clientPackets;
+
+  /** Frames hold the client view's packets ({@code "client_view"}). */
+  boolean clientView;
+
+  /** The packets of the scenario's classes ({@code "client_classes"}). */
+  java.util.Set<String> classPackets = java.util.Set.of();
+
+  /**
+   * The packets each class picks from ({@code Class::packets} in {@code packet_class.rs} of
+   * {@code soulshale-test}, which picks the class's packets among them).
+   */
+  static final Map<String, java.util.Set<String>> CLASS_PACKETS =
+      Map.of(
+          "dig",
+          java.util.Set.of("block_changed_ack", "block_destruction", "block_update", "level_event"));
+
+  /** The packets whose bodies the wire holds as length and hash only (chunk data, light). */
+  private static final java.util.Set<String> DIGESTED_PACKETS =
+      java.util.Set.of("level_chunk_with_light", "light_update", "chunks_biomes");
+
   private static final java.util.Set<String> EFFECT_PACKETS =
       java.util.Set.of("sound", "swing_animation");
+
+  private static final java.util.Set<String> PARTICLE_PACKETS =
+      java.util.Set.of("level_particles", "block_event");
 
   private static final java.util.Set<String> COMBAT_PACKETS =
       java.util.Set.of(
@@ -198,13 +257,40 @@ final class ScenarioEntities {
     long seed = spec.has("seed") ? spec.get("seed").getAsLong() : 0;
     String name = spec.get("name").getAsString();
     CommonListenerCookie cookie =
-        CommonListenerCookie.createInitial(new GameProfile(uuid(index, seed), name), false);
+        new CommonListenerCookie(
+            new GameProfile(uuid(index, seed), name),
+            0,
+            new net.minecraft.server.level.ClientInformation(
+                "en_us",
+                viewDistance,
+                net.minecraft.world.entity.player.ChatVisiblity.FULL,
+                true,
+                0,
+                Player.DEFAULT_MAIN_HAND,
+                false,
+                false,
+                net.minecraft.server.level.ParticleStatus.ALL),
+            false,
+            new net.minecraft.server.network.ClientDebugInfo());
+    // A player in another dimension joins there, like one that left there
+    // (`PrepareSpawnTask` creates it in the level of its saved data).
+    ServerLevel in =
+        spec.has("dimension")
+            ? server.getLevel(
+                net.minecraft.resources.ResourceKey.create(
+                    net.minecraft.core.registries.Registries.DIMENSION,
+                    net.minecraft.resources.Identifier.parse(spec.get("dimension").getAsString())))
+            : level;
+    if (in == null) {
+      throw new IllegalArgumentException("unknown dimension " + spec.get("dimension"));
+    }
     ParityHooks.seedNext(seed);
     ServerPlayer player =
-        new ServerPlayer(server, level, cookie.gameProfile(), cookie.clientInformation());
+        new ServerPlayer(server, in, cookie.gameProfile(), cookie.clientInformation());
     Connection connection = new Connection(PacketFlow.SERVERBOUND);
     channels.put(name, new EmbeddedChannel(connection));
     server.getPlayerList().placeNewPlayer(connection, player, cookie);
+    ServerLevel at = (ServerLevel) player.level();
     if (spec.has("op") && spec.get("op").getAsBoolean()) {
       server.getPlayerList().op(player.nameAndId());
     }
@@ -223,11 +309,11 @@ final class ScenarioEntities {
     player.setYBodyRot(rot(spec, 0));
     // The player loads, ticks and offers for spawning no chunks: the scenario's forced chunks
     // are the whole world, as in Soulshale's scenario world.
-    level.getChunkSource().move(player);
+    at.getChunkSource().move(player);
     name(spec, player);
     tickedPlayers.add(player);
     if (!loadingPlayers) {
-      level.getChunkSource().chunkMap.getDistanceManager().removePlayer(SectionPos.of(player), player);
+      at.getChunkSource().chunkMap.getDistanceManager().removePlayer(SectionPos.of(player), player);
       players.add(player);
     }
     if (spec.has("inventory")) {
@@ -241,6 +327,9 @@ final class ScenarioEntities {
                 entry.get(0).getAsInt(),
                 new net.minecraft.world.item.ItemStack(item, entry.get(2).getAsInt()));
       }
+    }
+    if (spec.has("random_state")) {
+      player.getRandom().setSeed(spec.get("random_state").getAsLong() ^ 0x5DEECE66DL);
     }
     if (spec.has("food")) {
       player.getFoodData().setFoodLevel(spec.get("food").getAsInt());
@@ -267,6 +356,7 @@ final class ScenarioEntities {
     for (ServerPlayer p : clients) {
       JsonObject state = new JsonObject();
       state.addProperty("name", names.get(p));
+      state.addProperty("dimension", p.level().dimension().identifier().toString());
       JsonArray pos = new JsonArray();
       pos.add(p.getX());
       pos.add(p.getY());
@@ -300,7 +390,7 @@ final class ScenarioEntities {
       java.util.Collections.newSetFromMap(new IdentityHashMap<>());
 
   /**
-   * Keeps a client player out of the chunk tickets like the other scenario players, while its
+   * Keeps a scenario player out of the chunk tickets, while its
    * moves still update its section ({@code ChunkMap.move} removes it from its last chunk's
    * players, which must exist): undoes what a move added before the tickets are processed.
    */
@@ -321,6 +411,17 @@ final class ScenarioEntities {
     if (players != null && players.contains(p)) {
       dm.removePlayer(p.getLastSectionPos(), p);
     }
+    // Every client's last chunk keeps its set: a client that leaves a chunk empties and drops
+    // the set the others there share (they are not in it), and the next move of one of them
+    // would remove it from a chunk without players, which a real server never does.
+    for (ServerPlayer c : clients) {
+      if (c.level() != level) {
+        continue;
+      }
+      perChunk.computeIfAbsent(
+          c.getLastSectionPos().chunk().pack(),
+          k -> new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>());
+    }
     perChunk.computeIfAbsent(chunk, k -> new it.unimi.dsi.fastutil.objects.ObjectOpenHashSet<>());
   }
 
@@ -339,14 +440,27 @@ final class ScenarioEntities {
                 player.connection,
                 "connection");
     if (!connection.isConnected()) {
-      net.minecraft.network.DisconnectionDetails details = connection.getDisconnectionDetails();
-      throw new IllegalStateException(
-          "a client player left: "
-              + player.getPlainTextName()
-              + " after "
-              + packet
-              + (details != null ? " (" + details.reason().getString() + ")" : ""));
+      throw left(player, String.valueOf(packet));
     }
+  }
+
+  /** The failure for a client player whose connection Vanilla closed, with its reason. */
+  private IllegalStateException left(ServerPlayer player, String after) {
+    Connection connection =
+        (Connection)
+            field(
+                net.minecraft.server.network.ServerCommonPacketListenerImpl.class,
+                player.connection,
+                "connection");
+    net.minecraft.network.DisconnectionDetails details = connection.getDisconnectionDetails();
+    return new IllegalStateException(
+        "a client player left: "
+            + player.getPlainTextName()
+            + " at tick "
+            + tick
+            + " after "
+            + after
+            + (details != null ? " (" + details.reason().getString() + ")" : ""));
   }
 
   /** Statistics {@code progress_state} leaves out: the times and the distances. */
@@ -396,6 +510,16 @@ final class ScenarioEntities {
       first = false;
     }
     sb.append('}');
+  }
+
+  private static void setField(Class<?> c, Object o, String name, Object value) {
+    try {
+      Field f = c.getDeclaredField(name);
+      f.setAccessible(true);
+      f.set(o, value);
+    } catch (ReflectiveOperationException ex) {
+      throw new IllegalStateException(ex);
+    }
   }
 
   private static Object field(Class<?> c, Object o, String name) {
@@ -477,7 +601,7 @@ final class ScenarioEntities {
             new UUID(
                 Long.parseUnsignedLong(digits.substring(0, 16), 16),
                 Long.parseUnsignedLong(digits.substring(16), 16));
-        Entity target = level.getEntity(targetUuid);
+        Entity target = p.level().getEntity(targetUuid);
         if (target != null) {
           targetId = target.getId();
         }
@@ -489,9 +613,12 @@ final class ScenarioEntities {
         targetId = target.getId();
         targetUuid = target.getUUID();
       }
-      if (name.equals("spectator_action")) {
+      if (name.equals("teleport_to_entity")) {
         buf.writeLong(targetUuid.getMostSignificantBits());
         buf.writeLong(targetUuid.getLeastSignificantBits());
+      } else if (name.equals("spectator_action")) {
+        // `ByteBufCodecs.OPTIONAL_VAR_INT`: 0 for none, else the id + 1.
+        net.minecraft.network.VarInt.write(buf, targetId + 1);
       } else {
         int skip = 0;
         while ((body[skip] & 0x80) != 0) {
@@ -510,7 +637,14 @@ final class ScenarioEntities {
                 p.connection);
     net.minecraft.network.protocol.Packet<
             ? super net.minecraft.network.protocol.game.ServerGamePacketListener>
-        packet = info.codec().decode(buf);
+        packet;
+    try {
+      packet = info.codec().decode(buf);
+    } catch (net.minecraft.network.SkipPacketDecoderException e) {
+      // The connection's decoder drops such a packet without an answer (a creative slot of a
+      // player not in creative mode).
+      return;
+    }
     if (buf.isReadable()) {
       throw new IllegalArgumentException(name + " has bytes left: " + hex);
     }
@@ -574,8 +708,9 @@ final class ScenarioEntities {
   /**
    * {@code ,"packets":{"<player>":["<id + body hex>", ...]}}: the clientbound play packets every
    * scenario player's connection sent since the last call (bundles as their packets), those
-   * of {@link #VIEW_PACKETS} only, encoded by Vanilla's codec. Each player's client then
-   * acknowledges the chunk batches it got.
+   * of {@link #VIEW_PACKETS} only, encoded by Vanilla's codec (with {@link #clientView}); then
+   * {@code ,"classes":{"<player>":[...]}}, the packets of {@link #classPackets}. Each player's
+   * client then acknowledges the chunk batches it got.
    */
   String packets() {
     List<ServerPlayer> acknowledging = new ArrayList<>();
@@ -585,53 +720,83 @@ final class ScenarioEntities {
               net.minecraft.network.RegistryFriendlyByteBuf.decorator(server.registryAccess()));
     }
     StringBuilder sb = new StringBuilder(",\"packets\":{");
+    StringBuilder wire = new StringBuilder(",\"wire\":{");
+    StringBuilder classes = new StringBuilder(",\"classes\":{");
     boolean firstPlayer = true;
     for (Map.Entry<String, EmbeddedChannel> entry : channels.entrySet()) {
       EmbeddedChannel channel = entry.getValue();
+      if (!channel.isOpen()) {
+        // Vanilla closed the client's connection during the tick (a kick), not after a packet.
+        throw left((ServerPlayer) byName.get(entry.getKey()), "a tick");
+      }
       channel.flushOutbound();
       List<net.minecraft.network.protocol.Packet<?>> sent = new ArrayList<>();
+      // Every packet as the connection's encoder writes it: a bundle between two delimiters
+      // (null here).
+      List<net.minecraft.network.protocol.Packet<?>> wired = new ArrayList<>();
       Object m;
       while ((m = channel.readOutbound()) != null) {
         if (m instanceof net.minecraft.network.protocol.BundlePacket<?> bundle) {
           bundle.subPackets().forEach(sent::add);
+          wired.add(null);
+          bundle.subPackets().forEach(wired::add);
+          wired.add(null);
         } else if (m instanceof net.minecraft.network.protocol.Packet<?> packet) {
           sent.add(packet);
+          wired.add(packet);
         }
       }
+      if (clientPackets) {
+        wire(wire, entry.getKey(), wired, firstPlayer);
+      }
       sb.append(firstPlayer ? "" : ",").append('"').append(entry.getKey()).append("\":[");
+      classes.append(firstPlayer ? "" : ",").append('"').append(entry.getKey()).append("\":[");
       firstPlayer = false;
       boolean first = true;
+      boolean firstOfClass = true;
       for (net.minecraft.network.protocol.Packet<?> packet : sent) {
         if (packet
             instanceof net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket) {
           acknowledging.add((ServerPlayer) byName.get(entry.getKey()));
         }
         String path = packet.type().id().getPath();
+        if (classPackets.contains(path)) {
+          classes
+              .append(firstOfClass ? "\"" : ",\"")
+              .append(java.util.HexFormat.of().formatHex(encode(packet)))
+              .append('"');
+          firstOfClass = false;
+        }
+        if (!clientView) {
+          continue;
+        }
         if (!VIEW_PACKETS.contains(path)
             && !(clientAttributes && path.equals("update_attributes"))
             && !(clientCombat && COMBAT_PACKETS.contains(path))
             && !(clientEffects && EFFECT_PACKETS.contains(path))
+            && !(clientRecipes && RECIPE_PACKETS.contains(path))
+            && !(clientParticles && PARTICLE_PACKETS.contains(path))
             && !(clientWaypoints && path.equals("waypoint"))) {
           continue;
         }
-        io.netty.buffer.ByteBuf buf = io.netty.buffer.Unpooled.buffer();
-        @SuppressWarnings("unchecked")
-        net.minecraft.network.protocol.Packet<
-                ? super net.minecraft.network.protocol.game.ClientGamePacketListener>
-            typed =
-                (net.minecraft.network.protocol.Packet<
-                        ? super net.minecraft.network.protocol.game.ClientGamePacketListener>)
-                    packet;
-        clientbound.codec().encode(buf, typed);
-        byte[] bytes = new byte[buf.readableBytes()];
-        buf.readBytes(bytes);
         sb.append(first ? "" : ",")
             .append('"')
-            .append(java.util.HexFormat.of().formatHex(bytes))
+            .append(java.util.HexFormat.of().formatHex(encode(packet)))
             .append('"');
         first = false;
       }
       sb.append(']');
+      classes.append(']');
+    }
+    sb.append('}');
+    if (!clientView) {
+      sb.setLength(0);
+    }
+    if (clientPackets) {
+      sb.append(wire).append('}');
+    }
+    if (!classPackets.isEmpty()) {
+      sb.append(classes).append('}');
     }
     // The client acknowledges every chunk batch it got, so chunks keep coming.
     for (ServerPlayer p : acknowledging) {
@@ -640,7 +805,201 @@ final class ScenarioEntities {
           new net.minecraft.network.protocol.game.ServerboundChunkBatchReceivedPacket(
               CHUNKS_PER_TICK));
     }
-    return sb.append('}').toString();
+    return sb.toString();
+  }
+
+  /** A clientbound play packet's id and body, encoded by Vanilla's codec. */
+  private byte[] encode(net.minecraft.network.protocol.Packet<?> packet) {
+    io.netty.buffer.ByteBuf buf = io.netty.buffer.Unpooled.buffer();
+    @SuppressWarnings("unchecked")
+    net.minecraft.network.protocol.Packet<
+            ? super net.minecraft.network.protocol.game.ClientGamePacketListener>
+        typed =
+            (net.minecraft.network.protocol.Packet<
+                    ? super net.minecraft.network.protocol.game.ClientGamePacketListener>)
+                packet;
+    clientbound.codec().encode(buf, typed);
+    byte[] bytes = new byte[buf.readableBytes()];
+    buf.readBytes(bytes);
+    return bytes;
+  }
+
+  /** The hex of the bundle delimiter's id (its body is empty). */
+  private String bundleDelimiter;
+
+  /**
+   * {@code "<player>":["<id + body hex>" or "<id hex>#<length>:<hash>", ...]}: every packet a
+   * player's connection sent, in order; the packets of {@link #DIGESTED_PACKETS} as the length
+   * and the 64-bit FNV-1a hash (hex) of their id and body.
+   */
+  private void wire(
+      StringBuilder sb,
+      String player,
+      List<net.minecraft.network.protocol.Packet<?>> packets,
+      boolean firstPlayer) {
+    if (bundleDelimiter == null) {
+      net.minecraft.network.protocol.game.GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets(
+          (type, id) -> {
+            if (type.id().getPath().equals("bundle_delimiter")) {
+              io.netty.buffer.ByteBuf b = io.netty.buffer.Unpooled.buffer();
+              net.minecraft.network.VarInt.write(b, id);
+              byte[] bytes = new byte[b.readableBytes()];
+              b.readBytes(bytes);
+              bundleDelimiter = java.util.HexFormat.of().formatHex(bytes);
+            }
+          });
+    }
+    sb.append(firstPlayer ? "" : ",").append('"').append(player).append("\":[");
+    for (int i = 0; i < packets.size(); i++) {
+      if (packets.get(i) == null) {
+        sb.append(i == 0 ? "\"" : ",\"").append(bundleDelimiter).append('"');
+        continue;
+      }
+      @SuppressWarnings("unchecked")
+      net.minecraft.network.protocol.Packet<
+              ? super net.minecraft.network.protocol.game.ClientGamePacketListener>
+          typed =
+              (net.minecraft.network.protocol.Packet<
+                      ? super net.minecraft.network.protocol.game.ClientGamePacketListener>)
+                  packets.get(i);
+      io.netty.buffer.ByteBuf buf = io.netty.buffer.Unpooled.buffer();
+      clientbound.codec().encode(buf, typed);
+      byte[] bytes = new byte[buf.readableBytes()];
+      buf.readBytes(bytes);
+      if (typed.type().id().getPath().equals("level_chunk_with_light")) {
+        bytes = sortedHeightmaps(bytes);
+      } else if (typed.type().id().getPath().equals("update_attributes")) {
+        bytes = sortedAttributes(bytes);
+      } else if (typed.type().id().getPath().equals("set_time")) {
+        bytes = sortedClocks(bytes);
+      }
+      sb.append(i == 0 ? "\"" : ",\"");
+      if (DIGESTED_PACKETS.contains(typed.type().id().getPath()) && System.getenv("SOULSHALE_WIRE_RAW") == null) {
+        int idLength = 1;
+        while ((bytes[idLength - 1] & 0x80) != 0) {
+          idLength++;
+        }
+        long hash = 0xcbf29ce484222325L;
+        for (byte b : bytes) {
+          hash = (hash ^ (b & 0xff)) * 0x100000001b3L;
+        }
+        sb.append(java.util.HexFormat.of().formatHex(bytes, 0, idLength))
+            .append('#')
+            .append(bytes.length)
+            .append(':')
+            .append(java.util.HexFormat.of().toHexDigits(hash));
+        // The chunk of a light update, to order the chunks' broadcasts of a tick.
+        if (typed
+            instanceof net.minecraft.network.protocol.game.ClientboundLightUpdatePacket light) {
+          sb.append('@').append(light.x()).append(',').append(light.z());
+        }
+      } else {
+        sb.append(java.util.HexFormat.of().formatHex(bytes));
+      }
+      sb.append('"');
+    }
+    sb.append(']');
+  }
+
+  /**
+   * A chunk packet (id and body) with its heightmaps in type order: the packet collects them
+   * into a hash map keyed by the type enum, whose identity hash codes change the order from run
+   * to run.
+   */
+  private static byte[] sortedHeightmaps(byte[] bytes) {
+    int[] at = {0};
+    readVarInt(bytes, at);
+    at[0] += 8;
+    int count = readVarInt(bytes, at);
+    int start = at[0];
+    java.util.TreeMap<Integer, byte[]> heightmaps = new java.util.TreeMap<>();
+    for (int i = 0; i < count; i++) {
+      int from = at[0];
+      int type = readVarInt(bytes, at);
+      int longs = readVarInt(bytes, at);
+      at[0] += longs * 8;
+      heightmaps.put(type, java.util.Arrays.copyOfRange(bytes, from, at[0]));
+    }
+    byte[] out = bytes.clone();
+    int to = start;
+    for (byte[] heightmap : heightmaps.values()) {
+      System.arraycopy(heightmap, 0, out, to, heightmap.length);
+      to += heightmap.length;
+    }
+    return out;
+  }
+
+  /**
+   * An attributes packet (id and body) with its attributes in id order: the entity collects the
+   * dirty ones in a hash set of instances, whose identity hash codes change the order from run
+   * to run.
+   */
+  private static byte[] sortedAttributes(byte[] bytes) {
+    int[] at = {0};
+    readVarInt(bytes, at);
+    readVarInt(bytes, at);
+    int count = readVarInt(bytes, at);
+    int start = at[0];
+    java.util.TreeMap<Integer, byte[]> attributes = new java.util.TreeMap<>();
+    for (int i = 0; i < count; i++) {
+      int from = at[0];
+      int attribute = readVarInt(bytes, at);
+      at[0] += 8;
+      int modifiers = readVarInt(bytes, at);
+      for (int m = 0; m < modifiers; m++) {
+        int length = readVarInt(bytes, at);
+        at[0] += length + 8;
+        readVarInt(bytes, at);
+      }
+      attributes.put(attribute, java.util.Arrays.copyOfRange(bytes, from, at[0]));
+    }
+    byte[] out = bytes.clone();
+    int to = start;
+    for (byte[] attribute : attributes.values()) {
+      System.arraycopy(attribute, 0, out, to, attribute.length);
+      to += attribute.length;
+    }
+    return out;
+  }
+
+  /**
+   * A time packet (id and body) with its clocks in id order: the packet collects them into a
+   * hash map keyed by holders, whose identity hash codes change the order from run to run.
+   */
+  private static byte[] sortedClocks(byte[] bytes) {
+    int[] at = {0};
+    readVarInt(bytes, at);
+    at[0] += 8;
+    int count = readVarInt(bytes, at);
+    int start = at[0];
+    java.util.TreeMap<Integer, byte[]> clocks = new java.util.TreeMap<>();
+    for (int i = 0; i < count; i++) {
+      int from = at[0];
+      int clock = readVarInt(bytes, at);
+      while ((bytes[at[0]++] & 0x80) != 0) {}
+      at[0] += 8;
+      clocks.put(clock, java.util.Arrays.copyOfRange(bytes, from, at[0]));
+    }
+    byte[] out = bytes.clone();
+    int to = start;
+    for (byte[] clock : clocks.values()) {
+      System.arraycopy(clock, 0, out, to, clock.length);
+      to += clock.length;
+    }
+    return out;
+  }
+
+  /** The VarInt at {@code at[0]}, moving it past. */
+  private static int readVarInt(byte[] bytes, int[] at) {
+    int value = 0;
+    int shift = 0;
+    byte b;
+    do {
+      b = bytes[at[0]++];
+      value |= (b & 0x7f) << shift;
+      shift += 7;
+    } while ((b & 0x80) != 0);
+    return value;
   }
 
   /** The chunk rate the scenario clients ask for ({@code chunk_batch_received}). */
@@ -651,9 +1010,10 @@ final class ScenarioEntities {
     for (int i = 0; i < tickedPlayers.size(); i++) {
       ServerPlayer p = tickedPlayers.get(i);
       if (p.isRemoved()) {
-        // A respawned player is a new `ServerPlayer` on the same connection.
+        // A respawned player is a new `ServerPlayer` on the same connection. A dead player
+        // `tickDeath` removed is still on the list: its connection keeps ticking it.
         ServerPlayer now = server.getPlayerList().getPlayer(p.getUUID());
-        if (now == null || now == p) {
+        if (now == null) {
           continue;
         }
         String name = name(p);
@@ -669,6 +1029,12 @@ final class ScenarioEntities {
         p = now;
       }
       if (clients.contains(p)) {
+        if (left.contains(name(p))) {
+          // The idle body of a player that left: its floating does not count (no kick).
+          Class<?> game = net.minecraft.server.network.ServerGamePacketListenerImpl.class;
+          setField(game, p.connection, "clientIsFloating", false);
+          setField(game, p.connection, "clientVehicleIsFloating", false);
+        }
         // The whole connection tick of a client (`tickPlayer`: `resetPosition`, `doTick`,
         // back to the last accepted position); the client answers the keep-alive at once.
         p.connection.tick();
@@ -681,7 +1047,12 @@ final class ScenarioEntities {
                   (Long) field(c, p.connection, "keepAliveChallenge")));
         }
       } else {
+        // Like a client: its last chunk keeps its set, so its death (`ChunkMap.removeEntity`)
+        // or a move to another chunk removes it from a set that exists, and a move does not
+        // leave it in the chunk tickets.
+        untrack(p);
         p.doTick();
+        untrack(p);
       }
     }
   }
@@ -728,6 +1099,8 @@ final class ScenarioEntities {
     }
     boolean sneak = action.has("sneak") && action.get("sneak").getAsBoolean();
     p.setShiftKeyDown(sneak);
+    // `handlePlayerAction` and `handleUseItemOn` acknowledge the client's sequence (0).
+    p.connection.ackBlockChangesUpTo(0);
     if (attack) {
       p.gameMode.handleBlockBreakAction(
           pos,
@@ -836,12 +1209,15 @@ final class ScenarioEntities {
               byName.get(action.get("target").getAsString()),
               net.minecraft.world.InteractionHand.MAIN_HAND,
               net.minecraft.world.phys.Vec3.ZERO);
-      default ->
-          player.gameMode.useItem(
-              player,
-              player.level(),
-              player.getItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND),
-              net.minecraft.world.InteractionHand.MAIN_HAND);
+      default -> {
+        // `handleUseItem` acknowledges the client's sequence (0).
+        player.connection.ackBlockChangesUpTo(0);
+        player.gameMode.useItem(
+            player,
+            player.level(),
+            player.getItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND),
+            net.minecraft.world.InteractionHand.MAIN_HAND);
+      }
     }
   }
 
@@ -939,6 +1315,10 @@ final class ScenarioEntities {
           .append(',')
           .append(Float.floatToRawIntBits(client.getFoodData().getSaturationLevel()))
           .append(']');
+      if (playerRng) {
+        sb.append(",\"prng\":").append(state(client.getRandom()));
+        sb.append(",\"exh\":").append(Float.floatToRawIntBits(exhaustion(client.getFoodData())));
+      }
     }
     if (playerState && e instanceof Player player) {
       sb.append(",\"food\":[")
@@ -1051,6 +1431,17 @@ final class ScenarioEntities {
       Field f = LegacyRandomSource.class.getDeclaredField("seed");
       f.setAccessible(true);
       return ((AtomicLong) f.get(random)).get();
+    } catch (ReflectiveOperationException ex) {
+      throw new IllegalStateException(ex);
+    }
+  }
+
+  /** {@code FoodData.exhaustionLevel}. */
+  static float exhaustion(FoodData food) {
+    try {
+      Field f = FoodData.class.getDeclaredField("exhaustionLevel");
+      f.setAccessible(true);
+      return f.getFloat(food);
     } catch (ReflectiveOperationException ex) {
       throw new IllegalStateException(ex);
     }

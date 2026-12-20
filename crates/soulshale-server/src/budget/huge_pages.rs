@@ -23,7 +23,7 @@ static OFF_AT_START: AtomicBool = AtomicBool::new(false);
 /// still turn them on again ([`HugePageState::setup`]). Allocates nothing.
 pub fn huge_pages_off_at_start() {
     OFF_AT_START.store(true, Ordering::Relaxed);
-    set_process_off(true);
+    soulshale_platform::limits::set_huge_pages_off(true);
 }
 
 /// What `performance.memory.huge-pages` decided at the start.
@@ -38,7 +38,7 @@ pub(crate) struct HugePageState {
 impl HugePageState {
     /// Applies `setting` for a server with the memory budget `memory` and logs what changed.
     pub(crate) fn setup(&self, setting: HugePages, memory: Option<u64>) {
-        let always = system_always();
+        let always = soulshale_platform::limits::huge_pages_always();
         let at_start = OFF_AT_START.load(Ordering::Relaxed);
         match setting {
             HugePages::System => {
@@ -89,31 +89,6 @@ impl HugePageState {
 
     fn set_off(&self, off: bool) {
         self.off.store(off, Ordering::Relaxed);
-        set_process_off(off);
+        soulshale_platform::limits::set_huge_pages_off(off);
     }
-}
-
-/// Turns transparent huge pages off (`true`) or back on for the whole process.
-fn set_process_off(off: bool) {
-    #[cfg(not(target_os = "linux"))]
-    let _ = off;
-    #[cfg(target_os = "linux")]
-    // SAFETY: `PR_SET_THP_DISABLE` takes plain integers and only changes whether the
-    // kernel backs this process's memory with huge pages; a failure (an old kernel)
-    // changes nothing.
-    unsafe {
-        libc::prctl(
-            libc::PR_SET_THP_DISABLE,
-            libc::c_ulong::from(off),
-            0 as libc::c_ulong,
-            0 as libc::c_ulong,
-            0 as libc::c_ulong,
-        );
-    }
-}
-
-/// Whether the system backs all anonymous memory with huge pages.
-fn system_always() -> bool {
-    std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
-        .is_ok_and(|mode| mode.contains("[always]"))
 }

@@ -12,6 +12,7 @@
 //! `target/real-clients/` (or `--work`). Needs Java, Xvfb and xdotool (ImageMagick `import` for
 //! the screenshots, optional). Not part of the quick check: a run takes minutes.
 
+use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -26,9 +27,9 @@ use crate::Result;
 
 /// The versions of a default run: a representative set of the older ones (#462) and the
 /// server's own as the baseline.
-const DEFAULT_VERSIONS: &[&str] = &[
+pub(crate) const DEFAULT_VERSIONS: &[&str] = &[
     "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.4", "1.21.5", "1.21.8", "26.1.2",
-    "26.2", "26.3",
+    "26.2", "26.3", "26.4",
 ];
 
 /// The client window and the GUI scale the screen positions below are computed for.
@@ -130,8 +131,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
         if Command::new("which")
             .arg(tool)
             .output()
-            .map(|out| !out.status.success())
-            .unwrap_or(false)
+            .is_ok_and(|out| !out.status.success())
         {
             return Err(format!(
                 "{tool} not found: real clients need Xvfb and xdotool (apt install xvfb xdotool)"
@@ -160,25 +160,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
         None => PathBuf::from("java"),
     };
 
-    let binary = match &o.binary {
-        Some(b) => b.clone(),
-        None => {
-            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-            crate::devenv::run(Command::new(&cargo).current_dir(root).args([
-                "build",
-                "--locked",
-                "--profile",
-                &o.profile,
-                "-p",
-                "soulshale",
-            ]))?;
-            crate::target_dir(root).join(&o.profile).join("soulshale")
-        }
-    };
-    let binary =
-        std::fs::canonicalize(&binary).map_err(|e| format!("{}: {e}", binary.display()))?;
-
-    let server = Server::start(&binary, &work.join("server"), o.port)?;
+    let binary = soulshale_binary(root, o.binary.as_deref(), &o.profile)?;
+    let server = Server::start(&binary, &work.join("server"), o.port, "")?;
     let queue = Mutex::new(clients.iter().enumerate().collect::<Vec<_>>());
     let results = Mutex::new(Vec::new());
     std::thread::scope(|s| {
@@ -187,7 +170,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
                 loop {
                     let next = queue.lock().map(|mut q| q.pop()).ok().flatten();
                     let Some((index, client)) = next else { break };
-                    let r = run_client(&server, &java, &work, client, index);
+                    let r = run_client(&server, &java, &work, client, index, server.port, &|_| {});
                     println!("client {}: {}", client.version, summary(&r));
                     if let Ok(mut all) = results.lock() {
                         all.push(r);
@@ -205,14 +188,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
             .unwrap_or(usize::MAX)
     });
     for r in &mut results {
-        r.server_lines = server_log
-            .lines()
-            .filter(|l| {
-                l.contains(&r.name) && (l.contains("/WARN]") || l.contains("/ERROR]"))
-                    || l.contains("multiversion:") && l.contains(&format!("for {}:", r.version))
-            })
-            .map(str::to_owned)
-            .collect();
+        r.server_lines = server_lines(&server_log, r);
     }
 
     let report = markdown(&results);
@@ -238,19 +214,55 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
     }
 }
 
+/// The server's warnings and errors about the client of `r`, and the multi-version layer's
+/// lines about its version (dropped packets).
+pub(crate) fn server_lines(server_log: &str, r: &VersionResult) -> Vec<String> {
+    server_log
+        .lines()
+        .filter(|l| {
+            l.contains(&r.name) && (l.contains("/WARN]") || l.contains("/ERROR]"))
+                || l.contains("multiversion:") && l.contains(&format!("for {}:", r.version))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The Soulshale binary: `binary` if given, else built from this checkout with `profile`.
+pub(crate) fn soulshale_binary(
+    root: &Path,
+    binary: Option<&Path>,
+    profile: &str,
+) -> Result<PathBuf> {
+    let binary = if let Some(b) = binary {
+        b.to_owned()
+    } else {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        crate::devenv::run(Command::new(&cargo).current_dir(root).args([
+            "build",
+            "--locked",
+            "--profile",
+            profile,
+            "-p",
+            "soulshale",
+        ]))?;
+        crate::target_dir(root).join(profile).join("soulshale")
+    };
+    std::fs::canonicalize(&binary).map_err(|e| format!("{}: {e}", binary.display()))
+}
+
 /// A downloaded client.
 #[derive(Debug)]
-struct Client {
-    version: String,
+pub(crate) struct Client {
+    pub(crate) version: String,
     main_class: String,
     classpath: Vec<PathBuf>,
     assets: PathBuf,
     asset_index: String,
-    java_major: u64,
+    pub(crate) java_major: u64,
 }
 
 /// Downloads what `version` needs to start into `cache` (each file once, SHA-1 checked).
-fn prepare(cache: &Path, manifest: &Value, version: &str) -> Result<Client> {
+pub(crate) fn prepare(cache: &Path, manifest: &Value, version: &str) -> Result<Client> {
     let url = manifest["versions"]
         .as_array()
         .and_then(|vs| vs.iter().find(|v| v["id"].as_str() == Some(version)))
@@ -346,7 +358,7 @@ fn allowed(rules: &Value) -> bool {
 }
 
 /// Downloads `url` to `to` unless it is there (and matches `sha1`).
-fn fetch(url: &str, to: &Path, sha1: Option<&str>) -> Result<()> {
+pub(crate) fn fetch(url: &str, to: &Path, sha1: Option<&str>) -> Result<()> {
     if to.exists() && sha1.is_none_or(|s| vanilla::sha1_file(to).is_ok_and(|h| h == s)) {
         return Ok(());
     }
@@ -365,16 +377,26 @@ fn fetch(url: &str, to: &Path, sha1: Option<&str>) -> Result<()> {
 
 /// The local server: offline mode, RCON on `port + 1`.
 #[derive(Debug)]
-struct Server {
+pub(crate) struct Server {
     child: Mutex<Child>,
     log: PathBuf,
-    port: u16,
+    pub(crate) port: u16,
     rcon_port: u16,
     password: String,
 }
 
 impl Server {
-    fn start(binary: &Path, dir: &Path, port: u16) -> Result<Self> {
+    /// Starts Soulshale; `extra` is appended to the generated `server.properties`.
+    pub(crate) fn start(binary: &Path, dir: &Path, port: u16, extra: &str) -> Result<Self> {
+        let mut cmd = Command::new(binary);
+        cmd.env("SOULSHALE_PLUGINS__OPENBUKKIT__AUTO_SETUP", "false")
+            // Packets the multi-version layer drops are logged at debug level.
+            .env("SOULSHALE_LOG", "debug");
+        Self::launch(cmd, dir, port, extra)
+    }
+
+    /// Starts `cmd` in `dir` as the server (Soulshale or a Vanilla jar).
+    pub(crate) fn launch(mut cmd: Command, dir: &Path, port: u16, extra: &str) -> Result<Self> {
         if dir.exists() {
             vanilla::remove_dir(dir)?;
         }
@@ -391,7 +413,8 @@ impl Server {
             "online-mode=false\nserver-ip=127.0.0.1\nserver-port={port}\nenable-rcon=true\n\
              rcon.port={rcon_port}\nrcon.password={password}\nlevel-seed=462\ngamemode=survival\n\
              difficulty=peaceful\nspawn-protection=0\nmax-players=50\nview-distance=4\n\
-             simulation-distance=4\nallow-flight=true\nenable-query=false\nenable-status=true\n"
+             simulation-distance=4\nallow-flight=true\nenable-query=false\nenable-status=true\n\
+             {extra}"
         );
         let write = |name: &str, text: &str| {
             std::fs::write(dir.join(name), text).map_err(|e| format!("{}: {e}", dir.display()))
@@ -401,16 +424,13 @@ impl Server {
         let log = dir.join("server.log");
         let out = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
         let err = out.try_clone().map_err(|e| e.to_string())?;
-        let child = Command::new(binary)
+        let child = cmd
             .current_dir(dir)
-            .env("SOULSHALE_PLUGINS__BUKKIT__AUTO_SETUP", "false")
-            // Packets the multi-version layer drops are logged at debug level.
-            .env("SOULSHALE_LOG", "debug")
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
             .spawn()
-            .map_err(|e| format!("{}: {e}", binary.display()))?;
+            .map_err(|e| format!("{}: {e}", cmd.get_program().display()))?;
         let server = Self {
             child: Mutex::new(child),
             log,
@@ -427,8 +447,7 @@ impl Server {
             let exited = server
                 .child
                 .lock()
-                .map(|mut c| c.try_wait().ok().flatten().is_some())
-                .unwrap_or(true);
+                .map_or(true, |mut c| c.try_wait().ok().flatten().is_some());
             if exited {
                 break;
             }
@@ -449,7 +468,7 @@ impl Server {
     }
 
     /// Stops the server (`stop`, killed after 30 s) and returns its log.
-    fn stop(&self) -> String {
+    pub(crate) fn stop(&self) -> String {
         if let Ok(mut r) = self.rcon() {
             let _ = r.cmd("stop");
         }
@@ -513,8 +532,7 @@ impl Rcon {
         let id = rest
             .get(..4)
             .and_then(|b| b.try_into().ok())
-            .map(i32::from_le_bytes)
-            .unwrap_or(-1);
+            .map_or(-1, i32::from_le_bytes);
         let text = rest.get(8..len.saturating_sub(2)).unwrap_or_default();
         Ok((id, String::from_utf8_lossy(text).into_owned()))
     }
@@ -526,17 +544,17 @@ impl Rcon {
 
 /// The outcome of one version.
 #[derive(Debug)]
-struct VersionResult {
-    version: String,
+pub(crate) struct VersionResult {
+    pub(crate) version: String,
     name: String,
-    steps: Vec<(&'static str, std::result::Result<String, String>)>,
-    client_errors: Vec<String>,
-    client_warnings: Vec<String>,
-    server_lines: Vec<String>,
+    pub(crate) steps: Vec<(&'static str, std::result::Result<String, String>)>,
+    pub(crate) client_errors: Vec<String>,
+    pub(crate) client_warnings: Vec<String>,
+    pub(crate) server_lines: Vec<String>,
 }
 
 /// The steps in the order they run (the table's columns).
-const STEPS: &[&str] = &[
+pub(crate) const STEPS: &[&str] = &[
     "join",
     "walk",
     "break",
@@ -592,14 +610,14 @@ fn markdown(results: &[VersionResult]) -> String {
     }
     s.push('\n');
     for r in results {
-        s.push_str(&format!("| {} |", r.version));
+        let _ = write!(s, "| {} |", r.version);
         for step in STEPS {
             let cell = match r.steps.iter().find(|(n, _)| n == step) {
                 Some((_, Ok(_))) => "✅",
                 Some((_, Err(_))) => "❌",
                 None => "–",
             };
-            s.push_str(&format!(" {cell} |"));
+            let _ = write!(s, " {cell} |");
         }
         s.push('\n');
     }
@@ -608,36 +626,39 @@ fn markdown(results: &[VersionResult]) -> String {
         if failed.is_empty() && r.client_warnings.is_empty() && r.server_lines.is_empty() {
             continue;
         }
-        s.push_str(&format!("\n### {}\n", r.version));
+        let _ = write!(s, "\n### {}\n", r.version);
         for (n, x) in failed {
             if let Err(e) = x {
-                s.push_str(&format!("- {n}: {}\n", e.replace('\n', "\n  ")));
+                let _ = writeln!(s, "- {n}: {}", e.replace('\n', "\n  "));
             }
         }
         for w in r.client_warnings.iter().take(20) {
-            s.push_str(&format!("- client warning: `{w}`\n"));
+            let _ = writeln!(s, "- client warning: `{w}`");
         }
         for w in r.server_lines.iter().take(20) {
-            s.push_str(&format!("- server: `{w}`\n"));
+            let _ = writeln!(s, "- server: `{w}`");
         }
     }
     s
 }
 
-fn tail(text: &str, lines: usize) -> String {
+pub(crate) fn tail(text: &str, lines: usize) -> String {
     let all: Vec<&str> = text.lines().collect();
     all.get(all.len().saturating_sub(lines)..)
         .unwrap_or_default()
         .join("\n")
 }
 
-/// Runs one client through all steps.
-fn run_client(
+/// Runs one client through all steps, joining on `join_port` (the server's or a relay's);
+/// `on_step` hears the name of each step before it runs.
+pub(crate) fn run_client(
     server: &Server,
     java: &Path,
     work: &Path,
     client: &Client,
     index: usize,
+    join_port: u16,
+    on_step: &dyn Fn(&str),
 ) -> VersionResult {
     let name = format!("rc{}", client.version.replace('.', "_"));
     let mut result = VersionResult {
@@ -649,7 +670,8 @@ fn run_client(
         server_lines: Vec::new(),
     };
     let dir = work.join("clients").join(&client.version);
-    let mut session = match Session::start(server, java, &dir, client, &name, index) {
+    on_step("join");
+    let mut session = match Session::start(server, java, &dir, client, &name, (index, join_port)) {
         Ok(s) => s,
         Err(e) => {
             result.steps.push(("join", Err(e)));
@@ -657,6 +679,7 @@ fn run_client(
         }
     };
     for step in STEPS {
+        on_step(step);
         let r = session.step(step);
         session.screenshot(&format!(
             "{:02}-{}",
@@ -707,7 +730,7 @@ impl Session {
         dir: &Path,
         client: &Client,
         name: &str,
-        index: usize,
+        (index, join_port): (usize, u16),
     ) -> Result<Self> {
         if dir.exists() {
             vanilla::remove_dir(dir)?;
@@ -727,6 +750,9 @@ impl Session {
             .env("DISPLAY", &display)
             .env("LIBGL_ALWAYS_SOFTWARE", "1")
             .env("LP_NUM_THREADS", "2")
+            // Clients from 26.4 on skip Mesa's CPU Vulkan device and open OpenGL through SDL,
+            // which finds no matching GLX visual on Xvfb; EGL gives it Mesa's software GL.
+            .env("SDL_VIDEO_FORCE_EGL", "1")
             .arg("-Xmx2G")
             .arg(format!(
                 "-Dorg.lwjgl.system.SharedLibraryExtractPath={}",
@@ -759,7 +785,7 @@ impl Session {
                 "--height",
                 &HEIGHT.to_string(),
                 "--quickPlayMultiplayer",
-                &format!("127.0.0.1:{}", server.port),
+                &format!("127.0.0.1:{join_port}"),
             ])
             .stdin(Stdio::null())
             .stdout(out)
@@ -768,7 +794,7 @@ impl Session {
         let client_child = match child {
             Ok(c) => c,
             Err(e) => {
-                let _ = xvfb.kill();
+                stop_xvfb(&mut xvfb);
                 return Err(format!("{}: {e}", java.display()));
             }
         };
@@ -789,8 +815,7 @@ impl Session {
     fn stop(mut self) {
         let _ = self.client.kill();
         let _ = self.client.wait();
-        let _ = self.xvfb.kill();
-        let _ = self.xvfb.wait();
+        stop_xvfb(&mut self.xvfb);
     }
 
     fn step(&mut self, step: &str) -> std::result::Result<String, String> {
@@ -983,14 +1008,14 @@ impl Session {
         // The window gets the keyboard focus (there is no window manager).
         let mut window = String::new();
         while window.is_empty() && start.elapsed() < Duration::from_secs(400) {
-            window = self
+            self
                 // By class: newer clients set a UTF-8 window name xdotool does not match.
                 .xdo(&["search", "--onlyvisible", "--class", "."])
                 .unwrap_or_default()
                 .lines()
                 .last()
                 .unwrap_or_default()
-                .to_owned();
+                .clone_into(&mut window);
             sleep_ms(500);
         }
         if window.is_empty() {
@@ -1005,32 +1030,29 @@ impl Session {
         let (x, n) = (self.x, self.name.clone());
         let y = PLATFORM_Y;
         // A platform high above the terrain: stone under dirt, air above, room for the portal.
+        // It is built in force-loaded chunks before the player comes, so the player never falls
+        // (a void world has nothing to land on).
         self.setup(&[
             format!("op {n}"),
             format!("gamemode survival {n}"),
             format!("clear {n}"),
-            format!("tp {n} {}.5 {y} 0.5", x),
+            format!("forceload add {} -10 {} 4", x - 3, x + 3),
         ])?;
-        // The chunks around the platform load after the teleport.
+        let platform = [
+            format!("fill {} {} -10 {} {} 4 stone", x - 3, y - 2, x + 3, y - 2),
+            format!("fill {} {} -10 {} {} 4 dirt", x - 3, y - 1, x + 3, y - 1),
+            format!("fill {} {y} -10 {} {} 4 air", x - 3, x + 3, y + 4),
+        ];
         let start = Instant::now();
         while self
-            .rcon(&format!(
-                "fill {} {} -10 {} {} 4 stone",
-                x - 3,
-                y - 2,
-                x + 3,
-                y - 2
-            ))?
+            .rcon(platform.first().map_or("", String::as_str))?
             .contains("not loaded")
             && start.elapsed() < Duration::from_secs(60)
         {
             sleep_ms(1000);
         }
-        self.setup(&[
-            format!("fill {} {} -10 {} {} 4 stone", x - 3, y - 2, x + 3, y - 2),
-            format!("fill {} {} -10 {} {} 4 dirt", x - 3, y - 1, x + 3, y - 1),
-            format!("fill {} {y} -10 {} {} 4 air", x - 3, x + 3, y + 4),
-        ])?;
+        self.setup(&platform)?;
+        self.setup(&[format!("tp {n} {x}.5 {y} 0.5")])?;
         sleep_ms(4000);
         self.screenshot("joined");
         Ok(format!("online after {joined} s"))
@@ -1110,7 +1132,7 @@ impl Session {
         )
     }
 
-    fn shift_click(&self, at: (String, String)) -> Result<()> {
+    fn shift_click(&self, at: &(String, String)) -> Result<()> {
         self.xdo(&[
             "mousemove",
             &at.0,
@@ -1140,7 +1162,7 @@ impl Session {
         self.screenshot("inventory");
         // Hotbar slot 0 of the inventory screen (176 × 166): shift-click moves the stack into
         // the main inventory.
-        self.shift_click(Self::slot(8, 142, 166))?;
+        self.shift_click(&Self::slot(8, 142, 166))?;
         sleep_ms(1000);
         self.key("Escape")?;
         sleep_ms(500);
@@ -1168,7 +1190,7 @@ impl Session {
         sleep_ms(1500);
         self.screenshot("chest");
         // Slot 0 of a single chest's screen (176 × 168).
-        self.shift_click(Self::slot(8, 18, 168))?;
+        self.shift_click(&Self::slot(8, 18, 168))?;
         sleep_ms(1000);
         self.key("Escape")?;
         sleep_ms(500);
@@ -1275,7 +1297,20 @@ impl Session {
 
     fn respawn(&mut self) -> std::result::Result<String, String> {
         let n = self.name.clone();
-        self.setup(&[format!("kill {n}")])?;
+        // A player still changing dimension after the portal step ignores `kill` (Vanilla
+        // keeps it invulnerable until its client confirms the teleport): kill until dead.
+        let dead = format!("entity @a[name={n},nbt={{Health:0.0f}}]");
+        let mut killed = false;
+        for _ in 0..10 {
+            self.setup(&[format!("kill {n}")])?;
+            if self.wait_for(1, &dead)? {
+                killed = true;
+                break;
+            }
+        }
+        if !killed {
+            return Err("still alive 10 kills after the portal step".to_owned());
+        }
         sleep_ms(3000);
         self.screenshot("death");
         // The death screen's "Respawn" button: 200 × 20 at (width / 2 - 100, height / 4 + 72).
@@ -1328,7 +1363,7 @@ fn start_xvfb() -> Result<(Child, String)> {
     static START: Mutex<()> = Mutex::new(());
     let _guard = START.lock().map_err(|e| e.to_string())?;
     for n in 100..400 {
-        if Path::new(&format!("/tmp/.X{n}-lock")).exists() {
+        if !free_display(n) {
             continue;
         }
         let display = format!(":{n}");
@@ -1350,20 +1385,52 @@ fn start_xvfb() -> Result<(Child, String)> {
             }
             sleep_ms(100);
         }
-        let _ = xvfb.kill();
-        let _ = xvfb.wait();
+        stop_xvfb(&mut xvfb);
     }
     Err("Xvfb did not start on any display from :100 to :399".to_owned())
+}
+
+/// Whether display `n` is free: no lock, or the lock of an Xvfb that is gone (killed before it
+/// could remove its lock and socket), which is removed then.
+fn free_display(n: u32) -> bool {
+    let lock = PathBuf::from(format!("/tmp/.X{n}-lock"));
+    let Ok(text) = std::fs::read_to_string(&lock) else {
+        return !lock.exists();
+    };
+    let alive = text
+        .trim()
+        .parse::<u32>()
+        .is_ok_and(|pid| Path::new(&format!("/proc/{pid}")).exists());
+    if alive {
+        return false;
+    }
+    let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{n}"));
+    std::fs::remove_file(&lock).is_ok()
+}
+
+/// Stops an Xvfb so that it removes its lock and socket (SIGTERM), killing it if it lingers.
+fn stop_xvfb(xvfb: &mut Child) {
+    let _ = Command::new("kill")
+        .args(["-TERM", &xvfb.id().to_string()])
+        .status();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        if xvfb.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        sleep_ms(50);
+    }
+    let _ = xvfb.kill();
+    let _ = xvfb.wait();
 }
 
 /// Whether the answer of `list` names `name`.
 fn listed(list: &str, name: &str) -> bool {
     list.rsplit_once(':')
-        .map(|(_, names)| names.split(',').any(|n| n.trim() == name))
-        .unwrap_or(false)
+        .is_some_and(|(_, names)| names.split(',').any(|n| n.trim() == name))
 }
 
-fn sleep_ms(ms: u64) {
+pub(crate) fn sleep_ms(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
 

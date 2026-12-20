@@ -8,13 +8,17 @@
 //! in its square and those it sees. No step iterates all pairs. The per-tick cost is one pass over the entities (Vanilla's
 //! `sendChanges`) plus work proportional to the section changes.
 
+mod adopt;
 mod crowd;
+mod send;
 mod square;
+mod visible;
 
 use std::sync::{Mutex, PoisonError};
 
 use rustc_hash::FxHashMap;
-use soulshale_base::math::{java_round, pack_degrees};
+use soulshale_base::java_int_map::JavaIntMap;
+use soulshale_base::math::pack_degrees;
 use soulshale_base::slot_map::SlotKey;
 use soulshale_base::{ChunkPos, SectionPos, Vec3};
 use soulshale_data::entity::EntityTypeId;
@@ -23,9 +27,10 @@ use super::{
     EntityTracker, EntityTrackerProvider, EntityUpdate, TrackerInput, TrackerOutput,
     TrackerSettings, Viewer, ViewerSpan,
 };
-use crate::entity::{CoreColumns, EntityFlags, EntityId, EntityStore, NetworkId};
+use crate::entity::{CoreColumns, EntityFlags, EntityId, EntityStore, LevelChange, NetworkId};
 use crowd::Crowd;
 use square::{cell_of, for_square, in_square, move_square, remove_from, remove_unordered};
+use visible::is_visible;
 
 /// `ServerEntity`: movements below this squared distance are not sent.
 const MIN_MOVE_SQR: f64 = 7.629_394_5e-6_f32 as f64;
@@ -56,6 +61,8 @@ struct SyncState {
     movement: Vec3,
     was_on_ground: bool,
     was_riding: bool,
+    /// `SteppedInterpolationTracker.ticksSinceLastStep` of a living entity.
+    since_step: i32,
 }
 
 impl SyncState {
@@ -70,10 +77,11 @@ impl SyncState {
             base: core.old_pos[row],
             y_rot: pack_degrees(rot.y_rot),
             x_rot: pack_degrees(rot.x_rot),
-            y_head_rot: pack_degrees(rot.y_head_rot),
+            y_head_rot: pack_degrees(core.head_rot(row)),
             movement: core.velocity[row],
             was_on_ground: core.flags[row].contains(EntityFlags::ON_GROUND),
             was_riding: false,
+            since_step: -1,
         }
     }
 }
@@ -117,6 +125,8 @@ struct ViewerState {
     present: bool,
     /// The update in which it was queued in `moved`.
     queued: u32,
+    /// The last update in which the server moved it for its client (`ChunkMap.move`).
+    client_moved: u32,
     /// [`EntityFlags::VIEW_FILTERED`] at this update.
     filtered: bool,
 }
@@ -200,6 +210,12 @@ pub struct ChunkTracker {
     radius: i32,
     /// Tracked entities by entity index.
     tracked: Vec<Option<Tracked>>,
+    /// Entity index by network id in the slots of Vanilla's `ChunkMap.entityMap`
+    /// (`Int2ObjectOpenHashMap`): its iteration order is the order the tracker walks the
+    /// entities in.
+    entity_map: JavaIntMap<u32>,
+    /// The rows of the tracked entities in [`Self::entity_map`]'s order at this update.
+    order: Vec<u32>,
     /// Viewer slot by entity index ([`NONE`] = not a viewer).
     viewer_slot: Vec<u32>,
     viewers: Vec<Option<ViewerState>>,
@@ -224,6 +240,21 @@ pub struct ChunkTracker {
     changes: Vec<(u32, u32)>,
     /// What the re-checks of the moved viewers change.
     rechecks: Vec<Recheck>,
+    /// What the re-checks read of each tracked entity, by entity index: one compact record
+    /// instead of the entity's [`Tracked`] and its store columns.
+    lite: Vec<Lite>,
+    /// Entity indices taken over since the last [`EntityTracker::pair_changes`]
+    /// ([`EntityTracker::adopt`]), which re-checks their viewers.
+    adopted: Vec<u32>,
+}
+
+/// What a viewer's re-check reads of one tracked entity this update ([`ChunkTracker::lite`]).
+#[derive(Clone, Copy, Debug)]
+struct Lite {
+    /// The update it was last tracked in ([`Tracked::stamp`]).
+    stamp: u32,
+    id: EntityId,
+    target: Target,
 }
 
 impl ChunkTracker {
@@ -235,6 +266,8 @@ impl ChunkTracker {
             settings,
             radius,
             tracked: Vec::new(),
+            entity_map: JavaIntMap::new(),
+            order: Vec::new(),
             viewer_slot: Vec::new(),
             viewers: Vec::new(),
             free_viewers: Vec::new(),
@@ -250,12 +283,62 @@ impl ChunkTracker {
             changed: Vec::new(),
             changes: Vec::new(),
             rechecks: Vec::new(),
+            lite: Vec::new(),
+            adopted: Vec::new(),
+        }
+    }
+
+    /// Starts tracking the entities this update sees for the first time (`ChunkMap.addEntity`
+    /// puts them into `entityMap`); their pairing follows as a section change.
+    fn admit_new(&mut self, input: &TrackerInput<'_>, out: &mut TrackerOutput) {
+        let core = input.entities.columns();
+        for row in 0..core.id.len() {
+            let id = core.id[row];
+            let i = index(id);
+            if self.tracked.len() <= i as usize {
+                self.tracked.resize_with(i as usize + 1, || None);
+            }
+            if self.tracked[i as usize]
+                .as_ref()
+                .is_some_and(|t| t.id == id)
+            {
+                continue;
+            }
+            // An entity that left without a removal record: forget it like a removed one.
+            if let Some(stale) = self.tracked[i as usize].take() {
+                forget(
+                    &stale,
+                    &mut self.entity_map,
+                    &mut self.by_chunk,
+                    &self.viewer_slot,
+                    &mut self.viewers,
+                    self.crowd.as_deref_mut(),
+                    out,
+                );
+            }
+            self.entity_map.insert(core.network_id[row].0, i);
+            self.tracked[i as usize] = Some(Tracked {
+                id,
+                row: 0,
+                stamp: 0,
+                network_id: core.network_id[row],
+                kind: core.kind[row],
+                section: None,
+                chunk: None,
+                seen_by: Vec::new(),
+                seen_slots: SlotSet::default(),
+                sync: SyncState::new(core, row),
+            });
         }
     }
 
     /// Sends `Remove` for despawned entities and forgets them.
     fn forget_removed(&mut self, store: &EntityStore, out: &mut TrackerOutput) {
-        for removed in store.removed() {
+        for change in store.changes() {
+            // An entity that entered and left since the last call was never tracked: nothing.
+            let LevelChange::Left(removed) = change else {
+                continue;
+            };
             let i = index(removed.id);
             let Some(tracked) = self
                 .tracked
@@ -265,7 +348,8 @@ impl ChunkTracker {
                 continue;
             };
             forget(
-                tracked,
+                &tracked,
+                &mut self.entity_map,
                 &mut self.by_chunk,
                 &self.viewer_slot,
                 &mut self.viewers,
@@ -279,7 +363,7 @@ impl ChunkTracker {
     /// in `moved`, and drops viewers that left (without packets: their client is gone, changes
     /// dimension, which clears its entities, or got its removals through [`ChunkTracker::seen_of`]).
     fn sync_viewers(&mut self, input: &TrackerInput<'_>) {
-        let core = input.entities.core;
+        let core = input.entities.columns();
         for state in self.viewers.iter_mut().flatten() {
             state.present = false;
         }
@@ -288,9 +372,10 @@ impl ChunkTracker {
                 continue;
             };
             let chunk = core.section[row].chunk();
-            let slot = match viewer_of(&self.viewer_slot, &self.viewers, viewer.entity) {
-                Some(slot) => slot,
-                None => {
+            let slot =
+                if let Some(slot) = viewer_of(&self.viewer_slot, &self.viewers, viewer.entity) {
+                    slot
+                } else {
                     let state = ViewerState {
                         entity: viewer.entity,
                         row: 0,
@@ -301,17 +386,15 @@ impl ChunkTracker {
                         viewing: SlotSet::default(),
                         present: false,
                         queued: self.stamp.wrapping_sub(1),
+                        client_moved: self.stamp.wrapping_sub(1),
                         filtered: false,
                     };
-                    let slot = match self.free_viewers.pop() {
-                        Some(slot) => {
-                            self.viewers[slot as usize] = Some(state);
-                            slot
-                        }
-                        None => {
-                            self.viewers.push(Some(state));
-                            u32::try_from(self.viewers.len() - 1).unwrap_or(NONE)
-                        }
+                    let slot = if let Some(slot) = self.free_viewers.pop() {
+                        self.viewers[slot as usize] = Some(state);
+                        slot
+                    } else {
+                        self.viewers.push(Some(state));
+                        u32::try_from(self.viewers.len() - 1).unwrap_or(NONE)
                     };
                     let i = index(viewer.entity) as usize;
                     if self.viewer_slot.len() <= i {
@@ -322,8 +405,7 @@ impl ChunkTracker {
                         crowd.new_viewer(slot);
                     }
                     slot
-                }
-            };
+                };
             let Some(Some(state)) = self.viewers.get_mut(slot as usize) else {
                 continue;
             };
@@ -382,6 +464,76 @@ impl ChunkTracker {
         }
         self.gone_slots.clear();
     }
+
+    /// The pairs whose visibility changes through the section changes of this update
+    /// ([`Self::changes`]), and through the moves of the viewers the server moved for their
+    /// client: `ChunkMap.move` updates the moved player's own entity with every player
+    /// (`updatePlayers`), whether or not its section changed
+    /// ([`TrackerSettings::move_rechecks_viewers`]).
+    fn find_section_changes(&mut self, input: &TrackerInput<'_>) {
+        let core = input.entities.columns();
+        let ChunkTracker {
+            settings,
+            tracked,
+            viewer_slot,
+            viewers,
+            nearby,
+            crowd,
+            changed,
+            changes,
+            order,
+            stamp,
+            ..
+        } = self;
+        let stamp = *stamp;
+        // The visibility checks of the section changes read only the last update's pairs and
+        // this update's positions, so they run first, in parallel; the loop below applies the
+        // pairs that change in Vanilla's order.
+        changed.clear();
+        changed.extend(order.iter().filter_map(|&row| {
+            let row = row as usize;
+            let id = core.id[row];
+            let same = tracked
+                .get(index(id) as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|t| t.id == id && t.section == Some(core.section[row]));
+            let moved = settings.move_rechecks_viewers()
+                && !input.moved_viewers.is_empty()
+                && viewer_of(viewer_slot, viewers, id)
+                    .and_then(|slot| viewers.get(slot as usize)?.as_ref())
+                    .is_some_and(|state| state.client_moved == stamp);
+            (!same || moved).then(|| u32::try_from(row).unwrap_or(u32::MAX))
+        }));
+        changes.clear();
+        {
+            let (tracked, viewers, nearby, crowd) =
+                (&*tracked, &*viewers, &*nearby, crowd.as_deref());
+            map_parts(
+                input,
+                changed.len() * viewers.len(),
+                changed,
+                changes,
+                |rows, out| {
+                    let mut near_set = SlotSet::default();
+                    let mut candidates = Vec::new();
+                    for &row in rows {
+                        section_changes(
+                            input,
+                            settings,
+                            tracked,
+                            viewers,
+                            nearby,
+                            crowd,
+                            row as usize,
+                            &mut near_set,
+                            &mut candidates,
+                            out,
+                        );
+                    }
+                },
+            );
+        }
+    }
 }
 
 /// Queues a viewer in `moved` once per update.
@@ -394,8 +546,26 @@ fn queue(moved: &mut Vec<u32>, state: &mut ViewerState, slot: u32, stamp: u32) {
 }
 
 /// Forgets a tracked entity and sends `Remove` to its viewers.
+/// The rows of the tracked entities in the iteration order of `entity_map` (Vanilla's
+/// `ChunkMap.entityMap`).
+fn fill_order(
+    entity_map: &JavaIntMap<u32>,
+    tracked: &[Option<Tracked>],
+    input: &TrackerInput<'_>,
+    order: &mut Vec<u32>,
+) {
+    let core = input.entities.columns();
+    order.clear();
+    order.extend(entity_map.iter().filter_map(|(_, i)| {
+        let id = tracked.get(i as usize)?.as_ref()?.id;
+        let row = input.entities.row(id)?;
+        (core.id.get(row) == Some(&id)).then(|| u32::try_from(row).unwrap_or(u32::MAX))
+    }));
+}
+
 fn forget(
-    tracked: Tracked,
+    tracked: &Tracked,
+    entity_map: &mut JavaIntMap<u32>,
     by_chunk: &mut FxHashMap<i64, Vec<u32>>,
     viewer_slot: &[u32],
     viewers: &mut [Option<ViewerState>],
@@ -403,6 +573,9 @@ fn forget(
     out: &mut TrackerOutput,
 ) {
     let i = index(tracked.id);
+    if entity_map.get(tracked.network_id.0) == Some(i) {
+        entity_map.remove(tracked.network_id.0);
+    }
     if let Some(chunk) = tracked.chunk {
         remove_from(by_chunk, chunk.as_long(), i);
     }
@@ -441,6 +614,8 @@ impl EntityTracker for ChunkTracker {
         self.gone_slots = Vec::new();
         self.changed = Vec::new();
         self.changes = Vec::new();
+        self.lite = Vec::new();
+        self.adopted = Vec::new();
     }
 
     fn seen_by(&self, entity: EntityId) -> &[EntityId] {
@@ -449,6 +624,23 @@ impl EntityTracker for ChunkTracker {
             .and_then(Option::as_ref)
             .filter(|t| t.id == entity)
             .map_or(&[], |t| &t.seen_by)
+    }
+
+    fn pairs_at_once(&self) -> bool {
+        true
+    }
+
+    fn adopt(
+        &mut self,
+        input: &TrackerInput<'_>,
+        pairing: (EntityId, &[EntityId], &EntityUpdate),
+        out: &mut TrackerOutput,
+    ) {
+        self.adopt_entity(input, pairing, out);
+    }
+
+    fn tracked_count(&self) -> Option<usize> {
+        Some(self.entity_map.len())
     }
 
     fn tracks(&self, entity: EntityId) -> bool {
@@ -469,18 +661,59 @@ impl EntityTracker for ChunkTracker {
         let Some(Some(state)) = self.viewers.get(slot as usize) else {
             return;
         };
+        // In the order of `entityMap`, which `removePlayer` walks.
         out.extend(
-            state
-                .viewing
+            self.entity_map
                 .iter()
-                .filter_map(|i| self.tracked.get(i as usize).and_then(Option::as_ref))
+                .filter(|&(_, i)| state.viewing.contains(i))
+                .filter_map(|(_, i)| self.tracked.get(i as usize).and_then(Option::as_ref))
                 .map(|t| t.network_id),
         );
     }
 
+    fn send_changes(&mut self, input: &TrackerInput<'_>, out: &mut TrackerOutput) {
+        let core = input.entities.columns();
+        let scale = input.update_scale;
+        fill_order(&self.entity_map, &self.tracked, input, &mut self.order);
+        let ChunkTracker {
+            tracked,
+            viewer_slot,
+            viewers,
+            crowd,
+            order,
+            ..
+        } = self;
+        // `ChunkMap.sendEntityChanges` walks `entityMap`.
+        for &row in order.iter() {
+            let row = row as usize;
+            let id = core.id[row];
+            let Some(Some(entry)) = tracked.get_mut(index(id) as usize) else {
+                continue;
+            };
+            if entry.id != id {
+                continue;
+            }
+            entry.row = u32::try_from(row).unwrap_or(u32::MAX);
+            let is_viewer = viewer_of(viewer_slot, viewers, id).is_some();
+            match crowd.as_deref_mut().filter(|c| c.tiers(entry.kind)) {
+                None => send::send_changes(entry, None, core, row, is_viewer, scale, out),
+                Some(crowd) => {
+                    let far_due = crowd.far_due(entry.sync.tick_count, scale);
+                    if far_due || sends(entry, core, row, scale) {
+                        crowd.split(entry, core, row, viewers, far_due);
+                    } else {
+                        crowd.clear_tiers();
+                    }
+                    send::send_changes(entry, Some(&crowd.near), core, row, is_viewer, scale, out);
+                    crowd.send_far(entry, core, row, out);
+                }
+            }
+        }
+    }
+
     fn pair_changes(&mut self, input: &TrackerInput<'_>, out: &mut TrackerOutput) {
-        let core = input.entities.core;
-        self.forget_removed(input.entities.store(), out);
+        let core = input.entities.columns();
+        self.forget_removed(input.entities, out);
         // The viewers where they are now; their sections and views stay as the last update
         // saw them, for its re-checks.
         for state in self.viewers.iter_mut().flatten() {
@@ -509,6 +742,8 @@ impl EntityTracker for ChunkTracker {
             candidates,
             added,
             gone,
+            entity_map,
+            adopted,
             ..
         } = self;
         let mut pairing = Pairing {
@@ -519,35 +754,58 @@ impl EntityTracker for ChunkTracker {
             added,
             gone,
         };
-        for row in 0..core.id.len() {
-            let id = core.id[row];
+        // The entities added since the last call, in the order they entered; one that left
+        // again has no row.
+        for change in input.entities.changes() {
+            let &LevelChange::Entered(id) = change else {
+                continue;
+            };
+            let Some(row) = input.entities.row(id) else {
+                continue;
+            };
             let i = index(id);
             if tracked.len() <= i as usize {
                 tracked.resize_with(i as usize + 1, || None);
             }
             let slot = &mut tracked[i as usize];
+            let chunk = core.section[row].chunk();
             if slot.as_ref().is_some_and(|t| t.id == id) {
+                // Paired at once by the world ([`EntityTracker::adopt`]): its viewers are
+                // checked like a new entity's.
+                if !adopted.contains(&i) {
+                    continue;
+                }
+            } else {
+                if let Some(stale) = slot.take() {
+                    let crowd = pairing.crowd.as_deref_mut();
+                    forget(
+                        &stale,
+                        entity_map,
+                        by_chunk,
+                        viewer_slot,
+                        pairing.viewers,
+                        crowd,
+                        out,
+                    );
+                }
+                by_chunk.entry(chunk.as_long()).or_default().push(i);
+                entity_map.insert(core.network_id[row].0, i);
+                *slot = Some(Tracked {
+                    id,
+                    row: u32::try_from(row).unwrap_or(u32::MAX),
+                    stamp: *stamp,
+                    network_id: core.network_id[row],
+                    kind: core.kind[row],
+                    section: Some(core.section[row]),
+                    chunk: Some(chunk),
+                    seen_by: Vec::new(),
+                    seen_slots: SlotSet::default(),
+                    sync: SyncState::new(core, row),
+                });
+            }
+            let Some(entry) = slot.as_mut() else {
                 continue;
-            }
-            if let Some(stale) = slot.take() {
-                let crowd = pairing.crowd.as_deref_mut();
-                forget(stale, by_chunk, viewer_slot, pairing.viewers, crowd, out);
-            }
-            let section = core.section[row];
-            let chunk = section.chunk();
-            by_chunk.entry(chunk.as_long()).or_default().push(i);
-            let entry = slot.insert(Tracked {
-                id,
-                row: u32::try_from(row).unwrap_or(u32::MAX),
-                stamp: *stamp,
-                network_id: core.network_id[row],
-                kind: core.kind[row],
-                section: Some(section),
-                chunk: Some(chunk),
-                seen_by: Vec::new(),
-                seen_slots: SlotSet::default(),
-                sync: SyncState::new(core, row),
-            });
+            };
             candidates.clear();
             if let Some(list) = nearby.get(&cell_of(chunk)) {
                 let viewers = &*pairing.viewers;
@@ -562,11 +820,12 @@ impl EntityTracker for ChunkTracker {
                 pairing.update(entry, row, candidates, out);
             }
         }
+        adopted.clear();
     }
 
     fn update(&mut self, input: &TrackerInput<'_>, out: &mut TrackerOutput) {
-        let store = input.entities.store();
-        let core = input.entities.core;
+        let store = input.entities;
+        let core = input.entities.columns();
         self.stamp = self.stamp.wrapping_add(1);
         self.moved.clear();
         self.forget_removed(store, out);
@@ -576,9 +835,13 @@ impl EntityTracker for ChunkTracker {
             if let Some(slot) = viewer_of(&self.viewer_slot, &self.viewers, viewer)
                 && let Some(Some(state)) = self.viewers.get_mut(slot as usize)
             {
+                state.client_moved = self.stamp;
                 queue(&mut self.moved, state, slot, self.stamp);
             }
         }
+        self.admit_new(input, out);
+        fill_order(&self.entity_map, &self.tracked, input, &mut self.order);
+        self.find_section_changes(input);
 
         let ChunkTracker {
             settings,
@@ -587,62 +850,22 @@ impl EntityTracker for ChunkTracker {
             viewer_slot,
             viewers,
             by_chunk,
-            nearby,
             stamp,
             crowd,
             moved,
             candidates,
             added,
             gone,
-            changed,
             changes,
             rechecks,
+            lite,
+            entity_map,
+            order,
             ..
         } = self;
         let radius = *radius;
         let stamp = *stamp;
 
-        // The visibility checks of the section changes read only the last update's pairs and
-        // this update's positions, so they run first, in parallel; the loop below applies the
-        // pairs that change in Vanilla's order.
-        changed.clear();
-        changed.extend((0..core.id.len()).filter_map(|row| {
-            let id = core.id[row];
-            let same = tracked
-                .get(index(id) as usize)
-                .and_then(Option::as_ref)
-                .is_some_and(|t| t.id == id && t.section == Some(core.section[row]));
-            (!same).then(|| u32::try_from(row).unwrap_or(u32::MAX))
-        }));
-        changes.clear();
-        {
-            let (tracked, viewers, nearby, crowd) =
-                (&*tracked, &*viewers, &*nearby, crowd.as_deref());
-            map_parts(
-                input,
-                changed.len() * viewers.len(),
-                changed,
-                changes,
-                |rows, out| {
-                    let mut near_set = SlotSet::default();
-                    let mut candidates = Vec::new();
-                    for &row in rows {
-                        section_changes(
-                            input,
-                            settings,
-                            tracked,
-                            viewers,
-                            nearby,
-                            crowd,
-                            row as usize,
-                            &mut near_set,
-                            &mut candidates,
-                            out,
-                        );
-                    }
-                },
-            );
-        }
         let mut next_change = 0;
 
         let mut pairing = Pairing {
@@ -654,8 +877,10 @@ impl EntityTracker for ChunkTracker {
             gone,
         };
 
-        // `ChunkMap.tick`: section changes update the entity's viewers, then `sendChanges`.
-        for row in 0..core.id.len() {
+        // `ChunkMap.tick`: section changes update the entity's viewers (`sendChanges` runs
+        // after the entities ticked, in `send_changes`), in the order of `entityMap`.
+        for &row in order.iter() {
+            let row = row as usize;
             let id = core.id[row];
             let section = core.section[row];
             let i = index(id);
@@ -666,7 +891,8 @@ impl EntityTracker for ChunkTracker {
             // An entity that left without a removal record: forget it like a removed one.
             if let Some(stale) = slot.take_if(|t| t.id != id) {
                 forget(
-                    stale,
+                    &stale,
+                    entity_map,
                     by_chunk,
                     viewer_slot,
                     pairing.viewers,
@@ -689,7 +915,8 @@ impl EntityTracker for ChunkTracker {
             entry.row = u32::try_from(row).unwrap_or(u32::MAX);
             entry.stamp = stamp;
             let own_slot = viewer_of(viewer_slot, pairing.viewers, id);
-            if entry.section != Some(section) {
+            let section_changed = entry.section != Some(section);
+            if section_changed {
                 let chunk = section.chunk();
                 if entry.chunk != Some(chunk) {
                     if let Some(old) = entry.chunk {
@@ -699,37 +926,24 @@ impl EntityTracker for ChunkTracker {
                     entry.chunk = Some(chunk);
                 }
                 entry.section = Some(section);
-                candidates.clear();
-                let row32 = u32::try_from(row).unwrap_or(u32::MAX);
-                while let Some(&(r, slot)) = changes.get(next_change)
-                    && r == row32
-                {
-                    candidates.push(slot);
-                    next_change += 1;
-                }
-                if !candidates.is_empty() {
-                    pairing.update(entry, row, candidates, out);
-                }
-                if let Some(slot) = own_slot
-                    && let Some(Some(state)) = pairing.viewers.get_mut(slot as usize)
-                {
-                    queue(moved, state, slot, stamp);
-                }
             }
-            let is_viewer = own_slot.is_some();
-            let scale = input.update_scale;
-            match pairing.crowd.as_deref_mut().filter(|c| c.tiers(entry.kind)) {
-                None => send_changes(entry, None, core, row, is_viewer, scale, out),
-                Some(crowd) => {
-                    let far_due = crowd.far_due(entry.sync.tick_count, scale);
-                    if far_due || sends(entry, core, row, scale) {
-                        crowd.split(entry, core, row, pairing.viewers, far_due);
-                    } else {
-                        crowd.clear_tiers();
-                    }
-                    send_changes(entry, Some(&crowd.near), core, row, is_viewer, scale, out);
-                    crowd.send_far(entry, core, row, out);
-                }
+            // The pairs of a section change or of a moved viewer's own entity.
+            candidates.clear();
+            let row32 = u32::try_from(row).unwrap_or(u32::MAX);
+            while let Some(&(r, slot)) = changes.get(next_change)
+                && r == row32
+            {
+                candidates.push(slot);
+                next_change += 1;
+            }
+            if !candidates.is_empty() {
+                pairing.update(entry, row, candidates, out);
+            }
+            if section_changed
+                && let Some(slot) = own_slot
+                && let Some(Some(state)) = pairing.viewers.get_mut(slot as usize)
+            {
+                queue(moved, state, slot, stamp);
             }
         }
 
@@ -745,53 +959,130 @@ impl EntityTracker for ChunkTracker {
         // Viewers that moved to another section (or joined) re-check what they can see: the
         // checks in parallel (each reads its own viewer's pairs), the changes in their order.
         rechecks.clear();
-        {
-            let (tracked, viewers, by_chunk) = (&*tracked, &*pairing.viewers, &*by_chunk);
-            let crowd = pairing.crowd.as_deref();
-            let entities = core.id.len();
-            map_parts(
-                input,
-                moved.len() * entities,
-                moved,
-                rechecks,
-                |slots, out| {
-                    let mut candidates = Vec::new();
-                    let mut distances = Vec::new();
-                    for &slot in slots {
-                        if let Some(Some(state)) = viewers.get(slot as usize) {
-                            viewer_changes(
-                                input,
-                                settings,
-                                tracked,
-                                by_chunk,
-                                crowd,
-                                radius,
-                                stamp,
-                                state,
-                                slot,
-                                &mut candidates,
-                                &mut distances,
-                                out,
-                            );
-                        }
-                    }
-                },
-            );
+        if !moved.is_empty() {
+            fill_lite(lite, input, settings, stamp);
         }
-        for &recheck in rechecks.iter() {
-            match recheck {
-                Recheck::Range(viewer, range_sqr) => {
-                    if let Some(crowd) = pairing.crowd.as_deref_mut() {
-                        crowd.set_range(viewer, range_sqr);
-                    }
+        let view = RecheckView {
+            tracked: &*tracked,
+            viewers: &*pairing.viewers,
+            by_chunk: &*by_chunk,
+            lite: &*lite,
+            crowd: pairing.crowd.as_deref(),
+            radius,
+            stamp,
+        };
+        collect_rechecks(input, view, moved, rechecks);
+        apply_rechecks(rechecks, tracked, &mut pairing, out);
+    }
+}
+
+/// The records the re-checks read, by entity index, in one pass over the rows.
+fn fill_lite(
+    lite: &mut Vec<Lite>,
+    input: &TrackerInput<'_>,
+    settings: &TrackerSettings,
+    stamp: u32,
+) {
+    let core = input.entities.columns();
+    for row in 0..core.id.len() {
+        let id = core.id[row];
+        let i = index(id) as usize;
+        let entry = Lite {
+            stamp,
+            id,
+            target: Target::new(input, settings, row),
+        };
+        if lite.len() <= i {
+            // Indices without an entity this update: an older stamp.
+            let stale = Lite {
+                stamp: stamp.wrapping_sub(1),
+                ..entry
+            };
+            lite.resize(i + 1, stale);
+        }
+        lite[i] = entry;
+    }
+}
+
+/// What the re-checks of the moved viewers read ([`viewer_changes`]).
+#[derive(Clone, Copy)]
+struct RecheckView<'a> {
+    tracked: &'a [Option<Tracked>],
+    viewers: &'a [Option<ViewerState>],
+    by_chunk: &'a FxHashMap<i64, Vec<u32>>,
+    lite: &'a [Lite],
+    crowd: Option<&'a Crowd>,
+    radius: i32,
+    stamp: u32,
+}
+
+/// The re-checks of the viewers in `moved`, in parallel (each reads its own viewer's pairs).
+fn collect_rechecks(
+    input: &TrackerInput<'_>,
+    view: RecheckView<'_>,
+    moved: &[u32],
+    rechecks: &mut Vec<Recheck>,
+) {
+    let RecheckView {
+        tracked,
+        viewers,
+        by_chunk,
+        lite,
+        crowd,
+        radius,
+        stamp,
+    } = view;
+    let entities = input.entities.columns().id.len();
+    map_parts(
+        input,
+        moved.len() * entities,
+        moved,
+        rechecks,
+        |slots, out| {
+            let mut candidates = Vec::new();
+            let mut distances = Vec::new();
+            for &slot in slots {
+                if let Some(Some(state)) = viewers.get(slot as usize) {
+                    viewer_changes(
+                        input,
+                        tracked,
+                        by_chunk,
+                        lite,
+                        crowd,
+                        radius,
+                        stamp,
+                        state,
+                        slot,
+                        &mut candidates,
+                        &mut distances,
+                        out,
+                    );
                 }
-                Recheck::Pair(viewer, i) => {
-                    let Some(Some(entry)) = tracked.get_mut(i as usize) else {
-                        continue;
-                    };
-                    let row = entry.row as usize;
-                    pairing.update_one(entry, row, viewer, out);
+            }
+        },
+    );
+}
+
+/// Applies the changes of the re-checks in their order.
+fn apply_rechecks(
+    rechecks: &[Recheck],
+    tracked: &mut [Option<Tracked>],
+    pairing: &mut Pairing<'_, '_>,
+    out: &mut TrackerOutput,
+) {
+    for &recheck in rechecks {
+        match recheck {
+            Recheck::Range(viewer, range_sqr) => {
+                if let Some(crowd) = pairing.crowd.as_deref_mut() {
+                    crowd.set_range(viewer, range_sqr);
                 }
+            }
+            Recheck::Pair(viewer, i) => {
+                let Some(Some(entry)) = tracked.get_mut(i as usize) else {
+                    continue;
+                };
+                let row = entry.row as usize;
+                pairing.update_one(entry, row, viewer, out);
             }
         }
     }
@@ -856,7 +1147,7 @@ fn section_changes(
     candidates: &mut Vec<u32>,
     out: &mut Vec<(u32, u32)>,
 ) {
-    let core = input.entities.core;
+    let core = input.entities.columns();
     let id = core.id[row];
     let chunk = core.section[row].chunk();
     let seen = tracked
@@ -919,9 +1210,9 @@ enum Recheck {
 #[allow(clippy::too_many_arguments, reason = "hot path: plain inputs")]
 fn viewer_changes(
     input: &TrackerInput<'_>,
-    settings: &TrackerSettings,
     tracked: &[Option<Tracked>],
     by_chunk: &FxHashMap<i64, Vec<u32>>,
+    lite: &[Lite],
     crowd: Option<&Crowd>,
     radius: i32,
     stamp: u32,
@@ -947,23 +1238,25 @@ fn viewer_changes(
             .and_then(|t| t.chunk)
             .is_none_or(|chunk| !in_square(square, radius, chunk))
     }));
-    let core = input.entities.core;
+    let core = input.entities.columns();
     let range_sqr =
         crowd.and_then(|c| c.fit_range(state, candidates, tracked, core, stamp, distances));
     if let Some(range_sqr) = range_sqr {
         out.push(Recheck::Range(slot, range_sqr));
     }
     for &i in candidates.iter() {
-        let Some(Some(entry)) = tracked.get(i as usize) else {
+        // The tracked entity's record of this update ([`Lite`]); an entity not tracked in
+        // this update has an older stamp.
+        let Some(entry) = lite.get(i as usize) else {
             continue;
         };
         if entry.stamp != stamp || state.entity == entry.id {
             continue;
         }
-        let target = Target::new(input, settings, entry.row as usize);
+        let target = &entry.target;
         let visible = range_sqr
             .is_none_or(|r| crowd::within(r, state.pos, target.kind, target.pos))
-            && is_visible(input, &target, state);
+            && is_visible(input, target, state);
         if visible != state.viewing.contains(i) {
             out.push(Recheck::Pair(slot, i));
         }
@@ -1050,7 +1343,7 @@ impl Pairing<'_, '_> {
             out.push(id, entry.network_id, EntityUpdate::Remove, span);
         }
         if !self.added.is_empty() {
-            let core = self.input.entities.core;
+            let core = self.input.entities.columns();
             let sync = &entry.sync;
             let spawn = EntityUpdate::Spawn {
                 kind: entry.kind,
@@ -1068,6 +1361,7 @@ impl Pairing<'_, '_> {
 }
 
 /// What the visibility checks of one entity read.
+#[derive(Clone, Copy, Debug)]
 struct Target {
     /// Its row in the store at this update.
     row: usize,
@@ -1082,7 +1376,7 @@ struct Target {
 impl Target {
     #[inline]
     fn new(input: &TrackerInput<'_>, settings: &TrackerSettings, row: usize) -> Target {
-        let core = input.entities.core;
+        let core = input.entities.columns();
         Target {
             row,
             kind: core.kind[row],
@@ -1092,56 +1386,6 @@ impl Target {
             flags: core.flags[row],
         }
     }
-}
-
-/// `TrackedEntity.updatePlayer`'s condition: horizontal distance within the range (capped by
-/// the view distance), the entity's chunk inside the viewer's view and already sent.
-#[inline]
-fn is_visible(input: &TrackerInput<'_>, target: &Target, viewer: &ViewerState) -> bool {
-    let delta = viewer.pos - target.pos;
-    let distance = delta.x * delta.x + delta.z * delta.z;
-    let view = &viewer.view;
-    let ring = (target.chunk.x - view.view_center.x)
-        .abs()
-        .max((target.chunk.z - view.view_center.z).abs());
-    target.range > 0.0
-        && broadcasts_to(input, target, viewer)
-        && shown_to(input, target, viewer)
-        && distance <= target.range * target.range
-        && view.sees_chunk(target.chunk)
-        && (ring < view.sent_radius || !(input.chunk_pending)(viewer.entity, target.chunk))
-}
-
-/// `ServerPlayer.broadcastToPlayer`: a spectating viewer sees the players whose camera is
-/// their own, any other viewer only players that are not spectators.
-#[inline]
-fn broadcasts_to(input: &TrackerInput<'_>, target: &Target, viewer: &ViewerState) -> bool {
-    let spectator = target.flags.contains(EntityFlags::SPECTATOR);
-    let elsewhere = target.flags.contains(EntityFlags::CAMERA_ELSEWHERE);
-    if !spectator && !elsewhere {
-        return true;
-    }
-    let spectating = input
-        .entities
-        .core
-        .flags
-        .get(viewer.row as usize)
-        .is_some_and(|f| f.contains(EntityFlags::SPECTATOR));
-    if spectating { !elsewhere } else { !spectator }
-}
-
-/// `Player.canSee` of plugins: the entity's default, unless the viewer was told otherwise.
-/// Costs a flag test while no plugin hides anything.
-#[inline]
-fn shown_to(input: &TrackerInput<'_>, target: &Target, viewer: &ViewerState) -> bool {
-    let by_default = !target.flags.contains(EntityFlags::HIDDEN_BY_DEFAULT);
-    if !viewer.filtered {
-        return by_default;
-    }
-    let Some(&uuid) = input.entities.core.uuid.get(target.row) else {
-        return by_default;
-    };
-    (input.shown)(viewer.entity, uuid).unwrap_or(by_default)
 }
 
 /// Lazily stored viewer lists of one entity for one tick.
@@ -1205,215 +1449,6 @@ fn sends(entry: &Tracked, core: &CoreColumns, row: usize, update_scale: i32) -> 
     entry.sync.tick_count.wrapping_rem(interval) == 0
         || flags.contains(EntityFlags::HAS_IMPULSE)
         || flags.contains(EntityFlags::DATA_DIRTY)
-}
-
-/// `ServerEntity.sendChanges` (passengers' list and maps aside). Movement goes to `movers`
-/// instead of all viewers if given (the near tier of crowd mode).
-fn send_changes(
-    entry: &mut Tracked,
-    movers: Option<&[EntityId]>,
-    core: &CoreColumns,
-    row: usize,
-    is_viewer: bool,
-    update_scale: i32,
-    out: &mut TrackerOutput,
-) {
-    let info = entry.kind.info();
-    let flags = core.flags[row];
-    let sends = sends(entry, core, row, update_scale);
-    let id = entry.id;
-    let network_id = entry.network_id;
-    let seen_by = entry.seen_by.as_slice();
-    let sync = &mut entry.sync;
-    let mut spans = Spans::default();
-    if flags.contains(EntityFlags::POSITION_SYNC) {
-        // `syncPacketPositionCodec(x, y, z)` and `ClientboundEntityPositionSyncPacket.of` to the
-        // tracking players, whether or not the update interval sends this tick.
-        let pos = core.pos[row];
-        let rot = core.rot[row];
-        let span = spans.seen(out, seen_by);
-        let update = EntityUpdate::Sync {
-            pos,
-            velocity: core.velocity[row],
-            y_rot: rot.y_rot,
-            x_rot: rot.x_rot,
-            on_ground: flags.contains(EntityFlags::ON_GROUND),
-        };
-        out.push(id, network_id, update, span);
-        sync.base = pos;
-    }
-    let mut broadcast = |out: &mut TrackerOutput, update: EntityUpdate| {
-        let span = spans.moves(out, seen_by, movers);
-        out.push(id, network_id, update, span);
-    };
-
-    if sends {
-        let rot = core.rot[row];
-        let pos = core.pos[row];
-        let on_ground = flags.contains(EntityFlags::ON_GROUND);
-        let y_rot = pack_degrees(rot.y_rot);
-        let x_rot = pack_degrees(rot.x_rot);
-        let rot_changed = y_rot != sync.y_rot || x_rot != sync.x_rot;
-        let mut send_data = flags.contains(EntityFlags::DATA_DIRTY);
-
-        if flags.contains(EntityFlags::PASSENGER) {
-            if rot_changed {
-                broadcast(
-                    out,
-                    EntityUpdate::Rot {
-                        y_rot,
-                        x_rot,
-                        on_ground,
-                    },
-                );
-                sync.y_rot = y_rot;
-                sync.x_rot = x_rot;
-            }
-            sync.base = pos;
-            sync.was_riding = true;
-        } else if flags.contains(EntityFlags::MINECART_STEPS) {
-            // `handleMinecartPosRot`: the data first; `lastSentMovement` stays as it is.
-            if send_data {
-                let span = spans.with_self(out, seen_by, id, is_viewer);
-                out.push(id, network_id, EntityUpdate::Data, span);
-                send_data = false;
-            }
-            let pending = flags.contains(EntityFlags::PENDING_STEPS);
-            let velocity = core.velocity[row];
-            let send = pending
-                || (pos - sync.base).length_sqr() >= MIN_MOVE_SQR
-                || sync.tick_count.wrapping_rem(FORCE_POS_INTERVAL) == 0
-                || rot_changed
-                || velocity.distance_to_sqr(sync.movement) > 1.0e-7;
-            if send {
-                let span = spans.moves(out, seen_by, movers);
-                let update = EntityUpdate::MinecartMove {
-                    pos,
-                    velocity,
-                    y_rot: rot.y_rot,
-                    x_rot: rot.x_rot,
-                    pending,
-                };
-                out.push(id, network_id, update, span);
-            }
-            if pending {
-                out.push_steps_sent(id);
-            }
-            sync.y_rot = y_rot;
-            sync.x_rot = x_rot;
-            sync.base = pos;
-        } else {
-            sync.teleport_delay = sync.teleport_delay.wrapping_add(1);
-            let pos_changed = (pos - sync.base).length_sqr() >= MIN_MOVE_SQR;
-            let send_pos = pos_changed || sync.tick_count.wrapping_rem(FORCE_POS_INTERVAL) == 0;
-            let mut sent_pos = false;
-            let mut sent_rot = false;
-            let mut packet = None;
-            let encode = |now: f64, base: f64| java_round(now * 4096.0) - java_round(base * 4096.0);
-            let dx = encode(pos.x, sync.base.x);
-            let dy = encode(pos.y, sync.base.y);
-            let dz = encode(pos.z, sync.base.z);
-            let short = |d: i64| i16::try_from(d).ok();
-            let deltas = short(dx).zip(short(dy)).zip(short(dz));
-            match deltas {
-                Some(((dx, dy), dz))
-                    if !flags.contains(EntityFlags::PRECISE_POSITION)
-                        && sync.teleport_delay <= TELEPORT_DELAY
-                        && !sync.was_riding
-                        && sync.was_on_ground == on_ground =>
-                {
-                    if send_pos && rot_changed {
-                        packet = Some(EntityUpdate::PosRot {
-                            dx,
-                            dy,
-                            dz,
-                            y_rot,
-                            x_rot,
-                            on_ground,
-                        });
-                        sent_pos = true;
-                        sent_rot = true;
-                    } else if send_pos {
-                        packet = Some(EntityUpdate::Pos {
-                            dx,
-                            dy,
-                            dz,
-                            on_ground,
-                        });
-                        sent_pos = true;
-                    } else if rot_changed {
-                        packet = Some(EntityUpdate::Rot {
-                            y_rot,
-                            x_rot,
-                            on_ground,
-                        });
-                        sent_rot = true;
-                    }
-                }
-                _ => {
-                    sync.was_on_ground = on_ground;
-                    sync.teleport_delay = 0;
-                    packet = Some(EntityUpdate::Sync {
-                        pos,
-                        velocity: core.velocity[row],
-                        y_rot: rot.y_rot,
-                        x_rot: rot.x_rot,
-                        on_ground,
-                    });
-                    sent_pos = true;
-                    sent_rot = true;
-                }
-            }
-            if flags.contains(EntityFlags::HAS_IMPULSE)
-                || info.track_deltas
-                || flags.contains(EntityFlags::FALL_FLYING)
-            {
-                let velocity = core.velocity[row];
-                let change = velocity.distance_to_sqr(sync.movement);
-                if change > 1.0e-7 || (change > 0.0 && velocity.length_sqr() == 0.0) {
-                    sync.movement = velocity;
-                    broadcast(out, EntityUpdate::TrackedMotion(velocity));
-                }
-            }
-            if let Some(packet) = packet {
-                broadcast(out, packet);
-            }
-            if send_data {
-                let span = spans.with_self(out, seen_by, id, is_viewer);
-                out.push(id, network_id, EntityUpdate::Data, span);
-                send_data = false;
-            }
-            if sent_pos {
-                sync.base = pos;
-            }
-            if sent_rot {
-                sync.y_rot = y_rot;
-                sync.x_rot = x_rot;
-            }
-            sync.was_riding = false;
-        }
-        if send_data {
-            let span = spans.with_self(out, seen_by, id, is_viewer);
-            out.push(id, network_id, EntityUpdate::Data, span);
-        }
-
-        let y_head_rot = pack_degrees(rot.y_head_rot);
-        if y_head_rot != sync.y_head_rot {
-            let span = spans.moves(out, seen_by, movers);
-            out.push(id, network_id, EntityUpdate::HeadRot(y_head_rot), span);
-            sync.y_head_rot = y_head_rot;
-        }
-    }
-    sync.tick_count = sync.tick_count.wrapping_add(1);
-    if flags.contains(EntityFlags::HURT_MARKED) {
-        let span = spans.with_self(out, seen_by, id, is_viewer);
-        out.push(
-            id,
-            network_id,
-            EntityUpdate::Motion(core.velocity[row]),
-            span,
-        );
-    }
 }
 
 #[cfg(test)]

@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use crate::player_list::Uuid;
 use soulshale_base::{BlockPos, ChunkPos, Vec3};
-use soulshale_game::block::portal as portal_blocks;
-use soulshale_game::mob::fam::wildlife::ender_pearl;
+use soulshale_game::block;
+use soulshale_game::mob;
 use soulshale_game::player::PlayerData;
 use soulshale_game::portal::{self, EntryPortal, PearlArrival};
 
@@ -53,6 +53,7 @@ const END_DIMENSION: &str = "minecraft:the_end";
 /// the nether environment (Bukkit's `getTypeKey() == LevelStem.NETHER`).
 fn is_nether(global: &Global, world: WorldId) -> bool {
     global
+        .world
         .dimensions
         .extra_environment(world)
         .map_or(world == NETHER, |e| e == Environment::Nether)
@@ -91,6 +92,7 @@ pub(crate) struct Traveller {
     velocity: Vec3,
     y_rot: f32,
     x_rot: f32,
+    sprinting: bool,
     /// Its box size when it left (`getDimensions(getPose())`).
     width: f32,
     height: f32,
@@ -105,6 +107,12 @@ pub(crate) struct Traveller {
     /// Network ids the player tracked in `from` (`removePlayerImmediately` → `ChunkMap.removeEntity`
     /// runs after `ClientboundRespawnPacket` on cross-dimension travel).
     removed_entities: Vec<i32>,
+    /// Attribute changes not sent yet (`attributesToSync` of the same player); none after a
+    /// respawn, whose player is new.
+    attributes: Vec<soulshale_protocol::packets::play::clientbound::UpdateAttributes>,
+    /// What was sent of its synched data in `from` (none after a respawn, whose player is
+    /// new): values not sent there yet go out after the arrival.
+    sent_data: Option<soulshale_game::player::SentData>,
 }
 
 /// Where a traveller goes in its new world.
@@ -130,8 +138,17 @@ enum Route {
     /// To where its ender pearl landed (`ThrownEnderpearl.onHit` across worlds).
     Pearl(PearlArrival),
     /// `/tp` and `/teleport` into this world (`TeleportCommand.performTeleport`): to an exact
-    /// place, without motion.
-    Command { pos: Vec3, y_rot: f32, x_rot: f32 },
+    /// place, without motion. `keep_rotation`: no rotation was given, the client gets it as
+    /// relative (`Relative.Y_ROT`, `X_ROT` with 0).
+    Command {
+        pos: Vec3,
+        y_rot: f32,
+        x_rot: f32,
+        keep_rotation: bool,
+    },
+    /// As a passenger of a vehicle that went through a portal (`calculatePassengerTransition`):
+    /// its own landing next to the vehicle's.
+    Passenger(landing::Landing),
 }
 
 /// An entity besides players on its way into a world through a portal
@@ -185,8 +202,11 @@ enum GatewayExit {
 }
 
 /// `Relative.union(Relative.DELTA, Relative.ROTATION)`: velocity and rotation are kept.
-const KEEP_MOTION_AND_ROTATION: i32 =
-    relative::DELTA_X | relative::DELTA_Y | relative::DELTA_Z | relative::Y_ROT | relative::X_ROT;
+const KEEP_MOTION_AND_ROTATION: i32 = KEEP_MOTION | relative::Y_ROT | relative::X_ROT;
+
+/// `Relative.DELTA`: the velocity is kept, turned by the rotation change.
+pub(super) const KEEP_MOTION: i32 =
+    relative::DELTA_X | relative::DELTA_Y | relative::DELTA_Z | relative::ROTATE_DELTA;
 
 impl ServerWorld {
     /// `EndGatewayBlock.getPortalDestination`: the player moves to the gateway's exit once the
@@ -209,13 +229,13 @@ impl ServerWorld {
     /// `getPortalPosition` and the teleport for `wait`, or tickets for the chunks that are
     /// missing; whether the wait is over.
     fn use_gateway(&mut self, wait: &mut GatewayWait) -> bool {
-        let Some(gateway) = portal_blocks::gateway(&self.level, wait.entry) else {
+        let Some(gateway) = block::portal_gateway(&self.level, wait.entry) else {
             return true;
         };
         let exit = gateway.exit;
         let needed = match (exit, gateway.exact) {
             (None, _) if self.dimension == END_DIMENSION => {
-                portal_blocks::gateway_exit_chunks(&self.level, wait.entry)
+                block::gateway_exit_chunks(&self.level, wait.entry)
             }
             (None, _) => return true,
             (Some(_), true) => Vec::new(),
@@ -238,10 +258,10 @@ impl ServerWorld {
             return false;
         }
         if exit.is_none() {
-            portal_blocks::create_gateway_exit(&mut self.level, wait.entry);
+            block::create_gateway_exit(&mut self.level, wait.entry);
         }
-        let destination = portal_blocks::gateway(&self.level, wait.entry)
-            .and_then(|gateway| portal_blocks::gateway_destination(&self.level, gateway));
+        let destination = block::portal_gateway(&self.level, wait.entry)
+            .and_then(|gateway| block::gateway_destination(&self.level, gateway));
         if let Some(pos) = destination {
             match self.gateway_event(wait.entity, pos) {
                 GatewayExit::Cancelled => {}
@@ -259,7 +279,7 @@ impl ServerWorld {
     fn gateway_event(&self, id: EntityId, exit: BlockPos) -> GatewayExit {
         let Some(hooks) = self
             .level
-            .hooks_for(soulshale_abi::events::event::ENTITY_PORTAL)
+            .hooks_for(soulshale_game::hooks::EventKind::EntityPortal)
         else {
             return GatewayExit::Exit;
         };
@@ -278,7 +298,7 @@ impl ServerWorld {
             cause: soulshale_abi::events::portal_kind::END_GATEWAY,
             from: soulshale_game::hooks::Place::looking(entity.pos(), rot.y_rot, rot.x_rot),
             to: soulshale_game::hooks::Place::at(to),
-            ..soulshale_game::hooks::Event::new(soulshale_abi::events::event::ENTITY_PORTAL)
+            ..soulshale_game::hooks::Event::new(soulshale_game::hooks::EventKind::EntityPortal)
         };
         hooks.event(soulshale_game::hooks::HookWorld::of(&self.level), &mut ev);
         let new = ev.to.vec();
@@ -300,7 +320,7 @@ impl ServerWorld {
     fn teleport_through_gateway(&mut self, id: EntityId, exit: BlockPos, elsewhere: Option<Vec3>) {
         let hooks = self
             .level
-            .hooks_for(soulshale_abi::events::event::PLAYER_TELEPORT);
+            .hooks_for(soulshale_game::hooks::EventKind::PlayerTeleport);
         let pos = if self.level.entities.player(id).is_some() {
             let mut pos = elsewhere.unwrap_or(Vec3::new(
                 f64::from(exit.x) + 0.5,
@@ -315,7 +335,7 @@ impl ServerWorld {
             {
                 let hooks: &dyn soulshale_game::hooks::GameHooks = &**hooks;
                 let to = soulshale_game::hooks::Place::looking(pos, rot.y_rot, rot.x_rot);
-                let Some(place) = soulshale_game::player::movement::teleport_event(
+                let Some(place) = soulshale_game::player::teleport_event(
                     Some(hooks),
                     soulshale_game::hooks::HookWorld::of(&self.level),
                     id,
@@ -329,7 +349,7 @@ impl ServerWorld {
                     turn = (place.yaw - rot.y_rot, place.pitch - rot.x_rot);
                 }
             }
-            let Some(pos) = soulshale_game::player::movement::teleport_within_world(
+            let Some(pos) = soulshale_game::player::teleport_within_world(
                 &mut self.level.entities,
                 id,
                 pos,
@@ -367,6 +387,7 @@ impl ServerWorld {
         arrival: PearlArrival,
         handed: Option<&HandOver>,
     ) {
+        let frame = Arc::clone(&self.frame);
         let Some(id) = self.level.entities.player_by_uuid(uuid) else {
             return;
         };
@@ -383,7 +404,7 @@ impl ServerWorld {
         let mut arrival = arrival;
         if let Some(hooks) = self
             .level
-            .hooks_for(soulshale_abi::events::event::PLAYER_TELEPORT)
+            .hooks_for(soulshale_game::hooks::EventKind::PlayerTeleport)
             && let Some(rot) = self.level.entities.store.get(id).map(|e| e.rot())
         {
             let to = soulshale_game::hooks::Place {
@@ -391,7 +412,7 @@ impl ServerWorld {
                 ..soulshale_game::hooks::Place::looking(arrival.pos, rot.y_rot, rot.x_rot)
             };
             let hooks: &dyn soulshale_game::hooks::GameHooks = &*hooks;
-            let Some(place) = soulshale_game::player::movement::teleport_event(
+            let Some(place) = soulshale_game::player::teleport_event(
                 Some(hooks),
                 soulshale_game::hooks::HookWorld::of(&self.level),
                 id,
@@ -411,7 +432,10 @@ impl ServerWorld {
             self.arrive(global, traveller);
             return;
         }
-        global.players.set_world(Uuid(traveller.uuid), target);
+        global
+            .roster
+            .players
+            .set_world(Uuid(traveller.uuid), target);
         let traveller = match handed {
             Some(h) => h.give(traveller),
             None => Some(traveller),
@@ -420,7 +444,7 @@ impl ServerWorld {
             return;
         };
         let global_arc = Arc::clone(global);
-        global.run_in_world(target, move |world: &mut ServerWorld| {
+        frame.run_in_world(target, move |world: &mut ServerWorld| {
             world.arrive(&global_arc, traveller);
         });
     }
@@ -431,13 +455,14 @@ impl ServerWorld {
     fn pearl_landed(
         &mut self,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         id: EntityId,
         arrival: PearlArrival,
         from: (Vec3, f32),
     ) {
-        let state = &global.level;
+        let state = &global.world.level;
         let rules = state.rules().clone();
-        let hooks = crate::plugins::Hooks::of(global, &self.dimension);
+        let hooks = crate::plugins::hooks(global, &self.dimension);
         let mut random = self.level.lend_random();
         let chunks = &self.level.chunks;
         let blocks = crate::survival::WorldBlocks(chunks);
@@ -446,9 +471,12 @@ impl ServerWorld {
             move |pos| crate::survival::raining_at(chunks, climate.as_deref(), &weather, pos);
         let mut no_gateway = |_| false;
         let dimension = self.dimension.clone();
-        let names = |name: &str, uuid| crate::scoreboard::display_name(global, name, uuid);
-        let teams = |holder: &str| crate::scoreboard::entity_team(global, holder);
+        let names = |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
+        let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
+        let game = global.world.game();
         let mut env = self.survival.env(
+            Some(&*game),
+            &self.level.seeds,
             &mut random,
             state,
             &rules,
@@ -474,14 +502,18 @@ impl ServerWorld {
         {
             p.survival.portal.cooldown = portal::PLAYER_PORTAL_COOLDOWN;
         }
-        ender_pearl::land(entities, &mut env, id);
+        mob::ender_pearl_land(entities, &mut env, id);
         self.level.restore_random(random);
-        self.survival.deliver(&mut self.level, global);
+        self.survival.deliver(&mut self.level, global, frame);
     }
 }
 
 /// A player handed from one world to the world that asked for it while that world waits
 /// (sequential dimensions): [`TickContext::in_world`] ran the request at once.
+#[allow(
+    clippy::option_option,
+    reason = "None: the asking world stopped waiting; Some(None): no traveller yet"
+)]
 struct HandOver {
     /// `None` once the asking world stopped waiting.
     slot: std::sync::Mutex<Option<Option<Traveller>>>,
@@ -494,6 +526,10 @@ impl HandOver {
         }
     }
 
+    #[allow(
+        clippy::option_option,
+        reason = "the guarded hand-over slot, see HandOver"
+    )]
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Option<Traveller>>> {
         self.slot
             .lock()
@@ -518,6 +554,17 @@ impl HandOver {
     }
 }
 
+impl ServerWorld {
+    /// The areas the waiting travellers need full before they are placed (centre, radius):
+    /// they go before the other chunk work like a join's ([`ServerWorld::update_urgent_spawns`]).
+    pub(super) fn arrival_areas(&self) -> impl Iterator<Item = (ChunkPos, u8)> + '_ {
+        self.arrivals.iter().filter_map(|wait| {
+            wait.area
+                .map(|(center, radius, _)| (center, u8::try_from(radius).unwrap_or(u8::MAX)))
+        })
+    }
+}
+
 impl Traveller {
     fn route_is_back(&self) -> bool {
         matches!(self.route, Route::Back)
@@ -535,7 +582,7 @@ fn arrival_area(route: &Route) -> Option<(ChunkPos, i32)> {
             portal::END_SPAWN_POINT.chunk(),
             portal::PORTAL_TICKET_RADIUS,
         )),
-        Route::Command { pos, .. } => Some((
+        Route::Command { pos, .. } | Route::Passenger(landing::Landing { pos, .. }) => Some((
             ChunkPos::new(
                 soulshale_base::math::floor(pos.x) >> 4,
                 soulshale_base::math::floor(pos.z) >> 4,

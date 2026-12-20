@@ -9,7 +9,7 @@ use super::super::{SpawnContext, SpawnReason};
 use super::state;
 use super::villager::{release_all_pois, vs};
 use crate::mob::{Kind, Tick, WorldAction};
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
 
 /// `Zombie.killedEntity` → `convertVillagerToZombieVillager`: a villager killed by a zombie
 /// on Normal (half of the time) or Hard. Returns whether it converted.
@@ -70,7 +70,7 @@ pub fn zombify(t: &mut Tick<'_, '_>) -> Option<EntityId> {
         Kind::ZombieVillager,
         true,
         true,
-        soulshale_abi::events::transform_reason::INFECTION,
+        crate::hooks::codes::transform_reason::INFECTION,
         |z| {
             crate::mob::fam::undead::zombies::set_villager_data(
                 z,
@@ -83,7 +83,12 @@ pub fn zombify(t: &mut Tick<'_, '_>) -> Option<EntityId> {
             ctx.env = env;
             ctx.pos = pos;
             ctx.level = Some(level);
-            crate::mob::fam::undead::zombies::finalize_converted(z, &mut ctx, &mut random);
+            crate::mob::fam::undead::zombies::finalize_converted(
+                t.level.game_data(),
+                z,
+                &mut ctx,
+                &mut random,
+            );
             crate::mob::fam::undead::zombies::set_villager_data(
                 z,
                 v.villager_type,
@@ -113,7 +118,7 @@ pub(super) fn struck_by_lightning(t: &mut Tick<'_, '_>) -> bool {
         Kind::Witch,
         false,
         false,
-        soulshale_abi::events::transform_reason::LIGHTNING,
+        crate::hooks::codes::transform_reason::LIGHTNING,
         |w| {
             crate::mob::spawn::finalize(
                 level,

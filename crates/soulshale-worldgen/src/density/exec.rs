@@ -5,6 +5,7 @@
 //! block (`sampleValue`). Both follow the Vanilla samplers line by line, including the places
 //! where the two paths compute differently (interpolation, short-circuits, cache cells).
 
+use soulshale_base::jcast;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -17,12 +18,17 @@ use super::program::{ContextField, GradientTiling, Op, OpIndex, Program};
 use super::spline::SplineProgram;
 
 use crate::mth::{
-    clamp_f, cube_f, floor_f, length3_f, lerp_f, lerp3_f, max_f, min_f, signum_f, sqrt_f, square_f,
+    clamp_f, cube_f, floor_f, length3_f, lerp_f, max_f, min_f, signum_f, sqrt_f, square_f,
+    upscale_alpha, upscale_linear,
 };
 use crate::noise::Noise;
 use crate::volume::DensityVolume;
+use wide::f32x4;
 
+mod cells;
+mod upscale;
 mod volume;
+use cells::InterpolationCell;
 #[allow(
     unused_imports,
     reason = "re-exports the split-off items to the sibling modules"
@@ -102,10 +108,16 @@ pub struct SamplerContext {
     pool: Vec<Vec<f32>>,
     /// Buffers in use by spline and interval-select instructions, as a stack.
     slots: Vec<Scratch>,
+    /// Free point masks of the branches ([`Self::acquire_mask`]).
+    masks: Vec<Vec<bool>>,
+    /// The branch masks being sampled, innermost last ([`Self::enter_mask`]).
+    mask_scopes: Vec<cells::MaskScope>,
     /// Per-point spline coordinate values, as a stack.
     scratch: Vec<f32>,
     /// The bound `beardifier` field, if any.
     beardifier: Option<Arc<dyn ContextSampler>>,
+    /// The bound blender (`Blender.CONTEXT_KEY` with its alpha and offset samplers), if any.
+    blender: Option<Arc<dyn BlendSampler>>,
     /// The interpolation corners kept between chunks, if any ([`Self::share_corners`]).
     corners: Option<Arc<CornerCache>>,
 }
@@ -226,7 +238,7 @@ impl CornerCache {
 /// on both sides).
 #[inline]
 fn on_border(x: i32, z: i32) -> bool {
-    x & 15 == 0 || z & 15 == 0
+    x.trailing_zeros() >= 4 || z.trailing_zeros() >= 4
 }
 
 impl SamplerContext {
@@ -250,6 +262,7 @@ impl SamplerContext {
         for cell in &mut self.cells {
             cell.reset();
         }
+        self.mask_scopes.clear();
     }
 
     /// `acquireBuffer(volume)`: a scratch buffer of `len` values (contents unspecified).
@@ -278,6 +291,17 @@ impl SamplerContext {
         }
     }
 
+    /// An empty point mask from the pool, to fill and give back with [`Self::release_mask`].
+    fn acquire_mask(&mut self) -> Vec<bool> {
+        self.masks.pop().unwrap_or_default()
+    }
+
+    /// Returns a mask of [`Self::acquire_mask`] to the pool.
+    fn release_mask(&mut self, mut mask: Vec<bool>) {
+        mask.clear();
+        self.masks.push(mask);
+    }
+
     fn cell(&mut self, id: u32) -> &mut CacheCell {
         let id = id as usize;
         if id >= self.cells.len() {
@@ -298,15 +322,30 @@ impl SamplerContext {
         self.beardifier = beardifier;
     }
 
+    /// Whether a blender is bound.
+    pub fn has_blender(&self) -> bool {
+        self.blender.is_some()
+    }
+
+    /// Binds the blender of the chunk being generated (`Blender.CONTEXT_KEY`, `ALPHA_KEY` and
+    /// `OFFSET_KEY`); `None` is Vanilla's empty blender: `blend_alpha` and `blend_offset` yield
+    /// their fallbacks and `blend_density` is the identity.
+    pub fn set_blender(&mut self, blender: Option<Arc<dyn BlendSampler>>) {
+        self.blender = blender;
+    }
+
+    /// The bound blender.
+    pub(super) fn blender(&self) -> Option<&dyn BlendSampler> {
+        self.blender.as_deref()
+    }
+
     /// `sampleValue` of a context-bound field (`ContextBoundSampler`).
-    ///
-    /// Only `beardifier` can be bound; `blend_alpha` and `blend_offset` (old-chunk blending)
-    /// yield their fallbacks and `blend_density` is the identity, as in Vanilla with an empty
-    /// `Blender`.
     #[inline]
     fn context_value(&self, field: ContextField, fallback: f32, x: i32, y: i32, z: i32) -> f32 {
-        match (field, &self.beardifier) {
-            (ContextField::Beardifier, Some(beardifier)) => beardifier.sample_value(x, y, z),
+        match (field, &self.beardifier, &self.blender) {
+            (ContextField::Beardifier, Some(beardifier), _) => beardifier.sample_value(x, y, z),
+            (ContextField::BlendAlpha, _, Some(blender)) => blender.alpha(x, z),
+            (ContextField::BlendOffset, _, Some(blender)) => blender.offset(x, z),
             _ => fallback,
         }
     }
@@ -319,11 +358,36 @@ impl SamplerContext {
         out: &mut [f32],
         v: &DensityVolume,
     ) {
-        match (field, &self.beardifier) {
-            (ContextField::Beardifier, Some(beardifier)) => beardifier.sample_volume(out, v),
+        match (field, &self.beardifier, &self.blender) {
+            (ContextField::Beardifier, Some(beardifier), _) => beardifier.sample_volume(out, v),
+            // `sampleVolumeNaive`: the value at each point.
+            (ContextField::BlendAlpha | ContextField::BlendOffset, _, Some(blender)) => {
+                for z in 0..v.size_z {
+                    for x in 0..v.size_x {
+                        let (bx, bz) = (v.block_x(x), v.block_z(z));
+                        let value = match field {
+                            ContextField::BlendAlpha => blender.alpha(bx, bz),
+                            _ => blender.offset(bx, bz),
+                        };
+                        for y in 0..v.size_y {
+                            out[v.index(x, y, z)] = value;
+                        }
+                    }
+                }
+            }
             _ => out.fill(fallback),
         }
     }
+}
+
+/// The blender a context binds (Vanilla's `Blender` with its `OutputBuffer` samplers).
+pub trait BlendSampler: Send + Sync + std::fmt::Debug {
+    /// `blend_alpha` at a block (`OutputBuffer.getAlpha`).
+    fn alpha(&self, x: i32, z: i32) -> f32;
+    /// `blend_offset` at a block (`OutputBuffer.getOffset`).
+    fn offset(&self, x: i32, z: i32) -> f32;
+    /// `blendDensity(blockX, blockY, blockZ, noiseValue)`.
+    fn blend_density(&self, x: i32, y: i32, z: i32, noise: f32) -> f32;
 }
 
 /// A sampler a context binds for a context-bound field (Vanilla's `DensitySampler` stored in
@@ -364,19 +428,19 @@ pub(super) fn gradient(
             } else {
                 coordinate.min(max)
             };
-            from_value + clamped.wrapping_sub(from) as f32 * factor
+            from_value + jcast::i2f(clamped.wrapping_sub(from)) * factor
         }
         GradientTiling::Repeat { range } => {
-            from_value + floor_mod(coordinate.wrapping_sub(from), range) as f32 * factor
+            from_value + jcast::i2f(floor_mod(coordinate.wrapping_sub(from), range)) * factor
         }
         GradientTiling::MirroredRepeat { range } => {
             let relative = coordinate.wrapping_sub(from);
             let tile = floor_div(relative, range);
             let local = relative.wrapping_sub(tile.wrapping_mul(range));
             if tile & 1 == 0 {
-                from_value + local as f32 * factor
+                from_value + jcast::i2f(local) * factor
             } else {
-                from_value + range.wrapping_sub(local) as f32 * factor
+                from_value + jcast::i2f(range.wrapping_sub(local)) * factor
             }
         }
     }
@@ -394,12 +458,13 @@ fn end_island_height(noise: &Noise, section_x: i32, section_z: i32) -> f32 {
             let total_x = i64::from(chunk_x.wrapping_add(xo));
             let total_z = i64::from(chunk_z.wrapping_add(zo));
             if total_x * total_x + total_z * total_z > 4096
-                && noise.get2(total_x as f64, total_z as f64) < -0.9
+                && noise.get2(jcast::l2d(total_x), jcast::l2d(total_z)) < -0.9
             {
                 let island_size =
-                    ((total_x as f32).abs() * 3439.0 + (total_z as f32).abs() * 147.0) % 13.0 + 9.0;
-                let xd = sub_x.wrapping_sub(xo * 2) as f32;
-                let zd = sub_z.wrapping_sub(zo * 2) as f32;
+                    (jcast::l2f(total_x).abs() * 3439.0 + jcast::l2f(total_z).abs() * 147.0) % 13.0
+                        + 9.0;
+                let xd = jcast::i2f(sub_x.wrapping_sub(xo * 2));
+                let zd = jcast::i2f(sub_z.wrapping_sub(zo * 2));
                 let new_doffs = 100.0 - sqrt_f(xd * xd + zd * zd) * island_size;
                 doffs = max_f(doffs, clamp_f(new_doffs, -100.0, 80.0));
             }
@@ -416,7 +481,7 @@ fn end_islands(noise: &Noise, x: i32, z: i32) -> f32 {
 /// `RangeChoiceFunction`'s range test.
 #[inline]
 fn in_range(input: f32, min_inclusive: f32, max_exclusive: f32) -> bool {
-    (input >= min_inclusive) & (input < max_exclusive)
+    (input >= min_inclusive) && (input < max_exclusive)
 }
 
 /// Keeps `out[i]` where `input[i]` is in range ([`in_range`]), else takes `other[i]`.
@@ -430,51 +495,21 @@ fn select_in_range(
 ) {
     let len = out.len();
     let (input, other) = (&input[..len], &other[..len]);
-    let mut i = 0;
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::{
-            _mm_and_ps, _mm_andnot_ps, _mm_cmpge_ps, _mm_cmplt_ps, _mm_loadu_ps, _mm_or_ps,
-            _mm_set1_ps, _mm_storeu_ps,
-        };
-        // SAFETY: SSE is part of every x86-64 target; every access covers `i..i + 4` with
-        // `i + 4 <= len`, the length of all three slices.
-        unsafe {
-            let (min, max) = (_mm_set1_ps(min_inclusive), _mm_set1_ps(max_exclusive));
-            while i + 4 <= len {
-                let x = _mm_loadu_ps(input.as_ptr().add(i));
-                // All ones where `x >= min && x < max` (false for NaN, as the scalar test).
-                let keep = _mm_and_ps(_mm_cmpge_ps(x, min), _mm_cmplt_ps(x, max));
-                let kept = _mm_and_ps(keep, _mm_loadu_ps(out.as_ptr().add(i)));
-                let taken = _mm_andnot_ps(keep, _mm_loadu_ps(other.as_ptr().add(i)));
-                _mm_storeu_ps(out.as_mut_ptr().add(i), _mm_or_ps(kept, taken));
-                i += 4;
-            }
-        }
+    let (out4, out_rest) = out.as_chunks_mut::<4>();
+    let (input4, input_rest) = input.as_chunks::<4>();
+    let (other4, other_rest) = other.as_chunks::<4>();
+    let (min, max) = (f32x4::splat(min_inclusive), f32x4::splat(max_exclusive));
+    for ((out, &input), &other) in out4.iter_mut().zip(input4).zip(other4) {
+        let x = f32x4::new(input);
+        // All ones where `x >= min && x < max` (false for NaN, as the scalar test).
+        let keep = x.simd_ge(min) & x.simd_lt(max);
+        *out = keep
+            .bitselect(f32x4::new(*out), f32x4::new(other))
+            .to_array();
     }
-    #[cfg(target_arch = "aarch64")]
-    {
-        use std::arch::aarch64::{
-            vandq_u32, vbslq_f32, vcgeq_f32, vcltq_f32, vdupq_n_f32, vld1q_f32, vst1q_f32,
-        };
-        // SAFETY: NEON is part of every aarch64 target; every access covers `i..i + 4` with
-        // `i + 4 <= len`, the length of all three slices.
-        unsafe {
-            let (min, max) = (vdupq_n_f32(min_inclusive), vdupq_n_f32(max_exclusive));
-            while i + 4 <= len {
-                let x = vld1q_f32(input.as_ptr().add(i));
-                // All ones where `x >= min && x < max` (false for NaN, as the scalar test).
-                let keep = vandq_u32(vcgeq_f32(x, min), vcltq_f32(x, max));
-                let kept = vld1q_f32(out.as_ptr().add(i));
-                let taken = vld1q_f32(other.as_ptr().add(i));
-                vst1q_f32(out.as_mut_ptr().add(i), vbslq_f32(keep, kept, taken));
-                i += 4;
-            }
-        }
-    }
-    for i in i..len {
-        if !in_range(input[i], min_inclusive, max_exclusive) {
-            out[i] = other[i];
+    for ((out, &input), &other) in out_rest.iter_mut().zip(input_rest).zip(other_rest) {
+        if !in_range(input, min_inclusive, max_exclusive) {
+            *out = other;
         }
     }
 }
@@ -497,26 +532,62 @@ fn needed(mask: Mask<'_>, index: usize) -> bool {
     mask.is_none_or(|mask| mask[index])
 }
 
-/// The needed points of `mask` where `values` satisfies `test`, with their number and the
-/// number of needed points. Written without branches, so the loops vectorise.
-fn refine(mask: Mask<'_>, values: &[f32], test: impl Fn(f32) -> bool) -> (Vec<bool>, usize, usize) {
-    let mut chosen = vec![false; values.len()];
-    let needed = match mask {
+/// Which needed points a branch is read at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    /// There are no needed points.
+    Empty,
+    /// None of the needed points.
+    None,
+    /// All needed points (at least one).
+    All,
+    /// Some needed points, not all.
+    Some,
+}
+
+/// The needed points of `mask` where `values` satisfies `test` (into `chosen`), and how many
+/// of the needed points that is. Written without branches, so the loops vectorise.
+fn refine(
+    chosen: &mut Vec<bool>,
+    mask: Mask<'_>,
+    values: &[f32],
+    test: impl Fn(f32) -> bool,
+) -> Choice {
+    chosen.clear();
+    let needed = if let Some(mask) = mask {
+        chosen.extend(mask.iter().zip(values).map(|(&m, &x)| m & test(x)));
+        mask.iter().map(|&m| usize::from(m)).sum()
+    } else {
+        chosen.extend(values.iter().map(|&x| test(x)));
+        values.len()
+    };
+    let count: usize = chosen.iter().map(|&c| usize::from(c)).sum();
+    match (count > 0, count < needed) {
+        (false, false) => Choice::Empty,
+        (false, true) => Choice::None,
+        (true, false) => Choice::All,
+        (true, true) => Choice::Some,
+    }
+}
+
+/// Turns `chosen` (of [`refine`]) into the needed points of `mask` it does not hold.
+#[allow(
+    clippy::needless_bitwise_bool,
+    reason = "without branches, so it vectorises"
+)]
+fn complement(chosen: &mut [bool], mask: Mask<'_>) {
+    match mask {
         Some(mask) => {
-            for ((chosen, &m), &x) in chosen.iter_mut().zip(mask).zip(values) {
-                *chosen = m & test(x);
+            for (c, &m) in chosen.iter_mut().zip(mask) {
+                *c = m & !*c;
             }
-            mask.iter().map(|&m| usize::from(m)).sum()
         }
         None => {
-            for (chosen, &x) in chosen.iter_mut().zip(values) {
-                *chosen = test(x);
+            for c in chosen {
+                *c = !*c;
             }
-            values.len()
         }
-    };
-    let count = chosen.iter().map(|&c| usize::from(c)).sum();
-    (chosen, count, needed)
+    }
 }
 
 /// Whether enough of `values` satisfy `skipped` (an eighth) that sampling the other operand
@@ -602,6 +673,10 @@ impl Program {
         }
         self.ops.iter().fold(1, |period, op| match *op {
             Op::Interpolated { cell_size_y, .. } if cell_size_y > 0 => {
+                period / gcd(period, cell_size_y) * cell_size_y
+            }
+            Op::Upscale { table, .. } => {
+                let cell_size_y = self.upscales[table as usize].axes[1].cell_size;
                 period / gcd(period, cell_size_y) * cell_size_y
             }
             _ => period,
@@ -703,9 +778,9 @@ impl Program {
                 metric,
             } => distance(
                 metric,
-                px.wrapping_sub(x) as f32,
-                py.wrapping_sub(y) as f32,
-                pz.wrapping_sub(z) as f32,
+                jcast::i2f(px.wrapping_sub(x)),
+                jcast::i2f(py.wrapping_sub(y)),
+                jcast::i2f(pz.wrapping_sub(z)),
             ),
             Op::Gradient {
                 axis,
@@ -766,6 +841,14 @@ impl Program {
                     max_f(left, self.value(ctx, right, x, y, z))
                 }
             }
+            _ => self.value_arith(ctx, op, x, y, z),
+        }
+    }
+
+    /// [`Self::value`] of the unary, rounding, power, lerp and clamp instructions.
+    #[inline(always)]
+    fn value_arith(&self, ctx: &mut SamplerContext, op: OpIndex, x: i32, y: i32, z: i32) -> f32 {
+        match self.ops[op as usize] {
             Op::ConstAdd { input, value } => self.value(ctx, input, x, y, z) + value,
             Op::ConstSub { value, input } => value - self.value(ctx, input, x, y, z),
             Op::ConstMul { input, value } => self.value(ctx, input, x, y, z) * value,
@@ -783,9 +866,9 @@ impl Program {
             Op::Reciprocal { input } => 1.0 / self.value(ctx, input, x, y, z),
             Op::Negate { input } => -self.value(ctx, input, x, y, z),
             Op::Squeeze { input } => squeeze(self.value(ctx, input, x, y, z)),
-            Op::Log { input } => {
-                soulshale_base::jmath::log(f64::from(self.value(ctx, input, x, y, z))) as f32
-            }
+            Op::Log { input } => jcast::d2f(soulshale_base::jmath::log(f64::from(
+                self.value(ctx, input, x, y, z),
+            ))),
             Op::Sign { input } => signum_f(self.value(ctx, input, x, y, z)),
             Op::RoundToInteger { mode, input } => {
                 mode.round_to_integer(self.value(ctx, input, x, y, z))
@@ -802,14 +885,16 @@ impl Program {
             Op::Pow { base, exponent } => {
                 let base = self.value(ctx, base, x, y, z);
                 let exponent = self.value(ctx, exponent, x, y, z);
-                java_pow(f64::from(base), f64::from(exponent)) as f32
+                jcast::d2f(java_pow(f64::from(base), f64::from(exponent)))
             }
-            Op::PowConstBase { base, exponent } => {
-                java_pow(base, f64::from(self.value(ctx, exponent, x, y, z))) as f32
-            }
-            Op::PowConstExponent { base, exponent } => {
-                java_pow(f64::from(self.value(ctx, base, x, y, z)), exponent) as f32
-            }
+            Op::PowConstBase { base, exponent } => jcast::d2f(java_pow(
+                base,
+                f64::from(self.value(ctx, exponent, x, y, z)),
+            )),
+            Op::PowConstExponent { base, exponent } => jcast::d2f(java_pow(
+                f64::from(self.value(ctx, base, x, y, z)),
+                exponent,
+            )),
             Op::Lerp {
                 alpha,
                 first,
@@ -855,6 +940,14 @@ impl Program {
                 }
             }
             Op::Clamp { input, min, max } => clamp_f(self.value(ctx, input, x, y, z), min, max),
+            _ => self.value_select(ctx, op, x, y, z),
+        }
+    }
+
+    /// [`Self::value`] of the choices, caches, interpolation, slices, surface search and splines.
+    #[inline(always)]
+    fn value_select(&self, ctx: &mut SamplerContext, op: OpIndex, x: i32, y: i32, z: i32) -> f32 {
+        match self.ops[op as usize] {
             Op::RangeChoice {
                 input,
                 min_inclusive,
@@ -905,14 +998,23 @@ impl Program {
                 self.value(ctx, selected, x, y, z)
             }
             Op::Cached { cell, input } => self.value_cached(ctx, cell, input, x, y, z),
-            // No blender is bound (see `SamplerContext::context_field`): the identity.
-            Op::BlendDensity { input } => self.value(ctx, input, x, y, z),
+            Op::BlendDensity { input } => {
+                let value = self.value(ctx, input, x, y, z);
+                ctx.blender()
+                    .map_or(value, |b| b.blend_density(x, y, z, value))
+            }
             Op::Interpolated {
                 input,
                 cell_size_xz,
                 cell_size_y,
                 ..
             } => self.interpolated_value(ctx, input, cell_size_xz, cell_size_y, x, y, z),
+            Op::Upscale { table, .. } => {
+                self.upscale_value(ctx, &self.upscales[table as usize], x, y, z)
+            }
+            Op::DomainWarp { table, .. } => {
+                self.domain_warp_value(ctx, &self.domain_warps[table as usize], x, y, z)
+            }
             Op::SliceX { input, x: sx } => self.value(ctx, input, sx, y, z),
             Op::SliceY { input, y: sy } => self.value(ctx, input, x, sy, z),
             Op::SliceZ { input, z: sz } => self.value(ctx, input, x, y, sz),
@@ -933,6 +1035,22 @@ impl Program {
             Op::Spline { spline } => {
                 self.spline_value(ctx, &self.splines[spline as usize], x, y, z)
             }
+            // Every other instruction is handled by `Self::value` and `Self::value_arith`.
+            Op::Constant { .. } | Op::ContextBound { .. } | Op::Noise { .. } => unreachable!(),
+            Op::ShiftedNoiseXz { .. } | Op::ShiftedNoiseXyz { .. } => unreachable!(),
+            Op::ShiftB { .. } | Op::EndIslands { .. } => unreachable!(),
+            Op::DistanceToPoint { .. } | Op::Gradient { .. } | Op::Add { .. } => unreachable!(),
+            Op::Sub { .. } | Op::Mul { .. } | Op::Div { .. } | Op::Min { .. } => unreachable!(),
+            Op::Max { .. } | Op::ConstAdd { .. } | Op::ConstSub { .. } => unreachable!(),
+            Op::ConstMul { .. } | Op::ConstDiv { .. } | Op::ConstMin { .. } => unreachable!(),
+            Op::ConstMax { .. } | Op::Abs { .. } | Op::Square { .. } => unreachable!(),
+            Op::Cube { .. } | Op::Sqrt { .. } | Op::LeakyRelu { .. } => unreachable!(),
+            Op::Reciprocal { .. } | Op::Negate { .. } | Op::Squeeze { .. } => unreachable!(),
+            Op::Log { .. } | Op::Sign { .. } | Op::RoundToInteger { .. } => unreachable!(),
+            Op::Round { .. } | Op::Pow { .. } | Op::PowConstBase { .. } => unreachable!(),
+            Op::PowConstExponent { .. } | Op::Lerp { .. } => unreachable!(),
+            Op::LerpConstFirst { .. } | Op::LerpConstSecond { .. } => unreachable!(),
+            Op::Clamp { .. } => unreachable!(),
         }
     }
 
@@ -966,8 +1084,8 @@ impl Program {
         value
     }
 
-    /// `InterpolatedFunction.Sampler.sampleValue`: trilinear interpolation of the cell corners,
-    /// sampled as a 2×2×2 volume.
+    /// `UpscaleFunction.Sampler.sampleValue` for `interpolate_linear` on every axis: the cell
+    /// corners sampled as a 2×2×2 volume and combined.
     #[allow(clippy::too_many_arguments, reason = "hot path: plain inputs")]
     fn interpolated_value(
         &self,
@@ -999,19 +1117,12 @@ impl Program {
         let mut buffer = ctx.acquire(volume.len());
         self.volume(ctx, input, &mut buffer, &volume);
         let at = |x, y, z| buffer[volume.index(x, y, z)];
-        let value = lerp3_f(
-            x_in_cell as f32 / cell_xz as f32,
-            y_in_cell as f32 / cell_y as f32,
-            z_in_cell as f32 / cell_xz as f32,
-            at(0, 0, 0),
-            at(1, 0, 0),
-            at(0, 1, 0),
-            at(1, 1, 0),
-            at(0, 0, 1),
-            at(1, 0, 1),
-            at(0, 1, 1),
-            at(1, 1, 1),
-        );
+        // `PolymorphicUpscaler.upscaleValue`: X, then Z, then Y, each `c1 * a + c2 * b`.
+        let alpha_x = upscale_alpha(x_in_cell, cell_xz);
+        let alpha_z = upscale_alpha(z_in_cell, cell_xz);
+        let x_of = |y, z| upscale_linear(alpha_x, at(0, y, z), at(1, y, z));
+        let z_of = |y| upscale_linear(alpha_z, x_of(y, 0), x_of(y, 1));
+        let value = upscale_linear(upscale_alpha(y_in_cell, cell_y), z_of(0), z_of(1));
         ctx.release(buffer);
         value
     }
@@ -1028,18 +1139,18 @@ impl Program {
         z: i32,
         upper_bound: f32,
     ) -> f32 {
-        let top_y = floor_f(upper_bound / cell_height as f32).wrapping_mul(cell_height);
+        let top_y = floor_f(upper_bound / jcast::i2f(cell_height)).wrapping_mul(cell_height);
         if top_y <= lower_bound {
-            return lower_bound as f32;
+            return jcast::i2f(lower_bound);
         }
         let mut probe_y = top_y;
         while probe_y >= lower_bound {
             if self.value(ctx, density, x, probe_y, z) > 0.0 {
-                return probe_y as f32;
+                return jcast::i2f(probe_y);
             }
             probe_y = probe_y.wrapping_sub(cell_height);
         }
-        lower_bound as f32
+        jcast::i2f(lower_bound)
     }
 
     /// `SplineFunction.Sampler.sampleValue` with a `PointSplineInput`: each coordinate is

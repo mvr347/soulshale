@@ -48,14 +48,11 @@ pub(crate) fn resource_pack(p: &ServerProperties) -> Option<ResourcePackInfo> {
         let id = Uuid::from_name_bytes(url.as_bytes());
         log::warn!("resource-pack-id missing, using default of {id}");
         id
+    } else if let Some(id) = Uuid::parse(&p.resource_pack_id) {
+        id
     } else {
-        match Uuid::parse(&p.resource_pack_id) {
-            Some(id) => id,
-            None => {
-                log::warn!("Failed to parse '{}' into UUID", p.resource_pack_id);
-                return None;
-            }
-        }
+        log::warn!("Failed to parse '{}' into UUID", p.resource_pack_id);
+        return None;
     };
     Some(ResourcePackInfo {
         id,
@@ -103,7 +100,7 @@ pub(crate) fn server_links(p: &ServerProperties) -> Vec<ServerLink> {
 /// `DedicatedServer.readCodeOfConducts`: `codeofconduct/<language>.txt`; the folder must exist.
 pub(crate) fn codes_of_conduct(dir: &Path) -> Result<BTreeMap<String, String>, String> {
     let folder = dir.join("codeofconduct");
-    let entries = std::fs::read_dir(&folder).map_err(|_| {
+    let entries = soulshale_platform::fs::read_dir(&folder).map_err(|_| {
         format!(
             "Code of Conduct folder does not exist: {}",
             folder.display()
@@ -119,7 +116,7 @@ pub(crate) fn codes_of_conduct(dir: &Path) -> Result<BTreeMap<String, String>, S
         else {
             continue;
         };
-        let text = std::fs::read_to_string(&path)
+        let text = soulshale_platform::fs::read_to_string(&path)
             .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
         codes.insert(language.to_lowercase(), text);
     }
@@ -151,7 +148,7 @@ pub(crate) fn server_icon_png(dir: &Path, level_name: &str) -> Option<Vec<u8>> {
     ]
     .into_iter()
     .find(|p| p.is_file())?;
-    let bytes = match std::fs::read(&path) {
+    let bytes = match soulshale_platform::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) => {
             log::error!("Couldn't load server icon: {e}");
@@ -241,14 +238,11 @@ fn admin_bind(bind: &str, server_ip: &str, port: i32, what: &str) -> Option<Sock
     let ip = if bind.is_empty() { server_ip } else { bind };
     let ip: IpAddr = if ip.is_empty() {
         IpAddr::from([0, 0, 0, 0])
+    } else if let Ok(ip) = ip.parse() {
+        ip
     } else {
-        match ip.parse() {
-            Ok(ip) => ip,
-            Err(_) => {
-                log::warn!("Invalid address {ip:?} for {what}; it stays off");
-                return None;
-            }
-        }
+        log::warn!("Invalid address {ip:?} for {what}; it stays off");
+        return None;
     };
     match u16::try_from(port) {
         Ok(port) if port > 0 => Some(SocketAddr::new(ip, port)),
@@ -340,7 +334,8 @@ pub(crate) fn start_query(
 /// The address of this host on its default route (`InetAddress.getLocalHost`); a UDP
 /// `connect` only selects the route, nothing is sent.
 fn local_ip() -> Option<String> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    let socket =
+        soulshale_platform::net::blocking::bind_udp(SocketAddr::from(([0, 0, 0, 0], 0))).ok()?;
     socket.connect("192.0.2.1:9").ok()?;
     Some(socket.local_addr().ok()?.ip().to_string())
 }
@@ -376,7 +371,10 @@ mod tests {
         };
         assert_eq!(server_links(&p).len(), 1);
         p.bug_report_link = "javascript:alert(1)".into();
-        assert!(server_links(&p).is_empty());
+        assert_eq!(
+            server_links(&p),
+            [] as [soulshale_protocol::packets::common::ServerLink; 0]
+        );
     }
 
     #[test]

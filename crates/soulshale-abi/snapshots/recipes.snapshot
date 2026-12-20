@@ -1,4 +1,4 @@
-abi 1.2
+abi 1.4
 const recipe_type::UNKNOWN: u32 = 0
 const recipe_type::SHAPED: u32 = 1
 const recipe_type::SHAPELESS: u32 = 2
@@ -10,6 +10,7 @@ const recipe_type::CAMPFIRE_COOKING: u32 = 7
 const recipe_type::STONECUTTING: u32 = 8
 const recipe_type::SMITHING_TRANSFORM: u32 = 9
 const recipe_type::SMITHING_TRIM: u32 = 10
+const recipe_type::BREWING: u32 = 11
 const recipe_category::UNKNOWN: u32 = 0
 const recipe_category::BUILDING: u32 = 1
 const recipe_category::REDSTONE: u32 = 2
@@ -20,6 +21,7 @@ const recipe_category::BLOCKS: u32 = 6
 const choice_kind::UNKNOWN: u32 = 0
 const choice_kind::ITEM: u32 = 1
 const choice_kind::TAG: u32 = 2
+const choice_kind::STACK: u32 = 3
 struct RecipeChoice size=24 align=8
   kind: u32 @0
   key: Str @8

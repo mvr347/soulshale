@@ -14,6 +14,7 @@ use soulshale_abi::{self as abi, BlockPos, PluginId, Status, Uuid, WorldHandle, 
 use crate::context::{CallCtx, ctx};
 use crate::{Inner, Plugin};
 
+pub(crate) mod effects;
 pub mod generate;
 pub(crate) mod root;
 
@@ -23,6 +24,7 @@ pub mod bedrock;
 pub mod blocks;
 pub mod bossbars;
 pub mod chunks;
+pub mod client;
 pub mod commands;
 pub mod data;
 pub mod entities;
@@ -34,6 +36,8 @@ pub mod keys;
 pub mod lifecycle;
 pub mod loot;
 pub mod maps;
+pub mod menu_storage;
+pub mod menu_targets;
 pub mod network;
 pub mod persistent;
 pub mod players;
@@ -43,24 +47,28 @@ pub mod scheduler;
 pub mod scoreboard;
 pub mod server;
 pub mod slots;
+pub mod structures;
+pub mod trim;
 pub mod worldgen;
 pub mod worlds;
 
-pub use crate::packets::{receivable, sendable};
 pub use advancements::{AdvancementsGlobal, AdvancementsRead};
 pub use ai::{AiRead, AiWrite};
 pub use bedrock::BedrockGlobal;
 pub use blocks::{BlocksGlobal, BlocksRead, BlocksWrite};
 pub use bossbars::{BossBarsGlobal, BossBarsRead, BossBarsWrite};
 pub use chunks::{ChunksGlobal, ChunksRead, ChunksWrite};
+pub use client::ClientGlobal;
 pub use commands::{CommandsGlobal, CommandsWrite};
 pub use data::DataGlobal;
-pub use entities::{EntitiesRead, EntitiesWrite};
+pub use entities::{EntitiesGlobal, EntitiesRead, EntitiesWrite};
 pub use hosting::HostingGlobal;
 pub use inventories::{InventoriesGlobal, InventoriesRead, InventoriesWrite};
 pub use items::ItemsGlobal;
 pub use loot::LootRead;
 pub use maps::MapsGlobal;
+pub use menu_storage::{MenuStorageGlobal, MenuStorageWrite};
+pub use menu_targets::{MenuTargetsRead, MenuTargetsWrite};
 pub use network::NetworkGlobal;
 pub use players::{PlayersGlobal, PlayersRead, PlayersWrite};
 pub use raids::{RaidsRead, RaidsWrite};
@@ -68,6 +76,9 @@ pub use recipes::{RecipesGlobal, RecipesRead, RecipesWrite};
 pub use scheduler::SchedulerGlobal;
 pub use scoreboard::ScoreboardGlobal;
 pub use server::ServerGlobal;
+pub use structures::{StructuresGlobal, StructuresRead, StructuresWrite};
+pub use trim::TrimGlobal;
+pub use worldgen::{StructureDecision, StructureHook, StructurePart, StructureTransformers};
 pub use worlds::{WorldsGlobal, WorldsRead, WorldsWrite};
 
 /// Why a host function failed: a status code and a message for `last_error`.
@@ -196,6 +207,9 @@ pub enum Subject {
     Block(WorldHandle, BlockPos),
     /// An entity (players too), wherever it is.
     Entity(Uuid),
+    /// Something no world owns (a container of `create_container`): every context may use
+    /// it; a context of several worlds uses it on its first.
+    Any,
 }
 
 impl From<WorldHandle> for Subject {
@@ -216,12 +230,30 @@ impl From<Uuid> for Subject {
     }
 }
 
+/// The owner of a [`abi::inventories::Holder`]: its entity, its block or, for a container
+/// (and a kind the function then refuses), any.
+impl From<&abi::inventories::Holder> for Subject {
+    fn from(holder: &abi::inventories::Holder) -> Subject {
+        use abi::inventories::holder;
+        match holder.kind {
+            holder::ENTITY | holder::MENU => Subject::Entity(holder.entity),
+            holder::BLOCK | holder::BLOCK_ENTITY => Subject::Block(holder.world, holder.pos),
+            _ => Subject::Any,
+        }
+    }
+}
+
 /// What a world tells about itself for the owner checks.
 pub trait Owned {
     /// The world's handle.
     fn handle(&self) -> WorldHandle;
     /// Whether this world owns `subject` now.
     fn owns(&self, subject: &Subject) -> bool;
+    /// The answer of a `[write]` function this world does not implement: `UNSUPPORTED`; a
+    /// view that cannot write (a read-only view of a ticking world) answers `WRONG_OWNER`.
+    fn missing_write(&self) -> Error {
+        Error::unsupported()
+    }
 }
 
 macro_rules! super_traits {
@@ -235,22 +267,30 @@ macro_rules! super_traits {
 super_traits! {
     /// The `[global]` functions of every interface, answered by the server from any thread.
     Server: Send, Sync, AdvancementsGlobal, BedrockGlobal, BlocksGlobal, BossBarsGlobal,
-        ChunksGlobal, CommandsGlobal, DataGlobal, HostingGlobal, InventoriesGlobal, ItemsGlobal,
+        ChunksGlobal, ClientGlobal, CommandsGlobal, DataGlobal, EntitiesGlobal, HostingGlobal, InventoriesGlobal, ItemsGlobal, MenuStorageGlobal,
         MapsGlobal, NetworkGlobal, PlayersGlobal, RecipesGlobal, SchedulerGlobal, ScoreboardGlobal,
-        ServerGlobal, WorldsGlobal, WorldHandles
+        ServerGlobal, StructuresGlobal, TrimGlobal, WorldsGlobal, WorldHandles
 }
 
 super_traits! {
     /// The `[read]` functions of every interface, answered by a world (or a read-only view of
     /// it while it ticks).
-    WorldRead: Owned, AdvancementsRead, AiRead, BlocksRead, BossBarsRead, ChunksRead, EntitiesRead, InventoriesRead,
-        LootRead, PlayersRead, RaidsRead, RecipesRead, WorldsRead
+    WorldRead: Owned, AdvancementsRead, AiRead, BlocksRead, BossBarsRead, ChunksRead, EntitiesRead, InventoriesRead, MenuTargetsRead,
+        LootRead, PlayersRead, RaidsRead, RecipesRead, StructuresRead, WorldsRead
 }
 
 super_traits! {
     /// Every owner-bound function, answered by a world its owner lends for a callback.
-    World: WorldRead, AiWrite, BlocksWrite, BossBarsWrite, ChunksWrite, EntitiesWrite, InventoriesWrite,
-        CommandsWrite, PlayersWrite, RaidsWrite, RecipesWrite, WorldsWrite
+    World: WorldRead, AiWrite, BlocksWrite, BossBarsWrite, ChunksWrite, EntitiesWrite, InventoriesWrite, MenuStorageWrite, MenuTargetsWrite,
+        CommandsWrite, PlayersWrite, RaidsWrite, RecipesWrite, StructuresWrite, WorldsWrite
+}
+
+/// The id of the plugin whose owner-bound call runs on this thread (the caller of a
+/// `[read]` or `[write]` function, which gets no [`Caller`]); `None` outside such a call.
+pub fn calling_plugin_id() -> Option<String> {
+    let id = crate::context::calling_plugin()?;
+    let (_, plugin) = crate::Inner::resolve(id)?;
+    Some(plugin.id().to_owned())
 }
 
 /// A call of a `[host]` function: the host and the calling plugin.
@@ -280,19 +320,37 @@ fn resolve(id: PluginId) -> Result<(Arc<Inner>, Arc<Plugin>)> {
     Inner::resolve(id).ok_or_else(|| Error::invalid("unknown plugin id"))
 }
 
-/// Runs a `[global]` function on the server.
+/// Counts a call that may change what a session replay compares ([`effects`]) as a `[write]`
+/// call of the plugin.
+fn note_change(plugin: &Plugin, changes: bool) {
+    if changes {
+        plugin
+            .writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Runs a `[global]` function on the server; `changes`: it may change what a session replay
+/// compares ([`effects::changes`]).
 pub(crate) fn global(
     id: PluginId,
+    changes: bool,
     f: impl FnOnce(&dyn Server, &Caller<'_>) -> Result<()>,
 ) -> Result<()> {
     let (inner, plugin) = resolve(id)?;
+    note_change(&plugin, changes);
     let server = inner.server().ok_or_else(Error::wrong_phase)?;
     f(server.api(), &Caller::new(&plugin))
 }
 
-/// Runs a `[host]` function.
-pub(crate) fn host(id: PluginId, f: impl FnOnce(&HostCall<'_>) -> Result<()>) -> Result<()> {
+/// Runs a `[host]` function; `changes` as for [`global`].
+pub(crate) fn host(
+    id: PluginId,
+    changes: bool,
+    f: impl FnOnce(&HostCall<'_>) -> Result<()>,
+) -> Result<()> {
     let (inner, plugin) = resolve(id)?;
+    note_change(&plugin, changes);
     f(&HostCall {
         inner: &inner,
         plugin: &plugin,
@@ -302,18 +360,20 @@ pub(crate) fn host(id: PluginId, f: impl FnOnce(&HostCall<'_>) -> Result<()>) ->
 /// Runs a `[host]` function that takes the callback's context.
 pub(crate) fn host_ctx(
     raw: abi::Ctx,
+    changes: bool,
     f: impl FnOnce(&HostCall<'_>, &mut CallCtx<'_, '_>) -> Result<()>,
 ) -> Result<()> {
-    // SAFETY: checked against the contexts of this thread's running callbacks.
-    let mut ctx = unsafe { ctx(raw) }.ok_or_else(Error::wrong_phase)?;
-    let (inner, plugin) = resolve(ctx.plugin.abi_id)?;
-    f(
-        &HostCall {
-            inner: &inner,
-            plugin: &plugin,
-        },
-        &mut ctx,
-    )
+    with_context(raw, |ctx| {
+        let (inner, plugin) = resolve(ctx.plugin.abi_id)?;
+        note_change(&plugin, changes);
+        f(
+            &HostCall {
+                inner: &inner,
+                plugin: &plugin,
+            },
+            ctx,
+        )
+    })
 }
 
 /// Runs a `[read]` function on the world that owns `subject`.
@@ -322,7 +382,7 @@ pub(crate) fn read(
     subject: Subject,
     f: impl FnOnce(&dyn WorldRead) -> Result<()>,
 ) -> Result<()> {
-    write(raw, subject, |world| f(world))
+    on_world(raw, subject, false, |world| f(world))
 }
 
 /// Runs a `[write]` function on the world that owns `subject`.
@@ -331,27 +391,64 @@ pub(crate) fn write(
     subject: Subject,
     f: impl FnOnce(&mut dyn World) -> Result<()>,
 ) -> Result<()> {
+    on_world(raw, subject, true, f)
+}
+
+/// Runs `f` on the world that owns `subject`; `write` counts the call as a `[write]` call of
+/// the plugin.
+fn on_world(
+    raw: abi::Ctx,
+    subject: Subject,
+    write: bool,
+    f: impl FnOnce(&mut dyn World) -> Result<()>,
+) -> Result<()> {
+    with_context(raw, |ctx| {
+        if write {
+            ctx.plugin
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        on_owner(ctx, &subject, write, f)
+    })
+}
+
+fn with_context(raw: abi::Ctx, f: impl FnOnce(&mut CallCtx<'_, '_>) -> Result<()>) -> Result<()> {
     // SAFETY: checked against the contexts of this thread's running callbacks.
     let mut ctx = unsafe { ctx(raw) }.ok_or_else(Error::wrong_phase)?;
-    on_owner(&mut ctx, &subject, f)
+    f(&mut ctx)
 }
 
 /// Runs `f` on the world of a context that owns `subject`.
 pub(crate) fn on_owner<R>(
     ctx: &mut CallCtx<'_, '_>,
     subject: &Subject,
+    write: bool,
     f: impl FnOnce(&mut dyn World) -> Result<R>,
 ) -> Result<R> {
     if let Some(world) = ctx.world.as_deref_mut() {
-        return if world.owns(subject) {
-            f(world)
-        } else {
-            Err(Error::wrong_owner())
-        };
+        if world.owns(subject) {
+            return f(world);
+        }
+        if !matches!(subject, Subject::Entity(_))
+            && (write || !matches!(subject, Subject::World(_)))
+        {
+            return Err(Error::wrong_owner());
+        }
+        let mut call = Some(f);
+        let mut result = Err(Error::wrong_owner());
+        crate::context::visit_peer(subject, &mut |other| {
+            if other.owns(subject)
+                && let Some(call) = call.take()
+            {
+                result = call(other);
+            }
+        });
+        return result;
     }
     let worlds = ctx.worlds.as_deref_mut().ok_or_else(Error::wrong_owner)?;
     let index = match *subject {
         Subject::World(world) | Subject::Block(world, _) => world.index,
+        Subject::Any => 0,
         Subject::Entity(entity) => worlds
             .entity_world(entity.to_u128())
             .ok_or_else(|| Error::not_found("no loaded world holds the entity"))?,

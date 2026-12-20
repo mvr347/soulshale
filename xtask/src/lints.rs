@@ -1,14 +1,18 @@
-//! `cargo xtask lints [--update]`: the clean-code ratchet (#502).
+//! `cargo xtask lints`: the clean-code check (#502).
 //!
-//! Runs clippy over the workspace and holds every warning against the committed baseline
-//! `lint-baseline.toml`: the warnings of each lint in each file and the length of each source
-//! file. Existing debt may only shrink; a warning or an oversized file beyond the baseline fails
-//! the check. `--update` writes the current state as the new baseline, but refuses to grow the
-//! debt of a crate (warnings may move between the files of one crate, for example when a file is
-//! split) or to let a file grow past its recorded length.
+//! Runs clippy over the workspace with the workspace lints (Cargo.toml) and fails on any warning
+//! and on any source file longer than [`MAX_FILE_LINES`] lines. A rule that does not fit a place
+//! is switched off there with `#[allow(..., reason = "...")]`. It also holds the unsafe code of
+//! each crate against its recorded count ([`crate::unsafe_count`]) and the plugin host's locks
+//! ([`crate::host_locks`]), and the core's operating-system access through the platform layer
+//! ([`crate::platform_check`]), and the crate table of the architecture guide against the
+//! workspace ([`crate::crate_map`]), that no crate adds `minecraft:` by hand
+//! ([`crate::ident_check`]), the layer order of crates and game modules
+//! ([`crate::layer_check`]) and the facade of the game crate ([`crate::facade_check`]). A test
+//! harness binary (`crates/soulshale-test/src/bin/`) whose `main` ends in an unconditional
+//! `ExitCode::SUCCESS` fails it too: its exit status must come from what ran (#1036).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -17,11 +21,9 @@ use serde_json::Value;
 
 use crate::Result;
 
-/// The baseline file, relative to the repository root.
-const BASELINE: &str = "lint-baseline.toml";
-/// Source files may have at most this many lines unless the baseline records more.
+/// Source files may have at most this many lines.
 const MAX_FILE_LINES: usize = 1500;
-/// At most this many warnings are shown per failing file and lint.
+/// At most this many warnings are shown per file and lint.
 const SHOW: usize = 10;
 /// The crash-point lints. Like clippy's own exemption of `#[cfg(test)]` code (clippy.toml), they
 /// do not apply to integration tests, benches, examples and build scripts: a panic there fails a
@@ -34,192 +36,140 @@ const CRASH_LINTS: [&str; 5] = [
     "clippy::unimplemented",
 ];
 const EXEMPT_TARGETS: [&str; 4] = ["test", "bench", "example", "custom-build"];
+/// The thread rules of clippy.toml (every server thread through `soulshale_platform::thread::named`,
+/// with its fixed stack) hold for the code of the server; tests (also test plugins under
+/// `tests/`), the tasks and tools of the developers (`xtask`, `tools/`) and the test harness
+/// start plain threads.
+const THREAD_RULES: [&str; 2] = ["std::thread::", "tokio::runtime::Builder"];
+const THREAD_EXEMPT_FILES: [&str; 3] = ["xtask/", "tools/", "crates/soulshale-test/"];
 
-/// Warnings per file and lint, with the rendered messages to show when the count is too high.
+/// The test harness binaries: their `main` must not end in an unconditional success.
+const HARNESS_BINS: &str = "crates/soulshale-test/src/bin";
+
+/// Warnings per file and lint, with the rendered messages to show.
 #[derive(Default)]
 struct Found {
     counts: BTreeMap<String, BTreeMap<String, usize>>,
     rendered: BTreeMap<(String, String), Vec<String>>,
 }
 
-/// The recorded debt: warnings per file and lint, lines per oversized file.
-#[derive(Default)]
-struct Baseline {
-    lints: BTreeMap<String, BTreeMap<String, usize>>,
-    lines: BTreeMap<String, usize>,
-}
-
 pub fn run(root: &Path, args: &[&str]) -> Result<()> {
-    let update = match args {
-        [] => false,
-        ["--update"] => true,
-        _ => return Err("usage: cargo xtask lints [--update]".to_owned()),
-    };
-    let found = clippy(root)?;
-    let lines = file_lines(root)?;
-    let path = root.join(BASELINE);
-    let baseline = if path.is_file() {
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("{BASELINE}: {e}"))?;
-        Some(parse(&text)?)
-    } else {
-        None
-    };
-    if update {
-        if let Some(old) = &baseline {
-            refuse_growth(old, &found, &lines)?;
+    let packages = match args {
+        [] => None,
+        ["--since", rev] => crate::affected::packages(root, rev)?,
+        ["--target", target, packages @ ..] => return cross(root, target, packages),
+        _ => {
+            return Err(
+                "usage: cargo xtask lints [--since <rev> | --target <triple> -p <package>...]"
+                    .to_owned(),
+            );
         }
-        let new = Baseline {
-            lints: found.counts,
-            lines: lines
-                .into_iter()
-                .filter(|(_, n)| *n > MAX_FILE_LINES)
-                .collect(),
-        };
-        std::fs::write(&path, render(&new)).map_err(|e| format!("{BASELINE}: {e}"))?;
-        println!("lints: wrote {BASELINE} ({})", summary(&new));
-        return Ok(());
+    };
+    let found = clippy(root, packages.as_deref(), &ALL_TARGETS)?;
+    let lines = file_lines(root)?;
+    let harness = harness_exits(root)?;
+    let failures: Vec<String> = [
+        check(&found, &lines, &harness),
+        crate::unsafe_count::check(root),
+        crate::platform_check::check(root),
+        crate::host_locks::check(root),
+        crate::crate_map::check(root),
+        crate::ident_check::check(root),
+        crate::layer_check::check(root),
+        crate::facade_check::check(root),
+    ]
+    .into_iter()
+    .filter_map(Result::err)
+    .collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n"))
     }
-    let baseline = baseline.ok_or_else(|| {
-        format!("{BASELINE} is missing; create it with `cargo xtask lints --update`")
-    })?;
-    check(&baseline, &found, &lines)
 }
 
-/// Compares the current state with the baseline and prints every excess.
-fn check(baseline: &Baseline, found: &Found, lines: &BTreeMap<String, usize>) -> Result<()> {
-    let mut failures = 0;
-    let mut below = 0;
-    for (file, lints) in &found.counts {
-        for (lint, &count) in lints {
-            let allowed = recorded(&baseline.lints, file, lint);
-            if count > allowed {
-                failures += 1;
-                eprintln!("{file}: {count} × {lint}, the baseline allows {allowed}:");
-                let shown = found.rendered.get(&(file.clone(), lint.clone()));
-                for message in shown.into_iter().flatten().take(SHOW) {
-                    eprintln!("{message}");
-                }
+/// The flags of the clippy run over the host: every target and feature of the packages.
+const ALL_TARGETS: [&str; 3] = ["--all-targets", "--all-features", "--locked"];
+
+/// Clippy with the same rules over the libraries and binaries of `packages` (`-p <name>` each)
+/// built for another `target` (WebAssembly): code behind `cfg(target_os = ...)` is seen only
+/// there. Their tests and the build scripts run on the host and are linted by the host's run.
+fn cross(root: &Path, target: &str, packages: &[&str]) -> Result<()> {
+    let mut names = Vec::new();
+    let mut it = packages.iter();
+    while let Some(arg) = it.next() {
+        match (*arg, it.next()) {
+            ("-p", Some(name)) => names.push((*name).to_owned()),
+            _ => {
+                return Err(format!(
+                    "lints --target: expected `-p <package>`, got `{arg}`"
+                ));
             }
         }
     }
-    for (file, lints) in &baseline.lints {
-        for (lint, &allowed) in lints {
-            if recorded(&found.counts, file, lint) < allowed {
-                below += 1;
+    if names.is_empty() {
+        return Err("lints --target: name the packages with -p".to_owned());
+    }
+    let found = clippy(root, Some(&names), &["--locked", "--target", target])?;
+    check(&found, &BTreeMap::new(), &[])
+}
+
+/// Prints every warning and oversized file; any of them fails.
+fn check(found: &Found, lines: &BTreeMap<String, usize>, harness: &[String]) -> Result<()> {
+    let mut failures = 0;
+    for file in harness {
+        failures += 1;
+        eprintln!(
+            "{file}: main ends in an unconditional ExitCode::SUCCESS: a test harness must fail \
+             when a side did not run or its results fail (#1036)"
+        );
+    }
+    for (file, lints) in &found.counts {
+        for (lint, &count) in lints {
+            failures += 1;
+            eprintln!("{file}: {count} × {lint}:");
+            let shown = found.rendered.get(&(file.clone(), lint.clone()));
+            for message in shown.into_iter().flatten().take(SHOW) {
+                eprintln!("{message}");
             }
         }
     }
     for (file, &n) in lines {
-        let allowed = baseline
-            .lines
-            .get(file)
-            .copied()
-            .unwrap_or(0)
-            .max(MAX_FILE_LINES);
-        if n > allowed {
+        if n > MAX_FILE_LINES {
             failures += 1;
             eprintln!(
-                "{file}: {n} lines, at most {allowed} allowed: split it along a clear seam \
-                 instead of growing it"
+                "{file}: {n} lines, at most {MAX_FILE_LINES} allowed: split it along a clear \
+                 seam instead of growing it"
             );
         }
     }
-    below += baseline
-        .lines
-        .iter()
-        .filter(|(file, n)| lines.get(*file).copied().unwrap_or(0) < **n)
-        .count();
-    if below > 0 {
-        println!(
-            "lints: {below} baseline entries are above the current state; lower them with \
-             `cargo xtask lints --update` and commit {BASELINE}"
-        );
-    }
     if failures > 0 {
         return Err(format!(
-            "lints: {failures} new clean-code violations (see above). Fix them; an `allow` needs \
+            "lints: {failures} clean-code violations (see above). Fix them; an `allow` needs \
              `reason = \"...\"`. The rules are in CONTRIBUTING.md (Clean code)."
         ));
     }
-    println!("lints: no new violations");
+    println!("lints: no violations");
     Ok(())
 }
 
-/// `--update` must not raise the debt: per crate and lint the total may not grow, and no file
-/// may grow past its recorded length (or past the limit when it has none).
-fn refuse_growth(old: &Baseline, found: &Found, lines: &BTreeMap<String, usize>) -> Result<()> {
-    let totals = |lints: &BTreeMap<String, BTreeMap<String, usize>>| {
-        let mut out: BTreeMap<(String, String), usize> = BTreeMap::new();
-        for (file, by_lint) in lints {
-            for (lint, n) in by_lint {
-                *out.entry((crate_of(file).to_owned(), lint.clone()))
-                    .or_default() += n;
-            }
+/// Runs clippy with JSON messages over `packages` (`None`: the workspace) and counts its warnings
+/// per file and lint. Errors fail.
+fn clippy(root: &Path, packages: Option<&[String]>, flags: &[&str]) -> Result<Found> {
+    let select: Vec<&str> = match packages {
+        None => vec!["--workspace"],
+        Some([]) => {
+            println!("lints: the change affects no package, no clippy run");
+            return Ok(Found::default());
         }
-        out
+        Some(p) => p.iter().flat_map(|p| ["-p", p.as_str()]).collect(),
     };
-    let before = totals(&old.lints);
-    let mut grown = Vec::new();
-    for ((krate, lint), n) in totals(&found.counts) {
-        let was = before
-            .get(&(krate.clone(), lint.clone()))
-            .copied()
-            .unwrap_or(0);
-        if n > was {
-            grown.push(format!("{krate}: {n} × {lint} (baseline {was})"));
-        }
-    }
-    for (file, &n) in lines {
-        let allowed = old
-            .lines
-            .get(file)
-            .copied()
-            .unwrap_or(0)
-            .max(MAX_FILE_LINES);
-        if n > allowed {
-            grown.push(format!("{file}: {n} lines (at most {allowed})"));
-        }
-    }
-    if grown.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "lints --update only lowers the baseline; fix these first:\n  {}",
-            grown.join("\n  ")
-        ))
-    }
-}
-
-/// The crate a file belongs to: its first two path components (`crates/x`, `tools/x`,
-/// `examples/x`, `OUT_DIR/x`) or the first one (`xtask`).
-fn crate_of(file: &str) -> &str {
-    let mut parts = file.match_indices('/');
-    let end = match file.split('/').next() {
-        Some("crates" | "tools" | "examples" | "OUT_DIR") => parts.nth(1),
-        _ => parts.next(),
-    };
-    end.map_or(file, |(i, _)| &file[..i])
-}
-
-fn recorded(map: &BTreeMap<String, BTreeMap<String, usize>>, file: &str, lint: &str) -> usize {
-    map.get(file)
-        .and_then(|l| l.get(lint))
-        .copied()
-        .unwrap_or(0)
-}
-
-/// Runs clippy with JSON messages and counts its warnings per file and lint. Errors fail.
-fn clippy(root: &Path) -> Result<Found> {
-    println!("== cargo clippy --workspace --all-targets --all-features --locked");
+    println!("== cargo clippy {} {}", select.join(" "), flags.join(" "));
     let mut child = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
         .current_dir(root)
-        .args([
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--all-features",
-            "--locked",
-        ])
+        .arg("clippy")
+        .args(&select)
+        .args(flags)
         .arg("--message-format=json")
         .stdout(Stdio::piped())
         .spawn()
@@ -262,6 +212,14 @@ fn clippy(root: &Path) -> Result<Found> {
         if CRASH_LINTS.contains(&lint.as_str()) && EXEMPT_TARGETS.contains(&kind) {
             continue;
         }
+        if lint == "clippy::disallowed_methods"
+            && THREAD_RULES.iter().any(|r| rendered.contains(r))
+            && (EXEMPT_TARGETS.contains(&kind)
+                || file.contains("/tests/")
+                || THREAD_EXEMPT_FILES.iter().any(|f| file.starts_with(f)))
+        {
+            continue;
+        }
         if !seen.insert((file.clone(), line_no, column, lint.clone())) {
             continue;
         }
@@ -286,7 +244,7 @@ fn clippy(root: &Path) -> Result<Found> {
 
 /// The workspace file of a diagnostic: its primary span, followed out of macros defined
 /// elsewhere. Generated files under a build script's `OUT_DIR` become `OUT_DIR/<package>/<file>`
-/// so the baseline does not depend on the build directory.
+/// so the report does not depend on the build directory.
 fn primary_span(diagnostic: &Value, root_prefix: &str) -> Option<(String, u64, u64)> {
     let mut span = diagnostic["spans"]
         .as_array()?
@@ -342,58 +300,57 @@ fn file_lines(root: &Path) -> Result<BTreeMap<String, usize>> {
     Ok(lines)
 }
 
-fn parse(text: &str) -> Result<Baseline> {
-    let value: toml::Table = text.parse().map_err(|e| format!("{BASELINE}: {e}"))?;
-    let count = |v: &toml::Value, at: &str| {
-        v.as_integer()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| format!("{BASELINE}: {at}: expected a count"))
-    };
-    let mut baseline = Baseline::default();
-    if let Some(lines) = value.get("lines").and_then(toml::Value::as_table) {
-        for (file, n) in lines {
-            baseline.lines.insert(file.clone(), count(n, file)?);
-        }
+/// The harness binaries ([`HARNESS_BINS`]) whose `main` ends in an unconditional success.
+fn harness_exits(root: &Path) -> Result<Vec<String>> {
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(["ls-files", "-z", "--", &format!("{HARNESS_BINS}/*.rs")])
+        .output()
+        .map_err(|e| format!("git ls-files: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git ls-files: {}", out.status));
     }
-    if let Some(lints) = value.get("lints").and_then(toml::Value::as_table) {
-        for (file, by_lint) in lints {
-            let by_lint = by_lint
-                .as_table()
-                .ok_or_else(|| format!("{BASELINE}: {file}"))?;
-            let entry = baseline.lints.entry(file.clone()).or_default();
-            for (lint, n) in by_lint {
-                entry.insert(lint.clone(), count(n, lint)?);
-            }
-        }
-    }
-    Ok(baseline)
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|f| !f.is_empty())
+        .map(|f| String::from_utf8_lossy(f).into_owned())
+        .filter(|file| {
+            std::fs::read_to_string(root.join(file))
+                .is_ok_and(|text| ends_in_unconditional_success(&text))
+        })
+        .collect())
 }
 
-fn render(baseline: &Baseline) -> String {
-    let mut out = String::from(
-        "# The clean-code ratchet (#502): existing debt that may only shrink. Checked by\n\
-         # `cargo xtask lints` (part of scripts/quick-check.sh); lower it with\n\
-         # `cargo xtask lints --update` after a clean-up. Never raise it by hand.\n\
-         \n\
-         # Source files longer than 1500 lines: they may not grow.\n\
-         [lines]\n",
-    );
-    for (file, n) in &baseline.lines {
-        let _ = writeln!(out, "\"{file}\" = {n}");
-    }
-    for (file, lints) in &baseline.lints {
-        let _ = write!(out, "\n[lints.\"{file}\"]\n");
-        for (lint, n) in lints {
-            let _ = writeln!(out, "\"{lint}\" = {n}");
+/// Whether the `main` of `text` ends with `ExitCode::SUCCESS` as its tail expression (at the
+/// function's own indentation, so not in a branch).
+fn ends_in_unconditional_success(text: &str) -> bool {
+    let mut in_main = false;
+    let mut last = "";
+    for line in text.lines() {
+        if line.starts_with("fn main(") {
+            in_main = true;
+        } else if in_main && line == "}" {
+            return last.trim_start() == last.strip_prefix("    ").unwrap_or("")
+                && last.trim().ends_with("ExitCode::SUCCESS");
+        } else if in_main && !line.trim().is_empty() && !line.trim_start().starts_with("//") {
+            last = line;
         }
     }
-    out
+    false
 }
 
-fn summary(baseline: &Baseline) -> String {
-    let warnings: usize = baseline.lints.values().flat_map(BTreeMap::values).sum();
-    format!(
-        "{warnings} warnings, {} oversized files",
-        baseline.lines.len()
-    )
+#[cfg(test)]
+mod tests {
+    use super::ends_in_unconditional_success;
+
+    #[test]
+    fn an_unconditional_harness_success_is_found() {
+        let always = "fn main() -> std::process::ExitCode {\n    run();\n    std::process::ExitCode::SUCCESS\n}\n";
+        assert!(ends_in_unconditional_success(always));
+        let gated = "fn main() -> ExitCode {\n    if failed {\n        ExitCode::FAILURE\n    } else {\n        ExitCode::SUCCESS\n    }\n}\n";
+        assert!(!ends_in_unconditional_success(gated));
+        let derived = "fn main() -> ExitCode {\n    ExitCode::from(status)\n}\n";
+        assert!(!ends_in_unconditional_success(derived));
+    }
 }

@@ -8,6 +8,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, RidingActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_world::entity::{Dimensions, EntityFlags, EntityId, Pose};
@@ -42,12 +44,7 @@ const SONIC_BOOM_DURATION: i32 = 60;
 /// `SonicBoom.TICKS_BEFORE_PLAYING_SOUND`.
 const SONIC_BOOM_SOUND_DELAY: i64 = 34;
 
-/// The warden's sensors (`SensorType.NEAREST_PLAYERS` is the brain's own).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sensor {
-    /// `SensorType.WARDEN_ENTITY_SENSOR`.
-    WardenEntity,
-}
+pub use crate::state::mob::boss::warden::ai::{Behavior, Sensor};
 
 pub fn sensor_scan_rate(_s: Sensor) -> i32 {
     20
@@ -73,41 +70,6 @@ pub fn sensor_tick(t: &mut Tick<'_, '_>, _s: Sensor) {
     };
     let nearest = pick(true).or_else(|| pick(false));
     brain(t).set_opt(M::NearestAttackable, nearest.map(MemValue::Entity));
-}
-
-/// The warden's own behaviours.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Behavior {
-    /// `SetWardenLookTarget`.
-    SetWardenLookTarget,
-    /// `Emerging(EMERGE_DURATION)`.
-    Emerging,
-    /// `ForceUnmount` (wardens never ride).
-    ForceUnmount,
-    /// `Digging(DIGGING_DURATION)`.
-    Digging,
-    /// `SetRoarTarget(Warden::getEntityAngryAt)`.
-    SetRoarTarget,
-    /// `TryToSniff`.
-    TryToSniff,
-    /// `Roar`.
-    Roar,
-    /// `DIG_COOLDOWN_SETTER`.
-    DigCooldownSetter,
-    /// `StopAttackingIfTargetInvalid` of the fight activity.
-    StopAttackingIfTargetInvalid,
-    /// `SetEntityLookTarget(isTarget, followRange)`.
-    SetEntityLookTarget,
-    /// `SetWalkTargetFromAttackTargetIfTargetOutOfReach(1.2)`.
-    SetWalkTargetFromAttackTarget,
-    /// `SonicBoom`.
-    SonicBoom,
-    /// `MeleeAttack(18)`.
-    MeleeAttack,
-    /// `GoToTargetLocation(DISTURBANCE_LOCATION, 2, 0.7)`.
-    GoToTargetLocation,
-    /// `Sniffing(SNIFFING_DURATION)`.
-    Sniffing,
 }
 
 fn fam(b: Behavior) -> Spec {
@@ -313,7 +275,7 @@ pub fn behavior_start(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) {
     match b {
         Behavior::ForceUnmount => {
             // `ForceUnmount.start`: `unRide`.
-            crate::riding::stop_riding(t.ents, t.env, id);
+            Game::stop_riding(t.ents, t.env, id);
         }
         Behavior::Emerging => {
             set_pose(t, Pose::Emerging);
@@ -423,7 +385,7 @@ pub fn behavior_stop(t: &mut Tick<'_, '_>, b: &mut Behavior, _now: i64) {
                     && let Some(p) = block_pos_of(t, e)
                 {
                     with_mem(t, |t, mem| {
-                        set_disturbance_location(t.ents, t.env, id, mem, p)
+                        set_disturbance_location(t.ents, t.env, id, mem, p);
                     });
                 }
             }
@@ -543,7 +505,7 @@ pub fn behavior_trigger(t: &mut Tick<'_, '_>, b: &mut Behavior, _now: i64) -> bo
             let pitch = voice_pitch(t.ents, id);
             sound(t, "minecraft:entity.warden.attack_impact", 10.0, pitch);
             set_sonic_boom_cooldown(brain(t), 40);
-            combat::mob_attack(t, target);
+            combat::mob_attack(t.level.game_data(), t, target);
             if t.exists()
                 && let Some(br) = t.mob().brain.as_deref_mut()
             {
@@ -625,7 +587,7 @@ fn sonic_boom_tick(t: &mut Tick<'_, '_>) {
         t.cx.send_particles(boom, at, 1, Vec3::ZERO, 0.0);
     }
     sound(t, "minecraft:entity.warden.sonic_boom", 3.0, 1.0);
-    let damage = crate::survival::damage::DamageSource {
+    let damage = crate::state::damage::DamageSource {
         kind: t.env.types.sonic_boom,
         cause: Some(id),
         direct: Some(id),

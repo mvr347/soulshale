@@ -1,6 +1,6 @@
 //! Golden translations of the steps below 26.2: for each step, packets whose format changed in
-//! it, from what the server (26.3) sends down to a client of the step's older version. The
-//! 26.3 side is written from `data/vanilla/`, the expected bytes by hand from the older wire
+//! it, from what the server (26.4) sends down to a client of the step's older version. The
+//! server's side is written from `data/vanilla/`, the expected bytes by hand from the older wire
 //! format with ids from `data/multiversion/<version>/`.
 
 #![allow(
@@ -10,8 +10,13 @@
     clippy::as_conversions,
     reason = "tests may unwrap, index and do unchecked arithmetic on the values they build"
 )]
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "statistics, timings and test data: counts and durations stay far below 2^52 and the target ranges"
+)]
 
 use serde_json::Value;
+use soulshale_base::jcast;
 use soulshale_multiversion::{Accepted, ClientboundHalf, ServerboundHalf, State};
 use soulshale_protocol::codec::{write_str, write_varint};
 
@@ -62,6 +67,18 @@ impl Ids {
             .position(|e| e.as_str() == Some(name.as_str()))
             .unwrap_or_else(|| panic!("{name} not found"));
         i32::try_from(pos).unwrap()
+    }
+
+    fn has(list: &Value, name: &str) -> bool {
+        let name = if name.contains(':') {
+            name.to_owned()
+        } else {
+            format!("minecraft:{name}")
+        };
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.as_str() == Some(name.as_str()))
     }
 
     fn old_id(&self, registry: &str, name: &str) -> i32 {
@@ -146,12 +163,11 @@ fn new_login() -> Vec<u8> {
     b.push(1);
     write_str(&mut b, "minecraft:overworld");
     b.extend([20, 2, 2, 0, 1, 0]);
-    // Spawn info (26.3): dimension type, name, seed, game mode, previous (none), debug, flat,
-    // no death location, portal cooldown, sea level.
+    // Spawn info (26.4): dimension type, name, game mode, previous (none), flat, no death
+    // location, portal cooldown, sea level.
     b.push(0);
     write_str(&mut b, "minecraft:overworld");
-    b.extend([0; 8]);
-    b.extend([1, 0, 0, 0, 0, 0]);
+    b.extend([1, 0, 0, 0, 0]);
     b.extend(varint(63));
     b.push(1); // online mode
     b.push(0); // secure chat
@@ -193,6 +209,46 @@ fn login_down_every_step() {
             Some(ids.old_cb("login", &old_login(ids.protocol))),
             "login for {dir}"
         );
+    }
+}
+
+#[test]
+fn animation_packets_down_every_supported_version() {
+    for version in soulshale_multiversion::SUPPORTED {
+        let dir = version.id;
+        let ids = Ids::load(dir);
+        let (_, mut c) = ids.halves();
+        let has_swing_animation =
+            Ids::has(&ids.old_packets["play"]["clientbound"], "swing_animation");
+
+        for (hand, legacy_action) in [(0, 0), (1, 3)] {
+            let fields = [varint(300), varint(hand), varint(1), varint(6)].concat();
+            let got = cb(&mut c, &ids.new_cb("swing_animation", &fields));
+            let (packet, expected) = if has_swing_animation {
+                ("swing_animation", fields)
+            } else {
+                ("animate", [varint(300), varint(legacy_action)].concat())
+            };
+            assert_eq!(
+                got,
+                Some(ids.old_cb(packet, &expected)),
+                "swing hand {hand} for {dir}"
+            );
+        }
+
+        for (action, old_action) in [(0, 2), (1, 4), (2, 5)] {
+            let fields = [varint(300), varint(action)].concat();
+            let expected_action = if has_swing_animation {
+                action
+            } else {
+                old_action
+            };
+            assert_eq!(
+                cb(&mut c, &ids.new_cb("animate", &fields)),
+                Some(ids.old_cb("animate", &[varint(300), varint(expected_action)].concat())),
+                "animate action {action} for {dir}"
+            );
+        }
     }
 }
 
@@ -331,6 +387,54 @@ fn new_entity_types_have_stand_ins_every_version() {
     }
 }
 
+/// Every entity type of the server's version reaches a client of every supported version, as
+/// itself or a stand-in: a new Minecraft version fails here until its new entity types have one.
+#[test]
+fn every_entity_type_reaches_every_version() {
+    let mut missing = Vec::new();
+    for v in soulshale_multiversion::SUPPORTED {
+        let ids = Ids::load(v.id);
+        let old_count = ids.old["minecraft:entity_type"]["entries"]
+            .as_array()
+            .unwrap()
+            .len();
+        let (_, mut c) = ids.halves();
+        let names = ids.new["minecraft:entity_type"]["entries"]
+            .as_array()
+            .unwrap();
+        for (id, name) in names.iter().enumerate() {
+            let id = i32::try_from(id).unwrap();
+            let mut new = varint(1000 + id);
+            new.extend([0x11; 16]);
+            new.extend(varint(id));
+            new.extend(f64s([1.0, 2.0, 3.0]));
+            new.push(0);
+            new.extend([4, 5, 6]);
+            new.push(0);
+            let Some(out) = cb(&mut c, &ids.new_cb("add_entity", &new)) else {
+                // Shows nothing but particles and its item, which older clients do not have.
+                if name != "minecraft:ominous_item_spawner" {
+                    missing.push(format!("{}: {name} not sent", v.id));
+                }
+                continue;
+            };
+            let mut r = soulshale_protocol::codec::Reader::new(&out);
+            r.varint().unwrap();
+            r.varint().unwrap();
+            r.skip(16).unwrap();
+            let sent = usize::try_from(r.varint().unwrap()).unwrap_or(usize::MAX);
+            if sent >= old_count {
+                missing.push(format!("{}: {name} sent with unknown type id {sent}", v.id));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "entity types without a stand-in:\n{}",
+        missing.join("\n")
+    );
+}
+
 /// Items an older version lacks show as a related item rather than as stone.
 #[test]
 fn new_items_have_stand_ins() {
@@ -395,13 +499,13 @@ fn new_items_have_stand_ins() {
         );
     }
     // 26.3 content for 26.2 clients.
-    let older = Ids::load("26.2");
+    let (older, newer) = (Ids::load("26.2"), Ids::load("26.3"));
     for (item, want) in [
         ("red_shrub", "dead_bush"),
         ("white_cushion", "white_carpet"),
     ] {
         assert_eq!(
-            g::v26_2::TABLES.older("minecraft:item", older.new_id("minecraft:item", item)),
+            g::v26_2::TABLES.older("minecraft:item", newer.old_id("minecraft:item", item)),
             Some(older.old_id("minecraft:item", want)),
             "{item}"
         );
@@ -498,7 +602,7 @@ fn step_1_21_4_chunk_and_click() {
         if old {
             sec.push(0);
         }
-        b.extend(varint(sec.len() as i32));
+        b.extend(varint(jcast::len(sec.len())));
         b.extend(sec);
         b.push(0);
         // Light: four empty masks (long arrays before 26.3), no arrays.
@@ -727,7 +831,7 @@ fn slot(protocol: i32, name: &str) -> Vec<u8> {
         "composite",
     ];
     let list: &[&str] = if protocol >= 775 { &new } else { &old };
-    varint(list.iter().position(|n| *n == name).unwrap() as i32)
+    varint(jcast::len(list.iter().position(|n| *n == name).unwrap()))
 }
 
 /// An item stack of `count` without components: a template from 26.1 on, a stack before.
@@ -778,7 +882,7 @@ fn new_book(ids: &Ids) -> Vec<u8> {
 
 /// Recipe book entries reach every older version: from 1.21.2 on as displays with the older
 /// item ids and slot display types (tags as item lists), before as full recipes named after
-/// the display and unlocked with `recipe`; ghost recipes and recipe placement name them.
+/// the display and unlocked with `recipe` at the end of the write batch; ghost recipes and recipe placement name them.
 #[test]
 fn recipe_book_down_every_step() {
     for dir in ALL {
@@ -840,7 +944,14 @@ fn recipe_book_down_every_step() {
         recipes.extend(one(item("oak_planks")));
         recipes.extend(one(item("stick")));
         recipes.extend([varint(4), varint(item("stick")), vec![0, 0, 1]].concat());
-        assert_eq!(got, Some(ids.old_cb("update_recipes", &recipes)), "{dir}");
+        // Held for the end of the write batch: one resend for all unlocks of a tick.
+        assert_eq!(got, None, "{dir}");
+        c.flush();
+        assert_eq!(
+            c.pending().map(<[u8]>::to_vec),
+            Some(ids.old_cb("update_recipes", &recipes)),
+            "{dir}"
+        );
         let mut unlock = varint(0);
         unlock.extend([0; 8]);
         for _ in 0..2 {
@@ -989,7 +1100,11 @@ fn container_and_book_items_down_every_step() {
             }
         };
         let shulker = |new: bool| {
-            let pr = if new { 777 } else { p };
+            let pr = if new {
+                soulshale_protocol::PROTOCOL_VERSION
+            } else {
+                p
+            };
             [
                 varint(1),
                 varint(item(new, "shulker_box")),

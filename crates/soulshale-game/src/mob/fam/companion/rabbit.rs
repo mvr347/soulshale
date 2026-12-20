@@ -8,35 +8,23 @@
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::block::property::AGE;
 use soulshale_world::entity::EntityId;
 
 use super::{G, Goal as FamGoal, MeleeKind, SpawnContext, TemptItems, common, fam, st, st_mut};
-use crate::level::Level;
 use crate::mob::common::{CommonGoal, MoveToBlock, TargetFilter};
 use crate::mob::fam::{GroupData, SpawnReason};
 use crate::mob::goals::flag;
 use crate::mob::kinds::Kind;
 use crate::mob::nav::MoveKind;
 use crate::mob::{MobData, Tick};
-use crate::survival::rules::Rule;
+use crate::rules::Rule;
+use crate::state::Level;
 
 /// `Rabbit.Variant.EVIL`, the killer bunny.
 pub const EVIL: i32 = 99;
 
-/// The rabbit goals.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// `RabbitPanicGoal`.
-    Panic { pos: Vec3 },
-    /// `RabbitAvoidEntityGoal` (not for killer bunnies).
-    Avoid(CommonGoal),
-    /// `RaidGardenGoal`.
-    RaidGarden {
-        base: MoveToBlock,
-        wants_to_raid: bool,
-        can_raid: bool,
-    },
-}
+pub use crate::state::mob::fam::companion::rabbit::Goal;
 
 pub fn flags(g: &Goal) -> u8 {
     match g {
@@ -77,7 +65,13 @@ pub fn register_goals(m: &mut MobData) {
     g.add(1, fam(FamGoal::ClimbPowderSnow));
     g.add(1, fam(FamGoal::Rabbit(Goal::Panic { pos: Vec3::ZERO })));
     g.add(2, G::breed(0.8));
-    g.add(3, G::tempt(1.0, TemptItems::Tag("minecraft:rabbit_food")));
+    g.add(
+        3,
+        G::tempt(
+            1.0,
+            TemptItems::Tag(soulshale_data::tags::item::RABBIT_FOOD),
+        ),
+    );
     let players: TargetFilter = player;
     let wolves: TargetFilter = wolf;
     let monsters: TargetFilter = crate::mob::common::enemy;
@@ -175,10 +169,7 @@ pub fn breed_offspring(
     child: &mut MobData,
     r: &mut LegacyRandom,
 ) {
-    let ctx = SpawnContext::simple(
-        crate::survival::rules::Difficulty::Normal,
-        SpawnReason::Breeding,
-    );
+    let ctx = SpawnContext::simple(crate::rules::Difficulty::Normal, SpawnReason::Breeding);
     let mut v = random_variant(&ctx, r);
     if r.next_int_bounded(20) != 0 {
         v = if r.next_boolean() {
@@ -342,7 +333,7 @@ pub fn move_control(t: &mut Tick<'_, '_>) -> bool {
 
 /// The killer bunny's attack sound.
 pub fn do_hurt_target(t: &mut Tick<'_, '_>, target: EntityId) -> Option<bool> {
-    let r = crate::mob::combat::base_mob_attack(t, target);
+    let r = crate::mob::combat::base_mob_attack(t.level.game_data(), t, target);
     if r && t.mob_ref().variant == EVIL {
         let pitch = {
             let r = &mut t.mob().random;
@@ -368,7 +359,7 @@ fn raid_target(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
         return false;
     }
     let crop = t.level.block(BlockPos::new(pos.x, pos.y + 1, pos.z));
-    crop.block().name() == "minecraft:carrots" && crop.value("age") == Some("7")
+    crop.block().name() == "minecraft:carrots" && crop.get(AGE) == Some(7)
 }
 
 pub fn can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
@@ -377,11 +368,7 @@ pub fn can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
             let panics = t
                 .mob_ref()
                 .last_damage_source(t.game_time())
-                .is_some_and(|k| {
-                    t.env
-                        .types
-                        .is(k, crate::survival::damage::tag::PANIC_CAUSES)
-                });
+                .is_some_and(|k| t.env.types.is(k, crate::state::damage::tag::PANIC_CAUSES));
             if !panics {
                 return false;
             }
@@ -466,11 +453,11 @@ pub fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
             if base.reached_target {
                 let crop = t.level.block(target);
                 if *can_raid && crop.block().name() == "minecraft:carrots" {
-                    let age: i32 = crop.value("age").and_then(|a| a.parse().ok()).unwrap_or(0);
+                    let age: i32 = crop.get(AGE).unwrap_or(0);
                     let eaten = if age == 0 {
                         Some(soulshale_data::block::BlockState::AIR)
                     } else {
-                        crop.with("age", &(age - 1).to_string())
+                        crop.with(AGE, age - 1)
                     };
                     if eaten.is_some_and(|s| !t.may_change_block(target, s)) {
                         // a plugin keeps the carrots
@@ -482,10 +469,10 @@ pub fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
                             soulshale_data::block::BlockState::AIR,
                             2,
                         ));
-                    } else if let Some(s) = crop.with("age", &(age - 1).to_string()) {
+                    } else if let Some(s) = crop.with(AGE, age - 1) {
                         t.cx.actions
                             .push(crate::mob::WorldAction::SetBlock(target, s, 2));
-                        let block_change = crate::level::game_event::events().block_change;
+                        let block_change = crate::game_events::events().block_change;
                         crate::mob::living::post_game_event(
                             t,
                             block_change,

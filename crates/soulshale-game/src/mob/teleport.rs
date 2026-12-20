@@ -1,15 +1,17 @@
 //! `LivingEntity.randomTeleport`: a mob moves to a spot below a target position, on a block
 //! of `#entities_can_teleport_to`, avoiding blocks a predicate rejects.
 
+use crate::actions::{Game, RidingActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::EntityId;
 
 use super::physics;
-use crate::entities::Entities;
-use crate::level::Level;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 
 /// `randomTeleport(x, y, z, showParticles, avoid)`: walks down from the target (clamped into
 /// the world border) to the first block of `#entities_can_teleport_to`; that block and the
@@ -21,7 +23,7 @@ pub fn random_teleport(
     ents: &mut Entities,
     id: EntityId,
     to: Vec3,
-    avoid: &str,
+    avoid: soulshale_data::tags::BlockTag,
 ) -> bool {
     let to = level.border.clamp_vec(to.x, to.y, to.z);
     let mut pos = BlockPos::containing(to.x, to.y, to.z);
@@ -32,8 +34,12 @@ pub fn random_teleport(
     while pos.y > level.min_y() {
         pos = BlockPos::new(pos.x, pos.y - 1, pos.z);
         let state = level.block(pos);
-        if super::spawn::in_block_tag(state, "minecraft:entities_can_teleport_to") {
-            if super::spawn::in_block_tag(state, avoid) {
+        if super::spawn::in_block_tag(
+            level.game_data(),
+            state,
+            soulshale_data::tags::block::ENTITIES_CAN_TELEPORT_TO,
+        ) {
+            if super::spawn::in_block_tag(level.game_data(), state, avoid) {
                 return false;
             }
             let Some(dims) = ents.store.get(id).map(|e| e.dims()) else {
@@ -56,7 +62,7 @@ pub fn random_teleport(
                 for yy in lo.y..=hi.y {
                     for z in lo.z..=hi.z {
                         let b = level.block(BlockPos::new(x, yy, z));
-                        if super::spawn::in_block_tag(b, avoid) {
+                        if super::spawn::in_block_tag(level.game_data(), b, avoid) {
                             return false;
                         }
                     }
@@ -101,7 +107,7 @@ pub fn consume_teleport(
         let y = (old.y + (m.random.next_double() - 0.5) * diameter).clamp(min_y, max_y);
         let z = old.z + (m.random.next_double() - 0.5) * diameter;
         if ents.vehicle_of(id).is_some() {
-            crate::riding::stop_riding(ents, env, id);
+            Game::stop_riding(ents, env, id);
         }
         let Some(old) = ents.store.get(id).map(|e| e.pos()) else {
             return false;
@@ -111,7 +117,7 @@ pub fn consume_teleport(
             ents,
             id,
             Vec3::new(x, y, z),
-            "minecraft:consumable_does_not_teleport_to",
+            soulshale_data::tags::block::CONSUMABLE_DOES_NOT_TELEPORT_TO,
         ) {
             continue;
         }
@@ -124,7 +130,7 @@ pub fn consume_teleport(
             e.kind() == soulshale_data::entity::ids::FOX,
         );
         // `broadcastEntityEvent(this, 46)`: the teleport particles.
-        env.out.push(crate::survival::Effect::Tracking {
+        env.out.push(crate::output::Effect::Tracking {
             entity: id,
             with_self: false,
             packet: soulshale_protocol::SharedPacket::of(
@@ -134,9 +140,9 @@ pub fn consume_teleport(
                 },
             ),
         });
-        crate::survival::game_event(
+        crate::output::game_event(
             env.out,
-            crate::level::game_event::events().teleport,
+            crate::game_events::events().teleport,
             old,
             Some(id),
         );
@@ -145,7 +151,7 @@ pub fn consume_teleport(
         } else {
             ("minecraft:item.chorus_fruit.teleport", SoundSource::Players)
         };
-        crate::survival::play_sound(
+        crate::output::play_sound(
             env.out,
             None,
             at,
@@ -153,7 +159,7 @@ pub fn consume_teleport(
             source,
             1.0,
             1.0,
-            crate::survival::sound_seed(),
+            crate::output::sound_seed(env.seeds),
         );
         if directional_particles {
             let origin = BlockPos::containing(old.x, old.y, old.z);

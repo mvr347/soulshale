@@ -11,7 +11,12 @@ impl ServerWorld {
     /// destination are placed first (Vanilla teleports them in the tick they enter the portal),
     /// then the players leave like at a disconnect (`PlayerList.removeAll`: their crafting
     /// grid and cursor drop, they and their vehicle are saved) before the world saves.
-    pub(crate) fn stop(&mut self, global: &Global, save: bool) {
+    pub(crate) fn stop(
+        &mut self,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+        save: bool,
+    ) {
         if save {
             self.place_waiting_arrivals(global);
             let players: Vec<_> = self
@@ -21,11 +26,10 @@ impl ServerWorld {
                 .map(|(id, _)| id)
                 .collect();
             for id in players {
-                self.players.leave(&mut self.level, global, id, None);
+                self.players.leave(&mut self.level, global, frame, id, None);
             }
         }
         self.save(true, !save);
-        crate::blocklog::stop_world(self, global);
     }
 
     /// Loads the chunks the waiting travellers need now and places them.
@@ -40,10 +44,10 @@ impl ServerWorld {
         for (center, radius) in areas {
             for x in center.x - radius..=center.x + radius {
                 for z in center.z - radius..=center.z + radius {
-                    self.level.chunks.load_now(ChunkPos::new(x, z));
+                    self.level.load_chunk(ChunkPos::new(x, z));
                 }
             }
         }
-        self.place_arrivals(global);
+        self.place_arrivals(global, &std::sync::Arc::clone(&self.frame));
     }
 }

@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, ChunkPos};
-use soulshale_worldgen::behaviour as shared;
+use soulshale_block as shared;
 
 use super::tiles::{PHASE_PART, Phases};
 use super::timings::{BlockCost, Timer, Untimed};
@@ -24,16 +24,21 @@ impl Level {
     /// `tickTime`: the game time advances.
     pub fn tick_time(&mut self) {
         self.handling_tick = true;
-        self.game_time += 1;
-        self.chunks.set_game_time(self.game_time);
-        self.entities.game_time = self.game_time;
+        self.set_game_time(self.game_time + 1);
     }
 
-    /// Sets the game time: all worlds run on the overworld's (`DerivedLevelData`).
+    /// Sets the game time: all worlds run on the overworld's (`DerivedLevelData`). The level
+    /// owns it; its chunks (scheduled ticks) and entities keep copies set only here.
     pub fn set_game_time(&mut self, game_time: i64) {
         self.game_time = game_time;
         self.chunks.set_game_time(game_time);
         self.entities.game_time = game_time;
+        // NearestLivingEntitySensor refreshes its list every 20 ticks.
+        if game_time % 20 == 0 && !self.entities.removed_mobs.is_empty() {
+            self.entities
+                .removed_mobs
+                .retain(|_, (_, _, at)| game_time.wrapping_sub(*at) < 20);
+        }
     }
 
     /// `blockTicks.tick(...)` and `fluidTicks.tick(...)`: the scheduled ticks due now, block
@@ -57,11 +62,9 @@ impl Level {
             if state.block().0 == kind
                 && let Some(tick) = self.behaviours.get(state.block()).tick
             {
-                let scope = self.log_cause_begin_if(|| super::block_log::block_tick_cause(state));
                 let mark = timer.start();
                 tick(self, state, pos);
                 timer.record(pos, mark, || BlockCost::BlockTick(kind));
-                self.log_cause_end(scope);
             }
         }
         self.chunks
@@ -71,11 +74,9 @@ impl Level {
             let state = self.block(pos);
             let fluid = state.fluid_state();
             if !fluid.is_empty() && fluid.info().fluid == kind {
-                let scope = self.log_cause_begin(|_| super::block_log::fluid_cause(fluid));
                 let mark = timer.start();
                 fluid::tick(self, pos, state, fluid);
                 timer.record(pos, mark, || BlockCost::FluidTick(kind));
-                self.log_cause_end(scope);
             }
         }
     }
@@ -86,27 +87,46 @@ impl Level {
         let mut ready = Vec::new();
         self.chunks.take_post_processing(&mut ready);
         for (_, marks) in ready {
-            for pos in marks {
-                let state = self.block(pos);
-                let fluid = state.fluid_state();
-                if !fluid.is_empty() {
-                    fluid::tick(self, pos, state, fluid);
+            self.post_process_marks(marks);
+        }
+    }
+
+    /// Test harnesses (the recorder's settle of a snapshot,
+    /// [`Chunks::set_defer_ticking`](soulshale_world::chunks::Chunks::set_defer_ticking)):
+    /// `ChunkMap.prepareTickingChunk` of every chunk that waits to start ticking, one after
+    /// another by x, then z: its post-processing, then its stored ticks join the queues.
+    /// Then the block entity tickers the chunks added meanwhile go in the order of their chunks
+    /// ([`Level::set_defer_ticking`]).
+    pub fn start_ticking_in_order(&mut self) {
+        for pos in self.chunks.ticking_starts() {
+            let marks = self.chunks.take_post_processing_of(pos);
+            self.post_process_marks(marks);
+            self.chunks.start_ticking_chunk(pos);
+        }
+        self.order_new_tickers();
+    }
+
+    fn post_process_marks(&mut self, marks: Vec<BlockPos>) {
+        for pos in marks {
+            let state = self.block(pos);
+            let fluid = state.fluid_state();
+            if !fluid.is_empty() {
+                fluid::tick(self, pos, state, fluid);
+            }
+            if block::is_liquid(state) {
+                if let Some(tick) = self.behaviours.get(state.block()).tick {
+                    tick(self, state, pos);
                 }
-                if block::is_liquid(state) {
-                    if let Some(tick) = self.behaviours.get(state.block()).tick {
-                        tick(self, state, pos);
-                    }
-                } else {
-                    let new = shared::update_from_neighbour_shapes(self, state, pos);
-                    if new != state {
-                        self.set_block(
-                            pos,
-                            new,
-                            update::INVISIBLE
-                                | update::KNOWN_SHAPE
-                                | update::SKIP_BLOCK_ENTITY_SIDEEFFECTS,
-                        );
-                    }
+            } else {
+                let new = shared::update_from_neighbour_shapes(self, state, pos);
+                if new != state {
+                    self.set_block(
+                        pos,
+                        new,
+                        update::INVISIBLE
+                            | update::KNOWN_SHAPE
+                            | update::SKIP_BLOCK_ENTITY_SIDEEFFECTS,
+                    );
                 }
             }
         }
@@ -276,7 +296,7 @@ impl Level {
     #[cold]
     #[inline(never)]
     fn random_tick_timed(&mut self, pos: BlockPos, state: BlockState) {
-        let start = std::time::Instant::now();
+        let start = soulshale_platform::time::now();
         self.random_tick_untimed(pos, state);
         if let Some(timings) = self.timings.as_mut() {
             timings.record(pos, start, || BlockCost::RandomTick(state.block().0));
@@ -290,7 +310,7 @@ impl Level {
             block::weather::tick_precipitation(self, pos);
             return;
         }
-        let start = std::time::Instant::now();
+        let start = soulshale_platform::time::now();
         block::weather::tick_precipitation(self, pos);
         if let Some(timings) = self.timings.as_mut() {
             timings.record(pos, start, || BlockCost::Precipitation);
@@ -306,9 +326,7 @@ impl Level {
         }
         let fluid = state.fluid_state();
         if fluid.info().random_ticks {
-            let scope = self.log_cause_begin(|_| super::block_log::fluid_cause(fluid));
             fluid::random_tick(self, pos, fluid);
-            self.log_cause_end(scope);
         }
     }
 
@@ -376,13 +394,12 @@ impl Level {
             let Some(trigger) = self.behaviours.get(state.block()).trigger_event else {
                 continue;
             };
-            let scope = self.log_cause_begin_if(|| super::block_log::block_event_cause(state));
             let mark = timer.start();
             let ran = trigger(self, state, event.pos, event.a, event.b);
             timer.record(event.pos, mark, || BlockCost::BlockEvent(state.block().0));
-            self.log_cause_end(scope);
             if ran {
                 self.output.block_events.push(event);
+                self.output.order.push(super::EventKind::Block);
             }
         }
         // `blockEvents.addAll(blockEventsToReschedule)`.

@@ -7,12 +7,11 @@ use soulshale_data::entity::ids;
 use soulshale_game::entities::{Entities, is_mob_kind};
 use soulshale_game::level::Level;
 use soulshale_game::minecart::{self, MinecartKind};
-use soulshale_game::mob::activation::Decision;
-use soulshale_game::mob::boss::special::{self, is_special_kind};
-use soulshale_game::mob::{self, projectile};
+use soulshale_game::mob::{self, Decision, is_special_kind};
 use soulshale_game::portal;
-use soulshale_game::survival::rules::GameRules;
+use soulshale_game::survival::GameRules;
 use soulshale_game::vehicle::{self, BoatKind};
+use soulshale_world::chunks::Visibility;
 use soulshale_world::entity::EntityId;
 
 use super::{ItemTick, WorldMobs};
@@ -24,11 +23,15 @@ use crate::survival::{WorldBlocks, WorldSurvival, raining_at};
 pub(super) struct PhaseRun<'a> {
     pub(super) survival: &'a mut WorldSurvival,
     pub(super) global: &'a Global,
+    /// The server's handle and operator tools.
+    pub(super) frame: &'a std::sync::Arc<crate::frame::Frame>,
     pub(super) state: &'a crate::level::LevelState,
     pub(super) dimension: &'a str,
     pub(super) rules: &'a GameRules,
     pub(super) hooks: &'a crate::plugins::Hooks<'a>,
     pub(super) items: ItemTick,
+    /// The players' `ServerPlayer.tick`.
+    pub(super) players: &'a crate::players::PlayerWalk<'a>,
     pub(super) in_end: bool,
     /// Whether the activation range is on (`performance.activation-range`).
     pub(super) activation: bool,
@@ -52,8 +55,14 @@ impl WorldMobs {
         ents: &mut Entities,
         id: EntityId,
     ) {
-        let (global, state, dimension, rules, hooks) =
-            (run.global, run.state, run.dimension, run.rules, run.hooks);
+        let (global, frame, state, dimension, rules, hooks) = (
+            run.global,
+            run.frame,
+            run.state,
+            run.dimension,
+            run.rules,
+            run.hooks,
+        );
         let (in_end, activation, items) = (run.in_end, run.activation, &run.items);
         let survival = &mut *run.survival;
         let tnt_left = &mut run.tnt_left;
@@ -73,7 +82,7 @@ impl WorldMobs {
                 return;
             }
             std::mem::swap(&mut level.entities, ents);
-            self.tick_bolt(level, survival, global, dimension, id);
+            self.tick_bolt(level, survival, global, frame, dimension, id);
             std::mem::swap(&mut level.entities, ents);
             return;
         }
@@ -83,7 +92,7 @@ impl WorldMobs {
                 return;
             }
             std::mem::swap(&mut level.entities, ents);
-            soulshale_game::block::trial_spawner::tick_item_spawner(level, id);
+            soulshale_game::block::tick_item_spawner(level, id);
             std::mem::swap(&mut level.entities, ents);
             return;
         }
@@ -122,7 +131,7 @@ impl WorldMobs {
             if !burn.is_none() {
                 // Rare: the item took fire or lava damage.
                 std::mem::swap(&mut level.entities, ents);
-                soulshale_game::item_entity::burn_effects(level, id, burn);
+                soulshale_game::item_entity::burn_effects(level, id, &burn);
                 std::mem::swap(&mut level.entities, ents);
             }
             portal::enter_portals(level, &mut *ents, id, &mut self.cx.gateways);
@@ -142,14 +151,18 @@ impl WorldMobs {
                 }
                 *left -= 1;
             }
-            self.tick_gravity_entity(level, ents, survival, global, dimension, id);
+            self.tick_gravity_entity(level, ents, survival, global, frame, dimension, id);
+            return;
+        }
+        if kind == ids::PLAYER {
+            run.players.tick(level, ents, id);
             return;
         }
         let is_mob = is_mob_kind(kind);
         let is_special = is_special_kind(kind);
         let is_boat = BoatKind::of(kind).is_some();
         let is_minecart = MinecartKind::of(kind).is_some();
-        let is_missile = soulshale_game::mob::missile::is_missile_kind(kind);
+        let is_missile = soulshale_game::mob::is_missile_kind(kind);
         let is_decor = soulshale_game::decoration::ticks(kind);
         if !is_mob
             && !is_special
@@ -157,7 +170,7 @@ impl WorldMobs {
             && !is_minecart
             && !is_missile
             && !is_decor
-            && !projectile::is_arrow_kind(kind)
+            && !mob::is_arrow_kind(kind)
             && kind != ids::EXPERIENCE_ORB
             && kind != ids::AREA_EFFECT_CLOUD
         {
@@ -165,6 +178,10 @@ impl WorldMobs {
         }
         let chunk = BlockPos::containing(pos.x, pos.y, pos.z).chunk();
         if !level.is_block_ticking(chunk) {
+            // `checkDespawn` runs for the whole tick list, also outside the simulation distance.
+            if is_mob && level.chunks.visibility(chunk) == Visibility::Ticking {
+                self.despawn_idle(ents, state.difficulty(), id);
+            }
             return;
         }
         if kind == ids::EXPERIENCE_ORB {
@@ -185,12 +202,20 @@ impl WorldMobs {
                 Decision::Active => {}
                 Decision::Throttled => self.cx.ai_throttled = true,
                 Decision::Inactive => {
+                    if self.despawn_idle(ents, state.difficulty(), id) {
+                        return;
+                    }
                     if let Some(m) = ents.mob_mut(id) {
-                        soulshale_game::mob::activation::age(m);
+                        soulshale_game::mob::activation_age(m);
                     }
                     return;
                 }
-                Decision::Think => think = true,
+                Decision::Think => {
+                    if self.despawn_idle(ents, state.difficulty(), id) {
+                        return;
+                    }
+                    think = true;
+                }
             }
         }
         // Throwables handle portals inside their tick (`ThrowableProjectile.tick`).
@@ -208,9 +233,12 @@ impl WorldMobs {
             let chunks = &level.chunks;
             let raining = move |pos| raining_at(chunks, climate.as_deref(), &weather, pos);
             let mut no_gateway = |_| false;
-            let names = |name: &str, uuid| crate::scoreboard::display_name(global, name, uuid);
-            let teams = |holder: &str| crate::scoreboard::entity_team(global, holder);
+            let names =
+                |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
+            let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
             let mut env = survival.env(
+                level.game_data(),
+                &level.seeds,
                 &mut random,
                 state,
                 rules,
@@ -228,15 +256,15 @@ impl WorldMobs {
             } else if is_mob {
                 mob::tick(level_ref, &mut *ents, &mut env, &mut self.cx, id);
             } else if is_special {
-                special::tick(level_ref, &mut *ents, &mut env, &mut self.cx, id);
+                mob::special_tick(level_ref, &mut *ents, &mut env, &mut self.cx, id);
             } else if is_boat {
                 vehicle::tick_boat(level_ref, &mut *ents, &mut env, &mut self.cx, id);
             } else if is_minecart {
                 minecart::tick(level_ref, &mut *ents, &mut env, &mut self.cx, id);
-            } else if projectile::is_arrow_kind(kind) {
-                projectile::tick_arrow(level_ref, &mut *ents, &mut env, &mut self.cx, id);
+            } else if mob::is_arrow_kind(kind) {
+                mob::tick_arrow(level_ref, &mut *ents, &mut env, &mut self.cx, id);
             } else if is_missile {
-                soulshale_game::mob::missile::tick(
+                soulshale_game::mob::missile_tick(
                     level_ref,
                     &mut *ents,
                     &mut env,
@@ -244,7 +272,7 @@ impl WorldMobs {
                     id,
                 );
             } else if kind == ids::AREA_EFFECT_CLOUD {
-                soulshale_game::effect::cloud::tick(
+                soulshale_game::effect::cloud_tick(
                     level_ref,
                     &mut *ents,
                     &mut env,
@@ -259,7 +287,7 @@ impl WorldMobs {
         self.cx.ai_throttled = false;
         if !self.cx.actions.is_empty() || !self.cx.dragon_events.is_empty() {
             std::mem::swap(&mut level.entities, ents);
-            self.apply_actions(level, survival, global, dimension);
+            self.apply_actions(level, survival, global, frame, dimension);
             std::mem::swap(&mut level.entities, ents);
         }
         if !throwable && !think {
@@ -269,5 +297,20 @@ impl WorldMobs {
             ents.despawn_removed_mob(id);
         }
         self.cx.despawn_removed(&mut *ents);
+    }
+
+    /// `checkDespawn` of a mob that does not tick ([`mob::living::check_despawn_idle`]);
+    /// a despawned mob leaves the world. Returns whether it did.
+    fn despawn_idle(
+        &mut self,
+        ents: &mut Entities,
+        difficulty: soulshale_game::survival::Difficulty,
+        id: EntityId,
+    ) -> bool {
+        if !mob::check_despawn_idle(ents, &self.cx, difficulty, id) {
+            return false;
+        }
+        ents.despawn_removed_mob(id);
+        true
     }
 }

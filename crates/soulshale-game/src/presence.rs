@@ -6,46 +6,30 @@
 //! threads) the worlds tick in, as Vanilla's levels see the players after the previous
 //! connection tick.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
 
 use soulshale_base::Vec3;
 
-/// An online player as another world sees it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RemotePlayer {
-    /// `getEyePosition()`.
-    pub eye: Vec3,
-    /// `position()` (feet).
-    pub pos: Vec3,
-    /// `getYRot()` and `getXRot()` in degrees.
-    pub rot: (f32, f32),
-    /// `isAlive()`.
-    pub alive: bool,
-    /// `isSpectator()`.
-    pub spectator: bool,
-    /// The world the player is in (the server's world number).
-    pub world: u16,
-    /// Whether the player is vanished and sees vanished players (`/soulshale vanish`).
-    pub vanish: crate::player::chunks::Vanish,
-}
-
-/// What a player's world last published of it ([`Presence::publish`]).
-#[derive(Debug, Default)]
-pub struct Presence(Mutex<Slots>);
-
-#[derive(Debug, Default)]
-struct Slots {
-    /// The server tick of `now`.
-    tick: u64,
-    now: Option<RemotePlayer>,
-    /// The value of the tick before `tick`.
-    before: Option<RemotePlayer>,
-}
+pub use crate::state::presence::{Elsewhere, PlayersElsewhere, Presence, RemotePlayer};
 
 impl Presence {
+    /// The connection's default visibility, also while the player changes worlds.
+    pub fn hidden_by_default(&self) -> bool {
+        self.hidden.load(Ordering::Acquire)
+    }
+
+    /// Publishes an owner change to the entity flag immediately for command completions.
+    pub fn set_hidden_by_default(&self, hidden: bool) {
+        self.hidden.store(hidden, Ordering::Release);
+    }
+
     /// The player as it is at the end of server tick `tick`.
     pub fn publish(&self, tick: u64, player: RemotePlayer) {
-        let mut s = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut s = self
+            .positions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if s.tick != tick {
             s.before = s.now;
             s.tick = tick;
@@ -55,27 +39,21 @@ impl Presence {
 
     /// The player as its world published it last.
     pub fn latest(&self) -> Option<RemotePlayer> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).now
+        self.positions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .now
     }
 
     /// The player as published before server tick `tick`.
     pub fn read(&self, tick: u64) -> Option<RemotePlayer> {
-        let s = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let s = self
+            .positions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if s.tick >= tick { s.before } else { s.now }
     }
 }
-
-/// The online players of the other worlds, by UUID.
-pub trait PlayersElsewhere: Send + Sync {
-    /// The player `uuid` when it is online in another world.
-    fn find(&self, uuid: u128) -> Option<RemotePlayer>;
-    /// The server tick the world runs now (what [`Self::find`] reads is from before it).
-    fn set_tick(&self, _tick: u64) {}
-}
-
-/// The [`PlayersElsewhere`] of a world's entities; none without other worlds.
-#[derive(Clone, Default)]
-pub struct Elsewhere(pub Option<Arc<dyn PlayersElsewhere>>);
 
 impl std::fmt::Debug for Elsewhere {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -102,7 +80,7 @@ impl Elsewhere {
 }
 
 /// Publishes where every player of world `world` is at the end of server tick `tick`.
-pub fn publish(entities: &crate::entities::Entities, world: u16, tick: u64) {
+pub fn publish(entities: &crate::state::Entities, world: u16, tick: u64) {
     for (id, p) in entities.all_players() {
         let Some(e) = entities.store.get(id) else {
             continue;
@@ -119,7 +97,6 @@ pub fn publish(entities: &crate::entities::Entities, world: u16, tick: u64) {
                 alive: !p.survival.is_dead_or_dying(),
                 spectator: p.game_mode == soulshale_config::GameMode::Spectator,
                 world,
-                vanish: p.connection.chunks.vanish,
             },
         );
     }
@@ -141,7 +118,6 @@ mod tests {
             alive: true,
             spectator: false,
             world: 0,
-            vanish: crate::player::chunks::Vanish::default(),
         };
         p.publish(4, at(4.0));
         assert_eq!(p.read(5), Some(at(4.0)));

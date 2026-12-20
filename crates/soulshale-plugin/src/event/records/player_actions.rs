@@ -13,13 +13,14 @@ use crate::event::Event;
 #[derive(Debug)]
 pub struct CustomClickEvent<'a> {
     raw: &'a mut abi::events::CustomClickEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for CustomClickEvent<'a> {
     type Raw = abi::events::CustomClickEvent;
 
-    fn wrap(raw: &'a mut abi::events::CustomClickEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::CustomClickEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -44,14 +45,12 @@ impl<'a> CustomClickEvent<'a> {
 
     ///  The action's id, e.g. `myplugin:confirm`.
     pub fn id(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.id) }
+        self.lent.str(self.raw.id)
     }
 
     ///  The action's payload as SNBT (a dialog's inputs as a compound); empty without one.
     pub fn payload(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.payload) }
+        self.lent.str(self.raw.payload)
     }
 }
 
@@ -61,13 +60,14 @@ impl<'a> CustomClickEvent<'a> {
 #[derive(Debug)]
 pub struct AdvancementCriterionEvent<'a> {
     raw: &'a mut abi::events::AdvancementCriterionEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for AdvancementCriterionEvent<'a> {
     type Raw = abi::events::AdvancementCriterionEvent;
 
-    fn wrap(raw: &'a mut abi::events::AdvancementCriterionEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::AdvancementCriterionEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -92,14 +92,12 @@ impl<'a> AdvancementCriterionEvent<'a> {
 
     ///  The advancement, e.g. `minecraft:story/mine_stone`.
     pub fn advancement(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.advancement) }
+        self.lent.str(self.raw.advancement)
     }
 
     ///  The criterion's name.
     pub fn criterion(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.criterion) }
+        self.lent.str(self.raw.criterion)
     }
 }
 
@@ -114,7 +112,7 @@ pub struct FoodLevelEvent<'a> {
 impl<'a> Event<'a> for FoodLevelEvent<'a> {
     type Raw = abi::events::FoodLevelEvent;
 
-    fn wrap(raw: &'a mut abi::events::FoodLevelEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::FoodLevelEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -166,7 +164,7 @@ pub struct BucketEvent<'a> {
 impl<'a> Event<'a> for BucketEvent<'a> {
     type Raw = abi::events::BucketEvent;
 
-    fn wrap(raw: &'a mut abi::events::BucketEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::BucketEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -238,13 +236,14 @@ impl<'a> BucketEvent<'a> {
 #[derive(Debug)]
 pub struct LocaleChangeEvent<'a> {
     raw: &'a mut abi::events::LocaleChangeEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for LocaleChangeEvent<'a> {
     type Raw = abi::events::LocaleChangeEvent;
 
-    fn wrap(raw: &'a mut abi::events::LocaleChangeEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::LocaleChangeEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -269,8 +268,7 @@ impl<'a> LocaleChangeEvent<'a> {
 
     ///  The new language, e.g. `en_us`.
     pub fn locale(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.locale) }
+        self.lent.str(self.raw.locale)
     }
 }
 
@@ -285,7 +283,7 @@ pub struct PickupArrowEvent<'a> {
 impl<'a> Event<'a> for PickupArrowEvent<'a> {
     type Raw = abi::events::PickupArrowEvent;
 
-    fn wrap(raw: &'a mut abi::events::PickupArrowEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::PickupArrowEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -336,7 +334,7 @@ pub struct EggThrowEvent<'a> {
 impl<'a> Event<'a> for EggThrowEvent<'a> {
     type Raw = abi::events::EggThrowEvent;
 
-    fn wrap(raw: &'a mut abi::events::EggThrowEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::EggThrowEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -408,13 +406,14 @@ impl<'a> EggThrowEvent<'a> {
 #[derive(Debug)]
 pub struct RecipeBookClickEvent<'a> {
     raw: &'a mut abi::events::RecipeBookClickEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for RecipeBookClickEvent<'a> {
     type Raw = abi::events::RecipeBookClickEvent;
 
-    fn wrap(raw: &'a mut abi::events::RecipeBookClickEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::RecipeBookClickEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -439,8 +438,7 @@ impl<'a> RecipeBookClickEvent<'a> {
 
     ///  The recipe, e.g. `minecraft:oak_planks`.
     pub fn recipe(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.recipe) }
+        self.lent.str(self.raw.recipe)
     }
 
     ///  Whether as many as possible are placed (shift click); changeable.
@@ -460,13 +458,14 @@ impl<'a> RecipeBookClickEvent<'a> {
 #[derive(Debug)]
 pub struct ClientOptionsEvent<'a> {
     raw: &'a mut abi::events::ClientOptionsEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for ClientOptionsEvent<'a> {
     type Raw = abi::events::ClientOptionsEvent;
 
-    fn wrap(raw: &'a mut abi::events::ClientOptionsEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::ClientOptionsEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -491,8 +490,7 @@ impl<'a> ClientOptionsEvent<'a> {
 
     ///  The language, e.g. `en_us`.
     pub fn locale(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.locale) }
+        self.lent.str(self.raw.locale)
     }
 
     ///  The view distance in chunks.
@@ -548,7 +546,7 @@ pub struct ClientLoadedEvent<'a> {
 impl<'a> Event<'a> for ClientLoadedEvent<'a> {
     type Raw = abi::events::ClientLoadedEvent;
 
-    fn wrap(raw: &'a mut abi::events::ClientLoadedEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::ClientLoadedEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -584,7 +582,7 @@ pub struct InputEvent<'a> {
 impl<'a> Event<'a> for InputEvent<'a> {
     type Raw = abi::events::InputEvent;
 
-    fn wrap(raw: &'a mut abi::events::InputEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::InputEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -625,7 +623,7 @@ pub struct ArmSwingEvent<'a> {
 impl<'a> Event<'a> for ArmSwingEvent<'a> {
     type Raw = abi::events::ArmSwingEvent;
 
-    fn wrap(raw: &'a mut abi::events::ArmSwingEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::ArmSwingEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -666,7 +664,7 @@ pub struct UnknownEntityEvent<'a> {
 impl<'a> Event<'a> for UnknownEntityEvent<'a> {
     type Raw = abi::events::UnknownEntityEvent;
 
-    fn wrap(raw: &'a mut abi::events::UnknownEntityEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::UnknownEntityEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -723,7 +721,7 @@ pub struct RecipeBookSettingsEvent<'a> {
 impl<'a> Event<'a> for RecipeBookSettingsEvent<'a> {
     type Raw = abi::events::RecipeBookSettingsEvent;
 
-    fn wrap(raw: &'a mut abi::events::RecipeBookSettingsEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::RecipeBookSettingsEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -769,13 +767,14 @@ impl<'a> RecipeBookSettingsEvent<'a> {
 #[derive(Debug)]
 pub struct ConnectionCloseEvent<'a> {
     raw: &'a mut abi::events::ConnectionCloseEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for ConnectionCloseEvent<'a> {
     type Raw = abi::events::ConnectionCloseEvent;
 
-    fn wrap(raw: &'a mut abi::events::ConnectionCloseEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::ConnectionCloseEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -800,14 +799,12 @@ impl<'a> ConnectionCloseEvent<'a> {
 
     ///  Its name.
     pub fn name(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.name) }
+        self.lent.str(self.raw.name)
     }
 
     ///  Its IP address.
     pub fn address(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.address) }
+        self.lent.str(self.raw.address)
     }
 }
 
@@ -817,13 +814,14 @@ impl<'a> ConnectionCloseEvent<'a> {
 #[derive(Debug)]
 pub struct SpawnLocationEvent<'a> {
     raw: &'a mut abi::events::SpawnLocationEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for SpawnLocationEvent<'a> {
     type Raw = abi::events::SpawnLocationEvent;
 
-    fn wrap(raw: &'a mut abi::events::SpawnLocationEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::SpawnLocationEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -848,8 +846,7 @@ impl<'a> SpawnLocationEvent<'a> {
 
     ///  Its name.
     pub fn name(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.name) }
+        self.lent.str(self.raw.name)
     }
 
     ///  Whether the server has no saved data of the player (its first join).
@@ -875,13 +872,14 @@ impl<'a> SpawnLocationEvent<'a> {
 #[derive(Debug)]
 pub struct ServerCommandEvent<'a> {
     raw: &'a mut abi::events::ServerCommandEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for ServerCommandEvent<'a> {
     type Raw = abi::events::ServerCommandEvent;
 
-    fn wrap(raw: &'a mut abi::events::ServerCommandEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::ServerCommandEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -906,20 +904,18 @@ impl<'a> ServerCommandEvent<'a> {
 
     ///  The command line without `/`.
     pub fn command(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.command) }
+        self.lent.str(self.raw.command)
     }
 
     ///  Replaces the command line that runs (plain).
     pub fn set_command(&mut self, text: &crate::Text) {
-        crate::event::set_text(self.raw.command_out, text);
+        self.lent.set_text(self.raw.command_out, text);
     }
 
     ///  Since 1.15. The address of the RCON client (`host:port`), empty for the console;
     ///  read it only when the header's size covers it.
     pub fn address(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.address) }
+        self.lent.str(self.raw.address)
     }
 }
 
@@ -929,13 +925,14 @@ impl<'a> ServerCommandEvent<'a> {
 #[derive(Debug)]
 pub struct UnknownCommandEvent<'a> {
     raw: &'a mut abi::events::UnknownCommandEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for UnknownCommandEvent<'a> {
     type Raw = abi::events::UnknownCommandEvent;
 
-    fn wrap(raw: &'a mut abi::events::UnknownCommandEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::UnknownCommandEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -960,19 +957,17 @@ impl<'a> UnknownCommandEvent<'a> {
 
     ///  The command line without `/`.
     pub fn command(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.command) }
+        self.lent.str(self.raw.command)
     }
 
     ///  The error message as a JSON text component.
     pub fn message(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.message) }
+        self.lent.str(self.raw.message)
     }
 
     ///  Replaces the error message; an empty text sends none.
     pub fn set_message(&mut self, text: &crate::Text) {
-        crate::event::set_text(self.raw.message_out, text);
+        self.lent.set_text(self.raw.message_out, text);
     }
 }
 
@@ -987,7 +982,7 @@ pub struct VoiceEvent<'a> {
 impl<'a> Event<'a> for VoiceEvent<'a> {
     type Raw = abi::events::VoiceEvent;
 
-    fn wrap(raw: &'a mut abi::events::VoiceEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::VoiceEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -1014,5 +1009,439 @@ impl<'a> VoiceEvent<'a> {
     ///  `VOICE_SPEAK`: whether the player whispers (the shorter whisper distance).
     pub fn whispering(&self) -> bool {
         self.raw.whispering != 0
+    }
+}
+
+///  `TAB_COMPLETE`. Since 1.30.
+///
+/// The record of [`TabComplete`](super::super::TabComplete).
+#[derive(Debug)]
+pub struct TabCompleteEvent<'a> {
+    raw: &'a mut abi::events::TabCompleteEvent,
+    lent: crate::event::Lent,
+}
+
+impl<'a> Event<'a> for TabCompleteEvent<'a> {
+    type Raw = abi::events::TabCompleteEvent;
+
+    fn wrap(raw: &'a mut abi::events::TabCompleteEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
+    }
+
+    fn header(&self) -> &abi::EventHeader {
+        &self.raw.header
+    }
+
+    fn header_mut(&mut self) -> &mut abi::EventHeader {
+        &mut self.raw.header
+    }
+}
+
+impl<'a> TabCompleteEvent<'a> {
+    /// The record as the ABI passes it.
+    pub fn raw(&self) -> &abi::events::TabCompleteEvent {
+        self.raw
+    }
+
+    ///  The player.
+    pub fn player(&self) -> abi::Uuid {
+        self.raw.player
+    }
+
+    ///  The whole line as typed, with its `/` for a command.
+    pub fn line(&self) -> &'a str {
+        self.lent.str(self.raw.line)
+    }
+
+    ///  Where in `line` (a byte offset) the range starts that the suggestions replace;
+    ///  changeable.
+    pub fn start(&self) -> u32 {
+        self.raw.start
+    }
+
+    /// Changes `start`.
+    pub fn set_start(&mut self, value: u32) {
+        self.raw.start = value;
+    }
+
+    ///  The suggestions of the server's command tree (with those of the plugins'
+    ///  providers), as plain text.
+    pub fn suggestions(&self) -> Vec<&'a str> {
+        self.lent.strs(self.raw.suggestions)
+    }
+
+    ///  Replaces the suggestions: a JSON array of strings or of
+    ///  `{"text": ..., "tooltip": <text component>}`.
+    pub fn set_suggestions(&mut self, text: &crate::Text) {
+        self.lent.set_text(self.raw.suggestions_out, text);
+    }
+}
+
+///  `PLAYER_EDIT_BOOK`. Since 1.30.
+///
+/// The record of [`PlayerEditBook`](super::super::PlayerEditBook).
+#[derive(Debug)]
+pub struct EditBookEvent<'a> {
+    raw: &'a mut abi::events::EditBookEvent,
+    lent: crate::event::Lent,
+}
+
+impl<'a> Event<'a> for EditBookEvent<'a> {
+    type Raw = abi::events::EditBookEvent;
+
+    fn wrap(raw: &'a mut abi::events::EditBookEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
+    }
+
+    fn header(&self) -> &abi::EventHeader {
+        &self.raw.header
+    }
+
+    fn header_mut(&mut self) -> &mut abi::EventHeader {
+        &mut self.raw.header
+    }
+}
+
+impl<'a> EditBookEvent<'a> {
+    /// The record as the ABI passes it.
+    pub fn raw(&self) -> &abi::events::EditBookEvent {
+        self.raw
+    }
+
+    ///  The player.
+    pub fn player(&self) -> abi::Uuid {
+        self.raw.player
+    }
+
+    ///  The inventory slot of the book (0 to 8 the hotbar, 40 the off hand).
+    pub fn slot(&self) -> u32 {
+        self.raw.slot
+    }
+
+    ///  The book before.
+    pub fn previous(&self) -> crate::event::ItemRef<'a> {
+        crate::event::ItemRef::new(self.raw.previous)
+    }
+
+    ///  The book as it will be (a written book when signing).
+    pub fn book(&self) -> crate::event::ItemRef<'a> {
+        crate::event::ItemRef::new(self.raw.book)
+    }
+
+    ///  Whether the player signs it; changeable (false: it stays a writable book with
+    ///  the new pages).
+    pub fn signing(&self) -> bool {
+        self.raw.signing != 0
+    }
+
+    /// Changes `signing`.
+    pub fn set_signing(&mut self, value: bool) {
+        self.raw.signing = abi::Bool::from(value);
+    }
+
+    ///  Replaces the new book (one stack: its pages and title count; its item type is
+    ///  kept).
+    pub fn set_book(&mut self, items: &[abi::ItemStack]) {
+        self.lent.set_items(self.raw.book_out, items);
+    }
+}
+
+///  `PLAYER_HARVEST_BLOCK`. Since 1.30.
+///
+/// The record of [`PlayerHarvestBlock`](super::super::PlayerHarvestBlock).
+#[derive(Debug)]
+pub struct HarvestBlockEvent<'a> {
+    raw: &'a mut abi::events::HarvestBlockEvent,
+    lent: crate::event::Lent,
+}
+
+impl<'a> Event<'a> for HarvestBlockEvent<'a> {
+    type Raw = abi::events::HarvestBlockEvent;
+
+    fn wrap(raw: &'a mut abi::events::HarvestBlockEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
+    }
+
+    fn header(&self) -> &abi::EventHeader {
+        &self.raw.header
+    }
+
+    fn header_mut(&mut self) -> &mut abi::EventHeader {
+        &mut self.raw.header
+    }
+}
+
+impl<'a> HarvestBlockEvent<'a> {
+    /// The record as the ABI passes it.
+    pub fn raw(&self) -> &abi::events::HarvestBlockEvent {
+        self.raw
+    }
+
+    ///  The world.
+    pub fn world(&self) -> abi::WorldHandle {
+        self.raw.world
+    }
+
+    ///  The player.
+    pub fn player(&self) -> abi::Uuid {
+        self.raw.player
+    }
+
+    ///  The block harvested (a sweet berry bush, cave vines with glow berries).
+    pub fn pos(&self) -> abi::BlockPos {
+        self.raw.pos
+    }
+
+    ///  The hand used, one of `hand`.
+    pub fn hand(&self) -> u32 {
+        self.raw.hand
+    }
+
+    ///  What the player harvests.
+    pub fn drops(&self) -> Vec<crate::event::ItemRef<'a>> {
+        self.lent.items(self.raw.drops).iter().map(|&h| crate::event::ItemRef::new(h)).collect()
+    }
+
+    ///  Replaces what is harvested.
+    pub fn set_drops(&mut self, items: &[abi::ItemStack]) {
+        self.lent.set_items(self.raw.drops_out, items);
+    }
+}
+
+///  `PLAYER_ITEM_FRAME_CHANGE`. Since 1.30.
+///
+/// The record of [`PlayerItemFrameChange`](super::super::PlayerItemFrameChange).
+#[derive(Debug)]
+pub struct ItemFrameChangeEvent<'a> {
+    raw: &'a mut abi::events::ItemFrameChangeEvent,
+    lent: crate::event::Lent,
+}
+
+impl<'a> Event<'a> for ItemFrameChangeEvent<'a> {
+    type Raw = abi::events::ItemFrameChangeEvent;
+
+    fn wrap(raw: &'a mut abi::events::ItemFrameChangeEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
+    }
+
+    fn header(&self) -> &abi::EventHeader {
+        &self.raw.header
+    }
+
+    fn header_mut(&mut self) -> &mut abi::EventHeader {
+        &mut self.raw.header
+    }
+}
+
+impl<'a> ItemFrameChangeEvent<'a> {
+    /// The record as the ABI passes it.
+    pub fn raw(&self) -> &abi::events::ItemFrameChangeEvent {
+        self.raw
+    }
+
+    ///  The player.
+    pub fn player(&self) -> abi::Uuid {
+        self.raw.player
+    }
+
+    ///  The item frame.
+    pub fn frame(&self) -> abi::Uuid {
+        self.raw.frame
+    }
+
+    ///  One of `item_frame_action`.
+    pub fn action(&self) -> u32 {
+        self.raw.action
+    }
+
+    ///  The item put in, taken out or turned.
+    pub fn item(&self) -> crate::event::ItemRef<'a> {
+        crate::event::ItemRef::new(self.raw.item)
+    }
+
+    ///  Replaces the item put in (`item_frame_action::PLACE`; one stack).
+    pub fn set_item(&mut self, items: &[abi::ItemStack]) {
+        self.lent.set_items(self.raw.item_out, items);
+    }
+}
+
+///  `COOKIE_RESPONSE`. Since 1.30.
+///
+/// The record of [`CookieResponse`](super::super::CookieResponse).
+#[derive(Debug)]
+pub struct CookieEvent<'a> {
+    raw: &'a mut abi::events::CookieEvent,
+    lent: crate::event::Lent,
+}
+
+impl<'a> Event<'a> for CookieEvent<'a> {
+    type Raw = abi::events::CookieEvent;
+
+    fn wrap(raw: &'a mut abi::events::CookieEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
+    }
+
+    fn header(&self) -> &abi::EventHeader {
+        &self.raw.header
+    }
+
+    fn header_mut(&mut self) -> &mut abi::EventHeader {
+        &mut self.raw.header
+    }
+}
+
+impl<'a> CookieEvent<'a> {
+    /// The record as the ABI passes it.
+    pub fn raw(&self) -> &abi::events::CookieEvent {
+        self.raw
+    }
+
+    ///  The player.
+    pub fn player(&self) -> abi::Uuid {
+        self.raw.player
+    }
+
+    ///  The cookie's key, e.g. `myplugin:session`.
+    pub fn key(&self) -> &'a str {
+        self.lent.str(self.raw.key)
+    }
+
+    ///  Whether the client has the cookie.
+    pub fn present(&self) -> bool {
+        self.raw.present != 0
+    }
+
+    ///  Its value (empty when not present).
+    pub fn value(&self) -> &'a [u8] {
+        self.lent.bytes(self.raw.value)
+    }
+}
+
+///  `PERMISSIONS_CHANGED`. Since 1.30.
+///
+/// The record of [`PermissionsChanged`](super::super::PermissionsChanged).
+#[derive(Debug)]
+pub struct PermissionsEvent<'a> {
+    raw: &'a mut abi::events::PermissionsEvent,
+    lent: crate::event::Lent,
+}
+
+impl<'a> Event<'a> for PermissionsEvent<'a> {
+    type Raw = abi::events::PermissionsEvent;
+
+    fn wrap(raw: &'a mut abi::events::PermissionsEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
+    }
+
+    fn header(&self) -> &abi::EventHeader {
+        &self.raw.header
+    }
+
+    fn header_mut(&mut self) -> &mut abi::EventHeader {
+        &mut self.raw.header
+    }
+}
+
+impl<'a> PermissionsEvent<'a> {
+    /// The record as the ABI passes it.
+    pub fn raw(&self) -> &abi::events::PermissionsEvent {
+        self.raw
+    }
+
+    ///  The player.
+    pub fn player(&self) -> abi::Uuid {
+        self.raw.player
+    }
+
+    ///  The node that changed.
+    pub fn node(&self) -> &'a str {
+        self.lent.str(self.raw.node)
+    }
+
+    ///  One of `permission_change`.
+    pub fn change(&self) -> u32 {
+        self.raw.change
+    }
+}
+
+///  `PLAYER_PICK_BLOCK` and `PLAYER_PICK_ENTITY`. Since 1.32.
+///
+/// The record of [`PlayerPickBlock`](super::super::PlayerPickBlock), [`PlayerPickEntity`](super::super::PlayerPickEntity).
+#[derive(Debug)]
+pub struct PickItemEvent<'a> {
+    raw: &'a mut abi::events::PickItemEvent,
+}
+
+impl<'a> Event<'a> for PickItemEvent<'a> {
+    type Raw = abi::events::PickItemEvent;
+
+    fn wrap(raw: &'a mut abi::events::PickItemEvent, _lent: crate::event::Lent) -> Self {
+        Self { raw }
+    }
+
+    fn header(&self) -> &abi::EventHeader {
+        &self.raw.header
+    }
+
+    fn header_mut(&mut self) -> &mut abi::EventHeader {
+        &mut self.raw.header
+    }
+}
+
+impl<'a> PickItemEvent<'a> {
+    /// The record as the ABI passes it.
+    pub fn raw(&self) -> &abi::events::PickItemEvent {
+        self.raw
+    }
+
+    ///  The world.
+    pub fn world(&self) -> abi::WorldHandle {
+        self.raw.world
+    }
+
+    ///  The player.
+    pub fn player(&self) -> abi::Uuid {
+        self.raw.player
+    }
+
+    ///  `PLAYER_PICK_BLOCK`: the block.
+    pub fn pos(&self) -> abi::BlockPos {
+        self.raw.pos
+    }
+
+    ///  `PLAYER_PICK_ENTITY`: the entity.
+    pub fn entity(&self) -> abi::Uuid {
+        self.raw.entity
+    }
+
+    ///  The stack the player picks.
+    pub fn item(&self) -> crate::event::ItemRef<'a> {
+        crate::event::ItemRef::new(self.raw.item)
+    }
+
+    ///  Whether the client asked for the block's or entity's data with it.
+    pub fn include_data(&self) -> bool {
+        self.raw.include_data != 0
+    }
+
+    ///  The hotbar slot (0 to 8) the stack goes to and that is selected; changeable.
+    pub fn target_slot(&self) -> i32 {
+        self.raw.target_slot
+    }
+
+    /// Changes `target_slot`.
+    pub fn set_target_slot(&mut self, value: i32) {
+        self.raw.target_slot = value;
+    }
+
+    ///  The inventory slot (0 to 35) that holds the stack, -1 for none (a player with
+    ///  infinite materials gets a new one); changeable.
+    pub fn source_slot(&self) -> i32 {
+        self.raw.source_slot
+    }
+
+    /// Changes `source_slot`.
+    pub fn set_source_slot(&mut self, value: i32) {
+        self.raw.source_slot = value;
     }
 }

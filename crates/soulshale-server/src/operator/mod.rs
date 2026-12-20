@@ -1,26 +1,20 @@
-//! The operator tools of `/soulshale`: maintenance mode, vanish, restarts with a countdown,
-//! backups on request, chunk pregeneration and bug report dumps. Maintenance mode and the
-//! vanished players survive restarts in [`STATE_FILE`] in the server folder. While nobody uses
-//! them they cost one flag test per tick (a pending restart) and per login (maintenance).
+//! The operator tools of `/soulshale`: restarts with a countdown, backups on request, chunk
+//! pregeneration and bug report dumps. While nobody uses them they cost one flag test per tick
+//! (a pending restart).
 
 pub(crate) mod dump;
 pub(crate) mod events;
-pub(crate) mod fork;
 pub(crate) mod generator_notices;
-pub(crate) mod maintenance;
 pub(crate) mod pregen;
 pub(crate) mod restart;
+pub(crate) mod retired;
 pub(crate) mod schedule;
 pub(crate) mod trim;
-pub(crate) mod vanish;
 
+use soulshale_platform::time::{Duration, SystemTime};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
-
-/// The file of the state that survives restarts, in the server folder.
-pub(crate) const STATE_FILE: &str = "soulshale-state.json";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -31,135 +25,40 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct OperatorState {
     /// The server folder.
     dir: PathBuf,
-    /// Maintenance mode with its reason (empty for none), `None` while off.
-    maintenance: Mutex<Option<String>>,
-    /// Maintenance mode is on: the login check reads only this.
-    maintenance_on: AtomicBool,
-    /// The players vanished when the server started, for the player list.
-    restored_vanished: Mutex<Vec<u128>>,
     /// The restart countdown.
     pub(crate) restart: restart::Restarts,
     /// The backups made on request and their results.
     pub(crate) backups: Backups,
     /// The running chunk pregenerations.
     pub(crate) pregen: pregen::Jobs,
-    /// The block log, once it was turned on (#668).
-    pub(crate) blocklog: crate::blocklog::Slot,
-    /// The forks of worlds (#717).
-    pub(crate) forks: fork::Forks,
     /// The scheduled tasks (`[schedule]`, #716).
     pub(crate) schedule: schedule::Scheduler,
     /// What the players were told about failed plugin world generators.
     pub(crate) generator_notices: generator_notices::Notices,
-    /// Trims of barely visited chunks (#715).
+    /// The world storage of trims (`soulshale.trim`).
     pub(crate) trim: trim::Trims,
+    /// What removed tools (maintenance mode, forks of worlds) left in the server folder.
+    pub(crate) retired: retired::Retired,
 }
 
 impl OperatorState {
-    /// Reads the state of `dir`; an unreadable file is logged and treated as empty.
-    pub(crate) fn load(dir: &Path) -> OperatorState {
-        let state = OperatorState {
+    /// The state of the server folder `dir`, whose configured extra worlds are `extra_worlds`.
+    pub(crate) fn load(dir: &Path, extra_worlds: &[&str]) -> OperatorState {
+        OperatorState {
             dir: dir.to_owned(),
-            maintenance: Mutex::new(None),
-            maintenance_on: AtomicBool::new(false),
-            restored_vanished: Mutex::new(Vec::new()),
             restart: restart::Restarts::default(),
             backups: Backups::default(),
             pregen: pregen::Jobs::default(),
-            blocklog: crate::blocklog::Slot::new(),
-            forks: fork::Forks::load(dir),
             schedule: schedule::Scheduler::default(),
             generator_notices: generator_notices::Notices::default(),
             trim: trim::Trims::default(),
-        };
-        let path = dir.join(STATE_FILE);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return state,
-            Err(e) => {
-                log::warn!("Cannot read {}: {e}", path.display());
-                return state;
-            }
-        };
-        let value: serde_json::Value = match serde_json::from_str(&text) {
-            Ok(value) => value,
-            Err(e) => {
-                log::warn!("Ignoring the unreadable {}: {e}", path.display());
-                return state;
-            }
-        };
-        if let Some(m) = value.get("maintenance").and_then(|m| m.as_object()) {
-            let reason = m
-                .get("reason")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            *lock(&state.maintenance) = Some(reason.to_owned());
-            state.maintenance_on.store(true, Ordering::Relaxed);
+            retired: retired::Retired::load(dir, extra_worlds),
         }
-        if let Some(list) = value.get("vanished").and_then(|v| v.as_array()) {
-            *lock(&state.restored_vanished) = list
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .filter_map(|s| u128::from_str_radix(&s.replace('-', ""), 16).ok())
-                .collect();
-        }
-        state
-    }
-
-    /// The vanished players read at the start (once).
-    pub(crate) fn take_restored_vanished(&self) -> Vec<u128> {
-        std::mem::take(&mut *lock(&self.restored_vanished))
     }
 
     /// The server folder.
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
-    }
-
-    /// Whether maintenance mode is on.
-    pub(crate) fn maintenance_on(&self) -> bool {
-        self.maintenance_on.load(Ordering::Relaxed)
-    }
-
-    /// Maintenance mode's reason (empty for none), `None` while off.
-    pub(crate) fn maintenance(&self) -> Option<String> {
-        lock(&self.maintenance).clone()
-    }
-
-    pub(crate) fn set_maintenance_state(&self, reason: Option<String>) {
-        self.maintenance_on
-            .store(reason.is_some(), Ordering::Relaxed);
-        *lock(&self.maintenance) = reason;
-    }
-
-    /// Writes the state file (temporary file and rename); without maintenance mode and vanished
-    /// players the file goes.
-    pub(crate) fn save(&self, vanished: &[u128]) {
-        let path = self.dir.join(STATE_FILE);
-        let maintenance = self.maintenance();
-        if maintenance.is_none() && vanished.is_empty() {
-            if let Err(e) = std::fs::remove_file(&path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                log::warn!("Cannot remove {}: {e}", path.display());
-            }
-            return;
-        }
-        let mut sorted = vanished.to_vec();
-        sorted.sort_unstable();
-        let value = serde_json::json!({
-            "maintenance": maintenance.map(|reason| serde_json::json!({ "reason": reason })),
-            "vanished": sorted
-                .iter()
-                .map(|u| crate::player_list::Uuid(*u).to_string())
-                .collect::<Vec<_>>(),
-        });
-        let text = serde_json::to_string_pretty(&value).unwrap_or_default();
-        let tmp = self.dir.join(format!("{STATE_FILE}.tmp"));
-        let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path));
-        if let Err(e) = written {
-            log::warn!("Cannot write {}: {e}", path.display());
-        }
     }
 }
 
@@ -229,10 +128,10 @@ impl Backups {
     pub(crate) fn upload(&self, result: Option<Result<String, String>>) {
         let mut state = lock(&self.state);
         match result {
-            None => state.uploading_since = Some(SystemTime::now()),
+            None => state.uploading_since = Some(soulshale_platform::time::wall()),
             Some(result) => {
                 state.uploading_since = None;
-                state.last_upload = Some((SystemTime::now(), result));
+                state.last_upload = Some((soulshale_platform::time::wall(), result));
             }
         }
     }
@@ -254,7 +153,7 @@ impl Backups {
 
     /// A backup started.
     pub(crate) fn started(&self) {
-        lock(&self.state).running_since = Some(SystemTime::now());
+        lock(&self.state).running_since = Some(soulshale_platform::time::wall());
     }
 
     /// A backup ended (or could not start): its waiters hear the result.
@@ -274,27 +173,27 @@ impl Backups {
 /// A backup ended: its result for the waiters, then `SERVER_BACKUP_FINISH` on the global
 /// owner.
 pub(crate) fn backup_finished(
-    global: &std::sync::Arc<crate::global::Global>,
+    frame: &std::sync::Arc<crate::frame::Frame>,
     archive: Result<PathBuf, String>,
     took: Duration,
 ) {
     let path = archive.as_ref().ok().map(|p| p.display().to_string());
-    global.operator.backups.finished(&BackupResult {
-        at: SystemTime::now(),
+    frame.operator.backups.finished(&BackupResult {
+        at: soulshale_platform::time::wall(),
         archive,
         took,
     });
-    if let Some(handle) = global.handle.get() {
+    if let Some(handle) = frame.handle.get() {
         handle.run_global(move |server| {
             events::backup_finish(server.global(), path.as_deref());
         });
     }
 }
 
-/// At the start: goes on with the pregenerations and trims of the last run.
+/// At the start: goes on with the pregenerations of the last run; the trims' folders.
 pub(crate) fn resume(server: &mut crate::server::Server) {
     pregen::resume(server);
-    trim::resume(server);
+    trim::start(server);
 }
 
 /// Runs once per tick on the server: the restart countdown, the scheduled tasks, the block
@@ -303,12 +202,10 @@ pub(crate) fn resume(server: &mut crate::server::Server) {
 pub(crate) fn tick(server: &mut crate::server::Server, tick: u64) {
     restart::tick(server, tick);
     schedule::tick(server);
-    generator_notices::tick(server.global(), tick);
-    pregen::report(server.global(), tick);
-    trim::tick(server, tick);
-    crate::blocklog::server_tick(server, tick);
+    generator_notices::tick(server.global(), server.frame(), tick);
+    pregen::report(server.global(), server.frame(), tick);
     if tick.is_multiple_of(6000) {
-        let operator = &server.global().operator;
+        let operator = &server.frame().operator;
         if !operator.pregen.list().is_empty() {
             operator.pregen.save(operator.dir());
         }

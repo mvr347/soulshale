@@ -1,24 +1,29 @@
 //! Entity–block contact that changes the world: `stepOn` of the blocks entities stand on and
 //! `FarmlandBlock.fallOn` trampling.
 
-use soulshale_base::{Aabb, BlockPos, Vec3};
-use soulshale_data::block::{BlockId, ids};
-use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
+use crate::actions::{Game, PlayerActions};
 
-use crate::level::Level;
-use crate::level::game_event::{GameEventContext, events};
+use soulshale_base::{Aabb, BlockPos, Vec3};
+use soulshale_block::StateExt;
+use soulshale_data::block::{BlockId, BlockState, ids};
+use soulshale_world::entity::EntityId;
+
+use crate::game_events::events;
+use crate::output::GameEventContext;
+use crate::state::Level;
 
 /// Whether `stepOn` of the block changes the world (the mob tick queues a
 /// [`crate::mob::WorldAction::StepOn`] for it): sculk sensors and shriekers, redstone ore.
 pub fn has_step_on(block: BlockId) -> bool {
-    super::sculk::has_step_on(block) || is_redstone_ore(block)
+    super::sculk::has_step_on(block) || is_redstone_ore(block) || block == ids::BRITTLE_ICE
 }
 
 /// Whether an entity on `block` steps on it: sculk sensors and shriekers also when it is
 /// stepping carefully (sneaking), redstone ore only when not.
 pub fn steps_on(block: BlockId, careful: bool) -> bool {
-    super::sculk::has_step_on(block) || (!careful && is_redstone_ore(block))
+    super::sculk::has_step_on(block)
+        || (!careful && is_redstone_ore(block))
+        || block == ids::BRITTLE_ICE
 }
 
 fn is_redstone_ore(block: BlockId) -> bool {
@@ -44,6 +49,8 @@ pub fn step_on(level: &mut Level, pos: BlockPos, entity: EntityId) {
     if is_redstone_ore(state.block()) {
         // `RedStoneOreBlock.stepOn`.
         super::weather::redstone_ore_interact(level, state, pos);
+    } else if state.is(ids::BRITTLE_ICE) {
+        super::weather::brittle_ice_step_on(level, pos, entity);
     } else {
         super::sculk::step_on_block(level, pos, entity);
     }
@@ -117,7 +124,7 @@ pub fn honey_slide_effects(level: &mut Level, entity: EntityId) {
             p.y,
             p.z,
             super::sound_id("block.honey_block.slide"),
-            crate::level::SOUND_NEUTRAL,
+            crate::output::SOUND_NEUTRAL,
             1.0,
             1.0,
         );
@@ -131,17 +138,17 @@ pub fn honey_slide_effects(level: &mut Level, entity: EntityId) {
 /// event (`HoneyBlock.fallOn`: both with event 54; `maybeDoSlideEffects`: either, the
 /// particles are event 53).
 ///
-/// [`Env`]: crate::survival::player::Env
+/// [`Env`]: crate::state::context::Env
 pub fn honey_effect(
-    ents: &crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     entity: EntityId,
     pos: Vec3,
     sound: bool,
     event: Option<i8>,
 ) {
     if sound {
-        crate::survival::play_sound(
+        crate::output::play_sound(
             env.out,
             None,
             pos,
@@ -149,7 +156,7 @@ pub fn honey_effect(
             soulshale_protocol::packets::play::clientbound::SoundSource::Neutral,
             1.0,
             1.0,
-            crate::survival::sound_seed(),
+            crate::output::sound_seed(env.seeds),
         );
     }
     let Some(event) = event else {
@@ -158,7 +165,7 @@ pub fn honey_effect(
     let Some(network_id) = ents.store.get(entity).map(|e| e.network_id().0) else {
         return;
     };
-    env.out.push(crate::survival::Effect::Tracking {
+    env.out.push(crate::output::Effect::Tracking {
         entity,
         with_self: false,
         packet: soulshale_protocol::SharedPacket::of(
@@ -174,10 +181,10 @@ pub fn honey_effect(
 /// honey block `block`: the slide, then `maybeDoSlideEffects` from the level random. Returns
 /// whether it slid (the caller resets its fall distance).
 ///
-/// [`Env`]: crate::survival::player::Env
+/// [`Env`]: crate::state::context::Env
 pub fn vehicle_honey_inside(
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     entity: EntityId,
     block: BlockPos,
 ) -> bool {
@@ -232,6 +239,17 @@ pub fn honey_fall_on(level: &mut Level, entity: EntityId, source: u8) {
 /// `HIT_GROUND`.
 pub fn non_living_land(level: &mut Level, entity: EntityId, at: Vec3, on: BlockPos, source: u8) {
     let on_state = level.block(on);
+    non_living_land_on(level, entity, at, on_state, source);
+}
+
+/// [`non_living_land`] on `on_state`, the block below as it was before `stepOn`.
+pub fn non_living_land_on(
+    level: &mut Level,
+    entity: EntityId,
+    at: Vec3,
+    on_state: BlockState,
+    source: u8,
+) {
     if on_state.block() == ids::FARMLAND {
         let _ = soulshale_base::random::RandomSource::next_float(level.random());
     } else if on_state.block() == ids::HONEY_BLOCK {
@@ -254,14 +272,6 @@ pub fn can_trample(width: f32, height: f32) -> bool {
 /// other entity: whether a plugin cancelled the step of `entity` on the block at `pos`
 /// (pressure plates, tripwire, farmland).
 pub fn physical_cancelled(level: &Level, pos: BlockPos, entity: EntityId) -> bool {
-    // A vanished player triggers nothing, as if a vanish plugin cancelled it.
-    if level
-        .entities
-        .player(entity)
-        .is_some_and(crate::player::PlayerData::vanished)
-    {
-        return true;
-    }
     if level.entities.player(entity).is_none() {
         return !crate::gameplay_actions::allowed_in(
             level,
@@ -270,7 +280,7 @@ pub fn physical_cancelled(level: &Level, pos: BlockPos, entity: EntityId) -> boo
             |a| a.pos(pos),
         );
     }
-    let Some(hooks) = level.hooks_for(soulshale_abi::events::event::PLAYER_INTERACT) else {
+    let Some(hooks) = level.hooks_for(crate::hooks::EventKind::PlayerInteract) else {
         return false;
     };
     let Some(uuid) = level.entities.store.get(entity).map(|e| e.uuid()) else {
@@ -284,8 +294,8 @@ pub fn physical_cancelled(level: &Level, pos: BlockPos, entity: EntityId) -> boo
     !hooks.player_interact(
         crate::hooks::HookWorld::of(level),
         uuid,
-        soulshale_abi::events::interact::PHYSICAL,
-        soulshale_abi::hand::MAIN,
+        crate::hooks::codes::interact::PHYSICAL,
+        crate::hooks::codes::hand::MAIN,
         &crate::item::ItemStack::EMPTY,
         Some((pos, up, level.block(pos), None)),
     )
@@ -293,8 +303,16 @@ pub fn physical_cancelled(level: &Level, pos: BlockPos, entity: EntityId) -> boo
 
 /// `FarmlandBlock.turnToBaseBlock(source, state, level, pos)`: dirt, entities on it pushed up
 /// by the 1/16 block the farmland lacked, and a `block_change` game event. A player's trample
-/// fires [`physical_cancelled`] first.
-pub fn trample_farmland(level: &mut Level, pos: BlockPos, source: Option<EntityId>) {
+/// fires [`physical_cancelled`] first. `known` is the trampling player's known movement when it
+/// landed: Vanilla tramples inside the handling of the landing move, before
+/// `handlePlayerKnownMovement`, so the push up (a teleport keeping the known movement) keeps
+/// the movement of the move before.
+pub fn trample_farmland(
+    level: &mut Level,
+    pos: BlockPos,
+    source: Option<EntityId>,
+    known: Option<Vec3>,
+) {
     if !level.block(pos).is(ids::FARMLAND) {
         return;
     }
@@ -306,7 +324,19 @@ pub fn trample_farmland(level: &mut Level, pos: BlockPos, source: Option<EntityI
     }) {
         return;
     }
+    let landed = source.zip(known).and_then(|(id, known)| {
+        let p = level.entities.player_mut(id)?;
+        Some((
+            id,
+            std::mem::replace(&mut p.connection.movement.known_movement, known),
+        ))
+    });
     push_entities_up(level, pos, 15.0 / 16.0);
+    if let Some((id, current)) = landed
+        && let Some(p) = level.entities.player_mut(id)
+    {
+        p.connection.movement.known_movement = current;
+    }
     level.set_block_and_update(pos, dirt);
     level.game_event_block(
         events().block_change,
@@ -387,7 +417,7 @@ pub fn push_entities_up_from(level: &mut Level, gap: Aabb) {
 
 /// `ServerPlayer.teleportRelative(0, dy, 0)`.
 fn teleport_up(level: &mut Level, id: soulshale_world::entity::EntityId, dy: f64) {
-    crate::player::movement::teleport_within_world(
+    Game::teleport_within_world(
         &mut level.entities,
         id,
         soulshale_base::Vec3::new(0.0, dy, 0.0),
@@ -405,5 +435,25 @@ pub fn push_up_deferred(level: &mut Level) {
     }
     for (id, dy) in std::mem::take(&mut level.pushed_up_players) {
         teleport_up(level, id, dy);
+    }
+}
+
+/// `PowderSnowBlock.entityInside`: the snowflakes of a moving entity in the powder snow block
+/// at the height `snow_y`.
+pub(crate) fn snowflakes(
+    r: &mut soulshale_base::random::LegacyRandom,
+    actions: &mut Vec<crate::state::mob::world_action::WorldAction>,
+    p: Vec3,
+    snow_y: i32,
+) {
+    use soulshale_base::random::RandomSource;
+    if r.next_boolean() {
+        let vx = (r.next_float() * 2.0 - 1.0) * 0.083_333_336;
+        let vz = (r.next_float() * 2.0 - 1.0) * 0.083_333_336;
+        let packet =
+            crate::particles::snowflake(Vec3::new(p.x, f64::from(snow_y + 1), p.z), vx, vz);
+        actions.push(crate::state::mob::world_action::WorldAction::Particles(
+            Box::new(packet),
+        ));
     }
 }

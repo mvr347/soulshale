@@ -100,15 +100,14 @@ pub(crate) fn fire(
         | s::RAID_FINISH
         | s::RAID_STOP
         | s::GENERIC_GAME_EVENT
-        | s::LOOT_GENERATE => world(e, kind, text, c, conv, h),
+        | s::LOOT_GENERATE
+        | s::STRUCTURES_LOCATE => world(e, kind, text, c, conv, h),
         s::WORLD_PREGEN_START
         | s::WORLD_PREGEN_FINISH
-        | s::SERVER_MAINTENANCE
         | s::SERVER_RESTART_SCHEDULE
         | s::SERVER_RESTART_CANCEL
         | s::SERVER_BACKUP_START
-        | s::SERVER_BACKUP_FINISH
-        | s::PLAYER_VANISH => server(e, kind, c, conv, h),
+        | s::SERVER_BACKUP_FINISH => server(e, kind, c, conv, h),
         s::PLAYER_PRE_LOGIN => {
             record!(
                 h,
@@ -198,9 +197,6 @@ fn server(e: &mut GameEvent<'_>, kind: u32, c: &mut bool, conv: &mut Conv, h: Ha
                 }
             );
         }
-        s::SERVER_MAINTENANCE => {
-            record!(h, c, kind, ev::MaintenanceEvent { on, reason: text });
-        }
         s::SERVER_RESTART_SCHEDULE | s::SERVER_RESTART_CANCEL => {
             record!(
                 h,
@@ -212,19 +208,8 @@ fn server(e: &mut GameEvent<'_>, kind: u32, c: &mut bool, conv: &mut Conv, h: Ha
                 }
             );
         }
-        s::SERVER_BACKUP_START | s::SERVER_BACKUP_FINISH => {
-            record!(h, c, kind, ev::BackupEvent { path: text, ok: on });
-        }
         _ => {
-            record!(
-                h,
-                c,
-                kind,
-                ev::VanishEvent {
-                    player: u(e.player),
-                    vanished: on
-                }
-            );
+            record!(h, c, kind, ev::BackupEvent { path: text, ok: on });
         }
     }
 }
@@ -289,6 +274,35 @@ fn world(
             );
             e.to.pos = [r.new_x, r.new_size, r.new_z];
             e.value = r.duration;
+        }
+        // `pos`: origin, `text`: the structure ids separated by spaces, `value`: radius,
+        // flag 1: find unexplored. Back: also flag 2: `to` (block) and the key in `extra` are
+        // the result, `text_out` the new structures.
+        s::STRUCTURES_LOCATE => {
+            let structures: Vec<soulshale_abi::Key> =
+                e.text.split_ascii_whitespace().map(Conv::key).collect();
+            let r = record!(
+                h,
+                c,
+                kind,
+                ev::StructuresLocateEvent {
+                    world,
+                    origin: pos(e.pos),
+                    structures: Items::new(&structures),
+                    structures_out: text.out(),
+                    radius: int(e.value),
+                    find_unexplored: flag(e.flags, 1),
+                    found: 0,
+                    result: pos(e.pos),
+                    result_structure: soulshale_abi::key::NONE
+                }
+            );
+            e.value = i64::from(r.radius);
+            set_flag(&mut e.flags, 1, r.find_unexplored);
+            set_flag(&mut e.flags, 2, r.found);
+            let BlockPos { x, y, z } = r.result;
+            e.to.pos = [f64::from(x), f64::from(y), f64::from(z)];
+            e.extra = i64::from(r.result_structure);
         }
         s::LIGHTNING_STRIKE => {
             record!(
@@ -374,7 +388,7 @@ fn block(
     let (world, at) = (conv.world(e.world), pos(e.pos));
     match e.kind {
         s::BLOCK_REDSTONE => {
-            let state = conv.state(e.state);
+            let state = conv.state_or(e.block_state, e.state);
             let r = record!(
                 h,
                 c,
@@ -492,7 +506,10 @@ fn block_changes(
     let (world, at) = (conv.world(e.world), pos(e.pos));
     match e.kind {
         s::MOISTURE_CHANGE | s::FLUID_LEVEL_CHANGE | s::DRAGON_EGG_FORM => {
-            let (old_state, new_state) = (conv.state(e.key), conv.state(e.state));
+            let (old_state, new_state) = (
+                conv.state_or(e.key_state, e.key),
+                conv.state_or(e.block_state, e.state),
+            );
             record!(
                 h,
                 c,
@@ -506,7 +523,10 @@ fn block_changes(
             );
         }
         s::CAULDRON_LEVEL_CHANGE => {
-            let (old_state, new_state) = (conv.state(e.key), conv.state(e.state));
+            let (old_state, new_state) = (
+                conv.state_or(e.key_state, e.key),
+                conv.state_or(e.block_state, e.state),
+            );
             record!(
                 h,
                 c,
@@ -522,7 +542,10 @@ fn block_changes(
             );
         }
         s::BLOCK_PHYSICS => {
-            let (state, source_state) = (conv.state(e.state), conv.state(e.key));
+            let (state, source_state) = (
+                conv.state_or(e.block_state, e.state),
+                conv.state_or(e.key_state, e.key),
+            );
             record!(
                 h,
                 c,
@@ -537,7 +560,10 @@ fn block_changes(
             );
         }
         s::ENTITY_BLOCK_FORM => {
-            let (old_state, new_state) = (conv.state(e.key), conv.state(e.state));
+            let (old_state, new_state) = (
+                conv.state_or(e.key_state, e.key),
+                conv.state_or(e.block_state, e.state),
+            );
             record!(
                 h,
                 c,
@@ -552,7 +578,10 @@ fn block_changes(
             );
         }
         s::VAULT_CHANGE_STATE => {
-            let (old_state, new_state) = (conv.state(e.key), conv.state(e.state));
+            let (old_state, new_state) = (
+                conv.state_or(e.key_state, e.key),
+                conv.state_or(e.block_state, e.state),
+            );
             record!(
                 h,
                 c,
@@ -567,7 +596,10 @@ fn block_changes(
             );
         }
         s::BLOCK_DESTROY => {
-            let (old_state, new_state) = (conv.state(e.key), conv.state(e.state));
+            let (old_state, new_state) = (
+                conv.state_or(e.key_state, e.key),
+                conv.state_or(e.block_state, e.state),
+            );
             let r = record!(
                 h,
                 c,
@@ -600,7 +632,7 @@ fn block_more(
     let (world, at) = (conv.world(e.world), pos(e.pos));
     match e.kind {
         s::BLOCK_DAMAGE | s::BLOCK_DAMAGE_ABORT => {
-            let (state, item) = (conv.state(e.state), conv.item(e.item));
+            let (state, item) = (conv.state_or(e.block_state, e.state), conv.item(e.item));
             let r = record!(
                 h,
                 c,
@@ -618,7 +650,7 @@ fn block_more(
             set_flag(&mut e.flags, 1, r.insta_break);
         }
         s::BLOCK_CAN_BUILD => {
-            let state = conv.state(e.state);
+            let state = conv.state_or(e.block_state, e.state);
             let r = record!(
                 h,
                 c,
@@ -636,7 +668,7 @@ fn block_more(
         }
         s::BLOCK_DISPENSE_ARMOR | s::BLOCK_SHEAR_ENTITY => {
             let (state, item, drops) = (
-                conv.state(e.state),
+                conv.state_or(e.block_state, e.state),
                 conv.item(e.other_item),
                 conv.items(e.item),
             );
@@ -674,7 +706,7 @@ fn block_more(
             e.value = i64::from(r.charge.max(0));
         }
         s::VAULT_DISPLAY_ITEM => {
-            let (state, item) = (conv.state(e.state), conv.item(e.item));
+            let (state, item) = (conv.state_or(e.block_state, e.state), conv.item(e.item));
             let before = conv.snbt(item);
             let r = record!(
                 h,
@@ -693,7 +725,7 @@ fn block_more(
             }
         }
         s::BEACON_ACTIVATE | s::BEACON_DEACTIVATE | s::BLOCK_FAILED_DISPENSE => {
-            let state = conv.state(e.state);
+            let state = conv.state_or(e.block_state, e.state);
             record!(
                 h,
                 c,
@@ -705,6 +737,8 @@ fn block_more(
                     state,
                     against: at,
                     hand: 0,
+                    experience: 0,
+                    drop_items: 1,
                     item: soulshale_abi::item_stack::EMPTY
                 }
             );
@@ -742,7 +776,11 @@ fn block_items(
     let (world, at) = (conv.world(e.world), pos(e.pos));
     match e.kind {
         s::BLOCK_BREAK_BLOCK => {
-            let (state, drops, slot) = (conv.state(e.state), conv.items(e.item), conv.items_slot());
+            let (state, drops, slot) = (
+                conv.state_or(e.block_state, e.state),
+                conv.items(e.item),
+                conv.items_slot(),
+            );
             record!(
                 h,
                 c,
@@ -779,7 +817,7 @@ fn block_items(
             );
         }
         s::BLOCK_PRE_DISPENSE => {
-            let (state, item) = (conv.state(e.state), conv.item(e.item));
+            let (state, item) = (conv.state_or(e.block_state, e.state), conv.item(e.item));
             record!(
                 h,
                 c,
@@ -795,7 +833,7 @@ fn block_items(
         }
         s::PLAYER_SHEAR_BLOCK => {
             let (state, item, drops) = (
-                conv.state(e.state),
+                conv.state_or(e.block_state, e.state),
                 conv.item(e.other_item),
                 conv.items(e.item),
             );

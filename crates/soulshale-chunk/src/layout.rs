@@ -4,6 +4,10 @@
 //! the data is not written. Packed words are big-endian 64-bit values behind byte pointers (no
 //! alignment promise). Providers hand data back through slices and
 //! [`PalettedContainer::from_parts`](crate::PalettedContainer::from_parts), which validates it.
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "bit packing: every narrowing cast takes a value masked or bounded to the target width"
+)]
 
 use std::marker::PhantomData;
 use std::ptr;
@@ -83,7 +87,7 @@ impl<S: Strategy> PalettedContainer<S> {
 pub struct SectionLayout<'a> {
     /// Block states (16³, index `y << 8 | z << 4 | x`).
     pub blocks: ContainerLayout<'a>,
-    /// Biomes (4³, index `y << 4 | z << 2 | x`).
+    /// Biomes (16³, index `y << 8 | z << 4 | x`).
     pub biomes: ContainerLayout<'a>,
     /// Non-air blocks.
     pub non_air: u16,

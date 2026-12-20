@@ -5,8 +5,8 @@
 //! the format it was found in, Anvil for every imported Vanilla, Paper or Spigot world, unless
 //! `storage.convert-world` converts it before it loads.
 
+use soulshale_platform::time::UNIX_EPOCH;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use soulshale_chunk::slots::WorldInfo;
 use soulshale_config::{Config, RegionFileCompression};
@@ -29,6 +29,16 @@ pub(crate) fn layout(config: &Config) -> WorldLayout {
     match config.server.storage.layout {
         soulshale_config::StorageLayout::Vanilla => WorldLayout::Vanilla,
         soulshale_config::StorageLayout::Spigot => WorldLayout::Spigot,
+    }
+}
+
+/// The keys the play times are written in (`storage.extra-data`).
+pub(crate) fn play_time_keys(config: &Config) -> soulshale_storage::player_data::PlayTimeKeys {
+    use soulshale_storage::player_data::PlayTimeKeys;
+    match config.server.storage.extra_data {
+        soulshale_config::ExtraData::Soulshale => PlayTimeKeys::Own,
+        soulshale_config::ExtraData::Spigot => PlayTimeKeys::Spigot,
+        soulshale_config::ExtraData::Paper => PlayTimeKeys::Paper,
     }
 }
 
@@ -84,14 +94,12 @@ pub(crate) fn plan_in(
     if let format::Interrupted::Pending(to) =
         format::finish_interrupted(dir, &level_dir, dimension_dirs, backup.as_deref())
             .map_err(error)?
+        && (!config.server.storage.convert_world || wanted != to)
     {
-        log::warn!(
-            "An interrupted conversion of world \"{level_name}\" to the {} format is \
-             unfinished; the world stays in its format until `soulshale convert --to {}` (or \
-             storage.convert-world) runs it again",
-            to.name(),
+        return Err(StartError::Io(format!(
+            "world {level_name}: incomplete conversion; resume with soulshale convert --to {} before opening",
             to.name()
-        );
+        )));
     }
     let found = format::detect(&level_dir, dimension_dirs).map_err(error)?;
     if found == Some(WorldFormat::Soulshale) {
@@ -117,6 +125,20 @@ pub(crate) fn plan_in(
             format: found,
             convert_to: Some(wanted),
         },
+        Some(WorldFormat::Anvil) => {
+            // Measured on a 66,000-chunk Paper world (#1360): reading a chunk 0.38 -> 0.22 ms,
+            // saving it 0.51 -> 0.08 ms, 12-31 % less CPU per loaded chunk.
+            log::info!(
+                "World \"{level_name}\" is in the anvil format and stays so. Converting it to \
+                 the own format makes loading chunks 12-31 % cheaper (CPU) and lights chunks of \
+                 Paper worlds once: stop the server and run `soulshale convert`, or set \
+                 storage.convert-world = true"
+            );
+            FormatPlan {
+                format: WorldFormat::Anvil,
+                convert_to: None,
+            }
+        }
         Some(found) => {
             log::info!(
                 "World \"{level_name}\" is in the {} format and stays so; set \
@@ -138,8 +160,7 @@ pub(crate) fn plan_in(
             .sum();
         if stray > 0 {
             log::warn!(
-                "World \"{level_name}\" is in the own format but has {stray} Anvil region files \
-                 (opened by Vanilla?); they are ignored"
+                "World \"{level_name}\" is in the own format but has {stray} Anvil region files; conflicting region groups stay locked"
             );
         }
     }
@@ -168,7 +189,7 @@ pub(crate) fn new_world_seed(level_dir: &Path, level_seed: &str) -> i64 {
 /// The conversion settings of the configuration.
 pub(crate) fn convert_settings(config: &Config, dir: &Path, threads: usize) -> ConvertSettings {
     let backup = config.server.storage.keep_converted_files.then(|| {
-        let now = SystemTime::now()
+        let now = soulshale_platform::time::wall()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         dir.join("world-format-backup").join(now.to_string())
@@ -178,7 +199,21 @@ pub(crate) fn convert_settings(config: &Config, dir: &Path, threads: usize) -> C
         anvil_compression: anvil_compression(config),
         level: i32::from(config.server.storage.compression_level),
         backup,
+        light: Some(offline_light()),
     }
+}
+
+/// The light of chunks a conversion from Anvil lights: the built-in engine's relight of a
+/// chunk from its 3 × 3 area, the light the chunk would get when it first loads.
+fn offline_light() -> format::OfflineLight {
+    format::OfflineLight(std::sync::Arc::new(|info: &WorldInfo| {
+        let engine = soulshale_light::BfsLightEngine::new(info);
+        Box::new(
+            move |center, area: &mut soulshale_chunk::slots::Neighbours<'_>| {
+                engine.relight_chunk(center, area);
+            },
+        )
+    }))
 }
 
 /// Converts the world before it loads; on failure it stays in its format, untouched.
@@ -213,7 +248,7 @@ pub(crate) struct Offline {
     pub(crate) config: Config,
     pub(crate) level_name: String,
     pub(crate) infos: Vec<WorldInfo>,
-    _lock: std::fs::File,
+    _lock: soulshale_platform::fs::File,
 }
 
 pub(crate) fn open_offline(dir: &Path) -> Result<Offline, StartError> {
@@ -272,7 +307,7 @@ pub(crate) fn open_offline(dir: &Path) -> Result<Offline, StartError> {
 }
 
 fn threads() -> usize {
-    std::thread::available_parallelism().map_or(1, usize::from)
+    soulshale_platform::thread::cores().map_or(1, usize::from)
 }
 
 /// `soulshale convert`: converts the world of the server folder `dir` into `to` (default:

@@ -7,6 +7,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, ItemEntityActions};
+
 use std::cell::RefCell;
 
 use soulshale_base::math::floor;
@@ -15,11 +17,11 @@ use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::entity::ids as entity_ids;
 use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds, NewEntity, Rotation};
 
-use crate::enchant::Enchanting;
-use crate::entities::Entities;
 use crate::inventory::PlayerInventory;
 use crate::item::{self, EquipmentSlot, ItemStack};
-use crate::level::Level;
+use crate::state::Entities;
+use crate::state::Level;
+use soulshale_gamedata::enchant::Enchanting;
 
 /// `LIFETIME`: ticks until an orb despawns.
 pub const LIFETIME: i32 = 6000;
@@ -34,33 +36,7 @@ const DEFAULT_HEALTH: i32 = 5;
 /// `takeXpDelay` after a pickup.
 pub const TAKE_XP_DELAY: i32 = 2;
 
-/// The kind data of an experience orb.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ExperienceOrbData {
-    /// `DATA_VALUE`: experience per orb.
-    pub value: i32,
-    /// `count`: orbs merged into this one.
-    pub count: i32,
-    /// `age`.
-    pub age: i32,
-    /// `health`.
-    pub health: i32,
-    /// `followingPlayer`.
-    pub following: Option<EntityId>,
-    /// `tickCount`.
-    pub tick_count: u32,
-    /// `remainingFireTicks`: lava and fire set orbs burning.
-    pub fire_ticks: i32,
-    /// The state of the orb's own random (`Entity.random`).
-    pub random_state: i64,
-    /// `fallDistance`.
-    pub fall_distance: f64,
-    /// Made by `new ExperienceOrb(level, pos, roughly, value)` and not ticked yet: its
-    /// `unstuckIfPossible` is due (see [`unstuck_if_possible`]).
-    pub fresh: bool,
-    /// `stuckSpeedMultiplier`: cobweb or powder snow slow the next move.
-    pub stuck: Vec3,
-}
+pub use crate::state::experience_orb::ExperienceOrbData;
 
 impl ExperienceOrbData {
     /// A fresh orb of `value`.
@@ -75,8 +51,10 @@ impl ExperienceOrbData {
             fire_ticks: 0,
             random_state: 0,
             fall_distance: 0.0,
+            fluid_tracked: false,
             fresh: false,
             stuck: Vec3::ZERO,
+            supporting: crate::mob::supporting::SupportingBlock::default(),
         }
     }
 }
@@ -97,33 +75,13 @@ pub fn icon(value: i32) -> i32 {
         .unwrap_or(0)
 }
 
-thread_local! {
-    /// The orbs' own random (`Entity.random`): the constructor's yaw and motion do not shift
-    /// the level random.
-    static ORB_RANDOM: RefCell<LegacyRandom> = RefCell::new(LegacyRandom::new(seed()));
-}
-
-/// Exchanges this thread's orb random (a tiled zone's job runs with its own).
-pub(crate) fn swap_entity_random(random: LegacyRandom) -> LegacyRandom {
-    ORB_RANDOM.replace(random)
-}
-
 /// Runs `f` with the random of entities that is not the level random (`Entity.random` of
-/// orbs and players: pickup choice and Mending).
-pub fn with_entity_random<R>(f: impl FnOnce(&mut LegacyRandom) -> R) -> R {
-    ORB_RANDOM.with_borrow_mut(f)
-}
-
-/// Reseeds this thread's [`with_entity_random`] (tick exact comparisons with Vanilla).
-pub fn seed_entity_random(seed: i64) {
-    ORB_RANDOM.with_borrow_mut(|r| *r = LegacyRandom::new(seed));
-}
-
-fn seed() -> i64 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    i64::from(nanos) ^ 0x2545_F491
+/// orbs and players: pickup choice and Mending, [`crate::seeds::Seeds::with_entity_random`]).
+pub fn with_entity_random<R>(
+    seeds: &crate::seeds::Seeds,
+    f: impl FnOnce(&mut LegacyRandom) -> R,
+) -> R {
+    seeds.with_entity_random(f)
 }
 
 /// `ExperienceOrb.award(level, pos, amount)`.
@@ -135,8 +93,10 @@ pub fn award(level: &mut Level, pos: Vec3, amount: i32) {
 /// orb of the same size nearby or spawned.
 pub fn award_with_direction(level: &mut Level, pos: Vec3, direction: Vec3, amount: i32) {
     let mut random = level.lend_random();
+    let seeds = level.seeds.clone();
     level.with_spawn_world(|entities, level, network_ids| {
         award_in(
+            &seeds,
             entities,
             level,
             network_ids,
@@ -150,9 +110,11 @@ pub fn award_with_direction(level: &mut Level, pos: Vec3, direction: Vec3, amoun
 }
 
 /// [`award_with_direction`] on the parts of a level: its entities, network ids and random.
+#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub fn award_in<R: RandomSource>(
+    seeds: &crate::seeds::Seeds,
     entities: &mut Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     network_ids: &NetworkIds,
     random: &mut R,
     pos: Vec3,
@@ -163,7 +125,7 @@ pub fn award_in<R: RandomSource>(
         let value = experience_value(amount);
         amount -= value;
         if !try_merge_to_existing(entities, random, pos, value) {
-            spawn(entities, level, network_ids, pos, direction, value);
+            spawn(seeds, entities, level, network_ids, pos, direction, value);
         }
     }
 }
@@ -213,8 +175,9 @@ fn can_merge(entities: &Entities, orb: EntityId, group: i32, value: i32) -> bool
 
 /// `new ExperienceOrb(level, pos, roughly, value)` and `addFreshEntity`.
 pub(crate) fn spawn(
+    seeds: &crate::seeds::Seeds,
     entities: &mut Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     network_ids: &NetworkIds,
     pos: Vec3,
     direction: Vec3,
@@ -222,7 +185,7 @@ pub(crate) fn spawn(
 ) -> EntityId {
     // The orb's own random (seeded from the entity seed stream): the yaw, then the motion.
     let (y_rot, mut motion, random_state) = {
-        let mut r = LegacyRandom::new(crate::mob::new_entity_seed());
+        let mut r = LegacyRandom::new(crate::seeds::new_entity_seed(seeds));
         let y_rot = r.next_float() * 360.0;
         let x = (r.next_double() * 0.2 - 0.1) * 2.0;
         let y = r.next_double() * 0.2 * 2.0;
@@ -247,7 +210,7 @@ pub(crate) fn spawn(
     let mut new = NewEntity::new(
         entity_ids::EXPERIENCE_ORB,
         network_ids.next(),
-        crate::block::tnt::insecure_uuid(),
+        crate::block::tnt::insecure_uuid(seeds),
         at,
     );
     new.velocity = motion;
@@ -261,7 +224,7 @@ pub(crate) fn spawn(
     data.fresh = true;
     let id = entities.spawn_experience_orb(new, data);
     entities.record_orb(id);
-    entities.spawned(level, id, soulshale_abi::events::spawn_reason::DEFAULT, 0);
+    entities.spawned(level, id, crate::hooks::codes::spawn_reason::DEFAULT, 0);
     id
 }
 
@@ -272,8 +235,7 @@ thread_local! {
 /// Whether the box collides with a block (`!noCollision(box)`, in the empty collision
 /// context: scaffolding holds it like an entity above).
 fn collides(level: &Level, b: &Aabb) -> bool {
-    SCRATCH
-        .with_borrow_mut(|scratch| crate::item_entity::collides_in_context(b, None, level, scratch))
+    SCRATCH.with_borrow_mut(|scratch| Game::collides_in_context(b, None, level, scratch))
 }
 
 /// `!level.noCollision(box)`: a block or an entity that can be collided with
@@ -329,7 +291,7 @@ pub fn find_free_position(
 ) -> Option<Vec3> {
     let search = allowed.inflate(size[0], size[1], size[2]);
     let blocked: Vec<Aabb> = SCRATCH.with_borrow_mut(|scratch| {
-        crate::item_entity::collides(&search, level, scratch);
+        Game::collides(&search, level, scratch);
         scratch
             .iter()
             .map(|b| b.inflate(size[0] / 2.0, size[1] / 2.0, size[2] / 2.0))
@@ -409,68 +371,10 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
     let (pos, aabb) = (entity.pos(), entity.aabb());
     let mut v = entity.velocity();
     data.tick_count = data.tick_count.wrapping_add(1);
-    // `checkBelowWorld`.
-    if pos.y < f64::from(level.min_y()) - 64.0 {
-        level.entities.despawn(id);
+    if !base_tick(level, id, &mut data, pos, aabb) {
         return;
     }
-    // `baseTick`: a burning orb takes one fire damage every second outside lava.
-    if data.fire_ticks > 0 {
-        let in_lava =
-            crate::survival::blocks::fluid_contact(&level.view(), facts(), aabb, pos).in_lava();
-        if data.fire_ticks % 20 == 0 && !in_lava {
-            data.health -= 1;
-            if data.health <= 0 {
-                level.entities.despawn(id);
-                return;
-            }
-        }
-        data.fire_ticks -= 1;
-    }
-    if let Some(mut e) = level.entities.store.get_mut(id) {
-        e.set_flags(EntityFlags::ON_FIRE, data.fire_ticks > 0);
-    }
-    // `baseTick`: `updateFluidInteraction` (water resets the fall distance, flowing water and
-    // lava push the orb), then `ExperienceOrb.tick` swims up with its eyes in water.
-    let eye = Vec3::new(pos.x, pos.y + f64::from(0.425_f32), pos.z);
-    let (contact, currents) = crate::mob::living::fluid_currents(
-        level,
-        crate::survival::blocks::BlockFacts::fluids_only(),
-        aabb,
-        eye,
-    );
-    let in_water = contact.in_water();
-    if in_water {
-        data.fall_distance = 0.0;
-        if let Some(pushed) = currents.water.push(v, 0.014) {
-            v = pushed;
-        }
-    }
-    if contact.in_lava()
-        && let Some(pushed) = currents.lava.push(v, lava_current_scale(level))
-    {
-        v = pushed;
-    }
-    let colliding = collides_any(level, id, &aabb);
-    if contact.eye_in_water {
-        // `setUnderwaterMovement` (float constants).
-        let drag = f64::from(0.99_f32);
-        let rise = (v.y + f64::from(5.0e-4_f32)).min(f64::from(0.06_f32));
-        v = Vec3::new(v.x * drag, rise, v.z * drag);
-    } else if !colliding {
-        // `applyGravity` adds a vector: a -0.0 of x or z becomes 0.0.
-        v = v + Vec3::new(0.0, -GRAVITY, 0.0);
-    }
-    let feet = BlockPos::new(floor(pos.x), floor(pos.y), floor(pos.z));
-    if crate::block::fluid::is_lava(level.fluid(feet)) {
-        // `this.random`: the orb's own random.
-        let mut r = LegacyRandom::from_state(data.random_state);
-        let x = (r.next_float() - r.next_float()) * 0.2;
-        let z = (r.next_float() - r.next_float()) * 0.2;
-        data.random_state = r.state();
-        let y = 0.2_f32;
-        v = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
-    }
+    let (in_water, in_lava, colliding) = fluid_movement(level, id, &mut data, pos, aabb, &mut v);
     if let Some(d) = level.entities.experience_orb_mut(id) {
         *d = data;
     }
@@ -479,24 +383,9 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
         scan_for_merges(&mut level.entities, id, aabb, radius);
     }
     let following = follow_nearby_player(level, id, pos, &mut v);
-    let mut needs_sync = false;
-    if following.is_none() && colliding {
-        let next = aabb.offset(v.x, v.y, v.z);
-        if collides_any(level, id, &next) {
-            let mut r = LegacyRandom::from_state(data.random_state);
-            v = crate::item_entity::move_towards_closest_space(
-                pos,
-                (aabb.min_y + aabb.max_y) / 2.0,
-                v,
-                level,
-                &mut || r.next_float(),
-            );
-            if let Some(d) = level.entities.experience_orb_mut(id) {
-                d.random_state = r.state();
-            }
-            needs_sync = true;
-        }
-    }
+    let needs_sync = following.is_none()
+        && colliding
+        && move_out_of_blocks(level, id, pos, aabb, data.random_state, &mut v);
     let fall_speed = v.y;
     // `move(MoverType.SELF, delta)`: a stuck orb makes the slowed move and stands still.
     let delta = if data.stuck.length_sqr() > 1.0e-7 {
@@ -509,6 +398,250 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
     } else {
         v
     };
+    let mut support = data.supporting;
+    let (new_pos, below) = move_and_collide(
+        level,
+        id,
+        (pos, aabb, delta),
+        (&mut support, fall_speed != 0.0),
+        &mut v,
+    );
+    let mut fall_distance = data.fall_distance;
+    let on_ground = if fall_speed == 0.0 {
+        level
+            .entities
+            .store
+            .get(id)
+            .is_some_and(|e| e.flags().contains(EntityFlags::ON_GROUND))
+    } else {
+        below
+    };
+    // `applyEffectsFromBlocks`: `stepOn` of the block below (`getOnPosLegacy`).
+    let on = support.on_pos(&level.view(), new_pos, 0.2);
+    let on_block = level.block(on).block();
+    if on_ground && on_block == soulshale_data::block::ids::SLIME_BLOCK {
+        v = crate::block::contact::slime_step_on(v);
+    }
+    let InsideWalk {
+        dims,
+        cacti,
+        fire,
+        lava,
+        extinguish,
+        reacting,
+        bubbles,
+        stuck,
+        water_visited,
+        snowflakes,
+    } = walk_inside(level, id, pos, new_pos);
+    if v.x != 0.0 || v.z != 0.0 {
+        Game::snow_particles(level, new_pos, &snowflakes);
+    }
+    if stuck.is_some() {
+        fall_distance = 0.0;
+    }
+    for (at, state) in bubbles.into_iter().flatten() {
+        let above = BlockPos::new(at.x, at.y + 1, at.z);
+        let (top, y) = crate::block::bubble::drag(level.block(above), state, v.y);
+        v.y = y;
+        if top {
+            crate::block::bubble::send_particles(level, at);
+        } else {
+            fall_distance = 0.0;
+        }
+    }
+    // 26.4 `updateFallDistanceAndCheckFallDamage`: the height moved times the fluids'
+    // multiplier (water touched ends the fall, lava halves it), then the landing.
+    let ya = new_pos.y - pos.y;
+    if ya < 0.0 {
+        fall_distance -= ya;
+    }
+    if water_visited || in_water {
+        fall_distance = 0.0;
+    } else if in_lava {
+        fall_distance *= 0.5;
+    }
+    let landed = on_ground && fall_distance > 0.0;
+    if on_ground {
+        fall_distance = 0.0;
+    }
+    if !burn_effects(level, id, new_pos, fire, lava, extinguish) {
+        return;
+    }
+    let under = support.on_pos(&level.view(), new_pos, 0.999_999);
+    v = air_drag_and_friction(level, under, below, fall_speed, v);
+    let Some(d) = level.entities.experience_orb_mut(id) else {
+        return;
+    };
+    d.supporting = support;
+    d.age = d.age.saturating_add(1);
+    d.fall_distance = fall_distance;
+    if let Some(m) = stuck {
+        d.stuck = m;
+    }
+    let expired = d.age >= LIFETIME;
+    if let Some(mut e) = level.entities.store.get_mut(id) {
+        e.set_pos(new_pos);
+        e.set_velocity(v);
+        if fall_speed != 0.0 {
+            e.set_flags(EntityFlags::ON_GROUND, below);
+        }
+        if needs_sync {
+            e.set_flags(EntityFlags::HAS_IMPULSE, true);
+        }
+    }
+    if on_ground
+        && crate::block::contact::has_step_on(on_block)
+        && level.entities.store.contains(id)
+    {
+        crate::block::contact::step_on(level, on, id);
+    }
+    // `applyEffectsFromBlocks`: cacti hurt the orb, plates and tripwire react.
+    if dims.is_some() && !inside_blocks_react(level, id, reacting, cacti) {
+        return;
+    }
+    // The landing after the blocks acted (26.4).
+    if landed && level.entities.store.contains(id) {
+        crate::block::contact::non_living_land(
+            level,
+            id,
+            new_pos,
+            on,
+            crate::output::SOUND_AMBIENT,
+        );
+    }
+    if expired {
+        level.entities.despawn(id);
+    }
+}
+
+/// `checkBelowWorld` and the fire of `baseTick`: whether the orb is still there.
+#[inline]
+fn base_tick(
+    level: &mut Level,
+    id: EntityId,
+    data: &mut ExperienceOrbData,
+    pos: Vec3,
+    aabb: Aabb,
+) -> bool {
+    // `checkBelowWorld`.
+    if pos.y < f64::from(level.min_y()) - 64.0 {
+        level.entities.despawn(id);
+        return false;
+    }
+    // `baseTick`: a burning orb takes one fire damage every second outside lava.
+    if data.fire_ticks > 0 {
+        let in_lava =
+            crate::survival::blocks::fluid_contact(&level.view(), facts(), aabb, pos).in_lava();
+        if data.fire_ticks % 20 == 0 && !in_lava {
+            data.health -= 1;
+            if data.health <= 0 {
+                level.entities.despawn(id);
+                return false;
+            }
+        }
+        data.fire_ticks -= 1;
+    }
+    if let Some(mut e) = level.entities.store.get_mut(id) {
+        e.set_flags(EntityFlags::ON_FIRE, data.fire_ticks > 0);
+    }
+    true
+}
+
+/// The fluid pushes, the swimming up or gravity and the lava hop of a tick:
+/// `(in_water, colliding)`.
+#[inline]
+fn fluid_movement(
+    level: &Level,
+    id: EntityId,
+    data: &mut ExperienceOrbData,
+    pos: Vec3,
+    aabb: Aabb,
+    v: &mut Vec3,
+) -> (bool, bool, bool) {
+    // `baseTick`: `updateFluidInteraction` (flowing water and lava push the orb), then `ExperienceOrb.tick` swims up with its eyes in water.
+    let eye = Vec3::new(pos.x, pos.y + f64::from(0.425_f32), pos.z);
+    let (contact, currents) = crate::mob::living::fluid_currents(
+        level,
+        crate::survival::blocks::BlockFacts::fluids_only(),
+        aabb,
+        eye,
+    );
+    // 26.4 no longer ends the fall here: the fluids' fall distance multiplier does.
+    let in_water = contact.in_water();
+    let in_lava = contact.in_lava();
+    let fluids = (in_water, in_lava);
+    *v = currents.apply(*v, fluids, data.fluid_tracked, lava_current_scale(level));
+    data.fluid_tracked = contact.tracked();
+    let colliding = collides_any(level, id, &aabb);
+    if contact.eye_in_water {
+        // `setUnderwaterMovement` (float constants).
+        let drag = f64::from(0.99_f32);
+        let rise = (v.y + f64::from(5.0e-4_f32)).min(f64::from(0.06_f32));
+        *v = Vec3::new(v.x * drag, rise, v.z * drag);
+    } else if !colliding {
+        // `applyGravity` adds a vector: a -0.0 of x or z becomes 0.0.
+        *v = *v + Vec3::new(0.0, -GRAVITY, 0.0);
+    }
+    let feet = BlockPos::new(floor(pos.x), floor(pos.y), floor(pos.z));
+    if crate::block::fluid::is_lava(level.fluid(feet)) {
+        // 26.4 `setSynchronizedRandomSeed`: a random seeded from the low UUID bits and the
+        // game time, not the orb's own one.
+        let low = level.entities.store.get(id).map_or(0, |e| {
+            u64::try_from(e.uuid() & u128::from(u64::MAX))
+                .unwrap_or(0)
+                .cast_signed()
+        });
+        let mut r = LegacyRandom::new(low ^ level.game_time());
+        let x = (r.next_float() - r.next_float()) * 0.2;
+        let z = (r.next_float() - r.next_float()) * 0.2;
+        let y = 0.2_f32;
+        *v = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+    }
+    (in_water, in_lava, colliding)
+}
+
+/// An orb in blocks whose next move collides moves towards the closest space; whether it
+/// did.
+#[inline]
+fn move_out_of_blocks(
+    level: &mut Level,
+    id: EntityId,
+    pos: Vec3,
+    aabb: Aabb,
+    random_state: i64,
+    v: &mut Vec3,
+) -> bool {
+    let next = aabb.offset(v.x, v.y, v.z);
+    if !collides_any(level, id, &next) {
+        return false;
+    }
+    let mut r = LegacyRandom::from_state(random_state);
+    *v = Game::move_towards_closest_space(
+        pos,
+        (aabb.min_y + aabb.max_y) / 2.0,
+        *v,
+        level,
+        &mut || r.next_float(),
+    );
+    if let Some(d) = level.entities.experience_orb_mut(id) {
+        d.random_state = r.state();
+    }
+    true
+}
+
+/// `Entity.move` of `delta`: the collided move, the velocity after the collisions and the
+/// block speed factor; `(new_pos, below)`.
+#[inline]
+/// `support`: `setOnGroundWithMovement` checks the supporting block (the orb's moves keep the
+/// ground state without a vertical motion).
+fn move_and_collide(
+    level: &Level,
+    id: EntityId,
+    (pos, aabb, delta): (Vec3, Aabb, Vec3),
+    (support, check): (&mut crate::mob::supporting::SupportingBlock, bool),
+    v: &mut Vec3,
+) -> (Vec3, bool) {
     let solid = crate::block::falling::solid_boxes(level, id, aabb, delta);
     let movement = crate::block::falling::collide(&level.view(), aabb, delta, &solid);
     // `Entity.move` keeps the position when the collision left almost nothing of the motion.
@@ -522,6 +655,10 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
     let hit_z = (delta.z - movement.z).abs() >= 1.0e-5;
     let hit_y = delta.y != movement.y;
     let below = hit_y && delta.y < 0.0;
+    if check {
+        let moved_box = aabb.offset(new_pos.x - pos.x, new_pos.y - pos.y, new_pos.z - pos.z);
+        support.check(&level.view(), below, &moved_box, new_pos, Some(movement));
+    }
     // `restituteMovementAfterCollisions` without bounciness: `-v * 0.0` keeps the sign bit.
     if hit_x {
         v.x = -v.x * 0.0;
@@ -536,54 +673,50 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
     }
     // `Entity.move`: the block speed factor (soul sand, honey) at the new position; orbs look
     // `0.999999F` below (`getBlockPosBelowThatAffectsMyMovement`).
-    let factor = f64::from(crate::item_entity::block_speed_factor(
+    let factor = f64::from(Game::block_speed_factor(
         &level.view(),
         new_pos,
-        None,
+        support.pos,
         0.999_999,
     ));
-    v = Vec3::new(v.x * factor, v.y, v.z * factor);
-    // `checkFallDamage`: the fall distance of the move, the landing.
-    let mut fall_distance = data.fall_distance;
-    if !in_water && movement.y < 0.0 {
-        let ya = f64::from(movement.y as f32);
-        fall_distance -= ya;
-    }
-    let on_ground = if fall_speed != 0.0 {
-        below
-    } else {
-        level
-            .entities
-            .store
-            .get(id)
-            .is_some_and(|e| e.flags().contains(EntityFlags::ON_GROUND))
-    };
-    let landed = on_ground && fall_distance > 0.0;
-    if on_ground {
-        fall_distance = 0.0;
-    }
-    // `applyEffectsFromBlocks`: `stepOn` of the block below (`getOnPosLegacy`).
-    let on = BlockPos::new(
-        floor(new_pos.x),
-        floor(new_pos.y - f64::from(0.2_f32)),
-        floor(new_pos.z),
-    );
-    let on_block = level.block(on).block();
-    if on_ground && on_block == soulshale_data::block::ids::SLIME_BLOCK {
-        v = crate::block::contact::slime_step_on(v);
-    }
-    // `applyEffectsFromBlocks`: the blocks on the way (one walk; bubble columns act at once,
-    // cacti, plates and tripwire after the move is stored).
+    *v = Vec3::new(v.x * factor, v.y, v.z * factor);
+    (new_pos, below)
+}
+
+/// What the blocks on an orb's way do (`applyEffectsFromBlocks`).
+struct InsideWalk {
+    dims: Option<soulshale_world::entity::Dimensions>,
+    cacti: i32,
+    /// The `InsideBlockEffectType`s of the walk: fire damage and fire blocks, lava blocks,
+    /// extinguishing.
+    fire: Option<(f32, u8)>,
+    lava: u8,
+    extinguish: bool,
+    reacting: Vec<BlockPos>,
+    bubbles: [Option<(BlockPos, soulshale_data::block::BlockState)>; 4],
+    /// `makeStuckInBlock` of cobweb and powder snow (the last one on the way).
+    stuck: Option<Vec3>,
+    /// `visitedFluidDuringMovement` of water.
+    water_visited: bool,
+    snowflakes: Vec<i32>,
+}
+
+/// `applyEffectsFromBlocks`: the blocks on the way (one walk; bubble columns act at once,
+/// cacti, plates and tripwire after the move is stored).
+#[inline]
+fn walk_inside(level: &Level, id: EntityId, pos: Vec3, new_pos: Vec3) -> InsideWalk {
     let dims = level.entities.store.get(id).map(|e| e.dims());
+    let mut snowflakes = Vec::new();
     let mut cacti = 0;
     // The `InsideBlockEffectType`s of the walk: fire damage, lava, extinguishing.
-    let mut fire: Option<f32> = None;
-    let mut lava = false;
+    let mut fire: Option<(f32, u8)> = None;
+    let mut lava = 0_u8;
     let mut extinguish = false;
     let mut reacting = Vec::new();
     let mut bubbles = [None; 4];
     // `makeStuckInBlock` of cobweb and powder snow (the last one on the way).
     let mut stuck = None;
+    let mut water_visited = false;
     if let Some(dims) = dims {
         let way = [crate::survival::inside::Movement::plain(pos, new_pos)];
         let view = level.view();
@@ -599,15 +732,19 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
             if cell.in_fluid {
                 let fluid = cell.state.fluid_state();
                 if facts().is_lava(fluid) {
-                    lava = true;
+                    lava = lava.saturating_add(1);
                 } else if facts().is_water(fluid) {
                     extinguish = true;
+                    water_visited = true;
                 }
             }
             if cell.in_block {
                 use soulshale_data::block::ids;
+                if block == ids::POWDER_SNOW {
+                    snowflakes.push(cell.pos.y);
+                }
                 if block == ids::LAVA_CAULDRON {
-                    lava = true;
+                    lava = lava.saturating_add(1);
                 } else if block == ids::WATER_CAULDRON
                     || block == ids::POWDER_SNOW_CAULDRON
                     || block == ids::POWDER_SNOW
@@ -617,7 +754,9 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
                 if let Some(m) = crate::block::falling::stuck_multiplier(block) {
                     stuck = Some(m);
                 } else if let Some(damage) = facts().fire_damage(cell.state) {
-                    fire = Some(fire.map_or(damage, |d: f32| d.max(damage)));
+                    fire = Some(fire.map_or((damage, 1), |(d, n): (f32, u8)| {
+                        (d.max(damage), n.saturating_add(1))
+                    }));
                 }
             }
             if cell.in_block {
@@ -637,92 +776,74 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
             true
         });
     }
-    if stuck.is_some() {
-        fall_distance = 0.0;
+    InsideWalk {
+        dims,
+        cacti,
+        fire,
+        lava,
+        extinguish,
+        reacting,
+        bubbles,
+        stuck,
+        water_visited,
+        snowflakes,
     }
-    for (at, state) in bubbles.into_iter().flatten() {
-        let above = BlockPos::new(at.x, at.y + 1, at.z);
-        let (top, y) = crate::block::bubble::drag(level.block(above), state, v.y);
-        v.y = y;
-        if top {
-            crate::block::bubble::send_particles(level, at);
-        } else {
-            fall_distance = 0.0;
-        }
-    }
-    if !burn_effects(level, id, new_pos, fire, lava, extinguish) {
-        return;
-    }
+}
+
+/// `getAirDrag()` (0.98F) times the block friction, in float, and the bounce of a fall.
+#[inline]
+fn air_drag_and_friction(
+    level: &Level,
+    under: BlockPos,
+    below: bool,
+    fall_speed: f64,
+    v: Vec3,
+) -> Vec3 {
     // `getAirDrag()` (0.98F) times the block friction, in float.
     let mut friction: f32 = 0.98;
     if below {
-        let under = BlockPos::new(
-            floor(new_pos.x),
-            floor(new_pos.y - 0.999_999),
-            floor(new_pos.z),
-        );
         friction *= level.block(under).block().info().friction;
     }
     let friction = f64::from(friction);
-    v = Vec3::new(v.x * friction, v.y * friction, v.z * friction);
+    let mut v = Vec3::new(v.x * friction, v.y * friction, v.z * friction);
     if below && fall_speed < -GRAVITY {
         v.y = -fall_speed * 0.4;
     }
-    let Some(d) = level.entities.experience_orb_mut(id) else {
-        return;
-    };
-    d.age = d.age.saturating_add(1);
-    d.fall_distance = fall_distance;
-    if let Some(m) = stuck {
-        d.stuck = m;
-    }
-    let expired = d.age >= LIFETIME;
-    if let Some(mut e) = level.entities.store.get_mut(id) {
-        e.set_pos(new_pos);
-        e.set_velocity(v);
-        if fall_speed != 0.0 {
-            e.set_flags(EntityFlags::ON_GROUND, below);
+    v
+}
+
+/// `applyEffectsFromBlocks` after the move: plates and tripwire react, cacti hurt the orb
+/// (`CactusBlock.entityInside` -> `ExperienceOrb.hurtServer`). Whether the orb is still
+/// there.
+#[inline]
+fn inside_blocks_react(
+    level: &mut Level,
+    id: EntityId,
+    reacting: Vec<BlockPos>,
+    cacti: i32,
+) -> bool {
+    for block in reacting {
+        if !level.entities.store.contains(id) {
+            return false;
         }
-        if needs_sync {
-            e.set_flags(EntityFlags::HAS_IMPULSE, true);
+        level.entity_inside(block, id);
+    }
+    // `CactusBlock.entityInside` -> `ExperienceOrb.hurtServer`.
+    let invulnerable = crate::mob::entity_nbt::is_invulnerable(&level.entities, id);
+    for _ in 0..cacti {
+        if invulnerable {
+            break;
         }
-    }
-    if landed {
-        crate::block::contact::non_living_land(level, id, new_pos, on, crate::level::SOUND_AMBIENT);
-    }
-    if on_ground
-        && crate::block::contact::has_step_on(on_block)
-        && level.entities.store.contains(id)
-    {
-        crate::block::contact::step_on(level, on, id);
-    }
-    // `applyEffectsFromBlocks`: cacti hurt the orb, plates and tripwire react.
-    if dims.is_some() {
-        for block in reacting {
-            if !level.entities.store.contains(id) {
-                return;
-            }
-            level.entity_inside(block, id);
-        }
-        // `CactusBlock.entityInside` -> `ExperienceOrb.hurtServer`.
-        let invulnerable = crate::mob::entity_nbt::is_invulnerable(&level.entities, id);
-        for _ in 0..cacti {
-            if invulnerable {
-                break;
-            }
-            let Some(d) = level.entities.experience_orb_mut(id) else {
-                return;
-            };
-            d.health -= 1;
-            if d.health <= 0 {
-                level.entities.despawn(id);
-                return;
-            }
+        let Some(d) = level.entities.experience_orb_mut(id) else {
+            return false;
+        };
+        d.health -= 1;
+        if d.health <= 0 {
+            level.entities.despawn(id);
+            return false;
         }
     }
-    if expired {
-        level.entities.despawn(id);
-    }
+    true
 }
 
 /// `ExperienceOrb.getSoundSource`: `SoundSource.AMBIENT`.
@@ -738,14 +859,14 @@ fn burn_effects(
     level: &mut Level,
     id: EntityId,
     pos: Vec3,
-    fire: Option<f32>,
-    lava: bool,
+    fire: Option<(f32, u8)>,
+    lava: u8,
     extinguish: bool,
 ) -> bool {
     let Some(d) = level.entities.experience_orb(id).copied() else {
         return false;
     };
-    if fire.is_none() && !lava && d.fire_ticks == 0 {
+    if fire.is_none() && lava == 0 && d.fire_ticks == 0 {
         return true;
     }
     let mut d = d;
@@ -762,28 +883,35 @@ fn burn_effects(
         removed = health <= 0;
         true
     };
-    if let Some(damage) = fire {
+    if let Some((damage, blocks)) = fire {
         if d.fire_ticks < 0 {
             d.fire_ticks += 1;
         }
         if d.fire_ticks >= 0 {
             d.fire_ticks = d.fire_ticks.max(160);
         }
-        hurt(&mut d, damage);
+        // `runAfter(FIRE_IGNITE)`: every fire block touched hurts the orb.
+        for _ in 0..blocks {
+            hurt(&mut d, damage);
+        }
     }
-    let mut burn_pitch = None;
-    if lava {
+    let mut burn_pitches = Vec::new();
+    if lava > 0 {
+        // `lavaIgnite` once, then `lavaHurt` for every lava block touched (with its sound).
         d.fire_ticks = d.fire_ticks.max(300);
-        if hurt(&mut d, 4.0) {
-            let mut r = LegacyRandom::from_state(d.random_state);
-            burn_pitch = Some(2.0 + r.next_float() * 0.4);
-            d.random_state = r.state();
+        for _ in 0..lava {
+            if hurt(&mut d, 4.0) {
+                let mut r = LegacyRandom::from_state(d.random_state);
+                let pitch = 2.0 + r.next_float() * 0.4;
+                d.random_state = r.state();
+                burn_pitches.push(pitch);
+            }
         }
     }
     if extinguish {
         d.fire_ticks = d.fire_ticks.min(0);
     }
-    if let Some(pitch) = burn_pitch {
+    for pitch in burn_pitches {
         level.play_sound(
             None,
             pos.x,
@@ -923,7 +1051,7 @@ fn follow_nearby_player(
                 id,
                 old,
                 following,
-                soulshale_abi::events::target_reason::CLOSEST_PLAYER,
+                crate::hooks::codes::target_reason::CLOSEST_PLAYER,
             );
     }
     if let Some(d) = level.entities.experience_orb_mut(id) {
@@ -932,7 +1060,7 @@ fn follow_nearby_player(
     let player = following.filter(|_| !cancelled)?;
     let entity = level.entities.store.get(player)?;
     let at = entity.pos();
-    let eye = crate::player::player_eye_height(&level.entities, player);
+    let eye = crate::player_size::player_eye_height(&level.entities, player);
     let delta = Vec3::new(at.x - pos.x, at.y + eye / 2.0 - pos.y, at.z - pos.z);
     let length_sqr = delta.length_sqr();
     let power = 1.0 - length_sqr.sqrt() / 8.0;
@@ -992,18 +1120,6 @@ fn inventory_index(inv: &PlayerInventory, slot: EquipmentSlot) -> Option<usize> 
     }
 }
 
-/// `EquipmentSlot.VALUES`.
-const SLOTS: [EquipmentSlot; 8] = [
-    EquipmentSlot::MainHand,
-    EquipmentSlot::OffHand,
-    EquipmentSlot::Feet,
-    EquipmentSlot::Legs,
-    EquipmentSlot::Chest,
-    EquipmentSlot::Head,
-    EquipmentSlot::Body,
-    EquipmentSlot::Saddle,
-];
-
 /// `isDamaged`.
 fn is_damaged(stack: &ItemStack) -> bool {
     item::is_damageable(stack) && item::damage(stack) > 0
@@ -1040,7 +1156,7 @@ pub fn repair_player_items_with(
     loop {
         // `EnchantmentHelper.getRandomItemWith(REPAIR_WITH_XP, player, ItemStack::isDamaged)`.
         let mut candidates: Vec<(usize, EquipmentSlot)> = Vec::new();
-        for slot in SLOTS {
+        for slot in EquipmentSlot::ALL {
             let Some(index) = inventory_index(inv, slot) else {
                 continue;
             };
@@ -1159,16 +1275,18 @@ mod tests {
 
     #[test]
     fn awards_merge_into_orbs_of_the_same_group() {
+        let seeds = &crate::seeds::Seeds::default();
         let ids = NetworkIds::new();
         let mut entities = Entities::new();
         let mut random = LegacyRandom::new(1);
         let pos = Vec3::new(0.5, 64.0, 0.5);
         // Spawn 40 orbs of value 1: one per merge group (network ids are consecutive).
         for _ in 0..40 {
-            spawn(&mut entities, None, &ids, pos, Vec3::default(), 1);
+            spawn(seeds, &mut entities, None, &ids, pos, Vec3::default(), 1);
         }
         let before = entities.all_orbs().count();
         award_in(
+            seeds,
             &mut entities,
             None,
             &ids,
@@ -1182,6 +1300,7 @@ mod tests {
         assert_eq!(total, 41);
         // Another value never merges.
         award_in(
+            seeds,
             &mut entities,
             None,
             &ids,
@@ -1210,7 +1329,7 @@ mod tests {
         let mut pick = ItemStack::new(items::DIAMOND_PICKAXE.0, 1);
         pick.set_component(
             soulshale_protocol::components::ids::ENCHANTMENTS,
-            crate::enchant::write(&[(0, 1)]),
+            soulshale_gamedata::enchant::write(&[(0, 1)]),
         );
         item::set_damage(&mut pick, 10);
         let mut inv = PlayerInventory::default();

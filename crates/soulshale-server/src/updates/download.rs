@@ -1,12 +1,16 @@
 //! `updates.auto-update`: downloads a release for this platform, verifies it against the
 //! release's `SHA256SUMS` and puts it next to the server program as `<name>.new`, where the
 //! next start or restart picks it up (`soulshale` swaps it in, keeping `<name>.old`). A
-//! single program gets the release's bare binary; a Linux archive install (`soulshale-gnu`,
-//! `soulshale-x86-64-v3` next to it) gets every build of the release archive.
+//! single program gets the release's bare binary (on Linux with the bare `soulshale-gnu`
+//! when one lies next to it); a Linux archive install (`soulshale`, `soulshale-gnu`,
+//! `soulshale-x86-64-v3`) gets every build of the release archive.
+//!
+//! Also fetches the plugin build of this program's own release for the static Linux build
+//! ([`plugin_build`]).
 
-use std::fs;
+use soulshale_platform::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -18,22 +22,30 @@ use super::version::Release;
 const MAX_FILE: u64 = 1 << 30;
 /// Largest `SHA256SUMS` read.
 const MAX_SUMS: u64 = 1 << 20;
+/// The program's name in the release archives.
+const BASE: &str = "soulshale";
+/// The glibc build that loads plugins next to a static Linux build.
+const GNU: &str = "soulshale-gnu";
 /// The builds a Linux release archive holds next to `soulshale`.
-const SIBLINGS: [&str; 2] = ["soulshale-gnu", "soulshale-x86-64-v3"];
+const SIBLINGS: [&str; 2] = [GNU, "soulshale-x86-64-v3"];
 
-/// Downloads `release` unless it already waits as `<program>.new`.
-pub(super) fn update(release: &Release) {
-    let Some(program) = handover::program() else {
-        log::warn!("Cannot update automatically: the server program's path is unknown");
+/// Downloads `release` unless it already waits as `<program>.new` (the program of `host`, see
+/// [`crate::Host::program`]).
+pub(super) fn update(release: &Release, host: &crate::Host) {
+    let Some(program) = host.program.as_deref() else {
+        log::warn!(
+            "Cannot update automatically: the server program's path is unknown (or the \
+             server is embedded)"
+        );
         return;
     };
-    let new = handover::new_program(&program);
+    let new = handover::new_program(program);
     if waiting(&new, release) {
         return;
     }
-    match fetch(release, &program) {
+    match fetch(release, program, host.launcher.as_deref()) {
         Ok(()) => {
-            let when = if handover::SUPPORTED {
+            let when = if host.hands_over() {
                 "on the next restart, or now with /soulshale restart update"
             } else {
                 "on the next start"
@@ -48,6 +60,58 @@ pub(super) fn update(release: &Release) {
     }
 }
 
+/// The file names of a release's downloads for this platform: `soulshale-<version>-mc<mc>-<os>-<arch>`.
+fn stem(version: &str, minecraft: &str) -> String {
+    format!(
+        "soulshale-{version}-mc{minecraft}-{}-{}",
+        std::env::consts::OS,
+        if cfg!(target_arch = "x86") {
+            "i686"
+        } else {
+            std::env::consts::ARCH
+        }
+    )
+}
+
+/// The plugin build (`soulshale-gnu`) of this program's own release, for the static Linux build
+/// started from the release's bare binary, which has no `soulshale-gnu` next to it.
+#[derive(Debug, Clone)]
+pub struct PluginBuild {
+    /// Its file in the release: `soulshale-<version>-mc<mc>-linux-<arch>-gnu`.
+    pub asset: String,
+    /// The release's page.
+    pub page: String,
+}
+
+/// See [`PluginBuild`].
+pub fn plugin_build() -> PluginBuild {
+    let (version, minecraft) = (
+        env!("CARGO_PKG_VERSION"),
+        soulshale_data::version::VERSION_ID,
+    );
+    PluginBuild {
+        asset: format!("{}-gnu", stem(version, minecraft)),
+        page: format!("{}/tag/v{version}%2Bmc{minecraft}", super::DOWNLOADS),
+    }
+}
+
+impl PluginBuild {
+    /// Downloads it from this program's own release (no other version) to `to`, checked against
+    /// the release's `SHA256SUMS`; `to` is removed when that fails.
+    pub fn fetch(&self, to: &Path) -> Result<(), String> {
+        let (version, minecraft) = (
+            env!("CARGO_PKG_VERSION"),
+            soulshale_data::version::VERSION_ID,
+        );
+        let release = super::own_release(version, minecraft)?;
+        let result = download_checked(&release, &self.asset, to);
+        if result.is_err() {
+            let _ = fs::remove_file(to);
+        }
+        result
+    }
+}
+
 /// `new` exists and is `release`.
 fn waiting(new: &Path, release: &Release) -> bool {
     new.is_file()
@@ -56,57 +120,100 @@ fn waiting(new: &Path, release: &Release) -> bool {
         })
 }
 
-fn fetch(release: &Release, program: &Path) -> Result<(), String> {
+/// Downloads `release` for `program` (started by `launcher`, see [`crate::Host::launcher`]).
+fn fetch(release: &Release, program: &Path, launcher: Option<&Path>) -> Result<(), String> {
     let dir = program
         .parent()
         .ok_or("the server program's folder is unknown")?;
-    let stem = format!(
-        "soulshale-{}-mc{}-{}-{}",
-        release.version_text,
-        release.minecraft_text,
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
+    let stem = stem(&release.version_text, &release.minecraft_text);
     let siblings: Vec<&str> = SIBLINGS
         .into_iter()
         .filter(|name| dir.join(name).is_file())
         .collect();
-    let archive = cfg!(target_os = "linux") && !siblings.is_empty();
-    let asset = if archive {
-        format!("{stem}.tar.xz")
-    } else if cfg!(windows) {
+    // The program the server is started with: a release archive's carries one of its names,
+    // the release's bare binary any other.
+    let started = launcher.unwrap_or(program);
+    let bare = !started
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == BASE || SIBLINGS.contains(&n));
+    let archive = cfg!(target_os = "linux") && !siblings.is_empty() && !bare;
+    if archive {
+        return fetch_archive(release, &format!("{stem}.tar.xz"), dir, program, &siblings);
+    }
+    let asset = if cfg!(windows) {
         format!("{stem}.exe")
     } else {
-        stem
+        stem.clone()
     };
-    if !archive && !release_build() {
+    if !release_build() && launcher.is_none() {
         return Err(format!(
             "this server program is not the release's {asset}; replace it yourself"
         ));
     }
+    let mut files = vec![(asset, started.to_path_buf())];
+    if cfg!(target_os = "linux") && siblings.contains(&GNU) {
+        files.push((format!("{stem}-gnu"), dir.join(GNU)));
+    }
+    fetch_files(release, &files)
+}
+
+/// Downloads each `(asset, program)` of `files` as `<program>.new`: all or none.
+fn fetch_files(release: &Release, files: &[(String, PathBuf)]) -> Result<(), String> {
+    let mut written = Vec::new();
+    let result = files.iter().try_for_each(|(asset, program)| {
+        log::info!("Downloading Soulshale {} ({asset})", release.version_text);
+        let new = handover::new_program(program);
+        let part = PathBuf::from(format!("{}.part", new.display()));
+        download_checked(release, asset, &part)
+            .and_then(|()| {
+                handover::keep_access(program, &part);
+                fs::rename(&part, &new).map_err(|e| format!("{}: {e}", new.display()))
+            })
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&part);
+            })?;
+        written.push(new.clone());
+        handover::check(&new).map(|_| ())
+    });
+    if result.is_err() {
+        for new in written {
+            let _ = fs::remove_file(new);
+        }
+    }
+    result
+}
+
+/// Downloads the file `asset` of `release` to `to`, checked against the release's `SHA256SUMS`.
+fn download_checked(release: &Release, asset: &str, to: &Path) -> Result<(), String> {
     let url = release
-        .asset(&asset)
+        .asset(asset)
         .ok_or_else(|| format!("the release has no {asset}"))?;
     let sums = release
         .asset("SHA256SUMS")
         .ok_or("the release has no SHA256SUMS")?;
-    let expected = checksum(sums, &asset)?;
+    let expected = checksum(sums, asset)?;
+    let got = download(url, to)?;
+    if got != expected {
+        return Err(format!(
+            "{asset} does not match its checksum (SHA-256 {got}, SHA256SUMS {expected})"
+        ));
+    }
+    Ok(())
+}
+
+/// Downloads the release archive `asset` and unpacks the builds `dir` holds as `<name>.new`.
+fn fetch_archive(
+    release: &Release,
+    asset: &str,
+    dir: &Path,
+    program: &Path,
+    siblings: &[&str],
+) -> Result<(), String> {
     log::info!("Downloading Soulshale {} ({asset})", release.version_text);
     let part = dir.join(format!("{asset}.part"));
-    let result = download(url, &part).and_then(|got| {
-        if got != expected {
-            return Err(format!(
-                "{asset} does not match its checksum (SHA-256 {got}, SHA256SUMS {expected})"
-            ));
-        }
-        if archive {
-            unpack(&part, dir, program, &siblings)
-        } else {
-            let new = handover::new_program(program);
-            handover::keep_access(program, &part);
-            fs::rename(&part, &new).map_err(|e| format!("{}: {e}", new.display()))
-        }
-    });
+    let result = download_checked(release, asset, &part)
+        .and_then(|()| unpack(&part, dir, program, siblings));
     let _ = fs::remove_file(&part);
     result?;
     let new = handover::new_program(program);
@@ -118,9 +225,13 @@ fn fetch(release: &Release, program: &Path) -> Result<(), String> {
 }
 
 /// This program is the bare binary of its platform's release: on Linux the static baseline
-/// build (the glibc and x86-64-v3 builds come only in the archive).
+/// build on 64-bit systems and the glibc build on i686.
 fn release_build() -> bool {
-    !cfg!(target_os = "linux") || (cfg!(target_env = "musl") && !cfg!(target_feature = "avx2"))
+    !cfg!(target_os = "linux")
+        || (cfg!(any(
+            all(target_arch = "x86", target_env = "gnu"),
+            all(not(target_arch = "x86"), target_env = "musl")
+        )) && !cfg!(target_feature = "avx2"))
 }
 
 /// The checksum (hex) `SHA256SUMS` at `url` gives for `name`.
@@ -128,11 +239,7 @@ fn checksum(url: &str, name: &str) -> Result<String, String> {
     let sums = super::agent(Duration::from_secs(15))
         .get(url)
         .call()
-        .map_err(|e| format!("SHA256SUMS: {e}"))?
-        .into_body()
-        .into_with_config()
-        .limit(MAX_SUMS)
-        .read_to_string()
+        .and_then(|r| r.read_to_string(MAX_SUMS))
         .map_err(|e| format!("SHA256SUMS: {e}"))?;
     sums.lines()
         .filter_map(|line| line.split_once(char::is_whitespace))
@@ -152,10 +259,7 @@ fn download(url: &str, to: &Path) -> Result<String, String> {
         .get(url)
         .call()
         .map_err(|e| e.to_string())?
-        .into_body()
-        .into_with_config()
-        .limit(MAX_FILE)
-        .reader();
+        .into_reader(MAX_FILE);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -182,8 +286,6 @@ fn download(url: &str, to: &Path) -> Result<String, String> {
 /// `siblings`) as `<name>.new`; `program` must be one of them.
 #[cfg(target_os = "linux")]
 fn unpack(archive: &Path, dir: &Path, program: &Path, siblings: &[&str]) -> Result<(), String> {
-    /// The program's name in the release archives.
-    const BASE: &str = "soulshale";
     let mut names: Vec<&str> = siblings.to_vec();
     if dir.join(BASE).is_file() {
         names.push(BASE);
@@ -200,8 +302,7 @@ fn unpack(archive: &Path, dir: &Path, program: &Path, siblings: &[&str]) -> Resu
     }
     let file = fs::File::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
     let (reader, mut writer) = std::io::pipe().map_err(|e| e.to_string())?;
-    let unxz = std::thread::Builder::new()
-        .name("Update unpack".to_owned())
+    let unxz = soulshale_platform::thread::named("Update unpack".to_owned())
         .spawn(move || {
             let mut input = std::io::BufReader::new(file);
             lzma_rs::xz_decompress(&mut input, &mut writer).map_err(|e| e.to_string())

@@ -31,8 +31,8 @@ const GOLDEN_SRC: &str = "tools/extractor/src/dev/soulshale/extractor/golden";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
     pub(crate) minecraft: String,
-    jar_sha1: String,
-    jar_url: String,
+    pub(crate) jar_sha1: String,
+    pub(crate) jar_url: String,
     harness: u32,
 }
 
@@ -101,7 +101,10 @@ struct Set {
 fn text_sha1(path: &Path) -> Result<String> {
     let mut h = Sha1::new();
     h.update(read(path)?.replace('\r', "").as_bytes());
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(h.finalize().iter().fold(String::new(), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    }))
 }
 
 /// `FooBarGoldens` → `foo_bar`.
@@ -458,37 +461,26 @@ pub fn regen(root: &Path, args: &[&str]) -> Result<()> {
             .iter()
             .filter(|e| matches!(e.source, Source::Scenario(_)))
             .collect();
-        // Every scenario starts its own Vanilla server; spread them over a few JVMs.
-        let jvms = std::thread::available_parallelism()
-            .map_or(1, |n| (n.get() / 4).max(1))
-            .min(scenarios.len().div_ceil(4).max(1));
-        let chunks: Vec<Vec<&Entry>> = (0..jvms)
-            .map(|i| scenarios.iter().skip(i).step_by(jvms).copied().collect())
-            .collect();
-        std::thread::scope(|s| {
-            let handles: Vec<_> = chunks
-                .iter()
-                .filter(|c| !c.is_empty())
-                .map(|chunk| {
-                    s.spawn(move || {
-                        let mut cmd = java("dev.soulshale.extractor.golden.ScenarioRecorder");
-                        for e in chunk {
-                            if let Source::Scenario(p) = &e.source {
-                                cmd.arg(p).arg(&e.out);
-                            }
-                        }
-                        run(&mut cmd)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .map_err(|_| "recorder thread panicked".to_owned())?
-                })
-                .collect::<Result<Vec<()>>>()
-        })?;
+        let started = std::time::SystemTime::now();
+        // A recorder that died (e.g. killed for memory) loses only its own scenarios: the
+        // keys of the goldens the other recorders wrote are kept.
+        if let Err(e) = record_scenarios(&java, &scenarios) {
+            let fresh = |e: &Entry| {
+                std::fs::metadata(&e.out)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t >= started)
+            };
+            if let Some(dir) = &set.dir {
+                let (stored, mut entries) = read_keys(dir)?;
+                if stored.is_some_and(|k| same_key(&k, &key)) {
+                    for e in scenarios.iter().filter(|e| fresh(e)) {
+                        entries.insert(e.name.clone(), e.hash.clone());
+                    }
+                    write_keys(dir, &key, &entries)?;
+                }
+            }
+            return Err(e);
+        }
         for e in &scenarios {
             if let Source::Scenario(p) = &e.source
                 && crate::read_json(p)?["world"]["generated"] == true
@@ -524,6 +516,42 @@ pub fn regen(root: &Path, args: &[&str]) -> Result<()> {
         ));
     }
     check(root)
+}
+
+/// Records the `scenarios` with the `ScenarioRecorder`, spread over a few JVMs.
+fn record_scenarios(java: &(impl Fn(&str) -> Command + Sync), scenarios: &[&Entry]) -> Result<()> {
+    // Every scenario starts its own Vanilla server; spread them over a few JVMs.
+    let jvms = std::thread::available_parallelism()
+        .map_or(1, |n| (n.get() / 4).max(1))
+        .min(scenarios.len().div_ceil(4).max(1));
+    let chunks: Vec<Vec<&Entry>> = (0..jvms)
+        .map(|i| scenarios.iter().skip(i).step_by(jvms).copied().collect())
+        .collect();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .filter(|c| !c.is_empty())
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut cmd = java("dev.soulshale.extractor.golden.ScenarioRecorder");
+                    for e in chunk {
+                        if let Source::Scenario(p) = &e.source {
+                            cmd.arg(p).arg(&e.out);
+                        }
+                    }
+                    run(&mut cmd)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| "recorder thread panicked".to_owned())?
+            })
+            .collect::<Result<Vec<()>>>()
+    })
+    .map(|_| ())
 }
 
 /// Vanilla recordings of a fresh-site scenario at most (`world.generated`, #406).
@@ -575,7 +603,7 @@ fn ticks_as_sets(mut trace: serde_json::Value) -> serde_json::Value {
     for frame in trace["frames"].as_array_mut().into_iter().flatten() {
         for key in ["block_ticks", "fluid_ticks"] {
             if let Some(ticks) = frame[key].as_array_mut() {
-                ticks.sort_by_cached_key(|t| t.to_string());
+                ticks.sort_by_cached_key(std::string::ToString::to_string);
             }
         }
     }
@@ -601,7 +629,9 @@ pub(crate) fn agent_jar(classes: &Path, work_dir: &Path) -> Result<PathBuf> {
     )?;
     let jar = work_dir.join("golden-agent.jar");
     let mut cmd = Command::new(java_tool("jar"));
+    // A fixed date: the same classes give the same jar (the Vanilla trace cache's key).
     cmd.arg("--create")
+        .arg("--date=1980-01-01T00:00:02Z")
         .arg("--file")
         .arg(&jar)
         .arg("--manifest")

@@ -1,26 +1,17 @@
 //! Uniform slot access to every kind of block container (`ContainerRef`).
 
+use crate::actions::{Game, MenuActions};
+
 use super::{Kind, composter_level, double_chest_partner, items, items_mut, kind_of, set_changed};
 use crate::item::ItemStack;
-use crate::level::{BlockEntity, Level};
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction, Vec3};
-use soulshale_data::block::BlockState;
+use soulshale_data::block::property::CHEST_TYPE;
+use soulshale_data::block::values::ChestType;
 
-/// A block container as `HopperBlockEntity.getContainerAt` sees it: one block entity or a
-/// double chest (`CompoundContainer`, first half first).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ContainerRef {
-    /// One block entity.
-    Block(BlockPos),
-    /// Both halves of a double chest.
-    Double(BlockPos, BlockPos),
-    /// A container entity (chest and hopper minecarts, chest boats).
-    Entity(soulshale_world::entity::EntityId),
-    /// `ComposterBlock.getContainer`: the composter at the position with the state its
-    /// container was made for (input below level 7, bone meal output at level 8, none at 7).
-    Composter(BlockPos, BlockState),
-}
+pub use crate::state::block::container::access::ContainerRef;
 
 impl ContainerRef {
     /// `getBlockContainer`: the container of the block at `pos` (a chest with its other
@@ -33,7 +24,7 @@ impl ContainerRef {
             Some(Kind::Chest | Kind::TrappedChest)
         ) && let Some(other) = double_chest_partner(level, state, pos)
         {
-            return Some(if state.value("type") == Some("right") {
+            return Some(if state.get(CHEST_TYPE) == Some(ChestType::Right) {
                 ContainerRef::Double(pos, other)
             } else {
                 ContainerRef::Double(other, pos)
@@ -80,6 +71,18 @@ impl ContainerRef {
         let n = i32::try_from(found.len()).unwrap_or(i32::MAX);
         let i = usize::try_from(level.random().next_int_bounded(n)).unwrap_or(0);
         found.get(i).copied().map(ContainerRef::Entity)
+    }
+
+    /// Whether the container this reference was made for is still there: its block entity
+    /// (both chest halves, still paired), its entity, or the composter in the same state. A
+    /// hopper move re-checks it after plugins wrote the world during its event.
+    pub fn is_present(self, level: &Level) -> bool {
+        match self {
+            ContainerRef::Block(p) => items(level, p).is_some(),
+            ContainerRef::Double(a, _) => ContainerRef::at(level, a) == Some(self),
+            ContainerRef::Entity(id) => level.entities.container_items(id).is_some(),
+            ContainerRef::Composter(p, state) => level.block(p) == state,
+        }
     }
 
     fn locate(self, level: &Level, slot: usize) -> Option<(BlockPos, usize)> {
@@ -146,6 +149,7 @@ impl ContainerRef {
 
     /// `setItem(slot, stack)` (a furnace's input restarts its cooking).
     pub fn set(self, level: &mut Level, slot: usize, stack: ItemStack) {
+        let level_data = level.game_data_arc().cloned();
         if let ContainerRef::Entity(id) = self {
             if let Some(target) = level
                 .entities
@@ -166,7 +170,7 @@ impl ContainerRef {
             return;
         };
         if let Some(BlockEntity::Furnace(f)) = level.block_entity_mut(p) {
-            f.set_item(i, stack);
+            f.set_item(level_data.as_deref(), i, stack);
         } else if let Some(BlockEntity::ChiseledBookshelf(_)) = level.block_entity(p) {
             super::super::bookshelf::set_item(level, p, i, stack);
         } else if let Some(BlockEntity::Crafter(c)) = level.block_entity_mut(p) {
@@ -258,7 +262,7 @@ impl ContainerRef {
                 super::super::shelf::set_changed(
                     level,
                     p,
-                    Some(crate::level::game_event::events().block_activate),
+                    Some(crate::game_events::events().block_activate),
                 );
             }
             ContainerRef::Block(p) => set_changed(level, p),
@@ -355,6 +359,41 @@ impl ContainerRef {
         (0..self.size(level)).collect()
     }
 
+    /// `getMaxStackSize()`: 1 for a jukebox and a chiseled bookshelf, else 99.
+    fn max_stack(self, level: &Level, slot: usize) -> i32 {
+        match self
+            .locate(level, slot)
+            .and_then(|(p, _)| level.block_entity(p))
+        {
+            Some(BlockEntity::Jukebox(_) | BlockEntity::ChiseledBookshelf(_)) => 1,
+            _ => 99,
+        }
+    }
+
+    /// A plugin's write of the slots from `first` on (Bukkit's `Inventory.setItem` and
+    /// `setContents`), as a hopper changes a container: `setItem` per slot (a randomizable
+    /// container first rolls its loot table, the stack is cut to `getMaxStackSize`), then one
+    /// `setChanged` for all of them (comparators read the container again; a double chest's
+    /// halves both). The stacks are the plugin's copies and replace the old ones: no item
+    /// moves from one slot or holder to another, so nothing can be copied or lost between
+    /// two steps. `false` (nothing written) for slots beyond the container or a composter.
+    pub fn set_slots(self, level: &mut Level, first: usize, stacks: Vec<ItemStack>) -> bool {
+        let end = first.saturating_add(stacks.len());
+        if matches!(self, ContainerRef::Composter(..)) || end > self.size(level) {
+            return false;
+        }
+        for (slot, mut stack) in (first..end).zip(stacks) {
+            self.unpack(level, slot);
+            let max = crate::item::max_stack_size(&stack).min(self.max_stack(level, slot));
+            if stack.count > max {
+                stack.count = max;
+            }
+            self.set(level, slot, stack);
+        }
+        self.set_changed(level);
+        true
+    }
+
     /// `canPlaceItem` and `canPlaceItemThroughFace`.
     pub fn can_place(self, level: &Level, slot: usize, stack: &ItemStack) -> bool {
         if let ContainerRef::Entity(_) = self {
@@ -362,17 +401,18 @@ impl ContainerRef {
         }
         if let ContainerRef::Composter(_, state) = self {
             return composter_level(state) < 7
-                && super::super::composter::compostable(stack).is_some();
+                && super::super::composter::compostable(level.game_data(), stack).is_some();
         }
         let Some((p, i)) = self.locate(level, slot) else {
             return false;
         };
         match level.block_entity(p) {
-            Some(BlockEntity::Furnace(f)) => crate::player::play::game_data()
+            Some(BlockEntity::Furnace(f)) => level
+                .game_data()
                 .is_some_and(|d| f.can_place_item(i, stack, &d.recipes)),
-            Some(BlockEntity::BrewingStand(b)) => b.can_place_item(i, stack),
+            Some(BlockEntity::BrewingStand(b)) => b.can_place_item(level.game_data(), i, stack),
             Some(BlockEntity::ChiseledBookshelf(b)) => {
-                super::super::bookshelf::accepts(stack)
+                super::super::bookshelf::accepts(level.game_data(), stack)
                     && b.items.get(i).is_some_and(ItemStack::is_empty)
             }
             Some(BlockEntity::Crafter(c)) => c.can_place_item(i, stack),
@@ -383,7 +423,7 @@ impl ContainerRef {
             Some(BlockEntity::Container(_))
                 if kind_of(level.block(p).block()) == Some(Kind::ShulkerBox) =>
             {
-                !crate::menu::container::is_shulker_box(stack)
+                !Game::is_shulker_box(stack)
             }
             _ => true,
         }

@@ -5,6 +5,7 @@ use rsa::PrivateKey;
 use rsa::pkcs8::EncodePublicKey;
 use sha1::{Digest, Sha1};
 use soulshale_protocol::types::{GameProfile, Property, Uuid};
+use std::fmt::Write as _;
 
 /// The RSA key pair of a server run (1024 bits like Vanilla).
 pub struct KeyPair {
@@ -21,7 +22,8 @@ impl std::fmt::Debug for KeyPair {
 impl KeyPair {
     /// Generates a fresh key pair.
     pub fn generate() -> Result<Self, String> {
-        let private = PrivateKey::new(&mut getrandom::SysRng, 1024).map_err(|e| e.to_string())?;
+        let private = PrivateKey::new(&mut soulshale_platform::random::SystemRng::default(), 1024)
+            .map_err(|e| e.to_string())?;
         let public_der = private
             .to_public_key()
             .to_public_key_der()
@@ -106,7 +108,10 @@ pub fn server_hash(server_id: &str, secret: &[u8], public_der: &[u8]) -> String 
             }
         }
     }
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = digest.iter().fold(String::new(), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    });
     let trimmed = hex.trim_start_matches('0');
     let body = if trimmed.is_empty() { "0" } else { trimmed };
     if negative {
@@ -143,46 +148,34 @@ pub trait Authenticator: Send + Sync + 'static {
     /// in the meantime. Called on a blocking thread; must not affect the result of
     /// [`Authenticator::authenticate`].
     fn prepare(&self) {}
-
-    /// Checks whether `name` is a registered Mojang/Minecraft account (for hybrid mode).
-    fn is_premium_username(&self, _name: &str) -> bool {
-        false
-    }
 }
 
 /// How long an opened session server connection counts as warm: within this time after the
 /// last request [`SessionServer::prepare`] sends nothing (the pooled connection is still
-/// open, `ureq`'s idle limit is 15 s).
+/// open, the native HTTP client's idle limit is 15 s).
 const WARM_FOR: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// How long a username's premium-status lookup is cached.
-const USERNAME_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Mojang's session server.
 #[derive(Debug)]
 pub struct SessionServer {
     base: String,
-    agent: ureq::Agent,
+    client: soulshale_platform::http::Client,
     /// When the last request to the session server ended.
-    last_used: std::sync::Mutex<Option<std::time::Instant>>,
-    /// Cached `lowercase_name -> (is_premium, expires_at)` for hybrid mode.
-    username_cache:
-        std::sync::Mutex<std::collections::HashMap<String, (bool, std::time::Instant)>>,
+    last_used: std::sync::Mutex<Option<soulshale_platform::time::Instant>>,
 }
 
 impl SessionServer {
     /// The official session server with a request timeout.
     pub fn new(timeout: std::time::Duration) -> Self {
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let client = soulshale_platform::http::Client::new(&soulshale_platform::http::Config {
+            timeout: Some(timeout),
+            any_status: true,
+            ..soulshale_platform::http::Config::default()
+        });
         Self {
             base: "https://sessionserver.mojang.com/session/minecraft/hasJoined".into(),
-            agent,
+            client,
             last_used: std::sync::Mutex::new(None),
-            username_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -192,7 +185,7 @@ impl SessionServer {
             .last_used
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = std::time::Instant::now();
+        let now = soulshale_platform::time::now();
         let warm = last.is_some_and(|t| now.duration_since(t) < WARM_FOR);
         *last = Some(now);
         warm
@@ -207,7 +200,7 @@ impl Authenticator for SessionServer {
         ip: Option<std::net::IpAddr>,
     ) -> AuthResult {
         let mut req = self
-            .agent
+            .client
             .get(&self.base)
             .query("username", name)
             .query("serverId", server_hash);
@@ -216,21 +209,15 @@ impl Authenticator for SessionServer {
         }
         let result = req.call();
         self.touch();
-        let mut resp = match result {
-            Ok(r) => r,
-            Err(_) => return AuthResult::Unavailable,
+        let Ok(resp) = result else {
+            return AuthResult::Unavailable;
         };
-        match resp.status().as_u16() {
+        match resp.status() {
             200 => {}
             204 | 404 => return AuthResult::Unverified,
             _ => return AuthResult::Unavailable,
         }
-        let Ok(body) = resp
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024)
-            .read_to_string()
-        else {
+        let Ok(body) = resp.read_to_string(64 * 1024) else {
             return AuthResult::Unavailable;
         };
         parse_profile(&body).map_or(AuthResult::Unavailable, AuthResult::Verified)
@@ -243,45 +230,8 @@ impl Authenticator for SessionServer {
         if self.touch() {
             return;
         }
-        let _ = self.agent.head(&self.base).call();
+        let _ = self.client.head(&self.base).call();
         self.touch();
-    }
-
-    fn is_premium_username(&self, name: &str) -> bool {
-        let key = name.to_ascii_lowercase();
-        let now = std::time::Instant::now();
-        {
-            let cache = self
-                .username_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(&(premium, expires)) = cache.get(&key)
-                && now < expires
-            {
-                return premium;
-            }
-        }
-        let url = format!(
-            "https://api.minecraftservices.com/minecraft/profile/lookup/name/{}",
-            key
-        );
-        let Ok(resp) = self.agent.get(&url).call() else {
-            return false;
-        };
-        let premium = match resp.status().as_u16() {
-            200 => true,
-            204 | 404 => false,
-            _ => return false,
-        };
-        let mut cache = self
-            .username_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.len() >= 4096 {
-            cache.retain(|_, (_, exp)| *exp > now);
-        }
-        cache.insert(key, (premium, now + USERNAME_CACHE_TTL));
-        premium
     }
 }
 

@@ -13,27 +13,19 @@ use soulshale_base::random::LegacyRandom;
 use soulshale_base::{Aabb, BlockPos, ChunkPos, Vec3};
 use soulshale_config::{GameMode, VanillaOr, WorldRules};
 use soulshale_data::entity::ids;
-use soulshale_game::advancements::trigger::{Event, TriggerKind};
-use soulshale_game::advancements::view;
+use soulshale_game::advancements::{Event, TriggerKind};
 use soulshale_game::entities::Entities;
 use soulshale_game::item::ItemStack;
-use soulshale_game::level::Level;
-use soulshale_game::level::explosion::BlockInteraction;
+use soulshale_game::level::{BlockInteraction, Level};
 use soulshale_game::lightning::{self, StrikeInput};
 use soulshale_game::minecart;
-use soulshale_game::mob::activation::{ActivationSettings, Dynamic, WakeUp};
-use soulshale_game::mob::boss;
-use soulshale_game::mob::boss::dragon::{self, fight::DragonFight};
-use soulshale_game::mob::spawn::{self, SpawnInput, SpawnLimits, SpawnTable, Spawner};
 use soulshale_game::mob::{
-    Environment, MobContext, MobSettings, WorldAction, animal, combat, tame,
+    self, ActivationSettings, DragonFight, Dynamic, Environment, MobContext, MobSettings,
+    SpawnInput, SpawnLimits, SpawnTable, Spawner, WakeUp, WorldAction,
 };
-use soulshale_game::player::{EntityAction, VehicleInput};
-use soulshale_game::player::{item_use, using};
-use soulshale_game::riding;
-use soulshale_game::survival::blocks::BlockAccess;
-use soulshale_game::survival::damage::DamageSource;
-use soulshale_game::survival::rules::{Difficulty, Rule};
+use soulshale_game::player::{self, EntityAction, VehicleInput, using};
+use soulshale_game::riding::{self, Walk};
+use soulshale_game::survival::{BlockAccess, DamageSource, Difficulty, Rule};
 use soulshale_world::entity::EntityId;
 
 use crate::global::Global;
@@ -54,6 +46,7 @@ impl BlockAccess for NoBlocks {
 
 mod bosses;
 mod entity_phase;
+mod entity_tick;
 mod environment;
 mod gravity;
 mod player_events;
@@ -61,12 +54,11 @@ mod plugin_spawns;
 mod saved;
 mod settings;
 mod vehicle_input;
-pub(crate) mod zones;
 use settings::{settings, spawn_intervals, spawn_limits};
 mod entity_action;
 pub use entity_action::player_entity_action;
 
-use environment::environment;
+use environment::{EnvMemo, environment, environment_with};
 
 use player_events::{player_entity_event, unknown_entity_event};
 use saved::{FightData, RaidsData, TraderSavedData};
@@ -101,25 +93,25 @@ pub(crate) struct WorldMobs {
     generated: Vec<(ChunkPos, u32)>,
     scratch: Vec<ChunkPos>,
     ticks: u64,
+    /// The environment [`Self::update_environment`] computed for the next mob tick.
+    env_memo: EnvMemo,
     /// The activation range state (`performance.activation-range`).
-    activation: soulshale_game::mob::activation::Activation,
+    activation: soulshale_game::mob::Activation,
     /// The players of the tick that activate mobs, reused.
     activation_players: Vec<(EntityId, Vec3)>,
     /// The entities the ticking lightning bolt strikes.
     bolt_hits: Vec<EntityId>,
     /// The custom spawners of the overworld (`ServerLevel.customSpawners`).
-    phantoms: soulshale_game::mob::fam::undead::phantom::PhantomSpawner,
-    patrols: soulshale_game::mob::fam::illager::patrol::PatrolSpawner,
-    cats: spawn::CatSpawner,
-    siege: soulshale_game::raid::siege::VillageSiege,
+    phantoms: soulshale_game::mob::PhantomSpawner,
+    patrols: soulshale_game::mob::PatrolSpawner,
+    cats: mob::CatSpawner,
+    siege: soulshale_game::raid::VillageSiege,
     raids_data: Option<Arc<RaidsData>>,
     /// `WanderingTraderSpawner` (overworld) and its saved data.
-    traders: Option<soulshale_game::mob::fam::village::trader::spawner::TraderSpawner>,
+    traders: Option<soulshale_game::mob::TraderSpawner>,
     trader_data: Option<Arc<TraderSavedData>>,
     /// Reused buffers of the item entities' tick.
     item_scratch: crate::blocks::ItemScratch,
-    /// The tiled rounds of the entity phase (`performance.region-threading.entities`).
-    pub(crate) zones: zones::Zones,
     /// The entity walk's step stack, reused (`tickNonPassenger`/`tickPassenger`).
     ride_walk: riding::TickWalk,
     /// World changes entity ticks queued and that were applied after their tick, since the
@@ -127,13 +119,12 @@ pub(crate) struct WorldMobs {
     deferred_actions: u64,
     /// A `/soulshale profile` runs this tick (set by the world).
     pub(crate) profiling: bool,
-    /// Less than two cores ([`crate::budget::Budget::scarce`]): path searches stay inline.
-    pub(crate) scarce: bool,
     /// The entity times of the running or last profile.
     entity_profile: Option<crate::profiler::EntityProfile>,
 }
 
 /// What the item entities' tick needs from the world.
+#[derive(Clone, Copy)]
 pub(crate) struct ItemTick {
     /// Despawn and merge rules.
     pub(crate) settings: crate::blocks::ItemSettings,
@@ -142,11 +133,18 @@ pub(crate) struct ItemTick {
 impl WorldMobs {
     /// [`crate::world::ServerWorld::fresh_custom_spawners`]; the siege keeps no counter.
     pub(crate) fn fresh_custom_spawners(&mut self) {
-        self.phantoms = Default::default();
-        self.patrols = Default::default();
-        self.cats = spawn::CatSpawner::default();
+        self.phantoms = soulshale_game::mob::PhantomSpawner::default();
+        self.patrols = soulshale_game::mob::PatrolSpawner::default();
+        self.cats = mob::CatSpawner::default();
         if let Some(t) = &mut self.traders {
             t.tick_delay = 1200;
+        }
+    }
+
+    /// [`crate::world::ServerWorld::fresh_dragon_fight`].
+    pub(crate) fn fresh_dragon_fight(&mut self) {
+        if let Some(fight) = &mut self.fight {
+            fight.fresh_player_scan();
         }
     }
 
@@ -155,7 +153,6 @@ impl WorldMobs {
             fight: None,
             fight_data: None,
             item_scratch: crate::blocks::ItemScratch::default(),
-            zones: zones::Zones::default(),
             ride_walk: riding::TickWalk::default(),
             deferred_actions: 0,
             cx: MobContext::default(),
@@ -173,18 +170,18 @@ impl WorldMobs {
             generated: Vec::new(),
             scratch: Vec::new(),
             ticks: 0,
-            activation: Default::default(),
+            env_memo: None,
+            activation: soulshale_game::mob::Activation::default(),
             activation_players: Vec::new(),
             bolt_hits: Vec::new(),
-            phantoms: Default::default(),
-            patrols: Default::default(),
-            cats: spawn::CatSpawner::default(),
-            siege: Default::default(),
+            phantoms: soulshale_game::mob::PhantomSpawner::default(),
+            patrols: soulshale_game::mob::PatrolSpawner::default(),
+            cats: mob::CatSpawner::default(),
+            siege: soulshale_game::raid::VillageSiege::default(),
             raids_data: None,
             traders: None,
             trader_data: None,
             profiling: false,
-            scarce: false,
             entity_profile: None,
         }
     }
@@ -201,7 +198,9 @@ impl WorldMobs {
         level: &mut Level,
     ) {
         match data.read("minecraft:raids") {
-            Ok(Some(saved)) => level.entities.raids = soulshale_game::raid::Raids::load(&saved),
+            Ok(Some(saved)) => {
+                level.entities.raids = soulshale_game::raid::Raids::load(&level.seeds, &saved);
+            }
             Ok(None) => {}
             Err(e) => log::error!("Could not read the raids: {e}"),
         }
@@ -217,6 +216,7 @@ impl WorldMobs {
         level: &mut Level,
         survival: &mut WorldSurvival,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
     ) {
         level.flush_poi_changes();
@@ -224,7 +224,7 @@ impl WorldMobs {
             // `Raids.tick` without raids: only its counter moves.
             level.entities.raids.tick_counter();
         } else {
-            let state = &global.level;
+            let state = &global.world.level;
             let rules = state.rules().clone();
             let env = environment(global, dimension, survival, self.seed, level);
             let mut cx = soulshale_game::raid::RaidTick {
@@ -235,7 +235,7 @@ impl WorldMobs {
                 out: &mut survival.effects,
             };
             soulshale_game::raid::Raids::tick(level, &mut cx);
-            survival.deliver(level, global);
+            survival.deliver(level, global, frame);
         }
         if let Some(data) = &self.raids_data {
             data.1.store(
@@ -256,8 +256,9 @@ impl WorldMobs {
     pub(crate) fn init_trader_spawner(
         &mut self,
         data: &soulshale_storage::saved_data::SavedDataStore,
+        seeds: &soulshale_game::seeds::Seeds,
     ) {
-        use soulshale_game::mob::fam::village::trader::spawner::{TraderData, TraderSpawner};
+        use soulshale_game::mob::{TraderData, TraderSpawner};
         let saved = match data.read("minecraft:wandering_trader") {
             Ok(saved) => saved,
             Err(e) => {
@@ -269,9 +270,9 @@ impl WorldMobs {
         let store = Arc::new(TraderSavedData::default());
         data.register(Arc::clone(&store) as _);
         // `RandomSource.create()`: seeded from the clock (parity runs: the parity seed).
-        let seed = soulshale_game::mob::parity_shuffle_seed().unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+        let seed = seeds.parity_shuffle_seed().unwrap_or_else(|| {
+            soulshale_platform::time::wall()
+                .duration_since(soulshale_platform::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos() as i64)
         });
         self.traders = Some(TraderSpawner::new(trader, seed));
@@ -308,25 +309,30 @@ impl WorldMobs {
         level: &mut Level,
         survival: &mut WorldSurvival,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
     ) {
-        self.flush_dragon_events(level, survival, global, dimension);
+        let level_data = level.game_data_arc().cloned();
+        self.flush_dragon_events(level, survival, global, frame, dimension);
         let Some(fight) = &mut self.fight else {
             self.cx.dragon_fight = None;
             return;
         };
-        let state = &global.level;
-        let hooks = crate::plugins::Hooks::of(global, dimension);
+        let state = &global.world.level;
+        let hooks = crate::plugins::hooks(global, dimension);
         let rules = state.rules().clone();
         let no_blocks = NoBlocks;
         let raining = |_| false;
         let mut no_gateway = |_| false;
-        let names = |name: &str, uuid| crate::scoreboard::display_name(global, name, uuid);
-        let teams = |holder: &str| crate::scoreboard::entity_team(global, holder);
+        let names = |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
+        let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
         // The fight has the whole level and draws `level.getRandom()` from it; its `Env`
         // random is the unseeded `RandomSource.create()` of the spikes and gateways.
-        let mut random = LegacyRandom::new(soulshale_game::mob::new_unique_seed());
+        let level_seeds = level.seeds.clone();
+        let mut random = LegacyRandom::new(soulshale_game::seeds::new_unique_seed(&level_seeds));
         let mut env = survival.env(
+            level_data.as_deref(),
+            &level_seeds,
             &mut random,
             state,
             &rules,
@@ -344,9 +350,9 @@ impl WorldMobs {
         fight.tick(level, &mut env, &mut self.cx);
         self.cx.dragon_fight = Some(fight.view());
         self.store_fight();
-        self.apply_explosion_hurts(level, survival, global, dimension);
-        self.apply_actions(level, survival, global, dimension);
-        survival.deliver(level, global);
+        self.apply_explosion_hurts(level, survival, global, frame, dimension);
+        self.apply_actions(level, survival, global, frame, dimension);
+        survival.deliver(level, global, frame);
     }
 
     /// What the dragon and the crystals reported, handed to the fight.
@@ -357,21 +363,25 @@ impl WorldMobs {
         global: &Global,
         dimension: &str,
     ) {
+        let level_data = level.game_data_arc().cloned();
         let events = std::mem::take(&mut self.cx.dragon_events);
         let Some(fight) = &mut self.fight else {
             return;
         };
-        let state = &global.level;
-        let hooks = crate::plugins::Hooks::of(global, dimension);
+        let state = &global.world.level;
+        let hooks = crate::plugins::hooks(global, dimension);
         let rules = state.rules().clone();
         let no_blocks = NoBlocks;
         let raining = |_| false;
         let mut no_gateway = |_| false;
-        let names = |name: &str, uuid| crate::scoreboard::display_name(global, name, uuid);
-        let teams = |holder: &str| crate::scoreboard::entity_team(global, holder);
+        let names = |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
+        let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
         // As in `tick_dragon_fight`: the fight draws the level random from the level.
-        let mut random = LegacyRandom::new(soulshale_game::mob::new_unique_seed());
+        let level_seeds = level.seeds.clone();
+        let mut random = LegacyRandom::new(soulshale_game::seeds::new_unique_seed(&level_seeds));
         let mut env = survival.env(
+            level_data.as_deref(),
+            &level_seeds,
             &mut random,
             state,
             &rules,
@@ -437,100 +447,17 @@ impl WorldMobs {
             .map(|n| u16::try_from(u32::from(n) * scale).unwrap_or(u16::MAX));
     }
 
-    /// The attacks, interactions, entity item uses and vehicle input of the players since the
-    /// last tick (`handleAttack`, `handleInteract`, `handleUseItem`, `handleMoveVehicle`,
-    /// `handlePaddleBoat`, sneaking off a vehicle).
-    pub(crate) fn player_actions(
-        &mut self,
-        level: &mut Level,
-        survival: &mut WorldSurvival,
-        global: &Global,
-        dimension: &str,
-    ) {
-        let mut pending: Vec<(EntityId, EntityAction)> = Vec::new();
-        let mut inputs: Vec<(EntityId, VehicleInput)> = Vec::new();
-        let riding = !level.entities.riding_is_empty();
-        for (id, p) in level.entities.all_players_mut() {
-            for action in p.connection.entity_actions.drain(..) {
-                pending.push((id, action));
-            }
-            let v = &mut p.connection.vehicle;
-            if riding || v.moved.is_some() {
-                inputs.push((id, *v));
-                v.moved = None;
-                v.jump = None;
-            }
-        }
-        if pending.is_empty() && inputs.is_empty() {
-            return;
-        }
-        let state = &global.level;
-        let hooks = crate::plugins::Hooks::of(global, dimension);
-        let rules = state.rules().clone();
-        let network_ids = std::sync::Arc::clone(level.network_ids_arc());
-        let mut ents = std::mem::take(&mut level.entities);
-        let mut random = level.lend_random();
-        {
-            let blocks = WorldBlocks(&level.chunks);
-            let (weather, climate) = (survival.weather, survival.climate().cloned());
-            let chunks = &level.chunks;
-            let raining = move |pos| raining_at(chunks, climate.as_deref(), &weather, pos);
-            let mut no_gateway = |_| false;
-            let names = |name: &str, uuid| crate::scoreboard::display_name(global, name, uuid);
-            let teams = |holder: &str| crate::scoreboard::entity_team(global, holder);
-            let mut env = survival.env(
-                &mut random,
-                state,
-                &rules,
-                &blocks,
-                &raining,
-                dimension,
-                &mut no_gateway,
-                &hooks,
-                &names,
-                &teams,
-            );
-            let level: &Level = level;
-            // Plugins read the level's blocks in the events of these actions (getting on and
-            // off vehicles); the entities are lent to the actions.
-            env.hook_world = soulshale_game::hooks::HookWorld {
-                level: Some(level),
-                entities: None,
-                player: None,
-                attributes: None,
-            };
-            for (player, action) in pending {
-                player_entity_action(
-                    level,
-                    &mut ents,
-                    &mut env,
-                    &mut self.cx,
-                    &network_ids,
-                    player,
-                    action,
-                );
-            }
-            for (player, input) in inputs {
-                player_vehicle_input(level, &mut ents, &mut env, &mut self.cx, player, input);
-            }
-        }
-        level.restore_random(random);
-        level.entities = ents;
-        self.apply_actions(level, survival, global, dimension);
-        soulshale_game::menu::container::open_requests(level, std::mem::take(&mut self.cx.menus));
-        survival.deliver(level, global);
-    }
-
     /// `updateSkyBrightness`: this tick's environment (sky darkness from the day time and the
     /// weather), which scheduled and random block ticks read (light checks, turtle eggs).
     pub(crate) fn update_environment(
-        &self,
+        &mut self,
         level: &mut Level,
         survival: &WorldSurvival,
         global: &Global,
         dimension: &str,
     ) {
-        let env = environment(global, dimension, survival, self.seed, level);
+        let memo = Some((&mut self.env_memo, self.ticks + 1));
+        let env = environment_with(global, dimension, survival, self.seed, level, memo);
         level.spawner_env.env = env;
         level.entities.day_time = env.day_time;
     }
@@ -543,14 +470,14 @@ impl WorldMobs {
         level: &mut Level,
         global: &Global,
         spawn_point: Option<BlockPos>,
-        tiles: Option<&soulshale_game::level::tiles::TileRun<'_>>,
-        phases: &soulshale_game::level::tiles::Phases<'_>,
+        tiles: Option<&soulshale_game::level::TileRun<'_>>,
+        phases: &soulshale_game::level::Phases<'_>,
     ) {
         let env = level.spawner_env.env;
         let Some(table) = self.table.clone() else {
             return;
         };
-        let state = &global.level;
+        let state = &global.world.level;
         let rules = state.rules().clone();
         let difficulty = state.difficulty();
         // New chunks: their animals once they are live.
@@ -568,7 +495,7 @@ impl WorldMobs {
                     continue;
                 }
                 if rules.bool(Rule::SPAWN_MOBS) {
-                    spawn::spawn_for_chunk_generation(
+                    mob::spawn_for_chunk_generation(
                         level, &table, &env, chunk, self.seed, difficulty,
                     );
                 }
@@ -593,16 +520,16 @@ impl WorldMobs {
         };
         match tiles {
             Some(run) => {
-                spawn::tick_tiled(level, &table, &mut self.spawner, &input, run, phases);
+                mob::tick_tiled(level, &table, &mut self.spawner, &input, run, phases);
             }
-            None => spawn::tick(level, &table, &mut self.spawner, &input, phases),
+            None => mob::spawn_tick(level, &table, &mut self.spawner, &input, phases),
         }
     }
 
     /// `tickChunks` after the random ticks: the custom spawners of the overworld, only with
     /// `doMobSpawning`.
     pub(crate) fn custom_spawn(&mut self, level: &mut Level, global: &Global, dimension: &str) {
-        let state = &global.level;
+        let state = &global.world.level;
         let rules = state.rules().clone();
         if dimension != "minecraft:overworld" || !rules.bool(Rule::SPAWN_MOBS) {
             return;
@@ -613,14 +540,21 @@ impl WorldMobs {
         let env = level.spawner_env.env;
         // `isAtTimeMarker(defaultClock, ROLL_VILLAGE_SIEGE)`.
         let roll_siege = global
+            .world
             .dimensions
             .world(dimension)
-            .and_then(|w| global.dimensions.default_clock(w))
+            .and_then(|w| global.world.dimensions.default_clock(w))
             .is_some_and(|clock| {
-                global.level.clocks().clocks.get(clock).is_some_and(|c| {
-                    c.marker("minecraft:roll_village_siege")
-                        .is_some_and(|m| m.occurs_at(c.total_ticks))
-                })
+                global
+                    .world
+                    .level
+                    .clocks()
+                    .clocks
+                    .get(clock)
+                    .is_some_and(|c| {
+                        c.marker("minecraft:roll_village_siege")
+                            .is_some_and(|m| m.occurs_at(c.total_ticks))
+                    })
             });
         let difficulty = state.difficulty();
         let players: Vec<(EntityId, Vec3)> = live_players(&level.entities).collect();
@@ -643,16 +577,15 @@ impl WorldMobs {
         &mut self,
         level: &mut Level,
         table: &SpawnTable,
-        rules: &soulshale_game::survival::rules::GameRules,
+        rules: &soulshale_game::survival::GameRules,
         spawn_enemies: bool,
         difficulty: Difficulty,
         env: Environment,
         players: &[(EntityId, Vec3)],
         roll_siege: bool,
     ) {
+        use soulshale_game::mob::PatrolInput;
         level.flush_poi_changes();
-        use soulshale_game::mob::fam::illager::patrol::{self, PatrolInput};
-        use soulshale_game::mob::fam::undead::phantom;
         let rest = |id: EntityId| {
             level.entities.player(id).map_or(0, |p| {
                 p.stats.get(soulshale_game::stats::custom::TIME_SINCE_REST)
@@ -660,7 +593,7 @@ impl WorldMobs {
         };
         let rests: Vec<(EntityId, i32)> = players.iter().map(|&(id, _)| (id, rest(id))).collect();
         let time_since_rest = |id: EntityId| rests.iter().find(|r| r.0 == id).map_or(0, |r| r.1);
-        phantom::phantom_spawner_tick(
+        mob::phantom_spawner_tick(
             &mut self.phantoms,
             level,
             &env,
@@ -680,8 +613,8 @@ impl WorldMobs {
         // `CAN_PILLAGER_PATROL_SPAWN` at the position (the `early_game` timeline, biomes).
         let can_patrol = |level: &Level, pos: BlockPos| {
             level.bool_attribute_at(
-                soulshale_game::environment::attr::CAN_PILLAGER_PATROL_SPAWN,
-                soulshale_game::level::attributes::center(pos),
+                soulshale_gamedata::environment::attr::CAN_PILLAGER_PATROL_SPAWN,
+                soulshale_game::level::attributes_center(pos),
                 env.can_pillager_patrol_spawn,
             )
         };
@@ -693,9 +626,9 @@ impl WorldMobs {
             table: Some(table),
             can_patrol_spawn: &can_patrol,
         };
-        patrol::patrol_spawner_tick(level, &mut self.patrols, &input);
+        mob::patrol_spawner_tick(level, &mut self.patrols, &input);
         let ids: Vec<EntityId> = players.iter().map(|p| p.0).collect();
-        spawn::cat_spawner_tick(
+        mob::cat_spawner_tick(
             level,
             Some(table),
             &mut self.cats,
@@ -704,10 +637,10 @@ impl WorldMobs {
             difficulty,
             &ids,
         );
-        soulshale_game::raid::siege::tick(
+        soulshale_game::raid::siege_tick(
             level,
             &mut self.siege,
-            &soulshale_game::raid::siege::SiegeInput {
+            &soulshale_game::raid::SiegeInput {
                 spawn_enemies,
                 difficulty,
                 env,
@@ -716,7 +649,7 @@ impl WorldMobs {
             },
         );
         if let Some(traders) = &mut self.traders {
-            use soulshale_game::mob::fam::village::trader::spawner::{self, TraderInput};
+            use soulshale_game::mob::TraderInput;
             // `getRandomPlayer`: the alive players.
             let alive: Vec<Vec3> = level
                 .entities
@@ -731,7 +664,7 @@ impl WorldMobs {
                 table: Some(table),
                 players: &alive,
             };
-            spawner::tick(level, traders, &input);
+            mob::spawner_tick(level, traders, &input);
             if std::mem::take(&mut traders.dirty)
                 && let Some(store) = &self.trader_data
             {
@@ -743,88 +676,59 @@ impl WorldMobs {
         }
     }
 
-    /// `entityTickList.forEach(tickNonPassenger)`: falling blocks, mobs, arrows and orbs in
-    /// tick order. Mobs, arrows and orbs only tick in chunks that tick.
+    /// `entityTickList.forEach(tickNonPassenger)`: falling blocks, mobs, arrows, orbs and the
+    /// players' `ServerPlayer.tick` in tick order. Mobs, arrows and orbs only tick in chunks
+    /// that tick.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared state and frame are separate parameters"
+    )]
     pub(crate) fn tick_entities(
         &mut self,
         level: &mut Level,
         survival: &mut WorldSurvival,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
         items: ItemTick,
-        tiles: Option<zones::ZoneRules>,
+        players: &crate::players::PlayerWalk<'_>,
     ) {
         self.ticks += 1;
         level.flush_poi_changes();
         // `detectEquipmentUpdates` of the mobs whose equipment a menu changed.
         for id in std::mem::take(&mut level.entities.equipment_updates) {
-            if let Some(e) = soulshale_game::mob::equipment::tracking_update(&level.entities, id) {
+            if let Some(e) = soulshale_game::mob::tracking_update(&level.entities, id) {
                 survival.effects.push(e);
             }
         }
-        let state = &global.level;
-        let hooks = crate::plugins::Hooks::of(global, dimension);
+        let state = &global.world.level;
+        let hooks = crate::plugins::hooks(global, dimension);
         let rules = state.rules().clone();
         // `WitherSkullBlock.setPlacedBy` of the skulls players placed since the last tick.
         for pos in std::mem::take(&mut level.output().summon_checks) {
-            let seed = soulshale_game::mob::new_entity_seed();
-            boss::wither::check_spawn(level, pos, state.difficulty(), seed);
+            let seed = soulshale_game::seeds::new_entity_seed(&level.seeds);
+            mob::check_spawn(level, pos, state.difficulty(), seed);
         }
         // `getNearestPlayer` skips spectators.
         let has_players = level
             .entities
             .all_players()
             .any(|(_, p)| p.game_mode != GameMode::Spectator);
-        let env = environment(global, dimension, survival, self.seed, level);
-        // `performance.mobs.parallel-pathfinding`: with one core or one tick thread the
-        // searches run inline.
+        let memo = Some((&mut self.env_memo, self.ticks));
+        let env = environment_with(global, dimension, survival, self.seed, level, memo);
+        // `performance.mobs.parallel-pathfinding`: the searches wait for the path phase on
+        // any number of threads (one runs them there one after another), so that the paths
+        // and when the mobs get them depend only on the rule, not on the cores.
         let path_threads = survival
             .compute
             .as_ref()
             .map_or(1, crate::compute::Compute::phase_threads);
-        self.cx.paths.enabled =
-            self.settings.parallel_pathfinding && path_threads > 1 && !self.scarce;
+        self.cx.paths.enabled = self.settings.parallel_pathfinding;
         self.cx.begin_tick(env, self.settings, has_players);
-        self.cx.team_push = crate::scoreboard::team_push(global);
-        // `PiglinAi.angerNearbyPiglins` of the block uses and breaks of the players' packets.
-        let anger = std::mem::take(&mut level.output().piglin_anger);
-        if !anger.is_empty() {
-            let mut ents = std::mem::take(&mut level.entities);
-            let mut random = level.lend_random();
-            {
-                let blocks = WorldBlocks(&level.chunks);
-                let raining = |_| false;
-                let mut no_gateway = |_| false;
-                let names = |name: &str, uuid| crate::scoreboard::display_name(global, name, uuid);
-                let teams = |holder: &str| crate::scoreboard::entity_team(global, holder);
-                let mut env = survival.env(
-                    &mut random,
-                    state,
-                    &rules,
-                    &blocks,
-                    &raining,
-                    dimension,
-                    &mut no_gateway,
-                    &hooks,
-                    &names,
-                    &teams,
-                );
-                for (player, only_if_seen) in anger {
-                    soulshale_game::mob::fam::brainy::piglin::anger_nearby_piglins(
-                        level,
-                        &mut ents,
-                        &mut env,
-                        &mut self.cx,
-                        player,
-                        only_if_seen,
-                    );
-                }
-            }
-            level.restore_random(random);
-            level.entities = ents;
-        }
+        self.cx.team_push = crate::scoreboard::team_push(&global.parts());
+        self.anger_piglins(level, survival, global, dimension, &rules, &hooks);
         // What spawner blocks read when the block entities tick after the entities.
-        level.spawner_env = soulshale_game::block::spawner::SpawnerEnv {
+        level.spawner_env = soulshale_game::block::SpawnerEnv {
             env,
             difficulty: state.difficulty(),
             spawner_blocks_work: rules.bool(Rule::SPAWNER_BLOCKS_WORK),
@@ -841,16 +745,18 @@ impl WorldMobs {
             self.ticks,
             &self.activation_players,
         );
-        let mut cursor = level.entities.tick_cursor();
-        let mut ents = std::mem::take(&mut level.entities);
+        let mut cursor = level.entities.store.tick_cursor();
+        survival.settle(level, global, frame);
         let mut run = entity_phase::PhaseRun {
             survival,
             global,
+            frame,
             state,
             dimension,
             rules: &rules,
             hooks: &hooks,
             items,
+            players,
             in_end: dimension == END_DIMENSION,
             activation: self.activation.enabled(),
             tnt_left: self.settings.max_tnt_per_tick,
@@ -860,90 +766,64 @@ impl WorldMobs {
                 None
             },
         };
-        // Passengers tick right after their vehicle ([`riding::TickWalk`]); they belong to the
-        // tile of their root vehicle.
-        self.tick_zones(level, &mut run, &mut ents, tiles);
+        let mut ents = std::mem::take(&mut level.entities);
         let mut walk = std::mem::take(&mut self.ride_walk);
-        while let Some(step) = walk.next(&mut ents, &mut cursor) {
-            let id = match step {
-                riding::Walk::Tick { id, .. } if self.zones.skips(id) => continue,
-                riding::Walk::Tick { id, .. } => id,
-                riding::Walk::StopRiding(id) => {
-                    stop_riding_in_walk(
-                        level,
-                        run.survival,
-                        global,
-                        dimension,
-                        &rules,
-                        &hooks,
-                        &mut ents,
-                        id,
-                    );
-                    continue;
+        while let Some(step) = walk.next(level.game_data(), &mut ents, &mut cursor) {
+            match step {
+                Walk::Tick { id, .. } => {
+                    let queued = self.cx.travel.len();
+                    self.tick_one(level, &mut run, &mut ents, id);
+                    let left = self.cx.travel.get(queued..).is_some_and(|new| {
+                        new.iter().any(|r| {
+                            matches!(r, soulshale_game::portal::TravelRequest::Portal { entity, .. } if *entity == id)
+                        })
+                    });
+                    if left {
+                        walk.left_world(id);
+                    }
                 }
-            };
-            self.tick_one(level, &mut run, &mut ents, id);
+                Walk::StopRiding(id) => stop_riding_in_walk(
+                    level,
+                    run.survival,
+                    global,
+                    dimension,
+                    &rules,
+                    &hooks,
+                    &mut ents,
+                    id,
+                ),
+                // The unit's drops enter the world before the next unit ticks.
+                Walk::UnitEnd => {
+                    if run.survival.unsettled(level) {
+                        std::mem::swap(&mut level.entities, &mut ents);
+                        run.survival.settle(level, global, frame);
+                        std::mem::swap(&mut level.entities, &mut ents);
+                    }
+                }
+            }
         }
         self.ride_walk = walk;
         let mut profile = run.profile;
         self.cx.ai_throttled = false;
-        // The parallel path phase: the searches queued by the entities' tick run against the
-        // world as it is now; each mob takes its path at its next tick.
-        if !self.cx.paths.is_empty() {
-            let view = level.view();
-            let (requests, lanes) = self.cx.paths.lanes(path_threads);
-            match &survival.compute {
-                Some(compute) => compute.parts(lanes, 1, |_, part| {
-                    for lane in part {
-                        lane.run(requests, &view);
-                    }
-                }),
-                None => lanes.iter_mut().for_each(|lane| lane.run(requests, &view)),
-            }
-            self.cx.paths.deliver();
-        }
+        self.run_paths(level, survival, path_threads);
         if let Some(profile) = &mut profile {
             profile.finish();
         }
         self.entity_profile = profile;
-        boss::wither::sweep_boss_bars(&mut self.cx, &ents, &mut survival.effects);
-        let mut random = level.lend_random();
-        {
-            let blocks = WorldBlocks(&level.chunks);
-            let raining = |_| false;
-            let mut no_gateway = |_| false;
-            let names = |name: &str, uuid| crate::scoreboard::display_name(global, name, uuid);
-            let teams = |holder: &str| crate::scoreboard::entity_team(global, holder);
-            let mut env = survival.env(
-                &mut random,
-                state,
-                &rules,
-                &blocks,
-                &raining,
-                dimension,
-                &mut no_gateway,
-                &hooks,
-                &names,
-                &teams,
-            );
-            // Leads of knots and loaded mobs.
-            let mut discarded = Vec::new();
-            tame::tick_leashes(level, &mut ents, &mut env, &mut discarded);
-            for d in discarded {
-                ents.despawn(d);
-            }
-        }
-        level.restore_random(random);
+        mob::sweep_boss_bars(&mut self.cx, &ents, &mut survival.effects);
+        entity_tick::tick_leashes(
+            level, &mut ents, survival, global, dimension, &rules, &hooks,
+        );
         level.entities = ents;
         if !self.cx.actions.is_empty() {
-            self.apply_actions(level, survival, global, dimension);
+            self.apply_actions(level, survival, global, frame, dimension);
         }
         // `TheEndGatewayBlockEntity.triggerCooldown` of the gateways that took an entity.
         for pos in std::mem::take(&mut self.cx.gateways) {
             let state = level.block(pos);
-            soulshale_game::block::portal::trigger_gateway_cooldown(level, pos, state);
+            soulshale_game::block::trigger_gateway_cooldown(level, pos, state);
         }
-        survival.deliver(level, global);
+        survival.deliver(level, global, frame);
     }
 
     /// The damage of an explosion made outside the entity tick (a plugin's `explode`) and
@@ -953,11 +833,12 @@ impl WorldMobs {
         level: &mut Level,
         survival: &mut WorldSurvival,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
     ) {
-        self.apply_explosion_hurts(level, survival, global, dimension);
-        self.apply_actions(level, survival, global, dimension);
-        survival.deliver(level, global);
+        self.apply_explosion_hurts(level, survival, global, frame, dimension);
+        self.apply_actions(level, survival, global, frame, dimension);
+        survival.deliver(level, global, frame);
     }
 
     /// The mob context of the players' ticks (their `pushEntities` and `touch`); afterwards
@@ -972,6 +853,7 @@ impl WorldMobs {
         level: &mut Level,
         survival: &mut WorldSurvival,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
     ) {
         if self.cx.actions.is_empty()
@@ -980,8 +862,8 @@ impl WorldMobs {
         {
             return;
         }
-        self.apply_actions(level, survival, global, dimension);
-        survival.deliver(level, global);
+        self.apply_actions(level, survival, global, frame, dimension);
+        survival.deliver(level, global, frame);
     }
 
     /// Applies what the last mob tick queued: explosions and block changes.
@@ -990,12 +872,13 @@ impl WorldMobs {
         level: &mut Level,
         survival: &mut WorldSurvival,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
     ) {
-        let state = &global.level;
+        let state = &global.world.level;
         let rules = state.rules().clone();
         while !self.cx.actions.is_empty() || !self.cx.dragon_events.is_empty() {
-            self.apply_queued(level, survival, global, dimension, &rules);
+            self.apply_queued(level, survival, global, frame, dimension, &rules);
             self.finish_removals(level);
             if !self.cx.dragon_events.is_empty() {
                 self.dragon_events(level, survival, global, dimension);
@@ -1011,52 +894,34 @@ impl WorldMobs {
         level: &mut Level,
         survival: &mut WorldSurvival,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
-        rules: &soulshale_game::survival::rules::GameRules,
+        rules: &soulshale_game::survival::GameRules,
     ) {
         let actions = std::mem::take(&mut self.cx.actions);
-        level.note_mob_causes(&mut self.cx.block_causes);
         self.deferred_actions += actions.len() as u64;
         for action in actions {
             match action {
-                WorldAction::ExplodeWith {
-                    source,
-                    indirect,
-                    pos,
-                    radius,
-                    blocks,
-                } => {
-                    // `ExplosionInteraction.BLOCK` decays with `blockExplosionDropDecay`.
-                    let interaction = if !blocks {
-                        BlockInteraction::Keep
-                    } else if rules.bool(Rule::BLOCK_EXPLOSION_DROP_DECAY) {
-                        BlockInteraction::DestroyWithDecay
-                    } else {
-                        BlockInteraction::Destroy
-                    };
-                    level.explode(source, indirect, pos, radius, interaction);
-                    self.apply_explosion_hurts(level, survival, global, dimension);
-                }
-                WorldAction::Explode(e) => {
-                    e.run(level, rules);
-                    self.apply_explosion_hurts(level, survival, global, dimension);
+                WorldAction::Explode(_) | WorldAction::ExplodeWith { .. } => {
+                    action.explode(level, rules);
+                    self.apply_explosion_hurts(level, survival, global, frame, dimension);
                 }
                 // An enchantment's world effect; an `explode` hurts at once.
                 WorldAction::Enchant(a) => {
-                    if let Some(summoned) = soulshale_game::enchant::world::apply(level, &a) {
+                    if let Some(summoned) = soulshale_game::enchant::world_apply(level, &a) {
                         join_team_of(level, global, a.entity, summoned);
                     }
-                    self.apply_explosion_hurts(level, survival, global, dimension);
+                    self.apply_explosion_hurts(level, survival, global, frame, dimension);
                 }
                 WorldAction::Particles(p) => level.send_particles_packet(*p),
                 WorldAction::LevelEvent(event, pos, data) => {
                     level.level_event(None, event, pos, data);
                 }
                 WorldAction::ConvertTeam { from, to, leave } => {
-                    crate::scoreboard::convert_team(global, from, to, leave)
+                    crate::scoreboard::convert_team(&global.parts(), from, to, leave);
                 }
                 WorldAction::SetDoorOpen(pos, open, source) => {
-                    soulshale_game::block::redstone::set_door_open(level, pos, open, source);
+                    soulshale_game::block::set_door_open(level, pos, open, source);
                 }
                 WorldAction::WindBurst(b) => {
                     // `ExplosionInteraction.TRIGGER` without damage (`damagesEntities` off).
@@ -1066,12 +931,11 @@ impl WorldMobs {
                         b.pos,
                         b.radius,
                         BlockInteraction::TriggerBlock,
-                        soulshale_game::level::explosion::ExplosionStyle {
+                        soulshale_game::level::ExplosionStyle {
                             damages_entities: false,
                             knockback: b.knockback,
                             wind_sound: Some(b.sound),
-                            resistance:
-                                soulshale_game::level::explosion::BlockResistance::WindCharge,
+                            resistance: soulshale_game::level::BlockResistance::WindCharge,
                             fire: false,
                             bad_respawn_point: false,
                             damage: None,
@@ -1079,6 +943,9 @@ impl WorldMobs {
                     );
                 }
                 WorldAction::Level(action) => action.apply(level),
+                WorldAction::PearlLanding(pearl) => {
+                    self.land_pearl(level, survival, global, frame, dimension, pearl);
+                }
                 other => {
                     other.apply_to_level(level);
                 }
@@ -1087,129 +954,194 @@ impl WorldMobs {
         self.finish_removals(level);
     }
 
+    /// [`WorldAction::PearlLanding`]: the owner's teleport of an ender pearl after the
+    /// explosion its hit made.
+    fn land_pearl(
+        &mut self,
+        level: &mut Level,
+        survival: &mut WorldSurvival,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+        dimension: &str,
+        pearl: soulshale_world::entity::EntityId,
+    ) {
+        let state = &global.world.level;
+        let hooks = crate::plugins::hooks(global, dimension);
+        let rules = state.rules().clone();
+        let mut ents = std::mem::take(&mut level.entities);
+        let mut random = level.lend_random();
+        {
+            let blocks = WorldBlocks(&level.chunks);
+            let raining = |_| false;
+            let mut no_gateway = |_| false;
+            let names =
+                |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
+            let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
+            let mut env = survival.env(
+                level.game_data(),
+                &level.seeds,
+                &mut random,
+                state,
+                &rules,
+                &blocks,
+                &raining,
+                dimension,
+                &mut no_gateway,
+                &hooks,
+                &names,
+                &teams,
+            );
+            soulshale_game::mob::land_after(level, &mut ents, &mut env, &mut self.cx, pearl);
+        }
+        level.restore_random(random);
+        level.entities = ents;
+        survival.deliver(level, global, frame);
+    }
+
     /// `entity.hurtServer(explosion damage)` of the living entities the last explosions hit.
     fn apply_explosion_hurts(
         &mut self,
         level: &mut Level,
         survival: &mut WorldSurvival,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
     ) {
+        let level_data = level.game_data_arc().cloned();
         if level.output().explosion_hurts.is_empty() && level.output().falling_hurts.is_empty() {
             level.finish_explosion();
             return;
         }
-        let state = &global.level;
-        let hooks = crate::plugins::Hooks::of(global, dimension);
+        let state = &global.world.level;
+        let hooks = crate::plugins::hooks(global, dimension);
         let rules = state.rules().clone();
-        let hurts = std::mem::take(&mut level.output().explosion_hurts);
-        let falling = std::mem::take(&mut level.output().falling_hurts);
+        let mut hurts = std::mem::take(&mut level.output().explosion_hurts).into_iter();
+        let mut falling = std::mem::take(&mut level.output().falling_hurts);
         let no_blocks = NoBlocks;
         let raining = |_| false;
         let mut no_gateway = |_| false;
-        let names = |name: &str, uuid| crate::scoreboard::display_name(global, name, uuid);
-        let teams = |holder: &str| crate::scoreboard::entity_team(global, holder);
-        let mut random = level.lend_random();
-        let mut env = survival.env(
-            &mut random,
-            state,
-            &rules,
-            &no_blocks,
-            &raining,
-            dimension,
-            &mut no_gateway,
-            &hooks,
-            &names,
-            &teams,
-        );
-        let mut ents = std::mem::take(&mut level.entities);
-        if !falling.is_empty() {
-            soulshale_game::block::falling::apply_falling_hurts(
-                level,
-                &mut ents,
-                &mut env,
-                &mut self.cx,
-                falling,
+        let names = |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
+        let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
+        loop {
+            let mut random = level.lend_random();
+            let mut env = survival.env(
+                level_data.as_deref(),
+                &level.seeds,
+                &mut random,
+                state,
+                &rules,
+                &no_blocks,
+                &raining,
+                dimension,
+                &mut no_gateway,
+                &hooks,
+                &names,
+                &teams,
             );
-        }
-        for hurt in hurts {
-            hurt.aim(&mut ents);
-            // `damageSources().explosion(source, indirect)`.
-            let mut source = match (hurt.source, hurt.indirect) {
-                // `badRespawnPointExplosion(center)`.
-                _ if hurt.bad_respawn_point => DamageSource::of(env.types.bad_respawn_point),
-                // An enchantment's `explode` with a damage type: from the user or the centre.
-                _ if hurt.damage.is_some() => {
-                    let (kind, by_user) = hurt.damage.unwrap_or((env.types.explosion, false));
-                    match hurt.source.filter(|_| by_user) {
-                        Some(user) => combat::entity_source(&ents, kind, user, user),
-                        None => DamageSource::of(kind),
+            let mut ents = std::mem::take(&mut level.entities);
+            if !falling.is_empty() {
+                soulshale_game::block::apply_falling_hurts(
+                    level,
+                    &mut ents,
+                    &mut env,
+                    &mut self.cx,
+                    std::mem::take(&mut falling),
+                );
+            }
+            for hurt in hurts.by_ref() {
+                hurt.aim(&mut ents);
+                // `damageSources().explosion(source, indirect)`.
+                let mut source = match (hurt.source, hurt.indirect) {
+                    // `badRespawnPointExplosion(center)`.
+                    _ if hurt.bad_respawn_point => DamageSource::of(env.types.bad_respawn_point),
+                    // An enchantment's `explode` with a damage type: from the user or the centre.
+                    _ if hurt.damage.is_some() => {
+                        let (kind, by_user) = hurt.damage.unwrap_or((env.types.explosion, false));
+                        match hurt.source.filter(|_| by_user) {
+                            Some(user) => mob::entity_source(&ents, kind, user, user),
+                            None => DamageSource::of(kind),
+                        }
                     }
+                    (Some(direct), Some(cause)) => {
+                        mob::entity_source(&ents, env.types.player_explosion, cause, direct)
+                    }
+                    (direct, _) => {
+                        let mut source = DamageSource::of(env.types.explosion);
+                        source.direct = direct;
+                        source.position = Some(
+                            direct
+                                .and_then(|d| ents.store.get(d))
+                                .map_or(hurt.center, |e| e.pos()),
+                        );
+                        source
+                    }
+                };
+                source.position.get_or_insert(hurt.center);
+                if ents.boat(hurt.target).is_some() || ents.minecart(hurt.target).is_some() {
+                    // `VehicleEntity.ignoreExplosion`: mob explosions without mob griefing.
+                    let mob_source = hurt.indirect.is_some_and(|c| ents.mob(c).is_some());
+                    if !mob_source || rules.bool(Rule::MOB_GRIEFING) {
+                        player::hurt_vehicle(
+                            &mut ents,
+                            &mut env,
+                            &mut self.cx,
+                            hurt.target,
+                            source,
+                            hurt.amount,
+                        );
+                    }
+                    continue;
                 }
-                (Some(direct), Some(cause)) => {
-                    combat::entity_source(&ents, env.types.player_explosion, cause, direct)
+                // `ignoreExplosion` of the block-like entities: block-attached entities and armor
+                // stands (invisible ones always).
+                let blocklike = hurt.affects_blocklike(rules.bool(Rule::MOB_GRIEFING));
+                let ignores = if ents.decor(hurt.target).is_some() {
+                    !blocklike
+                } else {
+                    ents.mob(hurt.target)
+                        .filter(|m| m.kind == soulshale_game::mob::Kind::ArmorStand)
+                        .is_some_and(|_| {
+                            !blocklike
+                                || ents.store.get(hurt.target).is_some_and(|e| {
+                                    e.flags()
+                                        .contains(soulshale_world::entity::EntityFlags::INVISIBLE)
+                                })
+                        })
+                };
+                if ignores {
+                    continue;
                 }
-                (direct, _) => {
-                    let mut source = DamageSource::of(env.types.explosion);
-                    source.direct = direct;
-                    source.position = Some(
-                        direct
-                            .and_then(|d| ents.store.get(d))
-                            .map_or(hurt.center, |e| e.pos()),
-                    );
-                    source
+                let first = env.out.len();
+                mob::combat_hurt(
+                    level,
+                    &mut ents,
+                    &mut env,
+                    &mut self.cx,
+                    hurt.target,
+                    source,
+                    hurt.amount,
+                );
+                // Award the orbs before the next victim draws entity seeds for its drops.
+                if env
+                    .out
+                    .get(first..)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|e| matches!(e, soulshale_game::survival::Effect::Experience { .. }))
+                {
+                    break;
                 }
-            };
-            source.position.get_or_insert(hurt.center);
-            if ents.boat(hurt.target).is_some() || ents.minecart(hurt.target).is_some() {
-                // `VehicleEntity.ignoreExplosion`: mob explosions without mob griefing.
-                let mob_source = hurt.indirect.is_some_and(|c| ents.mob(c).is_some());
-                if !(mob_source && !rules.bool(Rule::MOB_GRIEFING)) {
-                    item_use::hurt_vehicle(
-                        &mut ents,
-                        &mut env,
-                        &mut self.cx,
-                        hurt.target,
-                        source,
-                        hurt.amount,
-                    );
-                }
-                continue;
             }
-            // `ignoreExplosion` of the block-like entities: block-attached entities and armor
-            // stands (invisible ones always).
-            let blocklike = hurt.affects_blocklike(rules.bool(Rule::MOB_GRIEFING));
-            let ignores = if ents.decor(hurt.target).is_some() {
-                !blocklike
-            } else {
-                ents.mob(hurt.target)
-                    .filter(|m| m.kind == soulshale_game::mob::Kind::ArmorStand)
-                    .is_some_and(|_| {
-                        !blocklike
-                            || ents.store.get(hurt.target).is_some_and(|e| {
-                                e.flags()
-                                    .contains(soulshale_world::entity::EntityFlags::INVISIBLE)
-                            })
-                    })
-            };
-            if ignores {
-                continue;
+            level.entities = ents;
+            level.restore_random(random);
+            if hurts.len() == 0 {
+                break;
             }
-            combat::hurt(
-                level,
-                &mut ents,
-                &mut env,
-                &mut self.cx,
-                hurt.target,
-                source,
-                hurt.amount,
-            );
+            survival.settle(level, global, frame);
         }
-        level.entities = ents;
-        level.restore_random(random);
         // What the victims dropped (`dropAllDeathLoot`: items and experience orbs) comes
         // before the blocks' drops of `interactWithBlocks`.
-        survival.deliver(level, global);
+        survival.deliver(level, global, frame);
         // `interactWithBlocks` after `hurtEntities`.
         level.finish_explosion();
         self.finish_removals(level);
@@ -1224,6 +1156,7 @@ impl WorldMobs {
         level: &mut Level,
         survival: &mut WorldSurvival,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
     ) {
         let busy = level
@@ -1234,8 +1167,8 @@ impl WorldMobs {
         if !busy {
             return;
         }
-        let state = &global.level;
-        let hooks = crate::plugins::Hooks::of(global, dimension);
+        let state = &global.world.level;
+        let hooks = crate::plugins::hooks(global, dimension);
         let rules = state.rules().clone();
         let mut ents = std::mem::take(&mut level.entities);
         let mut random = level.lend_random();
@@ -1243,9 +1176,12 @@ impl WorldMobs {
             let blocks = WorldBlocks(&level.chunks);
             let raining = |_| false;
             let mut no_gateway = |_| false;
-            let names = |name: &str, uuid| crate::scoreboard::display_name(global, name, uuid);
-            let teams = |holder: &str| crate::scoreboard::entity_team(global, holder);
+            let names =
+                |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
+            let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
             let mut env = survival.env(
+                level.game_data(),
+                &level.seeds,
                 &mut random,
                 state,
                 &rules,
@@ -1262,7 +1198,7 @@ impl WorldMobs {
         level.restore_random(random);
         level.entities = ents;
         if !self.cx.actions.is_empty() {
-            self.apply_actions(level, survival, global, dimension);
+            self.apply_actions(level, survival, global, frame, dimension);
         }
         self.finish_removals(level);
     }
@@ -1274,20 +1210,23 @@ impl WorldMobs {
         global: &Global,
         dimension: &str,
     ) {
+        let level_data = level.game_data_arc().cloned();
         if level.output().magic_hurts.is_empty() {
             return;
         }
-        let state = &global.level;
-        let hooks = crate::plugins::Hooks::of(global, dimension);
+        let state = &global.world.level;
+        let hooks = crate::plugins::hooks(global, dimension);
         let rules = state.rules().clone();
         let hurts = std::mem::take(&mut level.output().magic_hurts);
         let no_blocks = NoBlocks;
         let raining = |_| false;
         let mut no_gateway = |_| false;
-        let names = |name: &str, uuid| crate::scoreboard::display_name(global, name, uuid);
-        let teams = |holder: &str| crate::scoreboard::entity_team(global, holder);
+        let names = |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
+        let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
         let mut random = level.lend_random();
         let mut env = survival.env(
+            level_data.as_deref(),
+            &level.seeds,
             &mut random,
             state,
             &rules,
@@ -1302,7 +1241,7 @@ impl WorldMobs {
         let mut ents = std::mem::take(&mut level.entities);
         for (target, amount) in hurts {
             let source = DamageSource::of(env.types.magic);
-            combat::hurt(
+            mob::combat_hurt(
                 level,
                 &mut ents,
                 &mut env,
@@ -1323,13 +1262,14 @@ impl WorldMobs {
         level: &mut Level,
         survival: &mut WorldSurvival,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
         id: EntityId,
     ) {
         let mut hits = std::mem::take(&mut self.bolt_hits);
         lightning::tick(level, id, &mut hits);
         if !hits.is_empty() {
-            let state = &global.level;
+            let state = &global.world.level;
             let rules = state.rules().clone();
             let mut ents = std::mem::take(&mut level.entities);
             let mut random = level.lend_random();
@@ -1338,11 +1278,14 @@ impl WorldMobs {
                 let (weather, climate) = (survival.weather, survival.climate().cloned());
                 let chunks = &level.chunks;
                 let raining = move |pos| raining_at(chunks, climate.as_deref(), &weather, pos);
-                let hooks = crate::plugins::Hooks::of(global, dimension);
+                let hooks = crate::plugins::hooks(global, dimension);
                 let mut no_gateway = |_| false;
-                let names = |name: &str, uuid| crate::scoreboard::display_name(global, name, uuid);
-                let teams = |holder: &str| crate::scoreboard::entity_team(global, holder);
+                let names =
+                    |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
+                let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
                 let mut env = survival.env(
+                    level.game_data(),
+                    &level.seeds,
                     &mut random,
                     state,
                     &rules,
@@ -1363,9 +1306,9 @@ impl WorldMobs {
             self.finish_removals(level);
             // What the hits queued (a conversion's level event and team).
             if !self.cx.actions.is_empty() {
-                self.apply_actions(level, survival, global, dimension);
+                self.apply_actions(level, survival, global, frame, dimension);
             }
-            survival.deliver(level, global);
+            survival.deliver(level, global, frame);
         }
         self.bolt_hits = hits;
     }
@@ -1385,21 +1328,16 @@ fn distance_sqr_to_box(b: &Aabb, p: Vec3) -> f64 {
 
 /// `getOverworldClockTime`: the ticks of the overworld clock.
 pub(crate) fn overworld_clock_time(global: &Global) -> i64 {
-    global
-        .level
-        .clocks()
-        .clocks
-        .iter()
-        .find(|c| c.id == "minecraft:overworld")
-        .map_or(0, |c| c.total_ticks)
+    global.world.level.clocks().overworld_ticks()
 }
 
 /// The facts of a loaded world's dimension type (Vanilla's by key when it is not loaded).
 pub(crate) fn dimension_facts(global: &Global, dimension: &str) -> crate::level::DimensionFacts {
     global
+        .world
         .dimensions
         .world(dimension)
-        .and_then(|w| global.dimensions.facts(w))
+        .and_then(|w| global.world.dimensions.facts(w))
         .unwrap_or_else(|| crate::dimensions::facts_of(None, dimension))
 }
 
@@ -1412,7 +1350,7 @@ pub(crate) fn moon_brightness(global: &Global, dimension: &str) -> f32 {
         return 1.0;
     }
     let moon = {
-        let clocks = global.level.clocks();
+        let clocks = global.world.level.clocks();
         clocks.timeline("minecraft:moon").and_then(|t| {
             clocks
                 .clocks
@@ -1439,10 +1377,10 @@ fn join_team_of(level: &Level, global: &Global, entity: EntityId, summoned: Enti
     let (Some(of), Some(new)) = (holder(entity), holder(summoned)) else {
         return;
     };
-    let Some(team) = crate::scoreboard::entity_team(global, &of).map(|t| t.name) else {
+    let Some(team) = crate::scoreboard::entity_team(&global.parts(), &of).map(|t| t.name) else {
         return;
     };
-    if global.systems.scoreboard().join_team(&new, &team) {
-        crate::scoreboard::flush(global);
+    if global.systems.game.scoreboard().join_team(&new, &team) {
+        crate::scoreboard::flush(&global.parts());
     }
 }

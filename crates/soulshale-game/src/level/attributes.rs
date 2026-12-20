@@ -7,19 +7,11 @@
 use soulshale_base::{BlockPos, Vec3};
 
 use super::Level;
-use crate::environment::{Discrete, EnvironmentAttributes, Sample, discrete_bit, float_bit};
+use soulshale_gamedata::environment::{
+    Discrete, EnvironmentAttributes, Sample, discrete_bit, float_bit,
+};
 
-/// What the attribute layers of a level read besides the position: the dimension type, the
-/// clocks' total ticks and the weather (`canHaveWeather` with the rain and thunder levels).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LevelEnvironment {
-    /// The dimension type, e.g. `minecraft:overworld`; empty before the world set it (the
-    /// level then reads its settings).
-    pub dimension_type: String,
-    /// The total ticks of each clock by index.
-    pub clock_ticks: Vec<i64>,
-    pub weather: Option<(f32, f32)>,
-}
+pub use crate::state::level::attributes::LevelEnvironment;
 
 impl LevelEnvironment {
     /// Sets this tick's clocks without reallocating.
@@ -90,33 +82,27 @@ impl Level {
         self.at_biome(pos, |env, sample| env.discrete_value(attribute, sample))
     }
 
-    /// Runs `f` with the installed attribute layers and this tick's sample at the noise biome
-    /// of `pos` (`getNoiseBiomeAtPosition`).
+    /// Runs `f` with the installed attribute layers and this tick's sample at the biome of
+    /// `pos` (`BiomeLayer.biomeAt`: `getBiome` of the block, per block since 26.4).
     fn at_biome<R>(
         &self,
         pos: Vec3,
         f: impl FnOnce(&EnvironmentAttributes, &Sample<'_>) -> R,
     ) -> Option<R> {
         let p = BlockPos::containing(pos.x, pos.y, pos.z);
-        let id = self.noise_biome(p);
+        let id = self.biome(p);
         let climate_name = self.climate().map(|c| c.biomes.get(id).name.as_str());
-        let name =
-            climate_name.or_else(|| Some(&*crate::mob::spawn::INSTALLED.get()?.biome(id)?.name));
-        crate::player::play::with_game_data(|data| {
-            let data = data?;
-            Some(
-                self.attribute_inputs
-                    .with_sample(name, |sample| f(&data.environment, sample)),
-            )
-        })
+        let table = climate_name
+            .is_none()
+            .then(|| crate::spawn_data::INSTALLED.get())
+            .flatten();
+        let name = climate_name.or_else(|| Some(&*table.as_ref()?.biome(id)?.name));
+        let data = self.game_data()?;
+        Some(
+            self.attribute_inputs
+                .with_sample(name, |sample| f(&data.environment, sample)),
+        )
     }
 }
 
-/// The center of the block at `pos` (`Vec3.atCenterOf`).
-pub fn center(pos: BlockPos) -> Vec3 {
-    Vec3::new(
-        f64::from(pos.x) + 0.5,
-        f64::from(pos.y) + 0.5,
-        f64::from(pos.z) + 0.5,
-    )
-}
+pub use crate::game_events::center;

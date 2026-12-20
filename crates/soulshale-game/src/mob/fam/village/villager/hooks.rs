@@ -8,13 +8,14 @@ use super::{
     profession, rebuild_brain, refresh_brain, release_all_pois, reputation_event, set_profession,
     stop_sleeping, type_id, vs, vs_mut, wants_to_pick_up, work_while_trapped,
 };
+use crate::entity_data::DataWriter;
+use crate::entity_data::serializer;
 use crate::item::ItemStack;
 use crate::mob::animal::Interaction;
 use crate::mob::brain;
 use crate::mob::path::MalusTable;
 use crate::mob::{Kind, MobData, Tick};
-use crate::player::encode::{DataWriter, serializer};
-use crate::survival::damage::DamageSource;
+use crate::state::damage::DamageSource;
 use soulshale_base::BlockPos;
 use soulshale_base::random::RandomSource;
 use soulshale_nbt::{Compound, Tag};
@@ -41,7 +42,10 @@ impl FamilyHooks for Hooks {
     fn malus(_kind: Kind) -> &'static MalusTable {
         MALUS
     }
-    fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
+    fn ambient_sound(
+        _data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+    ) -> Option<&'static str> {
         if is_sleeping(m) {
             None
         } else if state(m).merchant.trading_player.is_some() {
@@ -84,7 +88,11 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+    fn finalize_spawn(
+        _data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+        ctx: &mut SpawnContext<'_>,
+    ) {
         if ctx.reason == SpawnReason::Breeding {
             set_profession(m, profession::NONE);
         }
@@ -100,7 +108,7 @@ impl FamilyHooks for Hooks {
 
     fn walk_target_value(
         _kind: Kind,
-        _level: &crate::level::Level,
+        _level: &crate::state::Level,
         _env: &crate::mob::Environment,
         _pos: BlockPos,
     ) -> f64 {
@@ -114,7 +122,7 @@ impl FamilyHooks for Hooks {
             let kicked = std::mem::take(&mut vs_mut(t.mob()).kicked_out);
             let state = t.level.block(bed);
             if kicked
-                || !is_villager_bed(state)
+                || !is_villager_bed(t.level.game_data(), state)
                 || crate::block::bed::sleep_height(t.level, state, bed).is_none()
             {
                 stop_sleeping(t);
@@ -262,10 +270,10 @@ impl FamilyHooks for Hooks {
     }
 
     fn wants_to_pick_up(t: &Tick<'_, '_>, stack: &ItemStack) -> bool {
-        wants_to_pick_up(t.mob_ref(), stack)
+        wants_to_pick_up(t.level.game_data(), t.mob_ref(), stack)
     }
 
-    fn save(m: &MobData, out: &mut Compound) {
+    fn save(_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
         out.insert("Age", m.age);
         out.insert("ForcedAge", m.forced_age);
         out.insert("AgeLocked", m.age_locked);
@@ -310,13 +318,12 @@ impl FamilyHooks for Hooks {
             m.age = age;
             m.baby = age < 0;
         }
-        m.age_locked = crate::mob::entity_nbt::get_bool(tag, "AgeLocked").unwrap_or(false);
+        m.age_locked = tag.get_bool_or("AgeLocked", false);
         if let Some(f) = int("ForcedAge") {
             m.forced_age = f;
         }
         merchant::load(&mut state_mut(m).merchant, tag);
-        let finalized =
-            crate::mob::entity_nbt::get_bool(tag, "VillagerDataFinalized").unwrap_or(false);
+        let finalized = tag.get_bool_or("VillagerDataFinalized", false);
         let data = tag.get("VillagerData").and_then(Tag::as_compound);
         if finalized || data.is_some() {
             let mut ty = plains();

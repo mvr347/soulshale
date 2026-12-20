@@ -3,12 +3,17 @@
 use super::{BlockEntity, new_block_entity};
 use crate::block::piston::MovingPiston;
 use soulshale_base::{BlockPos, Direction};
+use soulshale_block::StateExt;
+pub use soulshale_block::read_block_state;
 use soulshale_data::block::BlockState;
 use soulshale_nbt::{Compound, Tag};
-use soulshale_worldgen::behaviour::StateExt;
 
 /// `BlockEntity.loadWithComponents`: the live block entity of `state` from its stored data.
-pub(super) fn load(state: BlockState, nbt: &Compound) -> Option<BlockEntity> {
+pub(super) fn load(
+    data: Option<&soulshale_gamedata::GameData>,
+    state: BlockState,
+    nbt: &Compound,
+) -> Option<BlockEntity> {
     use soulshale_data::block::ids;
     let int = |name| match nbt.get(name) {
         Some(Tag::Int(v)) => Some(*v),
@@ -19,7 +24,6 @@ pub(super) fn load(state: BlockState, nbt: &Compound) -> Option<BlockEntity> {
             .get("blockState")
             .and_then(read_state_codec)
             .unwrap_or(BlockState::AIR);
-        let flag = |name| matches!(nbt.get(name), Some(Tag::Byte(v)) if *v != 0);
         let progress = match nbt.get("progress") {
             Some(Tag::Float(v)) => *v,
             _ => 0.0,
@@ -30,7 +34,12 @@ pub(super) fn load(state: BlockState, nbt: &Compound) -> Option<BlockEntity> {
             _ => int("facing").unwrap_or(0),
         };
         let direction = direction_from_3d(facing);
-        let mut piston = MovingPiston::new(moved, direction, flag("extending"), flag("source"));
+        let mut piston = MovingPiston::new(
+            moved,
+            direction,
+            nbt.get_bool_or("extending", false),
+            nbt.get_bool_or("source", false),
+        );
         piston.progress = progress;
         piston.progress_o = progress;
         return Some(BlockEntity::MovingPiston(Box::new(piston)));
@@ -68,7 +77,7 @@ pub(super) fn load(state: BlockState, nbt: &Compound) -> Option<BlockEntity> {
         BlockEntity::Beacon(b) => b.load(nbt),
         BlockEntity::Conduit(c) => c.load(nbt),
         BlockEntity::Lectern(lectern) => lectern.load(nbt),
-        BlockEntity::Jukebox(j) => j.load(nbt),
+        BlockEntity::Jukebox(j) => j.load(data, nbt),
         BlockEntity::Hopper(h) => {
             h.lock = crate::block::lock::load(nbt);
             h.custom_name = crate::block::container::load_name(nbt);
@@ -241,25 +250,6 @@ fn direction_to_3d(direction: Direction) -> i32 {
     }
 }
 
-/// `NbtUtils.readBlockState`.
-pub fn read_block_state(c: &Compound) -> BlockState {
-    let Some(Tag::String(name)) = c.get("Name") else {
-        return BlockState::AIR;
-    };
-    let Some(block) = soulshale_data::block::BlockId::by_name(name) else {
-        return BlockState::AIR;
-    };
-    let mut state = block.default_state();
-    if let Some(Tag::Compound(props)) = c.get("Properties") {
-        for (key, value) in props.iter() {
-            if let Tag::String(value) = value {
-                state = state.with(key, value).unwrap_or(state);
-            }
-        }
-    }
-    state
-}
-
 /// `BlockState.CODEC` (`CONSTANT_OR_DISPATCH_CODEC`): the block id of a default state, else
 /// `{id, properties}`; the `{Name, Properties}` of `NbtUtils` reads too. `None` for anything
 /// else.
@@ -274,7 +264,7 @@ pub fn read_state_codec(tag: &Tag) -> Option<BlockState> {
                 if let Some(Tag::Compound(props)) = c.get("properties") {
                     for (key, value) in props.iter() {
                         if let Tag::String(value) = value {
-                            state = state.with(key, value).unwrap_or(state);
+                            state = state.with_by_name(key, value).unwrap_or(state);
                         }
                     }
                 }

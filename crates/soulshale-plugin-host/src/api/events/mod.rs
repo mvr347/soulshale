@@ -24,6 +24,7 @@ pub(crate) mod convert;
 mod extra;
 pub(crate) mod game;
 mod gameplay;
+mod player_items;
 pub(crate) mod systems;
 mod text;
 
@@ -43,6 +44,12 @@ impl EventsHost for crate::api::HostCall<'_> {
         }
         if (spec.size as usize) < size_of::<SubscribeSpec>() {
             return Err(crate::api::Error::invalid("the spec is too small"));
+        }
+        if spec.kind < event::FIRST_CUSTOM && !self.inner.fires(spec.kind) {
+            return Err(crate::api::Error::new(
+                soulshale_abi::status::UNSUPPORTED,
+                "this server never fires that event",
+            ));
         }
         self.inner.events.add(self.plugin, spec)
     }
@@ -87,5 +94,33 @@ impl EventsHost for crate::api::HostCall<'_> {
         self.inner
             .fire_custom(index, source, data, world, false)
             .map_err(crate::api::Error::from)
+    }
+
+    fn fired_kinds(&self, out: &mut dyn FnMut(&u32)) -> crate::api::Result<()> {
+        let mut kinds: Vec<u32> = soulshale_abi::meta::EVENT_RECORDS
+            .iter()
+            .map(|r| r.kind)
+            .filter(|&kind| self.inner.fires(kind))
+            .collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        for kind in &kinds {
+            out(kind);
+        }
+        Ok(())
+    }
+
+    fn take_stages(&self, ctx: Ctx) -> crate::api::Result<bool> {
+        Ok(crate::events::bus::take_stages(ctx))
+    }
+
+    fn fire_voice(&self, kind: u32, player: Uuid, whispering: bool) -> crate::api::Result<bool> {
+        if !matches!(
+            kind,
+            event::VOICE_CONNECTED | event::VOICE_DISCONNECTED | event::VOICE_SPEAK
+        ) {
+            return Err(crate::api::Error::invalid("not a voice chat event kind"));
+        }
+        Ok(self.inner.voice_event(kind, player.to_u128(), whispering))
     }
 }

@@ -9,6 +9,8 @@
 //! - [`tap`]: the packet tap, where listeners observe, cancel and rewrite packets.
 //! - [`text`]: text components; [`client`]: a test client over any `Read + Write`.
 
+#![forbid(unsafe_code)]
+
 // Lets `#[derive(Packet)]` refer to this crate by name from inside it.
 extern crate self as soulshale_protocol;
 
@@ -26,6 +28,7 @@ pub mod item;
 pub mod item_defaults;
 pub mod packets;
 pub mod recipe_display;
+pub mod session;
 pub mod sets;
 pub mod shared;
 pub mod tap;
@@ -33,7 +36,7 @@ pub mod text;
 pub mod types;
 
 pub use codec::{Decode, DecodeLimited, Encode, Error, Reader, Result};
-pub use shared::{Inbound, InboundReceiver, InboundSender, SharedPacket, inbound_queue};
+pub use shared::{Inbound, InboundReceiver, InboundSender, Offer, SharedPacket, inbound_queue};
 pub use soulshale_data::version::{PROTOCOL_VERSION, VERSION_ID};
 pub use soulshale_macros::Packet;
 

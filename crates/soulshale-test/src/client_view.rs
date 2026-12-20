@@ -35,7 +35,15 @@
 //! - With `client_effects`: `sound <name> <x> <y> <z> <source> <volume> <pitch>` (`sound`,
 //!   registered or direct, the position in eighths, without the seed) and `swing <entity>
 //!   <hand>` (`swing_animation`).
+//! - With `client_particles`: `particles <type> <options hex or -> <x> <y> <z> <dx> <dy> <dz>
+//!   <speed x> <speed y> <speed z> <count> <randomization> <override limiter> <always show>`
+//!   (`level_particles`, the position rounded to 1/100 block, deltas and speeds to 4
+//!   decimals) and `block_event <x> <y> <z> <block> <a> <b>` (`block_event`: chest and
+//!   shulker lids, note blocks, bells, pot wobbles, pistons).
 //!
+//! - With `client_recipes`: `<packet> <body hex>`: the recipe book packets as sent
+//!   (`recipe_book_add`, `recipe_book_remove`, `recipe_book_settings`, `place_ghost_recipe`):
+//!   the display ids, the displays and the flags of every recipe a player learns.
 //! - With `client_waypoints`: `waypoint <op> <source> <style> <color> <target>` (`waypoint`,
 //!   the locator bar): the source is the type of the entity of that UUID the client got
 //!   (`?` for another), the target `pos <x> <y> <z>`, `chunk <x> <z>`, `azimuth <radians>` (3
@@ -48,10 +56,12 @@
 //! in it; the game mode after the join tick is compared (abilities, game events, respawns). A frame's view lists the events of every player as
 //! `<player> <event>`, sorted.
 
+use soulshale_base::{BlockPos, jcast};
 use std::collections::{BTreeMap, HashMap};
 
 use soulshale_protocol::Packet;
 use soulshale_protocol::codec::Reader;
+use soulshale_protocol::ids::play::clientbound::BLOCK_EVENT;
 use soulshale_protocol::packets::play::clientbound as cb;
 
 /// The optional packet groups a client view shows; a golden holds each group only when its
@@ -70,6 +80,10 @@ struct Shown {
     effects: bool,
     /// Whether the locator bar packets count (`client_waypoints`).
     waypoints: bool,
+    /// Whether the particle and block event packets count (`client_particles`).
+    particles: bool,
+    /// Whether the recipe book packets count (`client_recipes`).
+    recipes: bool,
 }
 
 /// The client of one scenario player.
@@ -291,10 +305,28 @@ impl ClientView {
                 let sz = (p.section << 22 >> 42) as i32;
                 for c in p.changes {
                     let (x, z, y) = ((c >> 8) & 15, (c >> 4) & 15, c & 15);
-                    let pos = (sx * 16 + x as i32, sy * 16 + y as i32, sz * 16 + z as i32);
-                    blocks.insert(pos, state((c >> 12) as i32));
+                    let pos = (
+                        sx * 16 + jcast::l2i(x),
+                        sy * 16 + jcast::l2i(y),
+                        sz * 16 + jcast::l2i(z),
+                    );
+                    blocks.insert(pos, state(jcast::l2i(c >> 12)));
                 }
             }
+            _ => self.packet_events(id, r, events)?,
+        }
+        Ok(())
+    }
+
+    /// [`Self::packet`] for game, level and entity events, boss bars and abilities and the
+    /// combat packets.
+    fn packet_events(
+        &mut self,
+        id: i32,
+        r: &mut Reader<'_>,
+        events: &mut Vec<String>,
+    ) -> Result<(), String> {
+        match id {
             cb::GameEvent::ID => {
                 let p: cb::GameEvent = decode(r)?;
                 events.push(format!("game_event {} {}", p.event, p.param));
@@ -358,6 +390,19 @@ impl ClientView {
                     self.who(p.source_direct_id)
                 ));
             }
+            _ => self.packet_effects(id, r, events)?,
+        }
+        Ok(())
+    }
+
+    /// [`Self::packet`] for sounds, particles and block events.
+    fn packet_effects(
+        &mut self,
+        id: i32,
+        r: &mut Reader<'_>,
+        events: &mut Vec<String>,
+    ) -> Result<(), String> {
+        match id {
             cb::Sound::ID if self.shown.effects => {
                 let direct = r.clone().varint().is_ok_and(|holder| holder == 0);
                 let (name, source, x, y, z, volume, pitch) = if direct {
@@ -369,13 +414,75 @@ impl ClientView {
                     let name = u16::try_from(p.sound.0)
                         .ok()
                         .and_then(|id| soulshale_data::registry::SOUND_EVENT.name(id))
-                        .map_or_else(|| format!("#{}", p.sound.0), |n| n.to_owned());
+                        .map_or_else(|| format!("#{}", p.sound.0), std::borrow::ToOwned::to_owned);
                     (name, p.source, p.x, p.y, p.z, p.volume, p.pitch)
                 };
                 events.push(format!(
                     "sound {name} {x} {y} {z} {source:?} {volume} {pitch}"
                 ));
             }
+            cb::LevelParticles::ID if self.shown.particles => {
+                let p: cb::LevelParticles = decode(r)?;
+                let name = u16::try_from(p.particle.kind)
+                    .ok()
+                    .and_then(|id| soulshale_data::registry::PARTICLE_TYPE.name(id))
+                    .map_or_else(|| format!("#{}", p.particle.kind), str::to_owned);
+                let options = if p.particle.options.is_empty() {
+                    "-".to_owned()
+                } else {
+                    crate::scenario::to_hex(&p.particle.options)
+                };
+                let f =
+                    |v: f32| format!("{:.4}", (f64::from(v) * 10_000.0).round() / 10_000.0 + 0.0);
+                events.push(format!(
+                    "particles {name} {options} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                    round(p.x),
+                    round(p.y),
+                    round(p.z),
+                    f(p.x_dist),
+                    f(p.y_dist),
+                    f(p.z_dist),
+                    f(p.x_max_speed),
+                    f(p.y_max_speed),
+                    f(p.z_max_speed),
+                    p.count,
+                    p.randomization,
+                    p.override_limiter,
+                    p.always_show
+                ));
+            }
+            BLOCK_EVENT if self.shown.particles => {
+                let e = |e: soulshale_protocol::codec::Error| format!("block_event: {e}");
+                let pos = i64::from_be_bytes(
+                    r.take(8)
+                        .map_err(e)?
+                        .try_into()
+                        .map_err(|_| "block_event: pos")?,
+                );
+                let ab = r.take(2).map_err(e)?;
+                let (a, b) = (ab[0], ab[1]);
+                let block = r.varint().map_err(e)?;
+                r.finish(BLOCK_EVENT).map_err(e)?;
+                let BlockPos { x, y, z } = BlockPos::from_long(pos);
+                let block = u16::try_from(block)
+                    .ok()
+                    .and_then(|id| soulshale_data::registry::BLOCK.name(id))
+                    .map_or_else(|| format!("#{block}"), str::to_owned);
+                events.push(format!("block_event {x} {y} {z} {block} {a} {b}"));
+            }
+            _ => self.packet_state(id, r, events)?,
+        }
+        Ok(())
+    }
+
+    /// [`Self::packet`] for swings, rides, teleports, attributes, slots, scores and maps.
+    fn packet_state(
+        &mut self,
+        id: i32,
+        r: &mut Reader<'_>,
+        events: &mut Vec<String>,
+    ) -> Result<(), String> {
+        match id {
             cb::SwingAnimation::ID if self.shown.effects => {
                 let p: cb::SwingAnimation = decode(r)?;
                 events.push(format!("swing {} {:?}", self.who(p.entity_id), p.hand));
@@ -454,6 +561,20 @@ impl ClientView {
                     cb::SetScore::ID => "set_score",
                     cb::ResetScore::ID => "reset_score",
                     _ => "set_player_team",
+                };
+                events.push(format!("{name} {}", crate::scenario::to_hex(r.take_rest())));
+            }
+            cb::RecipeBookAdd::ID
+            | cb::RecipeBookRemove::ID
+            | cb::RecipeBookSettings::ID
+            | cb::PlaceGhostRecipe::ID
+                if self.shown.recipes =>
+            {
+                let name = match id {
+                    cb::RecipeBookAdd::ID => "recipe_book_add",
+                    cb::RecipeBookRemove::ID => "recipe_book_remove",
+                    cb::RecipeBookSettings::ID => "recipe_book_settings",
+                    _ => "place_ghost_recipe",
                 };
                 events.push(format!("{name} {}", crate::scenario::to_hex(r.take_rest())));
             }
@@ -560,12 +681,11 @@ impl ClientView {
 
     fn boss(&mut self, p: cb::BossEvent) {
         use cb::BossEventOperation as Op;
-        let index = match self.bosses.iter().position(|(u, _)| *u == p.id.0) {
-            Some(i) => i,
-            None => {
-                self.bosses.push((p.id.0, None));
-                self.bosses.len() - 1
-            }
+        let index = if let Some(i) = self.bosses.iter().position(|(u, _)| *u == p.id.0) {
+            i
+        } else {
+            self.bosses.push((p.id.0, None));
+            self.bosses.len() - 1
         };
         let state = &mut self.bosses[index].1;
         // The fields of a bar: name, progress, color, overlay, flags.
@@ -647,11 +767,27 @@ impl ClientViews {
         self
     }
 
+    /// Views that also show the recipe book packets (`client_recipes`); a golden holds them
+    /// only when its scenario asked for them.
+    #[must_use]
+    pub fn with_recipes(mut self, recipes: bool) -> Self {
+        self.1.recipes = recipes;
+        self
+    }
+
     /// Views that also show the sounds and hand swings (`client_effects`); a golden holds
     /// them only when its scenario asked for them.
     #[must_use]
     pub fn with_effects(mut self, effects: bool) -> Self {
         self.1.effects = effects;
+        self
+    }
+
+    /// Views that also show the particles and block events (`client_particles`); a golden
+    /// holds them only when its scenario asked for them.
+    #[must_use]
+    pub fn with_particles(mut self, particles: bool) -> Self {
+        self.1.particles = particles;
         self
     }
 

@@ -7,18 +7,21 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{ArmorStand, ExperienceOrbActions, Game};
+
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::DRAG;
 use soulshale_data::entity::ids as entity_ids;
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{EntityFlags, EntityId, NewEntity, Rotation};
 
 use super::{MobContext, Tick, atan2_deg};
-use crate::entities::Entities;
-use crate::level::Level;
-use crate::survival::play_sound;
-use crate::survival::player::Env;
+use crate::output::play_sound;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 
 mod spawned;
 use spawned::queue_projectile_spawned;
@@ -35,58 +38,7 @@ pub fn is_arrow_kind(kind: soulshale_data::entity::EntityTypeId) -> bool {
     kind == entity_ids::ARROW || kind == entity_ids::SPECTRAL_ARROW
 }
 
-/// The kind data of an arrow or spectral arrow.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ArrowData {
-    pub owner: Option<EntityId>,
-    /// The owner's UUID (`EntityReference`): the owner is looked up again by it every tick,
-    /// also after a reload or the owner's respawn.
-    pub owner_uuid: Option<u128>,
-    pub base_damage: f64,
-    pub in_ground: bool,
-    pub life: i32,
-    pub shake: i32,
-    pub crit: bool,
-    /// The arrow left its owner's box (`leftOwner`).
-    pub left_owner: bool,
-    pub last_state: Option<BlockState>,
-    pub tick_count: i32,
-    /// `pickup`: 0 disallowed, 1 allowed, 2 creative only.
-    pub pickup: u8,
-    /// The state of its own random ([`LegacyRandom::state`]).
-    pub random_state: i64,
-    /// The knockback of the weapon's enchantments (Punch).
-    pub knockback: f32,
-    /// `remainingFireTicks`: a burning arrow (Flame, wither skeletons, lava, fire) sets what
-    /// it hits on fire for 5 seconds.
-    pub fire: i32,
-    /// `wasTouchingWater`: the water contact `baseTick` found at the end of the last flying
-    /// tick (`isInWater`).
-    pub touching_water: bool,
-    /// The item it is picked up as (`pickupItemStack`): an arrow, a tipped arrow with its
-    /// `potion_contents`, or a spectral arrow.
-    pub item: crate::item::ItemStack,
-    /// `inGroundTime`.
-    pub in_ground_time: i32,
-    /// The glowing ticks of a spectral arrow (`duration`).
-    pub spectral_duration: i32,
-    /// `hasBeenShot`: the `PROJECTILE_SHOOT` game event was posted.
-    pub has_been_shot: bool,
-    /// `PIERCE_LEVEL`: how many more entities it passes through (Piercing).
-    pub pierce_level: u8,
-    /// `piercingIgnoreEntityIds`: the entities it pierced (hits them no more).
-    pub pierced: Vec<EntityId>,
-    /// `piercedAndKilledEntities`: what a piercing arrow killed, with the type and the
-    /// position at the kill (for `KILLED_BY_ARROW`).
-    pub pierced_killed: Vec<(EntityId, &'static str, Vec3)>,
-    /// `soundEvent` is `item.crossbow.hit` (shot from a crossbow) instead of
-    /// `entity.arrow.hit`.
-    pub crossbow_sound: bool,
-    /// The bow or crossbow it was shot from (`firedFromWeapon`).
-    pub weapon: Option<crate::item::ItemStack>,
-    /// `Projectile.lastDeflectedBy`.
-    pub last_deflected: Option<EntityId>,
-}
+pub use crate::state::mob::projectile::{ArrowData, StuckArrows};
 
 impl ArrowData {
     /// An arrow that was just shot.
@@ -113,6 +65,7 @@ impl ArrowData {
             knockback: 0.0,
             fire: 0,
             touching_water: false,
+            fluid_tracked: false,
             item,
             in_ground_time: 0,
             spectral_duration: 200,
@@ -200,18 +153,20 @@ pub fn shoot(
 
 /// `BowItem.releaseUsing` / `ProjectileWeaponItem.shoot` of one arrow: spawns it at `start`
 /// flying along `dir` with `power` and `uncertainty`, fired from `weapon` (Flame sets it on
-/// fire; Power and Punch apply at the hit). Dispensers and other shooters use it too. An
+/// fire; Power and Punch apply at the hit), with the shooter's `movement` added after the
+/// spread (`shootFromRotation`). Dispensers and other shooters use it too. An
 /// `owner` shooting a `weapon` asks Bukkit's `EntityShootBowEvent` first: `None` when a plugin
 /// cancelled the shot.
 #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub fn shoot_arrow(
+    seeds: &crate::seeds::Seeds,
+    game_data: Option<&soulshale_gamedata::GameData>,
     ents: &mut Entities,
     level: Option<&Level>,
     network_ids: &soulshale_world::entity::NetworkIds,
     start: Vec3,
     dir: Vec3,
-    power: f32,
-    uncertainty: f32,
+    (power, uncertainty, movement): (f32, f32, Vec3),
     owner: Option<EntityId>,
     weapon: Option<&crate::item::ItemStack>,
     ammo: &crate::item::ItemStack,
@@ -219,16 +174,17 @@ pub fn shoot_arrow(
     pickup: u8,
 ) -> Option<EntityId> {
     // The arrow's own random (its constructor), then `shoot` draws the spread from it.
-    let mut own = LegacyRandom::new(crate::mob::new_entity_seed());
-    let uuid = crate::mob::new_uuid();
+    let mut own = LegacyRandom::new(crate::seeds::new_entity_seed(seeds));
+    let uuid = crate::seeds::new_uuid(seeds);
     let (velocity, rot) = shoot(&mut own, dir, power, uncertainty);
+    let velocity = velocity + movement;
     let (kind, item) = arrow_of(ammo);
     let mut data = ArrowData::shot(owner, 2.0, pickup, own.state(), item);
     data.crit = crit;
     data.weapon = weapon.cloned();
     if let Some(w) = weapon {
         // Flame (`onProjectileSpawned`); Power and Punch apply at the hit.
-        if super::attack::combat_data()
+        if super::attack::combat_data(game_data)
             .enchants
             .projectile_ignite(w)
             .is_some()
@@ -251,7 +207,7 @@ pub fn shoot_arrow(
     }
     let id = ents.spawn_arrow(new, data);
     ents.launched(level, id, owner);
-    queue_projectile_spawned(ents, id, ammo, weapon);
+    queue_projectile_spawned(game_data, ents, id, ammo, weapon);
     Some(id)
 }
 
@@ -280,8 +236,9 @@ pub fn skeleton_shoot(t: &mut Tick<'_, '_>, target: EntityId, power: f32) {
         };
         let is_arrow = |s: &crate::item::ItemStack| {
             !s.is_empty()
-                && crate::player::play::game_data()
-                    .is_some_and(|d| d.item_in_tag(s.item, "minecraft:arrows"))
+                && t.level
+                    .game_data()
+                    .is_some_and(|d| d.tags.item(s.item, soulshale_data::tags::item::ARROWS))
         };
         let ammo = if is_arrow(off) {
             Some(off.clone())
@@ -292,10 +249,11 @@ pub fn skeleton_shoot(t: &mut Tick<'_, '_>, target: EntityId, power: f32) {
         };
         (weapon, ammo)
     };
+    let level = t.level;
     let m = t.mob();
     // The arrow's own random (its constructor); `setBaseDamageFromMob` and `shoot` draw from
     // it, not from the skeleton's.
-    let mut own = LegacyRandom::new(super::new_entity_seed());
+    let mut own = LegacyRandom::new(crate::seeds::new_entity_seed(&level.seeds));
     // `getArrow` of the skeleton kinds: tipped arrows and the wither skeleton's fire.
     let (effect, fire) = super::fam::undead::skeleton_arrow(m.kind);
     let (kind, item) = match &ammo {
@@ -318,8 +276,11 @@ pub fn skeleton_shoot(t: &mut Tick<'_, '_>, target: EntityId, power: f32) {
     };
     // The `AbstractArrow` constructor with the weapon: its Piercing level.
     let weapon = (!weapon.is_empty()).then_some(weapon);
-    let pierce = match (&weapon, crate::player::play::game_data()) {
-        (Some(w), Some(d)) => d.enchants.piercing_count(w, &item, t.env.random),
+    let pierce = match (&weapon, t.level.game_data()) {
+        (Some(w), Some(d)) => {
+            d.enchants
+                .piercing_count(t.level.game_data(), w, &item, t.env.random)
+        }
         _ => 0,
     };
     let base_damage =
@@ -333,11 +294,12 @@ pub fn skeleton_shoot(t: &mut Tick<'_, '_>, target: EntityId, power: f32) {
     let uncertainty = (14 - difficulty as i32 * 4) as f32;
     let (velocity, rot) = shoot(
         &mut own,
-        Vec3::new(xd, yd + dist * f64::from(0.2_f32), zd),
+        // `getTrajectoryCorrectionFactor`: the arrow's gravity 0.05 times 4 (26.4).
+        Vec3::new(xd, yd + dist * (0.05 * 4.0), zd),
         1.6,
         uncertainty,
     );
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(&t.level.seeds);
     let ammo = item.clone();
     let mut data = ArrowData::shot(Some(id), base_damage, 0, own.state(), item);
     data.crit = false;
@@ -346,7 +308,7 @@ pub fn skeleton_shoot(t: &mut Tick<'_, '_>, target: EntityId, power: f32) {
     data.pierce_level = u8::try_from(pierce.clamp(0, 127)).unwrap_or(0);
     if let Some(w) = &weapon {
         // Flame (`onProjectileSpawned`); Power and Punch apply at the hit.
-        if super::attack::combat_data()
+        if super::attack::combat_data(t.level.game_data())
             .enchants
             .projectile_ignite(w)
             .is_some()
@@ -371,7 +333,7 @@ pub fn skeleton_shoot(t: &mut Tick<'_, '_>, target: EntityId, power: f32) {
     let arrow = t.ents.spawn_arrow(new, data);
     t.ents.launched(Some(t.level), arrow, Some(id));
     let weapon = t.ents.arrow(arrow).and_then(|a| a.weapon.clone());
-    queue_projectile_spawned(t.ents, arrow, &ammo, weapon.as_ref());
+    queue_projectile_spawned(t.level.game_data(), t.ents, arrow, &ammo, weapon.as_ref());
     run_projectile_spawned(t.level, t.ents, t.env, t.cx);
     let m = t.mob();
     let pitch = 1.0 / (m.random.next_float() * 0.4 + 0.8);
@@ -387,8 +349,7 @@ pub fn can_be_hit_by_projectile(ents: &Entities, id: EntityId) -> bool {
         return !p.survival.is_dead_or_dying() && !p.unseen();
     }
     if let Some(m) = ents.mob(id) {
-        return m.is_alive()
-            && !(m.kind == super::Kind::ArmorStand && crate::decoration::stand::is_marker(m));
+        return m.is_alive() && !(m.kind == super::Kind::ArmorStand && Game::is_marker(m));
     }
     if let Some(d) = ents.missile(id) {
         return !d.removed
@@ -404,7 +365,7 @@ pub fn can_be_hit_by_projectile(ents: &Entities, id: EntityId) -> bool {
         return matches!(s, super::boss::special::SpecialData::EndCrystal(c) if !c.removed);
     }
     if let Some(d) = ents.decor(id) {
-        use crate::decoration::DecorData;
+        use crate::state::decoration::DecorData;
         return matches!(
             d.data,
             DecorData::Frame(_) | DecorData::Painting(_) | DecorData::Cushion(_)
@@ -413,8 +374,8 @@ pub fn can_be_hit_by_projectile(ents: &Entities, id: EntityId) -> bool {
     // `BlockAttachedEntity.isPickable`: leash knots too.
     ents.store.get(id).is_some_and(|e| {
         let kind = e.kind();
-        crate::vehicle::BoatKind::of(kind).is_some()
-            || crate::minecart::MinecartKind::of(kind).is_some()
+        crate::state::vehicle::BoatKind::of(kind).is_some()
+            || crate::state::minecart::MinecartKind::of(kind).is_some()
             || kind == entity_ids::TNT
             || kind == entity_ids::FALLING_BLOCK
             || kind == entity_ids::LEASH_KNOT
@@ -471,17 +432,6 @@ pub fn outside_owner_range(ents: &Entities, owner: Option<EntityId>, probe: &Aab
     true
 }
 
-/// `DATA_ARROW_COUNT_ID` and `removeArrowTime`, `DATA_STINGER_COUNT_ID` and
-/// `removeStingerTime`: the arrows and bee stingers stuck in a living entity's body.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StuckArrows {
-    pub count: u16,
-    /// At most `20 * 30` ticks.
-    pub remove_time: i16,
-    pub stingers: u16,
-    pub remove_stinger_time: i16,
-}
-
 impl StuckArrows {
     /// The countdowns of `LivingEntity.tick`: one arrow, then one stinger falls out after
     /// `20 * (30 - count)` ticks. Returns whether a count changed.
@@ -515,8 +465,8 @@ impl StuckArrows {
 /// `setStingerCount(getStingerCount() + 1)` of a living entity (`Bee.doHurtTarget`).
 pub fn add_stinger(ents: &mut Entities, id: EntityId) {
     if ents.mob(id).is_some() {
-        if let Some(part) = ents.part_of_mut(id) {
-            let a = part.stuck_arrows.entry(id).or_default();
+        if let Some(kinds) = ents.kinds_of_mut(id) {
+            let a = kinds.stuck_arrows.entry(id).or_default();
             a.stingers = a.stingers.saturating_add(1);
         }
     } else if let Some(p) = ents.player_mut(id) {
@@ -532,8 +482,8 @@ pub fn add_stinger(ents: &mut Entities, id: EntityId) {
 /// `setArrowCount(getArrowCount() + 1)` of a living entity.
 fn add_stuck_arrow(ents: &mut Entities, id: EntityId) {
     if ents.mob(id).is_some() {
-        if let Some(part) = ents.part_of_mut(id) {
-            let a = part.stuck_arrows.entry(id).or_default();
+        if let Some(kinds) = ents.kinds_of_mut(id) {
+            let a = kinds.stuck_arrows.entry(id).or_default();
             a.count = a.count.saturating_add(1);
         }
     } else if let Some(p) = ents.player_mut(id) {
@@ -577,14 +527,29 @@ pub fn inside_blocks(
     });
 }
 
-/// How a projectile takes a bubble column's drag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BubbleDrag {
-    /// `Projectile.onAbove/InsideBubbleColumn`: the drag adds to the motion, uncapped.
-    Projectile,
-    /// `Entity.handleOnAbove/InsideBubbleColumn` (ender pearls): capped like any entity's.
-    Entity,
+/// `Entity.baseTick` updates fluid contact and applies currents after flight.
+pub(super) fn flight_fluids(
+    level: &Level,
+    aabb: Aabb,
+    pos: Vec3,
+    velocity: &mut Vec3,
+    was_tracked: bool,
+    pushed: bool,
+) -> (bool, bool) {
+    let (contact, currents) =
+        super::living::fluid_currents(level, crate::survival::blocks::fluid_facts(), aabb, pos);
+    if pushed {
+        *velocity = currents.apply(
+            *velocity,
+            (contact.in_water(), contact.in_lava()),
+            was_tracked,
+            Game::lava_current_scale(level),
+        );
+    }
+    (contact.in_water(), contact.tracked())
 }
+
+pub use crate::state::mob::projectile::BubbleDrag;
 
 /// `BubbleColumnBlock.entityInside` (only `isPrecise`) of the bubble columns a throwable
 /// passes: on the way `from` to where it is now (`applyEffectsFromBlocks`), or, with `from` =
@@ -606,8 +571,26 @@ pub fn bubble_columns(
         return;
     };
     let (pos, dims, aabb) = (e.pos(), e.dims(), e.aabb());
-    let mut columns: Vec<(BlockPos, bool)> = Vec::new();
-    let drag_down = |state: BlockState| state.value("drag") == Some("true");
+    let mut v = e.velocity();
+    let bubble =
+        |at: BlockPos, down: bool, v: &mut Vec3, random: &mut LegacyRandom, cx: &mut MobContext| {
+            let above = level.block(BlockPos::new(at.x, at.y + 1, at.z));
+            let nothing_above =
+                above.collision_shape().is_empty() && above.fluid_state().is_empty();
+            v.y = match (drag, nothing_above, down) {
+                (BubbleDrag::Projectile, _, true) => v.y - 0.03,
+                (BubbleDrag::Projectile, true, false) => v.y + 0.1,
+                (BubbleDrag::Projectile, false, false) => v.y + 0.06,
+                (BubbleDrag::Entity, true, true) => (v.y - 0.03).max(-0.9),
+                (BubbleDrag::Entity, true, false) => (v.y + 0.1).min(1.8),
+                (BubbleDrag::Entity, false, true) => (v.y - 0.03).max(-0.3),
+                (BubbleDrag::Entity, false, false) => (v.y + 0.06).min(0.7),
+            };
+            if nothing_above {
+                bubble_column_particles(random, cx, at);
+            }
+        };
+    let drag_down = |state: BlockState| state.get(DRAG) == Some(true);
     match from {
         Some(from) => {
             let way = [crate::survival::inside::Movement::plain(from, pos)];
@@ -620,7 +603,15 @@ pub fn bubble_columns(
             };
             walker.walk(&way, |cell| {
                 if cell.in_block && cell.precise && cell.state.block() == BUBBLE_COLUMN {
-                    columns.push((cell.pos, drag_down(cell.state)));
+                    bubble(cell.pos, drag_down(cell.state), &mut v, random, cx);
+                } else if cell.in_block
+                    && cell.state.block() == soulshale_data::block::ids::HONEY_BLOCK
+                {
+                    crate::block::contact::honey_slide(cell.pos, pos, false, dims.width, &mut v);
+                } else if cell.in_block
+                    && cell.state.block() == soulshale_data::block::ids::POWDER_SNOW
+                {
+                    snowflakes(random, cx, pos, v, cell.pos.y);
                 }
                 true
             });
@@ -633,33 +624,28 @@ pub fn bubble_columns(
                         let at = BlockPos::new(x, y, z);
                         let state = level.block(at);
                         if state.block() == BUBBLE_COLUMN {
-                            columns.push((at, drag_down(state)));
+                            bubble(at, drag_down(state), &mut v, random, cx);
                         }
                     }
                 }
             }
         }
     }
-    for (at, down) in columns {
-        let above = level.block(BlockPos::new(at.x, at.y + 1, at.z));
-        let nothing_above = above.collision_shape().is_empty() && above.fluid_state().is_empty();
-        let Some(mut e) = ents.store.get_mut(id) else {
-            return;
-        };
-        let v = e.as_ref().velocity();
-        let y = match (drag, nothing_above, down) {
-            (BubbleDrag::Projectile, _, true) => v.y - 0.03,
-            (BubbleDrag::Projectile, true, false) => v.y + 0.1,
-            (BubbleDrag::Projectile, false, false) => v.y + 0.06,
-            (BubbleDrag::Entity, true, true) => (v.y - 0.03).max(-0.9),
-            (BubbleDrag::Entity, true, false) => (v.y + 0.1).min(1.8),
-            (BubbleDrag::Entity, false, true) => (v.y - 0.03).max(-0.3),
-            (BubbleDrag::Entity, false, false) => (v.y + 0.06).min(0.7),
-        };
-        e.set_velocity(Vec3::new(v.x, y, v.z));
-        if nothing_above {
-            bubble_column_particles(random, cx, at);
-        }
+    if v != e.velocity()
+        && let Some(mut entity) = ents.store.get_mut(id)
+    {
+        entity.set_velocity(v);
+    }
+}
+
+fn snowflakes(random: &mut LegacyRandom, cx: &mut MobContext, pos: Vec3, v: Vec3, y: i32) {
+    if (v.x != 0.0 || v.z != 0.0) && random.next_boolean() {
+        let vx = (random.next_float() * 2.0 - 1.0) * 0.083_333_336;
+        let vz = (random.next_float() * 2.0 - 1.0) * 0.083_333_336;
+        let pos = Vec3::new(pos.x, f64::from(y + 1), pos.z);
+        let packet = crate::level::particles::snowflake(pos, vx, vz);
+        cx.actions
+            .push(super::WorldAction::Particles(Box::new(packet)));
     }
 }
 
@@ -703,7 +689,8 @@ fn fire_effects(
     a: &mut ArrowData,
     random: &mut LegacyRandom,
     env: &mut Env<'_>,
-    (start_box, from, to): (Aabb, Vec3, Vec3),
+    cx: &mut MobContext,
+    (start_box, from, to, v): (Aabb, Vec3, Vec3, Vec3),
     veto: Option<impl Fn(&crate::survival::inside::Cell) -> bool>,
 ) {
     let facts = crate::survival::blocks::fluid_facts();
@@ -713,8 +700,19 @@ fn fire_effects(
     };
     let way = [crate::survival::inside::Movement::plain(from, to)];
     let view = level.view();
-    let inside =
-        crate::survival::blocks::inside_walk(&view, facts, (dims, false), &way, None, veto, |_| {});
+    let inside = crate::survival::blocks::inside_walk(
+        &view,
+        facts,
+        (dims, false),
+        &way,
+        None,
+        veto,
+        |cell| {
+            if cell.state.block() == soulshale_data::block::ids::POWDER_SNOW {
+                snowflakes(env.random, cx, to, v, cell.pos.y);
+            }
+        },
+    );
     if !inside.burns() && a.fire == 0 {
         return;
     }
@@ -749,7 +747,7 @@ fn fire_effects(
             SoundSource::Neutral,
             0.7,
             pitch,
-            crate::survival::sound_seed(),
+            crate::output::sound_seed(env.seeds),
         );
     }
     if a.fire <= 0 && a.fire <= previous {
@@ -757,12 +755,15 @@ fn fire_effects(
     }
 }
 
-/// `instanceof AbstractArrow || instanceof WindCharge`: arrows, spectral arrows, tridents and
-/// the players' wind charges (not the breeze's).
+/// `instanceof AbstractArrow || instanceof WindCharge || instanceof IceBall`: arrows, spectral
+/// arrows, tridents, the players' wind charges (not the breeze's) and ice balls.
 pub fn is_arrow_or_wind_charge(ents: &Entities, id: EntityId) -> bool {
     ents.store.get(id).is_some_and(|e| {
         let k = e.kind();
-        is_arrow_kind(k) || k == entity_ids::TRIDENT || k == entity_ids::WIND_CHARGE
+        is_arrow_kind(k)
+            || k == entity_ids::TRIDENT
+            || k == entity_ids::WIND_CHARGE
+            || k == entity_ids::ICE_BALL
     })
 }
 
@@ -786,127 +787,14 @@ pub fn lerp_rotation(old: f32, new: f32) -> f32 {
     old + (new - old) * 0.2
 }
 
-/// Where the segment enters `b`, as a fraction of the segment (`AABB.clip`: nothing when it
-/// starts inside).
-pub fn segment_box(from: Vec3, to: Vec3, b: &Aabb) -> Option<f64> {
-    aabb_clip_scale(b, from, to)
-}
-
-/// `AABB.clip(from, to)`: where the way from `from` to `to` enters the box; nothing when it
-/// starts inside.
-pub fn aabb_clip(b: &Aabb, from: Vec3, to: Vec3) -> Option<Vec3> {
-    let (dx, dy, dz) = (to.x - from.x, to.y - from.y, to.z - from.z);
-    aabb_clip_scale(b, from, to).map(|scale| {
-        Vec3::new(
-            from.x + scale * dx,
-            from.y + scale * dy,
-            from.z + scale * dz,
-        )
-    })
-}
-
-/// [`aabb_clip`] as the fraction of the way.
-fn aabb_clip_scale(b: &Aabb, from: Vec3, to: Vec3) -> Option<f64> {
-    let (dx, dy, dz) = (to.x - from.x, to.y - from.y, to.z - from.z);
-    let mut scale = 1.0;
-    let mut hit = false;
-    let mut clip_point = |da: f64,
-                          db: f64,
-                          dc: f64,
-                          point: f64,
-                          (min_b, max_b): (f64, f64),
-                          (min_c, max_c): (f64, f64),
-                          (fa, fb, fc): (f64, f64, f64)| {
-        let s = (point - fa) / da;
-        let pb = fb + s * db;
-        let pc = fc + s * dc;
-        if 0.0 < s
-            && s < scale
-            && min_b - 1.0e-7 < pb
-            && pb < max_b + 1.0e-7
-            && min_c - 1.0e-7 < pc
-            && pc < max_c + 1.0e-7
-        {
-            scale = s;
-            hit = true;
-        }
-    };
-    let yz = (from.x, from.y, from.z);
-    if dx > 1.0e-7 {
-        clip_point(
-            dx,
-            dy,
-            dz,
-            b.min_x,
-            (b.min_y, b.max_y),
-            (b.min_z, b.max_z),
-            yz,
-        );
-    } else if dx < -1.0e-7 {
-        clip_point(
-            dx,
-            dy,
-            dz,
-            b.max_x,
-            (b.min_y, b.max_y),
-            (b.min_z, b.max_z),
-            yz,
-        );
-    }
-    let zx = (from.y, from.z, from.x);
-    if dy > 1.0e-7 {
-        clip_point(
-            dy,
-            dz,
-            dx,
-            b.min_y,
-            (b.min_z, b.max_z),
-            (b.min_x, b.max_x),
-            zx,
-        );
-    } else if dy < -1.0e-7 {
-        clip_point(
-            dy,
-            dz,
-            dx,
-            b.max_y,
-            (b.min_z, b.max_z),
-            (b.min_x, b.max_x),
-            zx,
-        );
-    }
-    let xy = (from.z, from.x, from.y);
-    if dz > 1.0e-7 {
-        clip_point(
-            dz,
-            dx,
-            dy,
-            b.min_z,
-            (b.min_x, b.max_x),
-            (b.min_y, b.max_y),
-            xy,
-        );
-    } else if dz < -1.0e-7 {
-        clip_point(
-            dz,
-            dx,
-            dy,
-            b.max_z,
-            (b.min_x, b.max_x),
-            (b.min_y, b.max_y),
-            xy,
-        );
-    }
-    hit.then_some(scale)
-}
-
+pub use crate::clipping::{aabb_clip, segment_box};
 /// `AbstractArrow.playerTouch` and `tryPickup` of arrows and tridents: a player takes a
 /// projectile in the ground (a returning trident too) once it no longer shakes. Returns whether
 /// it was taken; the caller sends `take` and removes it.
 pub fn try_pickup(
-    ents: &mut crate::entities::Entities,
+    ents: &mut crate::state::Entities,
     projectile: EntityId,
-    player: &mut crate::player::PlayerData,
+    player: &mut crate::state::PlayerData,
     player_id: EntityId,
 ) -> bool {
     if ents.missile(projectile).is_some() {
@@ -933,28 +821,28 @@ pub fn try_pickup(
 /// and `doKnockback`'s `modifyKnockback(weapon, target, source, 0)` (Punch) of an arrow shot
 /// from `weapon`.
 fn weapon_hit_values(
-    ents: &crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     weapon: &crate::item::ItemStack,
     kind: soulshale_data::entity::EntityTypeId,
     owner: EntityId,
     target: EntityId,
     base_damage: f64,
 ) -> (f64, f32) {
-    let combat = super::attack::combat_data();
+    let combat = super::attack::combat_data(env.data);
     let (enchants, tags): (
-        &crate::enchant::Enchantments,
-        &dyn crate::predicate::EntityTags,
-    ) = (&combat.enchants, &*combat);
-    let arrow = crate::predicate::EntityFacts {
+        &soulshale_gamedata::enchant::Enchantments,
+        &dyn soulshale_gamedata::predicate::EntityTags,
+    ) = (&combat.enchants, combat);
+    let arrow = soulshale_gamedata::predicate::EntityFacts {
         kind: Some(kind),
-        ..crate::predicate::EntityFacts::default()
+        ..soulshale_gamedata::predicate::EntityFacts::default()
     };
-    let cx = crate::enchant::EnchantContext {
+    let cx = soulshale_gamedata::enchant::EnchantContext {
         types: env.types,
         tags,
-        this: super::attack::facts(ents, target),
-        attacker: super::attack::facts(ents, owner),
+        this: super::attack::facts(env.data, ents, target),
+        attacker: super::attack::facts(env.data, ents, owner),
         direct_attacker: Some(arrow),
         attacking_player: None,
         source: None,
@@ -964,7 +852,7 @@ fn weapon_hit_values(
         enchantment_active: None,
         block_state: None,
     };
-    let damage = enchants.modify_damage(weapon, &cx, env.random, base_damage as f32);
-    let knockback = enchants.modify_knockback(weapon, &cx, env.random, 0.0);
+    let damage = enchants.modify_damage(env.data, weapon, &cx, env.random, base_damage as f32);
+    let knockback = enchants.modify_knockback(env.data, weapon, &cx, env.random, 0.0);
     (f64::from(damage), knockback)
 }

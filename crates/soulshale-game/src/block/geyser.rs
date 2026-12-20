@@ -3,17 +3,23 @@
 //! it erupts and rests in turns, on a continuous source it erupts all the time, launching the
 //! entities in the water column upwards.
 
+use crate::actions::{Game, MobActions};
+
 use soulshale_base::random::{PositionalRandomFactory, RandomSource, XoroshiroRandom};
 use soulshale_base::{Aabb, BlockPos, Vec3};
+use soulshale_block::{PosExt, StateExt};
+use soulshale_data::block::property::POTENT_SULFUR_STATE;
+use soulshale_data::block::values::PotentSulfurState;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
 
 use super::{BlockBehaviour, sound_id};
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{BlockEntity, Level, SOUND_BLOCKS};
+use crate::game_events::events;
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
-const STATE: &str = "potent_sulfur_state";
 /// `GEYSER_SALT`.
 const GEYSER_SALT: i64 = -904_011_478;
 
@@ -27,9 +33,9 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
 
 /// `onPlace`: an erupting geyser announces its start.
 fn on_place(level: &mut Level, state: BlockState, pos: BlockPos, _old: BlockState, _: bool) {
-    let continuous = match state.value(STATE) {
-        Some("erupting") => false,
-        Some("continuous") => true,
+    let continuous = match state.get(POTENT_SULFUR_STATE) {
+        Some(PotentSulfurState::Erupting) => false,
+        Some(PotentSulfurState::Continuous) => true,
         _ => return,
     };
     level.block_event(pos, ids::POTENT_SULFUR, 0, 0);
@@ -45,17 +51,17 @@ fn on_place(level: &mut Level, state: BlockState, pos: BlockPos, _old: BlockStat
 
 /// The ticker of the block entity by the block's state (`getTicker`).
 pub fn tick(level: &mut Level, pos: BlockPos, state: BlockState) {
-    match state.value(STATE) {
-        Some("wet") => nausea_tick(level, pos),
-        Some("dormant") => {
+    match state.get(POTENT_SULFUR_STATE) {
+        Some(PotentSulfurState::Wet) => nausea_tick(level, pos),
+        Some(PotentSulfurState::Dormant) => {
             countdown_tick(level, pos, state);
             nausea_tick(level, pos);
         }
-        Some("erupting") => {
+        Some(PotentSulfurState::Erupting) => {
             launch_tick(level, pos);
             countdown_tick(level, pos, state);
         }
-        Some("continuous") => launch_tick(level, pos),
+        Some(PotentSulfurState::Continuous) => launch_tick(level, pos),
         _ => {}
     }
 }
@@ -93,6 +99,7 @@ fn gas_source(level: &Level, origin: BlockPos) -> Option<BlockPos> {
 /// `SERVER_NAUSEA_EFFECT_TICKER`: every 10 ticks the living entities in reach of the gas get
 /// nausea for 4 seconds.
 fn nausea_tick(level: &mut Level, pos: BlockPos) {
+    let level_data = level.game_data_arc().cloned();
     if level.game_time() % 10 != 0 {
         return;
     }
@@ -115,15 +122,17 @@ fn nausea_tick(level: &mut Level, pos: BlockPos) {
             continue;
         };
         if can_be_reached(level, source, eye) {
-            let effect = crate::effect::EffectInstance::with_flags(
-                crate::effect::MobEffect::NAUSEA,
+            let effect = soulshale_item::effect::EffectInstance::with_flags(
+                soulshale_item::effect::MobEffect::NAUSEA,
                 80,
                 0,
                 true,
                 true,
                 true,
             );
-            level.entities.add_effect(id, effect, true);
+            level
+                .entities
+                .add_effect(level_data.as_deref(), id, effect, true);
         }
     }
 }
@@ -135,13 +144,13 @@ fn living_eye(level: &Level, id: EntityId) -> Option<Vec3> {
     if let Some(m) = level.entities.mob(id) {
         return m
             .is_alive()
-            .then(|| Vec3::new(pos.x, pos.y + crate::mob::eye_height(m), pos.z));
+            .then(|| Vec3::new(pos.x, pos.y + Game::eye_height(m), pos.z));
     }
     let p = level.entities.player(id)?;
     if p.game_mode == soulshale_config::GameMode::Spectator || p.survival.health <= 0.0 {
         return None;
     }
-    let eye = crate::player::player_eye_height(&level.entities, id);
+    let eye = crate::player_size::player_eye_height(&level.entities, id);
     Some(Vec3::new(pos.x, pos.y + eye, pos.z))
 }
 
@@ -165,7 +174,7 @@ fn can_be_reached(level: &Level, source: BlockPos, eye: Vec3) -> bool {
     let below_source = center(source.below());
     let below = Vec3::new(eye.x, eye.y - 1.0, eye.z);
     water_source(level, BlockPos::containing(below.x, below.y, below.z))
-        && crate::mob::physics::clip(&level.view(), below_source, below).is_none()
+        && crate::physics::clip(&level.view(), below_source, below).is_none()
 }
 
 /// `geyserPositional(level, pos)`.
@@ -184,7 +193,7 @@ fn countdown_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
     let Some(source) = gas_source(level, pos) else {
         return;
     };
-    let dormant = state.value(STATE) == Some("dormant");
+    let dormant = state.get(POTENT_SULFUR_STATE) == Some(PotentSulfurState::Dormant);
     let Some(mut countdown) = (match level.block_entity(pos) {
         Some(BlockEntity::PotentSulfur { countdown }) => Some(*countdown),
         _ => None,
@@ -208,8 +217,12 @@ fn countdown_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
         *c = countdown;
     }
     if countdown == 0 {
-        let next = if dormant { "erupting" } else { "dormant" };
-        level.set_block_and_update(pos, state.set(STATE, next));
+        let next = if dormant {
+            PotentSulfurState::Erupting
+        } else {
+            PotentSulfurState::Dormant
+        };
+        level.set_block_and_update(pos, state.set(POTENT_SULFUR_STATE, next));
         if !dormant {
             let context = GameEventContext::with_state(None, state);
             level.game_event_block(events().block_deactivate, pos, context);
@@ -220,6 +233,7 @@ fn countdown_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
 /// `LAUNCH_ENTITY_TICKER`: the entities in the free column above the block (6 blocks per
 /// water block) are pushed up until they rise fast enough.
 fn launch_tick(level: &mut Level, pos: BlockPos) {
+    let level_data = level.game_data_arc().cloned();
     let Some(source) = gas_source(level, pos) else {
         return;
     };
@@ -248,11 +262,10 @@ fn launch_tick(level: &mut Level, pos: BlockPos) {
         .for_each_in(&area, false, |id| found.push(id));
     let threshold = f64::from(0.3_f32) + f64::from(water_blocks) * 0.1;
     let immune = |kind| {
-        crate::player::play::game_data().is_some_and(|d| {
-            crate::predicate::EntityTags::entity_in_tag(
-                &*d,
+        level_data.as_deref().is_some_and(|d| {
+            d.tags.entity(
                 kind,
-                "minecraft:not_affected_by_geysers",
+                soulshale_data::tags::entity_type::NOT_AFFECTED_BY_GEYSERS,
             )
         })
     };

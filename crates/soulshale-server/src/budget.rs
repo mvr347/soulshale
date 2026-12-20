@@ -10,9 +10,9 @@
 //!   [`Budget::set_blocked`]), and only while the process stays below its CPU quota in the
 //!   current 100 ms period, so the kernel never throttles the tick.
 //! - The compute workers (one per core by default) run at a lower OS priority than the tick
-//!   threads ([`Budget::worker_started`]; with two cores or more in the idle scheduling class):
-//!   the tick wins a core whenever both want it, and generation still gets every core the tick
-//!   leaves.
+//!   threads ([`Budget::worker_started`]; with two cores or more in the idle scheduling class,
+//!   unless the budget is below the CPUs the process may run on): the tick wins a core whenever
+//!   both want it, and generation still gets every core the tick leaves.
 //! - Caches size themselves from [`Budget::cache_bytes`].
 //! - Below a few hundred MiB the memory tiers ([`MemoryPlan`]) size generation and the
 //!   workers smaller and start the view distance low; above them nothing changes.
@@ -20,15 +20,34 @@
 //!   registered by the binary).
 //!
 //! Only *when* work runs changes, never its result: the `vanilla` profile stays exact.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "statistics, timings and test data: counts and durations stay far below 2^52 and the target ranges"
+)]
 
+use soulshale_platform::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+
+use soulshale_platform as platform;
+use soulshale_platform::thread::ThreadClass;
 
 /// Below this many cores, background work runs only in the tick's spare time.
 const SCARCE_CORES: f64 = 2.0;
 /// The accounting period of the CPU quota (the kernel's default `cpu.max` period).
 const PERIOD: Duration = Duration::from_millis(100);
+/// What the allocator holds, in bytes; `None` where it does not tell (`soulshale memory`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AllocatorMemory {
+    /// Pages in use by live blocks, with the gaps between them in partly used pages.
+    pub active: Option<u64>,
+    /// Freed pages kept for reuse; they go back to the system about a second after they were
+    /// freed.
+    pub reserve: Option<u64>,
+}
+
 /// Share of the quota background work may fill in a period before the tick's reserve.
 const QUOTA_SHARE: f64 = 0.9;
 /// Background work waits for a running tick at most this long.
@@ -50,10 +69,12 @@ const MEMORY_TIERS: [(u64, MemoryPlan); 2] = [
         MemoryPlan {
             tier: "tiny",
             dense_chunks: 32,
+            worldgen_cache_shift: 2,
             max_workers: Some(2),
             min_unsaved_unloaded: 2 << 20,
             packet_recompression: false,
             relief_starts_low: true,
+            relief_calm_margin: 5,
             min_view_distance: 2,
             release_empty_worlds: true,
         },
@@ -63,10 +84,12 @@ const MEMORY_TIERS: [(u64, MemoryPlan); 2] = [
         MemoryPlan {
             tier: "small",
             dense_chunks: 96,
+            worldgen_cache_shift: 1,
             max_workers: Some(4),
             min_unsaved_unloaded: 4 << 20,
             packet_recompression: false,
             relief_starts_low: false,
+            relief_calm_margin: 10,
             min_view_distance: 4,
             release_empty_worlds: true,
         },
@@ -83,6 +106,10 @@ pub struct MemoryPlan {
     /// chunk) between the terrain step and full; further chunks generate on paletted blocks,
     /// a little slower, with the same result.
     pub dense_chunks: usize,
+    /// The generators' shared caches (aquifer surface levels and statuses, carver climates;
+    /// about 6 MiB per world once full) keep `1 / 2^shift` of their entries; what they drop
+    /// is computed again, with the same result.
+    pub worldgen_cache_shift: u32,
     /// Most compute workers for `performance.threads.compute = 0`: every worker generating
     /// keeps its own scratch (density, carvers, aquifers: about 10 MiB).
     pub max_workers: Option<usize>,
@@ -97,6 +124,11 @@ pub struct MemoryPlan {
     /// starts at `min-view-distance` and comes back only while players are in the world: their
     /// first chunks would otherwise take more memory within seconds than the limit leaves.
     pub relief_starts_low: bool,
+    /// Percentage points below `memory-percent` the memory has to stay under before memory
+    /// pressure gives a chunk of view distance back: about one view step's memory. At 128 MiB
+    /// a step costs about 5 MiB (4 %), so 10 points would wait for memory two steps below the
+    /// share and never let the view climb to where it fits.
+    pub relief_calm_margin: u8,
     /// The lowest view distance memory pressure takes a world to on weak hardware
     /// (`performance.overload.min-view-distance`).
     pub min_view_distance: u8,
@@ -111,10 +143,12 @@ impl MemoryPlan {
     pub const NORMAL: MemoryPlan = MemoryPlan {
         tier: "normal",
         dense_chunks: soulshale_worldgen::DENSE_CHUNKS,
+        worldgen_cache_shift: 0,
         max_workers: None,
         min_unsaved_unloaded: 8 << 20,
         packet_recompression: true,
         relief_starts_low: false,
+        relief_calm_margin: 10,
         min_view_distance: 4,
         release_empty_worlds: false,
     };
@@ -144,6 +178,8 @@ pub struct Limits {
     pub cpu: f64,
     /// Where `cpu` comes from.
     pub cpu_source: &'static str,
+    /// CPUs the process may run on (CPU affinity and cpuset), at least `cpu` rounded up.
+    pub allowed_cpus: f64,
     /// Memory limit in bytes, if any.
     pub memory: Option<u64>,
     /// Where `memory` comes from.
@@ -153,23 +189,25 @@ pub struct Limits {
 impl Limits {
     /// The configured limits (`performance.budget`), detected where they are 0.
     pub fn detect(cpu: f64, memory_mib: u32) -> Self {
-        let cores = std::thread::available_parallelism().map_or(1, usize::from) as f64;
+        let cores = platform::thread::cores().map_or(1, usize::from) as f64;
+        let allowed = platform::limits::allowed_cpus().map_or(cores, |n| n as f64);
         let (cpu, cpu_source) = if cpu > 0.0 {
             (cpu, "performance.budget.cpu")
         } else {
-            match cgroup::cpu_quota() {
+            match platform::limits::cpu_quota() {
                 // `available_parallelism` already rounds the quota up to whole cores.
                 Some(quota) if quota <= cores => (quota, "cgroup CPU quota"),
                 _ => (cores, AVAILABLE_CORES),
             }
         };
+        let allowed_cpus = allowed.max(cpu.ceil());
         let (memory, memory_source) = if memory_mib > 0 {
             (
                 Some(u64::from(memory_mib) << 20),
                 "performance.budget.memory",
             )
         } else {
-            match system_memory_limit() {
+            match platform::limits::memory_limit() {
                 Some((limit, source)) => (Some(limit), source),
                 None => (None, "none"),
             }
@@ -177,9 +215,17 @@ impl Limits {
         Limits {
             cpu,
             cpu_source,
+            allowed_cpus,
             memory,
             memory_source,
         }
+    }
+
+    /// The CPU budget is below the CPUs the process may run on (a CPU quota or
+    /// `performance.budget.cpu` on a larger machine): the other cores belong to other
+    /// processes, as on shared hosts and in containers.
+    pub fn shares_cpus(&self) -> bool {
+        self.cpu.ceil() < self.allowed_cpus
     }
 
     /// Network I/O threads for `performance.threads.network = 0`: one per two cores, at
@@ -230,8 +276,11 @@ pub struct Budget {
     /// Returns what the calling thread's allocator heap keeps (mimalloc: its free pages), for
     /// allocators that cannot do that for all threads at once.
     thread_release: OnceLock<fn()>,
-    /// Bytes of freed memory the allocator keeps for reuse (registered by the binary).
-    reserve: OnceLock<fn() -> Option<u64>>,
+    /// What the allocator holds (registered by the binary).
+    allocator: OnceLock<fn() -> AllocatorMemory>,
+    /// Gives the calling thread a heap no other thread allocates from (registered by the
+    /// binary; run by idle-class compute workers, [`Budget::worker_started`]).
+    worker_heap: OnceLock<fn()>,
     /// Bumped by [`Budget::release_memory`]: threads that saw an older round run
     /// `thread_release` at their next idle point ([`Budget::release_thread_memory`]).
     release_round: AtomicU64,
@@ -259,25 +308,32 @@ impl std::fmt::Debug for Budget {
 
 impl Budget {
     /// A budget for `limits` whose compute workers run at nice value `worker_nice`, and in
-    /// the idle scheduling class with `worker_idle` unless the cores are scarce.
+    /// the idle scheduling class with `worker_idle` unless the cores are scarce or shared
+    /// ([`Limits::shares_cpus`]): idle-class threads lose their core to every runnable
+    /// thread of the machine, and their group's share of each core shrinks with their weight,
+    /// so on a busy shared host the workers would get far less than the budget.
     pub fn new(limits: Limits, worker_nice: u8, worker_idle: bool) -> Self {
         Budget {
             memory: MemoryPlan::of(limits.memory),
             worker_nice: i32::from(worker_nice),
-            worker_idle: worker_idle && limits.cpu >= SCARCE_CORES,
+            worker_idle: worker_idle && limits.cpu >= SCARCE_CORES && !limits.shares_cpus(),
             scarce: limits.cpu < SCARCE_CORES,
             paced: limits.cpu_source != AVAILABLE_CORES,
             limits,
             in_tick: AtomicBool::new(false),
             tick_start: AtomicU64::new(0),
-            epoch: Instant::now(),
+            epoch: soulshale_platform::time::now(),
             blocked: AtomicUsize::new(0),
             tick_nanos: AtomicU64::new(0),
-            period: Mutex::new((Instant::now(), process_cpu())),
+            period: Mutex::new((
+                soulshale_platform::time::now(),
+                platform::limits::process_cpu(),
+            )),
             wake: OnceLock::new(),
             release: OnceLock::new(),
             thread_release: OnceLock::new(),
-            reserve: OnceLock::new(),
+            allocator: OnceLock::new(),
+            worker_heap: OnceLock::new(),
             release_round: AtomicU64::new(0),
             idle_wakers: Mutex::new(Vec::new()),
             keep_rebuildable: AtomicBool::new(false),
@@ -353,14 +409,22 @@ impl Budget {
         let _ = self.thread_release.set(release);
     }
 
-    /// Registers the allocator's way to tell how much freed memory it keeps for reuse.
-    pub fn set_memory_reserve(&self, reserve: fn() -> Option<u64>) {
-        let _ = self.reserve.set(reserve);
+    /// Registers the allocator's way to give a thread a heap of its own
+    /// ([`crate::ServerBuilder::worker_heap`]).
+    pub fn set_worker_heap(&self, heap: fn()) {
+        let _ = self.worker_heap.set(heap);
     }
 
-    /// Bytes of freed memory the allocator keeps for reuse; `None` if it does not tell.
-    pub fn memory_reserve(&self) -> Option<u64> {
-        self.reserve.get().and_then(|reserve| reserve())
+    /// Registers the allocator's way to tell what it holds.
+    pub fn set_allocator_memory(&self, memory: fn() -> AllocatorMemory) {
+        let _ = self.allocator.set(memory);
+    }
+
+    /// What the allocator holds, as far as it tells.
+    pub fn allocator_memory(&self) -> AllocatorMemory {
+        self.allocator
+            .get()
+            .map_or_else(AllocatorMemory::default, |memory| memory())
     }
 
     /// The per-thread release ([`Budget::set_thread_memory_release`]).
@@ -424,7 +488,7 @@ impl Budget {
     pub fn release_idle_memory(&self) {
         self.release_memory();
         if !self.keeps_rebuildable() {
-            page_out_program();
+            platform::limits::page_out_program();
         }
     }
 
@@ -490,8 +554,8 @@ impl Budget {
             return None;
         }
         // Keep the process below its quota in this period, with the tick's reserve.
-        let now = Instant::now();
-        let cpu = process_cpu();
+        let now = soulshale_platform::time::now();
+        let cpu = platform::limits::process_cpu();
         let mut period = self.period.lock().unwrap_or_else(PoisonError::into_inner);
         let elapsed = now.duration_since(period.0);
         if elapsed >= PERIOD {
@@ -506,7 +570,7 @@ impl Budget {
         if used < allowed {
             None
         } else {
-            Some(PERIOD - elapsed)
+            Some(PERIOD.saturating_sub(elapsed))
         }
     }
 
@@ -516,17 +580,25 @@ impl Budget {
     ///
     /// [`ComputePool`]: crate::compute::ComputePool
     pub(crate) fn lowers_workers(&self) -> bool {
-        cfg!(target_os = "linux") && (self.worker_nice > 0 || self.worker_idle)
+        platform::thread::CLASSES && (self.worker_nice > 0 || self.worker_idle)
     }
 
     /// Called by every compute worker when it starts: lower OS priority, so the tick threads
-    /// win the core whenever both want it.
+    /// win the core whenever both want it. In the idle class it also takes a heap of its own
+    /// ([`Budget::set_worker_heap`]): an idle-class worker preempted while it holds a lock of
+    /// the allocator may not get a core again for hundreds of milliseconds, and a tick thread
+    /// that allocated from the same heap waited that long.
     pub(crate) fn worker_started(&self) {
+        if self.worker_idle
+            && let Some(heap) = self.worker_heap.get()
+        {
+            heap();
+        }
         if self.worker_nice > 0 {
             lower_thread_priority(self.worker_nice);
         }
         if self.worker_idle
-            && let Err(e) = soulshale_base::thread::set_idle_class()
+            && let Err(e) = platform::thread::set_class(ThreadClass::Idle)
         {
             log::debug!("Compute worker scheduling class unchanged: {e}");
         }
@@ -556,188 +628,31 @@ impl Budget {
     }
 }
 
-/// Asks the kernel to drop the read-only file pages of the program and its libraries from
-/// memory (`MADV_PAGEOUT`). Their contents do not change: they are read from the files again
-/// on the next access. The kernel does it for files the process owns or may write; for others
-/// nothing happens.
-fn page_out_program() {
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
-            return;
-        };
-        for line in maps.lines() {
-            // `start-end perms offset dev inode path`
-            let mut fields = line.split_ascii_whitespace();
-            let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
-                continue;
-            };
-            let inode = fields.nth(2);
-            if !matches!(perms, "r-xp" | "r--p") || matches!(inode, None | Some("0")) {
-                continue;
-            }
-            let Some((Ok(start), Ok(end))) = range
-                .split_once('-')
-                .map(|(s, e)| (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16)))
-            else {
-                continue;
-            };
-            // SAFETY: the range is a mapping of this process; `MADV_PAGEOUT` only reclaims
-            // its pages and keeps what they contain. A failure changes nothing.
-            unsafe {
-                libc::madvise(
-                    start as *mut libc::c_void,
-                    end.saturating_sub(start),
-                    libc::MADV_PAGEOUT,
-                );
-            }
-        }
-    }
-}
-
-/// The memory limit the system sets the process, and where it comes from.
-#[cfg(not(windows))]
-fn system_memory_limit() -> Option<(u64, &'static str)> {
-    cgroup::memory_limit().map(|limit| (limit, "cgroup memory limit"))
-}
-
-/// The memory limit of the job object the process runs in (the smaller of its process and
-/// job limit), if any.
-#[cfg(windows)]
-fn system_memory_limit() -> Option<(u64, &'static str)> {
-    use windows_sys::Win32::System::JobObjects::{
-        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        QueryInformationJobObject,
-    };
-
-    let size = u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).ok()?;
-    // SAFETY: a plain C struct for which all zero bytes are valid.
-    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a null handle asks for the job of the calling process; `info` is writable and
-    // `size` bytes long. Outside a job the call fails and nothing is written.
-    let ok = unsafe {
-        QueryInformationJobObject(
-            std::ptr::null_mut(),
-            JobObjectExtendedLimitInformation,
-            (&raw mut info).cast(),
-            size,
-            std::ptr::null_mut(),
-        )
-    } != 0;
-    if !ok {
-        return None;
-    }
-    let flags = info.BasicLimitInformation.LimitFlags;
-    let process = (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0).then_some(info.ProcessMemoryLimit);
-    let job = (flags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0).then_some(info.JobMemoryLimit);
-    process
-        .into_iter()
-        .chain(job)
-        .map(|limit| limit as u64)
-        .filter(|&limit| limit > 0)
-        .min()
-        .map(|limit| (limit, "job object memory limit"))
-}
-
-/// CPU time of the whole process.
-fn process_cpu() -> Duration {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is a valid, writable timespec.
-        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } == 0 {
-            return Duration::new(
-                u64::try_from(ts.tv_sec).unwrap_or(0),
-                u32::try_from(ts.tv_nsec).unwrap_or(0),
-            );
-        }
-    }
-    Duration::ZERO
+/// The memory the server holds itself in bytes as its memory limit counts it: with a cgroup
+/// memory limit what the cgroup holds besides droppable file pages, on WebAssembly the live
+/// heap (the budget there is the linear memory's maximum less the code, data and thread
+/// stacks), else the process's own resident memory without file pages. Linux reports the
+/// process's counters per CPU and approximately (on hosts with many CPUs tens of MiB too
+/// high), the cgroup's exactly.
+pub(crate) fn held_memory() -> Option<u64> {
+    platform::limits::limited_memory()
+        .or_else(soulshale_platform::embed::allocated_memory)
+        .or_else(|| {
+            let process = soulshale_platform::limits::process();
+            process.owned.or(process.rss)
+        })
 }
 
 /// Lowers the calling thread's scheduling priority (raising the nice value needs no rights).
 fn lower_thread_priority(nice: i32) {
-    if let Err(e) = soulshale_base::thread::set_nice(nice) {
+    if let Err(e) = platform::thread::set_class(ThreadClass::Nice(nice)) {
         // Not allowed here (a sandbox or seccomp filter): the worker keeps the default priority.
         log::debug!("Compute worker priority unchanged: {e}");
     }
 }
 
-/// Reading the limits of the process's cgroup (v2, and v1 as found in older containers).
 mod huge_pages;
 pub use huge_pages::{HUGE_PAGES_MIN_MEMORY, huge_pages_off_at_start};
-
-mod cgroup {
-    use std::path::{Path, PathBuf};
-
-    const ROOT: &str = "/sys/fs/cgroup";
-
-    /// The process's cgroup v2 directory and its ancestors up to the mount root.
-    fn v2_dirs() -> Vec<PathBuf> {
-        let Ok(text) = std::fs::read_to_string("/proc/self/cgroup") else {
-            return Vec::new();
-        };
-        let Some(path) = text.lines().find_map(|l| l.strip_prefix("0::")) else {
-            return Vec::new();
-        };
-        let mut dir = Path::new(ROOT).join(path.trim_start_matches('/'));
-        let mut dirs = Vec::new();
-        loop {
-            dirs.push(dir.clone());
-            if dir == Path::new(ROOT) || !dir.pop() || !dir.starts_with(ROOT) {
-                break;
-            }
-        }
-        dirs
-    }
-
-    fn read(path: &Path) -> Option<String> {
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|s| s.trim().to_owned())
-    }
-
-    /// The smallest CPU quota in cores along the cgroup path.
-    pub(super) fn cpu_quota() -> Option<f64> {
-        let v2 = v2_dirs()
-            .iter()
-            .filter_map(|dir| {
-                let text = read(&dir.join("cpu.max"))?;
-                let mut parts = text.split_whitespace();
-                let quota: f64 = parts.next()?.parse().ok()?;
-                let period: f64 = parts.next()?.parse().ok()?;
-                (period > 0.0).then(|| quota / period)
-            })
-            .reduce(f64::min);
-        v2.or_else(|| {
-            let dir = Path::new(ROOT).join("cpu");
-            let quota: f64 = read(&dir.join("cpu.cfs_quota_us"))?.parse().ok()?;
-            let period: f64 = read(&dir.join("cpu.cfs_period_us"))?.parse().ok()?;
-            (quota > 0.0 && period > 0.0).then(|| quota / period)
-        })
-    }
-
-    /// The smallest memory limit in bytes along the cgroup path (`memory.max`, or
-    /// `memory.high` when lower).
-    pub(super) fn memory_limit() -> Option<u64> {
-        let v2 = v2_dirs()
-            .iter()
-            .flat_map(|dir| ["memory.max", "memory.high"].map(|f| dir.join(f)))
-            .filter_map(|file| read(&file)?.parse::<u64>().ok())
-            .min();
-        v2.or_else(|| {
-            let limit: u64 = read(Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"))?
-                .parse()
-                .ok()?;
-            // v1 reports "no limit" as a huge number.
-            (limit < 1 << 60).then_some(limit)
-        })
-    }
-}
 
 /// Frees what the calling thread keeps for compression (packet, cold chunk and storage
 /// contexts, a few hundred KiB to a few MiB each); the next use makes them again, which costs
@@ -759,8 +674,14 @@ pub(crate) fn hook_storage_threads(
     let Some(release) = budget.thread_release() else {
         return;
     };
-    let hook = Arc::clone(budget);
-    io.set_idle_hook(Box::new(move || hook.release_thread_memory()));
+    // Weak: the budget keeps the pool's idle waker (a pool handle), so a strong reference
+    // from the pool's hook would keep the pool, its threads and the budget alive for good.
+    let hook = Arc::downgrade(budget);
+    io.set_idle_hook(Box::new(move || {
+        if let Some(budget) = hook.upgrade() {
+            budget.release_thread_memory();
+        }
+    }));
     let wake = io.clone();
     budget.add_idle_waker(Box::new(move || wake.wake_idle()));
     let writer = writer.clone();
@@ -780,6 +701,7 @@ mod tests {
         Limits {
             cpu,
             cpu_source: "test",
+            allowed_cpus: cpu.ceil(),
             memory,
             memory_source: "test",
         }
@@ -838,5 +760,29 @@ mod tests {
             Budget::new(limits(1.0, Some(128 << 20)), 0, false).default_workers(),
             1
         );
+    }
+
+    /// Idle-class workers on a shared machine got about 20 % fewer cores than their budget
+    /// under host load: with a budget below the CPUs the process may run on, they keep the
+    /// normal class (and `compute-nice`).
+    #[test]
+    fn workers_keep_the_normal_class_on_shared_cpus() {
+        let alone = limits(2.0, None);
+        let shared = Limits {
+            allowed_cpus: 8.0,
+            ..alone
+        };
+        assert!(!alone.shares_cpus());
+        assert!(shared.shares_cpus());
+        assert!(Budget::new(alone, 10, true).worker_idle);
+        assert!(!Budget::new(shared, 10, true).worker_idle);
+        assert_eq!(Budget::new(shared, 10, true).worker_nice, 10);
+        assert!(!Budget::new(limits(1.0, None), 10, true).worker_idle);
+        let fractional = Limits {
+            cpu: 2.5,
+            allowed_cpus: 3.0,
+            ..alone
+        };
+        assert!(!fractional.shares_cpus());
     }
 }

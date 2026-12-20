@@ -11,10 +11,12 @@
 //!   it is distribution-equal like Vanilla's.
 
 mod events;
-pub mod siege;
+pub(crate) mod siege;
 mod snapshot;
+mod tick;
 
-use soulshale_abi::events::raid_stop_reason;
+use crate::hooks::codes::raid_stop_reason;
+use soulshale_base::jcast;
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, SectionPos, Vec3};
 use soulshale_chunk::HeightmapKind;
@@ -27,20 +29,19 @@ use soulshale_protocol::text::Component;
 use soulshale_world::entity::EntityId;
 
 use crate::boss_bar::BossBar;
-use crate::effect::{EffectInstance, MobEffect};
-use crate::entities::Entities;
 use crate::item::EquipmentSlot;
-use crate::level::Level;
 use crate::mob::fam::SpawnReason;
 use crate::mob::fam::illager::{self, raider};
 use crate::mob::spawn::{self, SpawnTable};
-use crate::mob::{Environment, Kind, MobData};
+use crate::mob::{Environment, Kind, MobData, constructor_y_rot};
+use crate::output::Effect;
 use crate::raid::snapshot::RaidSnapshot;
-use crate::survival::Effect;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Entities;
+use crate::state::Level;
+use soulshale_item::effect::MobEffect;
 
-/// `Raid.VALID_RAID_RADIUS_SQR`.
-pub const VALID_RAID_RADIUS_SQR: i32 = 9216;
+pub use crate::state::raid::VALID_RAID_RADIUS_SQR;
 /// `Raid.RAID_REMOVAL_THRESHOLD_SQR`.
 pub const RAID_REMOVAL_THRESHOLD_SQR: f64 = 12544.0;
 /// `Raid.MAX_NO_ACTION_TIME`.
@@ -52,15 +53,7 @@ const MAX_CELEBRATION_TICKS: i32 = 600;
 /// `Raid.HERO_OF_THE_VILLAGE_DURATION`.
 const HERO_DURATION: i32 = 48000;
 
-/// `Raid.RaidStatus`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RaidStatus {
-    #[default]
-    Ongoing,
-    Victory,
-    Loss,
-    Stopped,
-}
+pub use crate::state::raid::{Member, OmenView, PlayerOmen, Raid, RaidStatus, Raids};
 
 impl RaidStatus {
     fn name(self) -> &'static str {
@@ -91,50 +84,13 @@ const RAIDER_TYPES: [(Kind, [i32; 8]); 5] = [
     (Kind::Ravager, [0, 0, 0, 1, 0, 1, 0, 2]),
 ];
 
-/// A raider of a raid: the live entity and its UUID (`addWaveMob` replaces a copy with the same
-/// UUID).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Member {
-    pub id: EntityId,
-    pub uuid: u128,
-}
-
-/// `Raid`.
-#[derive(Clone, Debug)]
-pub struct Raid {
-    pub center: BlockPos,
-    pub started: bool,
-    pub active: bool,
-    pub ticks_active: i64,
-    pub raid_omen_level: i32,
-    /// `groupsSpawned`.
-    pub groups_spawned: i32,
-    /// `raidCooldownTicks`.
-    pub raid_cooldown_ticks: i32,
-    pub post_raid_ticks: i32,
-    pub total_health: f32,
-    /// `numGroups`.
-    pub num_groups: i32,
-    pub status: RaidStatus,
-    pub celebration_ticks: i32,
-    /// `heroesOfTheVillage`.
-    pub heroes: Vec<u128>,
-    /// `waveSpawnPos`.
-    pub wave_spawn_pos: Option<BlockPos>,
-    /// `groupRaiderMap`: wave → raiders.
-    pub groups: Vec<(i32, Vec<Member>)>,
-    /// `groupToLeaderMap`: wave → leader.
-    pub leaders: Vec<(i32, EntityId)>,
-    /// Raiders alive (`getTotalRaidersAlive`), kept in step with [`Raid::groups`].
-    pub raiders_alive: i32,
-    /// `raidEvent`.
-    pub bar: BossBar,
-    random: LegacyRandom,
-}
-
 impl Default for Raid {
     fn default() -> Self {
-        Raid::new(BlockPos::ZERO, Difficulty::Normal)
+        Raid::new(
+            &crate::seeds::Seeds::default(),
+            BlockPos::ZERO,
+            Difficulty::Normal,
+        )
     }
 }
 
@@ -144,9 +100,9 @@ fn raid_name() -> Component {
 
 impl Raid {
     /// `new Raid(center, difficulty)`.
-    pub fn new(center: BlockPos, difficulty: Difficulty) -> Raid {
-        let mut random = LegacyRandom::new(crate::mob::new_entity_seed());
-        let id = crate::mob::random_uuid(&mut random);
+    pub fn new(seeds: &crate::seeds::Seeds, center: BlockPos, difficulty: Difficulty) -> Raid {
+        let mut random = LegacyRandom::new(crate::seeds::new_entity_seed(seeds));
+        let id = crate::seeds::random_uuid(&mut random);
         let mut bar = BossBar::new(
             id,
             raid_name(),
@@ -332,12 +288,11 @@ impl Raid {
         update_health: bool,
         out: &mut Vec<Effect>,
     ) {
-        let i = match self.groups.iter().position(|g| g.0 == wave) {
-            Some(i) => i,
-            None => {
-                self.groups.push((wave, Vec::new()));
-                self.groups.len() - 1
-            }
+        let i = if let Some(i) = self.groups.iter().position(|g| g.0 == wave) {
+            i
+        } else {
+            self.groups.push((wave, Vec::new()));
+            self.groups.len() - 1
         };
         let group = &mut self.groups[i].1;
         group.retain(|m| m.uuid != member.uuid && m.id != member.id);
@@ -497,7 +452,7 @@ impl Raid {
             let z3 = p.z + 13.0 / dist * (raid.z - p.z);
             if dist <= 64.0 || self.bar.players().contains(&id) {
                 let packet = SharedPacket::of(&Sound::at(
-                    crate::survival::sound_event("minecraft:event.raid.horn"),
+                    crate::output::sound_event("minecraft:event.raid.horn"),
                     SoundSource::Neutral,
                     x3,
                     p.y,
@@ -570,19 +525,6 @@ impl std::fmt::Debug for RaidTick<'_> {
             .field("difficulty", &self.difficulty)
             .finish_non_exhaustive()
     }
-}
-
-/// `Raids`: the raids of a dimension by id.
-#[derive(Clone, Debug)]
-pub struct Raids {
-    /// `(id, raid)` in `raidMap` order.
-    pub raids: Vec<(i32, Raid)>,
-    /// `nextId`.
-    pub next_id: i32,
-    /// `tick`.
-    pub tick: i32,
-    /// Changed since the last save (`setDirty`).
-    pub dirty: bool,
 }
 
 impl Default for Raids {
@@ -691,6 +633,7 @@ impl Raids {
     #[allow(clippy::too_many_arguments, reason = "Vanilla's method parameters")]
     pub fn create_or_extend_raid(
         &mut self,
+        seeds: &crate::seeds::Seeds,
         ents: &Entities,
         player: EntityId,
         pos: BlockPos,
@@ -720,14 +663,13 @@ impl Raids {
             let t = total * (1.0 / posses.len() as f64);
             BlockPos::containing(t.x, t.y, t.z)
         };
-        let (id, new) = match self.raid_id_at(center) {
-            Some(id) => (id, false),
-            None => {
-                let raid = Raid::new(center, difficulty);
-                let id = self.unique_id();
-                self.raids.push((id, raid));
-                (id, true)
-            }
+        let (id, new) = if let Some(id) = self.raid_id_at(center) {
+            (id, false)
+        } else {
+            let raid = Raid::new(seeds, center, difficulty);
+            let id = self.unique_id();
+            self.raids.push((id, raid));
+            (id, true)
         };
         let raid = self.get_mut(id)?;
         let mut triggered = false;
@@ -748,28 +690,30 @@ impl Raids {
         Some((id, triggered))
     }
 
-    /// `Raids.CODEC` written.
+    /// `Raids.CODEC` written; `raids` is an optional field with an empty default, left out
+    /// without raids.
     pub fn save(&self) -> Compound {
-        let list: Vec<Tag> = self
-            .raids
-            .iter()
-            .map(|(id, r)| Tag::Compound(save_raid(*id, r)))
-            .collect();
-        Compound::new()
-            .with("raids", List(list))
-            .with("next_id", self.next_id)
-            .with("tick", self.tick)
+        let mut out = Compound::new();
+        if !self.raids.is_empty() {
+            let list: Vec<Tag> = self
+                .raids
+                .iter()
+                .map(|(id, r)| Tag::Compound(save_raid(*id, r)))
+                .collect();
+            out.insert("raids", List(list));
+        }
+        out.with("next_id", self.next_id).with("tick", self.tick)
     }
 
     /// `Raids.load(tag)`.
-    pub fn load(tag: &Compound) -> Raids {
+    pub fn load(seeds: &crate::seeds::Seeds, tag: &Compound) -> Raids {
         let mut out = Raids {
             dirty: false,
             ..Raids::default()
         };
         if let Some(Tag::List(list)) = tag.get("raids") {
             for c in list.0.iter().filter_map(Tag::as_compound) {
-                if let Some((id, raid)) = load_raid(c) {
+                if let Some((id, raid)) = load_raid(seeds, c) {
                     out.raids.push((id, raid));
                 }
             }
@@ -785,29 +729,6 @@ fn int(tag: &Compound, key: &str) -> Option<i32> {
         Some(Tag::Int(v)) => Some(*v),
         Some(Tag::Short(v)) => Some(i32::from(*v)),
         Some(Tag::Byte(v)) => Some(i32::from(*v)),
-        _ => None,
-    }
-}
-
-fn uuid_ints(uuid: u128) -> Tag {
-    #[allow(clippy::cast_possible_truncation, reason = "Java's primitive cast")]
-    Tag::IntArray(vec![
-        (uuid >> 96) as i32,
-        (uuid >> 64) as i32,
-        (uuid >> 32) as i32,
-        uuid as i32,
-    ])
-}
-
-fn uuid_of(tag: &Tag) -> Option<u128> {
-    match tag {
-        #[allow(clippy::cast_sign_loss, reason = "Java's primitive cast")]
-        Tag::IntArray(v) if v.len() == 4 => Some(
-            (u128::from(v[0] as u32) << 96)
-                | (u128::from(v[1] as u32) << 64)
-                | (u128::from(v[2] as u32) << 32)
-                | u128::from(v[3] as u32),
-        ),
         _ => None,
     }
 }
@@ -831,20 +752,19 @@ fn save_raid(id: i32, r: &Raid) -> Compound {
         )
         .with(
             "heroes_of_the_village",
-            List(r.heroes.iter().map(|&u| uuid_ints(u)).collect()),
+            List(r.heroes.iter().map(|&u| Tag::uuid(u)).collect()),
         )
 }
 
-fn load_raid(c: &Compound) -> Option<(i32, Raid)> {
+fn load_raid(seeds: &crate::seeds::Seeds, c: &Compound) -> Option<(i32, Raid)> {
     let id = int(c, "id")?;
-    let boolean = |k: &str| matches!(c.get(k), Some(Tag::Byte(b)) if *b != 0);
     let center = match c.get("center") {
         Some(Tag::IntArray(v)) if v.len() == 3 => BlockPos::new(v[0], v[1], v[2]),
         _ => return None,
     };
-    let mut raid = Raid::new(center, Difficulty::Normal);
-    raid.started = boolean("started");
-    raid.active = boolean("active");
+    let mut raid = Raid::new(seeds, center, Difficulty::Normal);
+    raid.started = c.get_bool_or("started", false);
+    raid.active = c.get_bool_or("active", false);
     raid.ticks_active = match c.get("ticks_active") {
         Some(Tag::Long(v)) => *v,
         Some(Tag::Int(v)) => i64::from(*v),
@@ -856,13 +776,13 @@ fn load_raid(c: &Compound) -> Option<(i32, Raid)> {
     raid.post_raid_ticks = int(c, "post_raid_ticks").unwrap_or(0);
     raid.total_health = match c.get("total_health") {
         Some(Tag::Float(v)) => *v,
-        Some(Tag::Double(v)) => *v as f32,
+        Some(Tag::Double(v)) => jcast::d2f(*v),
         _ => 0.0,
     };
     raid.num_groups = int(c, "group_count").unwrap_or(0);
     raid.status = RaidStatus::by_name(c.get("status").and_then(Tag::as_str).unwrap_or(""));
     if let Some(Tag::List(list)) = c.get("heroes_of_the_village") {
-        raid.heroes = list.0.iter().filter_map(uuid_of).collect();
+        raid.heroes = list.0.iter().filter_map(Tag::as_uuid).collect();
     }
     Some((id, raid))
 }
@@ -912,33 +832,9 @@ impl Raid {
                 return;
             }
             let alive = self.raiders_alive;
-            if alive == 0 && self.has_more_waves() {
-                if self.raid_cooldown_ticks <= 0 {
-                    if self.raid_cooldown_ticks == 0 && self.groups_spawned > 0 {
-                        self.raid_cooldown_ticks = 300;
-                        self.bar.set_name(raid_name(), cx.out);
-                        return;
-                    }
-                } else {
-                    let cached = self.wave_spawn_pos.is_some();
-                    let mut find = !cached && self.raid_cooldown_ticks % 5 == 0;
-                    if let Some(p) = self.wave_spawn_pos
-                        && !level.chunks.in_entity_ticking_range(p.chunk())
-                    {
-                        find = true;
-                    }
-                    if find {
-                        self.wave_spawn_pos = self.find_random_spawn_pos(level, 8);
-                    }
-                    if self.raid_cooldown_ticks == 300 || self.raid_cooldown_ticks % 20 == 0 {
-                        self.update_players(level, valid, cx.out);
-                    }
-                    self.raid_cooldown_ticks -= 1;
-                    #[allow(clippy::cast_precision_loss, reason = "Java's primitive cast")]
-                    let progress =
-                        ((300 - self.raid_cooldown_ticks) as f32 / 300.0).clamp(0.0, 1.0);
-                    self.bar.set_progress(progress, cx.out);
-                }
+            if alive == 0 && self.has_more_waves() && self.tick_wave_cooldown(level, valid, cx.out)
+            {
+                return;
             }
             if self.ticks_active % 20 == 0 {
                 self.update_players(level, valid, cx.out);
@@ -955,90 +851,17 @@ impl Raid {
                 };
                 self.bar.set_name(name, cx.out);
             }
-            let mut sound_played = false;
-            let mut attempt = 0;
-            while self.should_spawn_group() {
-                let pos = match self.wave_spawn_pos {
-                    Some(p) => Some(p),
-                    None => self.find_random_spawn_pos(level, 20),
-                };
-                if let Some(pos) = pos {
-                    self.started = true;
-                    self.spawn_group(level, raid_id, pos, cx);
-                    if !sound_played {
-                        self.play_horn(level, pos, cx.out);
-                        sound_played = true;
-                    }
-                } else {
-                    attempt += 1;
-                }
-                if attempt > 5 {
-                    let reason = raid_stop_reason::UNSPAWNABLE;
-                    self.stop_because(&level.entities, raid_id, reason, cx.out);
-                    break;
-                }
-            }
+            self.tick_spawn_groups(level, raid_id, cx);
             if self.is_started() && !self.has_more_waves() && alive == 0 {
                 if self.post_raid_ticks < 40 {
                     self.post_raid_ticks += 1;
                 } else {
-                    self.status = RaidStatus::Victory;
-                    self.finish_event(&level.entities, raid_id);
-                    for &hero in &self.heroes {
-                        let Some(&pid) = level.entities.players_by_uuid.get(&hero) else {
-                            continue;
-                        };
-                        let spectator = level
-                            .entities
-                            .player(pid)
-                            .is_some_and(|p| p.game_mode == soulshale_config::GameMode::Spectator);
-                        if spectator {
-                            continue;
-                        }
-                        crate::effect::living::add_detached(
-                            &mut level.entities,
-                            pid,
-                            EffectInstance::with_flags(
-                                MobEffect::HERO_OF_THE_VILLAGE,
-                                HERO_DURATION,
-                                self.raid_omen_level - 1,
-                                false,
-                                false,
-                                true,
-                            ),
-                        );
-                        if let Some(p) = level.entities.player_mut(pid) {
-                            p.stats.award(crate::stats::custom::RAID_WIN, 1);
-                            p.advancements.trigger_player(
-                                crate::advancements::trigger::TriggerKind::HERO_OF_THE_VILLAGE,
-                            );
-                        }
-                    }
+                    self.tick_victory(level, raid_id);
                 }
             }
             *dirty = true;
         } else if self.is_over() {
-            self.celebration_ticks += 1;
-            if self.celebration_ticks >= MAX_CELEBRATION_TICKS {
-                self.stop_because(&level.entities, raid_id, raid_stop_reason::FINISHED, cx.out);
-                return;
-            }
-            if self.celebration_ticks % 20 == 0 {
-                self.update_players(level, valid, cx.out);
-                self.bar.set_visible(true, cx.out);
-                if self.is_victory() {
-                    self.bar.set_progress(0.0, cx.out);
-                    self.bar.set_name(
-                        Component::translatable("event.minecraft.raid.victory.full", Vec::new()),
-                        cx.out,
-                    );
-                } else {
-                    self.bar.set_name(
-                        Component::translatable("event.minecraft.raid.defeat.full", Vec::new()),
-                        cx.out,
-                    );
-                }
-            }
+            self.tick_celebration(level, raid_id, valid, cx.out);
         }
     }
 
@@ -1109,16 +932,18 @@ impl Raid {
                 + self.potential_bonus_spawns(kind, wave, cx.difficulty, bonus);
             let mut ravagers = 0;
             for _ in 0..n {
-                let mut mob = MobData::new(kind, crate::mob::new_entity_seed());
+                let seed = crate::seeds::new_entity_seed(&level.seeds);
+                let mut mob = MobData::new(kind, seed);
                 if !leader_set && can_be_leader(kind) {
                     // `setPatrolLeader(true)` also sets `patrolling`.
                     illager::st_mut(&mut mob).patrol_leader = true;
                     illager::st_mut(&mut mob).patrolling = true;
-                    set_leader_banner(&mut mob);
+                    set_leader_banner(level.game_data(), &mut mob);
                     leader_set = true;
                 }
                 let leader = illager::st(&mob).patrol_leader;
-                let id = self.join_new(level, raid_id, wave, mob, pos, cx);
+                let c = constructor_y_rot(seed);
+                let id = self.join_new(level, raid_id, wave, (mob, (c, (c, 0.0))), pos, cx);
                 if leader && let Some(id) = id {
                     self.put_leader(wave, id);
                 }
@@ -1136,9 +961,11 @@ impl Raid {
                     };
                     ravagers += 1;
                     if let (Some(rk), Some(vehicle)) = (rider, id) {
-                        let mob = MobData::new(rk, crate::mob::new_entity_seed());
+                        let seed = crate::seeds::new_entity_seed(&level.seeds);
+                        let look = (0.0, (constructor_y_rot(seed), 0.0));
+                        let mob = (MobData::new(rk, seed), look);
+                        // `snapTo(pos, 0, 0)` afterwards: yaw 0, the head keeps its yaw.
                         if let Some(rider) = self.join_new(level, raid_id, wave, mob, pos, cx) {
-                            // `snapTo(pos, 0, 0)`: `Vec3.atBottomCenterOf(pos)`.
                             let at = Vec3::new(
                                 f64::from(pos.x) + 0.5,
                                 f64::from(pos.y),
@@ -1159,14 +986,14 @@ impl Raid {
         self.wave_event(&level.entities, raid_id, wave);
     }
 
-    /// `joinRaid(level, wave, raider, pos, exists = false)` for a new raider: placed above
-    /// `pos`, finalized with `EVENT`, buffed and added to the world.
+    /// `joinRaid(level, wave, raider, pos, exists = false)` for a new raider with its yaw, head
+    /// and body yaw (`setPos` keeps the constructor's): placed above `pos`, finalized, added.
     fn join_new(
         &mut self,
         level: &mut Level,
         raid_id: i32,
         wave: i32,
-        mut mob: MobData,
+        (mut mob, look): (MobData, (f32, (f32, f32))),
         pos: BlockPos,
         cx: &mut RaidTick<'_>,
     ) -> Option<EntityId> {
@@ -1198,8 +1025,8 @@ impl Raid {
         // `applyRaidBuffs` enchants with the local difficulty at the raider (above `pos`).
         let above = BlockPos::new(pos.x, pos.y + 1, pos.z);
         let special = crate::level::difficulty::at(level, above).special_multiplier();
-        apply_raid_buffs(&mut mob, self, wave, special);
-        let id = spawn::add_mob_with(level, mob, at, 0.0, extra, SpawnReason::Event);
+        apply_raid_buffs(level.game_data(), &mut mob, self, wave, special);
+        let id = spawn::add_mob_looking(level, mob, at, look, extra, SpawnReason::Event);
         if !level.entities.store.contains(id) {
             return None;
         }
@@ -1218,15 +1045,21 @@ pub fn can_be_leader(kind: Kind) -> bool {
 }
 
 /// `Raid.setLeader`'s banner: the ominous banner on the head, always dropped.
-fn set_leader_banner(m: &mut MobData) {
+fn set_leader_banner(data: Option<&soulshale_gamedata::GameData>, m: &mut MobData) {
     m.equipment
-        .set(EquipmentSlot::Head, raider::ominous_banner());
+        .set(EquipmentSlot::Head, raider::ominous_banner(data));
     m.equipment.set_drop_chance(EquipmentSlot::Head, 2.0);
 }
 
 /// `applyRaidBuffs(level, wave, isCaptain)`: pillagers may get a quick charge crossbow,
 /// vindicators an iron axe (enchanted with sharpness by chance).
-pub fn apply_raid_buffs(m: &mut MobData, raid: &Raid, wave: i32, special_multiplier: f32) {
+pub fn apply_raid_buffs(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    raid: &Raid,
+    wave: i32,
+    special_multiplier: f32,
+) {
     match m.kind {
         Kind::Pillager => {
             let enchant = m.random.next_float() <= raid.enchant_odds();
@@ -1240,7 +1073,7 @@ pub fn apply_raid_buffs(m: &mut MobData, raid: &Raid, wave: i32, special_multipl
                 };
                 if let Some(provider) = provider {
                     let mut crossbow = crate::mob::equipment::stack("minecraft:crossbow");
-                    enchant_from(m, &mut crossbow, provider, special_multiplier);
+                    enchant_from(data, m, &mut crossbow, provider, special_multiplier);
                     m.equipment.set(EquipmentSlot::MainHand, crossbow);
                 }
             }
@@ -1254,7 +1087,7 @@ pub fn apply_raid_buffs(m: &mut MobData, raid: &Raid, wave: i32, special_multipl
                 } else {
                     "minecraft:raid/vindicator"
                 };
-                enchant_from(m, &mut axe, provider, special_multiplier);
+                enchant_from(data, m, &mut axe, provider, special_multiplier);
             }
             m.equipment.set(EquipmentSlot::MainHand, axe);
         }
@@ -1265,12 +1098,13 @@ pub fn apply_raid_buffs(m: &mut MobData, raid: &Raid, wave: i32, special_multipl
 /// `EnchantmentHelper.enchantItemFromProvider(stack, provider, difficulty, mob random)` of the
 /// `raid/*` providers.
 fn enchant_from(
+    game_data: Option<&soulshale_gamedata::GameData>,
     m: &mut MobData,
     stack: &mut crate::item::ItemStack,
     provider: &str,
     special_multiplier: f32,
 ) {
-    let Some(data) = crate::player::play::game_data() else {
+    let Some(data) = game_data else {
         return;
     };
     data.enchanting
@@ -1402,34 +1236,10 @@ pub fn rejoin_loaded(ents: &mut Entities, id: EntityId) {
     ents.raids = raids;
 }
 
-// --- Omens -------------------------------------------------------------------------------
-
-/// What the omen effects of a player know of the village and raids at its position, set by
-/// the world before the player ticks (the effects tick without the level).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OmenView {
-    /// `level.isVillage(player.blockPosition())`.
-    pub in_village: bool,
-    /// A raid at the position already has the maximum raid omen level.
-    pub raid_full: bool,
-}
-
-/// The raid omen state of a player (`ServerPlayer.raidOmenPosition`) and the raid it starts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PlayerOmen {
-    /// `raidOmenPosition` (stored as `raid_omen_position`).
-    pub position: Option<BlockPos>,
-    /// This tick's view of the village (see [`OmenView`]).
-    pub view: OmenView,
-    /// A Raid Omen ran out at this position: the world starts or extends the raid.
-    pub start_raid: Option<BlockPos>,
-    /// The Raid Omen amplifier the raid absorbs (the effect is gone by then).
-    pub start_amplifier: i32,
-}
-
 /// `ServerLevel.getRaids().createOrExtendRaid` for the players whose Raid Omen ran out this
 /// tick (`RaidOmenMobEffect.applyEffectTick`), after their effects ticked.
 pub fn start_pending_raids(
+    seeds: &crate::seeds::Seeds,
     ents: &mut Entities,
     raids_rule: bool,
     can_start: &dyn Fn(BlockPos) -> bool,
@@ -1445,6 +1255,7 @@ pub fn start_pending_raids(
     for (player, pos, amplifier) in pending {
         let mut raids = std::mem::take(&mut ents.raids);
         let started = raids.create_or_extend_raid(
+            seeds,
             ents,
             player,
             pos,
@@ -1459,7 +1270,7 @@ pub fn start_pending_raids(
         {
             p.stats.award(crate::stats::custom::RAID_TRIGGER, 1);
             p.advancements
-                .trigger_player(crate::advancements::trigger::TriggerKind::VOLUNTARY_EXILE);
+                .trigger_player(crate::state::advancements::trigger::TriggerKind::VOLUNTARY_EXILE);
         }
     }
 }
@@ -1468,12 +1279,12 @@ pub fn start_pending_raids(
 pub fn update_omen_views(ents: &mut Entities) {
     let Entities {
         store,
-        parts,
+        kinds,
         poi,
         raids,
         ..
     } = ents;
-    for (id, p) in parts.iter_mut().flat_map(|part| part.players.iter_mut()) {
+    for (id, p) in kinds.players.iter_mut() {
         if !p.survival.effects.has(MobEffect::BAD_OMEN) {
             continue;
         }
@@ -1492,3 +1303,5 @@ pub fn update_omen_views(ents: &mut Entities) {
 
 #[cfg(test)]
 mod tests;
+
+pub use siege::{SiegeInput, VillageSiege, tick as siege_tick};

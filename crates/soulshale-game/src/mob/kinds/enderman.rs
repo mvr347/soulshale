@@ -3,9 +3,9 @@
 use super::super::fam::classic;
 use super::super::physics::{self, Blocks};
 use super::super::{MobContext, Tick, WorldAction, nav};
-use crate::entities::Entities;
-use crate::level::Level;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::{BlockState, ids};
@@ -38,8 +38,9 @@ fn stared_at_by(t: &Tick<'_, '_>, player: EntityId) -> bool {
         let head = p.inventory.equipment(crate::item::EquipmentSlot::Head);
         !head.is_empty()
             && crate::mob::fam::wildlife::item_in_tag(
+                t.level.game_data(),
                 head.item,
-                "minecraft:gaze_disguise_equipment",
+                soulshale_data::tags::item::GAZE_DISGUISE_EQUIPMENT,
             )
     });
     if disguised {
@@ -50,7 +51,7 @@ fn stared_at_by(t: &Tick<'_, '_>, player: EntityId) -> bool {
     };
     let rot = e.rot();
     // `getEyeY` of the player's pose (sneaking, swimming, …).
-    let eye = e.pos().y + crate::player::player_eye_height(t.ents, player);
+    let eye = e.pos().y + crate::player_size::player_eye_height(t.ents, player);
     // `getViewVector`.
     let view = super::super::view_vector(rot.x_rot, rot.y_rot).normalize();
     let p = t.pos();
@@ -136,7 +137,7 @@ fn teleport_to(
     while pos.y > level.min_y() {
         pos = BlockPos::new(pos.x, pos.y - 1, pos.z);
         let state = level.block(pos);
-        if can_teleport_onto(state) {
+        if can_teleport_onto(env.data, state) {
             floor = Some(state);
             break;
         }
@@ -146,7 +147,7 @@ fn teleport_to(
         return false;
     };
     // `checkPositionAndTeleport`.
-    if enderman_avoids(floor) {
+    if enderman_avoids(env.data, floor) {
         return false;
     }
     let dest = Vec3::new(clamped.x, y, clamped.z);
@@ -175,7 +176,7 @@ fn teleport_to(
     for bx in lo.x..=hi.x {
         for by in lo.y..=hi.y {
             for bz in lo.z..=hi.z {
-                if enderman_avoids(level.block(BlockPos::new(bx, by, bz))) {
+                if enderman_avoids(env.data, level.block(BlockPos::new(bx, by, bz))) {
                     return false;
                 }
             }
@@ -198,7 +199,7 @@ fn teleport_to(
     // `broadcastEntityEvent(this, 46)`: the teleport particles.
     if let Some(e) = ents.store.get(id) {
         let network_id = e.network_id().0;
-        env.out.push(crate::survival::Effect::Tracking {
+        env.out.push(crate::output::Effect::Tracking {
             entity: id,
             with_self: false,
             packet: soulshale_protocol::SharedPacket::of(
@@ -216,9 +217,9 @@ fn teleport_to(
         }
         None => (true, SoundSource::Hostile),
     };
-    crate::survival::game_event(
+    crate::output::game_event(
         env.out,
-        crate::level::game_event::events().teleport,
+        crate::game_events::events().teleport,
         old,
         Some(id),
     );
@@ -232,8 +233,8 @@ fn teleport_to(
             .push(super::super::WorldAction::LevelEvent(2018, from, packed));
         // `playSound(xo, yo, zo)` after `snapTo` and `this.playSound`: both at the new spot.
         for at in [dest, dest] {
-            let seed = crate::survival::sound_seed();
-            crate::survival::play_sound(
+            let seed = crate::output::sound_seed(env.seeds);
+            crate::output::play_sound(
                 env.out,
                 None,
                 at,
@@ -249,21 +250,22 @@ fn teleport_to(
 }
 
 /// `#entities_can_teleport_to` (`#blocks_motion`).
-fn can_teleport_onto(state: BlockState) -> bool {
-    match crate::player::play::game_data() {
-        Some(d)
-            if d.block_tags
-                .contains_key("minecraft:entities_can_teleport_to") =>
-        {
-            d.block_in_tag(state.block().0, "minecraft:entities_can_teleport_to")
-        }
-        _ => blocks_motion(state),
-    }
+fn can_teleport_onto(data: Option<&soulshale_gamedata::GameData>, state: BlockState) -> bool {
+    crate::tags::block_known(
+        data,
+        state.block().0,
+        soulshale_data::tags::block::ENTITIES_CAN_TELEPORT_TO,
+    )
+    .unwrap_or_else(|| blocks_motion(state))
 }
 
 /// `#enderman_does_not_teleport_to`: `#dangerous_for_teleportation` and bedrock.
-fn enderman_avoids(state: BlockState) -> bool {
-    super::super::spawn::in_block_tag(state, "minecraft:enderman_does_not_teleport_to")
+fn enderman_avoids(data: Option<&soulshale_gamedata::GameData>, state: BlockState) -> bool {
+    super::super::spawn::in_block_tag(
+        data,
+        state,
+        soulshale_data::tags::block::ENDERMAN_DOES_NOT_TELEPORT_TO,
+    )
 }
 
 /// `BlockState.blocksMotion`: solid and not cobweb or bamboo sapling.
@@ -340,7 +342,7 @@ pub fn enderman_leave_block(t: &mut Tick<'_, '_>) {
     }
     // `setBlockAndUpdate` of the block fitted to its neighbours, `gameEvent(BLOCK_PLACE)`.
     t.cx.actions.push(WorldAction::PlaceShaped(pos, carried));
-    let place = crate::level::game_event::events().block_place;
+    let place = crate::game_events::events().block_place;
     super::super::living::post_game_event(t, place, block_center(pos), Some(carried));
     classic::enderman_mut(t.mob()).carried = None;
     t.core_mut().mark_data_dirty();
@@ -355,8 +357,12 @@ pub fn enderman_take_block(t: &mut Tick<'_, '_>) {
     let z = soulshale_base::math::floor(p.z - 2.0 + m.random.next_double() * 4.0);
     let pos = BlockPos::new(x, y, z);
     let state = t.level.block(pos);
-    let holdable = crate::player::play::game_data()
-        .is_some_and(|d| d.enderman_holdable.contains(&state.block().0));
+    let holdable = t.level.game_data().is_some_and(|d| {
+        d.tags.block(
+            state.block().0,
+            soulshale_data::tags::block::ENDERMAN_HOLDABLE,
+        )
+    });
     if !holdable {
         return;
     }
@@ -376,7 +382,7 @@ pub fn enderman_take_block(t: &mut Tick<'_, '_>) {
     // `removeBlock(pos, false)`.
     t.cx.actions
         .push(WorldAction::SetBlock(pos, BlockState::AIR, 3));
-    let destroy = crate::level::game_event::events().block_destroy;
+    let destroy = crate::game_events::events().block_destroy;
     super::super::living::post_game_event(t, destroy, block_center(pos), Some(state));
     classic::enderman_mut(t.mob()).carried = Some(state.block().default_state());
     t.core_mut().mark_data_dirty();

@@ -2,7 +2,7 @@
 
 use super::super::PlayContext;
 use crate::item::ItemStack;
-use crate::level::Level;
+use crate::state::Level;
 use soulshale_base::BlockPos;
 use soulshale_data::block::BlockState;
 use soulshale_nbt::Tag;
@@ -95,7 +95,7 @@ fn block_predicate(
         let n = r.varint().ok()?;
         for _ in 0..n.clamp(0, 256) {
             let name = r.string(32767).ok()?.to_owned();
-            let value = state.value(&name);
+            let value = state.value_by_name(&name);
             if r.u8().ok()? != 0 {
                 let exact = r.string(32767).ok()?;
                 matches &= value == Some(exact);

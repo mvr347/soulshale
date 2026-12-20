@@ -15,7 +15,7 @@ use soulshale_world::entity::{EntityId, Rotation};
 
 use crate::mob::missile::{MissileData, MissileKind, MissileTick};
 use crate::mob::{WindBurst, WorldAction, combat};
-use crate::survival::damage::DamageSource;
+use crate::state::damage::DamageSource;
 
 /// `MissileData.ints[0]`: `WindCharge.noDeflectTicks`.
 const NO_DEFLECT: usize = 0;
@@ -68,8 +68,8 @@ pub fn new_charge(kind: MissileKind) -> MissileData {
 /// `WindChargeItem.use`: a wind charge from the player's eyes (`spawnProjectileFromRotation`
 /// with power 1.5), the throw sound, the use statistic and one item less.
 pub fn player_throw(
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     network_ids: &soulshale_world::entity::NetworkIds,
     player: EntityId,
     stack: &mut crate::item::ItemStack,
@@ -79,6 +79,7 @@ pub fn player_throw(
     };
     let eye = crate::mob::missile::eye_height(ents, player);
     if crate::mob::missile::spawn_from_rotation(
+        env.seeds,
         ents,
         network_ids,
         player,
@@ -94,7 +95,7 @@ pub fn player_throw(
         return;
     }
     let pitch = 0.4 / (env.random.next_float() * 0.4 + 0.8);
-    crate::survival::play_sound(
+    crate::output::play_sound(
         env.out,
         None,
         pos,
@@ -102,7 +103,7 @@ pub fn player_throw(
         soulshale_protocol::packets::play::clientbound::SoundSource::Neutral,
         0.5,
         pitch,
-        crate::survival::sound_seed(),
+        crate::output::sound_seed(env.seeds),
     );
     let infinite = ents.player_mut(player).is_some_and(|p| {
         p.stats.award(
@@ -358,9 +359,9 @@ fn on_hit_entity(t: &mut MissileTick<'_, '_>, target: EntityId, owner: Option<En
 /// Paper's `AbstractWindCharge.explode()`: the burst where the charge is, then it goes.
 /// `false` when `id` is no wind charge.
 pub fn explode_now(
-    level: &crate::level::Level,
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    level: &crate::state::Level,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     cx: &mut crate::mob::MobContext,
     id: EntityId,
 ) -> bool {
@@ -417,12 +418,15 @@ fn discard(t: &mut MissileTick<'_, '_>) {
     }
 }
 
-/// `WindCharge` keeps no extra NBT; the deflection timer is not saved.
-pub fn save(_d: &MissileData, _out: &mut Compound) {}
+/// `AbstractHurtingProjectile.addAdditionalSaveData`: the acceleration power (0 for charges);
+/// the deflection timer is not saved.
+pub fn save(d: &MissileData, out: &mut Compound) {
+    out.insert("acceleration_power", d.acceleration);
+}
 
-/// Loaded charges keep flying without acceleration.
-pub fn load(d: &mut MissileData, _tag: &Compound) {
-    d.acceleration = 0.0;
+/// `AbstractHurtingProjectile.readAdditionalSaveData`: a missing acceleration power is 0.1.
+pub fn load(d: &mut MissileData, tag: &Compound) {
+    d.acceleration = crate::mob::entity_nbt::get_double(tag, "acceleration_power").unwrap_or(0.1);
 }
 
 #[cfg(test)]

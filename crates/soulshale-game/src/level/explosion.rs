@@ -29,13 +29,16 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, ItemEntityActions, MobBoss};
+
 use soulshale_base::hash::FxHashSet;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_block::StateExt;
+use soulshale_data::block::property::LIT;
 use soulshale_data::block::{BlockKind, BlockState, ids};
 use soulshale_data::entity::ids as entity_ids;
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{Level, update};
 use crate::block::{drops, tnt};
@@ -47,85 +50,12 @@ mod hurt;
     reason = "re-exports the split-off items to the sibling modules"
 )]
 pub use hurt::*;
+pub use soulshale_gamedata::explosion::{
+    BlockInteraction, BlockResistance, CustomExplosion, ExplosionStyle,
+};
 
-/// What an explosion does to blocks (`Explosion.BlockInteraction`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlockInteraction {
-    /// `KEEP`: blocks stay.
-    Keep,
-    /// `DESTROY`: blocks break and drop everything.
-    Destroy,
-    /// `DESTROY_WITH_DECAY`: blocks break and drops decay with the radius.
-    DestroyWithDecay,
-    /// `TRIGGER_BLOCK`: blocks react (buttons, doors) instead of breaking.
-    TriggerBlock,
-}
-
-/// The exploding entity's `getBlockExplosionResistance` override.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BlockResistance {
-    /// The block's and fluid's own resistance.
-    #[default]
-    Default,
-    /// `WitherSkull` (dangerous): at most 0.8 for blocks the wither can destroy.
-    DangerousWitherSkull,
-    /// `MinecartTNT`: rails and the blocks under them have no resistance and do not break.
-    TntMinecart,
-    /// `AbstractWindCharge.EXPLOSION_DAMAGE_CALCULATOR`: `#blocks_wind_charge_explosions` are
-    /// immune.
-    WindCharge,
-    /// `RespawnAnchorBlock.explode` in water: the anchor's position resists like water.
-    WaterAt(BlockPos),
-    /// `SimpleExplosionDamageCalculator` with `immune_blocks` (an enchantment's `explode`):
-    /// only the blocks of [`CustomExplosion::immune`] resist.
-    Immune,
-    /// `PrimedTnt.USED_PORTAL_DAMAGE_CALCULATOR`: nether portal blocks do not break.
-    UsedPortal,
-}
-
-/// The parts of an enchantment's `explode` effect beyond [`ExplosionStyle`]: the immune
-/// blocks and what the clients show.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CustomExplosion {
-    /// `immune_blocks` as sorted block ids (with [`BlockResistance::Immune`]).
-    pub immune: Vec<u16>,
-    pub look: std::sync::Arc<ExplosionLook>,
-}
-
-/// The particles and sound of `ClientboundExplodePacket`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ExplosionLook {
-    /// `smallParticle` (small explosions) and `largeParticle`.
-    pub small: super::particles::Particle,
-    pub large: super::particles::Particle,
-    /// `blockParticles`: particle, scaling, speed and weight.
-    pub block_particles: Vec<(super::particles::Particle, f32, f32, i32)>,
-    pub sound: String,
-}
-
-/// The block phase of an explosion that waits for the damage of the entities it hit
-/// (`interactWithBlocks` and `createFire` after `hurtEntities`).
-#[derive(Debug)]
-pub(super) struct PendingBlast {
-    targets: Vec<BlockPos>,
-    source: Option<EntityId>,
-    indirect: Option<EntityId>,
-    interaction: BlockInteraction,
-    radius: f32,
-    center: Vec3,
-    fire: bool,
-}
-
-/// Reused buffers of a level's explosions and the per-tick exposure cache.
-#[derive(Debug, Default)]
-pub(super) struct Scratch {
-    /// The block states of [`Shapes`].
-    states: Vec<u16>,
-    /// The exposures of this tick by centre and entity box.
-    pub(super) exposures: exposure::Exposures,
-    /// The buffers of the block rays' [`Cube`].
-    cube: CubeBuffers,
-}
+pub(super) use crate::state::level::explosion::{CubeBuffers, PendingBlast, Scratch};
+pub use crate::state::level::explosion::{ExplosionEvent, ExplosionHurt};
 
 /// The block states around an explosion's centre, read once for all its exposure rays
 /// (the rays of all entities meet at the centre). Blocks do not change while an explosion
@@ -170,7 +100,7 @@ impl Shapes {
     /// [`shape_clips`] of the block at `pos`; blocks without a collision shape are marked
     /// once and skipped.
     #[inline(always)]
-    fn clips(&mut self, level: &Level, pos: BlockPos, from: Vec3, to: Vec3) -> bool {
+    fn clips(&mut self, level: &Level, pos: BlockPos, from: Vec3, to: Vec3, bottom: f64) -> bool {
         let (x, y, z) = (
             (pos.x - self.min.x) as u32,
             (pos.y - self.min.y) as u32,
@@ -182,113 +112,38 @@ impl Shapes {
             match self.states[cell] {
                 Self::EMPTY => return false,
                 Self::UNKNOWN => {}
-                state => return shape_clips(BlockState(state), pos, from, to),
+                state => return shape_clips(BlockState(state), pos, from, to, bottom),
             }
-            return self.learn(level, cell, pos, from, to);
+            return self.learn(level, cell, pos, from, to, bottom);
         }
-        shape_clips(level.block(pos), pos, from, to)
+        shape_clips(level.block(pos), pos, from, to, bottom)
     }
 
     /// [`Shapes::clips`] of a block not read yet.
     #[cold]
     #[inline(never)]
-    fn learn(&mut self, level: &Level, cell: usize, pos: BlockPos, from: Vec3, to: Vec3) -> bool {
+    fn learn(
+        &mut self,
+        level: &Level,
+        cell: usize,
+        pos: BlockPos,
+        from: Vec3,
+        to: Vec3,
+        bottom: f64,
+    ) -> bool {
         let state = level.block(pos);
         if state.collision_shape().is_empty() {
             self.states[cell] = Self::EMPTY;
             return false;
         }
         self.states[cell] = state.0;
-        shape_clips(state, pos, from, to)
+        shape_clips(state, pos, from, to, bottom)
     }
-}
-
-/// An explosion for the clients (`ClientboundExplodePacket`), sent to players within 64 blocks.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ExplosionEvent {
-    /// Centre.
-    pub center: Vec3,
-    /// Radius (power).
-    pub radius: f32,
-    /// Number of blocks blown up.
-    pub block_count: i32,
-    /// `isSmall()`: the small particle instead of the emitter.
-    pub small: bool,
-    /// Knockback of the players it hit (`getHitPlayers`).
-    pub hit_players: Vec<(EntityId, Vec3)>,
-    /// The burst sound of a wind charge (gust particles, no block particles); `None` for
-    /// normal explosions.
-    pub wind_sound: Option<&'static str>,
-    /// The particles and sound of an enchantment's explosion; `None` for the default ones.
-    pub look: Option<std::sync::Arc<ExplosionLook>>,
-}
-
-/// How an explosion treats entities (`ExplosionDamageCalculator`) and how clients show it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ExplosionStyle {
-    /// `shouldDamageEntity`.
-    pub damages_entities: bool,
-    /// `getKnockbackMultiplier`.
-    pub knockback: f64,
-    /// The wind charge burst sound, see [`ExplosionEvent::wind_sound`].
-    pub wind_sound: Option<&'static str>,
-    /// The source's block resistance override.
-    pub resistance: BlockResistance,
-    /// `fire`: sets fire to some of the blown up positions (`createFire`).
-    pub fire: bool,
-    /// The damage is `badRespawnPointExplosion` (beds and respawn anchors).
-    pub bad_respawn_point: bool,
-    /// The damage type of an enchantment's explosion and whether the damage is caused by the
-    /// exploding entity (`attribute_to_user`) instead of coming from the centre.
-    pub damage: Option<(crate::survival::damage::DamageKind, bool)>,
-}
-
-impl Default for ExplosionStyle {
-    fn default() -> Self {
-        ExplosionStyle {
-            damages_entities: true,
-            knockback: 1.0,
-            wind_sound: None,
-            resistance: BlockResistance::Default,
-            fire: false,
-            bad_respawn_point: false,
-            damage: None,
-        }
-    }
-}
-
-/// The damage an explosion deals to a living entity (`entity.hurtServer(level,
-/// damageSources().explosion(source, indirect), amount)`), applied by the mob system.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ExplosionHurt {
-    /// The entity hit.
-    pub target: EntityId,
-    /// `getEntityDamageAmount`.
-    pub amount: f32,
-    /// The exploding entity (`getDirectSourceEntity`).
-    pub source: Option<EntityId>,
-    /// The entity that caused it (`getIndirectSourceEntity`).
-    pub indirect: Option<EntityId>,
-    /// Centre (the damage position without a source entity).
-    pub center: Vec3,
-    /// `ServerExplosion.shouldAffectBlocklikeEntities` with mob griefing off: the explosion
-    /// breaks blocks and is no wind charge (with mob griefing on only the wind charge part
-    /// counts, see [`ExplosionHurt::wind`]).
-    pub blocklike: bool,
-    /// The source is a wind charge.
-    pub wind: bool,
-    /// `badRespawnPointExplosion` instead of `explosion`.
-    pub bad_respawn_point: bool,
-    /// The damage type of an enchantment's explosion, see [`ExplosionStyle::damage`].
-    pub damage: Option<(crate::survival::damage::DamageKind, bool)>,
-    /// The dragon part hit (`EnderDragonPart.hurtServer`), when `target` is a dragon hit
-    /// through one of its parts.
-    pub part: Option<usize>,
 }
 
 impl ExplosionHurt {
     /// `EnderDragonPart.hurtServer`: a hit through a part lands on that part of the dragon.
-    pub fn aim(&self, ents: &mut crate::entities::Entities) {
+    pub fn aim(&self, ents: &mut crate::state::Entities) {
         if let Some(i) = self.part
             && let Some(s) = ents.mob_mut(self.target).and_then(|m| m.boss.dragon_mut())
         {
@@ -388,7 +243,7 @@ impl Level {
         self.finish_explosion();
         let (mut radius, mut interaction, mut style) = (radius, interaction, style);
         let mut planned = None;
-        if let Some(hooks) = self.hooks_for(soulshale_abi::events::event::ENTITY_EXPLODE) {
+        if let Some(hooks) = self.hooks_for(crate::hooks::EventKind::EntityExplode) {
             // Bukkit's `EntityExplodeEvent` names the blocks: they are known before the event.
             let mut targets = self.exploded_positions(center, radius, style.resistance);
             let Some((r, i, fire, kept)) = self.explode_event(
@@ -434,6 +289,7 @@ impl Level {
             wind_sound: style.wind_sound,
             look: self.custom_explosion.as_ref().map(|c| c.look.clone()),
         });
+        self.output.order.push(super::EventKind::Explosion);
         self.pending_blast = Some(PendingBlast {
             targets,
             source,
@@ -450,7 +306,7 @@ impl Level {
         count
     }
 
-    /// The plugins' explosion event (`soulshale_abi::events::event::ENTITY_EXPLODE`): `None` when a
+    /// The plugins' explosion event (`crate::hooks::EventKind::EntityExplode`): `None` when a
     /// plugin cancelled it, else the radius, block interaction and fire it may have changed,
     /// and the blocks it left to blow up when it changed the list (`targets` without air).
     #[allow(clippy::too_many_arguments, reason = "Vanilla's method parameters")]
@@ -465,7 +321,7 @@ impl Level {
         block: Option<(BlockPos, BlockState)>,
         targets: &[BlockPos],
     ) -> Option<(f32, BlockInteraction, bool, Option<FxHashSet<BlockPos>>)> {
-        use soulshale_abi::worlds::explode_flag;
+        use crate::hooks::codes::explode_flag;
         let destroys = matches!(
             interaction,
             BlockInteraction::Destroy | BlockInteraction::DestroyWithDecay
@@ -479,7 +335,9 @@ impl Level {
         }
         let entity = source.and_then(|s| self.entities.store.get(s));
         let mut ev = crate::hooks::Event {
-            entity: entity.as_ref().map_or(0, |e| e.uuid()),
+            entity: entity
+                .as_ref()
+                .map_or(0, soulshale_world::entity::EntityRef::uuid),
             entity_type: entity
                 .as_ref()
                 .map_or_else(String::new, |e| e.kind().name().to_owned()),
@@ -491,7 +349,7 @@ impl Level {
             text: crate::hooks::positions_text(
                 targets.iter().filter(|p| !self.block(**p).is_air()),
             ),
-            ..crate::hooks::Event::new(soulshale_abi::events::event::ENTITY_EXPLODE)
+            ..crate::hooks::Event::new(crate::hooks::EventKind::EntityExplode)
         };
         hooks.event(crate::hooks::HookWorld::of(self), &mut ev);
         if ev.cancelled {
@@ -526,21 +384,22 @@ impl Level {
         let Some(mut blast) = self.pending_blast.take() else {
             return;
         };
-        let scope = self.explosion_log_scope(blast.source);
         if blast.interaction != BlockInteraction::Keep {
-            self.interact_with_blocks(
-                &mut blast.targets,
-                blast.source,
-                blast.indirect,
-                blast.interaction,
-                blast.radius,
-                blast.center,
-            );
+            // Nothing moves while the blocks break: one batch for the navigating mobs.
+            self.block_batch(|level| {
+                level.interact_with_blocks(
+                    &mut blast.targets,
+                    blast.source,
+                    blast.indirect,
+                    blast.interaction,
+                    blast.radius,
+                    blast.center,
+                );
+            });
         }
         if blast.fire {
             self.create_fire(&blast.targets);
         }
-        self.log_cause_end(scope);
     }
 
     /// `calculateExplodedPositions`: the blocks the rays reach, in the iteration order of
@@ -691,8 +550,7 @@ impl Level {
                     .max(fluid.info().explosion_resistance)
             };
             if override_resistance == BlockResistance::DangerousWitherSkull {
-                resistance =
-                    crate::mob::boss::wither::skull_block_resistance(true, state, resistance);
+                resistance = Game::skull_block_resistance(true, state, resistance);
             }
             Some((resistance + 0.3) * 0.3)
         } else {
@@ -760,9 +618,8 @@ impl Level {
                 // `addOrAppendStack`: an empty stack only starts a collector when there is none.
                 'stacks: for mut stack in loot.drain(..) {
                     for (_, collected) in &mut stacks {
-                        if crate::item_entity::are_mergable(collected, &stack) {
-                            *collected =
-                                crate::item_entity::merge_stacks_max(collected, &mut stack, 16);
+                        if Game::are_mergable(collected, &stack) {
+                            *collected = Game::merge_stacks_max(collected, &mut stack, 16);
                         }
                         if stack.is_empty() {
                             continue 'stacks;
@@ -811,15 +668,11 @@ impl Level {
             BlockKind::BellBlock => {
                 crate::block::bell::attempt_to_ring(self, None, pos, None);
             }
-            BlockKind::CandleBlock | BlockKind::CandleCakeBlock if state.flag("lit") => {
+            BlockKind::CandleBlock | BlockKind::CandleCakeBlock if state.flag(LIT) => {
                 // `AbstractCandleBlock.extinguish(null, ...)`; the smoke is the client's.
-                self.set_block(
-                    pos,
-                    state.set_flag("lit", false),
-                    update::ALL | update::IMMEDIATE,
-                );
+                self.set_block(pos, state.set(LIT, false), update::ALL | update::IMMEDIATE);
                 let sound = crate::block::sound_id("block.candle.extinguish");
-                self.play_block_sound(None, pos, sound, crate::level::SOUND_BLOCKS, 1.0, 1.0);
+                self.play_block_sound(None, pos, sound, crate::output::SOUND_BLOCKS, 1.0, 1.0);
                 let event = super::game_event::events().block_change;
                 self.game_event_at(None, event, pos);
             }
@@ -832,9 +685,9 @@ impl Level {
         for &pos in targets {
             if self.random.next_int_bounded(3) == 0
                 && self.block(pos).is_air()
-                && soulshale_worldgen::behaviour::is_solid_render(self.block(pos.offset(0, -1, 0)))
+                && soulshale_block::is_solid_render(self.block(pos.offset(0, -1, 0)))
             {
-                let fire = crate::block::place::fire_state(&*self, pos);
+                let fire = crate::block::place::fire_state(self.game_data(), &*self, pos);
                 self.set_block_and_update(pos, fire);
             }
         }
@@ -875,20 +728,6 @@ struct Cube {
     buffers: CubeBuffers,
     /// Reached positions outside the cube (cannot happen; kept for safety).
     outside: FxHashSet<BlockPos>,
-}
-
-/// The reused buffers of [`Cube`]: between explosions every loss is unknown and no block
-/// reached.
-#[derive(Debug, Default)]
-pub(super) struct CubeBuffers {
-    /// Per block: [`Cube::UNKNOWN`] or the loss (0 for none).
-    losses: Vec<f32>,
-    /// Per block: whether a ray reached it.
-    reached: Vec<bool>,
-    /// The blocks with a known loss.
-    known: Vec<u32>,
-    /// The rays' powers.
-    powers: Vec<f32>,
 }
 
 impl Cube {
@@ -1153,6 +992,18 @@ fn java_hash_set_order(positions: &mut [BlockPos]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exposure_uses_the_targets_feet_even_for_cached_scaffolding() {
+        let mut level = crate::level::tests::flat_level();
+        let pos = BlockPos::new(6, 0, 8);
+        level.set_block(pos, ids::SCAFFOLDING.default_state(), update::CLIENTS);
+        let from = Vec3::new(6.5, 1.5, 8.5);
+        let to = Vec3::new(6.5, 0.5, 8.5);
+        let mut shapes = Shapes::new(to, 2.0, Vec::new());
+        assert!(!shapes.clips(&level, pos, from, to, 0.0));
+        assert!(shapes.clips(&level, pos, from, to, 1.0));
+    }
 
     /// The cube's rays blow up the same blocks in the same order with the same random calls as the plain rays, also where rays leave
     /// the world at the bottom and the top.

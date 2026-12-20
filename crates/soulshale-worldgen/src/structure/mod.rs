@@ -116,10 +116,11 @@ use soulshale_datapack::LoadedPacks;
 
 use crate::Error;
 use crate::biome::BiomeRegistry;
-use crate::blocks::{BlockSet, qualify};
+use crate::blocks::BlockSet;
 use crate::feature::FeatureSet;
 use crate::template::TemplateRef;
 use crate::template::{ProcessorList, StructureTemplate, TemplateLoader};
+use soulshale_data::registry::{HolderSetRef, qualify};
 
 pub use beardifier::Beardifier;
 pub use long_set::LongOpenHashSet;
@@ -293,6 +294,10 @@ pub struct StructureRegistry {
 impl StructureRegistry {
     /// Parses every `worldgen/structure` and `worldgen/structure_set` entry; the sets with a
     /// structure in `possible_biomes` are the dimension's possible sets.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     pub fn load(
         packs: &LoadedPacks,
         biomes: &BiomeRegistry,
@@ -375,7 +380,7 @@ impl StructureRegistry {
 
     /// A structure id by registry name (namespace optional).
     pub fn structure_id(&self, name: &str) -> Option<StructureId> {
-        self.structure_ids.get(&qualify(name)).copied()
+        self.structure_ids.get(&*qualify(name)).copied()
     }
 
     /// A structure set by id.
@@ -401,6 +406,10 @@ impl StructureRegistry {
     /// `ChunkGeneratorStructureState.createForFlat` with `structure_overrides`: only the sets
     /// named (registry ids, `#` tags resolved by `tags`), in that order, are possible, and of
     /// those only the ones with a structure in `possible_biomes`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     pub fn restrict_possible_sets(
         &mut self,
         names: &[String],
@@ -409,12 +418,11 @@ impl StructureRegistry {
     ) {
         let mut ids: Vec<StructureSetId> = Vec::new();
         for name in names {
-            let members: Vec<String> = match name.strip_prefix('#') {
-                Some(tag) => tags
-                    .and_then(|t| t.get(&qualify(tag)))
-                    .cloned()
-                    .unwrap_or_default(),
-                None => vec![qualify(name)],
+            let members: Vec<String> = match HolderSetRef::parse(name) {
+                HolderSetRef::Tag(tag) => {
+                    tags.and_then(|t| t.get(&*tag)).cloned().unwrap_or_default()
+                }
+                HolderSetRef::Id(id) => vec![id.into_owned()],
             };
             for member in members {
                 if let Some(index) = self.sets.iter().position(|s| s.name == member) {
@@ -458,6 +466,10 @@ pub struct StructureParser<'a> {
 }
 
 impl<'a> StructureParser<'a> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     pub(crate) fn new(
         packs: &'a LoadedPacks,
         biomes: &'a BiomeRegistry,
@@ -485,6 +497,7 @@ impl<'a> StructureParser<'a> {
 
     /// Reads templates through `templates` (the cache of the generator) instead of an own
     /// cache.
+    #[must_use]
     pub fn with_templates(
         mut self,
         templates: &Arc<crate::template::StructureTemplateManager>,
@@ -533,26 +546,26 @@ impl<'a> StructureParser<'a> {
 
     /// A block tag (`#` optional) resolved to a set.
     pub fn block_tag(&self, tag: &str) -> BlockSet {
-        BlockSet::from_tag(self.packs, &qualify(tag.trim_start_matches('#')))
+        BlockSet::from_tag(self.packs, tag)
     }
 
     /// A `HolderSet<Biome>` (id, list or `#tag`) as a filter.
     pub fn biome_filter(&self, json: &Value) -> Result<BiomeFilter, Error> {
         let names: Vec<String> = match json {
-            Value::String(s) if s.starts_with('#') => {
-                let tag = qualify(&s[1..]);
-                self.packs
+            Value::String(s) => match HolderSetRef::parse(s) {
+                HolderSetRef::Tag(tag) => self
+                    .packs
                     .tags("minecraft:worldgen/biome")
-                    .and_then(|t| t.get(&tag))
+                    .and_then(|t| t.get(&*tag))
                     .cloned()
-                    .ok_or_else(|| Error::new(format!("unknown biome tag #{tag}")))?
-            }
-            Value::String(s) => vec![qualify(s)],
+                    .ok_or_else(|| Error::new(format!("unknown biome tag #{tag}")))?,
+                HolderSetRef::Id(id) => vec![id.into_owned()],
+            },
             Value::Array(items) => items
                 .iter()
                 .map(|i| {
                     i.as_str()
-                        .map(qualify)
+                        .map(|s| qualify(s).into_owned())
                         .ok_or_else(|| Error::new(format!("invalid biome {i}")))
                 })
                 .collect::<Result<_, _>>()?,
@@ -573,15 +586,19 @@ impl<'a> StructureParser<'a> {
             .as_str()
             .ok_or_else(|| Error::new("inline structures are not supported"))?;
         self.structure_ids
-            .get(&qualify(name))
+            .get(&*qualify(name))
             .copied()
             .ok_or_else(|| Error::new(format!("unknown structure {name}")))
     }
 
     /// A `Holder<StructureSet>`: a registry id (parsed on first use) or an inline set.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     pub fn structure_set(&mut self, json: &Value) -> Result<StructureSetId, Error> {
         if let Some(name) = json.as_str() {
-            let name = qualify(name);
+            let name = qualify(name).into_owned();
             let id = *self
                 .set_ids
                 .get(&name)

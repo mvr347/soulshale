@@ -198,7 +198,56 @@ fn load_dat(p: &Path) -> Result<Tag> {
     } else {
         b
     };
-    nbt_root(&b).map_err(|e| format!("{}: {e}", p.display()))
+    let mut root = nbt_root(&b).map_err(|e| format!("{}: {e}", p.display()))?;
+    if p.ends_with("data/minecraft/scoreboard.dat") {
+        normalize_scoreboard(&mut root);
+    }
+    Ok(root)
+}
+
+// Vanilla leaves an unchanged scoreboard at its original data version. Compare its
+// legacy JSON text and string attributes with the NBT components an upgrade writes.
+fn normalize_scoreboard(root: &mut Tag) {
+    let Tag::Compound(root) = root else { return };
+    if !matches!(root.get("DataVersion"), Some(Tag::Int(v)) if *v < 4290) {
+        return;
+    }
+    let Some(Tag::Compound(data)) = root.get_mut("data") else {
+        return;
+    };
+    for (list, fields) in [
+        ("Objectives", &["DisplayName"][..]),
+        (
+            "Teams",
+            &["DisplayName", "MemberNamePrefix", "MemberNameSuffix"][..],
+        ),
+        ("PlayerScores", &["display"][..]),
+    ] {
+        let Some(Tag::List(entries)) = data.get_mut(list) else {
+            continue;
+        };
+        for entry in entries {
+            let Tag::Compound(entry) = entry else {
+                continue;
+            };
+            for field in fields {
+                let Some(tag) = entry.get_mut(*field) else {
+                    continue;
+                };
+                let Tag::String(json) = tag else { continue };
+                if let Ok(value) = serde_json::from_str::<String>(json) {
+                    *tag = Tag::String(value);
+                } else if let Ok(attrs) = serde_json::from_str::<BTreeMap<String, String>>(json) {
+                    *tag = Tag::Compound(
+                        attrs
+                            .into_iter()
+                            .map(|(k, v)| (k, Tag::String(v)))
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The chunks (or entity/POI records) of a region file by position.
@@ -437,12 +486,14 @@ impl Diff {
     }
 }
 
-/// The cells of a paletted container at `path` (a section's `block_states` or `biomes`) with
-/// the fewest bits per entry.
+/// The cells of a paletted container at `path` (a section's `block_states`, `biomes` (per
+/// block since 26.4) or `noise_biomes`) with the fewest bits per entry.
 fn paletted_cells(path: &str) -> Option<(usize, u32)> {
     if path.ends_with("/block_states") {
         Some((4096, 4))
     } else if path.ends_with("/biomes") {
+        Some((4096, 1))
+    } else if path.ends_with("/noise_biomes") {
         Some((64, 1))
     } else {
         None
@@ -547,7 +598,9 @@ fn is_full(chunk: &Tag) -> bool {
     let Tag::Compound(m) = chunk else {
         return false;
     };
-    matches!(m.get("Status"), Some(Tag::String(s)) if s == "minecraft:full")
+    // `Status` before 26.4.
+    let status = m.get("status").or_else(|| m.get("Status"));
+    matches!(status, Some(Tag::String(s)) if s == "minecraft:full")
 }
 
 /// The files of a world folder by relative path (without data packs).
@@ -658,6 +711,9 @@ pub(super) fn diff_worlds(a: &Path, b: &Path) -> Result<Groups> {
             d.tag(Some(&load_dat(pa)?), Some(&load_dat(pb)?), rel, &norm);
         } else if has_extension(rel, "json") {
             d.tag(Some(&load_json(pa)?), Some(&load_json(pb)?), rel, &norm);
+        } else if std::fs::read(pa).ok() != std::fs::read(pb).ok() {
+            // Files of other kinds (of mods, other servers) must stay as they are.
+            d.add(rel, &norm, "bytes", String::new());
         }
     }
     Ok(d.groups)

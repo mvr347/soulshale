@@ -4,13 +4,13 @@ use super::{EYE, JavaState, Link, Phase, Session, vehicle};
 use crate::login::{self, field};
 use crate::packets::{self as bp, id, input, status};
 use crate::skin::Skin;
+use soulshale_platform::time::Duration;
 use soulshale_protocol::packets::common::ClientInfo;
 use soulshale_protocol::packets::handshake::{Intent, Intention};
 use soulshale_protocol::packets::login::Hello;
 use soulshale_protocol::packets::play::serverbound as psb;
 use soulshale_protocol::types::{GameProfile, Uuid};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 /// Logins of one player per [`JOIN_WINDOW`] at most.
 const JOINS_PER_WINDOW: u8 = 5;
@@ -50,7 +50,7 @@ impl Session {
         self.claimed_name = Some(key);
         self.uuid = uuid;
         self.name = name;
-        self.xuid = verified.identity.xuid.clone();
+        self.xuid.clone_from(&verified.identity.xuid);
         if let Some(lang) = field(&verified.client_data, "LanguageCode").as_str() {
             self.language = lang.to_ascii_lowercase().chars().take(16).collect();
         }
@@ -114,13 +114,7 @@ impl Session {
             self.client_to_server_handshake();
             return;
         }
-        let handshake = match login::handshake(&verified.identity.client_key) {
-            Ok(h) => h,
-            Err(e) => {
-                self.kick(&e.0);
-                return;
-            }
-        };
+        let handshake = login::handshake(&verified.identity.client_key);
         self.send(
             id::SERVER_TO_CLIENT_HANDSHAKE,
             &bp::server_to_client_handshake(&handshake.jwt),
@@ -134,7 +128,7 @@ impl Session {
     /// Counts a login of `uuid`: at most [`JOINS_PER_WINDOW`] per [`JOIN_WINDOW`] (every join
     /// sends the player's skin, up to 1 MiB, to every Bedrock player).
     fn join_allowed(&self, uuid: u128) -> bool {
-        let now = Instant::now();
+        let now = soulshale_platform::time::now();
         let Ok(mut joins) = self.shared.joins.lock() else {
             return true;
         };

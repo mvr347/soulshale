@@ -242,6 +242,7 @@ impl<'a, 'b> Cursor<'a, 'b> {
     /// casts them); a value of another type is skipped and gives `None`.
     #[allow(
         clippy::as_conversions,
+        clippy::cast_possible_truncation,
         reason = "numeric tags widen like Java's casts, as documented"
     )]
     pub fn int(&mut self, ty: TagType) -> Result<Option<i64>> {
@@ -251,6 +252,7 @@ impl<'a, 'b> Cursor<'a, 'b> {
             TagType::Short => i64::from(r.i16()?),
             TagType::Int => i64::from(r.i32()?),
             TagType::Long => r.i64()?,
+            // `as` saturates and maps NaN to 0, which is what Java's (long) cast does.
             TagType::Float => r.f32()? as i64,
             TagType::Double => r.f64()? as i64,
             _ => {
@@ -567,24 +569,21 @@ impl<'b> Reader<'_, 'b> {
                 let Some(top) = stack.last_mut() else {
                     return Ok(());
                 };
-                match top {
-                    Some((element, remaining)) => {
-                        if let Some(rest) = remaining.checked_sub(1) {
-                            *remaining = rest;
-                            ty = *element;
-                            break;
-                        }
+                if let Some((element, remaining)) = top {
+                    if let Some(rest) = remaining.checked_sub(1) {
+                        *remaining = rest;
+                        ty = *element;
+                        break;
                     }
-                    None => {
-                        if finished {
-                            self.budget.charge(36)?;
-                        }
-                        let id = self.u8()?;
-                        if id != 0 {
-                            ty = tag_type(id)?;
-                            self.skip_string(28)?;
-                            break;
-                        }
+                } else {
+                    if finished {
+                        self.budget.charge(36)?;
+                    }
+                    let id = self.u8()?;
+                    if id != 0 {
+                        ty = tag_type(id)?;
+                        self.skip_string(28)?;
+                        break;
                     }
                 }
                 stack.pop();

@@ -9,30 +9,33 @@
 //! - [`AnvilCodec`] turns chunks into Anvil records and back on the compute pool.
 //! - [`blocking`] waits for store results on the calling thread (tools, tests, import).
 //! - [`player_data`] reads and writes `players/data/<uuid>.dat`.
-//! - [`datafix`] upgrades chunks, entity chunks and player data of older Minecraft versions
-//!   (since 1.20) when they load, like Vanilla's data fixers.
+//! - [`datafix`] (the crate `soulshale-datafix`) upgrades chunks, entity chunks and player data
+//!   of older Minecraft versions (since 1.20) when they load, like Vanilla's data fixers.
 //! - [`level_dat`] reads and writes `level.dat`, [`saved_data`] the files below `data/`.
 //! - [`writer`] writes small files in the background, [`files`] makes every write atomic.
-//! - [`backup`] archives a running world; [`blocklog`] keeps the block log (#668); [`trim`]
-//!   removes barely visited chunks with an undo store.
-//! - [`import`] moves older Vanilla and Spigot/Paper layouts into the 26.x layout.
+//! - [`health`] tells when writes fail (a full disk or quota) and when they work again.
+//! - [`backup`] archives a running world; [`trim`] removes barely visited chunks with an undo
+//!   store.
+//! - [`world_fix`] upgrades the files of worlds saved before 26.1 (and the nether and end
+//!   folders of Spigot and Paper before 26.1) like Vanilla's file fixer.
 //! - [`layout`] places dimensions in Vanilla's or Spigot's folder layout.
 //!
 //! Stored files are untrusted input: decompression and NBT reads run under the file budgets
 //! (SEC-26), and errors are reported per chunk instead of panicking.
 
+#![forbid(unsafe_code)]
+
 pub mod backup;
 pub mod blocking;
-pub mod blocklog;
 pub mod chunk_nbt;
 pub mod compression;
-pub mod datafix;
 pub mod entities;
 pub mod files;
 pub mod format;
-pub mod import;
+pub mod health;
 pub mod layout;
 pub mod level_dat;
+pub mod old_world;
 pub mod own_codec;
 pub mod player_data;
 pub mod region;
@@ -42,6 +45,12 @@ pub mod trim;
 pub mod unreadable;
 pub mod upgrade;
 pub mod vwr;
+
+pub use soulshale_datafix as datafix;
+
+#[cfg(test)]
+mod datafix_tests;
+pub mod world_fix;
 pub mod writer;
 
 use std::io;
@@ -50,13 +59,14 @@ use std::sync::Arc;
 
 use soulshale_base::ChunkPos;
 use soulshale_chunk::ProtoChunk;
-use soulshale_chunk::slots::{ChunkCodec, RecordMeta, WorldInfo};
+use soulshale_chunk::slots::{ChunkCodec, Decoded, RecordMeta, WorldInfo};
 use soulshale_data::version::DATA_VERSION;
 use soulshale_nbt::Budget;
 
 pub use crate::chunk_nbt::Codec;
 pub use crate::compression::Compression;
 pub use crate::format::WorldFormat;
+pub use crate::health::{StorageEvent, StorageHealth};
 pub use crate::layout::WorldLayout;
 pub use crate::own_codec::OwnCodec;
 pub use crate::saved_data::{read_saved_data, saved_data_path, write_saved_data};
@@ -72,9 +82,7 @@ pub fn dimension_dir(world_dir: &Path, dimension: &str) -> PathBuf {
     if !valid_dimension_key(dimension) {
         return dimensions.join("invalid").join(hex_key(dimension));
     }
-    let (namespace, path) = dimension
-        .split_once(':')
-        .unwrap_or(("minecraft", dimension));
+    let (namespace, path) = soulshale_data::registry::split_identifier(dimension);
     dimensions.join(namespace).join(path)
 }
 
@@ -82,7 +90,7 @@ pub fn dimension_dir(world_dir: &Path, dimension: &str) -> PathBuf {
 /// identifier whose folder stays below the world folder: namespace `[a-z0-9_.-]+`, path
 /// `[a-z0-9_.-/]+` of non-empty segments that are not `.` or `..`.
 pub fn valid_dimension_key(key: &str) -> bool {
-    let (namespace, path) = key.split_once(':').unwrap_or(("minecraft", key));
+    let (namespace, path) = soulshale_data::registry::split_identifier(key);
     let part = |s: &str, slash: bool| {
         !s.is_empty()
             && s.bytes().all(|b| {
@@ -139,7 +147,7 @@ pub(crate) fn read_root(pos: ChunkPos, nbt: &[u8]) -> io::Result<soulshale_nbt::
 
 impl AnvilCodec {
     /// The NBT of a record: a compression id byte, then the compressed NBT.
-    fn read_nbt(&self, pos: ChunkPos, record: &[u8]) -> io::Result<Vec<u8>> {
+    fn read_nbt(pos: ChunkPos, record: &[u8]) -> io::Result<Vec<u8>> {
         let Some((&id, data)) = record.split_first() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -156,8 +164,8 @@ impl AnvilCodec {
     }
 
     /// The root compound of a record.
-    fn read_root(&self, pos: ChunkPos, record: &[u8]) -> io::Result<soulshale_nbt::Compound> {
-        read_root(pos, &self.read_nbt(pos, record)?)
+    fn read_root(pos: ChunkPos, record: &[u8]) -> io::Result<soulshale_nbt::Compound> {
+        read_root(pos, &Self::read_nbt(pos, record)?)
     }
 
     /// A record of a root compound and its metadata.
@@ -185,8 +193,13 @@ impl AnvilCodec {
 }
 
 impl ChunkCodec for AnvilCodec {
-    fn decode(&self, pos: ChunkPos, _: &RecordMeta, record: &[u8]) -> io::Result<ProtoChunk> {
-        self.codec.read_bytes(pos, &self.read_nbt(pos, record)?)
+    fn decode(
+        &self,
+        pos: ChunkPos,
+        _: &RecordMeta,
+        record: &[u8],
+    ) -> io::Result<Decoded<ProtoChunk>> {
+        self.codec.read_bytes(pos, &Self::read_nbt(pos, record)?)
     }
 
     fn encode(&self, chunk: &ProtoChunk) -> io::Result<(RecordMeta, Arc<[u8]>)> {
@@ -199,8 +212,8 @@ impl ChunkCodec for AnvilCodec {
         pos: ChunkPos,
         _: &RecordMeta,
         record: &[u8],
-    ) -> io::Result<Vec<Arc<[u8]>>> {
-        let root = self.read_root(pos, record)?;
+    ) -> io::Result<Decoded<Vec<Arc<[u8]>>>> {
+        let root = Self::read_root(pos, record)?;
         chunk_nbt::read_entities(pos, &root)
     }
 
@@ -214,9 +227,9 @@ impl ChunkCodec for AnvilCodec {
         pos: ChunkPos,
         _: &RecordMeta,
         record: &[u8],
-    ) -> io::Result<Option<Arc<[u8]>>> {
-        let root = self.read_root(pos, record)?;
-        chunk_nbt::read_poi(pos, root).map(Some)
+    ) -> io::Result<Decoded<Option<Arc<[u8]>>>> {
+        let root = Self::read_root(pos, record)?;
+        chunk_nbt::read_poi(pos, root).map(|poi| poi.map(Some))
     }
 
     fn encode_poi(&self, chunk: &ProtoChunk) -> io::Result<(RecordMeta, Arc<[u8]>)> {

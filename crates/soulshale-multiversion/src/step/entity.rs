@@ -5,6 +5,7 @@ use crate::Result;
 use crate::common;
 use crate::io;
 use crate::legacy::{self, V1_20_2, V1_20_3, V1_20_5};
+use soulshale_base::jcast;
 use soulshale_protocol::Error;
 use soulshale_protocol::codec::{Reader, write_str, write_varint, write_varlong};
 
@@ -167,7 +168,7 @@ impl Cx<'_, '_> {
             variant if variant.ends_with("_variant") => {
                 // A synchronised registry entry: `holder` (id + 1, 0 inline) for wolves
                 // (1.21–1.21.4) and paintings (1.21 on), else the registry id.
-                let registry = format!("minecraft:{variant}");
+                let registry = soulshale_data::registry::qualify(variant);
                 let holder = |p: i32| match variant {
                     "painting_variant" => p >= V1_21,
                     "wolf_variant" => (V1_21..V1_21_5).contains(&p),
@@ -368,7 +369,7 @@ impl Cx<'_, '_> {
             for v in &mut k {
                 #[allow(clippy::as_conversions, reason = "knockback is small")]
                 {
-                    *v = kr.f64()? as f32;
+                    *v = jcast::d2f(kr.f64()?);
                 }
             }
         }

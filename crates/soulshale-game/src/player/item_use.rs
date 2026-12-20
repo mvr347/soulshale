@@ -8,12 +8,12 @@ use soulshale_data::entity::ids;
 use soulshale_protocol::packets::play::serverbound::Hand;
 use soulshale_world::entity::{EntityId, NetworkIds};
 
-use crate::entities::Entities;
 use crate::item::{self, ItemStack};
-use crate::level::Level;
 use crate::mob::{MobContext, animal, attack, tame};
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 
 /// The inventory index of a hand.
 pub fn hand_index(ents: &Entities, player: EntityId, hand: Hand) -> usize {
@@ -57,7 +57,7 @@ pub fn after_use(
     let creative = ents
         .player(player)
         .is_some_and(|p| p.game_mode == GameMode::Creative);
-    if !creative && let Some(remainder) = crate::consumable::use_remainder(before) {
+    if !creative && let Some(remainder) = soulshale_item::consumable::use_remainder(before) {
         let i = hand_index(ents, player, hand);
         let mut extra = None;
         if let Some(p) = ents.player_mut(player) {
@@ -90,23 +90,35 @@ pub fn is_on_cooldown(ents: &Entities, player: EntityId, stack: &ItemStack) -> b
         .is_some_and(|p| p.survival.cooldowns.is_on_cooldown(stack))
 }
 
-/// What an item's `use` did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Used {
-    /// Nothing (`PASS`/`FAIL`).
-    Pass,
-    /// It was used at once (`SUCCESS`): the `use_cooldown` applies.
-    Success,
-    /// It was used at once with a swing the client does not predict (`SUCCESS_SERVER`): the
-    /// swing also goes to the player.
-    SuccessServer,
-    /// Using it over time started (`CONSUME`).
-    Started,
-}
+pub use crate::state::using::Used;
 
 /// `ServerPlayerGameMode.useItem` of the items that need entities: boats, the carrot on a
 /// stick, thrown items, rockets, fishing rods, equipment swaps, and items used over time.
+/// A use that changed the held stack sends the whole inventory menu unless the player now
+/// uses it over time (`sendAllDataToRemote`).
 pub fn use_item(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    cx: &mut MobContext,
+    network_ids: &NetworkIds,
+    player: EntityId,
+    hand: Hand,
+) {
+    let i = hand_index(ents, player, hand);
+    let before = ents.player(player).map(|p| p.inventory.get(i).clone());
+    use_held(level, ents, env, cx, network_ids, player, hand);
+    if let Some(before) = before
+        && let Some(p) = ents.player_mut(player)
+        && p.survival.using_item.is_none()
+        && !item::matches(&before, p.inventory.get(i))
+    {
+        let sink = std::sync::Arc::clone(&p.connection.sink);
+        p.inventory.send_all(sink.as_ref());
+    }
+}
+
+fn use_held(
     level: &Level,
     ents: &mut Entities,
     env: &mut Env<'_>,
@@ -250,7 +262,7 @@ pub fn use_item(
             crate::fishing::use_rod(level, ents, env, cx, network_ids, player, &mut stack, hand);
         let _ = take_held(ents, player, hand);
         used
-    } else if !crate::consumable::is_consumable(&stack)
+    } else if !soulshale_item::consumable::is_consumable(&stack)
         && let Some(slot) = crate::elytra::swappable_slot(&stack)
     {
         crate::elytra::swap_with_equipment(ents, env, player, &mut stack, slot)
@@ -291,7 +303,7 @@ fn swing_after_use(
         return;
     }
     p.survival.attack_ticker = 0;
-    env.out.push(crate::survival::Effect::Tracking {
+    env.out.push(crate::output::Effect::Tracking {
         entity: player,
         with_self,
         packet: soulshale_protocol::SharedPacket::of(
@@ -310,6 +322,7 @@ fn swing_after_use(
 fn launched_projectile(stack: &ItemStack) -> Option<&'static str> {
     Some(match item::item_id(stack).name() {
         "minecraft:snowball" => "minecraft:snowball",
+        "minecraft:ice_ball" => "minecraft:ice_ball",
         "minecraft:egg" | "minecraft:blue_egg" | "minecraft:brown_egg" => "minecraft:egg",
         "minecraft:experience_bottle" => "minecraft:experience_bottle",
         "minecraft:ender_pearl" => "minecraft:ender_pearl",
@@ -400,9 +413,9 @@ pub fn use_item_on(
         );
         if placed {
             // `gameEvent(ENTITY_PLACE, pos, Context.of(player, blockBelow))`.
-            crate::survival::game_event(
+            crate::output::game_event(
                 env.out,
-                crate::level::game_event::events().entity_place,
+                crate::game_events::events().entity_place,
                 Vec3::new(
                     f64::from(pos.x) + 0.5,
                     f64::from(pos.y) + 0.5,
@@ -426,10 +439,12 @@ pub fn use_item_on(
         award_used(ents, player, before.item);
         after_use(ents, env, player, hand, &before);
         if let Some(p) = ents.player_mut(player) {
-            use crate::advancements::trigger::Event;
+            use crate::state::advancements::trigger::Event;
+            let state = level.block(pos);
             p.advancements
-                .trigger(Event::ItemUsedOnBlock(pos, before.clone()));
-            p.advancements.trigger(Event::AnyBlockUse(pos, after));
+                .trigger(Event::ItemUsedOnBlock(pos, state, before.clone()));
+            p.advancements
+                .trigger(Event::AnyBlockUse(pos, state, after));
         }
     }
     if used {

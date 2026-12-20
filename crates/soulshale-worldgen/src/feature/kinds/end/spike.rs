@@ -3,6 +3,8 @@
 //! The End crystal on top of each pillar is stored with the chunk as entity NBT, with the
 //! bedrock and fire under and in it.
 
+use soulshale_base::jcast;
+use soulshale_data::block::property::{EAST, NORTH, SOUTH, WEST};
 use std::sync::LazyLock;
 
 use serde_json::Value;
@@ -12,7 +14,7 @@ use soulshale_data::block::{BlockState, ids};
 
 use crate::Error;
 use crate::blocks::BlockSet;
-use crate::feature::kinds::vegetation::util::{parse_block_pos, shuffle, with_bool};
+use crate::feature::kinds::vegetation::util::{parse_block_pos, shuffle};
 use crate::feature::region::WorldGenRegion;
 use crate::feature::{FeatureContext, FeatureParser, FeatureType, bool_or, field, int_or};
 
@@ -50,17 +52,21 @@ impl EndSpike {
 
 /// `EndSpikeFeature.getSpikesForLevel`: the ten spikes the world seed gives (Vanilla caches
 /// them per seed; computing them is cheaper than a lookup here).
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Vanilla's (float)/(double)/(byte) casts of small counters and indices, bit for bit"
+)]
 pub fn spikes_for_seed(seed: i64) -> [EndSpike; NUMBER_OF_SPIKES] {
     let key = LegacyRandom::new(seed).next_long() & 0xFFFF;
     // `SpikeCacheLoader.load(key)`.
-    let mut sizes: [i32; NUMBER_OF_SPIKES] = std::array::from_fn(|i| i as i32);
+    let mut sizes: [i32; NUMBER_OF_SPIKES] = std::array::from_fn(jcast::len);
     shuffle(&mut sizes, &mut LegacyRandom::new(key));
     std::array::from_fn(|i| {
         let angle = 2.0 * (-std::f64::consts::PI + (std::f64::consts::PI / 10.0) * i as f64);
         let size = sizes[i];
         EndSpike {
-            center_x: (SPIKE_DISTANCE * soulshale_base::jmath::cos(angle)).floor() as i32,
-            center_z: (SPIKE_DISTANCE * soulshale_base::jmath::sin(angle)).floor() as i32,
+            center_x: jcast::d2i((SPIKE_DISTANCE * soulshale_base::jmath::cos(angle)).floor()),
+            center_z: jcast::d2i((SPIKE_DISTANCE * soulshale_base::jmath::sin(angle)).floor()),
             radius: 2 + size / 3,
             height: 76 + size * 3,
             guarded: size == 1 || size == 2,
@@ -72,10 +78,10 @@ pub fn spikes_for_seed(seed: i64) -> [EndSpike; NUMBER_OF_SPIKES] {
 static IRON_BARS: LazyLock<[BlockState; 16]> = LazyLock::new(|| {
     std::array::from_fn(|mask| {
         let bars = ids::IRON_BARS.default_state();
-        let bars = with_bool(bars, "north", mask & 1 != 0);
-        let bars = with_bool(bars, "south", mask & 2 != 0);
-        let bars = with_bool(bars, "west", mask & 4 != 0);
-        with_bool(bars, "east", mask & 8 != 0)
+        let bars = bars.set(NORTH, mask & 1 != 0);
+        let bars = bars.set(SOUTH, mask & 2 != 0);
+        let bars = bars.set(WEST, mask & 4 != 0);
+        bars.set(EAST, mask & 8 != 0)
     })
 });
 

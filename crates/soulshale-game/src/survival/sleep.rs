@@ -14,6 +14,10 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, MobActions, MobVillage, RidingActions};
+
+use soulshale_data::block::property::{EXTENDED, OCCUPIED, PART};
+use soulshale_data::block::values::BedPart;
 use std::sync::Arc;
 
 use soulshale_base::{Aabb, BlockPos, Vec3};
@@ -23,7 +27,6 @@ use soulshale_protocol::SharedPacket;
 use soulshale_protocol::packets::play::clientbound::{Animate, SystemChat};
 use soulshale_protocol::text::Component;
 use soulshale_world::entity::{EntityId, Pose};
-use soulshale_worldgen::behaviour::StateExt;
 
 use crate::advancements::trigger::{Event, TriggerKind};
 use crate::block::bed::{self, BedRule, PlayerBlockUse};
@@ -35,12 +38,7 @@ use crate::survival::player::RespawnConfig;
 /// `ClientboundAnimatePacket.WAKE_UP`.
 const WAKE_UP: u8 = 0;
 
-/// `SleepStatus`: the players of a world that count and those asleep.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SleepStatus {
-    active: i32,
-    sleeping: i32,
-}
+pub use crate::state::survival::sleep::SleepStatus;
 
 impl SleepStatus {
     /// `sleepersNeeded`: at least one, else the share of the active players.
@@ -65,7 +63,6 @@ impl SleepStatus {
         self.active = 0;
         self.sleeping = 0;
         let mut ignored = 0;
-        // Vanished players neither count nor are needed, like spectators.
         for (_, p) in level.entities.all_players() {
             if !p.unseen() {
                 self.active += 1;
@@ -83,20 +80,6 @@ impl SleepStatus {
         (old_sleeping > 0 || self.sleeping > 0)
             && (old_active != self.active || old_sleeping != self.sleeping)
     }
-}
-
-/// Whether the player sleeps (`isSleeping`).
-pub fn is_sleeping(level: &Level, player: EntityId) -> bool {
-    level
-        .entities
-        .player(player)
-        .is_some_and(|p| p.survival.sleeping_pos.is_some())
-}
-
-/// `getSleepTimer` of a sleeping player (cats wait for 100 before their morning gift).
-pub fn sleep_timer(level: &Level, player: EntityId) -> Option<i32> {
-    let s = &level.entities.player(player)?.survival;
-    s.sleeping_pos.map(|_| s.sleep_timer)
 }
 
 fn send_overlay(level: &Level, player: EntityId, message: Component) {
@@ -177,7 +160,7 @@ fn use_bed(level: &mut Level, player: EntityId, pos: BlockPos, hooks: &dyn GameH
         }
         return;
     }
-    if state.flag("occupied") {
+    if state.flag(OCCUPIED) {
         if !kick_villager_out_of_bed(level, pos) {
             send_overlay(level, player, translatable("block.minecraft.bed.occupied"));
         }
@@ -210,7 +193,7 @@ fn kick_villager_out_of_bed(level: &mut Level, pos: BlockPos) -> bool {
             && level
                 .entities
                 .mob(id)
-                .is_some_and(crate::mob::fam::village::villager::is_villager_sleeping)
+                .is_some_and(Game::is_villager_sleeping)
         {
             found = Some(id);
         }
@@ -219,7 +202,7 @@ fn kick_villager_out_of_bed(level: &mut Level, pos: BlockPos) -> bool {
         return false;
     };
     if let Some(m) = level.entities.mob_mut(villager) {
-        crate::mob::fam::village::villager::kick_out(m);
+        Game::kick_out(m);
     }
     true
 }
@@ -299,7 +282,7 @@ fn monsters_near(level: &Level, player: EntityId, pos: BlockPos) -> bool {
             || level.entities.mob(id).is_some_and(|m| {
                 (m.anger_target.is_some() && m.anger_target == uuid)
                     || (level.settings.universal_anger
-                        && crate::mob::common::is_angry(m, game_time)
+                        && Game::is_angry(m, game_time)
                         && m.anger_target.is_none())
             });
     });
@@ -314,13 +297,15 @@ fn free_at(level: &Level, pos: BlockPos) -> bool {
         return false;
     }
     if block == ids::PISTON || block == ids::STICKY_PISTON {
-        return state.value("extended") != Some("false");
+        return state.get(EXTENDED) != Some(false);
     }
     let full = state.has(soulshale_data::block::flags::COLLISION_FULL_BLOCK);
     !(full
         && !crate::survival::blocks::never_suffocating(block)
-        && crate::player::play::game_data()
-            .is_none_or(|d| d.block_in_tag(block.0, "minecraft:causes_suffocation")))
+        && level.game_data().is_none_or(|d| {
+            d.tags
+                .block(block.0, soulshale_data::tags::block::CAUSES_SUFFOCATION)
+        }))
 }
 
 /// A plugin's `startSleepInBed(pos, force)` (Bukkit's `HumanEntity.sleep`) on the bed at `pos`
@@ -338,7 +323,7 @@ pub fn plugin_sleep(
         return false;
     }
     let mut pos = pos;
-    if state.value("part") != Some("head") {
+    if state.get(PART) != Some(BedPart::Head) {
         let [x, _, z] = bed::facing(state).normal();
         pos = pos.offset(x, 0, z);
         state = level.block(pos);
@@ -449,9 +434,9 @@ fn start_sleeping(level: &mut Level, player: EntityId, pos: BlockPos) -> bool {
         return false;
     };
     if level.entities.vehicle_of(player).is_some() {
-        crate::riding::stop_riding_in_level(level, player);
+        Game::stop_riding_in_level(level, player);
     }
-    level.set_block_and_update(pos, state.set_flag("occupied", true));
+    level.set_block_and_update(pos, state.set(OCCUPIED, true));
     if let Some(mut e) = level.entities.store.get_mut(player) {
         e.set_pos(Vec3::new(
             f64::from(pos.x) + 0.5,
@@ -459,7 +444,7 @@ fn start_sleeping(level: &mut Level, player: EntityId, pos: BlockPos) -> bool {
             f64::from(pos.z) + 0.5,
         ));
         e.set_pose(Pose::Sleeping);
-        e.set_dims(crate::player::dimensions(Pose::Sleeping));
+        e.set_dims(crate::player_size::dimensions(Pose::Sleeping));
         e.set_velocity(Vec3::ZERO);
         e.mark_data_dirty();
     }
@@ -477,7 +462,7 @@ fn sync_position(level: &mut Level, player: EntityId) {
         return;
     };
     let flags = e.flags();
-    let mut body = crate::player::Body {
+    let mut body = crate::state::player::movement::Body {
         pos: e.pos(),
         velocity: e.velocity(),
         y_rot: e.rot().y_rot,
@@ -521,7 +506,7 @@ pub fn stop_sleep_in_bed(
         return;
     };
     let (network_id, uuid, at, yaw) = (e.network_id().0, e.uuid(), e.pos(), e.rot().y_rot);
-    level.output().nearby_packets.push((
+    level.output().push_nearby((
         at,
         64.0,
         SharedPacket::of(&Animate {
@@ -532,7 +517,7 @@ pub fn stop_sleep_in_bed(
     // `LivingEntity.stopSleeping`.
     let state = level.block(bed_pos);
     if level.is_loaded(bed_pos) && bed::is_bed(state) {
-        level.set_block_and_update(bed_pos, state.set_flag("occupied", false));
+        level.set_block_and_update(bed_pos, state.set(OCCUPIED, false));
         if bed::bed_rule(level, state, bed_pos).destroy_on_leave && bed::is_straw_bed(state) {
             destroy_straw_bed(level, bed_pos);
         }
@@ -549,9 +534,8 @@ pub fn stop_sleep_in_bed(
             f64::from(bed_pos.z) + 0.5 - stand.z,
         )
         .normalize();
-        let yaw = soulshale_base::math::wrap_degrees_f(
-            (crate::mob::atan2_deg(look.z, look.x) - 90.0) as f32,
-        );
+        let yaw =
+            soulshale_base::math::wrap_degrees_f((Game::atan2_deg(look.z, look.x) - 90.0) as f32);
         if let Some(mut e) = level.entities.store.get_mut(player) {
             e.set_pos(stand);
             let mut rot = e.as_ref().rot();
@@ -569,7 +553,7 @@ pub fn stop_sleep_in_bed(
     if let Some(mut e) = level.entities.store.get_mut(player) {
         if !dead {
             e.set_pose(Pose::Standing);
-            e.set_dims(crate::player::dimensions(Pose::Standing));
+            e.set_dims(crate::player_size::dimensions(Pose::Standing));
         }
         e.mark_data_dirty();
     }

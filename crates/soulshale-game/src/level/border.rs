@@ -113,36 +113,8 @@ pub enum Status {
     Stationary,
 }
 
-/// `BorderExtent`: a static size or a size moving between two sizes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Extent {
-    Static(f64),
-    Moving {
-        from: f64,
-        to: f64,
-        lerp_begin: i64,
-        lerp_end: i64,
-        lerp_duration: f64,
-        lerp_progress: i64,
-        size: f64,
-        previous_size: f64,
-    },
-}
-
-/// `WorldBorder`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WorldBorder {
-    damage_per_block: f64,
-    safe_zone: f64,
-    warning_time: i32,
-    warning_blocks: i32,
-    center_x: f64,
-    center_z: f64,
-    absolute_max_size: i32,
-    extent: Extent,
-    /// `SavedData.isDirty`.
-    dirty: bool,
-}
+use crate::state::level::border::Extent;
+pub use crate::state::level::border::WorldBorder;
 
 impl Default for WorldBorder {
     fn default() -> Self {
@@ -517,12 +489,28 @@ impl super::Level {
             pos: [x, size, z],
             ..crate::hooks::Place::default()
         };
-        let kind = soulshale_abi::events::event::BORDER_SIZE_FINISH;
-        crate::block::hook_events::fire(self, kind, || crate::hooks::Event {
+        let kind = crate::hooks::EventKind::BorderSizeFinish;
+        crate::block::hook_events::fire(self, kind, |base| crate::hooks::Event {
             from: place(from),
             to: place(size),
-            ..crate::hooks::Event::default()
+            ..base
         });
+    }
+}
+
+/// `ClientboundInitializeBorderPacket`.
+pub fn initialize_packet(
+    border: &WorldBorder,
+) -> soulshale_protocol::packets::play::clientbound::InitializeBorder {
+    soulshale_protocol::packets::play::clientbound::InitializeBorder {
+        center_x: border.center_x(),
+        center_z: border.center_z(),
+        old_size: border.size(),
+        new_size: border.lerp_target(),
+        lerp_time: border.lerp_time(),
+        absolute_max_size: border.absolute_max_size(),
+        warning_blocks: border.warning_blocks(),
+        warning_time: border.warning_time(),
     }
 }
 

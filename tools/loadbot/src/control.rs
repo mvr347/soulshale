@@ -1,16 +1,17 @@
 //! Control lines of the bots (`say` on stdin: chat, commands, block actions) and the
 //! `--log-chat` output.
 
-use soulshale_protocol::codec::write_str;
+use soulshale_protocol::codec::{Encode, write_str, write_varint};
 use soulshale_protocol::ids;
 use soulshale_protocol::packets::play::serverbound::{
-    Attack, ContainerClick, ContainerClose, ContainerInput, DigAction, Hand, HashedStack, Input,
-    Interact, MoveFlags, MovePlayerPosRot, PlayerAction, PlayerActionPacket, PlayerCommand,
-    PlayerInput, Punch, SetCarriedItem, UseItem, UseItemOn,
+    Attack, CommandSuggestion, ContainerClick, ContainerClose, ContainerInput, CustomClickAction,
+    DigAction, Hand, HashedStack, Input, Interact, MoveFlags, MovePlayerPosRot, PickItemFromBlock,
+    PlayerAction, PlayerActionPacket, PlayerCommand, PlayerInput, Punch, SetCarriedItem, UseItem,
+    UseItemOn,
 };
-use soulshale_protocol::types::{BlockPos, LpVec3, Vec3};
+use soulshale_protocol::types::{BlockPos, Identifier, LpVec3, RawBytes, Vec3};
 
-use crate::bot::{BotResult, Conn, body, chat_body, next};
+use crate::bot::{BotResult, Conn, body, next};
 
 /// The text of a `say` line for the bot `bot`: all of it, the rest after `@<bot> `, or `None`
 /// when it is addressed to another bot.
@@ -35,8 +36,11 @@ pub(crate) fn log_text(bot: &str, kind: &str, json: &str, name: Option<&str>) {
     println!("{line}");
 }
 
-/// Sends one `say` text: a block action (`!dig`, `!use`, `!slot`), a click into the menu
-/// `screen` opened last (`!click <slot> [button]`, `!close`), a player action (see
+/// Sends one `say` text: a block action (`!dig`, `!use`, `!slot`, `!pick <x> <y> <z>`: a
+/// middle click on the block), a click into the menu
+/// `screen` opened last (`!click <slot> [button]`, `!shift <slot>`, `!close`), a tab completion
+/// request (`!tab <line>`, the answer in the view's effects), a dialog's custom click
+/// (`!customclick <id> [key=value ...]`, see [`click_payload`]), a player action (see
 /// [`player_action`]), a command or chat.
 pub(crate) fn say(conn: &mut Conn, text: &str, sequence: &mut i32, screen: i32) -> BotResult<()> {
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -59,6 +63,14 @@ pub(crate) fn say(conn: &mut Conn, text: &str, sequence: &mut i32, screen: i32) 
                     pos,
                     direction: 1,
                     sequence: next(sequence),
+                })?;
+            }
+        }
+        Some("!pick") => {
+            if let Some(pos) = pos() {
+                conn.queue(&PickItemFromBlock {
+                    pos,
+                    include_data: false,
                 })?;
             }
         }
@@ -96,9 +108,35 @@ pub(crate) fn say(conn: &mut Conn, text: &str, sequence: &mut i32, screen: i32) 
                 })?;
             }
         }
+        Some("!shift") => {
+            if let Some(slot) = num(1).and_then(|n| i16::try_from(n).ok()) {
+                // A shift-click: the stack moves to the other part of the menu.
+                conn.queue(&ContainerClick {
+                    container_id: screen,
+                    state_id: 0,
+                    slot,
+                    button: 0,
+                    input: ContainerInput::QuickMove,
+                    changed: Vec::new(),
+                    carried: HashedStack { item: None },
+                })?;
+            }
+        }
+        Some("!tab") => conn.queue(&CommandSuggestion {
+            id: 1,
+            command: text.strip_prefix("!tab ").unwrap_or_default().to_owned(),
+        })?,
         Some("!close") => conn.queue(&ContainerClose {
             container_id: screen,
         })?,
+        Some("!customclick") => {
+            if let Some(id) = words.get(1).and_then(|id| Identifier::new(id).ok()) {
+                conn.queue(&CustomClickAction {
+                    id,
+                    payload: RawBytes(click_payload(words.get(2..).unwrap_or_default())),
+                })?;
+            }
+        }
         _ => match text.strip_prefix('/') {
             Some(command) => {
                 let mut b = body(ids::play::serverbound::CHAT_COMMAND);
@@ -113,6 +151,7 @@ pub(crate) fn say(conn: &mut Conn, text: &str, sequence: &mut i32, screen: i32) 
 
 /// The player actions of `say`: `!useitem` (a click into the air), `!swing` (punch), `!drop [all]`,
 /// `!swap` (hands), `!release` (stop using an item), `!finish x y z` (stop digging),
+/// `!abort x y z` (give up digging),
 /// `!attack <entity id>`, `!interact <entity id>`, `!sneak`/`!unsneak`, `!sprint`/`!unsprint`
 /// and `!move x y z [yaw pitch]` (one position update). `false` for other texts.
 fn player_action(conn: &mut Conn, words: &[&str], sequence: &mut i32) -> BotResult<bool> {
@@ -150,14 +189,14 @@ fn player_action(conn: &mut Conn, words: &[&str], sequence: &mut i32) -> BotResu
         Some("!drop") => dig(conn, DigAction::DropItem, origin, sequence)?,
         Some("!swap") => dig(conn, DigAction::SwapItemWithOffhand, origin, sequence)?,
         Some("!release") => dig(conn, DigAction::ReleaseUseItem, origin, sequence)?,
-        Some("!finish") => {
+        Some(word @ ("!finish" | "!abort")) => {
             if let (Some(x), Some(y), Some(z)) = (num(1), num(2), num(3)) {
-                dig(
-                    conn,
-                    DigAction::StopDestroyBlock,
-                    BlockPos { x, y, z },
-                    sequence,
-                )?;
+                let action = if word == "!finish" {
+                    DigAction::StopDestroyBlock
+                } else {
+                    DigAction::AbortDestroyBlock
+                };
+                dig(conn, action, BlockPos { x, y, z }, sequence)?;
             }
         }
         Some("!attack") => {
@@ -206,4 +245,51 @@ fn player_action(conn: &mut Conn, words: &[&str], sequence: &mut i32) -> BotResu
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// The payload of a custom click as the client sends a dialog's inputs: a network NBT compound
+/// of `key=value` pairs (`true`/`false` a byte as a boolean input, a number ending in `f` a
+/// float as a number range, anything else a string as a text input).
+fn click_payload(pairs: &[&str]) -> Vec<u8> {
+    let mut b = vec![10];
+    for (key, value) in pairs.iter().filter_map(|p| p.split_once('=')) {
+        let float = value.strip_suffix('f').and_then(|v| v.parse::<f32>().ok());
+        let tag: u8 = match (value, float) {
+            ("true" | "false", _) => 1,
+            (_, Some(_)) => 5,
+            _ => 8,
+        };
+        b.push(tag);
+        nbt_str(&mut b, key);
+        match (tag, float) {
+            (1, _) => b.push(u8::from(value == "true")),
+            (5, Some(f)) => b.extend_from_slice(&f.to_be_bytes()),
+            _ => nbt_str(&mut b, value),
+        }
+    }
+    b.push(0);
+    b
+}
+
+/// A string as NBT writes it: its length as an unsigned short, then its (ASCII) bytes.
+fn nbt_str(b: &mut Vec<u8>, s: &str) {
+    let len = u16::try_from(s.len()).unwrap_or(u16::MAX);
+    b.extend_from_slice(&len.to_be_bytes());
+    b.extend_from_slice(&s.as_bytes()[..usize::from(len)]);
+}
+
+/// An unsigned `chat` message: message, timestamp, salt, no signature, no acknowledgements.
+pub(crate) fn chat_body(message: &str) -> Vec<u8> {
+    let mut b = body(ids::play::serverbound::CHAT);
+    write_str(&mut b, message);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+    millis.encode(&mut b);
+    0i64.encode(&mut b);
+    false.encode(&mut b);
+    write_varint(&mut b, 0);
+    b.extend_from_slice(&[0, 0, 0]);
+    b.push(0);
+    b
 }

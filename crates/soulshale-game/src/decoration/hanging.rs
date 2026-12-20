@@ -16,39 +16,17 @@ use soulshale_protocol::packets::play::serverbound::Hand;
 use soulshale_world::entity::{EntityId, Rotation};
 
 use super::{Decor, DecorData, counter_clockwise, data_2d, from_3d, horizontal};
-use crate::entities::Entities;
+use crate::entity_data::DataWriter;
+use crate::entity_data::serializer;
 use crate::item::ItemStack;
-use crate::level::Level;
 use crate::mob::animal::Interaction;
 use crate::mob::{MobContext, WorldAction};
-use crate::player::encode::{DataWriter, serializer};
-use crate::survival::damage::{DamageSource, tag};
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::{DamageSource, tag};
 
-/// What every block-attached entity keeps (`BlockAttachedEntity`, `HangingEntity`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Attached {
-    /// `pos`: the block it hangs in.
-    pub pos: BlockPos,
-    /// `DATA_DIRECTION` (south for cushions, which have none).
-    pub direction: Direction,
-    /// `ticksSinceLastCheck`.
-    pub checks: i32,
-}
-
-/// An item frame (`ItemFrame`, `GlowItemFrame` by its type).
-#[derive(Clone, Debug)]
-pub struct Frame {
-    pub attached: Attached,
-    /// `DATA_ITEM`.
-    pub item: ItemStack,
-    /// `DATA_ROTATION` (0–7).
-    pub rotation: i32,
-    /// `dropChance`.
-    pub drop_chance: f32,
-    /// `fixed`.
-    pub fixed: bool,
-}
+pub use crate::state::decoration::hanging::{Attached, Frame, Painting};
 
 impl PartialEq for Frame {
     fn eq(&self, other: &Frame) -> bool {
@@ -89,14 +67,6 @@ impl Frame {
             self.rotation % 8 + 1
         }
     }
-}
-
-/// A painting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Painting {
-    pub attached: Attached,
-    /// `minecraft:painting_variant` id.
-    pub variant: u32,
 }
 
 /// The rotation of a hanging entity facing `direction` (`setDirection`).
@@ -156,15 +126,19 @@ fn frame_box(pos: BlockPos, direction: Direction, map: bool) -> Aabb {
 }
 
 /// The width and height of a painting variant in blocks.
-pub fn variant_size(variant: u32) -> (i32, i32) {
-    crate::player::play::game_data()
-        .and_then(|d| d.painting_variants.get(variant as usize).copied())
+pub fn variant_size(data: Option<&soulshale_gamedata::GameData>, variant: u32) -> (i32, i32) {
+    data.and_then(|d| d.painting_variants.get(variant as usize).copied())
         .unwrap_or((1, 1))
 }
 
 /// `Painting.calculateBoundingBox`.
-fn painting_box(pos: BlockPos, direction: Direction, variant: u32) -> Aabb {
-    let (w, h) = variant_size(variant);
+fn painting_box(
+    data: Option<&soulshale_gamedata::GameData>,
+    pos: BlockPos,
+    direction: Direction,
+    variant: u32,
+) -> Aabb {
+    let (w, h) = variant_size(data, variant);
     let wall = relative(center_of(pos), direction, -0.46875);
     let offset = |size: i32| if size % 2 == 0 { 0.5 } else { 0.0 };
     let position = relative(
@@ -180,7 +154,11 @@ fn painting_box(pos: BlockPos, direction: Direction, variant: u32) -> Aabb {
 }
 
 /// The bounding box of a hanging entity (`calculateBoundingBox`).
-pub fn bounding_box(kind: EntityTypeId, data: &DecorData) -> Option<Aabb> {
+pub fn bounding_box(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    kind: EntityTypeId,
+    data: &DecorData,
+) -> Option<Aabb> {
     let _ = kind;
     match data {
         DecorData::Frame(f) => Some(frame_box(
@@ -189,6 +167,7 @@ pub fn bounding_box(kind: EntityTypeId, data: &DecorData) -> Option<Aabb> {
             f.has_framed_map(),
         )),
         DecorData::Painting(p) => Some(painting_box(
+            game_data,
             p.attached.pos,
             p.attached.direction,
             p.variant,
@@ -198,10 +177,11 @@ pub fn bounding_box(kind: EntityTypeId, data: &DecorData) -> Option<Aabb> {
 }
 
 /// `getPopBox`: frames without the map's larger box.
-fn pop_box(data: &DecorData) -> Option<Aabb> {
+fn pop_box(game_data: Option<&soulshale_gamedata::GameData>, data: &DecorData) -> Option<Aabb> {
     match data {
         DecorData::Frame(f) => Some(frame_box(f.attached.pos, f.attached.direction, false)),
         DecorData::Painting(p) => Some(painting_box(
+            game_data,
             p.attached.pos,
             p.attached.direction,
             p.variant,
@@ -218,7 +198,7 @@ fn level_collision(level: &Level, aabb: &Aabb) -> bool {
 
 /// `isSolid() || DiodeBlock.isDiode(state)`.
 fn supporting(state: soulshale_data::block::BlockState) -> bool {
-    crate::block::is_solid(state) || crate::level::signal::is_diode(state)
+    crate::block_types::is_solid(state) || crate::level::signal::is_diode(state)
 }
 
 /// `canCoexist(allowIntersectingSameType)`: no other hanging entity in the pop box of the same
@@ -263,7 +243,7 @@ pub fn survives(
     kind: EntityTypeId,
     data: &DecorData,
 ) -> bool {
-    let Some(pop) = pop_box(data) else {
+    let Some(pop) = pop_box(level.game_data(), data) else {
         return true;
     };
     match data {
@@ -276,7 +256,7 @@ pub fn survives(
             }
             let dir = f.attached.direction;
             let state = level.block(f.attached.pos.relative(dir.opposite()));
-            let ok = crate::block::is_solid(state)
+            let ok = crate::block_types::is_solid(state)
                 || horizontal(dir) && crate::level::signal::is_diode(state);
             ok && can_coexist(ents, me, kind, dir, &pop, true)
         }
@@ -332,6 +312,7 @@ pub fn use_on(
     infinite: bool,
     hand: u32,
 ) -> Placed {
+    let level_data = level.game_data_arc().cloned();
     let at = pos.relative(face);
     let frame = kind == ids::ITEM_FRAME || kind == ids::GLOW_ITEM_FRAME;
     let may_place = if frame {
@@ -343,7 +324,10 @@ pub fn use_on(
         return Placed::Fail;
     }
     let mut decor = if frame {
-        Decor::new(DecorData::Frame(Box::new(Frame::new(at, face))))
+        Decor::new(
+            &level.seeds,
+            DecorData::Frame(Box::new(Frame::new(at, face))),
+        )
     } else {
         // The candidate painting is the new entity: its random picked the variant.
         match create_painting(level, at, face) {
@@ -367,13 +351,14 @@ pub fn use_on(
         return Placed::Consume;
     }
     let network_ids = std::sync::Arc::clone(level.network_ids_arc());
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(&level.seeds);
     let rot = match &decor.data {
         DecorData::Frame(f) => rotation_of(kind, f.attached.direction),
         DecorData::Painting(p) => rotation_of(kind, p.attached.direction),
         _ => Rotation::default(),
     };
     let id = super::spawn(
+        level_data.as_deref(),
         &mut level.entities,
         &network_ids,
         kind,
@@ -382,7 +367,12 @@ pub fn use_on(
         rot,
         decor,
     );
-    super::stand::apply_entity_data_component(&mut level.entities, id, stack);
+    super::stand::apply_entity_data_component(
+        level_data.as_deref(),
+        &mut level.entities,
+        id,
+        stack,
+    );
     // Bukkit's `HangingPlaceEvent`: cancelled, nothing is placed and the item stays.
     let placing = crate::gameplay_actions::Placing {
         player,
@@ -392,7 +382,7 @@ pub fn use_on(
         item: stack,
     };
     if !level.place_event(crate::gameplay_actions::action::HANGING_PLACE, id, &placing)
-        || !level.spawned(id, soulshale_abi::events::spawn_reason::DEFAULT, 0)
+        || !level.spawned(id, crate::hooks::codes::spawn_reason::DEFAULT, 0)
     {
         return Placed::Fail;
     }
@@ -417,12 +407,12 @@ pub fn use_on(
             pos.y,
             pos.z,
             sound_id(sound),
-            crate::level::SOUND_NEUTRAL,
+            crate::output::SOUND_NEUTRAL,
             1.0,
             1.0,
         );
     }
-    let event = crate::level::game_event::events().entity_place;
+    let event = crate::game_events::events().entity_place;
     level.game_event(
         event,
         pos,
@@ -435,7 +425,7 @@ pub fn use_on(
 }
 
 pub(crate) fn sound_id(name: &str) -> u16 {
-    u16::try_from(crate::survival::sound_event(name).0).unwrap_or(0)
+    u16::try_from(crate::output::sound_event(name).0).unwrap_or(0)
 }
 
 /// The `painting/variant` component of an item: a registry variant.
@@ -454,7 +444,7 @@ fn create_painting(
     pos: BlockPos,
     direction: Direction,
 ) -> Option<(Painting, LegacyRandom)> {
-    let data = crate::player::play::game_data()?;
+    let data = level.game_data()?;
     let placeable: Vec<u32> = data
         .registry_tags
         .get("minecraft:painting_variant")
@@ -464,7 +454,7 @@ fn create_painting(
     if placeable.is_empty() {
         return None;
     }
-    let mut random = LegacyRandom::new(crate::mob::new_entity_seed());
+    let mut random = LegacyRandom::new(crate::seeds::new_entity_seed(&level.seeds));
     let mut fits: Vec<u32> = placeable
         .into_iter()
         .filter(|&v| {
@@ -480,7 +470,7 @@ fn create_painting(
         })
         .collect();
     let area = |v: u32| {
-        let (w, h) = variant_size(v);
+        let (w, h) = variant_size(level.game_data(), v);
         w * h
     };
     let largest = fits.iter().map(|&v| area(v)).max()?;
@@ -535,7 +525,7 @@ fn spawn_at_location(ents: &Entities, env: &mut Env<'_>, id: EntityId, stack: It
         p.y,
         p.z + f64::from(sz as f32 * 0.15),
     );
-    super::spawn_item(env, pos, stack);
+    super::spawn_item(env, pos, stack, Some((e.uuid(), e.kind())));
 }
 
 /// `ItemFrame.removeFramedMap`.
@@ -563,7 +553,7 @@ fn set_item(
     env: &mut Env<'_>,
     cx: &mut MobContext,
     id: EntityId,
-    stack: ItemStack,
+    stack: &ItemStack,
 ) {
     let Some(DecorData::Frame(f)) = ents.decor_mut(id).map(|d| &mut d.data) else {
         return;
@@ -579,7 +569,7 @@ fn set_item(
     if let Some(mut e) = ents.store.get_mut(id) {
         e.mark_data_dirty();
     }
-    super::refresh_box(ents, id);
+    super::refresh_box(env.data, ents, id);
     if added && let Some(kind) = ents.store.get(id).map(|e| e.kind()) {
         super::play_sound(ents, env, id, &frame_sound(kind, "add_item"), 1.0, 1.0);
     }
@@ -596,7 +586,12 @@ pub fn held_item(ents: &Entities, id: EntityId) -> Option<&ItemStack> {
 
 /// `ItemFrame.getSlot(0).set` from a command (`/item`, `/loot`): the frame holds one of
 /// `stack`. Its sound and comparator update are left out. Whether `id` is a frame.
-pub fn set_frame_item(ents: &mut Entities, id: EntityId, stack: ItemStack) -> bool {
+pub fn set_frame_item(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    id: EntityId,
+    stack: &ItemStack,
+) -> bool {
     let Some(DecorData::Frame(f)) = ents.decor_mut(id).map(|d| &mut d.data) else {
         return false;
     };
@@ -608,7 +603,7 @@ pub fn set_frame_item(ents: &mut Entities, id: EntityId, stack: ItemStack) -> bo
     if let Some(mut e) = ents.store.get_mut(id) {
         e.mark_data_dirty();
     }
-    super::refresh_box(ents, id);
+    super::refresh_box(game_data, ents, id);
     true
 }
 
@@ -625,7 +620,7 @@ pub fn drop_item(
         return;
     };
     if kind == ids::PAINTING {
-        if !env.rules.bool(crate::survival::rules::Rule::ENTITY_DROPS) {
+        if !env.rules.bool(crate::rules::Rule::ENTITY_DROPS) {
             return;
         }
         super::play_sound(ents, env, id, "minecraft:entity.painting.break", 1.0, 1.0);
@@ -643,7 +638,7 @@ pub fn drop_item(
         cx,
         ents,
         id,
-        crate::level::game_event::events().block_change,
+        crate::game_events::events().block_change,
         caused_by,
     );
 }
@@ -668,8 +663,8 @@ fn drop_frame_item(
     if fixed {
         return;
     }
-    set_item(ents, env, cx, id, ItemStack::EMPTY);
-    if !env.rules.bool(crate::survival::rules::Rule::ENTITY_DROPS) {
+    set_item(ents, env, cx, id, &ItemStack::EMPTY);
+    if !env.rules.bool(crate::rules::Rule::ENTITY_DROPS) {
         if caused_by.is_none() {
             remove_framed_map(level, ents, id, &stack);
         }
@@ -755,19 +750,84 @@ pub fn hurt_frame(
         if crate::mob::combat::plugin_damage(Some(level), ents, env, id, source, amount).is_none() {
             return false;
         }
+        let Some(item) = held_item(ents, id) else {
+            return false;
+        };
+        let remove = crate::hooks::codes::item_frame_action::REMOVE;
+        let Some(dropped) = frame_change_event(ents, env, source.cause, id, remove, item) else {
+            return false;
+        };
+        if let Some(DecorData::Frame(f)) = ents.decor(id).map(|d| &d.data)
+            && dropped != f.item
+        {
+            let old = f.item.clone();
+            remove_framed_map(level, ents, id, &old);
+            set_frame_item(env.data, ents, id, &dropped);
+        }
         let kind = ents.store.get(id).map_or(ids::ITEM_FRAME, |e| e.kind());
         drop_frame_item(level, ents, env, cx, id, source.cause, false);
         game_event(
             cx,
             ents,
             id,
-            crate::level::game_event::events().block_change,
+            crate::game_events::events().block_change,
             source.cause,
         );
         super::play_sound(ents, env, id, &frame_sound(kind, "remove_item"), 1.0, 1.0);
         return true;
     }
     super::hurt_attached(level, ents, env, cx, id, source, amount)
+}
+
+/// Paper's `PlayerItemFrameChangeEvent` (`PLAYER_ITEM_FRAME_CHANGE`) before `player` puts
+/// `item` into frame `id`, takes it out or turns it (`action` one of
+/// `crate::hooks::codes::item_frame_action`); fired for players only. `None` when a plugin
+/// cancelled it, else the item to put in or drop (`item` or the one stack a plugin put in its
+/// place; turning keeps the item).
+fn frame_change_event(
+    ents: &Entities,
+    env: &Env<'_>,
+    player: Option<EntityId>,
+    id: EntityId,
+    action: u32,
+    item: &ItemStack,
+) -> Option<ItemStack> {
+    let kind = crate::hooks::EventKind::PlayerItemFrameChange;
+    // The entity's type, not the player rows: the clicking player's data is lent out of the
+    // entities while its packets are handled.
+    let Some(player) = player.filter(|&p| ents.store.loc(p).is_some_and(|l| l.kind == ids::PLAYER))
+    else {
+        return Some(item.clone());
+    };
+    let Some(hooks) = ents.hooks_for(kind) else {
+        return Some(item.clone());
+    };
+    let uuid = |id| ents.store.get(id).map_or(0, |e| e.uuid());
+    let mut ev = crate::hooks::Event {
+        player: uuid(player),
+        entity: uuid(id),
+        cause: action,
+        item: crate::hooks::item_snbt(item),
+        ..crate::hooks::Event::new(kind)
+    };
+    let world = crate::hooks::HookWorld {
+        level: env.hook_world.level,
+        entities: Some(ents),
+        player: None,
+        attributes: None,
+    };
+    hooks.event(world, &mut ev);
+    if ev.cancelled {
+        return None;
+    }
+    if action == crate::hooks::codes::item_frame_action::ROTATE {
+        return Some(item.clone());
+    }
+    let out = ev.item_out.as_deref().and_then(crate::hooks::parse_items);
+    Some(match out {
+        Some(mut list) => list.pop().map_or(ItemStack::EMPTY, |s| s.with_count(1)),
+        None => item.clone(),
+    })
 }
 
 /// `ItemFrame.interact`: puts the held item in, or turns the framed item.
@@ -802,16 +862,25 @@ pub fn interact_frame(
             // `InteractionResult.FAIL`.
             return Interaction::Consume;
         }
-        set_item(ents, env, cx, id, held);
+        let place = crate::hooks::codes::item_frame_action::PLACE;
+        let Some(put) = frame_change_event(ents, env, Some(player), id, place, &held) else {
+            return Interaction::Consume;
+        };
+        set_item(ents, env, cx, id, &put);
         game_event(
             cx,
             ents,
             id,
-            crate::level::game_event::events().block_change,
+            crate::game_events::events().block_change,
             Some(player),
         );
         crate::mob::animal::use_item(ents, player, hand);
         return Interaction::Success;
+    }
+    let rotate = crate::hooks::codes::item_frame_action::ROTATE;
+    let framed = f.item.clone();
+    if frame_change_event(ents, env, Some(player), id, rotate, &framed).is_none() {
+        return Interaction::Consume;
     }
     super::play_sound(ents, env, id, &frame_sound(kind, "rotate_item"), 1.0, 1.0);
     if let Some(DecorData::Frame(f)) = ents.decor_mut(id).map(|d| &mut d.data) {
@@ -826,7 +895,7 @@ pub fn interact_frame(
         cx,
         ents,
         id,
-        crate::level::game_event::events().block_change,
+        crate::game_events::events().block_change,
         Some(player),
     );
     Interaction::Success
@@ -878,7 +947,7 @@ pub fn tick_framed_map(level: &Level, ents: &mut Entities, env: &Env<'_>, id: En
             z: pos.z,
             y_rot,
             has_map,
-            invisible: crate::carried::map_invisible(inv),
+            invisible: crate::carried::map_invisible(env.data, inv),
         };
         let packet = maps.with(map, |d| {
             d.tick_carried_in(&carrier, &statics, env.game_time, Some(frame.clone()));
@@ -946,8 +1015,8 @@ pub fn load_frame(tag: &Compound, pos: Vec3) -> (Frame, bool) {
     };
     f.rotation = super::int(tag, "ItemRotation").unwrap_or(0).rem_euclid(8);
     f.drop_chance = super::float(tag, "ItemDropChance").unwrap_or(1.0);
-    f.fixed = super::flag(tag, "Fixed");
-    (f, super::flag(tag, "Invisible"))
+    f.fixed = tag.get_bool_or("Fixed", false);
+    (f, tag.get_bool_or("Invisible", false))
 }
 
 /// `BlockAttachedEntity.readAdditionalSaveData`: the stored block when it is within 16 blocks
@@ -962,13 +1031,13 @@ pub(crate) fn attached_pos(tag: &Compound, pos: Vec3) -> BlockPos {
 
 /// `Painting.addAdditionalSaveData`.
 pub fn save_painting(p: &Painting, out: &mut Compound) {
+    use soulshale_protocol::components_nbt::RegistryNames;
     out.insert("facing", data_2d(p.attached.direction) as i8);
     out.insert("block_pos", super::block_pos_tag(p.attached.pos));
-    use soulshale_protocol::components_nbt::RegistryNames;
     if let Some(name) = soulshale_protocol::item::InstalledRegistries
         .entry_name("minecraft:painting_variant", p.variant as usize)
     {
-        out.insert("variant", name.to_owned());
+        out.insert("variant", name.into_owned());
     }
 }
 
@@ -980,13 +1049,10 @@ pub fn load_painting(tag: &Compound, pos: Vec3) -> Painting {
         .get("variant")
         .and_then(Tag::as_str)
         .and_then(|n| {
-            let full = if n.contains(':') {
-                n.to_owned()
-            } else {
-                format!("minecraft:{n}")
-            };
-            soulshale_protocol::item::InstalledRegistries
-                .entry_id("minecraft:painting_variant", &full)
+            soulshale_protocol::item::InstalledRegistries.entry_id(
+                "minecraft:painting_variant",
+                &soulshale_data::registry::qualify(n),
+            )
         })
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0);

@@ -23,6 +23,7 @@
 //! searched the same tree for something else just before (another chunk), which is
 //! scheduling-dependent and not reproducible in Vanilla either.
 
+use soulshale_base::jcast;
 use soulshale_base::jmath;
 
 use super::climate::{Parameter, distance};
@@ -33,39 +34,81 @@ const DIMENSIONS: usize = 7;
 /// The R-tree; nodes `0..leaf_count` are the leaves in value order, subtrees follow.
 #[derive(Debug)]
 pub(crate) struct RTree {
-    /// Parameter space (bounding box) of every node.
-    spaces: Vec<[Parameter; DIMENSIONS]>,
     /// Children of every subtree as a range into `child_list` (empty for leaves).
     children: Vec<(u32, u32)>,
     child_list: Vec<u32>,
     /// The parameter space of each `child_list` entry, so a node's children are contiguous.
+    /// The only copy of the spaces: a leaf's is at its `leaf_slots` entry (a tree of one leaf
+    /// has just that entry).
     child_spaces: Vec<[Parameter; DIMENSIONS]>,
+    /// Per leaf: the index of its space in `child_spaces`.
+    leaf_slots: Vec<u32>,
     leaf_count: usize,
     root: usize,
 }
 
+/// One search of [`RTree::search_lowest_ranks`]: the ranks it prefers equally close leaves
+/// by and its best leaf so far as `(leaf, distance, rank)`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RankSearch<'a> {
+    pub(crate) ranks: &'a [u32],
+    pub(crate) best: (usize, i64, u32),
+}
+
+impl RankSearch<'_> {
+    /// Whether node `node` at `distance` may hold a better leaf than the best so far.
+    #[inline]
+    fn improves(&self, node: usize, distance: i64) -> bool {
+        distance < self.best.1 || (distance == self.best.1 && self.ranks[node] < self.best.2)
+    }
+}
+
+/// The tree while it is built, with the space of every node.
+struct Builder {
+    spaces: Vec<[Parameter; DIMENSIONS]>,
+    tree: RTree,
+}
+
 impl RTree {
     /// `RTree.create(values, childrenPerNode)` over the parameter spaces of the values.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "registry, table and node indices stay far below the id type's range"
+    )]
     pub(crate) fn build(leaves: &[[Parameter; DIMENSIONS]], children_per_node: usize) -> Self {
         assert!(!leaves.is_empty(), "need at least one value");
-        let mut tree = Self {
+        let mut builder = Builder {
             spaces: leaves.to_vec(),
-            children: vec![(0, 0); leaves.len()],
-            child_list: Vec::new(),
-            child_spaces: Vec::new(),
-            leaf_count: leaves.len(),
-            root: 0,
+            tree: Self {
+                children: vec![(0, 0); leaves.len()],
+                child_list: Vec::new(),
+                child_spaces: Vec::new(),
+                leaf_slots: vec![0; leaves.len()],
+                leaf_count: leaves.len(),
+                root: 0,
+            },
         };
-        tree.root = tree.build_node((0..leaves.len()).collect(), children_per_node);
+        builder.tree.root = builder.build_node((0..leaves.len()).collect(), children_per_node);
+        let mut tree = builder.tree;
+        if tree.is_leaf(tree.root) {
+            tree.leaf_slots[tree.root] = tree.child_spaces.len() as u32;
+            tree.child_spaces.push(leaves[tree.root]);
+        }
+        for (slot, &child) in tree.child_list.iter().enumerate() {
+            if tree.is_leaf(child as usize) {
+                tree.leaf_slots[child as usize] = slot as u32;
+            }
+        }
         // Grown by doubling while built; the overworld's trees are kept as long as the
         // generator lives (#313).
-        tree.spaces.shrink_to_fit();
         tree.children.shrink_to_fit();
         tree.child_list.shrink_to_fit();
         tree.child_spaces.shrink_to_fit();
         tree
     }
+}
 
+impl Builder {
     /// `RTree.build(dimensions, children, childrenPerNode)`.
     fn build_node(&mut self, mut children: Vec<usize>, children_per_node: usize) -> usize {
         if children.len() == 1 {
@@ -128,17 +171,25 @@ impl RTree {
         space.expect("SubTree needs at least one child")
     }
 
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "Vanilla's (float)/(double)/(byte) casts of small counters and indices, bit for bit"
+    )]
     fn push_subtree(&mut self, children: &[usize]) -> usize {
         let space = self.union_space(children.iter().copied());
-        let start = self.child_list.len() as u32;
-        self.child_list.extend(children.iter().map(|&c| c as u32));
+        let start = self.tree.child_list.len() as u32;
+        self.tree
+            .child_list
+            .extend(children.iter().map(|&c| c as u32));
         let spaces: Vec<_> = children.iter().map(|&c| self.spaces[c]).collect();
-        self.child_spaces.extend(spaces);
+        self.tree.child_spaces.extend(spaces);
         self.spaces.push(space);
-        self.children.push((start, children.len() as u32));
+        self.tree.children.push((start, children.len() as u32));
         self.spaces.len() - 1
     }
+}
 
+impl RTree {
     #[inline]
     fn is_leaf(&self, node: usize) -> bool {
         node < self.leaf_count
@@ -147,7 +198,7 @@ impl RTree {
     /// The parameter space of leaf `leaf` (a value index).
     #[inline]
     pub(crate) fn leaf_space(&self, leaf: usize) -> &[Parameter; DIMENSIONS] {
-        &self.spaces[leaf]
+        &self.child_spaces[self.leaf_slots[leaf] as usize]
     }
 
     /// Per leaf: its position in depth-first tree order, the order in which [`Self::search`]
@@ -169,27 +220,56 @@ impl RTree {
         ranks
     }
 
-    /// The leaf closest to `target` with its distance; of equally close leaves the one with
-    /// the lowest `ranks` entry (`ranks` is indexed by leaf).
-    pub(crate) fn search_lowest_rank(
-        &self,
-        target: &[i64; DIMENSIONS],
-        ranks: &[u32],
-    ) -> (usize, i64) {
-        if self.is_leaf(self.root) {
-            return (self.root, distance(&self.spaces[self.root], target));
+    /// [`Self::depth_first_ranks`] (indexed by leaf) extended to every node: a subtree's entry
+    /// is the lowest rank of its leaves.
+    pub(crate) fn node_ranks(&self, leaf_ranks: &[u32]) -> Vec<u32> {
+        let mut ranks = leaf_ranks.to_vec();
+        ranks.resize(self.children.len(), u32::MAX);
+        // A subtree is pushed after its children, so they come first.
+        for node in self.leaf_count..self.children.len() {
+            let (start, len) = self.children[node];
+            ranks[node] = self.child_list[start as usize..(start + len) as usize]
+                .iter()
+                .map(|&c| ranks[c as usize])
+                .min()
+                .unwrap_or(u32::MAX);
         }
-        let mut best = (0, i64::MAX, u32::MAX);
-        self.search_lowest_rank_in(self.root, target, ranks, &mut best);
-        (best.0, best.1)
+        ranks
     }
 
-    fn search_lowest_rank_in(
+    /// The distance of leaf `leaf` to `target`.
+    #[inline]
+    pub(crate) fn leaf_distance(&self, leaf: usize, target: &[i64; DIMENSIONS]) -> i64 {
+        distance(self.leaf_space(leaf), target)
+    }
+
+    /// For each search: the leaf closest to `target`, of equally close leaves the one with the
+    /// lowest rank (`ranks` is [`Self::node_ranks`]: per node, the lowest rank of its leaves),
+    /// with its distance and rank. The ranks of a search are distinct, so its answer is unique,
+    /// and the leaf a search starts with (`best`: any leaf with its distance and rank, best
+    /// one close to the answer) only narrows it down: subtrees that cannot hold a closer leaf,
+    /// or an equally close one of lower rank, are skipped. Searches with different ranks over
+    /// the same leaves share the distances.
+    pub(crate) fn search_lowest_ranks(
+        &self,
+        target: &[i64; DIMENSIONS],
+        searches: &mut [RankSearch<'_>],
+    ) {
+        if self.is_leaf(self.root) {
+            let distance = distance(self.leaf_space(self.root), target);
+            for search in searches {
+                search.best = (self.root, distance, search.ranks[self.root]);
+            }
+            return;
+        }
+        self.search_lowest_ranks_in(self.root, target, searches);
+    }
+
+    fn search_lowest_ranks_in(
         &self,
         node: usize,
         target: &[i64; DIMENSIONS],
-        ranks: &[u32],
-        best: &mut (usize, i64, u32),
+        searches: &mut [RankSearch<'_>],
     ) {
         let (start, len) = self.children[node];
         let range = start as usize..(start + len) as usize;
@@ -199,13 +279,17 @@ impl RTree {
         {
             let child = child as usize;
             let child_distance = distance(space, target);
-            if child_distance > best.1 {
+            if !searches.iter().any(|s| s.improves(child, child_distance)) {
                 continue;
             }
-            if !self.is_leaf(child) {
-                self.search_lowest_rank_in(child, target, ranks, best);
-            } else if child_distance < best.1 || ranks[child] < best.2 {
-                *best = (child, child_distance, ranks[child]);
+            if self.is_leaf(child) {
+                for search in searches.iter_mut() {
+                    if search.improves(child, child_distance) {
+                        search.best = (child, child_distance, search.ranks[child]);
+                    }
+                }
+            } else {
+                self.search_lowest_ranks_in(child, target, searches);
             }
         }
     }
@@ -219,7 +303,7 @@ impl RTree {
         }
         // Vanilla throws (NullPointerException) if no leaf is closer than `Long.MAX_VALUE`, which
         // needs absurd targets; fall back to the first value.
-        let candidate = candidate.map(|c| (c, distance(&self.spaces[c], target)));
+        let candidate = candidate.map(|c| (c, distance(self.leaf_space(c), target)));
         self.search_subtree(self.root, target, candidate)
             .map_or(0, |(leaf, _)| leaf)
     }
@@ -283,11 +367,15 @@ fn compare_spaces(
 }
 
 /// `RTree.bucketize(nodes, childrenPerNode)`.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Vanilla's (float)/(double)/(byte) casts of small counters and indices, bit for bit"
+)]
 fn bucketize(nodes: &[usize], children_per_node: usize) -> Vec<Vec<usize>> {
     let per_node = children_per_node as f64;
     let exponent = (jmath::log(nodes.len() as f64 - 0.01) / jmath::log(per_node)).floor();
-    let expected = jmath::pow(per_node, exponent) as i32;
-    let expected = expected.max(1) as usize;
+    let expected = jcast::d2i(jmath::pow(per_node, exponent));
+    let expected = jcast::index(expected.max(1));
     nodes.chunks(expected).map(<[usize]>::to_vec).collect()
 }
 

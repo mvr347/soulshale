@@ -2,13 +2,18 @@
 
 use soulshale_base::{BlockPos, ChunkPos, Direction};
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::{
+    EAST, EAST_REDSTONE, EAST_WALL, NORTH, NORTH_REDSTONE, NORTH_WALL, SOUTH, SOUTH_WALL,
+    STAIRS_SHAPE, UP, WEST, WEST_REDSTONE,
+};
+use soulshale_data::block::values::{RedstoneSide, StairsShape, WallSide};
 
-use super::*;
 use crate::blocks::parse_block_state;
 use crate::feature::region::{WorldGenRegion, flags as update};
 use crate::proto::ProtoChunk;
 use crate::random_state::RandomState;
 use crate::test_support::packs;
+use soulshale_block::*;
 
 fn state(text: &str) -> BlockState {
     let json = if text.starts_with('{') {
@@ -61,15 +66,12 @@ fn plants_need_their_support() {
 }
 
 #[test]
-fn mushrooms_see_no_light_only_without_sky() {
+fn mushrooms_need_a_center_support() {
     with_region(-64, 384, |level| {
-        put(level, ORIGIN.below(), "stone");
         assert!(!can_survive(level, state("brown_mushroom"), ORIGIN));
-        put(level, ORIGIN.below(), "mycelium");
+        put(level, ORIGIN.below(), "stone");
         assert!(can_survive(level, state("brown_mushroom"), ORIGIN));
-    });
-    with_region(0, 256, |level| {
-        put(level, ORIGIN.below(), "netherrack");
+        put(level, ORIGIN.below(), "mycelium");
         assert!(can_survive(level, state("red_mushroom"), ORIGIN));
     });
 }
@@ -96,10 +98,10 @@ fn connections_follow_neighbours() {
         put(level, ORIGIN.relative(Direction::East), "stone");
         put(level, ORIGIN.relative(Direction::North), "oak_fence");
         let fence = update_from_neighbour_shapes(level, state("oak_fence"), ORIGIN);
-        assert_eq!(fence.value("east"), Some("true"));
-        assert_eq!(fence.value("north"), Some("true"));
-        assert_eq!(fence.value("south"), Some("false"));
-        assert_eq!(fence.value("west"), Some("false"));
+        assert_eq!(fence.get(EAST), Some(true));
+        assert_eq!(fence.get(NORTH), Some(true));
+        assert_eq!(fence.get(SOUTH), Some(false));
+        assert_eq!(fence.get(WEST), Some(false));
 
         let wall_pos = ORIGIN.offset(5, 0, 0);
         put(
@@ -113,14 +115,14 @@ fn connections_follow_neighbours() {
             "cobblestone_wall",
         );
         let wall = update_from_neighbour_shapes(level, state("cobblestone_wall"), wall_pos);
-        assert_eq!(wall.value("north"), Some("low"));
-        assert_eq!(wall.value("south"), Some("low"));
-        assert_eq!(wall.value("east"), Some("none"));
-        assert_eq!(wall.value("up"), Some("false"));
+        assert_eq!(wall.get(NORTH_WALL), Some(WallSide::Low));
+        assert_eq!(wall.get(SOUTH_WALL), Some(WallSide::Low));
+        assert_eq!(wall.get(EAST_WALL), Some(WallSide::None));
+        assert_eq!(wall.get(UP), Some(false));
         put(level, wall_pos.above(), "stone");
         let wall = update_from_neighbour_shapes(level, state("cobblestone_wall"), wall_pos);
-        assert_eq!(wall.value("north"), Some("tall"));
-        assert_eq!(wall.value("up"), Some("false"));
+        assert_eq!(wall.get(NORTH_WALL), Some(WallSide::Tall));
+        assert_eq!(wall.get(UP), Some(false));
 
         // An outer corner: the stair behind faces west.
         let stairs_pos = ORIGIN.offset(-5, 0, 0);
@@ -134,7 +136,7 @@ fn connections_follow_neighbours() {
             state(r#"{"Name":"oak_stairs","Properties":{"facing":"north"}}"#),
             stairs_pos,
         );
-        assert_eq!(stairs.value("shape"), Some("outer_left"));
+        assert_eq!(stairs.get(STAIRS_SHAPE), Some(StairsShape::OuterLeft));
     });
 }
 
@@ -146,9 +148,9 @@ fn redstone_wire_connects() {
         }
         put(level, ORIGIN.relative(Direction::East), "redstone_wire");
         let wire = update_from_neighbour_shapes(level, state("redstone_wire"), ORIGIN);
-        assert_eq!(wire.value("east"), Some("side"));
-        assert_eq!(wire.value("west"), Some("side"));
-        assert_eq!(wire.value("north"), Some("none"));
+        assert_eq!(wire.get(EAST_REDSTONE), Some(RedstoneSide::Side));
+        assert_eq!(wire.get(WEST_REDSTONE), Some(RedstoneSide::Side));
+        assert_eq!(wire.get(NORTH_REDSTONE), Some(RedstoneSide::None));
     });
 }
 
@@ -158,7 +160,12 @@ fn waterlogged_blocks_schedule_water() {
         let slab = state(r#"{"Name":"oak_slab","Properties":{"waterlogged":"true"}}"#);
         update_from_neighbour_shapes(level, slab, ORIGIN);
         // `Fluids.WATER`.
-        assert!(level.chunk(ORIGIN).fluid_ticks().has(2, ORIGIN));
+        assert!(
+            level
+                .chunk(ORIGIN)
+                .fluid_ticks()
+                .has(crate::feature::kinds::terrain::fluid_water(), ORIGIN)
+        );
         put(level, ORIGIN.below(), "stone");
         let sand = state("sand");
         update_shape(

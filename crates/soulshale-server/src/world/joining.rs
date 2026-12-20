@@ -4,6 +4,62 @@
 use super::*;
 
 impl ServerWorld {
+    /// Commit the live data file of an online player in this world.
+    pub(crate) fn save_player_data(&self, global: &Global, uuid: u128) -> std::io::Result<bool> {
+        let Some(id) = self.level.entities.player_by_uuid(uuid) else {
+            return Ok(false);
+        };
+        self.players.save_data_now(&self.level, global, id)
+    }
+
+    pub(crate) fn restore_saved(
+        &mut self,
+        global: &Global,
+        player: u128,
+        stack: soulshale_game::item::ItemStack,
+        receipt: u128,
+    ) -> std::io::Result<bool> {
+        self.players
+            .restore_saved(&mut self.level, global, player, stack, receipt)
+    }
+
+    /// Paper's `Player.loadData` on an online player of this world: its saved data over the
+    /// live state ([`WorldPlayers::reload_player`]). A saved position other than the live one
+    /// moves the player there in this world as the server corrects a client that is
+    /// elsewhere (a teleport of cause `UNKNOWN`, with its event). `false` for a player that is
+    /// not in this world.
+    ///
+    /// [`WorldPlayers::reload_player`]: crate::players::WorldPlayers::reload_player
+    pub(crate) fn reload_player(
+        &mut self,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+        uuid: u128,
+    ) -> std::io::Result<bool> {
+        let Some(id) = self.level.entities.player_by_uuid(uuid) else {
+            return Ok(false);
+        };
+        let Some((pos, y_rot, x_rot)) = self.players.reload_player(&mut self.level, global, id)?
+        else {
+            return Ok(true);
+        };
+        if let Some(target) = crate::commands::local_target(&self.level.entities, self.id, id) {
+            let cause = soulshale_abi::events::teleport_cause::UNKNOWN;
+            let _ = crate::commands::exec::teleport_local(
+                &mut self.level,
+                &global.parts(),
+                &**frame,
+                &target,
+                pos,
+                0,
+                y_rot,
+                x_rot,
+                cause,
+            );
+        }
+        Ok(true)
+    }
+
     /// The chunk a joining player appears in: its saved position, else the world spawn.
     pub(super) fn spawn_chunk(&self, saved: Option<[f64; 3]>) -> ChunkPos {
         let pos = saved.map_or(self.players.level.spawn.0, |p| {
@@ -43,9 +99,11 @@ impl ServerWorld {
         self.update_urgent_spawns();
     }
 
-    /// The spawn areas of the logins and joins still waiting for them go before all other
-    /// chunk work ([`Chunks::set_urgent`]): a join into new terrain does not wait behind the
-    /// views of the players already online. Only the order of the work changes.
+    /// The spawn areas of the logins and joins still waiting for them, the destinations of
+    /// players arriving from another world or through a portal, and the arrivals of players
+    /// that jumped in the circle shape, go before all other chunk work
+    /// ([`Chunks::set_urgent`]): a join into new terrain does not wait behind the views of the
+    /// players already online. Only the order of the work changes.
     pub(super) fn update_urgent_spawns(&mut self) {
         let mut areas: Vec<(ChunkPos, u8)> = Vec::new();
         let centers = self
@@ -59,6 +117,25 @@ impl ServerWorld {
             }
             if !areas.iter().any(|(c, _)| *c == center) {
                 areas.push((center, PREPARE_CHUNK_RADIUS));
+            }
+        }
+        // Players coming from another world (or through a portal), waiting for their
+        // destination.
+        for (center, radius) in self.arrival_areas() {
+            if areas.len() >= MAX_FOCUS {
+                break;
+            }
+            if !areas.iter().any(|(c, _)| *c == center) {
+                areas.push((center, radius));
+            }
+        }
+        // Players that jumped, in the circle shape (`super::lead`).
+        for center in self.leads.arrivals() {
+            if areas.len() >= MAX_FOCUS {
+                break;
+            }
+            if !areas.iter().any(|(c, _)| *c == center) {
+                areas.push((center, super::lead::ARRIVAL_RADIUS));
             }
         }
         self.level.chunks.set_urgent(&areas);
@@ -121,34 +198,65 @@ impl ServerWorld {
         }
     }
 
-    /// Places the waiting joins whose spawn chunks are full.
-    pub(super) fn place_ready_spawns(&mut self, global: &Global) {
-        if self.spawn_waiting.is_empty() {
+    /// Places the waiting joins whose spawn chunks are full, once the advancements are not
+    /// being read in the background: the world's thread waits for neither.
+    pub(super) fn place_ready_spawns(
+        &mut self,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+    ) {
+        if self.spawn_waiting.is_empty() || !global.systems.game.advancements_ready() {
             return;
         }
         let radius = i32::from(PREPARE_CHUNK_RADIUS);
         let chunks = &self.level.chunks;
-        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spawn_waiting)
-            .into_iter()
-            .partition(|(_, center, _)| {
-                (-radius..=radius).all(|dz| {
-                    (-radius..=radius)
-                        .all(|dx| chunks.is_full(ChunkPos::new(center.x + dx, center.z + dz)))
+        let mut finished = Vec::new();
+        for (ticket, center, arrival) in std::mem::take(&mut self.spawn_waiting) {
+            let mut ready = true;
+            let blocked = (-radius..=radius).any(|dz| {
+                (-radius..=radius).any(|dx| {
+                    let pos = ChunkPos::new(center.x + dx, center.z + dz);
+                    ready = ready && chunks.is_full(pos);
+                    !ready && chunks.blocked_by_refusal(pos)
                 })
             });
-        self.spawn_waiting = waiting;
-        if !ready.is_empty() {
+            if ready || blocked {
+                finished.push((ticket, arrival, blocked));
+            } else {
+                self.spawn_waiting.push((ticket, center, arrival));
+            }
+        }
+        if !finished.is_empty() {
             self.update_urgent_spawns();
         }
-        for (ticket, _, arrival) in ready {
-            self.place_player(global, arrival);
-            // The player's own tickets hold the chunks now.
+        for (ticket, arrival, blocked) in finished {
+            if blocked {
+                let uuid = crate::player_list::Uuid(arrival.uuid);
+                log::warn!(
+                    "Cannot place {} in {}: unreadable spawn chunks",
+                    arrival.profile.name,
+                    self.dimension()
+                );
+                arrival.sink.kick(soulshale_protocol::text::Component::text(
+                    "Your spawn area cannot be read. Please contact the server administrator.",
+                ));
+                if let Some(entry) = global.roster.players.remove(uuid) {
+                    crate::plugins::connection_close(&**frame, &entry);
+                }
+            } else {
+                self.place_player(global, frame, arrival);
+            }
             self.level.chunks.remove_ticket(ticket);
         }
     }
 
     /// `PrepareSpawnTask.Ready.spawn`: places a player whose spawn chunks are ready.
-    pub(super) fn place_player(&mut self, global: &Global, arrival: crate::players::Arrival) {
+    pub(super) fn place_player(
+        &mut self,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+        arrival: crate::players::Arrival,
+    ) {
         let weather = self.survival.join_weather();
         let (uuid, name) = (arrival.uuid, arrival.profile.name.clone());
         let back = arrival.resumed().is_some();
@@ -169,20 +277,22 @@ impl ServerWorld {
         let fresh = (arrival.saved.is_none() && arrival.spawn_at.is_none()).then(|| {
             let (spawn, _) = effective_spawn(&self.level, self.players.level.spawn);
             let radius = global
+                .world
                 .level
                 .rules()
-                .get(soulshale_game::survival::rules::Rule::RESPAWN_RADIUS);
-            soulshale_game::survival::respawn::find_spawn(
+                .get(soulshale_game::survival::Rule::RESPAWN_RADIUS);
+            soulshale_game::survival::find_spawn(
                 &mut self.level,
                 soulshale_base::BlockPos::containing(spawn.x, spawn.y, spawn.z),
                 radius,
-                crate::players::game_mode_by_id(global.level.default_game_type())
+                crate::players::game_mode_by_id(global.world.level.default_game_type())
                     == Some(soulshale_config::GameMode::Adventure),
             )
         });
         self.players.join(
             &mut self.level.entities,
             global,
+            frame,
             self.id,
             arrival,
             fresh,
@@ -196,20 +306,20 @@ impl ServerWorld {
             self.level.spawn_root_vehicle(id, &vehicle);
         }
         let pearls = self.players.take_saved_pearls(uuid, saved_pearls.as_ref());
-        self.load_pearls(global, pearls);
-        let plugins = global.plugins.clone();
+        self.load_pearls(global, &std::sync::Arc::clone(&self.frame), pearls);
+        let plugins = global.plugin.plugins.clone();
         if plugins.wants(soulshale_abi::events::event::PLAYER_JOIN) {
             let message = crate::players::joined_message(global, &name, uuid);
-            let message = crate::plugins::player_message(global, message, |json| {
+            let message = crate::plugins::player_message(&**frame, message, |json| {
                 plugins.player_join(
-                    &mut crate::plugins::PluginWorld(self, global),
+                    &mut crate::plugins::PluginWorld(self, &**frame),
                     uuid,
                     &name,
                     json,
                 )
             });
-            if let Some(message) = message.filter(|_| !back && !global.players.is_vanished(uuid)) {
-                global.players.broadcast_system(message, false, None);
+            if let Some(message) = message.filter(|_| !back) {
+                global.roster.players.broadcast_system(message, false, None);
             }
         }
         // After the join listeners (they may move the player).

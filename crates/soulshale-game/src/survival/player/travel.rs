@@ -1,5 +1,7 @@
 //! The server-side travel simulation of a player: gravity, air and fluid travel, gliding and the move itself.
 
+use crate::actions::{ElytraActions, Game, MobActions, MobLiving};
+
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
 
@@ -32,17 +34,21 @@ pub(super) fn simulate_travel(
 
 /// `move(SELF, (0, dy, 0))` of a player the server moves itself (the riptide lift).
 pub fn lift_player(
-    ents: &mut crate::entities::Entities,
+    ents: &mut crate::state::Entities,
     env: &mut Env<'_>,
     player: EntityId,
     dy: f64,
 ) {
-    let Some((mut entity, data)) = ents.player_entity_mut(player) else {
-        return;
-    };
-    let v = entity.as_ref().velocity();
-    simulate_move(&mut entity, data, env, Vec3::new(0.0, dy, 0.0));
-    entity.set_velocity(v);
+    // The move may hurt (fall damage): its events see the player in the world.
+    super::lend_player(None, ents, env, &mut None, player, |entity, data, env| {
+        let v = entity.as_ref().velocity();
+        let stuck = data.connection.movement.stuck;
+        simulate_move(entity, data, env, Vec3::new(0.0, dy, 0.0));
+        // A cobweb's slowed move stops the motion.
+        if stuck == data.connection.movement.stuck {
+            entity.set_velocity(v);
+        }
+    });
 }
 
 /// `travelFallFlying`: the glide (`updateFallFlyingMovement`), the move, and the damage of
@@ -50,7 +56,7 @@ pub fn lift_player(
 fn travel_fall_flying(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: &mut Env<'_>) {
     if player.survival.last_climbable.is_some() {
         travel_in_air(entity, player, env);
-        if crate::elytra::may_stop_gliding(entity, env) {
+        if Game::may_stop_gliding(entity, player, env) {
             entity.set_flags(EntityFlags::FALL_FLYING, false);
             entity.mark_data_dirty();
         }
@@ -60,20 +66,20 @@ fn travel_fall_flying(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: 
     let last_speed = (last.x * last.x + last.z * last.z).sqrt();
     let rot = entity.as_ref().rot();
     let gravity = player_gravity(entity, player);
-    let m = crate::elytra::fall_flying_movement(last, rot.x_rot, rot.y_rot, gravity);
+    let m = Game::fall_flying_movement(last, rot.x_rot, rot.y_rot, gravity);
     entity.set_velocity(m);
     simulate_move(entity, player, env, m);
     if player.survival.horizontal_collision {
         let now = entity.as_ref().velocity();
         let new_speed = (now.x * now.x + now.z * now.z).sqrt();
-        if let Some(damage) = crate::elytra::fly_into_wall_damage(last_speed, new_speed) {
+        if let Some(damage) = Game::fly_into_wall_damage(last_speed, new_speed) {
             let sound = if damage > 4.0 {
                 "minecraft:entity.player.big_fall"
             } else {
                 "minecraft:entity.player.small_fall"
             };
-            let seed = crate::survival::sound_seed();
-            crate::survival::play_sound(
+            let seed = crate::output::sound_seed(env.seeds);
+            crate::output::play_sound(
                 env.out,
                 None,
                 entity.as_ref().pos(),
@@ -103,15 +109,42 @@ pub(super) fn player_gravity(entity: &EntityMut<'_>, player: &PlayerData) -> f64
     player.survival.effects.effective_gravity(gravity, falling)
 }
 
+/// `getOnPos(offset)` of the player at `pos`, from its supporting block.
+pub(super) fn on_pos(env: &Env<'_>, player: &PlayerData, pos: Vec3, offset: f32) -> BlockPos {
+    let blocks = MoveBlocks(env.blocks, env.border);
+    player.survival.supporting.on_pos(&blocks, pos, offset)
+}
+
 /// `getBlockPosBelowThatAffectsMyMovement`.
-pub(super) fn pos_below_affecting_movement(pos: Vec3) -> BlockPos {
-    block_pos(Vec3::new(pos.x, pos.y - f64::from(0.500_001_f32), pos.z))
+pub(super) fn pos_below_affecting_movement(
+    env: &Env<'_>,
+    player: &PlayerData,
+    pos: Vec3,
+) -> BlockPos {
+    on_pos(env, player, pos, 0.500_001)
+}
+
+/// `checkSupportingBlock(onGround, movement)` of the player with its feet at `at`.
+pub(super) fn check_supporting(
+    entity: &EntityMut<'_>,
+    player: &mut PlayerData,
+    env: &Env<'_>,
+    on_ground: bool,
+    at: Vec3,
+    movement: Option<Vec3>,
+) {
+    let aabb = entity.as_ref().dims().bounding_box(at);
+    let blocks = MoveBlocks(env.blocks, env.border);
+    player
+        .survival
+        .supporting
+        .check(&blocks, on_ground, &aabb, at, movement);
 }
 
 fn travel_in_air(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: &mut Env<'_>) {
     let pos = entity.as_ref().pos();
     let on_ground = entity.as_ref().flags().contains(EntityFlags::ON_GROUND);
-    let below = pos_below_affecting_movement(pos);
+    let below = pos_below_affecting_movement(env, player, pos);
     let below_state = env.blocks.block_state(below);
     let block_friction = match below_state {
         Some(state) if on_ground => state.block().info().friction,
@@ -124,7 +157,7 @@ fn travel_in_air(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: &mut 
     if let Some(a) = player
         .survival
         .effects
-        .amplifier(crate::effect::MobEffect::LEVITATION)
+        .amplifier(soulshale_item::effect::MobEffect::LEVITATION)
     {
         y += (0.05 * f64::from(a + 1) - movement.y) * 0.2;
     } else {
@@ -158,18 +191,11 @@ fn travel_in_fluid(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: &mu
         Vec3::new(movement.x, y, movement.z)
     };
     let v = entity.as_ref().velocity();
+    let slow_down = player_water_slow_down(player, entity.as_ref().flags());
     simulate_move(entity, player, env, v);
     let movement = entity.as_ref().velocity();
     if player.survival.fluids.in_water() {
-        // `travelInWater`: the player's water slow down; no input, no Depth Strider here.
-        let mut slow_down = 0.8_f32;
-        if player
-            .survival
-            .effects
-            .has(crate::effect::MobEffect::DOLPHINS_GRACE)
-        {
-            slow_down = 0.96;
-        }
+        // `travelInWater` without input.
         let m = movement.multiply(
             f64::from(slow_down),
             f64::from(0.8_f32),
@@ -177,17 +203,13 @@ fn travel_in_fluid(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: &mu
         );
         entity.set_velocity(adjusted(m));
     } else {
-        let m = if player.survival.fluids.lava_height <= 0.4 {
-            adjusted(movement.multiply(0.5, f64::from(0.8_f32), 0.5))
-        } else {
-            movement * 0.5
-        };
-        let m = if gravity == 0.0 {
-            m
-        } else {
-            Vec3::new(m.x, m.y - gravity / 4.0, m.z)
-        };
-        entity.set_velocity(m);
+        entity.set_velocity(Game::lava_motion(
+            movement,
+            gravity,
+            falling,
+            player.survival.fluids.lava_height <= 0.4,
+            entity.as_ref().flags().contains(EntityFlags::SPRINTING),
+        ));
     }
     // `jumpOutOfFluid`.
     let v = entity.as_ref().velocity();
@@ -200,21 +222,50 @@ fn travel_in_fluid(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: &mu
                 .offset(v.x, v.y + f64::from(0.6_f32) - pos.y + old_y, v.z);
         let blocks = MoveBlocks(env.blocks, env.border);
         let mut scratch = Vec::new();
-        if crate::mob::physics::no_collision(&blocks, &probe, &mut scratch)
-            && !crate::mob::physics::contains_any_liquid(&blocks, &probe)
+        if crate::physics::no_collision_in_context(&blocks, &probe, pos.y, &mut scratch)
+            && !crate::physics::contains_any_liquid(&blocks, &probe)
         {
             entity.set_velocity(Vec3::new(v.x, f64::from(0.3_f32), v.z));
         }
     }
 }
 
+/// `travelInWater`'s horizontal slow down of a player, taken before the move: 0.9 while
+/// sprinting (a swimming player sprints) instead of the player's 0.8, pulled towards 0.546 by
+/// the water movement efficiency (Depth Strider, halved off the ground), 0.96 with Dolphin's
+/// Grace.
+pub(super) fn player_water_slow_down(player: &PlayerData, flags: EntityFlags) -> f32 {
+    let mut slow_down = if flags.contains(EntityFlags::SPRINTING) {
+        0.9_f32
+    } else {
+        0.8
+    };
+    let mut walker =
+        Game::player_data_attribute(player, "minecraft:water_movement_efficiency", 0.0, 0.0, 1.0)
+            as f32;
+    if !flags.contains(EntityFlags::ON_GROUND) {
+        walker *= 0.5;
+    }
+    if walker > 0.0 {
+        slow_down += (0.546_000_06 - slow_down) * walker;
+    }
+    if player
+        .survival
+        .effects
+        .has(soulshale_item::effect::MobEffect::DOLPHINS_GRACE)
+    {
+        slow_down = 0.96;
+    }
+    slow_down
+}
+
 /// The world's blocks for [`crate::mob::physics`] (air where nothing is loaded).
 pub(super) struct MoveBlocks<'a>(
     pub(super) &'a dyn BlockAccess,
-    pub(super) Option<&'a crate::level::border::WorldBorder>,
+    pub(super) Option<&'a crate::state::level::border::WorldBorder>,
 );
 
-impl crate::mob::physics::Blocks for MoveBlocks<'_> {
+impl crate::physics::Blocks for MoveBlocks<'_> {
     fn state(&self, pos: BlockPos) -> soulshale_data::block::BlockState {
         self.0
             .block_state(pos)
@@ -235,7 +286,7 @@ impl crate::mob::physics::Blocks for MoveBlocks<'_> {
         });
     }
 
-    fn border(&self) -> Option<&crate::level::border::WorldBorder> {
+    fn border(&self) -> Option<&crate::state::level::border::WorldBorder> {
         self.1
     }
 
@@ -257,17 +308,29 @@ fn simulate_move(
     env: &mut Env<'_>,
     delta: Vec3,
 ) {
+    // A cobweb slows the move and stops the motion.
+    let delta = match player.connection.movement.take_stuck() {
+        Some(s) => {
+            entity.set_velocity(Vec3::ZERO);
+            delta.multiply(s.x, s.y, s.z)
+        }
+        None => delta,
+    };
     let from = entity.as_ref().pos();
     let was_on_ground = entity.as_ref().flags().contains(EntityFlags::ON_GROUND);
     let blocks = MoveBlocks(env.blocks, env.border);
     let mut scratch = Vec::new();
-    let movement = crate::mob::physics::collide(
+    // `CollisionContext.of(player)`: scaffolding beside the player lets it through.
+    let movement = crate::physics::collide_in_context(
         &blocks,
         entity.as_ref().aabb(),
         delta,
         0.6,
         was_on_ground,
         &mut scratch,
+        false,
+        crate::physics::SnowCollision::None,
+        true,
     );
     let length = movement.length_sqr();
     if length > 1.0e-7 || delta.length_sqr() - length < 1.0e-7 {
@@ -292,65 +355,22 @@ fn simulate_move(
         vertical = delta.y != movement.y;
         on_ground = vertical && delta.y < 0.0;
         entity.set_flags(EntityFlags::ON_GROUND, on_ground);
+        // `verticalCollisionBelow`, which the movement packets read.
+        player.connection.movement.floating.player_below = on_ground;
+        let at = entity.as_ref().pos();
+        check_supporting(entity, player, env, on_ground, at, Some(movement));
     }
     // `isLocalInstanceAuthoritative` is false for players on the server: their fall damage
     // comes with their movement packets only.
-    let crouching = entity.as_ref().flags().contains(EntityFlags::CROUCHING);
-    if moved_vertically && vertical || horizontal {
-        let mut v = entity.as_ref().velocity();
-        // `restituteMovementAfterCollisions` (Java's signed zeros): players bounce on the
-        // blocks below them (beds, slime) unless they sneak.
-        let current = v;
-        if x_collision {
-            v.x = -v.x * 0.0;
-        }
-        if z_collision {
-            v.z = -v.z * 0.0;
-        }
-        if vertical {
-            let gravity = player_gravity(entity, player);
-            let below = entity.as_ref().pos();
-            let effect_state = env.blocks.block_state(BlockPos::new(
-                soulshale_base::math::floor(below.x),
-                soulshale_base::math::floor(below.y - 0.2),
-                soulshale_base::math::floor(below.z),
-            ));
-            let restitution = match effect_state {
-                Some(state)
-                    if delta.y < 0.0
-                        && -current.y > gravity
-                        && !crouching
-                        && !crate::block::block_tags().suppresses_bounce.contains(state) =>
-                {
-                    bounce_restitution(state)
-                }
-                _ => 0.0,
-            };
-            v.y = if restitution > 0.0 {
-                let portion = movement.y / current.y;
-                let drag = 1.0 + portion * (f64::from(0.98_f32) - 1.0);
-                (portion * gravity - current.y) * drag * restitution
-            } else {
-                // `(0.0 - y) * 1.0 * 0.0`: a resting `+0.0` stays `+0.0`.
-                (0.0 - current.y) * 0.0
-            };
-            if restitution > 0.0 {
-                if effect_state
-                    .is_some_and(|s| s.block() == soulshale_data::block::ids::SHELF_MUSHROOM)
-                {
-                    shelf_mushroom_bounce(env.out, below);
-                }
-                player.survival.game_events.push((
-                    crate::level::game_event::events().bounce,
-                    below,
-                    None,
-                ));
-            }
-        }
-        entity.set_velocity(v);
-    }
+    let collided = Collided {
+        x: x_collision,
+        z: z_collision,
+        vertical: moved_vertically && vertical,
+        below: delta.y < 0.0,
+    };
     let to = entity.as_ref().pos();
-    if player.game_mode != GameMode::Spectator && !(on_ground && crouching) {
+    restitute_after_collisions(entity, player, env, collided, (to, movement));
+    if emits_movement(player, entity.as_ref().flags(), on_ground) {
         let mv = MoveRecord {
             from,
             to,
@@ -360,9 +380,12 @@ fn simulate_move(
             accepted: true,
             sprinting: false,
             y_rot: entity.as_ref().rot().y_rot,
+            stuck: false,
+            collision: None,
+            known_movement: player.connection.movement.known_movement,
         };
-        let flying = player.survival.flying;
-        movement_emission(entity, player, env, mv, crouching, !flying);
+        let support = player.survival.supporting;
+        movement_emission(entity, player, env, mv, movement, support);
     }
     // `getBlockSpeedFactor`.
     let here = env
@@ -371,13 +394,95 @@ fn simulate_move(
         .map_or(1.0, |s| s.block().info().speed_factor);
     let factor = if here == 1.0 {
         env.blocks
-            .block_state(pos_below_affecting_movement(to))
+            .block_state(pos_below_affecting_movement(env, player, to))
             .map_or(1.0, |s| s.block().info().speed_factor)
     } else {
         here
     };
     let v = entity.as_ref().velocity();
     entity.set_velocity(v.multiply(f64::from(factor), 1.0, f64::from(factor)));
+}
+
+/// The axes `Entity.move` of a player collided on.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Collided {
+    /// `xCollision` and `zCollision`.
+    pub(super) x: bool,
+    pub(super) z: bool,
+    /// `movedVertically && verticalCollision`.
+    pub(super) vertical: bool,
+    /// The move went down (with `vertical`: `verticalCollisionBelow`).
+    pub(super) below: bool,
+}
+
+/// `Entity.restituteMovementAfterCollisions` at the end of a player's `Entity.move` (the
+/// server's own move or a client's move packet, `MoverType.PLAYER`), with `pos` where
+/// `movement` took the player: the colliding axes stop, or bounce back by the player's
+/// bounciness (none while sneaking); landing fast enough on a bed, slime block or shelf
+/// mushroom bounces it up (not on `suppresses_bounce` blocks). Java's signed zeros stay.
+pub(super) fn restitute_after_collisions(
+    entity: &mut EntityMut<'_>,
+    player: &mut PlayerData,
+    env: &mut Env<'_>,
+    c: Collided,
+    (pos, movement): (Vec3, Vec3),
+) {
+    if !(c.vertical || c.x || c.z) {
+        return;
+    }
+    let crouching = entity.as_ref().flags().contains(EntityFlags::CROUCHING);
+    let own = if crouching {
+        0.0
+    } else {
+        Game::player_data_attribute(player, "minecraft:bounciness", 0.0, 0.0, 1.0)
+    };
+    let current = entity.as_ref().velocity();
+    let mut v = current;
+    if c.x {
+        v.x = -current.x * own;
+    }
+    if c.z {
+        v.z = -current.z * own;
+    }
+    let effect = on_pos(env, player, pos, 0.2);
+    let effect_state = env.blocks.block_state(effect);
+    let mut bounced = own > 0.0 && (c.x || c.z);
+    if c.vertical {
+        let gravity = player_gravity(entity, player);
+        let restitution = if c.below {
+            match effect_state {
+                Some(state)
+                    if -current.y > gravity
+                        && !crouching
+                        && !crate::block::block_tags().suppresses_bounce.contains(state) =>
+                {
+                    own.max(bounce_restitution(state))
+                }
+                _ => 0.0,
+            }
+        } else {
+            own
+        };
+        v.y = if restitution > 0.0 {
+            bounced = true;
+            let portion = movement.y / current.y;
+            let drag = 1.0 + portion * (f64::from(0.98_f32) - 1.0);
+            (portion * gravity - current.y) * drag * restitution
+        } else {
+            // `(0.0 - y) * 1.0 * 0.0`: a resting `+0.0` stays `+0.0`.
+            (0.0 - current.y) * 0.0
+        };
+    }
+    if bounced {
+        if effect_state.is_some_and(|s| s.block() == soulshale_data::block::ids::SHELF_MUSHROOM) {
+            shelf_mushroom_bounce(env.seeds, env.out, pos);
+        }
+        player
+            .survival
+            .game_events
+            .push((crate::game_events::events().bounce, pos, None));
+    }
+    entity.set_velocity(v);
 }
 
 /// `Block.getBounceRestitution` of the block a living entity lands on.
@@ -396,18 +501,12 @@ fn bounce_restitution(state: soulshale_data::block::BlockState) -> f64 {
 }
 
 /// `Math.abs(a - b) < 1.0E-5F` as `Mth.equal`.
-fn java_equal(a: f64, b: f64) -> bool {
+pub(super) fn java_equal(a: f64, b: f64) -> bool {
     (b - a).abs() < f64::from(1.0e-5_f32)
 }
 
 /// `getAttributeValue(KNOCKBACK_RESISTANCE)` of a player: its equipment's and effects'
 /// modifiers on the base.
 pub(super) fn knockback_resistance(player: &PlayerData) -> f64 {
-    crate::mob::attack::player_data_attribute(
-        player,
-        "minecraft:knockback_resistance",
-        0.0,
-        0.0,
-        1.0,
-    )
+    Game::player_data_attribute(player, "minecraft:knockback_resistance", 0.0, 0.0, 1.0)
 }

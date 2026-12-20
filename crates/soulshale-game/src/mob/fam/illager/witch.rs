@@ -1,5 +1,7 @@
 //! Witches: drinking potions to protect themselves, throwing splash potions, resisting magic.
 
+use crate::actions::{Game, PlayerActions, RaidActions};
+
 use soulshale_base::Vec3;
 use soulshale_base::random::RandomSource;
 use soulshale_world::entity::{EntityId, NewEntity};
@@ -10,10 +12,10 @@ use super::super::super::{MobData, Tick, living, missile, projectile};
 use super::potion::{self, Potion};
 use super::raider::{self, Ignore};
 use super::{Gate, Goal, dirty, fam, is_raider, look_at_player, sound, st, st_mut};
-use crate::effect::MobEffect;
 use crate::item::EquipmentSlot;
 use crate::mob::Kind;
-use crate::survival::damage::{DamageSource, DamageTypes, tag};
+use crate::state::damage::{DamageSource, DamageTypes, tag};
+use soulshale_item::effect::MobEffect;
 
 /// `Witch.registerGoals`.
 pub fn register_goals(m: &mut MobData) {
@@ -30,7 +32,7 @@ pub fn register_goals(m: &mut MobData) {
     tg.add(
         2,
         fam(Goal::WitchHeal(CommonGoal::nearest(0, true, |t, id| {
-            crate::raid::has_active_raid(t.ents, t.mob_ref())
+            Game::has_active_raid(t.ents, t.mob_ref())
                 && t.ents
                     .mob(id)
                     .is_some_and(|m| is_raider(m.kind) && m.kind != Kind::Witch)
@@ -51,7 +53,7 @@ pub fn heal_can_use(t: &mut Tick<'_, '_>, inner: &mut CommonGoal) -> bool {
     if st(t.mob_ref()).heal_cooldown > 0 || !t.mob().random.next_boolean() {
         return false;
     }
-    if !crate::raid::has_active_raid(t.ents, t.mob_ref()) {
+    if !Game::has_active_raid(t.ents, t.mob_ref()) {
         return false;
     }
     common::can_use(t, inner)
@@ -80,11 +82,11 @@ pub fn ai_step_start(t: &mut Tick<'_, '_>) {
                 && crate::item::item_id(&held).name() == "minecraft:potion"
             {
                 for e in p.effects() {
-                    crate::effect::living::add_to_mob(t.mob(), e);
+                    crate::effect::living::add_to_mob(t.level.game_data(), t.mob(), e);
                 }
             }
             let at = t.pos();
-            let drink = crate::level::game_event::events().drink;
+            let drink = crate::game_events::events().drink;
             crate::mob::living::post_game_event(t, drink, at, None);
             if let Some(speed) = speed {
                 t.mob().attrs.movement_speed = speed;
@@ -163,7 +165,7 @@ pub fn drink(t: &mut Tick<'_, '_>, stack: crate::item::ItemStack) -> bool {
         return false;
     }
     if !stack.is_empty() {
-        let duration = crate::player::using::use_duration(&stack);
+        let duration = Game::use_duration(t.level.game_data(), &stack);
         start_drinking(t, stack, duration);
         return true;
     }
@@ -186,10 +188,7 @@ pub fn drink(t: &mut Tick<'_, '_>, stack: crate::item::ItemStack) -> bool {
 pub fn absorb(source: &DamageSource, types: &DamageTypes, damage: f32) -> f32 {
     // `source.getEntity() == this` (its own potions) is checked where the damage is dealt.
     let mut damage = damage;
-    if types.is(
-        source.kind,
-        crate::survival::damage::tag::WITCH_RESISTANT_TO,
-    ) {
+    if types.is(source.kind, crate::state::damage::tag::WITCH_RESISTANT_TO) {
         damage *= 0.15;
     }
     damage
@@ -247,7 +246,7 @@ pub fn perform_ranged_attack(t: &mut Tick<'_, '_>, target: EntityId) {
     let stack = potion::stack("minecraft:splash_potion", chosen);
     let start = Vec3::new(p.x, t.eye_y() - f64::from(0.1_f32), p.z);
     let power = if dist <= 2.0 { 0.45 } else { 0.75 };
-    let mut own = missile::new_projectile_random();
+    let mut own = missile::new_projectile_random(&t.level.seeds);
     let (velocity, rot) =
         projectile::shoot(&mut own, Vec3::new(xd, yd + dist * 0.2, zd), power, 8.0);
     let kind = crate::effect::thrown::kind_of(&stack)
@@ -255,7 +254,7 @@ pub fn perform_ranged_attack(t: &mut Tick<'_, '_>, target: EntityId) {
     let mut new = NewEntity::new(
         kind,
         t.level.network_ids().next(),
-        crate::mob::new_uuid(),
+        crate::seeds::new_uuid(&t.level.seeds),
         start,
     );
     new.velocity = velocity;

@@ -10,6 +10,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, LocationEffects};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, Vec3};
 use soulshale_nbt::{Compound, Tag};
@@ -19,37 +21,22 @@ use soulshale_world::entity::EntityId;
 
 use super::{MobData, Tick};
 use crate::item::{self, EquipmentSlot, ItemStack};
-use crate::survival::Effect;
-use crate::survival::rules::{Difficulty, Rule};
+use crate::output::Effect;
+use crate::rules::{Difficulty, Rule};
 
 /// `Mob.DEFAULT_EQUIPMENT_DROP_CHANCE`.
 pub const DEFAULT_DROP_CHANCE: f32 = 0.085;
 /// A drop chance above 1: always drops, undamaged (`DropChances.isPreserved`).
 pub const PRESERVED: f32 = 2.0;
 
-/// The slots in `EquipmentSlot` order.
-pub const SLOTS: [EquipmentSlot; 8] = [
-    EquipmentSlot::MainHand,
-    EquipmentSlot::OffHand,
-    EquipmentSlot::Feet,
-    EquipmentSlot::Legs,
-    EquipmentSlot::Chest,
-    EquipmentSlot::Head,
-    EquipmentSlot::Body,
-    EquipmentSlot::Saddle,
-];
+pub use crate::equip::SLOTS;
 
 /// The NBT name of each slot (`EquipmentSlot.getSerializedName`).
 const NAMES: [&str; 8] = [
     "mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle",
 ];
 
-/// The equipment of a mob.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Equipment {
-    pub items: [ItemStack; 8],
-    pub drop_chances: [f32; 8],
-}
+pub use crate::state::mob::equipment::Equipment;
 
 impl Default for Equipment {
     fn default() -> Self {
@@ -189,27 +176,37 @@ pub fn populate_default_armor(m: &mut MobData, difficulty: Difficulty, special_m
 
 /// `populateDefaultEquipmentEnchantments`: the weapon (25 %) and each armour piece (50 %),
 /// scaled by the special multiplier.
-pub fn populate_default_enchantments(m: &mut MobData, special_multiplier: f32) {
-    enchant_spawned(m, EquipmentSlot::MainHand, 0.25, special_multiplier);
+pub fn populate_default_enchantments(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    special_multiplier: f32,
+) {
+    enchant_spawned(data, m, EquipmentSlot::MainHand, 0.25, special_multiplier);
     for slot in [
         EquipmentSlot::Feet,
         EquipmentSlot::Legs,
         EquipmentSlot::Chest,
         EquipmentSlot::Head,
     ] {
-        enchant_spawned(m, slot, 0.5, special_multiplier);
+        enchant_spawned(data, m, slot, 0.5, special_multiplier);
     }
 }
 
 /// `enchantSpawnedEquipment`.
-pub fn enchant_spawned(m: &mut MobData, slot: EquipmentSlot, chance: f32, special_multiplier: f32) {
+pub fn enchant_spawned(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    slot: EquipmentSlot,
+    chance: f32,
+    special_multiplier: f32,
+) {
     if m.equipment.get(slot).is_empty() {
         return;
     }
     if m.random.next_float() >= chance * special_multiplier {
         return;
     }
-    let Some(data) = crate::player::play::game_data() else {
+    let Some(data) = game_data else {
         return;
     };
     let mut s = m.equipment.get(slot).clone();
@@ -220,23 +217,36 @@ pub fn enchant_spawned(m: &mut MobData, slot: EquipmentSlot, chance: f32, specia
 
 /// The value of an attribute with the item's modifiers on a mob's base value
 /// (`getApproximateAttributeWith`).
-fn approximate(base: f64, stack: &ItemStack, slot: EquipmentSlot, attribute: &str) -> f64 {
+fn approximate(
+    data: Option<&soulshale_gamedata::GameData>,
+    base: f64,
+    stack: &ItemStack,
+    slot: EquipmentSlot,
+    attribute: &str,
+) -> f64 {
     let mut mods = Vec::new();
-    item::attribute_modifiers(stack, slot, attribute, &mut mods);
+    item::attribute_modifiers(data, stack, slot, attribute, &mut mods);
     item::attribute_value(base, &mods, f64::MIN, f64::MAX)
 }
 
 /// `getAttributeValue(name)` of a mob: `base` with the attribute modifiers of its equipment
 /// (and their enchantments), clamped to `min..=max`.
-pub fn attribute(m: &crate::mob::MobData, name: &str, base: f64, min: f64, max: f64) -> f64 {
+pub fn attribute(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &crate::state::MobData,
+    name: &str,
+    base: f64,
+    min: f64,
+    max: f64,
+) -> f64 {
     let mut mods = Vec::new();
     for slot in (0..8).filter_map(EquipmentSlot::from_ordinal) {
-        item::attribute_modifiers(m.equipment.get(slot), slot, name, &mut mods);
+        item::attribute_modifiers(data, m.equipment.get(slot), slot, name, &mut mods);
     }
     // The active location based `attribute` effects (Soul Speed).
     if let Some(location) = &m.location {
         let mut list = Vec::new();
-        location.modifiers(name, &mut list);
+        location.modifiers(data, name, &mut list);
         mods.extend(list.into_iter().map(|(_, op, amount)| (op, amount)));
     }
     if mods.is_empty() {
@@ -265,24 +275,25 @@ pub fn can_replace_equal_item(new: &ItemStack, current: &ItemStack) -> bool {
 
 /// `canReplaceCurrentItem` with the preferred weapon tag of the mob (`getPreferredWeaponType`).
 pub fn can_replace_current_item(
+    data: Option<&soulshale_gamedata::GameData>,
     m: &MobData,
     new: &ItemStack,
     current: &ItemStack,
     slot: EquipmentSlot,
-    preferred_weapon: Option<&str>,
+    preferred_weapon: Option<soulshale_data::tags::ItemTag>,
 ) -> bool {
     if current.is_empty() {
         return true;
     }
     if slot.is_armor() {
-        let curse =
-            crate::player::play::game_data().is_some_and(|d| d.prevents_armor_change(current));
+        let curse = data.is_some_and(|d| d.prevents_armor_change(current));
         if curse {
             return false;
         }
-        let armor = |s| approximate(m.attrs.armor, s, slot, "minecraft:armor");
+        let armor = |s| approximate(data, m.attrs.armor, s, slot, "minecraft:armor");
         let tough = |s| {
             approximate(
+                data,
                 m.attrs.armor_toughness,
                 s,
                 slot,
@@ -305,9 +316,7 @@ pub fn can_replace_current_item(
         return false;
     }
     if let Some(tag) = preferred_weapon {
-        let in_tag = |s: &ItemStack| {
-            crate::player::play::game_data().is_some_and(|d| d.item_in_tag(s.item, tag))
-        };
+        let in_tag = |s: &ItemStack| data.is_some_and(|d| d.tags.item(s.item, tag));
         let (n, c) = (in_tag(new), in_tag(current));
         if c && !n {
             return false;
@@ -316,7 +325,15 @@ pub fn can_replace_current_item(
             return true;
         }
     }
-    let damage = |s| approximate(m.attrs.attack_damage, s, slot, "minecraft:attack_damage");
+    let damage = |s| {
+        approximate(
+            data,
+            m.attrs.attack_damage,
+            s,
+            slot,
+            "minecraft:attack_damage",
+        )
+    };
     let (nd, cd) = (damage(new), damage(current));
     #[allow(clippy::float_cmp, reason = "Vanilla compares these floats exactly")]
     if nd != cd {
@@ -329,15 +346,15 @@ pub fn can_replace_current_item(
 #[derive(Clone, Copy, Debug)]
 pub struct PickupRules {
     /// `canHoldItem` / `wantsToPickUp` of the stack.
-    pub wants: fn(&MobData, &ItemStack) -> bool,
+    pub wants: fn(Option<&soulshale_gamedata::GameData>, &MobData, &ItemStack) -> bool,
     /// `getPreferredWeaponType`.
-    pub preferred_weapon: Option<&'static str>,
+    pub preferred_weapon: Option<soulshale_data::tags::ItemTag>,
 }
 
 impl Default for PickupRules {
     fn default() -> Self {
         PickupRules {
-            wants: |_, _| true,
+            wants: |_, _, _| true,
             preferred_weapon: None,
         }
     }
@@ -352,18 +369,24 @@ pub fn equip_item_if_possible(
 ) -> ItemStack {
     let mut slot = item::mob_equipment_slot(stack);
     let m = t.mob_ref();
-    if !item::is_equippable_in_slot(stack, slot, m.kind.type_id().0) {
+    if !item::is_equippable_in_slot(t.level.game_data(), stack, slot, m.kind.type_id().0) {
         return ItemStack::default();
     }
     let mut current = m.equipment.get(slot).clone();
-    let mut can_replace =
-        can_replace_current_item(m, stack, &current, slot, rules.preferred_weapon);
+    let mut can_replace = can_replace_current_item(
+        t.level.game_data(),
+        m,
+        stack,
+        &current,
+        slot,
+        rules.preferred_weapon,
+    );
     if slot.is_armor() && !can_replace {
         slot = EquipmentSlot::MainHand;
         current = m.equipment.get(slot).clone();
         can_replace = current.is_empty();
     }
-    if !can_replace || !(rules.wants)(m, stack) {
+    if !can_replace || !(rules.wants)(t.level.game_data(), m, stack) {
         return ItemStack::default();
     }
     let chance = t.mob_ref().equipment.drop_chance(slot);
@@ -376,8 +399,10 @@ pub fn equip_item_if_possible(
     } else {
         stack.clone()
     };
+    // `setItemSlotAndDropWhenKilled`: `setItemSlot` with `onEquipItem`, then
+    // `setGuaranteedDrop` and `setPersistenceRequired`.
+    crate::equip::tick_set_item_slot(t, slot, equipped.clone());
     let m = t.mob();
-    m.equipment.set(slot, equipped.clone());
     m.equipment.set_guaranteed_drop(slot);
     m.persistent = true;
     broadcast(t);
@@ -392,16 +417,13 @@ pub fn broadcast(t: &mut Tick<'_, '_>) {
 }
 
 /// The `set_equipment` of a mob for the players tracking it.
-pub fn tracking_update(ents: &crate::entities::Entities, id: EntityId) -> Option<Effect> {
+pub fn tracking_update(ents: &crate::state::Entities, id: EntityId) -> Option<Effect> {
     let entity_id = ents.store.get(id)?.network_id().0;
     let m = ents.mob(id)?;
-    let mut slots: Vec<(u8, ItemStack)> = SLOTS
+    let slots: Vec<(u8, ItemStack)> = SLOTS
         .iter()
         .map(|&s| (s.ordinal(), m.equipment.get(s).clone()))
         .collect();
-    if m.saddled {
-        slots[usize::from(EquipmentSlot::Saddle.ordinal())].1 = stack("minecraft:saddle");
-    }
     Some(Effect::Tracking {
         entity: id,
         with_self: false,
@@ -414,7 +436,7 @@ pub fn tracking_update(ents: &crate::entities::Entities, id: EntityId) -> Option
 /// `detectEquipmentUpdates` of a mob: the location-based enchantments' changes, then
 /// Paper's `EntityEquipmentChangedEvent`.
 pub fn detect_updates(t: &mut Tick<'_, '_>) {
-    crate::enchant::location::mob_equipment_changes(t);
+    Game::mob_equipment_changes(t);
     if t.exists() {
         changed_event(t);
     }
@@ -424,7 +446,7 @@ pub fn detect_updates(t: &mut Tick<'_, '_>) {
 /// whose stack changed since the last tick a plugin listened, with the stacks before and now.
 /// Nothing is compared or kept while no plugin listens.
 pub fn changed_event(t: &mut Tick<'_, '_>) {
-    let kind = soulshale_abi::events::event::EQUIPMENT_CHANGE;
+    let kind = crate::hooks::EventKind::EquipmentChange;
     let Some(hooks) = t.ents.hooks_for(kind) else {
         return;
     };
@@ -432,7 +454,7 @@ pub fn changed_event(t: &mut Tick<'_, '_>) {
     let Some(m) = t.ents.mob(id) else {
         return;
     };
-    let seen = t.ents.part_of(id).and_then(|p| p.equipment_seen.get(&id));
+    let seen = t.ents.kinds_of(id).and_then(|p| p.equipment_seen.get(&id));
     let mut changes = Vec::new();
     for ordinal in 0..8u8 {
         let Some(slot) = EquipmentSlot::from_ordinal(ordinal) else {
@@ -450,7 +472,7 @@ pub fn changed_event(t: &mut Tick<'_, '_>) {
     }
     if m.equipment.is_empty() {
         t.ents
-            .part_of_mut(id)
+            .kinds_of_mut(id)
             .and_then(|p| p.equipment_seen.remove(&id));
     } else {
         let now = std::array::from_fn(|o| {
@@ -459,8 +481,8 @@ pub fn changed_event(t: &mut Tick<'_, '_>) {
                 .and_then(EquipmentSlot::from_ordinal)
                 .map_or(ItemStack::EMPTY, |slot| m.equipment.get(slot).clone())
         });
-        if let Some(part) = t.ents.part_of_mut(id) {
-            part.equipment_seen.insert(id, Box::new(now));
+        if let Some(kinds) = t.ents.kinds_of_mut(id) {
+            kinds.equipment_seen.insert(id, Box::new(now));
         }
     }
     let Some(e) = t.ents.store.get(id) else {
@@ -470,15 +492,18 @@ pub fn changed_event(t: &mut Tick<'_, '_>) {
     crate::inventory_events::equipment_changed(hooks.as_ref(), uuid, name, &changes);
 }
 
-/// `spawnAtLocation(stack, yOffset)`: an item entity at the mob with the default motion.
+/// `spawnAtLocation(stack, yOffset)`: an item entity at the mob with the default motion, the
+/// mob's own drop (Bukkit's `EntityDropItemEvent`).
 pub fn spawn_at_location(t: &mut Tick<'_, '_>, stack: ItemStack, y_offset: f64) {
-    if stack.is_empty() {
+    if stack.is_empty() || crate::item::is_broken(&stack) {
         return;
     }
     let p = t.pos();
     let pos = Vec3::new(p.x, p.y + y_offset, p.z);
-    let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
+    let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(&t.level.seeds);
+    let dropper = Some((t.core().uuid(), t.core().kind()));
     t.env.out.push(Effect::DropItem {
+        dropper,
         random: item_random,
         uuid,
         pos,
@@ -520,14 +545,11 @@ pub fn pick_up_items(
         if t.ents.mob_pickup_blocked(id) {
             continue;
         }
-        if !(rules.wants)(t.mob_ref(), &data.stack) {
+        if !(rules.wants)(t.level.game_data(), t.mob_ref(), &data.stack) {
             continue;
         }
         // Bukkit's `EntityPickupItemEvent`: cancelled, the mob leaves the item.
-        if let Some(hooks) = t
-            .level
-            .hooks_for(soulshale_abi::events::event::ENTITY_PICKUP_ITEM)
-        {
+        if let Some(hooks) = t.level.hooks_for(crate::hooks::EventKind::EntityPickupItem) {
             let (Some(me), Some(it)) = (t.ents.store.get(t.id), t.ents.store.get(id)) else {
                 continue;
             };
@@ -538,7 +560,7 @@ pub fn pick_up_items(
                 other_type: it.kind().name().to_owned(),
                 item: crate::hooks::item_snbt(&data.stack),
                 value: i64::from(data.stack.count),
-                ..crate::hooks::Event::new(soulshale_abi::events::event::ENTITY_PICKUP_ITEM)
+                ..crate::hooks::Event::new(crate::hooks::EventKind::EntityPickupItem)
             };
             hooks.event(crate::hooks::HookWorld::split(t.level, t.ents), &mut ev);
             if ev.cancelled {
@@ -563,7 +585,7 @@ pub fn pick_up_items(
 /// thrown item triggers, the pickup animation, then the item entity loses `amount` (and is
 /// discarded when empty).
 pub fn take(t: &mut Tick<'_, '_>, item: EntityId, amount: i32) {
-    let thrown = crate::advancements::trigger::TriggerKind::THROWN_ITEM_PICKED_UP_BY_ENTITY;
+    let thrown = crate::state::advancements::trigger::TriggerKind::THROWN_ITEM_PICKED_UP_BY_ENTITY;
     let ents = &*t.ents;
     if let Some((thrower, stack)) = ents
         .item(item)
@@ -576,7 +598,7 @@ pub fn take(t: &mut Tick<'_, '_>, item: EntityId, amount: i32) {
         .map(|(o, d)| (o, d.stack.clone()))
     {
         let me = t.id;
-        super::animal::item_picked_up(t.ents, me, thrower, &stack);
+        super::animal::item_picked_up(t.level.game_data(), t.ents, me, thrower, &stack);
     }
     let (Some(item_net), Some(me)) = (
         t.ents.store.get(item).map(|e| e.network_id().0),
@@ -608,13 +630,14 @@ pub fn take(t: &mut Tick<'_, '_>, item: EntityId, amount: i32) {
 }
 
 /// `EnchantmentHelper.has(stack, PREVENT_EQUIPMENT_DROP)`: Curse of Vanishing.
-pub fn prevents_drop(stack: &ItemStack) -> bool {
-    crate::player::play::game_data().is_some_and(|d| d.prevents_equipment_drop(stack))
+pub fn prevents_drop(data: Option<&soulshale_gamedata::GameData>, stack: &ItemStack) -> bool {
+    data.is_some_and(|d| d.prevents_equipment_drop(stack))
 }
 
 /// `Mob.dropCustomDeathLoot`'s equipment part: each slot drops with its chance when a player
 /// killed the mob (preserved slots always), damaged unless preserved.
 pub fn death_drops(
+    data: Option<&soulshale_gamedata::GameData>,
     m: &mut MobData,
     killed_by_player: bool,
     modified: &[f32; 8],
@@ -630,7 +653,7 @@ pub fn death_drops(
         // `EnchantmentHelper.processEquipmentDropChance` (Looting of the killer).
         let chance = modified[i];
         // `PREVENT_EQUIPMENT_DROP` (Curse of Vanishing).
-        let vanishes = prevents_drop(&m.equipment.items[i]);
+        let vanishes = prevents_drop(data, &m.equipment.items[i]);
         if m.equipment.items[i].is_empty()
             || vanishes
             || !(killed_by_player || preserve)
@@ -649,6 +672,11 @@ pub fn death_drops(
     }
 }
 
+/// `Mob.isSaddled`: a saddle (any stack the slot took) in the saddle slot.
+pub fn is_saddled(m: &MobData) -> bool {
+    !m.equipment.get(EquipmentSlot::Saddle).is_empty()
+}
+
 /// The non-empty slots for `set_equipment`.
 pub fn visible(m: &MobData) -> Vec<(u8, ItemStack)> {
     SLOTS
@@ -659,6 +687,7 @@ pub fn visible(m: &MobData) -> Vec<(u8, ItemStack)> {
 }
 
 /// Writes `equipment` and `drop_chances`.
+#[cfg(test)]
 pub fn save(m: &MobData, out: &mut Compound) {
     save_equipment(&m.equipment, out);
 }

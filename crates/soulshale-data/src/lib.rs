@@ -1,10 +1,12 @@
 //! Generated Vanilla tables: block states, per-state facts, shapes, registries, protocol ids,
-//! entity and item facts.
+//! entity and item facts, the tables of the fixers of 1.13.
 //!
 //! The tables are generated at build time (`soulshale-datagen`, into `OUT_DIR`) from the data
 //! of the Vanilla version pinned in `data/vanilla/version.toml`, extracted from Mojang's server
 //! jar into a per-machine cache; the version they describe is in [`version`]. Everything is static data: no allocation, no
 //! I/O, no initialisation at start.
+
+#![forbid(unsafe_code)]
 
 #[rustfmt::skip]
 #[allow(clippy::all, reason = "generated code")]
@@ -30,10 +32,13 @@ pub mod raw {
 }
 
 pub mod block;
+pub mod datafix;
 pub mod entity;
 pub mod fluid;
+pub mod ident;
 pub mod item;
 pub mod registry;
+pub mod tags;
 
 /// Version constants of the Vanilla release the tables describe.
 pub mod version {

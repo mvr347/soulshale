@@ -1,4 +1,4 @@
-//! The operator tools' plugin events (events 2.9), fired on the global owner. Without
+//! The operator tools' plugin events (events 1.9), fired on the global owner. Without
 //! subscribers each costs one mask test.
 
 use soulshale_abi::events::event as slot;
@@ -9,26 +9,12 @@ use crate::world::WorldId;
 
 /// Fires `ev`; whether a handler cancelled it.
 fn fire(global: &Global, mut ev: GameEvent<'_>) -> bool {
-    global.plugins.game_event(None, &mut ev);
+    global.plugin.plugins.game_event(None, &mut ev);
     ev.cancelled
 }
 
 fn wants(global: &Global, kind: u32) -> bool {
-    global.plugins.wants(kind)
-}
-
-/// `SERVER_MAINTENANCE`; whether it may change.
-pub(crate) fn maintenance(global: &Global, on: bool, reason: &str) -> bool {
-    !wants(global, slot::SERVER_MAINTENANCE)
-        || !fire(
-            global,
-            GameEvent {
-                kind: slot::SERVER_MAINTENANCE,
-                value: i64::from(on),
-                text: reason,
-                ..GameEvent::default()
-            },
-        )
+    global.plugin.plugins.wants(kind)
 }
 
 /// `SERVER_RESTART_SCHEDULE` (may be cancelled; whether it may happen) or
@@ -108,18 +94,4 @@ pub(crate) fn pregen(global: &Global, p: Pregen, finish: Option<bool>) -> bool {
             },
         )
         || finish.is_some()
-}
-
-/// `PLAYER_VANISH`; whether it may change.
-pub(crate) fn vanish(global: &Global, player: u128, vanished: bool) -> bool {
-    !wants(global, slot::PLAYER_VANISH)
-        || !fire(
-            global,
-            GameEvent {
-                kind: slot::PLAYER_VANISH,
-                player,
-                value: i64::from(vanished),
-                ..GameEvent::default()
-            },
-        )
 }

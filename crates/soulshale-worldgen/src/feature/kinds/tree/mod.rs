@@ -21,6 +21,7 @@ pub mod size;
 pub mod trunk;
 
 use serde_json::Value;
+use soulshale_base::jcast;
 use soulshale_base::random::{DecorationRandom, RandomSource};
 use soulshale_base::{BlockPos, Direction};
 use soulshale_data::block::{BlockState, ids};
@@ -184,7 +185,7 @@ impl Tree {
         ) else {
             return false;
         };
-        let shape = leaves::update_leaves(
+        let mut shape = leaves::update_leaves(
             ctx.level,
             &self.blocks,
             &bounds,
@@ -192,6 +193,10 @@ impl Tree {
             &decorations,
             &roots,
         );
+        for pos in foliage.iter() {
+            let (x, y, z) = bounds.local(pos);
+            shape.fill(x, y, z);
+        }
         leaves::update_shape_at_edge(ctx.level, flags::ALL, &shape, bounds.min());
         true
     }
@@ -368,7 +373,7 @@ pub const HORIZONTAL: [Direction; 4] = [
 /// `Direction.Plane.HORIZONTAL.getRandomDirection(random)`.
 #[inline]
 pub fn random_horizontal<R: RandomSource>(random: &mut R) -> Direction {
-    HORIZONTAL[random.next_int_bounded(4) as usize]
+    HORIZONTAL[jcast::index(random.next_int_bounded(4))]
 }
 
 /// `Direction.getClockWise()` (horizontal directions; vertical ones are returned unchanged,
@@ -410,7 +415,7 @@ pub const fn dist_manhattan(a: BlockPos, b: BlockPos) -> i32 {
 /// `Util.shuffle(list, random)`.
 pub fn shuffle<T, R: RandomSource>(list: &mut [T], random: &mut R) {
     for i in (2..=list.len()).rev() {
-        let swap_to = random.next_int_bounded(i as i32) as usize;
+        let swap_to = jcast::index(random.next_int_bounded(jcast::len(i)));
         list.swap(i - 1, swap_to);
     }
 }
@@ -441,87 +446,24 @@ pub const fn direction_name(direction: Direction) -> &'static str {
     }
 }
 
-/// `Direction.Axis`, by its block state value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Axis {
-    X,
-    Y,
-    Z,
-}
-
-impl Axis {
-    /// The axis of a direction (`Direction.getAxis`).
-    pub const fn of(direction: Direction) -> Self {
-        match direction {
-            Direction::Down | Direction::Up => Self::Y,
-            Direction::North | Direction::South => Self::Z,
-            Direction::West | Direction::East => Self::X,
-        }
-    }
-
-    /// The value of the `axis` property.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::X => "x",
-            Self::Y => "y",
-            Self::Z => "z",
-        }
-    }
-}
-
-/// `state.trySetValue(property, value)`: the state with the property set, or unchanged if the
-/// block has no such property (or value).
-#[inline]
-pub fn try_set(state: BlockState, property: &str, value: &str) -> BlockState {
-    state.with(property, value).unwrap_or(state)
-}
-
-/// [`try_set`] for a boolean property.
-#[inline]
-pub fn try_set_bool(state: BlockState, property: &str, value: bool) -> BlockState {
-    try_set(state, property, if value { "true" } else { "false" })
-}
-
-/// [`try_set`] for an integer property.
-#[inline]
-pub fn try_set_int(state: BlockState, property: &str, value: i32) -> BlockState {
-    const DIGITS: [&str; 26] = [
-        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
-        "17", "18", "19", "20", "21", "22", "23", "24", "25",
-    ];
-    match usize::try_from(value).ok().and_then(|v| DIGITS.get(v)) {
-        Some(digits) => try_set(state, property, digits),
-        None => state,
-    }
-}
+pub use soulshale_data::block::Axis;
 
 /// `state.trySetValue(RotatedPillarBlock.AXIS, axis)`.
 #[inline]
 pub fn with_axis(state: BlockState, axis: Axis) -> BlockState {
-    try_set(state, "axis", axis.name())
+    state.set(soulshale_data::block::property::AXIS, axis)
 }
-
-/// Whether the state has a property.
-#[inline]
-pub fn has_property(state: BlockState, property: &str) -> bool {
-    state.value(property).is_some()
-}
-
-/// Registry ids of `minecraft:fluid` (`Fluids` registration order).
-const FLUID_FLOWING_WATER: u16 = 1;
-const FLUID_WATER: u16 = 2;
 
 /// `fluid.is(FluidTags.WATER)`.
 #[inline]
 pub fn is_water(fluid: FluidState) -> bool {
-    matches!(fluid.info().fluid, FLUID_WATER | FLUID_FLOWING_WATER)
+    crate::feature::kinds::terrain::is_water(fluid)
 }
 
 /// `fluid.isSourceOfType(Fluids.WATER)`.
 #[inline]
 pub fn is_water_source(fluid: FluidState) -> bool {
-    let info = fluid.info();
-    info.source && info.fluid == FLUID_WATER
+    crate::feature::kinds::terrain::is_still_water(fluid)
 }
 
 /// `Feature.markAboveForPostProcessing`: marks up to two non-air blocks above `pos`.

@@ -645,6 +645,15 @@ decl! {
             /// degrees relative to its yaw, set by `ServerPlayer.indicateDamage`); 0 for other
             /// entities. Players: settable (Paper's `setHurtDirection`). Not saved.
             HURT_DIRECTION = 285,
+            /// Since 1.18. Write true to remove only the arrow or cloud's custom potion color.
+            CLEAR_POTION_COLOR = 286,
+            /// Since 1.18. Write true to remove only the arrow or cloud's base potion.
+            CLEAR_BASE_POTION = 287,
+            /// Since 1.18. Write a memory key to forget its saved value.
+            FORGET_MEMORY = 288,
+            /// Since 1.18. UUID that ignited the creeper. Writing a UUID ignites it, nil for
+            /// no source. Writing false extinguishes it and clears the source.
+            CREEPER_IGNITER = 289,
         }
         /// Since 1.13. Why an experience orb was added ([`prop::XP_ORB_REASON`]; Paper's
         /// `ExperienceOrb.SpawnReason`).
@@ -1031,7 +1040,7 @@ output_by_pointer!(AttributeValue);
 
 interface! {
     /// Entities on their owner.
-    pub interface Entities = "soulshale.entities" (1, 15), export soulshale_entities {
+    pub interface Entities = "soulshale.entities" (1, 20), export soulshale_entities {
         /// Where the entity is.
         fn location(ctx: Ctx, entity: Uuid) -> Location [read(entity)];
         /// Its type.
@@ -1120,6 +1129,46 @@ interface! {
         /// from then on the entity's saved data lists it (`attributes`). No events, nothing
         /// sent. [`status::NOT_FOUND`] for an attribute the type does not have.
         fn touch_attribute(ctx: Ctx, entity: Uuid, attribute: Key) [write(entity)];
+        /// Since 1.16. The entity's motion in blocks per tick (`getDeltaMovement`, saved as
+        /// `Motion`), without reading its whole data.
+        fn velocity(ctx: Ctx, entity: Uuid) -> Vec3 [read(entity)];
+        /// Since 1.17. Several properties of the entity in one call: `out[i]` is what `get`
+        /// answers for `props[i]`, a value tagged [`value_tag::NONE`] where the entity has no
+        /// such property. `out` holds as many entries as `props`.
+        /// [`status::NOT_FOUND`] when the entity is gone.
+        fn get_many(ctx: Ctx, entity: Uuid, props: Items<u32>, out: ItemsMut<Value>) [read(entity)];
+        /// Since 1.17. `nbt` as binary NBT (an uncompressed compound with an empty name),
+        /// without formatting text.
+        fn nbt_bytes(ctx: Ctx, entity: Uuid) -> Bytes [read(entity)];
+        /// Since 1.17. `merge_nbt` from binary NBT (an uncompressed compound with an empty
+        /// name).
+        fn merge_nbt_bytes(ctx: Ctx, entity: Uuid, nbt: Bytes) [write(entity)];
+        /// Since 1.19. Drops count items from a player's inventory slot (0 through 42) as
+        /// one item entity. The slot must still match expected and the item in the spawn
+        /// data must match the requested part. A refused spawn leaves the slot unchanged.
+        fn drop_slot(ctx: Ctx, player: Uuid, slot: u32, expected: ItemStack, count: u32, spec: In<SpawnSpec>) -> Uuid [write(player)];
+        /// Since 1.20. Finalize a mob outside the world. The caller owns the returned
+        /// handle until `spawn_prepared` or `discard_prepared`. No spawn event yet.
+        fn prepare_mob(ctx: Ctx, world: WorldHandle, kind: Key, pos: Vec3) -> u64 [write(world)];
+        /// Since 1.20. Consume the prepared mob before firing the spawn event. The spec
+        /// must name the same kind and a UUID, and may supply additional data but no passengers.
+        fn spawn_prepared(ctx: Ctx, world: WorldHandle, draft: u64, spec: In<SpawnSpec>) -> Uuid [write(world)];
+        /// Since 1.20. Forget an unspawned mob.
+        fn discard_prepared(plugin: PluginId, draft: u64) [global];
+        /// Since 1.20. Read `HEALTH`, `MAX_HEALTH`, `INVISIBLE`, `PERSISTENT` or `SAVED` (flags as zero or one).
+        fn prepared_property(plugin: PluginId, draft: u64, prop: u32) -> f64 [global];
+        /// Since 1.20. Set HEALTH, INVISIBLE, PERSISTENT or SAVED.
+        fn set_prepared_property(plugin: PluginId, draft: u64, prop: u32, value: f64) [global];
+        /// Since 1.20. The base and effective value of an attribute of the mob.
+        fn prepared_attribute(plugin: PluginId, draft: u64, attribute: Key) -> AttributeValue [global];
+        /// Since 1.20. Set the base of an attribute the mob has.
+        fn set_prepared_base(plugin: PluginId, draft: u64, attribute: Key, base: f64) [global];
+        /// Since 1.20. Copy a slot (main hand, off hand, feet, legs, chest, head, body, saddle).
+        fn prepared_slot(plugin: PluginId, draft: u64, slot: u32) -> ItemStack [global];
+        /// Since 1.20. Replace a slot with a copy of the stack, or EMPTY to clear it.
+        fn set_prepared_slot(plugin: PluginId, draft: u64, slot: u32, stack: ItemStack) [global];
+        /// Since 1.20. Prepared fields as an SNBT compound for an entity snapshot.
+        fn prepared_data(plugin: PluginId, draft: u64) -> Str [global];
     }
 }
 

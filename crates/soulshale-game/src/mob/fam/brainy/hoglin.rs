@@ -13,8 +13,8 @@ use soulshale_base::{BlockPos, Vec3};
 use soulshale_nbt::Compound;
 use soulshale_world::entity::{EntityFlags, EntityId};
 
-use super::{SpawnContext, convert_to, make_sound, nbt_bool, nbt_int, state, state_mut};
-use crate::level::Level;
+use super::{SpawnContext, convert_to, make_sound, nbt_int, state, state_mut};
+use crate::entity_data::DataWriter;
 use crate::mob::animal::Interaction;
 use crate::mob::brain::behavior::{self as bh, Spec, for_manhattan};
 use crate::mob::brain::{
@@ -23,7 +23,7 @@ use crate::mob::brain::{
 };
 use crate::mob::fam::Interact;
 use crate::mob::{Kind, MobData, Tick};
-use crate::player::encode::DataWriter;
+use crate::state::Level;
 
 /// `HoglinSpecificSensor.requires`.
 pub const SENSOR_MEMORIES: &[M] = &[
@@ -161,7 +161,6 @@ pub fn init(m: &mut MobData) {
         zoglin_brain()
     };
     m.brain = Some(Box::new(Brain::new(spec, &mut m.random)));
-    m.nav.can_float = true;
 }
 
 /// `finalizeSpawn`: 20 % babies; a hoglin then goes through `AgeableMob.finalizeSpawn`
@@ -170,7 +169,7 @@ pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
     if m.random.next_float() < 0.2 {
         m.baby = true;
         if m.kind == Kind::Hoglin {
-            m.age = -24000;
+            m.age = crate::mob::age_lock::baby_start_age(m.kind);
         }
     }
     if m.kind == Kind::Hoglin {
@@ -331,12 +330,17 @@ pub fn update_activity(t: &mut Tick<'_, '_>) {
                 Kind::Zoglin,
                 true,
                 false,
-                soulshale_abi::events::transform_reason::PIGLIN_ZOMBIFIED,
+                crate::hooks::codes::transform_reason::PIGLIN_ZOMBIFIED,
             ) && let Some(m) = t.ents.mob_mut(z)
             {
                 crate::effect::living::add_to_mob(
+                    t.level.game_data(),
                     m,
-                    crate::effect::EffectInstance::new(crate::effect::MobEffect::NAUSEA, 200, 0),
+                    soulshale_item::effect::EffectInstance::new(
+                        soulshale_item::effect::MobEffect::NAUSEA,
+                        200,
+                        0,
+                    ),
                 );
             }
         }
@@ -383,7 +387,9 @@ pub fn ai_step(t: &mut Tick<'_, '_>) {
     let m = t.mob();
     let expected = if m.baby { 0.5 } else { 6.0 };
     #[allow(clippy::float_cmp, reason = "Vanilla compares these floats exactly")]
-    if m.attrs.attack_damage != expected && !m.effects.has(crate::effect::MobEffect::STRENGTH) {
+    if m.attrs.attack_damage != expected
+        && !m.effects.has(soulshale_item::effect::MobEffect::STRENGTH)
+    {
         age_boundary(m);
     }
 }
@@ -608,11 +614,11 @@ pub fn save(m: &MobData, out: &mut Compound) {
 pub fn load(m: &mut MobData, tag: &Compound) {
     if m.kind == Kind::Hoglin {
         let s = state_mut(m);
-        s.immune_to_zombification = nbt_bool(tag, "IsImmuneToZombification", false);
+        s.immune_to_zombification = tag.get_bool_or("IsImmuneToZombification", false);
         s.time_in_overworld = nbt_int(tag, "TimeInOverworld", 0);
-        s.cannot_hunt = nbt_bool(tag, "CannotBeHunted", false);
+        s.cannot_hunt = tag.get_bool_or("CannotBeHunted", false);
     } else {
-        m.baby = nbt_bool(tag, "IsBaby", false);
+        m.baby = tag.get_bool_or("IsBaby", false);
     }
     age_boundary(m);
 }

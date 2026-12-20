@@ -18,47 +18,25 @@ pub mod wind;
 
 use soulshale_base::random::LegacyRandom;
 use soulshale_base::{BlockPos, Vec3};
-use soulshale_nbt::Compound;
+use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{Dimensions, EntityId};
 
 use super::{FamilyHooks, Hurt, Interact, SpawnContext, SpawnReason};
-use crate::entities::Entities;
-use crate::level::Level;
+use crate::entity_data::DataWriter;
 use crate::mob::animal::Interaction;
-use crate::mob::missile::{MissileData, MissileKind, MissileTick};
+use crate::mob::missile::{MissileData, MissileTick};
 use crate::mob::path::{MalusTable, PathType};
 use crate::mob::{Environment, Kind, MobData, Tick};
-use crate::player::encode::DataWriter;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 
 /// The family's hooks.
 #[derive(Debug)]
 pub struct Hooks;
 
-/// The kind state of the family's mobs (in [`super::Ext::Mount`]).
-#[derive(Clone, Debug, Default)]
-pub enum State {
-    #[default]
-    None,
-    Camel(camel::Camel),
-    HappyGhast(ghast::HappyGhast),
-    Nautilus(nautilus::Nautilus),
-    Allay(allay::Allay),
-    CopperGolem(copper_golem::CopperGolem),
-    Breeze(breeze::Breeze),
-    Creaking(creaking::Creaking),
-}
-
-/// The family's goals (the adult happy ghast is the only one with goals; the others think
-/// with their brain).
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// Never runs.
-    Idle,
-    /// A goal of the adult happy ghast.
-    Ghast(ghast::GhastGoal),
-}
+pub use crate::state::mob::fam::mount::{Behavior, Goal, Sensor, State};
 
 /// The family state of a mob.
 pub fn state(m: &MobData) -> &State {
@@ -88,28 +66,12 @@ fn encode_ageable(w: &mut DataWriter<'_>, m: &MobData) {
     w.boolean(17, m.age_locked, false);
 }
 
-/// UUID as the int array of entity NBT.
-fn uuid_ints(uuid: u128) -> Vec<i32> {
-    #[allow(clippy::cast_possible_truncation, reason = "Java's primitive cast")]
-    let v = vec![
-        (uuid >> 96) as i32,
-        (uuid >> 64) as i32,
-        (uuid >> 32) as i32,
-        uuid as i32,
-    ];
-    v
-}
-
 fn int(tag: &Compound, key: &str) -> Option<i32> {
     crate::mob::entity_nbt::get_int(tag, key)
 }
 
 fn long(tag: &Compound, key: &str) -> Option<i64> {
     tag.get(key).and_then(crate::mob::entity_nbt::long_value)
-}
-
-fn boolean(tag: &Compound, key: &str) -> bool {
-    crate::mob::entity_nbt::get_bool(tag, key).unwrap_or(false)
 }
 
 /// `AgeableMob` and `Animal` NBT (`Age`, `ForcedAge`, `AgeLocked` for kinds that can be
@@ -122,7 +84,7 @@ fn save_ageable(m: &MobData, out: &mut Compound, can_be_baby: bool) {
     }
     out.insert("InLove", m.in_love);
     if let Some(cause) = m.love_cause {
-        out.insert("LoveCause", uuid_ints(cause));
+        out.insert("LoveCause", Tag::uuid(cause));
     }
 }
 
@@ -131,10 +93,10 @@ fn load_ageable(m: &mut MobData, tag: &Compound, can_be_baby: bool) {
         m.age = int(tag, "Age").unwrap_or(0);
         m.baby = m.age < 0;
         m.forced_age = int(tag, "ForcedAge").unwrap_or(0);
-        m.age_locked = crate::mob::entity_nbt::get_bool(tag, "AgeLocked").unwrap_or(false);
+        m.age_locked = tag.get_bool_or("AgeLocked", false);
     }
     m.in_love = int(tag, "InLove").unwrap_or(0);
-    m.love_cause = super::super::nbt::uuid_key_of(tag, "LoveCause");
+    m.love_cause = tag.get_uuid("LoveCause");
 }
 
 /// `AgeableMob.finalizeSpawn` with `AgeableMobGroupData(babyChance)`: later members of a
@@ -142,7 +104,7 @@ fn load_ageable(m: &mut MobData, tag: &Compound, can_be_baby: bool) {
 fn finalize_ageable(m: &mut MobData, ctx: &SpawnContext<'_>, baby_chance: f32) {
     use soulshale_base::random::RandomSource;
     if ctx.group_index > 0 && m.random.next_float() <= baby_chance {
-        m.age = -24000;
+        m.age = crate::mob::age_lock::baby_start_age(m.kind);
         m.baby = true;
     }
 }
@@ -237,7 +199,7 @@ impl FamilyHooks for Hooks {
             (PathType::Fire, -1.0),
             (PathType::Water, 0.0),
         ];
-        const BREEZE: &MalusTable = &[(PathType::OnTopOfTrapdoor, -1.0), (PathType::Fire, -1.0)];
+        const BREEZE: &MalusTable = &[(PathType::OnTopOfDropDown, -1.0), (PathType::Fire, -1.0)];
         const COPPER_GOLEM: &MalusTable = &[
             (PathType::FireInNeighbor, 16.0),
             (PathType::DamagingInNeighbor, 16.0),
@@ -269,7 +231,10 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
+    fn ambient_sound(
+        _data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+    ) -> Option<&'static str> {
         match m.kind {
             Kind::Camel | Kind::CamelHusk => Some(camel::ambient_sound(m)),
             Kind::HappyGhast => Some(ghast::ambient_sound(m)),
@@ -283,7 +248,7 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn hurt_sound(m: &MobData) -> &'static str {
+    fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         match m.kind {
             Kind::Camel => "minecraft:entity.camel.hurt",
             Kind::CamelHusk => "minecraft:entity.camel_husk.hurt",
@@ -295,7 +260,7 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn death_sound(m: &MobData) -> &'static str {
+    fn death_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         match m.kind {
             Kind::Camel => "minecraft:entity.camel.death",
             Kind::CamelHusk => "minecraft:entity.camel_husk.death",
@@ -369,15 +334,15 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn is_food(kind: Kind, item: u16) -> bool {
+    fn is_food(game_data: Option<&soulshale_gamedata::GameData>, kind: Kind, item: u16) -> bool {
         let tag = match kind {
-            Kind::Camel => "minecraft:camel_food",
-            Kind::CamelHusk => "minecraft:camel_husk_food",
-            Kind::HappyGhast => "minecraft:happy_ghast_food",
-            Kind::Nautilus | Kind::ZombieNautilus => "minecraft:nautilus_food",
+            Kind::Camel => soulshale_data::tags::item::CAMEL_FOOD,
+            Kind::CamelHusk => soulshale_data::tags::item::CAMEL_HUSK_FOOD,
+            Kind::HappyGhast => soulshale_data::tags::item::HAPPY_GHAST_FOOD,
+            Kind::Nautilus | Kind::ZombieNautilus => soulshale_data::tags::item::NAUTILUS_FOOD,
             _ => return false,
         };
-        crate::player::play::game_data().is_some_and(|d| d.item_in_tag(item, tag))
+        game_data.is_some_and(|d| d.tags.item(item, tag))
     }
 
     fn init(m: &mut MobData) {
@@ -399,7 +364,11 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+    fn finalize_spawn(
+        game_data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+        ctx: &mut SpawnContext<'_>,
+    ) {
         match m.kind {
             Kind::Camel => {
                 camel::finalize(m, ctx);
@@ -408,10 +377,10 @@ impl FamilyHooks for Hooks {
             Kind::CamelHusk => camel::finalize(m, ctx),
             Kind::HappyGhast => finalize_ageable(m, ctx, 0.05),
             Kind::Nautilus => {
-                nautilus::finalize(m, ctx);
+                nautilus::finalize(game_data, m, ctx);
                 finalize_ageable(m, ctx, 0.05);
             }
-            Kind::ZombieNautilus => nautilus::finalize(m, ctx),
+            Kind::ZombieNautilus => nautilus::finalize(game_data, m, ctx),
             Kind::CopperGolem => copper_golem::finalize(m),
             _ => {}
         }
@@ -559,6 +528,7 @@ impl FamilyHooks for Hooks {
     }
 
     fn breed_offspring(
+        _data: Option<&soulshale_gamedata::GameData>,
         parent: &MobData,
         _partner: &MobData,
         child: &mut MobData,
@@ -590,7 +560,7 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn save(m: &MobData, out: &mut Compound) {
+    fn save(_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
         match m.kind {
             Kind::Camel | Kind::CamelHusk => camel::save(m, out),
             Kind::HappyGhast => ghast::save(m, out),
@@ -622,7 +592,12 @@ impl FamilyHooks for Hooks {
         wind::save(d, out);
     }
 
-    fn missile_load(d: &mut MissileData, tag: &Compound) {
+    fn missile_load(
+        _seeds: &crate::seeds::Seeds,
+        _data: Option<&soulshale_gamedata::GameData>,
+        d: &mut MissileData,
+        tag: &Compound,
+    ) {
         wind::load(d, tag);
     }
 
@@ -705,57 +680,10 @@ impl FamilyHooks for Hooks {
     }
 }
 
-/// Whether a missile kind belongs to this family.
-pub fn owns_missile(kind: MissileKind) -> bool {
-    matches!(
-        kind,
-        MissileKind::WindCharge | MissileKind::BreezeWindCharge
-    )
-}
-
 // --- Brain plug-ins (`brain::behavior::FamBehavior`, `brain::sensor::FamSensor`) ---------
 
 use crate::mob::brain::behavior::Shape;
 use crate::mob::brain::{MemoryStatus, MemoryType};
-
-/// The family's brain behaviours (implemented in [`ai`]).
-#[derive(Clone, Copy, Debug)]
-pub enum Behavior {
-    /// Never runs.
-    Idle,
-    /// `CamelAi.RandomSitting(minimalPoseTimeSec)`.
-    CamelSitting { min_pose_ticks: i32 },
-    /// `GoAndGiveItemsToTarget` of allays.
-    GiveItems,
-    /// `StayCloseToTarget` of allays.
-    StayClose,
-    /// `ChargeAttack` of nautiluses.
-    Charge {
-        speed: f32,
-        zombie: bool,
-        start: Vec3,
-        velocity: Vec3,
-    },
-    /// The breeze's `Shoot`.
-    BreezeShoot,
-    /// The breeze's `LongJump`.
-    BreezeLongJump,
-    /// The breeze's `ShootWhenStuck`.
-    BreezeShootWhenStuck,
-    /// The breeze's `Slide`.
-    BreezeSlide,
-    /// The copper golem's `TransportItemsBetweenContainers`.
-    GolemTransport(transport::Transport),
-}
-
-/// The family's brain sensors.
-#[derive(Clone, Copy, Debug)]
-pub enum Sensor {
-    /// Never ticks.
-    Idle,
-    /// `BreezeAttackEntitySensor`.
-    BreezeAttackEntity,
-}
 
 pub fn sensor_scan_rate(s: Sensor) -> i32 {
     ai::sensor_scan_rate(s)

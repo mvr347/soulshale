@@ -23,9 +23,12 @@
 //! # Versions
 //!
 //! Every interface has its own `major.minor`: a minor appends functions at the end of its table
-//! and fields at the end of its size-prefixed records; nothing is removed within a major. A
-//! plugin asks for the minor its SDK was built against; an older host answers null, so the
-//! plugin can refuse to load with a clear message or do without an optional interface.
+//! and fields at the end of its size-prefixed records; nothing is ever removed or changed, so the
+//! major version stays 1 (the snapshot tests refuse anything else). In an array, such records are
+//! `size` bytes apart, so readers step by the `size` of the elements, not by the record size they
+//! were built with. A plugin asks for the minor its SDK was built against; an older host answers
+//! null, so the plugin can refuse to load with a clear message or do without an optional
+//! interface.
 //!
 //! # Owners
 //!
@@ -37,7 +40,14 @@
 //! x", never a thread: today a world owns its blocks and entities; regions of a world may own
 //! them later without an ABI change. A context is valid only during its callback; a stale one
 //! is refused with [`status::WRONG_PHASE`]. `[read]` functions also answer in read-only contexts
-//! (events fired while the world is ticking). The [`owner::GLOBAL`] owner owns no world; only the
+//! (events fired while the world is ticking). Inside the handlers of `PLAYER_INTERACT`,
+//! `INVENTORY_CLICK`, `INVENTORY_DRAG`, `CRAFT_ITEM` (a container's menu) and
+//! `INVENTORY_MOVE_ITEM` the event's world lends its level: block, block entity and block
+//! container writes apply at once there, and the action after the event runs on them. A loaded
+//! chunk's plugin data (`worlds::set_plugin_data` with `data_scope::CHUNK`) is writable there
+//! too and inside `BLOCK_GROW`, `BLOCK_FORM`, `BLOCK_SPREAD`, `BLOCK_FADE`,
+//! `FLUID_LEVEL_CHANGE` and `BLOCK_FLUID_FLOW`; other writes and other in-tick events answer
+//! [`status::WRONG_OWNER`]. The [`owner::GLOBAL`] owner owns no world; only the
 //! explicit [`owner::EXCLUSIVE`] owner owns every world (no world ticks while it runs).
 //!
 //! # Values
@@ -58,6 +68,16 @@
 //! the needed length when it does not fit), bytes through a [`ByteSink`] and lists through a
 //! [`ListSink`] that receives one element after another. After a failure
 //! [`HostRoot::last_error`] tells the reason as text.
+//!
+//! # User data
+//!
+//! A registration (a task, an event or packet handler, a goal, a chunk request, a registry
+//! change, a structure transformer) hands the host a `user` pointer with its [`DropFn`]. One
+//! rule holds for every function of every interface: the host takes the data over only when
+//! the call answers [`status::OK`]; from then on it calls `drop(user)` exactly once, when it
+//! lets go of the registration. A refused call (any other status, also one the host refused
+//! after it had looked at the data) never calls `drop`: the caller still owns `user` and frees
+//! it itself.
 
 #![no_std]
 
@@ -67,8 +87,10 @@ use core::marker::PhantomData;
 use crate::macros::decl;
 
 mod macros;
+mod view;
 
 pub mod cheader;
+pub mod conformance;
 pub mod layout;
 
 pub mod advancements;
@@ -77,8 +99,10 @@ pub mod bedrock;
 pub mod blocks;
 pub mod bossbars;
 pub mod chunks;
+pub mod client;
 pub mod commands;
 pub mod data;
+pub mod embed;
 pub mod entities;
 pub mod events;
 pub mod hosting;
@@ -87,6 +111,8 @@ pub mod items;
 pub mod lifecycle;
 pub mod loot;
 pub mod maps;
+pub mod menu_storage;
+pub mod menu_targets;
 pub mod meta;
 pub mod network;
 pub mod players;
@@ -96,13 +122,19 @@ pub mod scheduler;
 pub mod scoreboard;
 pub mod server;
 pub mod slots;
+pub mod structures;
+mod target;
+pub mod tiers;
+pub mod trim;
 pub mod worldgen;
 pub mod worlds;
+
+pub use target::TARGET;
 
 /// Major version of the ABI (the root table and the info record).
 pub const ABI_MAJOR: u16 = 1;
 /// Minor version of the root table and the info record.
-pub const ABI_MINOR: u16 = 1;
+pub const ABI_MINOR: u16 = 3;
 
 /// The symbol every plugin library exports (type [`EntryFn`]).
 pub const ENTRY_SYMBOL: &str = "soulshale_plugin_abi";
@@ -258,7 +290,8 @@ decl! {
         pub type SaveStateFn = unsafe extern "C" fn(sink: *const ByteSink) -> Status;
         /// `PluginInfo::restore_state`: takes over the state written by the previous build.
         pub type RestoreStateFn = unsafe extern "C" fn(state: Bytes) -> Status;
-        /// Frees user data once the host no longer needs it.
+        /// Frees user data once the host no longer needs it, exactly once. A call that hands
+        /// user data over and fails never calls it: the caller keeps its data.
         pub type DropFn = unsafe extern "C" fn(user: *mut c_void);
         /// A boolean: 0 or 1.
         pub type Bool = u32;
@@ -321,11 +354,19 @@ decl! {
             /// (plugin hosts whose plugins expect a main thread). Logged and measured.
             EXCLUSIVE_LIFECYCLE = 1,
             /// Every handler of the plugin may run on several threads at once, each for one
-            /// zone of a world's tiled entity phase (`performance.region-threading.entities`):
-            /// it reads and changes only what its event names, and changes anything else
-            /// through tasks. The entity phase runs tiled only while every plugin with an
-            /// event handler has this flag; hosts that predate it ignore it.
+            /// region of a world: it reads and changes only what its event names, and changes
+            /// anything else through tasks. A declaration for hosts that tick parts of a world
+            /// in parallel; a host that ticks each world on one thread ignores it.
             REGION_SAFE = 2,
+            /// Since ABI 1.2. The plugin may be called on several threads at once
+            /// (`threading = "concurrent"` in `plugin.toml`, which hosts that read no manifest
+            /// cannot see): without it the host calls the plugin on one thread at a time.
+            CONCURRENT = 4,
+            /// Since ABI 1.3. The plugin's log messages name their source themselves (a host of
+            /// another plugin API logs its plugins' lines as `[Plugin] …` and its own as
+            /// `[id] …`): the host logs them as they are. Without it, and on hosts before ABI
+            /// 1.3, the host puts `[id] ` in front of every message.
+            NAMED_LOG = 8,
         }
         /// Log levels.
         pub mod log_level: u32 {
@@ -660,7 +701,7 @@ decl! {
         pub struct PluginInfo {
             /// Size of this record in bytes.
             pub size: u32,
-            /// [`ABI_MAJOR`] (2).
+            /// [`ABI_MAJOR`] (1).
             pub abi_major: u16,
             /// [`ABI_MINOR`] the plugin was built against (the minimum it needs).
             pub abi_minor: u16,
@@ -705,7 +746,8 @@ decl! {
                 min_minor: u16,
                 minor_out: *mut u16,
             ) -> *const c_void,
-            /// Logs a message under the plugin's name (`level` from [`log_level`]).
+            /// Logs a message under the plugin's name (`level` from [`log_level`]); as it is
+            /// with [`plugin_flag::NAMED_LOG`].
             pub log: unsafe extern "C" fn(plugin: PluginId, level: u32, message: Str),
             /// The message of this thread's last failed host call, e.g. `unknown block state
             /// minecraft:stne`; [`status::NOT_FOUND`] when the last call succeeded.
@@ -824,6 +866,8 @@ pub const UNITS: &[(&str, &crate::layout::Abi)] = &[
     ("chunks", &chunks::LAYOUT),
     ("items", &items::LAYOUT),
     ("inventories", &inventories::LAYOUT),
+    ("menu_targets", &menu_targets::LAYOUT),
+    ("menu_storage", &menu_storage::LAYOUT),
     ("recipes", &recipes::LAYOUT),
     ("advancements", &advancements::LAYOUT),
     ("scheduler", &scheduler::LAYOUT),
@@ -835,6 +879,9 @@ pub const UNITS: &[(&str, &crate::layout::Abi)] = &[
     ("raids", &raids::LAYOUT),
     ("maps", &maps::LAYOUT),
     ("worldgen", &worldgen::LAYOUT),
+    ("client", &client::LAYOUT),
+    ("structures", &structures::LAYOUT),
+    ("trim", &trim::LAYOUT),
 ];
 
 /// A unit of one interface: its records and constants (the `declared` module of its file) and

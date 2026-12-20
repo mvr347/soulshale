@@ -1,26 +1,37 @@
 name: Release
 
 # Builds the server for Windows, Linux and macOS and publishes a GitHub release for a version
-# tag v<version>+mc<minecraft version> (e.g. v0.1.0-beta.1+mc26.3; docs/development.md,
+# tag v<version>+mc<minecraft version> (e.g. v0.1.0-beta.1+mc26.4; docs/development.md,
 # "Releases"). Pre-release versions become GitHub pre-releases. A manual run is a dry run: it
 # builds and uploads the archives as workflow artifacts and publishes nothing. The Docker Hub
-# image and the proxy image are built from the same Linux binaries (job docker; pushed on a tag). On a tag, soulshale.exe is code-signed before the
-# release is published (in the zip and as the bare soulshale-<version>-mc<mc>-windows-x86_64.exe;
-# every platform also gets its bare binary next to its archive) when the release-signing environment holds the signing secrets
+# image and the proxy image are built from the same Linux binaries (job docker, as OCI archives;
+# pushed by job publish on a tag). On a tag, soulshale.exe is code-signed before the
+# release is published (in the zip and as the bare soulshale-<version>-mc<mc>-windows-<arch>.exe;
+# every platform also gets its bare binary next to its archive, Linux also its bare soulshale-gnu
+# as soulshale-<version>-mc<mc>-linux-<arch>-gnu for plugins) when the release-signing environment holds the signing secrets
 # (docs/development.md, "Signing the Windows build"); without them it is published unsigned.
 # A tag also gets build provenance attestations of every release file and a keyless Sigstore
 # signature of SHA256SUMS (SHA256SUMS.sigstore.json) and of the Docker image. Next to the
-# per-platform files, soulshale-<version>-mc<mc>-all-platforms.zip holds the binaries of every
-# platform (Windows signed) in one download (scripts/release/all-platforms.sh), and
-# soulshale-<version>-mc<mc>.jar starts the right one of them with `java -jar` (job jar; also one
-# jar per platform, soulshale-<version>-mc<mc>-<os>-<arch>.jar).
+# per-platform files, soulshale-<version>-mc<mc>.jar starts the right one of them with `java -jar` (job jar; also one
+# jar per platform, soulshale-<version>-mc<mc>-<os>-<arch>.jar). The web bundle (the server in a
+# browser tab) comes as soulshale-<version>-mc<mc>-web.tar.gz with its manifest (job web).
 #
 # Only a pushed v* tag publishes, signs or pushes (meta's output `publish`); a manual run is a dry
-# run on any ref, also on a tag. Tag builds restore no caches: what they publish is built only
-# from the tagged source and the pinned downloads.
+# run on any ref, also on a tag. Everything public (Docker tags, attestations and signatures, the
+# release) happens in the last job, publish, which runs only after every platform was built,
+# packed and signed and the jars, both images and the web bundle were made: a run that fails before
+# leaves nothing public, and a re-run of its failed jobs publishes the same files and images. Tag builds restore no caches: what they publish is built only
+# from the tagged source and the pinned downloads. A push to dev that changes this workflow or
+# the release scripts (also an action bump) runs it as a dry run too, so a broken release path
+# shows before the next release.
 on:
   push:
     tags: ["v*"]
+    branches: [dev]
+    paths:
+      - .github/workflows/release.yml
+      - .github/actions/setup-buildx/**
+      - scripts/release/**
   workflow_dispatch:
 
 # Every job reads only; the jobs that publish, attest or sign widen it.
@@ -29,7 +40,8 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # A newer dry run of a dev push replaces the older one; a tag or manual run is never cancelled.
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -51,10 +63,11 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       name: ${{ steps.meta.outputs.name }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      docker_tags: ${{ steps.meta.outputs.docker_tags }}
       # Whether this run publishes: a pushed v* tag, never a manual run.
       publish: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # A tag must match the workspace version and the generated Minecraft version.
       - id: meta
         env:
@@ -65,26 +78,41 @@ jobs:
   # run and handed to every build as an artifact (SOULSHALE_DATA_DIR, checked against the pins
   # by the build): builds that each fetched the jars, a JDK and ASM at the same moment ran into
   # rate limits. Not restored from a cache in a publishing run: a restored entry is trusted
-  # unchecked, so the release extracts its data itself.
+  # unchecked, so the release extracts its data itself. A dry run shares the entry of the CI
+  # workflow (same key and path), which every dev push keeps in the cache: its own entry was
+  # evicted between two dry runs, and the extraction took four of their minutes.
   vanilla-data:
     name: Vanilla data
     needs: meta
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install --profile minimal
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: needs.meta.outputs.publish != 'true'
         with:
-          path: ${{ runner.temp }}/soulshale-cache/vanilla-data
-          key: vanilla-data-${{ hashFiles('data/**/version.toml', 'tools/extractor/src/**/*.java', 'crates/soulshale-datagen/src/**') }}
-          restore-keys: vanilla-data-
+          path: ~/.cache/soulshale/vanilla-data
+          key: vanilla-data-v2-${{ hashFiles('data/**/version.toml', 'tools/extractor/src/**/*.java', '!tools/extractor/src/**/golden/**', 'crates/soulshale-datagen/src/cache.rs', 'crates/soulshale-datagen/src/vanilla.rs', 'crates/soulshale-datagen/src/normalize.rs', 'crates/soulshale-datagen/src/keep.rs') }}
+          restore-keys: vanilla-data-v2-
+      # xtask through sccache, like the CI workflow builds it: the export starts without
+      # compiling it first.
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        if: needs.meta.outputs.publish != 'true'
+        with:
+          version: v0.19.0
+      - name: Compile through sccache
+        if: needs.meta.outputs.publish != 'true'
+        run: |
+          echo SCCACHE_GHA_ENABLED=true >> "$GITHUB_ENV"
+          echo RUSTC_WRAPPER=sccache >> "$GITHUB_ENV"
       - name: Extract
         env:
-          SOULSHALE_CACHE_DIR: ${{ runner.temp }}/soulshale-cache
+          # As in the CI workflow, so sccache finds its xtask (it hashes the CARGO_ variables).
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
         run: cargo xtask vanilla export "$RUNNER_TEMP/vanilla-data"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vanilla-data
           path: ${{ runner.temp }}/vanilla-data
@@ -92,11 +120,15 @@ jobs:
           retention-days: 1
 
   # One job per binary, so the fat-LTO builds of a platform run side by side instead of one after
-  # the other; `package` packs them. Linux: static musl binaries (jemalloc on x86_64, mimalloc on aarch64), cross-compiled with
-  # cargo-zigbuild, so they run on any distribution; x86_64 also the x86-64-v3 build (AVX2),
+  # the other; `package` packs them. 64-bit Linux: static musl binaries (jemalloc on x86_64, mimalloc on aarch64), linked with
+  # cargo-zigbuild, so they run on any distribution, each on a runner of its own architecture (the
+  # aarch64 cross builds on x86_64 took 26 to over 45 minutes); x86_64 also the x86-64-v3 build (AVX2),
   # which the baseline binary starts on CPUs that have it (crates/soulshale/src/cpu.rs); plus
   # soulshale-gnu (glibc 2.28), which loads plugins (crates/soulshale/src/runtime.rs). Every binary
   # of a platform embeds the third-party licences of all of that platform's targets (`licences`).
+  # i686 uses one glibc binary on Linux and one MSVC executable on Windows, both without plugin bundles.
+  # The jobs of the binaries that load plugins (`plugins`) also build the libraries of the
+  # first-party plugins for their target (artifacts plugins-<os>-<arch>, packed by job plugins).
   build:
     name: Build ${{ matrix.os }}-${{ matrix.arch }} ${{ matrix.file }}
     needs: [meta, vanilla-data]
@@ -108,34 +140,43 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { os: linux, arch: i686, file: soulshale, runner: ubuntu-latest, target: i686-unknown-linux-gnu, glibc: ".2.28", features: release-allocator, zig: true, smoke: true, licences: i686-unknown-linux-gnu }
+          - { os: windows, arch: i686, file: soulshale.exe, runner: windows-latest, target: i686-pc-windows-msvc, smoke: true, licences: i686-pc-windows-msvc }
           - { os: linux, arch: x86_64, file: soulshale, runner: ubuntu-latest, target: x86_64-unknown-linux-musl, zig: true, smoke: true, licences: x86_64-unknown-linux-musl x86_64-unknown-linux-gnu }
           - { os: linux, arch: x86_64, file: soulshale-x86-64-v3, runner: ubuntu-latest, target: x86_64-unknown-linux-musl, zig: true, rustflags: -C target-cpu=x86-64-v3, licences: x86_64-unknown-linux-musl x86_64-unknown-linux-gnu }
-          - { os: linux, arch: x86_64, file: soulshale-gnu, runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, glibc: ".2.28", features: release-allocator, zig: true, smoke: true, licences: x86_64-unknown-linux-musl x86_64-unknown-linux-gnu }
-          - { os: linux, arch: aarch64, file: soulshale, runner: ubuntu-latest, target: aarch64-unknown-linux-musl, zig: true, licences: aarch64-unknown-linux-musl aarch64-unknown-linux-gnu }
-          - { os: linux, arch: aarch64, file: soulshale-gnu, runner: ubuntu-latest, target: aarch64-unknown-linux-gnu, glibc: ".2.28", features: release-allocator, zig: true, licences: aarch64-unknown-linux-musl aarch64-unknown-linux-gnu }
+          - { os: linux, arch: x86_64, file: soulshale-gnu, runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, glibc: ".2.28", features: release-allocator, zig: true, smoke: true, plugins: true, licences: x86_64-unknown-linux-musl x86_64-unknown-linux-gnu }
+          - { os: linux, arch: aarch64, file: soulshale, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, zig: true, smoke: true, licences: aarch64-unknown-linux-musl aarch64-unknown-linux-gnu }
+          - { os: linux, arch: aarch64, file: soulshale-gnu, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, glibc: ".2.28", features: release-allocator, zig: true, smoke: true, plugins: true, licences: aarch64-unknown-linux-musl aarch64-unknown-linux-gnu }
           # The static proxy binaries, only for the proxy image (artifacts proxy-linux-<arch>).
           - { os: linux, arch: x86_64, file: soulshale-proxy, package: soulshale-proxy, runner: ubuntu-latest, target: x86_64-unknown-linux-musl, zig: true, smoke: true, licences: x86_64-unknown-linux-musl }
-          - { os: linux, arch: aarch64, file: soulshale-proxy, package: soulshale-proxy, runner: ubuntu-latest, target: aarch64-unknown-linux-musl, zig: true, licences: aarch64-unknown-linux-musl }
-          - { os: windows, arch: x86_64, file: soulshale.exe, runner: windows-latest, target: x86_64-pc-windows-msvc, smoke: true, licences: x86_64-pc-windows-msvc }
-          - { os: macos, arch: aarch64, file: soulshale, runner: macos-latest, target: aarch64-apple-darwin, smoke: true, licences: aarch64-apple-darwin }
-          - { os: macos, arch: x86_64, file: soulshale, runner: macos-latest, target: x86_64-apple-darwin, licences: x86_64-apple-darwin }
+          - { os: linux, arch: aarch64, file: soulshale-proxy, package: soulshale-proxy, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, zig: true, smoke: true, licences: aarch64-unknown-linux-musl }
+          - { os: linux, arch: x86_64, file: libsoulshale.so, package: soulshale-embed, runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, glibc: ".2.28", zig: true, smoke: true, licences: x86_64-unknown-linux-gnu }
+          - { os: linux, arch: aarch64, file: libsoulshale.so, package: soulshale-embed, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, glibc: ".2.28", zig: true, smoke: true, licences: aarch64-unknown-linux-gnu }
+          - { os: windows, arch: x86_64, file: soulshale.dll, package: soulshale-embed, runner: windows-latest, target: x86_64-pc-windows-msvc, smoke: true, licences: x86_64-pc-windows-msvc }
+          - { os: macos, arch: aarch64, file: libsoulshale.dylib, package: soulshale-embed, runner: macos-latest, target: aarch64-apple-darwin, smoke: true, licences: aarch64-apple-darwin x86_64-apple-darwin }
+          - { os: macos, arch: x86_64, file: libsoulshale.dylib, package: soulshale-embed, runner: macos-latest, target: x86_64-apple-darwin, licences: aarch64-apple-darwin x86_64-apple-darwin }
+          - { os: windows, arch: x86_64, file: soulshale.exe, runner: windows-latest, target: x86_64-pc-windows-msvc, smoke: true, plugins: true, licences: x86_64-pc-windows-msvc }
+          - { os: macos, arch: aarch64, file: soulshale, runner: macos-latest, target: aarch64-apple-darwin, smoke: true, plugins: true, licences: aarch64-apple-darwin }
+          - { os: macos, arch: x86_64, file: soulshale, runner: macos-latest, target: x86_64-apple-darwin, plugins: true, licences: x86_64-apple-darwin }
     defaults:
       run:
         shell: bash
     env:
       # Windows: the C runtime linked in, so no Visual C++ redistributable is needed.
+      CARGO_TARGET_I686_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
-      # zig's clang turns off evex512 for the x86-64 baseline; libdeflate's AVX-512 code needs it.
+      # zig's clang turns off evex512 for baseline x86; libdeflate's AVX-512 code needs it.
+      CFLAGS_i686_unknown_linux_gnu: -mevex512
       CFLAGS_x86_64_unknown_linux_musl: -mevex512
       # Only for the x86-64 jobs: in the aarch64 jobs it would reach the runner's gcc (build scripts).
       CFLAGS_x86_64_unknown_linux_gnu: ${{ matrix.arch == 'x86_64' && '-mevex512' || '' }}
     steps:
       # Scripts and text files keep LF line ends on Windows (package.sh converts the texts).
       - run: git config --global core.autocrlf false
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Windows: the build folder on a Dev Drive (ReFS, no real-time virus scan of every file the
       # build writes), linked in as target/.
-      - uses: samypr100/setup-dev-drive@cf663fdf88945e3faaa980ec525b5bc2350fbf9d # v3.4.3
+      - uses: samypr100/setup-dev-drive@562171fe8df7401fdf582d766cd3b6ab80d5b1a0 # v4.1.0
         if: runner.os == 'Windows'
         with:
           drive-size: 40GB
@@ -148,27 +189,55 @@ jobs:
       # The pinned toolchain (rust-toolchain.toml), then the target for it.
       - run: rustup toolchain install --profile minimal && rustup target add ${{ matrix.target }}
       # The Vanilla data of this run (job vanilla-data): the build downloads nothing from Mojang.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vanilla-data
           path: ${{ runner.temp }}/vanilla-data
       # Dry runs only: a publishing run compiles everything from source (restored build output
-      # would go into the signed binaries unchecked).
+      # would go into the signed binaries unchecked). Saved only by dev's runs: a dry run of
+      # another branch restores dev's entries, and its own would only push them out of the cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: needs.meta.outputs.publish != 'true'
         with:
           key: release-${{ matrix.target }}-${{ matrix.file }}
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      # Windows: the crates through sccache (GitHub cache), dry runs only like rust-cache above.
+      # rust-cache keeps no build output here (target/ is a junction to the Dev Drive, its entry
+      # held only the registry), so every dry run compiled all dependencies again.
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        if: needs.meta.outputs.publish != 'true' && runner.os == 'Windows'
+        with:
+          version: v0.19.0
+      - name: Compile through sccache
+        if: needs.meta.outputs.publish != 'true' && runner.os == 'Windows'
+        run: |
+          echo SCCACHE_GHA_ENABLED=true >> "$GITHUB_ENV"
+          echo RUSTC_WRAPPER=sccache >> "$GITHUB_ENV"
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         if: matrix.zig
         with:
           version: 0.14.1
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         if: matrix.zig
         with:
           tool: cargo-zigbuild
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-about
+      - name: Install 32-bit runtime for the smoke test
+        if: matrix.target == 'i686-unknown-linux-gnu'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libc6-i386 lib32gcc-s1
+      # aws-lc-sys ships preassembled Windows objects only for x86_64.
+      - name: Provide NASM for Windows x86
+        if: matrix.target == 'i686-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          if (!(Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
+          }
       # The third-party licences of the platform's targets: into the archive and embedded in the
       # binaries (crates/soulshale/build.rs). Fails on a dependency without an allowed licence.
       - name: Third-party licences
@@ -197,6 +266,12 @@ jobs:
               --target "${{ matrix.target }}${{ matrix.glibc }}"
           [[ "${{ matrix.os }}" == windows ]] && exe=soulshale.exe
           mkdir -p bin
+          if [[ "${{ matrix.package }}" == soulshale-embed ]]; then
+            exe="${{ matrix.file }}"
+            if [[ "${{ matrix.os }}" == windows ]]; then
+              cp "target/${{ matrix.target }}/release/soulshale.dll.lib" bin/soulshale.lib
+            fi
+          fi
           cp "target/${{ matrix.target }}/release/$exe" "bin/${{ matrix.file }}"
           cp "$SOULSHALE_THIRD_PARTY_LICENSES" bin/THIRD-PARTY-LICENSES
       # The native binaries must at least start, with the licences embedded: the notices and the
@@ -204,17 +279,150 @@ jobs:
       - name: Smoke test
         if: matrix.smoke
         run: |
+          if [[ "${{ matrix.package }}" == soulshale-embed ]]; then
+            [[ "${{ matrix.os }}" == windows ]] && export CC=clang
+            scripts/release/embed-smoke.sh "bin/${{ matrix.file }}"
+            exit 0
+          fi
           bin/${{ matrix.file }} --version
           if [[ -n "${{ matrix.package }}" ]]; then exit 0; fi
           bin/${{ matrix.file }} --license > "$RUNNER_TEMP/license.txt"
           grep -q 'Apache License' "$RUNNER_TEMP/license.txt"
           bin/${{ matrix.file }} license --third-party > "$RUNNER_TEMP/embedded.txt"
           cmp "$RUNNER_TEMP/embedded.txt" bin/THIRD-PARTY-LICENSES
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           # proxy-*: not part of the archives (package) and the size checks (size), which take bin-*.
-          name: ${{ matrix.package && format('proxy-{0}-{1}', matrix.os, matrix.arch) || format('bin-{0}-{1}-{2}', matrix.os, matrix.arch, matrix.file) }}
+          name: ${{ matrix.package == 'soulshale-embed' && format('embed-{0}-{1}', matrix.os, matrix.arch) || matrix.package && format('proxy-{0}-{1}', matrix.os, matrix.arch) || format('bin-{0}-{1}-{2}', matrix.os, matrix.arch, matrix.file) }}
           path: bin/*
+          if-no-files-found: error
+      # The first-party plugins (plugins/<name>) for this target, as their packages want them:
+      # <name>/native/<target>/<library>.
+      - name: First-party plugins
+        if: matrix.plugins
+        env:
+          EXTRA_RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          build=build
+          [[ "${{ matrix.zig }}" == true ]] && build=zigbuild
+          [[ -n "$EXTRA_RUSTFLAGS" ]] && export RUSTFLAGS="$EXTRA_RUSTFLAGS"
+          for name in trim voice tablist distant; do
+            cargo "$build" --release --locked -p "soulshale-$name" \
+                --target "${{ matrix.target }}${{ matrix.glibc }}"
+            case "${{ matrix.os }}" in
+              windows) lib="soulshale_$name.dll" ;;
+              macos) lib="libsoulshale_$name.dylib" ;;
+              *) lib="libsoulshale_$name.so" ;;
+            esac
+            mkdir -p "plugins-out/$name/native/${{ matrix.target }}"
+            cp "target/${{ matrix.target }}/release/$lib" "plugins-out/$name/native/${{ matrix.target }}/"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.plugins
+        with:
+          name: plugins-${{ matrix.os }}-${{ matrix.arch }}
+          path: plugins-out/
+          if-no-files-found: error
+
+  # The first-party plugins (trim: docs/worlds.md#trimming-barely-visited-chunks, voice:
+  # docs/voice.md, tablist: docs/tablist.md, distant: docs/distant.md), each as one package for
+  # every system: plugin.toml,
+  # LICENSE, NOTICE, THIRD-PARTY-LICENSES and each platform's library in native/<target>/ of a
+  # zip, released as
+  # soulshale-<version>-mc<mc>-<name>.soul. Not in the archives: a server loads them only from
+  # plugins/.
+  plugins:
+    name: First-party plugins
+    needs: [meta, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: plugins-*
+          path: plugins-out
+          merge-multiple: true
+      - run: rustup toolchain install --profile minimal
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-about
+      - name: Package
+        env:
+          NAME: ${{ needs.meta.outputs.name }}
+        run: |
+          mkdir dist
+          for name in trim voice tablist distant; do
+            out="plugins-out/$name"
+            for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc \
+                aarch64-apple-darwin x86_64-apple-darwin; do
+              ls "$out/native/$target/"* > /dev/null
+            done
+            cp "plugins/soulshale-$name/plugin.toml" LICENSE NOTICE "$out/"
+            scripts/release/third-party-licenses.py --crate "soulshale-$name" \
+                --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu \
+                --target x86_64-pc-windows-msvc --target aarch64-apple-darwin \
+                --target x86_64-apple-darwin --output "$out/THIRD-PARTY-LICENSES"
+            (cd "$out" && zip -X -r -9 "../../dist/$NAME-$name.soul" .)
+            unzip -l "dist/$NAME-$name.soul"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: first-party-plugins
+          path: dist/*.soul
+          if-no-files-found: error
+
+  # The web bundle (the server in a browser tab, docs/browser.md): the web shell's module and
+  # runtime with manifest.json (version, commit, SHA-256 of every file), LICENSE, NOTICE and the
+  # module's THIRD-PARTY-LICENSES (`cargo xtask web-bundle`), released as
+  # soulshale-<version>-mc<mc>-web.tar.gz and its manifest soulshale-<version>-mc<mc>-web.json.
+  # Beside the platform builds; only publish waits for it.
+  web:
+    name: Web bundle
+    needs: [meta, vanilla-data]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      WASI_SDK: wasi-sdk-34.0-x86_64-linux
+      # The SHA-256 of the WASI SDK archive (its digest on the wasi-sdk release).
+      WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install --profile minimal && rustup target add wasm32-wasip1-threads
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vanilla-data
+          path: ${{ runner.temp }}/vanilla-data
+      # Dry runs only and saved only by dev's, like the platform builds.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.meta.outputs.publish != 'true'
+        with:
+          key: release-web
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        with:
+          tool: cargo-about
+      - name: WASI SDK
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/wasi-sdk.tar.gz" \
+              "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/$WASI_SDK.tar.gz"
+          echo "$WASI_SDK_SHA256  $RUNNER_TEMP/wasi-sdk.tar.gz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C "$RUNNER_TEMP"
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/$WASI_SDK" >> "$GITHUB_ENV"
+      - name: Build the web bundle
+        env:
+          SOULSHALE_DATA_DIR: ${{ runner.temp }}/vanilla-data
+          NAME: ${{ needs.meta.outputs.name }}
+        run: |
+          cargo xtask web-bundle "$RUNNER_TEMP/web"
+          ls -l "$RUNNER_TEMP/web" && cat "$RUNNER_TEMP/web/$NAME-web.json"
+          tar -tzf "$RUNNER_TEMP/web/$NAME-web.tar.gz" | grep -qx "$NAME-web/manifest.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: web-bundle
+          path: |
+            ${{ runner.temp }}/web/*.tar.gz
+            ${{ runner.temp }}/web/*.json
           if-no-files-found: error
 
   # Packs each platform's binaries into its archive and bare binary (scripts/release/package.sh):
@@ -223,30 +431,65 @@ jobs:
   package:
     name: Package ${{ matrix.os }}-${{ matrix.arch }}
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os == 'macos' && matrix.arch == 'aarch64' && 'macos-latest' || 'ubuntu-latest' }}
     # xz -9e and 7-Zip's strongest Deflate take one to two minutes per archive.
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
+          - { os: linux, arch: i686, main: soulshale }
+          - { os: windows, arch: i686, main: soulshale.exe }
           - { os: linux, arch: x86_64, main: soulshale }
           - { os: linux, arch: aarch64, main: soulshale }
           - { os: windows, arch: x86_64, main: soulshale.exe }
           - { os: macos, arch: aarch64, main: soulshale }
           - { os: macos, arch: x86_64, main: soulshale }
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bin-${{ matrix.os }}-${{ matrix.arch }}-*
           path: bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.arch == 'aarch64' || (matrix.arch == 'x86_64' && matrix.os != 'macos')
+        with:
+          name: embed-${{ matrix.os }}-${{ matrix.arch }}
+          path: library
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.os == 'macos' && matrix.arch == 'aarch64'
+        with:
+          name: embed-macos-x86_64
+          path: intel
+      - name: Package embedded server
+        if: matrix.arch == 'aarch64' || (matrix.arch == 'x86_64' && matrix.os != 'macos')
+        run: |
+          arch="${{ matrix.arch }}"
+          case "${{ matrix.os }}" in
+            windows) lib=soulshale.dll ;;
+            linux) lib=libsoulshale.so ;;
+            macos)
+              lib=libsoulshale.dylib
+              cmp library/THIRD-PARTY-LICENSES intel/THIRD-PARTY-LICENSES
+              lipo -create "library/$lib" "intel/$lib" -output universal
+              mv universal "library/$lib"
+              arch=universal ;;
+          esac
+          SOULSHALE_THIRD_PARTY_LICENSES=library/THIRD-PARTY-LICENSES scripts/release/package.sh \
+              --library "library/$lib" "${{ matrix.os }}" "$arch" dist
       - name: Package
         env:
           PLATFORM: ${{ matrix.os }}-${{ matrix.arch }}
           MAIN_FILE: ${{ matrix.main }}
         run: |
           main="bin/bin-$PLATFORM-$MAIN_FILE"
+          # download-artifact extracts into bin/<artifact name>/ only when the pattern matches
+          # several artifacts; a single one (macOS, Windows) lands in bin/ itself.
+          if [[ ! -d "$main" ]]; then
+            single="$(mktemp -d)"
+            mv bin/* "$single/"
+            mv "$single" "$main"
+          fi
           extra=()
           for dir in bin/bin-"$PLATFORM"-*; do
             # All binaries of a platform embed the same third-party licences.
@@ -257,7 +500,7 @@ jobs:
           SOULSHALE_THIRD_PARTY_LICENSES="$main/THIRD-PARTY-LICENSES" scripts/release/package.sh \
               "$main/$MAIN_FILE" ${{ matrix.os }} ${{ matrix.arch }} dist ${extra[@]+"${extra[@]}"}
           ls -l dist
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: soulshale-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/*
@@ -272,9 +515,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install --profile minimal
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bin-*
           path: bin
@@ -288,12 +531,14 @@ jobs:
 
   # The Docker Hub images (linux/amd64, linux/arm64) from the Linux binaries of `build`
   # (Dockerfile, BINARY=prebuilt): the server image <user>/soulshale and the proxy image
-  # <user>/soulshale-proxy (target proxy), with the same tags, checked like docker.yml's dry run. Pushed on a tag when the
-  # repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN are set; a manual run only checks.
-  # Docker tags cannot hold the `+` of v<version>+mc<minecraft>, so scripts/release/meta.sh
-  # computes them (docs/development.md, "Releases").
+  # <user>/soulshale-proxy (target proxy), with the same tags, checked like docker.yml's dry run.
+  # This job pushes nothing: it keeps both platforms of an image as one OCI archive (artifact
+  # docker-<image>), and job publish pushes it byte for byte once everything else is made
+  # (scripts/release/docker-publish.sh). Docker tags cannot hold the `+` of
+  # v<version>+mc<minecraft>, so scripts/release/meta.sh computes them (docs/development.md,
+  # "Releases").
   docker:
-    name: ${{ needs.meta.outputs.publish == 'true' && 'Docker image' || 'Docker image (nothing pushed)' }} ${{ matrix.image }}
+    name: Docker image ${{ matrix.image }}
     needs: [meta, build]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -303,19 +548,12 @@ jobs:
         image: [server, proxy]
     # The Docker Hub secrets belong to the docker-hub environment; a manual run needs none.
     environment: ${{ needs.meta.outputs.publish == 'true' && 'docker-hub' || '' }}
-    permissions:
-      contents: read
-      # Keyless cosign signature of the pushed image.
-      id-token: write
     env:
-      PUSH: ${{ needs.meta.outputs.publish == 'true' && secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+      LOGIN: ${{ needs.meta.outputs.publish == 'true' && secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
       IMAGE_NAME: ${{ matrix.image == 'proxy' && 'soulshale-proxy' || 'soulshale' }}
     steps:
-      - name: Docker Hub secrets
-        if: needs.meta.outputs.publish == 'true' && env.PUSH != 'true'
-        run: echo "::notice::DOCKERHUB_USERNAME or DOCKERHUB_TOKEN is not set; the image is built and checked but not pushed."
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: ${{ matrix.image == 'proxy' && 'proxy-linux-*' || 'bin-linux-*' }}
           path: bin
@@ -345,57 +583,27 @@ jobs:
             done
           done
           find target/docker -type f | sort
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
-      # Before the first build: the base images are then pulled under the account's own limits.
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        if: env.PUSH == 'true'
+      # Buildx pulls BuildKit during setup, before the first build.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.LOGIN == 'true'
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - id: release
-        if: env.PUSH == 'true'
+      - uses: ./.github/actions/setup-buildx
+      # The version tag names the archive's image and sets its version label; job publish
+      # pushes it under every tag.
+      - id: version
         env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          scripts/release/meta.sh "$TAG" > "$RUNNER_TEMP/release"
-          {
-            echo 'tags<<EOF'
-            sed -n 's/^docker_tags=//p' "$RUNNER_TEMP/release" | tr ',' '\n' | sed 's/^/type=raw,value=/'
-            echo EOF
-          } >> "$GITHUB_OUTPUT"
-          sed -n 's/^docker_tags=//p' "$RUNNER_TEMP/release" | tr ',' ' ' | sed 's/^/list=/' >> "$GITHUB_OUTPUT"
-      # The first tag is the release's immutable version tag: a published one is never pushed
-      # again (as in docker.yml).
-      - name: The version tag is not published yet
-        if: env.PUSH == 'true'
-        env:
-          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
-          TAGS: ${{ steps.release.outputs.list }}
-        run: |
-          read -r version _ <<< "$TAGS"
-          # Asked again after an answer that is neither the image nor "not found" (a network or
-          # registry hiccup).
-          for wait in 10 30 60 0; do
-            if out="$(docker buildx imagetools inspect "$IMAGE:$version" 2>&1)"; then
-              echo "::error::$IMAGE:$version is already published and stays as it is."
-              exit 1
-            fi
-            grep -qi 'not found' <<< "$out" && exit 0
-            echo "$out"
-            [[ "$wait" == 0 ]] || { echo "trying again in $wait s"; sleep "$wait"; }
-          done
-          echo "::error::could not check $IMAGE:$version"
-          exit 1
+          TAGS: ${{ needs.meta.outputs.docker_tags }}
+        run: echo "tag=${TAGS%%,*}" >> "$GITHUB_OUTPUT"
       - id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ${{ env.PUSH == 'true' && secrets.DOCKERHUB_USERNAME || 'soulshale' }}/${{ env.IMAGE_NAME }}
-          tags: |
-            ${{ steps.release.outputs.tags }}
-            type=sha,format=short,enable=${{ env.PUSH != 'true' }}
+          images: ${{ env.IMAGE_NAME }}
+          tags: type=raw,value=${{ steps.version.outputs.tag }}
           flavor: latest=false
       # The amd64 image, loaded to look inside.
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
@@ -405,36 +613,39 @@ jobs:
           tags: ${{ env.IMAGE_NAME }}:check
       - name: Check the image
         run: scripts/docker/check-image.sh "$IMAGE_NAME:check" "${{ matrix.image }}"
-      # Both platforms; a manual run builds them without pushing.
-      - id: push
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      # Both platforms in one OCI archive (the layers come from the build above's cache).
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           build-args: BINARY=prebuilt
           target: ${{ matrix.image == 'proxy' && 'proxy' || '' }}
-          push: ${{ env.PUSH == 'true' }}
+          outputs: type=oci,dest=image/${{ env.IMAGE_NAME }}.tar
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        if: env.PUSH == 'true'
-      # Keyless (GitHub OIDC): `cosign verify` checks it against this workflow.
-      - name: Sign the image
-        if: env.PUSH == 'true'
+      # Early news of a version tag that is already on Docker Hub (publish checks it again
+      # before it pushes anything).
+      - name: skopeo
+        if: env.LOGIN == 'true'
+        run: command -v skopeo || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+      - name: The version tag is not published yet
+        if: env.LOGIN == 'true'
         env:
-          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
-          DIGEST: ${{ steps.push.outputs.digest }}
-        # Tried again on failure: the image is pushed by now, so a re-run of the job would stop at
-        # "already published" and leave it unsigned.
-        run: |
-          for wait in 15 45 120 0; do
-            cosign sign --yes "$IMAGE@$DIGEST" && exit 0
-            [[ "$wait" == 0 ]] || { echo "trying again in $wait s"; sleep "$wait"; }
-          done
-          exit 1
+          REPOSITORY: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}
+          TAGS: ${{ needs.meta.outputs.docker_tags }}
+        run: scripts/release/docker-publish.sh check "image/$IMAGE_NAME.tar" "$REPOSITORY" "$TAGS"
+      - run: |
+          ls -l image
+          echo "image index: $(scripts/release/docker-publish.sh digest "image/$IMAGE_NAME.tar")"
+      # The layers are compressed already.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-${{ matrix.image }}
+          path: image/${{ env.IMAGE_NAME }}.tar
+          compression-level: 0
+          if-no-files-found: error
 
-  # Signs soulshale.exe in the Windows archive (and puts the signed one in place of the bare
-  # executable asset) with the Certum cloud certificate (SimplySign
+  # Signs the Windows archives and their standalone executables with the Certum cloud certificate (SimplySign
   # Desktop, logged in unattended with a TOTP code) and replaces the build's artifact. Only in a
   # publishing run (a pushed v* tag): the release-signing environment admits only v* tags, so pull
   # requests, forks and other workflows never see the secrets. Without the secrets the job only
@@ -474,15 +685,20 @@ jobs:
           } else {
             "enabled=true" >> $env:GITHUB_OUTPUT
           }
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.secrets.outputs.enabled == 'true'
       - name: TOTP tests
         if: steps.secrets.outputs.enabled == 'true'
         run: scripts/release/totp.tests.ps1
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.secrets.outputs.enabled == 'true'
         with:
           name: soulshale-windows-x86_64
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.secrets.outputs.enabled == 'true'
+        with:
+          name: soulshale-windows-i686
           path: dist
       - name: Install SimplySign Desktop
         if: steps.secrets.outputs.enabled == 'true'
@@ -502,7 +718,7 @@ jobs:
           CERTUM_SIMPLYSIGN_USER: ${{ secrets.CERTUM_SIMPLYSIGN_USER }}
           CERTUM_TOTP_URI: ${{ secrets.CERTUM_TOTP_URI }}
         run: scripts/release/simplysign-login.ps1
-      - name: Sign and verify soulshale.exe
+      - name: Sign and verify the Windows executable and library
         if: steps.secrets.outputs.enabled == 'true'
         env:
           CERT_THUMBPRINT: ${{ vars.CERTUM_CERT_THUMBPRINT }}
@@ -510,11 +726,18 @@ jobs:
           $select = if ($env:CERT_THUMBPRINT) { @{ Thumbprint = $env:CERT_THUMBPRINT } } else { @{ CertificateSubject = 'Open Source Developer' } }
           scripts/release/sign-windows.ps1 -ArchiveDir dist -Repository $env:GITHUB_REPOSITORY @select
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.secrets.outputs.enabled == 'true'
         with:
           name: soulshale-windows-x86_64
-          path: dist/*
+          path: dist/*-windows-x86_64.*
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.secrets.outputs.enabled == 'true'
+        with:
+          name: soulshale-windows-i686
+          path: dist/*-windows-i686.*
           if-no-files-found: error
           overwrite: true
       - id: done
@@ -526,62 +749,145 @@ jobs:
   # docs/server-jar.md): the launcher of tools/jar-launcher with the programs of every platform's
   # archive (Windows signed on a tag), xz-packed, in one jar for all and one per platform, started
   # once as a smoke test. Its artifact soulshale-jar joins the release
-  # files in `publish` (SHA256SUMS, attestation); a dry run keeps it as that artifact.
+  # files in `publish` (SHA256SUMS, attestation); a dry run keeps it as that artifact. It runs
+  # whenever the builds ended (also after a failed or timed-out one, whose job counts as
+  # cancelled) and then fails naming the jobs and platform archives that are missing.
   jar:
     name: Server jar
-    needs: [package, sign]
-    # Also when sign was skipped (no tag); never when it failed.
-    if: ${{ !cancelled() && !failure() }}
+    needs: [build, package, sign]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: soulshale-*
           path: dist
           merge-multiple: true
+      # sign is skipped in a dry run; on a tag it must have signed (or found no secrets).
+      - name: Every platform is built and packed
+        env:
+          BUILD: ${{ needs.build.result }}
+          PACKAGE: ${{ needs.package.result }}
+          SIGN: ${{ needs.sign.result }}
+        run: |
+          mkdir -p dist
+          ok=true
+          [[ "$BUILD" == success ]] || { echo "::error::Not every platform was built (job build: $BUILD); see the failed or cancelled Build jobs."; ok=false; }
+          [[ "$PACKAGE" == success ]] || { echo "::error::Not every platform was packed (job package: $PACKAGE)."; ok=false; }
+          [[ "$SIGN" == success || "$SIGN" == skipped ]] || { echo "::error::The Windows build was not signed (job sign: $SIGN)."; ok=false; }
+          scripts/release/server-jar.sh --check dist || ok=false
+          "$ok"
       # The runner's JDK 21 (jar --date needs 19 or newer); the launcher is compiled for Java 8.
       - name: Build the jar
         run: JAVA_HOME="$JAVA_HOME_21_X64" scripts/release/server-jar.sh dist
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: soulshale-jar
           path: dist/*.jar
           if-no-files-found: error
 
+  # The only job that makes anything public, in this order: it checks that neither image's
+  # version tag nor the release is published yet, attests and signs the files, pushes both
+  # images (scripts/release/docker-publish.sh) and signs them, and creates the release last.
+  # Every step before the pushes fails without a trace; a step that fails after them is finished
+  # by re-running the failed job, which finds its own images on the version tags and pushes the
+  # same again. A dry run pushes the images to a registry of its own on the runner instead.
   publish:
     name: ${{ needs.meta.outputs.publish == 'true' && 'Publish the release' || 'Dry run (nothing published)' }}
-    needs: [meta, package, sign, jar]
-    # Also when sign was skipped (no tag); never when it failed.
-    if: ${{ !cancelled() && !failure() }}
+    needs: [meta, build, package, sign, jar, docker, web, plugins]
+    # Only with every platform, the jars, both images and the web bundle; also when sign
+    # was skipped (no tag), never when it failed. !failure() alone would let a timed-out
+    # (cancelled) build through.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.package.result == 'success' && (needs.sign.result == 'success' || needs.sign.result == 'skipped') && needs.jar.result == 'success' && needs.docker.result == 'success' && needs.web.result == 'success' && needs.plugins.result == 'success' }}
     runs-on: ubuntu-latest
-    # 7-Zip's strongest Deflate takes a few minutes for the all-platforms zip.
-    timeout-minutes: 20
+    timeout-minutes: 30
+    # The Docker Hub secrets belong to the docker-hub environment; a dry run needs none.
+    environment: ${{ needs.meta.outputs.publish == 'true' && 'docker-hub' || '' }}
     permissions:
       contents: write
-      # Build provenance attestations and the keyless signature of SHA256SUMS.
+      # Build provenance attestations and the keyless signatures of SHA256SUMS and the images.
       id-token: write
       attestations: write
+    env:
+      PUSH: ${{ needs.meta.outputs.publish == 'true' && secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+      DOCKER_TAGS: ${{ needs.meta.outputs.docker_tags }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: soulshale-*
           path: dist
           merge-multiple: true
-      # One zip with every platform's binaries, from the archives above (Windows signed on a tag).
-      - name: All platforms in one zip
-        run: |
-          scripts/release/all-platforms.sh dist
-          ls -l dist
-      # A dry run publishes nothing: the zip as a workflow artifact to look at.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: needs.meta.outputs.publish != 'true'
+      # The web bundle and its manifest of job web.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: all-platforms-zip
-          path: dist/*-all-platforms.zip
-          if-no-files-found: error
+          name: web-bundle
+          path: dist
+      # The first-party plugins of job plugins.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: first-party-plugins
+          path: dist
+      # The images of job docker (image/soulshale.tar, image/soulshale-proxy.tar).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: docker-*
+          path: image
+          merge-multiple: true
+      - run: ls -l dist image
+      - name: Docker Hub secrets
+        if: needs.meta.outputs.publish == 'true' && env.PUSH != 'true'
+        run: echo "::notice::DOCKERHUB_USERNAME or DOCKERHUB_TOKEN is not set; the images are not pushed."
+      - name: skopeo
+        run: command -v skopeo || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
+      # Docker Hub on a tag; a dry run's own registry on the runner otherwise. Nothing when a
+      # tag has no Docker Hub secrets.
+      - id: registry
+        env:
+          PUBLISH: ${{ needs.meta.outputs.publish }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          if [[ "$PUSH" == true ]]; then
+            echo "prefix=docker.io/$DOCKERHUB_USERNAME" >> "$GITHUB_OUTPUT"
+          elif [[ "$PUBLISH" != true ]]; then
+            docker run -d --name registry -p 5000:5000 registry:3@sha256:478f5cb50b0be69cec368703677c25cfc92f69b47dc35ad0d79f797f461f00d2
+            for _ in $(seq 30); do curl -fs http://localhost:5000/v2/ >/dev/null && break; sleep 1; done
+            echo "prefix=localhost:5000/dry-run" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.PUSH == 'true'
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: skopeo login
+        if: env.PUSH == 'true'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: skopeo login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin <<< "$DOCKERHUB_TOKEN"
+      # Before anything goes out: both version tags are free (or hold this run's images, pushed
+      # by an earlier attempt of this job) and the release is not published.
+      - name: Nothing of this version is published yet
+        env:
+          PREFIX: ${{ steps.registry.outputs.prefix }}
+          PUBLISH: ${{ needs.meta.outputs.publish }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          if [[ -n "$PREFIX" ]]; then
+            for name in soulshale soulshale-proxy; do
+              scripts/release/docker-publish.sh check "image/$name.tar" "$PREFIX/$name" "$DOCKER_TAGS"
+            done
+          fi
+          if [[ "$PUBLISH" == true ]]; then
+            draft="$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null || true)"
+            if [[ "$draft" == false ]]; then
+              echo "::error::The release $TAG is already published and stays as it is."
+              exit 1
+            fi
+          fi
       - name: Checksums and notes
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -605,7 +911,9 @@ jobs:
             else
               signature="\`soulshale.exe\` is not code-signed in this release; Windows SmartScreen may warn on the first start."
             fi
-            echo "Download the archive for your system, unpack it (Linux and macOS: \`tar -xf <file>.tar.xz\`) and start \`soulshale\` (\`soulshale.exe\` on Windows); the README.txt inside explains the first start. Or download only the program without unpacking (\`${NAME}-<os>-<arch>\`, Windows: \`${NAME}-windows-x86_64.exe\`), put it into its own folder and start it there; the first start writes LICENSE, NOTICE, THIRD-PARTY-LICENSES and README.txt next to it, \`--license\` prints the licence and \`--license --third-party\` the licences of the third-party software in it. On Linux and macOS make it executable once with \`chmod +x <file>\`; on macOS the binary is not signed, so also run \`xattr -d com.apple.quarantine <file>\` (or open it once with right-click > Open). Plugins on Linux need the archive (it holds \`soulshale-gnu\`). All systems in one file: \`${NAME}-all-platforms.zip\` (one folder per system with its programs, README.txt for all). Hosts that only start a jar: \`${NAME}-<os>-<arch>.jar\` for the host's system or \`${NAME}.jar\` for every system (\`java -jar <file>.jar nogui\` starts the program for the machine; [docs](https://github.com/${REPO}/blob/${TAG}/docs/server-jar.md)). Licence: [LICENSE](https://github.com/${REPO}/blob/${TAG}/LICENSE), [NOTICE](https://github.com/${REPO}/blob/${TAG}/NOTICE). Docker: \`docker pull thoenehannes/soulshale:${VERSION}-mc${MC}\`. Checksums: SHA256SUMS (signed with Sigstore: SHA256SUMS.sigstore.json; build provenance: \`gh attestation verify <file> --repo ${REPO}\`). $signature"
+            echo "**32-bit x86** requires a Pentium 4 compatible CPU with SSE2. Choose \`linux-i686\` for 32-bit glibc 2.28+ (including distributions labelled \`i386\`) or \`windows-i686\` for Windows 10 / Server 2016 or newer. An actual 80386 cannot run these builds. Launcher jars and plugin downloads are for 64-bit systems only."
+            echo
+            echo "Download the archive for your system, unpack it (Linux and macOS: \`tar -xf <file>.tar.xz\`) and start \`soulshale\` (\`soulshale.exe\` on Windows); the README.txt inside explains the first start. Or download only the program without unpacking (\`${NAME}-<os>-<arch>\`, Windows: \`${NAME}-windows-<arch>.exe\`), put it into its own folder and start it there; the first start writes LICENSE, NOTICE, THIRD-PARTY-LICENSES and README.txt next to it, \`--license\` prints the licence and \`--license --third-party\` the licences of the third-party software in it. On Linux and macOS make it executable once with \`chmod +x <file>\`; on macOS the binary is not signed, so also run \`xattr -d com.apple.quarantine <file>\` (or open it once with right-click > Open). Plugins on 64-bit Linux run on \`soulshale-gnu\`: the archive holds it; the single program downloads \`${NAME}-linux-<arch>-gnu\` of this release next to itself as \`soulshale-gnu\` when \`plugins/\` holds plugins (offline: put it there yourself). Hosts that only start a jar: \`${NAME}-<os>-<arch>.jar\` for the host's system or \`${NAME}.jar\` for every system (\`java -jar <file>.jar nogui\` starts the program for the machine; [docs](https://github.com/${REPO}/blob/${TAG}/docs/server-jar.md)). Licence: [LICENSE](https://github.com/${REPO}/blob/${TAG}/LICENSE), [NOTICE](https://github.com/${REPO}/blob/${TAG}/NOTICE). Docker: \`docker pull thoenehannes/soulshale:${VERSION}-mc${MC}\`. Trimming barely visited chunks (\`/trim\`): put \`${NAME}-trim.soul\` into \`plugins/\` ([docs](https://github.com/${REPO}/blob/${TAG}/docs/worlds.md#trimming-barely-visited-chunks)). Live RAM and CPU numbers in the tab list: \`${NAME}-tablist.soul\` ([docs](https://github.com/${REPO}/blob/${TAG}/docs/tablist.md)). Voice chat for the Simple Voice Chat mod: put \`${NAME}-voice.soul\` into \`plugins/\` ([docs](https://github.com/${REPO}/blob/${TAG}/docs/voice.md)). Distant terrain for the Distant Horizons mod: \`${NAME}-distant.soul\` ([docs](https://github.com/${REPO}/blob/${TAG}/docs/distant.md)). The server in a browser tab: \`${NAME}-web.tar.gz\` (the web bundle; \`${NAME}-web.json\` is its manifest with the SHA-256 of every file; [docs](https://github.com/${REPO}/blob/${TAG}/docs/browser.md)). Checksums: SHA256SUMS (signed with Sigstore: SHA256SUMS.sigstore.json; build provenance: \`gh attestation verify <file> --repo ${REPO}\`). $signature"
             # The version's section of CHANGELOG.md, without its heading.
             changes="$(awk -v v="## $VERSION" '$0 == v { on = 1; next } on && /^## / { exit } on' CHANGELOG.md)"
             if [[ -n "${changes//[[:space:]]/}" ]]; then
@@ -635,6 +943,30 @@ jobs:
             [[ "$wait" == 0 ]] || { echo "trying again in $wait s"; sleep "$wait"; }
           done
           exit 1
+      # Both images, each version tag first; the channel tags follow.
+      - name: Push the images
+        if: steps.registry.outputs.prefix != ''
+        env:
+          PREFIX: ${{ steps.registry.outputs.prefix }}
+        run: |
+          for name in soulshale soulshale-proxy; do
+            scripts/release/docker-publish.sh push "image/$name.tar" "$PREFIX/$name" "$DOCKER_TAGS"
+          done
+      # Keyless (GitHub OIDC): `cosign verify` checks it against this workflow. A failure is
+      # tried again here; a re-run of the job pushes the same images and signs them then.
+      - name: Sign the images
+        if: env.PUSH == 'true'
+        env:
+          PREFIX: ${{ steps.registry.outputs.prefix }}
+        run: |
+          for name in soulshale soulshale-proxy; do
+            digest="$(scripts/release/docker-publish.sh digest "image/$name.tar")"
+            for wait in 15 45 120 0; do
+              cosign sign --yes "$PREFIX/$name@$digest" && break
+              [[ "$wait" == 0 ]] && exit 1
+              echo "trying again in $wait s"; sleep "$wait"
+            done
+          done
       - name: Create the GitHub release
         if: needs.meta.outputs.publish == 'true'
         env:
@@ -648,7 +980,9 @@ jobs:
           [[ "$PRERELEASE" == true ]] && flags+=(--prerelease) || flags+=(--latest)
           # gh uploads the files to a draft and publishes it last. After a failure (an upload that
           # broke off) the draft is deleted and the whole release is made again; a release that
-          # did get published is complete.
+          # did get published is complete. A draft left by an earlier attempt goes first.
+          [[ "$(gh release view "$TAG" --json isDraft -q .isDraft 2>/dev/null || true)" == true ]] \
+            && gh release delete "$TAG" --yes
           for wait in 20 60 180 0; do
             gh release create "$TAG" dist/* "${flags[@]}" --verify-tag \
                 --title "Soulshale $VERSION for Minecraft $MC" \

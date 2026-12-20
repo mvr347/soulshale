@@ -1,9 +1,10 @@
 //! Synched data and NBT of the zombie family.
 
-use super::{set_can_break_doors, zs, zs_mut};
+use super::{Affliction, set_can_break_doors, zs, zs_mut};
+use crate::entity_data::DataWriter;
+use crate::entity_data::serializer;
 use crate::mob::common;
 use crate::mob::{Kind, MobData};
-use crate::player::encode::{DataWriter, serializer};
 use soulshale_nbt::{Compound, Tag};
 
 pub fn encode_data(w: &mut DataWriter<'_>, m: &MobData) {
@@ -13,57 +14,78 @@ pub fn encode_data(w: &mut DataWriter<'_>, m: &MobData) {
     let z = zs(m);
     w.boolean(16, m.baby, false);
     w.int(17, 0, 0);
-    w.boolean(18, z.is_some_and(|z| z.converting), false);
+    w.boolean(18, z.is_some_and(|z| z.drowning.converting), false);
+    w.boolean(19, z.is_some_and(|z| z.freezing.converting), false);
     if m.kind == Kind::ZombieVillager {
         let z = z.cloned().unwrap_or_default();
-        w.boolean(19, z.curing, false);
-        w.raw(20, serializer::VILLAGER_DATA, false, |o| {
+        w.boolean(20, z.curing, false);
+        w.raw(21, serializer::VILLAGER_DATA, false, |o| {
             soulshale_protocol::codec::write_varint(o, i32::from(z.villager_type));
             soulshale_protocol::codec::write_varint(o, i32::from(z.profession));
             soulshale_protocol::codec::write_varint(o, z.villager_level.max(1));
         });
-        w.boolean(21, z.data_finalized, false);
+        w.boolean(22, z.data_finalized, false);
     }
 }
 
-/// The conversion data of a zombie (`DrownedConversionTime`, `InWaterTime`).
-pub fn save_conversion(m: &MobData, out: &mut Compound) {
+/// The conversion data of a zombie: each tracker of its kind
+/// (`ConversionTracker.addAdditionalSaveData`).
+pub fn save_conversion(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &MobData,
+    out: &mut Compound,
+) {
     let z = zs(m).cloned().unwrap_or_default();
-    out.insert(
-        "DrownedConversionTime",
-        if z.converting { z.conversion_time } else { -1 },
-    );
-    out.insert(
-        "InWaterTime",
-        if m.fluids.eye_in_water {
-            z.in_water_time
-        } else {
-            -1
-        },
-    );
+    for which in [Affliction::Drowning, Affliction::Freezing] {
+        if !which.applies(m.kind) {
+            continue;
+        }
+        let c = which.state(&z);
+        let (affliction, conversion) = which.tags();
+        out.insert(conversion, if c.converting { c.time } else { -1 });
+        out.insert(
+            affliction,
+            if which.afflicted(data, m) {
+                c.affliction
+            } else {
+                -1
+            },
+        );
+    }
 }
 
-/// Reads the conversion data of a zombie.
+/// Reads the conversion data of a zombie (`ConversionTracker.readAdditionalSaveData`).
 pub fn load_conversion(m: &mut MobData, tag: &Compound) {
     let int = |k: &str| crate::mob::entity_nbt::get_int(tag, k);
+    let kind = m.kind;
     let z = zs_mut(m);
-    z.in_water_time = int("InWaterTime").unwrap_or(0);
-    match int("DrownedConversionTime") {
-        Some(t) if t != -1 => {
-            z.conversion_time = t;
-            z.converting = true;
+    for which in [Affliction::Drowning, Affliction::Freezing] {
+        if !which.applies(kind) {
+            continue;
         }
-        _ => z.converting = false,
+        let (affliction, conversion) = which.tags();
+        let c = match which {
+            Affliction::Drowning => &mut z.drowning,
+            Affliction::Freezing => &mut z.freezing,
+        };
+        c.affliction = int(affliction).unwrap_or(0);
+        match int(conversion) {
+            Some(t) if t != -1 => {
+                c.time = t;
+                c.converting = true;
+            }
+            _ => c.converting = false,
+        }
     }
 }
 
-pub fn save(m: &MobData, out: &mut Compound) {
+pub fn save(game_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
     if m.kind == Kind::Giant {
         return;
     }
     out.insert("IsBaby", m.baby);
     out.insert("CanBreakDoors", m.can_break_doors);
-    save_conversion(m, out);
+    save_conversion(game_data, m, out);
     save_attributes(m, out);
     let z = zs(m).cloned().unwrap_or_default();
     match m.kind {
@@ -88,7 +110,7 @@ pub fn save(m: &MobData, out: &mut Compound) {
             out.insert("VillagerDataFinalized", z.data_finalized);
             out.insert("ConversionTime", if z.curing { z.cure_time } else { -1 });
             if let Some(u) = z.cure_starter {
-                out.insert("ConversionPlayer", uuid_ints(u));
+                out.insert("ConversionPlayer", Tag::uuid(u));
             }
             out.insert("Xp", z.villager_xp);
             if let Some(g) = &z.gossips {
@@ -287,28 +309,17 @@ pub fn load_attributes(m: &mut MobData, tag: &Compound) {
     }
 }
 
-fn uuid_ints(u: u128) -> Vec<i32> {
-    let v = vec![
-        (u >> 96) as i32,
-        (u >> 64) as i32,
-        (u >> 32) as i32,
-        u as i32,
-    ];
-    v
-}
-
 pub fn load(m: &mut MobData, tag: &Compound) {
     if m.kind == Kind::Giant {
         return;
     }
-    let boolean = |k: &str| crate::mob::entity_nbt::get_bool(tag, k).unwrap_or(false);
-    super::super::set_baby(m, boolean("IsBaby"));
-    set_can_break_doors(m, boolean("CanBreakDoors"));
+    super::super::set_baby(m, tag.get_bool_or("IsBaby", false));
+    set_can_break_doors(m, tag.get_bool_or("CanBreakDoors", false));
     load_conversion(m, tag);
     match m.kind {
         Kind::ZombieVillager => {
             let int = |k: &str| crate::mob::entity_nbt::get_int(tag, k);
-            let finalized = boolean("VillagerDataFinalized");
+            let finalized = tag.get_bool_or("VillagerDataFinalized", false);
             let data = match tag.get("VillagerData") {
                 Some(Tag::Compound(c)) => Some(c.clone()),
                 _ => None,
@@ -346,7 +357,7 @@ pub fn load(m: &mut MobData, tag: &Compound) {
                 Some(t) if t != -1 => {
                     z.curing = true;
                     z.cure_time = t;
-                    z.cure_starter = crate::mob::nbt::uuid_key_of(tag, "ConversionPlayer");
+                    z.cure_starter = tag.get_uuid("ConversionPlayer");
                 }
                 _ => {
                     z.curing = false;

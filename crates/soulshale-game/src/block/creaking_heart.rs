@@ -15,22 +15,29 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, MobFamily, MobKinds, MobMount, Spawn};
+
+use soulshale_data::block::property::{AXIS, CREAKING_HEART_STATE, LEVEL, NATURAL, WATERLOGGED};
+use soulshale_data::block::values::CreakingHeartState;
 use std::collections::VecDeque;
 
 use soulshale_base::hash::FxHashSet;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
+use soulshale_block::StateExt;
 use soulshale_data::block::{BlockId, BlockState, ids};
-use soulshale_nbt::Compound;
+use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::place::{tags, util};
 use super::{BlockBehaviour, sound_id};
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{BlockEntity, Level, SOUND_BLOCKS};
-use crate::mob::Kind;
-use crate::mob::fam::mount::creaking::{self, HeartDeath};
+use crate::game_events::events;
+use crate::mob_kind::Kind;
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
+use crate::state::mob::fam::mount::creaking::HeartDeath;
 
 /// `PLAYER_DETECTION_RANGE`.
 const PLAYER_DETECTION_RANGE: f64 = 32.0;
@@ -52,35 +59,12 @@ const CREAKING_ORANGE: i32 = 16_545_810;
 /// `Creaking.CREAKING_GRAY`.
 const CREAKING_GRAY: i32 = 6_250_335;
 
-/// The creaking a heart knows (`creakingInfo`): its UUID and, once resolved
-/// (`Either.left`), the live entity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Link {
-    pub uuid: u128,
-    pub entity: Option<EntityId>,
-}
-
-/// The data of a `CreakingHeartBlockEntity`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct CreakingHeart {
-    /// `creakingInfo`.
-    pub creaking: Option<Link>,
-    /// `ticksExisted`.
-    pub ticks_existed: i64,
-    /// `ticker`: ticks until the next state and creaking check.
-    pub ticker: i32,
-    /// `emitter`: ticks left of the hurt effect.
-    pub emitter: i32,
-    /// `emitterTarget`.
-    pub emitter_target: Option<Vec3>,
-    /// `outputSignal`.
-    pub output_signal: i32,
-}
+pub use crate::state::block::creaking_heart::{CreakingHeart, Link};
 
 impl CreakingHeart {
     /// `loadAdditional`: the creaking's UUID, unresolved.
     pub fn load(&mut self, nbt: &Compound) {
-        match nbt.get("creaking").and_then(super::trial_spawner::uuid_of) {
+        match nbt.get_uuid("creaking") {
             Some(uuid) => self.set_uuid(uuid),
             None => self.creaking = None,
         }
@@ -89,7 +73,7 @@ impl CreakingHeart {
     /// `saveAdditional`.
     pub fn save(&self, nbt: &mut Compound) {
         if let Some(link) = self.creaking {
-            nbt.insert("creaking", super::trial_spawner::uuid_tag(link.uuid));
+            nbt.insert("creaking", Tag::uuid(link.uuid));
         }
     }
 
@@ -123,45 +107,43 @@ fn heart_mut(level: &mut Level, pos: BlockPos) -> Option<&mut CreakingHeart> {
     }
 }
 
-fn heart_state(state: BlockState) -> &'static str {
-    match state.value("creaking_heart_state") {
-        Some("awake") => "awake",
-        Some("dormant") => "dormant",
-        _ => "uprooted",
-    }
+fn heart_state(state: BlockState) -> CreakingHeartState {
+    state
+        .get(CREAKING_HEART_STATE)
+        .unwrap_or(CreakingHeartState::Uprooted)
 }
 
 /// `CreakingHeartBlock.hasRequiredLogs`: pale oak logs of the heart's axis on both sides.
 pub fn has_required_logs(level: &Level, state: BlockState, pos: BlockPos) -> bool {
-    let Some(axis) = util::StateExt::get_axis(state, "axis") else {
+    let Some(axis) = state.get(AXIS) else {
         return false;
     };
     [util::from_axis(axis, false), util::from_axis(axis, true)]
         .into_iter()
         .all(|d| {
             let n = level.block(pos.relative(d));
-            tags::PALE_OAK_LOGS.has(n) && util::StateExt::get_axis(n, "axis") == Some(axis)
+            tags::PALE_OAK_LOGS.has(level.game_data(), n) && n.get(AXIS) == Some(axis)
         })
 }
 
 /// `EnvironmentAttributes.CREAKING_ACTIVE` at the heart.
 fn creaking_active(level: &Level, pos: BlockPos) -> bool {
     level.bool_attribute_at(
-        crate::environment::attr::CREAKING_ACTIVE,
-        crate::level::attributes::center(pos),
+        soulshale_gamedata::environment::attr::CREAKING_ACTIVE,
+        crate::game_events::center(pos),
         level.spawner_env.env.creaking_active,
     )
 }
 
 /// `CreakingHeartBlock.updateState`: an uprooted heart between logs becomes awake or dormant.
 fn update_state(level: &Level, state: BlockState, pos: BlockPos) -> BlockState {
-    if has_required_logs(level, state, pos) && heart_state(state) == "uprooted" {
+    if has_required_logs(level, state, pos) && heart_state(state) == CreakingHeartState::Uprooted {
         state.set(
-            "creaking_heart_state",
+            CREAKING_HEART_STATE,
             if creaking_active(level, pos) {
-                "awake"
+                CreakingHeartState::Awake
             } else {
-                "dormant"
+                CreakingHeartState::Dormant
             },
         )
     } else {
@@ -172,10 +154,10 @@ fn update_state(level: &Level, state: BlockState, pos: BlockPos) -> BlockState {
 /// `CreakingHeartBlock.getStateForPlacement` after the shape: awake at night.
 pub fn placement_state(level: &Level, state: BlockState, pos: BlockPos) -> BlockState {
     if state.is(ids::CREAKING_HEART)
-        && heart_state(state) == "dormant"
+        && heart_state(state) == CreakingHeartState::Dormant
         && creaking_active(level, pos)
     {
-        state.set("creaking_heart_state", "awake")
+        state.set(CREAKING_HEART_STATE, CreakingHeartState::Awake)
     } else {
         state
     }
@@ -191,7 +173,7 @@ fn tick(level: &mut Level, state: BlockState, pos: BlockPos) {
 
 /// `CreakingHeartBlock.getAnalogOutputSignal`.
 fn analog_output(level: &Level, state: BlockState, pos: BlockPos, _: Direction) -> i32 {
-    if heart_state(state) == "uprooted" {
+    if heart_state(state) == CreakingHeartState::Uprooted {
         return 0;
     }
     heart(level, pos).map_or(0, |h| h.output_signal)
@@ -297,7 +279,7 @@ fn compute_output(level: &mut Level, pos: BlockPos) -> i32 {
 /// `CreakingHeartBlockEntity.serverTick`. An uprooted heart has no ticker in Vanilla
 /// (`getTicker`); here it skips the tick.
 pub fn server_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
-    if heart_state(state) == "uprooted" {
+    if heart_state(state) == CreakingHeartState::Uprooted {
         return;
     }
     let Some(h) = heart_mut(level, pos) else {
@@ -328,17 +310,17 @@ pub fn server_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
     let updated = update_creaking_state(level, state, pos);
     if updated != state {
         level.set_block_and_update(pos, updated);
-        if heart_state(updated) == "uprooted" {
+        if heart_state(updated) == CreakingHeartState::Uprooted {
             return;
         }
     }
     let has_info = heart(level, pos).is_some_and(|h| h.creaking.is_some());
     if !has_info {
         let env = level.spawner_env;
-        if heart_state(updated) == "awake"
+        if heart_state(updated) == CreakingHeartState::Awake
             && env.spawn_mobs
             && env.spawn_monsters
-            && env.difficulty != crate::survival::rules::Difficulty::Peaceful
+            && env.difficulty != crate::rules::Difficulty::Peaceful
             && nearest_player_near(level, pos)
             && let Some(id) = spawn_protector(level, pos)
         {
@@ -398,7 +380,7 @@ pub fn set_creaking(level: &mut Level, pos: BlockPos, id: Option<EntityId>) -> b
             if m.kind != Kind::Creaking {
                 return false;
             }
-            creaking::set_transient(m, pos);
+            Game::set_transient(m, pos);
             let uuid = level.entities.store.get(id).map_or(0, |e| e.uuid());
             Some(Link {
                 uuid,
@@ -486,14 +468,14 @@ fn tick_emitter(level: &mut Level, pos: BlockPos) {
 fn update_creaking_state(level: &Level, state: BlockState, pos: BlockPos) -> BlockState {
     let no_info = heart(level, pos).is_none_or(|h| h.creaking.is_none());
     if !has_required_logs(level, state, pos) && no_info {
-        state.set("creaking_heart_state", "uprooted")
+        state.set(CREAKING_HEART_STATE, CreakingHeartState::Uprooted)
     } else {
         state.set(
-            "creaking_heart_state",
+            CREAKING_HEART_STATE,
             if creaking_active(level, pos) {
-                "awake"
+                CreakingHeartState::Awake
             } else {
-                "dormant"
+                CreakingHeartState::Dormant
             },
         )
     }
@@ -525,7 +507,7 @@ fn player_is_stuck_in(level: &mut Level, id: EntityId) -> bool {
         .mob(id)
         .and_then(|m| m.brain.as_deref())
         .map(|b| {
-            b.entities(crate::mob::brain::MemoryType::NearestPlayers)
+            b.entities(crate::state::mob::brain::memory::MemoryType::NearestPlayers)
                 .to_vec()
         })
         .unwrap_or_default();
@@ -541,7 +523,7 @@ fn player_is_stuck_in(level: &mut Level, id: EntityId) -> bool {
     let Some(m) = level.entities.mob_mut(id) else {
         return false;
     };
-    let c = creaking::creaking_mut(m);
+    let c = Game::creaking_mut(m);
     if players.is_empty() || !inside {
         c.player_stuck_counter = 0;
         return false;
@@ -580,31 +562,33 @@ fn spawn_protector(level: &mut Level, pos: BlockPos) -> Option<EntityId> {
             continue;
         }
         // `EntityType.create`: the yaw, then `finalizeSpawn(SPAWNER)`.
-        let mut mob = crate::mob::MobData::new(Kind::Creaking, crate::mob::new_entity_seed());
+        let mut mob =
+            crate::state::MobData::new(Kind::Creaking, crate::seeds::new_entity_seed(&level.seeds));
         let y_rot = soulshale_base::math::wrap_degrees_f(level.random().next_float() * 360.0);
         let extra = super::spawner::finalize_spawner_mob(
             level,
             &mut mob,
             at,
-            crate::mob::fam::SpawnReason::Spawner,
+            crate::spawn_data::SpawnReason::Spawner,
         );
         if !super::spawner::mob_spawn_checks(level, &mob, at, true) {
             continue;
         }
-        creaking::set_transient(&mut mob, pos);
-        let id = crate::mob::spawn::add_mob_with(
+        Game::set_transient(&mut mob, pos);
+        let id = Game::add_mob_with(
             level,
             mob,
             at,
             y_rot,
             extra,
-            crate::mob::fam::SpawnReason::Spawner,
+            crate::spawn_data::SpawnReason::Spawner,
         );
         // `playAmbientSound`.
+        let data = level.game_data_arc().cloned();
         if let Some(sound) = level
             .entities
             .mob_mut(id)
-            .and_then(crate::mob::kinds::ambient_sound)
+            .and_then(|m| Game::ambient_sound(data.as_deref(), m))
         {
             creaking_sound(level, id, sound);
         }
@@ -625,7 +609,7 @@ fn spawn_position(level: &Level, search: BlockPos) -> Option<BlockPos> {
         pos = pos.offset(0, -1, 0);
         let current = level.block(pos);
         if above.collision_shape().is_empty()
-            && !tags::LEAVES.has(current)
+            && !tags::LEAVES.has(level.game_data(), current)
             && util::face_full(current.collision_shape(), Direction::Up)
         {
             return Some(pos.offset(0, 1, 0));
@@ -646,7 +630,7 @@ pub fn creaking_hurt(level: &mut Level, pos: BlockPos) {
     }
     emit_particles(level, pos, 20, false);
     let state = level.block(pos);
-    if heart_state(state) == "awake" {
+    if heart_state(state) == CreakingHeartState::Awake {
         let clumps = level.random().next_int_between_inclusive(2, 3);
         for _ in 0..clumps {
             if let Some(placed) = spread_resin(level, pos) {
@@ -695,21 +679,19 @@ fn spread_resin(level: &mut Level, start: BlockPos) -> Option<BlockPos> {
             continue;
         }
         // The node processor.
-        if tags::PALE_OAK_LOGS.has(level.block(current)) {
+        if tags::PALE_OAK_LOGS.has(level.game_data(), level.block(current)) {
             for dir in shuffled_directions(level) {
                 let n = current.relative(dir);
                 let mut neighbour = level.block(n);
                 let opposite = dir.opposite();
                 if neighbour.is_air() {
                     neighbour = ids::RESIN_CLUMP.default_state();
-                } else if neighbour.is(ids::WATER) && neighbour.int("level") == Some(0) {
-                    neighbour = ids::RESIN_CLUMP
-                        .default_state()
-                        .set_flag("waterlogged", true);
+                } else if neighbour.is(ids::WATER) && neighbour.get(LEVEL) == Some(0) {
+                    neighbour = ids::RESIN_CLUMP.default_state().set(WATERLOGGED, true);
                 }
-                let face = util::DirExt::name(opposite);
+                let face = util::direction_property(opposite);
                 if neighbour.is(ids::RESIN_CLUMP) && !neighbour.flag(face) {
-                    level.set_block_and_update(n, neighbour.set_flag(face, true));
+                    level.set_block_and_update(n, neighbour.set(face, true));
                     return Some(n);
                 }
             }
@@ -722,7 +704,7 @@ fn spread_resin(level: &mut Level, start: BlockPos) -> Option<BlockPos> {
             // The neighbour provider: the logs around, in a shuffled order.
             for dir in shuffled_directions(level) {
                 let n = current.relative(dir);
-                if tags::PALE_OAK_LOGS.has(level.block(n)) {
+                if tags::PALE_OAK_LOGS.has(level.game_data(), level.block(n)) {
                     nodes.push_back((n, depth + 1));
                 }
             }
@@ -768,7 +750,7 @@ fn emit_particles(level: &mut Level, pos: BlockPos, count: i32, towards_creaking
         }
         options.extend_from_slice(&color.to_be_bytes());
         soulshale_protocol::codec::write_varint(&mut options, duration);
-        let particle = crate::level::particles::Particle {
+        let particle = crate::particles::Particle {
             kind: i32::from(
                 soulshale_data::registry::PARTICLE_TYPE
                     .id("minecraft:trail")
@@ -776,7 +758,7 @@ fn emit_particles(level: &mut Level, pos: BlockPos, count: i32, towards_creaking
             ),
             options,
         };
-        let mut packet = crate::level::particles::packet(particle, source, 1, Vec3::ZERO, 0.0);
+        let mut packet = crate::particles::packet(particle, source, 1, Vec3::ZERO, 0.0);
         packet.override_limiter = true;
         packet.always_show = true;
         level.send_particles_packet(packet);
@@ -793,7 +775,7 @@ pub fn remove_protector(level: &mut Level, pos: BlockPos, death: Option<HeartDea
         None => tear_down(level, id),
         Some(death) => {
             if let Some(m) = level.entities.mob_mut(id) {
-                let c = creaking::creaking_mut(m);
+                let c = Game::creaking_mut(m);
                 c.pending_death = Some(death);
                 c.tearing_down = true;
                 m.health = 0.0;
@@ -811,7 +793,11 @@ pub fn remove_protector(level: &mut Level, pos: BlockPos, death: Option<HeartDea
 
 /// `Creaking.tearDown` from the level: the death sound, then the creaking is discarded.
 fn tear_down(level: &mut Level, id: EntityId) {
-    if let Some(sound) = level.entities.mob(id).map(crate::mob::kinds::death_sound) {
+    if let Some(sound) = level
+        .entities
+        .mob(id)
+        .map(|m| Game::death_sound(level.game_data(), m))
+    {
         creaking_sound(level, id, sound);
     }
     level.entities.despawn(id);
@@ -828,7 +814,7 @@ fn creaking_sound(level: &mut Level, id: EntityId, sound: &str) {
     if m.silent {
         return;
     }
-    let volume = crate::mob::fam::mob_sound_volume(m);
+    let volume = Game::mob_sound_volume(m);
     let a = m.random.next_float();
     let b = m.random.next_float();
     let pitch = (a - b) * 0.2 + if m.baby { 1.5 } else { 1.0 };
@@ -849,7 +835,7 @@ fn creaking_sound(level: &mut Level, id: EntityId, sound: &str) {
 /// `CreakingHeartBlock.tryAwardExperience`: 20 to 24 experience for a natural heart, unless
 /// the player prevents drops or spectates.
 fn try_award_experience(level: &mut Level, state: BlockState, pos: BlockPos, prevents: bool) {
-    if prevents || !state.flag("natural") {
+    if prevents || !state.flag(NATURAL) {
         return;
     }
     let amount = level.random().next_int_between_inclusive(20, 24);

@@ -5,7 +5,7 @@
 //! ```text
 //! cargo run --profile release-fast -p soulshale-server --example chunk_bench -- \
 //!     --radius 16 --threads 4 [--tick-ms 50] [--pump] [--inline] [--vanilla-order] [--seed N] [--dir /tmp/bench] \\
-//!     [--load] [--anti-xray] [--cold] [--fly N]
+//!     [--group N] [--hash] [--load] [--anti-xray] [--cold] [--fly N]
 //! ```
 //!
 //! `--tick-ms` is the world tick interval: the runtime applies results and starts jobs once per
@@ -16,12 +16,20 @@
 //! through the saved terrain, one chunk at a time, and reports the chunks read per chunk moved
 //! and the chunks in memory (`--radius` must cover the flight and the view).
 //! `--vanilla-order` decorates in Vanilla's order (`performance.chunks.vanilla-feature-order`,
-//! on in the `vanilla` profile; off by default as in `paper`).
+//! on in the `vanilla` profile; off by default as in `balanced`).
 //! `--cold` packs every generated full chunk as a cold chunk (#298) with LZ4 and zstd and
 //! unpacks it again: time per chunk and memory before and after.
 //! `--inline` runs every job on the world thread at submission (the test-mode scheduler): one
 //! deterministic job order, for instruction counts (callgrind) that compare between builds.
+//! `--group N` uses pregeneration tickets with groups of side N (1 for individual jobs).
+//! `--hash` hashes the encoded chunks inside the outer ring.
 //! Output is one JSON object per phase on stdout.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "statistics, timings and test data: counts and durations stay far below 2^52 and the target ranges"
+)]
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,8 +39,8 @@ use std::time::{Duration, Instant};
 use soulshale_base::{BlockPos, ChunkPos};
 use soulshale_chunk::light::ChunkLight;
 use soulshale_chunk::slots::{
-    ChunkCodec, ChunkGenerator, ChunkStatus, LightEngine, Neighbours, ProtoChunk, RecordMeta,
-    WorldInfo,
+    ChunkCodec, ChunkGenerator, ChunkStatus, Decoded, LightEngine, Neighbours, ProtoChunk,
+    RecordMeta, WorldInfo,
 };
 use soulshale_server::{Compute, ComputePool};
 use soulshale_world::chunks::{ChunkSettings, ChunkSlots, Chunks, Executor, FULL_LEVEL};
@@ -48,24 +56,13 @@ struct Timings {
 const LOAD: usize = 10;
 const SAVE: usize = 11;
 
-#[repr(C)]
-struct Timespec {
-    sec: i64,
-    nsec: i64,
-}
-
-unsafe extern "C" {
-    fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32;
-}
-
 /// CPU time of the calling thread in nanoseconds (`CLOCK_THREAD_CPUTIME_ID`), so the numbers
 /// hold on a busy machine.
-#[allow(unsafe_code, reason = "reads the thread's CPU clock through libc")]
 fn thread_cpu_ns() -> u64 {
-    let mut ts = Timespec { sec: 0, nsec: 0 };
-    // SAFETY: `ts` is a valid, writable timespec; clock 3 is CLOCK_THREAD_CPUTIME_ID on Linux.
-    unsafe { clock_gettime(3, &mut ts) };
-    ts.sec as u64 * 1_000_000_000 + ts.nsec as u64
+    use nix::time::{ClockId, clock_gettime};
+    clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID).map_or(0, |ts| {
+        ts.tv_sec().cast_unsigned() * 1_000_000_000 + ts.tv_nsec().cast_unsigned()
+    })
 }
 
 impl Timings {
@@ -122,6 +119,10 @@ impl ChunkGenerator for TimedGenerator {
         self.0.generate(status, targets, neighbours);
         self.1.record(status.index(), start);
     }
+
+    fn generates_groups(&self) -> bool {
+        self.0.generates_groups()
+    }
 }
 
 struct TimedLight(Arc<dyn LightEngine>, Arc<Timings>);
@@ -161,7 +162,7 @@ impl ChunkCodec for TimedCodec {
         pos: ChunkPos,
         meta: &RecordMeta,
         bytes: &[u8],
-    ) -> std::io::Result<ProtoChunk> {
+    ) -> std::io::Result<Decoded<ProtoChunk>> {
         let start = thread_cpu_ns();
         let chunk = self.0.decode(pos, meta, bytes);
         self.1.record(LOAD, start);
@@ -186,6 +187,10 @@ impl Executor for PoolExecutor {
     fn spawn(&self, priority: u32, job: Box<dyn FnOnce() + Send>) {
         self.0.spawn_background(priority, job);
     }
+
+    fn parallelism(&self) -> usize {
+        self.0.scheduler().workers().max(1)
+    }
 }
 
 struct Args {
@@ -202,12 +207,14 @@ struct Args {
     anti_xray: bool,
     cold: bool,
     fly: i32,
+    group: u8,
+    hash: bool,
 }
 
 fn args() -> Args {
     let mut a = Args {
         radius: 16,
-        threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
+        threads: std::thread::available_parallelism().map_or(4, std::num::NonZero::get),
         tick: Duration::from_millis(50),
         seed: -578_941_029_922_802_438,
         dir: std::env::temp_dir().join("soulshale-chunk-bench"),
@@ -219,6 +226,8 @@ fn args() -> Args {
         cold: false,
         fly: 0,
         max_jobs: ChunkSettings::default().max_jobs,
+        group: 0,
+        hash: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -237,6 +246,8 @@ fn args() -> Args {
             "--anti-xray" => a.anti_xray = true,
             "--cold" => a.cold = true,
             "--fly" => a.fly = value().parse().expect("fly"),
+            "--group" => a.group = value().parse().expect("group side"),
+            "--hash" => a.hash = true,
             other => panic!("unknown flag {other}"),
         }
     }
@@ -279,6 +290,7 @@ fn cpu_ms() -> f64 {
 fn run(
     chunks: &mut Chunks,
     radius: i32,
+    pregen: bool,
     tick: Duration,
     wake: Option<&mpsc::Receiver<()>>,
 ) -> (Duration, Duration, f64) {
@@ -287,12 +299,21 @@ fn run(
     // One ticket reaches at most 32 chunks; larger areas get a ticket per chunk, as a
     // pregenerator does.
     let mut tickets = Vec::new();
+    let ticket = if pregen {
+        Chunks::add_pregen_ticket
+    } else {
+        Chunks::add_ticket
+    };
     if radius < i32::from(FULL_LEVEL) {
-        tickets.push(chunks.add_ticket(ChunkPos::new(0, 0), FULL_LEVEL - radius as u8));
+        tickets.push(ticket(
+            chunks,
+            ChunkPos::new(0, 0),
+            FULL_LEVEL - radius as u8,
+        ));
     } else {
         for z in -radius..=radius {
             for x in -radius..=radius {
-                tickets.push(chunks.add_ticket(ChunkPos::new(x, z), FULL_LEVEL));
+                tickets.push(ticket(chunks, ChunkPos::new(x, z), FULL_LEVEL));
             }
         }
     }
@@ -352,7 +373,7 @@ fn report(
     (first, total, first_cpu): (Duration, Duration, f64),
     cpu: f64,
 ) {
-    let full = (2 * a.radius + 1).pow(2) as f64;
+    let full = f64::from((2 * a.radius + 1).pow(2));
     let stages: Vec<String> = timings
         .take()
         .into_iter()
@@ -366,7 +387,8 @@ fn report(
     println!(
         "{{\"phase\":\"{phase}\",\"radius\":{},\"threads\":{},\"tick_ms\":{},\"full_chunks\":{full},\
          \"loaded_chunks\":{},\"first_ms\":{:.0},\"first_cpu_ms\":{first_cpu:.0},\"wall_ms\":{:.0},\"full_per_s\":{:.1},\
-         \"process_cpu_ms\":{cpu:.0},\"rss_mib\":{},\"peak_rss_mib\":{},\"stages\":{{{}}}}}",
+         \"process_cpu_ms\":{cpu:.0},\"rss_mib\":{},\"peak_rss_mib\":{},\"group_side\":{},\
+         \"group_jobs\":{},\"grouped_steps\":{},\"stages\":{{{}}}}}",
         a.radius,
         a.threads,
         a.tick.as_millis(),
@@ -376,12 +398,16 @@ fn report(
         full / total.as_secs_f64(),
         rss_kib("VmRSS:") / 1024,
         rss_kib("VmHWM:") / 1024,
+        a.group,
+        chunks.group_stats().jobs,
+        chunks.group_stats().chunks,
         stages.join(",")
     );
 }
 
-fn main() {
-    let a = args();
+/// Loads the vanilla data pack, installs the block facts and makes the overworld's
+/// [`WorldInfo`] in the (emptied) world folder.
+fn packs_and_info(a: &Args) -> (soulshale_datapack::LoadedPacks, WorldInfo) {
     let cache = std::env::var_os("SOULSHALE_CACHE").map_or_else(
         || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/vanilla-cache"),
         PathBuf::from,
@@ -416,6 +442,12 @@ fn main() {
         default_biome,
         air: soulshale_data::block::BlockState::AIR.0,
     };
+    (packs, info)
+}
+
+fn main() {
+    let a = args();
+    let (packs, info) = packs_and_info(&a);
     let biome_source =
         serde_json::json!({"type": "minecraft:multi_noise", "preset": "minecraft:overworld"});
     let spec = DimensionSpec {
@@ -466,6 +498,7 @@ fn main() {
         view_distance: a.radius.clamp(2, 32),
         max_jobs: a.max_jobs,
         vanilla_feature_order: a.vanilla_order,
+        pregen_group_side: a.group,
         ..ChunkSettings::default()
     };
     let slots = ChunkSlots {
@@ -485,8 +518,11 @@ fn main() {
     }
     let wake = a.pump.then_some(&wake_rx);
     let cpu = cpu_ms();
-    let times = run(&mut chunks, a.radius, a.tick, wake);
+    let times = run(&mut chunks, a.radius, a.group != 0, a.tick, wake);
     report("generate", &a, &chunks, &timings, times, cpu_ms() - cpu);
+    if a.hash {
+        hash(&chunks, &*codec, a.radius - 1);
+    }
     if a.anti_xray {
         anti_xray(&chunks, a.radius - 1);
     }
@@ -522,7 +558,7 @@ fn main() {
             chunks.set_waker(Arc::new(waker));
         }
         let cpu = cpu_ms();
-        let times = run(&mut chunks, a.radius, a.tick, wake);
+        let times = run(&mut chunks, a.radius, a.group != 0, a.tick, wake);
         report("load", &a, &chunks, &timings, times, cpu_ms() - cpu);
         if a.fly > 0 {
             drop(chunks);
@@ -592,7 +628,7 @@ fn cold(chunks: &Chunks, radius: i32) {
         .flat_map(|x| (-radius..=radius).map(move |z| ChunkPos::new(x, z)))
         .filter_map(|p| chunks.chunk(p).map(|c| c.chunk.clone()))
         .collect();
-    let live: usize = full.iter().map(|c| c.heap_bytes()).sum();
+    let live: usize = full.iter().map(soulshale_chunk::Chunk::heap_bytes).sum();
     for (name, codec) in [("lz4", ColdCodec::Lz4), ("zstd", ColdCodec::Zstd)] {
         let start = thread_cpu_ns();
         let packings: Vec<_> = full.iter().map(|c| c.pack_cold(codec)).collect();
@@ -606,7 +642,11 @@ fn cold(chunks: &Chunks, radius: i32) {
         let packed: usize = cold
             .iter()
             .zip(&packings)
-            .map(|(c, p)| c.heap_bytes() + p.as_ref().map_or(0, |p| p.heap_bytes()))
+            .map(|(c, p)| {
+                c.heap_bytes()
+                    + p.as_ref()
+                        .map_or(0, soulshale_chunk::ColdPacking::heap_bytes)
+            })
             .sum();
         let start = thread_cpu_ns();
         for (chunk, packing) in cold.iter_mut().zip(&packings) {
@@ -629,13 +669,38 @@ fn cold(chunks: &Chunks, radius: i32) {
     }
 }
 
+/// Prints a hash of the stored form of every full chunk within `radius` (blocks, biomes,
+/// heightmaps, light, block entities, ticks, structures), to compare the output of builds and
+/// settings bit for bit.
+fn hash(chunks: &Chunks, codec: &dyn ChunkCodec, radius: i32) {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut count = 0;
+    for x in -radius..=radius {
+        for z in -radius..=radius {
+            let Some(chunk) = chunks.chunk(ChunkPos::new(x, z)) else {
+                continue;
+            };
+            let mut chunk = ProtoChunk::clone(chunk);
+            chunk.chunk.pack_blocks();
+            let (_, bytes) = codec.encode(&chunk).expect("encode");
+            hasher.write(&bytes);
+            count += 1;
+        }
+    }
+    println!(
+        "{{\"phase\":\"hash\",\"chunks\":{count},\"hash\":\"{:016x}\"}}",
+        hasher.finish()
+    );
+}
+
 fn anti_xray(chunks: &Chunks, radius: i32) {
     use soulshale_config::{AntiXrayMode, Profile, RuleSet, WorldRules};
     let positions: Vec<ChunkPos> = (-radius..=radius)
         .flat_map(|x| (-radius..=radius).map(move |z| ChunkPos::new(x, z)))
         .filter(|p| chunks.chunk(*p).is_some())
         .collect();
-    let mut rules = WorldRules::for_profile(Profile::Paper).anti_xray;
+    let mut rules = WorldRules::for_profile(Profile::Balanced).anti_xray;
     for mode in [
         AntiXrayMode::Disabled,
         AntiXrayMode::Hide,

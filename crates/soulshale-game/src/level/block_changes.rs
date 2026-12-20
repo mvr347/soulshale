@@ -1,11 +1,15 @@
 //! Block changes of a level: setting, removing and destroying blocks and the neighbour updates they cause.
 
+use crate::actions::{Game, MobActions};
+
 use super::{BlockEntity, Level, UPDATE_LIMIT, game_event, neighbors, update};
 use crate::block;
 use soulshale_base::{BlockPos, ChunkPos, Direction};
+use soulshale_block::{self as shared, StateExt};
+use soulshale_data::block::property::POTENT_SULFUR_STATE;
+use soulshale_data::block::values::PotentSulfurState;
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::{self as shared, StateExt};
 
 impl Level {
     /// `setBlock(pos, state, flags)` with Vanilla's update depth.
@@ -19,8 +23,7 @@ impl Level {
     }
 
     /// `setBlock(pos, state, flags, updateLimit)` (`Level.setBlock` with
-    /// `LevelChunk.setBlockState`). Returns whether the block was set. While the block log
-    /// has a cause, the change is recorded ([`super::block_log`]).
+    /// `LevelChunk.setBlockState`). Returns whether the block was set.
     #[inline]
     pub fn set_block_depth(
         &mut self,
@@ -29,19 +32,34 @@ impl Level {
         flags: u32,
         limit: i32,
     ) -> bool {
-        if self.log_has_cause() {
-            return self.set_block_logged(pos, state, flags, limit);
-        }
-        self.set_block_plain(pos, state, flags, limit)
+        self.change_block(pos, state, flags, limit, |level, old| {
+            level.block_entity_removed(old, state, pos, flags, None);
+            false
+        })
     }
 
-    /// [`Self::set_block_depth`] without the block log.
-    pub(super) fn set_block_plain(
+    pub(crate) fn remove_for_player(
+        &mut self,
+        pos: BlockPos,
+        state: BlockState,
+        drops: &mut block::drops::BreakDrops,
+    ) -> bool {
+        self.change_block(pos, state, update::ALL, UPDATE_LIMIT, |level, old| {
+            level.block_entity_removed(old, state, pos, update::ALL, Some(drops));
+            true
+        })
+    }
+
+    /// The callback installs the block entity before any neighbour sees the new state.
+    /// A committed snapshot remains successful if subsequent physics replaces it.
+    #[inline]
+    pub(super) fn change_block(
         &mut self,
         pos: BlockPos,
         state: BlockState,
         flags: u32,
         limit: i32,
+        install: impl FnOnce(&mut Self, BlockState) -> bool,
     ) -> bool {
         if !self.in_height(pos.y) {
             return false;
@@ -66,13 +84,13 @@ impl Level {
         let new_block = state.block();
         let block_changed = old.block() != new_block;
         let moved = flags & update::MOVE_BY_PISTON != 0;
-        self.block_entity_removed(old, state, pos, flags);
+        let committed = install(self, old);
         if (block_changed || block::is_rail(new_block)) && (flags & update::NEIGHBORS != 0 || moved)
         {
             self.affect_neighbors_after_removal(old, pos, moved);
         }
         if self.block(pos).block() != new_block {
-            return false;
+            return committed;
         }
         if flags & update::SKIP_ON_PLACE == 0 {
             self.on_place(state, pos, old, moved);
@@ -85,7 +103,7 @@ impl Level {
             if flags & update::CLIENTS != 0 {
                 self.send_block_updated(pos);
                 if old.collision_shape() != state.collision_shape() {
-                    crate::mob::nav::block_shape_changed(self, pos);
+                    Game::block_shape_changed(self, pos);
                 }
             }
             if flags & update::NEIGHBORS != 0 {
@@ -114,7 +132,7 @@ impl Level {
     }
 
     /// Writes many blocks of one section as a world editor's fast mode does (the batch block
-    /// ABI without updates): no neighbour or shape updates, no `onPlace`, no drops and no mob
+    /// writes of plugins, without updates): no neighbour or shape updates, no `onPlace`, no drops and no mob
     /// path updates. Block entities and points of interest follow the new blocks, light and
     /// heightmaps as for [`Self::set_block`], and clients get the changes with the tick's
     /// section updates. `new(index)` gives the state for section index `(y * 16 + z) * 16 + x`
@@ -138,7 +156,7 @@ impl Level {
         let skip = update::SKIP_BLOCK_ENTITY_SIDEEFFECTS;
         for &(pos, old, new) in &changes {
             if old.block().info().block_entity != u16::MAX {
-                self.block_entity_removed(old, new, pos, skip);
+                self.block_entity_removed(old, new, pos, skip, None);
             }
             self.block_entity_placed(new, pos);
             self.send_block_updated(pos);
@@ -346,14 +364,17 @@ impl Level {
             block::beehive::neighbour_changed_shape(self, pos, state, neighbour_pos);
         }
         let new = shared::update_shape(self, state, pos, direction, neighbour_pos, neighbour_state);
+        if new.block() == soulshale_data::block::ids::JUKEBOX {
+            return block::jukebox::with_updated_playlist_mode(self, new, pos);
+        }
         // `PotentSulfurBlock.validBlockState`: a block that becomes a periodic geyser starts a
         // new countdown.
         if state.block() == soulshale_data::block::ids::POTENT_SULFUR
             && !matches!(
-                state.value("potent_sulfur_state"),
-                Some("erupting" | "dormant")
+                state.get(POTENT_SULFUR_STATE),
+                Some(PotentSulfurState::Erupting | PotentSulfurState::Dormant)
             )
-            && new.value("potent_sulfur_state") == Some("dormant")
+            && new.get(POTENT_SULFUR_STATE) == Some(PotentSulfurState::Dormant)
             && let Some(BlockEntity::PotentSulfur { countdown }) = self.block_entity_mut(pos)
         {
             *countdown = -1;

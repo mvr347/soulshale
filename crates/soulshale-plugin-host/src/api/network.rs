@@ -26,16 +26,7 @@ use std::sync::PoisonError;
 use soulshale_abi::status;
 
 use crate::api::{Error, HostCall, Result};
-use crate::packets::Transactions;
 use crate::{Inner, Plugin};
-
-/// Frees a spec's user data the host did not take.
-fn drop_user(drop: Option<soulshale_abi::DropFn>, user: *mut std::ffi::c_void) {
-    if let Some(drop) = drop {
-        // SAFETY: the plugin's drop function for its own user data, which nobody took.
-        unsafe { drop(user) };
-    }
-}
 
 /// Whether `channel` is a valid plugin channel (`namespace:path`).
 pub(crate) fn valid_channel(channel: &str) -> bool {
@@ -84,11 +75,18 @@ impl Inner {
         let tx = transactions
             .open(plugin.local, player)
             .ok_or_else(|| Error::new(status::WRONG_PHASE, "no open transactions here"))?;
+        let Some(body) = self.packets.transaction_body(tx) else {
+            transactions.cancel(player, tx);
+            return Err(Error::new(
+                status::UNSUPPORTED,
+                "the server has no ping packet",
+            ));
+        };
         let sent = <dyn crate::api::Server as NetworkGlobal>::send(
             server.api(),
             &crate::api::Caller::new(plugin),
             Uuid::from_u128(player),
-            &Transactions::body(tx),
+            &body,
             0,
         );
         if let Err(e) = sent {
@@ -101,18 +99,14 @@ impl Inner {
 
 impl NetworkHost for HostCall<'_> {
     fn subscribe(&self, spec: &PacketSpec) -> Result<u64> {
-        let added = if (spec.size as usize) < size_of::<PacketSpec>() {
+        if (spec.size as usize) < size_of::<PacketSpec>() {
             Err(Error::invalid("the packet spec is too small"))
         } else {
             self.inner
                 .packets
                 .add(self.plugin, spec)
                 .map_err(Error::from)
-        };
-        if added.is_err() {
-            drop_user(spec.drop, spec.user);
         }
-        added
     }
 
     fn unsubscribe(&self, listener: u64) -> Result<()> {
@@ -123,17 +117,22 @@ impl NetworkHost for HostCall<'_> {
     }
 
     fn packet_id(&self, state: u32, direction: u32, name: &str) -> Result<i32> {
-        crate::packets::id_of(direction, state, name).map_err(Error::from)
+        self.inner
+            .packets
+            .id_of(direction, state, name)
+            .map_err(Error::from)
     }
 
     fn packet_name(&self, state: u32, direction: u32, id: i32) -> Result<String> {
-        crate::packets::name_of(direction, state, id)
+        self.inner
+            .packets
+            .name_of(direction, state, id)
             .map(str::to_owned)
             .map_err(Error::from)
     }
 
     fn protocol_version(&self) -> Result<i32> {
-        Ok(soulshale_protocol::PROTOCOL_VERSION)
+        self.inner.packets.protocol_version().map_err(Error::from)
     }
 
     fn register_channel(&self, channel: &str) -> Result<()> {
@@ -141,18 +140,14 @@ impl NetworkHost for HostCall<'_> {
     }
 
     fn subscribe_transactions(&self, spec: &TransactionSpec) -> Result<u64> {
-        let added = if (spec.size as usize) < size_of::<TransactionSpec>() {
+        if (spec.size as usize) < size_of::<TransactionSpec>() {
             Err(Error::invalid("the transaction spec is too small"))
         } else {
             self.inner
                 .packets
                 .add_transactions(self.plugin, spec)
                 .map_err(Error::from)
-        };
-        if added.is_err() {
-            drop_user(spec.drop, spec.user);
         }
-        added
     }
 
     fn unsubscribe_transactions(&self, handler: u64) -> Result<()> {

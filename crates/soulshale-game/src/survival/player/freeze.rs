@@ -1,20 +1,22 @@
 //! Players freezing in powder snow (`LivingEntity.canFreeze` and `aiStep`'s freezing).
 
-use soulshale_base::BlockPos;
 use soulshale_config::GameMode;
 use soulshale_world::entity::EntityMut;
 
 use super::{DamageSource, Env, hurt};
-use crate::player::PlayerData;
+use crate::state::PlayerData;
 
 /// `SPEED_MODIFIER_POWDER_SNOW_ID`.
 const POWDER_SNOW_SPEED: &str = "minecraft:powder_snow";
 
-/// `LivingEntity.canFreeze` of a player: not a spectator, no leather armor.
-pub(super) fn player_can_freeze(player: &PlayerData) -> bool {
+/// `LivingEntity.canFreeze` of a player: not a spectator, not on fire, no leather armor.
+pub(super) fn player_can_freeze(
+    data: Option<&soulshale_gamedata::GameData>,
+    player: &PlayerData,
+) -> bool {
     use crate::item::EquipmentSlot;
     use soulshale_data::item::ids;
-    if player.game_mode == GameMode::Spectator {
+    if player.game_mode == GameMode::Spectator || player.survival.fire_ticks > 0 {
         return false;
     }
     let leather = [
@@ -34,8 +36,12 @@ pub(super) fn player_can_freeze(player: &PlayerData) -> bool {
     .into_iter()
     .any(|slot| {
         let id = crate::item::item_id(player.inventory.equipment(slot));
-        crate::entity_tags::item_in_tag(id.0, "minecraft:freeze_immune_wearables")
-            .unwrap_or_else(|| leather.contains(&id))
+        crate::tags::item_known(
+            data,
+            id.0,
+            soulshale_data::tags::item::FREEZE_IMMUNE_WEARABLES,
+        )
+        .unwrap_or_else(|| leather.contains(&id))
     })
 }
 
@@ -46,28 +52,24 @@ pub(super) fn tick_freezing(
     player: &mut PlayerData,
     env: &mut Env<'_>,
 ) {
-    use crate::effect::attribute::Attribute;
-    let freezes = player_can_freeze(player);
+    use crate::status::attribute::Attribute;
+    let freezes = player_can_freeze(env.data, player);
     let s = &mut player.survival;
-    if (!s.in_powder_snow || !freezes) && !freeze_locked(entity) {
+    let effect = s.effects.has(soulshale_item::effect::MobEffect::FREEZING);
+    if (!freezes || !s.in_powder_snow && !effect) && !freeze_locked(entity) {
         s.ticks_frozen = (s.ticks_frozen - 2).max(0);
     }
-    // `removeFrost`, then `tryAddFrost` on a block that is not air: the speed penalty. It
-    // stays dirty until the next sync (the next tick's `tickEffects`), as Vanilla's reaches
-    // the client with the next tracker pass (`ServerEntity.sendDirtyEntityData`), which runs
-    // before the players' connection tick.
-    s.effects
-        .modifiers
-        .remove(Attribute::MOVEMENT_SPEED, POWDER_SNOW_SPEED);
-    let pos = entity.as_ref().pos();
-    let on = BlockPos::new(
-        soulshale_base::math::floor(pos.x),
-        soulshale_base::math::floor(pos.y - f64::from(0.2_f32)),
-        soulshale_base::math::floor(pos.z),
-    );
+    // `updateFrozenEffectMovementSpeedPenalty`: the speed penalty. It stays dirty until the
+    // next sync (the next tick's `tickEffects`), as Vanilla's reaches the client with the next
+    // tracker pass (`ServerEntity.sendDirtyEntityData`), which runs before the players'
+    // connection tick.
     let frozen = s.ticks_frozen;
-    if frozen > 0 && env.blocks.block_state(on).is_some_and(|b| !b.is_air()) {
-        let max = crate::mob::living::TICKS_TO_FREEZE;
+    if frozen <= 0 {
+        s.effects
+            .modifiers
+            .remove(Attribute::MOVEMENT_SPEED, POWDER_SNOW_SPEED);
+    } else {
+        let max = crate::contact_blocks::TICKS_TO_FREEZE;
         #[allow(
             clippy::cast_precision_loss,
             reason = "tick counts up to 140 are exact in f32"
@@ -77,13 +79,30 @@ pub(super) fn tick_freezing(
             Attribute::MOVEMENT_SPEED,
             POWDER_SNOW_SPEED,
             f64::from(-0.05_f32 * percent),
-            crate::effect::Operation::AddValue,
+            crate::status::Operation::AddValue,
         );
     }
     let s = &mut player.survival;
-    if s.tick_count % 40 == 0 && s.ticks_frozen >= crate::mob::living::TICKS_TO_FREEZE && freezes {
+    if s.tick_count % 40 == 0 && s.ticks_frozen >= crate::contact_blocks::TICKS_TO_FREEZE && freezes
+    {
         let source = DamageSource::of(env.types.freeze);
-        hurt(entity, player, env, source, 1.0);
+        hurt(entity, player, env, source, if effect { 1.5 } else { 1.0 });
+    }
+}
+
+/// `Entity.freezeForTicks` of a player (`FreezingMobEffect`).
+pub(crate) fn freeze_for_ticks(
+    data: Option<&soulshale_gamedata::GameData>,
+    entity: &EntityMut<'_>,
+    player: &mut PlayerData,
+    ticks: i32,
+) {
+    if player_can_freeze(data, player) && !freeze_locked(entity) {
+        let s = &mut player.survival;
+        s.ticks_frozen = s
+            .ticks_frozen
+            .saturating_add(ticks)
+            .min(crate::contact_blocks::TICKS_TO_FREEZE);
     }
 }
 

@@ -7,9 +7,9 @@ use soulshale_protocol::codec::Reader;
 use soulshale_protocol::components::ids;
 
 use crate::item::{EquipmentSlot, ItemStack};
-use crate::level::Level;
 use crate::map::{self, Carrier};
-use crate::player::PlayerData;
+use crate::state::Level;
+use crate::state::PlayerData;
 
 /// The armour slots (`EquipmentSlot` values that are no hands).
 const ARMOR: [EquipmentSlot; 4] = [
@@ -32,13 +32,20 @@ pub struct Owner<'a> {
 }
 
 /// `hasMapInvisibilityItemEquipped`.
-pub(crate) fn map_invisible(inventory: &crate::inventory::PlayerInventory) -> bool {
-    let Some(data) = crate::player::play::game_data() else {
+pub(crate) fn map_invisible(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    inventory: &crate::state::inventory::PlayerInventory,
+) -> bool {
+    let Some(data) = game_data else {
         return false;
     };
     ARMOR.iter().any(|&slot| {
         let s = inventory.equipment(slot);
-        !s.is_empty() && data.item_in_tag(s.item, "minecraft:map_invisibility_equipment")
+        !s.is_empty()
+            && data.tags.item(
+                s.item,
+                soulshale_data::tags::item::MAP_INVISIBILITY_EQUIPMENT,
+            )
     })
 }
 
@@ -94,7 +101,7 @@ pub fn tick_mob_compasses(
     level: &Level,
     poi: &crate::poi::PoiManager,
     dimension: &str,
-    m: &mut crate::mob::MobData,
+    m: &mut crate::state::MobData,
 ) {
     for stack in &mut m.equipment.items {
         if stack.item == soulshale_data::item::ids::COMPASS.0
@@ -176,7 +183,7 @@ pub fn tick(level: &mut Level, owner: Owner<'_>, player: &mut PlayerData) {
             z: owner.pos.z,
             y_rot: owner.y_rot,
             has_map: true,
-            invisible: map_invisible(&player.inventory),
+            invisible: map_invisible(level.game_data(), &player.inventory),
         });
         let found = maps.with(id, |data| {
             data.tick_carried_by(carrier, &statics, game_time);

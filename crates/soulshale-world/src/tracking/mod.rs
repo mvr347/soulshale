@@ -1,8 +1,9 @@
 //! Entity tracking (architecture 11): which player sees which entity, and what changed.
 //!
-//! The `EntityTracker` slot runs once per world tick after the entities ticked. It reads the
-//! core columns and the viewers, and writes typed updates ([`TrackerOutput`]): each update
-//! is one [`Message`] with the list of viewers that must receive it. The tracker knows no
+//! The `EntityTracker` slot pairs once per world tick before the entities tick and sends their
+//! changes after they ticked. It reads the core columns and the viewers, and writes typed
+//! updates ([`TrackerOutput`]): each update is one [`Message`] with the list of viewers that
+//! must receive it. The tracker knows no
 //! packets. The game encodes each message exactly once and hands the same encoded packet to
 //! all its viewers ([`TrackerOutput::fan_out`]).
 //!
@@ -16,14 +17,20 @@ use soulshale_base::{ChunkPos, Vec3};
 use soulshale_config::{CrowdRules, TrackingRules, VanillaOr};
 use soulshale_data::entity::{ENTITY_TYPES, EntityTypeId, ids};
 
-use crate::entity::{EntityId, FlatRows, NetworkId};
+use crate::entity::{EntityId, EntityStore, NetworkId};
 
 pub use chunk::{ChunkTracker, ChunkTrackerProvider};
 
 /// The `entity-tracker` slot: one instance per world, owned by the world's thread.
 pub trait EntityTracker: Send + Sync {
-    /// Computes this tick's visibility changes and movement updates. `out` is empty on entry.
+    /// Computes this tick's visibility changes (Vanilla's `ChunkMap.tick`, before the entities
+    /// tick). `out` is empty on entry.
     fn update(&mut self, input: &TrackerInput<'_>, out: &mut TrackerOutput);
+
+    /// Movement and data updates of the tracked entities (`ChunkMap.sendEntityChanges` →
+    /// `ServerEntity.sendChanges`), after the entities ticked and the entities added since
+    /// paired ([`EntityTracker::pair_changes`]). `out` is empty on entry.
+    fn send_changes(&mut self, input: &TrackerInput<'_>, out: &mut TrackerOutput);
 
     /// Pairs the entities added since the last call with the viewers that see them and sends
     /// `Remove` for those removed since (`ChunkMap.addEntity` / `removeEntity` pair at once,
@@ -32,6 +39,34 @@ pub trait EntityTracker: Send + Sync {
     /// tracker without it pairs them at its next update.
     fn pair_changes(&mut self, input: &TrackerInput<'_>, out: &mut TrackerOutput) {
         let _ = (input, out);
+    }
+
+    /// Whether [`EntityTracker::pair_changes`] pairs the store's change log
+    /// ([`crate::entity::EntityStore::changes`]) and [`EntityTracker::adopt`] takes over
+    /// entities paired at once. A tracker without it gets the changes with its next update,
+    /// and the world pairs nothing at once.
+    fn pairs_at_once(&self) -> bool {
+        false
+    }
+
+    /// Takes over `id` (in the store, added since the last update) as paired with `seen_by`
+    /// (players the tracker does not know as viewers get `Remove`): the world sent them its
+    /// spawn [`EntityUpdate::Spawn`] `spawn` already
+    /// (`ChunkMap.addEntity` pairs at once). Later updates start from what was sent. Only
+    /// called when [`EntityTracker::pairs_at_once`].
+    fn adopt(
+        &mut self,
+        input: &TrackerInput<'_>,
+        (id, seen_by, spawn): (EntityId, &[EntityId], &EntityUpdate),
+        out: &mut TrackerOutput,
+    ) {
+        let _ = (input, id, seen_by, spawn, out);
+    }
+
+    /// The number of entities the tracker tracks, for the check that it tracks exactly the
+    /// store's entities after it paired; `None` if it does not count them.
+    fn tracked_count(&self) -> Option<usize> {
+        None
     }
 
     /// The players that saw `entity` at the last update (Vanilla's `ServerEntity.seenBy`), for
@@ -77,6 +112,8 @@ pub struct TrackerSettings {
     ranges: Box<[i32]>,
     max_range: i32,
     crowd: CrowdSettings,
+    /// `performance.entity-tracking.move-rechecks-viewers`.
+    move_rechecks_viewers: bool,
 }
 
 /// Crowd mode (`performance.crowd`) of one world's tracker.
@@ -152,10 +189,17 @@ impl TrackerSettings {
             ranges,
             max_range,
             crowd: CrowdSettings::default(),
+            move_rechecks_viewers: rules.move_rechecks_viewers,
         }
     }
 
+    /// Whether a player's move checks again which players see it (`ChunkMap.move`).
+    pub fn move_rechecks_viewers(&self) -> bool {
+        self.move_rechecks_viewers
+    }
+
     /// These settings with crowd mode.
+    #[must_use]
     pub fn with_crowd(mut self, crowd: CrowdSettings) -> TrackerSettings {
         self.crowd = crowd;
         self
@@ -180,6 +224,27 @@ impl TrackerSettings {
     /// The largest range of any entity type in blocks.
     pub fn max_range(&self) -> i32 {
         self.max_range
+    }
+}
+
+/// The [`EntityUpdate::Spawn`] of `entity` as the tracker sends it to a new viewer of an
+/// entity it has not sent anything of yet: Vanilla's `ServerEntity` starts from the position
+/// the entity was added at (its tick's start position) and its velocity and rotation.
+pub fn spawn_of(entity: &crate::entity::EntityRef<'_>) -> EntityUpdate {
+    let rot = entity.rot();
+    let head = if entity.kind().is_living() {
+        rot.y_head_rot
+    } else {
+        0.0
+    };
+    EntityUpdate::Spawn {
+        kind: entity.kind(),
+        uuid: entity.uuid(),
+        pos: entity.old_pos(),
+        velocity: entity.velocity(),
+        y_rot: soulshale_base::math::pack_degrees(rot.y_rot),
+        x_rot: soulshale_base::math::pack_degrees(rot.x_rot),
+        y_head_rot: soulshale_base::math::pack_degrees(head),
     }
 }
 
@@ -221,8 +286,8 @@ pub fn inline_fork(n: usize, job: &(dyn Fn(usize) + Sync)) {
 
 /// What a tracker update reads.
 pub struct TrackerInput<'a> {
-    /// The world's entities as one run of rows ([`crate::entity::EntityStore::flat_rows`]).
-    pub entities: FlatRows<'a>,
+    /// The world's entities.
+    pub entities: &'a EntityStore,
     /// The players of this world that see entities. Each must be an entity of `entities`.
     pub viewers: &'a [Viewer],
     /// Whether a chunk inside a viewer's view has not been sent to that viewer yet
@@ -252,10 +317,20 @@ pub struct TrackerInput<'a> {
 impl fmt::Debug for TrackerInput<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrackerInput")
-            .field("entities", &self.entities.core.len())
+            .field("entities", &self.entities.len())
             .field("viewers", &self.viewers.len())
             .finish_non_exhaustive()
     }
+}
+
+/// The one step of a living entity's move (`SteppedInterpolationTracker.getPositionPath`): the
+/// ticks since its last update and `startImmediately` (`needsSync`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PathStep {
+    /// Ticks since the entity's last update.
+    pub ticks: i32,
+    /// The client drops the interpolation it runs.
+    pub start_immediately: bool,
 }
 
 /// One change of an entity, as Vanilla's `ServerEntity` would send it. Angles are protocol
@@ -292,8 +367,12 @@ pub enum EntityUpdate {
         y_rot: f32,
         /// Pitch in degrees.
         x_rot: f32,
+        /// Head yaw in degrees.
+        y_head_rot: f32,
         /// On ground.
         on_ground: bool,
+        /// The path's step, if any.
+        step: Option<PathStep>,
     },
     /// Relative move (`move_entity_pos`).
     Pos {
@@ -305,6 +384,8 @@ pub enum EntityUpdate {
         dz: i16,
         /// On ground.
         on_ground: bool,
+        /// The path's step, if any.
+        step: Option<PathStep>,
     },
     /// Relative move and rotation (`move_entity_pos_rot`).
     PosRot {
@@ -320,6 +401,8 @@ pub enum EntityUpdate {
         x_rot: i8,
         /// On ground.
         on_ground: bool,
+        /// The path's step, if any.
+        step: Option<PathStep>,
     },
     /// Rotation (`move_entity_rot`).
     Rot {
@@ -340,6 +423,9 @@ pub enum EntityUpdate {
     /// The dirty synched data (`set_entity_data`; attributes too for living entities). The
     /// encoder packs it from the entity's current state.
     Data,
+    /// The attribute changes of the entity (`update_attributes` of `sendDirtyEntityData`),
+    /// which the world keeps: to the entity itself and its viewers.
+    Attributes,
     /// Minecart movement (`move_minecart_along_track`, `ServerEntity.handleMinecartPosRot`):
     /// with `pending` the steps the minecart recorded since the last one (the encoder reads
     /// them from the entity), else one step of weight 1 with these values.
@@ -408,6 +494,13 @@ pub struct TrackerOutput {
     /// Minecarts whose recorded steps this update sent, with or without viewers
     /// (`lerpSteps.clear()`): the game clears them.
     steps_sent: Vec<EntityId>,
+    /// Entities with [`crate::entity::EntityFlags::ATTRIBUTES_DIRTY`] this update sent
+    /// movement or data of: their attribute changes go out now.
+    attributes_due: Vec<EntityId>,
+    /// Entities whose synched data this update sent to no viewer (`packDirty` clears the
+    /// dirty values also without viewers): the game notes their values as sent, so a later
+    /// change reaches viewers that paired in between.
+    data_packed: Vec<EntityId>,
 }
 
 impl TrackerOutput {
@@ -416,6 +509,8 @@ impl TrackerOutput {
         self.messages = Vec::new();
         self.viewers = Vec::new();
         self.steps_sent = Vec::new();
+        self.attributes_due = Vec::new();
+        self.data_packed = Vec::new();
     }
 
     /// Empties the output, keeping its capacity.
@@ -423,11 +518,33 @@ impl TrackerOutput {
         self.messages.clear();
         self.viewers.clear();
         self.steps_sent.clear();
+        self.attributes_due.clear();
+        self.data_packed.clear();
     }
 
     /// Records that the pending minecart steps of `entity` went out.
     pub fn push_steps_sent(&mut self, entity: EntityId) {
         self.steps_sent.push(entity);
+    }
+
+    /// Records that the attribute changes of `entity` are due.
+    pub fn push_attributes_due(&mut self, entity: EntityId) {
+        self.attributes_due.push(entity);
+    }
+
+    /// Records that the synched data of `entity` went out to no viewer.
+    pub fn push_data_packed(&mut self, entity: EntityId) {
+        self.data_packed.push(entity);
+    }
+
+    /// The entities whose synched data this update sent to no viewer.
+    pub fn data_packed(&self) -> &[EntityId] {
+        &self.data_packed
+    }
+
+    /// The entities whose attribute changes go out with this update, in update order.
+    pub fn attributes_due(&self) -> &[EntityId] {
+        &self.attributes_due
     }
 
     /// The minecarts whose pending steps this update sent.

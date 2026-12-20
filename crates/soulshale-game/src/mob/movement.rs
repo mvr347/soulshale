@@ -12,6 +12,7 @@
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::block::property::OPEN;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_protocol::SharedPacket;
 use soulshale_protocol::packets::play::clientbound::{BlockDestruction, SoundSource};
@@ -19,29 +20,10 @@ use soulshale_protocol::packets::play::clientbound::{BlockDestruction, SoundSour
 use super::common::MoveToBlock;
 use super::goals::{Goal, flag, reduced};
 use super::{MobData, Tick, WorldAction, living, nav, randompos};
-use crate::survival::Effect;
-use crate::survival::rules::{Difficulty, Rule};
+use crate::output::Effect;
+use crate::rules::{Difficulty, Rule};
 
-/// Which positions a wandering goal picks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WanderMode {
-    /// `RandomStrollGoal`: `DefaultRandomPos.getPos(mob, 10, 7)`.
-    Stroll,
-    /// `RandomSwimmingGoal`: `BehaviorUtils.getRandomSwimmablePos(mob, 10, 7)`.
-    Swim,
-    /// `WaterAvoidingRandomFlyingGoal`: hovering above the ground ahead, else air or water.
-    Fly,
-}
-
-/// The state of a door goal (`DoorInteractGoal`).
-#[derive(Clone, Copy, Debug)]
-pub struct DoorState {
-    pub pos: BlockPos,
-    pub has_door: bool,
-    pub passed: bool,
-    pub open_dir_x: f32,
-    pub open_dir_z: f32,
-}
+pub use crate::state::mob::movement::{DoorState, MoveGoal, RemoveSounds, WanderMode};
 
 impl DoorState {
     fn new() -> DoorState {
@@ -53,58 +35,6 @@ impl DoorState {
             open_dir_z: 0.0,
         }
     }
-}
-
-/// The sounds of a block removing goal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RemoveSounds {
-    /// No sounds (`RemoveBlockGoal`).
-    None,
-    /// `ZombieAttackTurtleEggGoal`: `zombie.destroy_egg` while trampling,
-    /// `turtle_egg.break` at the end.
-    ZombieEgg,
-}
-
-/// A shared movement goal with its state.
-#[derive(Clone, Copy, Debug)]
-pub enum MoveGoal {
-    /// `RandomStrollGoal(mob, speed, interval, checkNoActionTime)` and its subclasses.
-    Wander {
-        mode: WanderMode,
-        speed: f64,
-        interval: i32,
-        check_no_action_time: bool,
-        force: bool,
-        wanted: Vec3,
-    },
-    /// `TryFindLiquidGoal(mob, WATER or LAVA)`.
-    TryFindLiquid { lava: bool },
-    /// `BreathAirGoal` (not interruptable).
-    BreathAir,
-    /// `ClimbOnTopOfPowderSnowGoal`.
-    ClimbOnTopOfPowderSnow,
-    /// `OpenDoorGoal(mob, closeDoorAfter)`.
-    OpenDoor {
-        door: DoorState,
-        close: bool,
-        forget_time: i32,
-    },
-    /// `BreakDoorGoal(mob, seconds, validDifficulties)`.
-    BreakDoor {
-        door: DoorState,
-        break_time: i32,
-        last_progress: i32,
-        door_break_time: i32,
-        valid: fn(Difficulty) -> bool,
-    },
-    /// `RemoveBlockGoal(block, mob, speed, verticalSearchRange)`.
-    RemoveBlock {
-        mtb: MoveToBlock,
-        block: BlockId,
-        ticks_since_reached: i32,
-        sounds: RemoveSounds,
-        accepted_distance: f64,
-    },
 }
 
 impl MoveGoal {
@@ -266,7 +196,7 @@ pub fn set_can_break_doors(m: &mut MobData, on: bool) {
 
 /// `hasControllingPassenger`.
 fn has_controlling_passenger(t: &Tick<'_, '_>) -> bool {
-    crate::mob::has_controlling_passenger(t.ents, t.id)
+    crate::mob::has_controlling_passenger(t.level.game_data(), t.ents, t.id)
 }
 
 /// `DoorBlock.isWoodenDoor`: a door that opens by hand.
@@ -285,7 +215,7 @@ fn door_is_open(t: &Tick<'_, '_>, door: &mut DoorState) -> bool {
         door.has_door = false;
         return false;
     }
-    state.value("open") == Some("true")
+    state.get(OPEN) == Some(true)
 }
 
 /// `DoorInteractGoal.canUse`: a wooden door on the next nodes of the path (or above the
@@ -352,12 +282,8 @@ fn destroy_progress(t: &mut Tick<'_, '_>, pos: BlockPos, progress: i32) {
     let id = t.core().network_id().0;
     let packet = SharedPacket::of(&BlockDestruction {
         id,
-        pos: soulshale_protocol::types::BlockPos {
-            x: pos.x,
-            y: pos.y,
-            z: pos.z,
-        },
-        progress: u8::try_from(progress).unwrap_or(255),
+        pos,
+        progress: u8::try_from(progress & 0xff).unwrap_or(u8::MAX),
     });
     t.env.out.push(Effect::Nearby {
         pos: Vec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)),
@@ -386,14 +312,14 @@ fn in_powder_snow(t: &Tick<'_, '_>) -> bool {
 /// `BreathAirGoal.findAirPosition`: the first block of the column (and its four sides) up to
 /// 8 above that gives air, else 8 above.
 fn find_air_position(t: &mut Tick<'_, '_>) {
+    // `BlockPos.neighborColumn`: the column, then north, east, south and west of it.
+    const STEPS: [(i32, i32); 5] = [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0)];
     let b = t.block_pos();
     let p = t.pos();
     let gives_air = |state: BlockState| {
         (state.fluid_state().is_empty() || state.block() == ids::BUBBLE_COLUMN)
             && super::path::is_pathfindable_land(state)
     };
-    // `BlockPos.neighborColumn`: the column, then north, east, south and west of it.
-    const STEPS: [(i32, i32); 5] = [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0)];
     let mut dest = None;
     'search: for (dx, dz) in STEPS {
         for y in b.y..=b.y + 8 {
@@ -821,8 +747,8 @@ fn block_sound(
         f64::from(pos.y) + 0.5,
         f64::from(pos.z) + 0.5,
     );
-    let seed = crate::survival::sound_seed();
-    crate::survival::play_sound(t.env.out, None, at, sound, source, volume, pitch, seed);
+    let seed = crate::output::sound_seed(&t.level.seeds);
+    crate::output::play_sound(t.env.out, None, at, sound, source, volume, pitch, seed);
 }
 
 #[cfg(test)]

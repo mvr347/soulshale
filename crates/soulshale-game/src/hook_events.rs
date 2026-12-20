@@ -1,10 +1,10 @@
-//! Hook points of the built-in events of `soulshale.events` 1.2: food level,
+//! Hook points of the built-in events: food level,
 //! regained health, combustion, bow shots, blocks changed by entities and splash potions. The
 //! hooks name them by their kind. Each helper asks [`GameHooks::wants`] first, so nothing
 //! is built while no plugin listens.
 
-use soulshale_abi::events::event;
-pub use soulshale_abi::events::{combust_cause, regain_reason};
+use crate::hooks::EventKind;
+pub use crate::hooks::codes::{combust_cause, regain_reason};
 use soulshale_base::BlockPos;
 use soulshale_data::block::BlockState;
 
@@ -13,7 +13,7 @@ use crate::item::ItemStack;
 
 /// Whether a plugin listens to `PLAYER_FOOD_LEVEL_CHANGE`.
 pub fn wants_food(hooks: &dyn GameHooks) -> bool {
-    hooks.wants(event::PLAYER_FOOD_LEVEL_CHANGE)
+    hooks.wants(EventKind::PlayerFoodLevelChange)
 }
 
 /// `CraftEventFactory.callFoodLevelChangeEvent`: a player's food level is about to become
@@ -34,7 +34,7 @@ pub fn food_level(
         entity_type: "minecraft:player".to_owned(),
         value: i64::from(level),
         item: item.map(item_snbt).unwrap_or_default(),
-        ..Event::new(event::PLAYER_FOOD_LEVEL_CHANGE)
+        ..Event::new(EventKind::PlayerFoodLevelChange)
     };
     hooks.event(world, &mut ev);
     (!ev.cancelled).then(|| i32::try_from(ev.value.clamp(0, i64::from(i32::MAX))).unwrap_or(0))
@@ -42,7 +42,7 @@ pub fn food_level(
 
 /// Whether a plugin listens to `ENTITY_REGAIN_HEALTH`.
 pub fn wants_regain(hooks: &dyn GameHooks) -> bool {
-    hooks.wants(event::ENTITY_REGAIN_HEALTH)
+    hooks.wants(EventKind::EntityRegainHealth)
 }
 
 /// `EntityRegainHealthEvent`: `entity` is about to regain `amount` for `reason`
@@ -64,7 +64,7 @@ pub fn regain(
         amount: f64::from(amount),
         cause: reason,
         value: i64::from(fast),
-        ..Event::new(event::ENTITY_REGAIN_HEALTH)
+        ..Event::new(EventKind::EntityRegainHealth)
     };
     hooks.event(world, &mut ev);
     #[allow(clippy::cast_possible_truncation, reason = "health is f32")]
@@ -73,13 +73,13 @@ pub fn regain(
 
 /// [`regain`] for the entity `id` of `entities` (the world of `level` lent to the plugins).
 pub fn regain_of(
-    level: &crate::level::Level,
-    entities: &crate::entities::Entities,
+    level: &crate::state::Level,
+    entities: &crate::state::Entities,
     id: soulshale_world::entity::EntityId,
     amount: f32,
     reason: u32,
 ) -> Option<f32> {
-    let Some(hooks) = entities.hooks_for(event::ENTITY_REGAIN_HEALTH) else {
+    let Some(hooks) = entities.hooks_for(EventKind::EntityRegainHealth) else {
         return Some(amount);
     };
     let Some((uuid, kind)) = entities.store.get(id).map(|e| (e.uuid(), e.kind().name())) else {
@@ -109,7 +109,7 @@ pub enum Combuster {
 impl Combuster {
     /// The entity `id` of `entities` (none or gone: [`Combuster::Other`]).
     pub fn of(
-        entities: &crate::entities::Entities,
+        entities: &crate::state::Entities,
         id: Option<soulshale_world::entity::EntityId>,
     ) -> Combuster {
         id.and_then(|id| entities.store.get(id))
@@ -119,7 +119,7 @@ impl Combuster {
 
 /// Whether a plugin listens to `ENTITY_COMBUST`.
 pub fn wants_combust(hooks: &dyn GameHooks) -> bool {
-    hooks.wants(event::ENTITY_COMBUST)
+    hooks.wants(EventKind::EntityCombust)
 }
 
 /// `EntityCombustEvent` (and its by-entity and by-block forms): `entity` is about to burn for
@@ -147,7 +147,7 @@ pub fn combust(
         cause,
         other,
         pos,
-        ..Event::new(event::ENTITY_COMBUST)
+        ..Event::new(EventKind::EntityCombust)
     };
     hooks.event(world, &mut ev);
     #[allow(clippy::cast_possible_truncation, reason = "seconds of fire are f32")]
@@ -174,13 +174,13 @@ pub fn combust_ticks(
 
 /// [`combust_ticks`] of the entity `id` of `entities` (with `level` when the caller has it).
 pub fn combust_of(
-    level: Option<&crate::level::Level>,
-    entities: &crate::entities::Entities,
+    level: Option<&crate::state::Level>,
+    entities: &crate::state::Entities,
     id: soulshale_world::entity::EntityId,
     ticks: i32,
     by: Combuster,
 ) -> Option<i32> {
-    let Some(hooks) = entities.hooks_for(event::ENTITY_COMBUST) else {
+    let Some(hooks) = entities.hooks_for(EventKind::EntityCombust) else {
         return Some(ticks);
     };
     let Some((uuid, kind)) = entities.store.get(id).map(|e| (e.uuid(), e.kind().name())) else {
@@ -204,7 +204,7 @@ pub struct BowShot<'a> {
     pub consumable: &'a ItemStack,
     /// The projectile (not in the world yet) and its type.
     pub projectile: (u128, &'a str),
-    /// `soulshale_abi::hand`.
+    /// `crate::hooks::codes::hand`.
     pub hand: u32,
     /// A bow's draw (0 to 1) or a crossbow's projectile speed.
     pub force: f32,
@@ -212,7 +212,7 @@ pub struct BowShot<'a> {
 
 /// Whether a plugin listens to `ENTITY_SHOOT_BOW`.
 pub fn wants_shoot_bow(hooks: &dyn GameHooks) -> bool {
-    hooks.wants(event::ENTITY_SHOOT_BOW)
+    hooks.wants(EventKind::EntityShootBow)
 }
 
 /// `EntityShootBowEvent`: whether the shot goes on (`false`: no projectile, the ammunition
@@ -230,7 +230,7 @@ pub fn shoot_bow(hooks: &dyn GameHooks, world: HookWorld<'_>, shot: &BowShot<'_>
         other_type: shot.projectile.1.to_owned(),
         cause: shot.hand,
         amount: f64::from(shot.force),
-        ..Event::new(event::ENTITY_SHOOT_BOW)
+        ..Event::new(EventKind::EntityShootBow)
     };
     hooks.event(world, &mut ev);
     !ev.cancelled
@@ -239,7 +239,7 @@ pub fn shoot_bow(hooks: &dyn GameHooks, world: HookWorld<'_>, shot: &BowShot<'_>
 /// Bukkit's `EntityShootBowEvent` of `shooter` firing `weapon` (the hand that holds it, the
 /// main hand otherwise): whether the shot goes on.
 pub fn shoot_bow_of(
-    ents: &crate::entities::Entities,
+    ents: &crate::state::Entities,
     shooter: soulshale_world::entity::EntityId,
     weapon: &ItemStack,
     ammo: &ItemStack,
@@ -247,7 +247,7 @@ pub fn shoot_bow_of(
     force: f32,
 ) -> bool {
     use crate::item::EquipmentSlot;
-    let Some(hooks) = ents.hooks_for(event::ENTITY_SHOOT_BOW) else {
+    let Some(hooks) = ents.hooks_for(EventKind::EntityShootBow) else {
         return true;
     };
     let Some((uuid, kind)) = ents.store.get(shooter).map(|e| (e.uuid(), e.kind().name())) else {
@@ -267,9 +267,9 @@ pub fn shoot_bow_of(
         consumable: ammo,
         projectile,
         hand: if off {
-            soulshale_abi::hand::OFF
+            crate::hooks::codes::hand::OFF
         } else {
-            soulshale_abi::hand::MAIN
+            crate::hooks::codes::hand::MAIN
         },
         force,
     };
@@ -278,7 +278,7 @@ pub fn shoot_bow_of(
 
 /// Whether a plugin listens to `ENTITY_CHANGE_BLOCK`.
 pub fn wants_change_block(hooks: &dyn GameHooks) -> bool {
-    hooks.wants(event::ENTITY_CHANGE_BLOCK)
+    hooks.wants(EventKind::EntityChangeBlock)
 }
 
 /// `EntityChangeBlockEvent`: whether `entity` may set the block at `pos` to `state`.
@@ -297,7 +297,7 @@ pub fn change_block(
         entity_type: entity.1.to_owned(),
         pos,
         state: Some(state),
-        ..Event::new(event::ENTITY_CHANGE_BLOCK)
+        ..Event::new(EventKind::EntityChangeBlock)
     };
     hooks.event(world, &mut ev);
     !ev.cancelled
@@ -306,13 +306,13 @@ pub fn change_block(
 /// [`change_block`] of the entity `id` of `entities` (the world of `level` lent to the
 /// plugins).
 pub fn change_block_of(
-    level: &crate::level::Level,
-    entities: &crate::entities::Entities,
+    level: &crate::state::Level,
+    entities: &crate::state::Entities,
     id: soulshale_world::entity::EntityId,
     pos: BlockPos,
     state: BlockState,
 ) -> bool {
-    let Some(hooks) = entities.hooks_for(event::ENTITY_CHANGE_BLOCK) else {
+    let Some(hooks) = entities.hooks_for(EventKind::EntityChangeBlock) else {
         return true;
     };
     let Some((uuid, kind)) = entities.store.get(id).map(|e| (e.uuid(), e.kind().name())) else {
@@ -329,12 +329,12 @@ pub fn change_block_of(
 
 /// [`change_block`] of the entity `id` of a whole `level`.
 pub fn change_block_in(
-    level: &crate::level::Level,
+    level: &crate::state::Level,
     id: soulshale_world::entity::EntityId,
     pos: BlockPos,
     state: BlockState,
 ) -> bool {
-    let Some(hooks) = level.hooks_for(event::ENTITY_CHANGE_BLOCK) else {
+    let Some(hooks) = level.hooks_for(EventKind::EntityChangeBlock) else {
         return true;
     };
     let Some((uuid, kind)) = level
@@ -350,7 +350,7 @@ pub fn change_block_in(
 
 /// Whether a plugin listens to `POTION_SPLASH`.
 pub fn wants_potion_splash(hooks: &dyn GameHooks) -> bool {
-    hooks.wants(event::POTION_SPLASH)
+    hooks.wants(EventKind::PotionSplash)
 }
 
 /// `PotionSplashEvent`: the entities in reach with their intensities. The intensities to
@@ -362,8 +362,47 @@ pub fn potion_splash(
     thrower: u128,
     affected: Vec<(u128, f64)>,
 ) -> Option<Vec<(u128, f64)>> {
+    affected_event(
+        EventKind::PotionSplash,
+        hooks,
+        world,
+        (potion, thrower),
+        affected,
+    )
+}
+
+/// `AreaEffectCloudApplyEvent`: the living entities the cloud `cloud` of `owner` is about to
+/// affect (intensity 1 each). Those to affect (a plugin leaves one out with 0), `None` when
+/// cancelled.
+pub fn area_effect_cloud_apply(
+    hooks: &dyn GameHooks,
+    world: HookWorld<'_>,
+    cloud: u128,
+    owner: u128,
+    affected: Vec<u128>,
+) -> Option<Vec<u128>> {
+    let affected = affected.into_iter().map(|id| (id, 1.0)).collect();
+    let kept = affected_event(
+        EventKind::AreaEffectCloudApply,
+        hooks,
+        world,
+        (cloud, owner),
+        affected,
+    )?;
+    Some(kept.into_iter().map(|(id, _)| id).collect())
+}
+
+/// The event of `kind` with the entities in reach of `source` (the potion or cloud and its
+/// owner) and their intensities as `uuid=intensity;...`: the kept ones, `None` when cancelled.
+fn affected_event(
+    kind: EventKind,
+    hooks: &dyn GameHooks,
+    world: HookWorld<'_>,
+    (potion, thrower): (u128, u128),
+    affected: Vec<(u128, f64)>,
+) -> Option<Vec<(u128, f64)>> {
     use std::fmt::Write as _;
-    if !wants_potion_splash(hooks) {
+    if !hooks.wants(kind) {
         return Some(affected);
     }
     let mut text = String::new();
@@ -377,7 +416,7 @@ pub fn potion_splash(
         entity: potion,
         other: thrower,
         text,
-        ..Event::new(event::POTION_SPLASH)
+        ..Event::new(kind)
     };
     hooks.event(world, &mut ev);
     if ev.cancelled {
@@ -397,4 +436,26 @@ pub fn potion_splash(
         })
         .collect();
     Some(changed)
+}
+
+/// Bukkit's `EntityDropItemEvent`: `dropper` (UUID and type) drops the stack of the item entity
+/// `item`, made but not yet in the world. Whether it may join the world; the caller removes it
+/// again when not (the stack is not dropped, as on Paper).
+pub fn entity_drop_item(
+    hooks: &dyn GameHooks,
+    world: HookWorld<'_>,
+    (dropper, kind): (u128, soulshale_data::entity::EntityTypeId),
+    item: u128,
+    stack: soulshale_data::item::ItemId,
+) -> bool {
+    let mut ev = Event {
+        entity: dropper,
+        entity_type: kind.name().to_owned(),
+        other: item,
+        other_type: "minecraft:item".to_owned(),
+        key: stack.name().to_owned(),
+        ..Event::new(EventKind::EntityDropItem)
+    };
+    hooks.event(world, &mut ev);
+    !ev.cancelled
 }

@@ -1,26 +1,26 @@
 //! Worlds as the server sees them, their tick context and cross-world hand-offs.
 
+use soulshale_platform::time::{Duration, Instant};
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use soulshale_base::ChunkPos;
 use soulshale_base::hash::FxHashMap;
 use soulshale_config::WorldRules;
 use soulshale_game::entities::Entities;
 use soulshale_game::level::Level;
-use soulshale_game::level::tiles::{Phases, TileRun};
-use soulshale_game::survival::rules::{Difficulty, Rule};
-use soulshale_world::chunks::{Chunks, FULL_LEVEL, MAX_FOCUS, MAX_TICKET_LEVEL, TicketId};
+use soulshale_world::chunks::{
+    Chunks, FULL_LEVEL, MAX_FOCUS, MAX_TICKET_LEVEL, PlayerArea, TicketId,
+};
 use soulshale_world::entity::EntityId;
 use soulshale_world::tracking::{TrackerOutput, Viewer};
 
-use crate::blocks::LevelEffects;
 use crate::chunk_packets::ChunkPackets;
 use crate::compute::Compute;
 use crate::global::Global;
 use crate::players::{FanOut, WorldBlocks, WorldPlayers};
 use crate::world_updates::WorldUpdates;
+pub(crate) use tickets::player_area;
 use tickets::{place_player_tickets, release_center};
 
 /// `PrepareSpawnTask.PREPARE_CHUNK_RADIUS`: chunks around the spawn that are full before a
@@ -57,22 +57,23 @@ const BETWEEN_TICKS_MARGIN: Duration = Duration::from_millis(2);
 const EMPTY_WORLD_RELEASE_TICKS: u64 = 60 * 20;
 
 mod entity_phase;
+mod entry;
 mod initial_spawn;
 mod joining;
+mod lead;
 mod night_skip;
 mod portal_command;
 mod profile;
 mod raids;
 mod recording;
+mod refresh;
 mod tickets;
 mod tracker_overload;
 mod travel;
 mod viewers;
 use tracker_overload::Overload;
 
-/// A world (dimension): its index in Vanilla's tick order (overworld, nether, end, others).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct WorldId(pub u16);
+pub use soulshale_server_state::WorldId;
 
 /// `Level.getWorldBorderAdjustedRespawnData`: a world spawn outside the world border moves to
 /// the top of the border's centre column (`MOTION_BLOCKING`).
@@ -103,13 +104,6 @@ pub(crate) fn effective_spawn(
     )
 }
 
-impl WorldId {
-    /// The index into the server's world list.
-    pub fn index(self) -> usize {
-        usize::from(self.0)
-    }
-}
-
 /// Work that runs on a world's owner with exclusive access to it.
 pub type WorldTask = Box<dyn FnOnce(&mut ServerWorld) + Send + 'static>;
 
@@ -128,10 +122,6 @@ pub struct ServerWorld {
     lent: Arc<crate::commands::LentLevels>,
     /// The tracker's result of the last tick.
     entity_updates: TrackerOutput,
-    /// Entities in the store when the tracker last ran: more means some were added since.
-    tracked_len: usize,
-    /// The gathered entity rows the tracker reads while the world has several partitions.
-    flat_rows: soulshale_world::entity::FlatScratch,
     /// Buffers of the batched sending of `entity_updates`.
     fan_out: FanOut,
     /// Overload protection of the tracker.
@@ -159,10 +149,14 @@ pub struct ServerWorld {
     /// Chunks that became ready to go live between ticks, and the players waiting for them.
     due_between: Vec<ChunkPos>,
     waiting_players: Vec<EntityId>,
+    /// The chunks that may have become ready to be sent, handed to every player before it
+    /// chooses chunks ([`soulshale_world::chunks::Chunks::take_ready_changes`]).
+    ready_changes: soulshale_world::chunks::ReadyChanges,
     pub(crate) players: WorldPlayers,
+    /// The server's handle and operator tools, for work on other worlds.
+    frame: Arc<crate::frame::Frame>,
     packets: ChunkPackets,
     /// Sounds and crack progress of the player handlers.
-    effects: LevelEffects,
     /// The counters of the world access rules at the last report ([`Self::report_rules`]).
     reported: RuleCounters,
     updates: WorldUpdates,
@@ -184,9 +178,11 @@ pub struct ServerWorld {
     focus: tickets::Focus,
     /// `performance.chunks.player-max-load-rate`.
     load_rates: tickets::LoadRates,
+    /// The load tickets ahead of fast players in the circle shape.
+    leads: lead::Leads,
     scratch: Vec<ChunkPos>,
     /// `performance.region-threading`: the busy tiles' measured costs (empty while it is off).
-    tile_costs: soulshale_game::level::tiles::TileCosts,
+    tile_costs: soulshale_game::level::TileCosts,
     /// Weather, lightning and the players' survival.
     pub(crate) survival: crate::survival::WorldSurvival,
     /// Mobs: their tick, the players' attacks and spawning.
@@ -196,10 +192,11 @@ pub struct ServerWorld {
     player_scratch: Vec<soulshale_world::entity::EntityId>,
     /// The players' walks for [`ServerWorld::players_inside_blocks`] worked out ahead on the
     /// tick phase threads (by position in `player_scratch`; empty with one thread).
-    plates_ahead: Vec<soulshale_game::block::plate::PlatesAhead>,
+    plates_ahead: Vec<soulshale_game::block::PlatesAhead>,
     /// The dimension's saved data (`<dimension>/data/`: world border, chunk tickets, raids,
     /// ...); systems register here when they come.
     pub(crate) data: soulshale_storage::saved_data::SavedDataStore,
+    pub(crate) extra_spawn: Option<Box<crate::worlds::ExtraSpawn>>,
     /// The saved chunk tickets of types Soulshale does not know, written back unchanged.
     kept_tickets: Vec<soulshale_nbt::Tag>,
     /// The portal tickets changed since the last save.
@@ -221,21 +218,52 @@ pub struct ServerWorld {
     portal_requests: crate::survival::PortalRequests,
     /// The chunk tickets plugins hold (not saved).
     pub(crate) plugin_tickets: crate::plugins::PluginTickets,
+    /// The world's chunk pregeneration (`/soulshale pregen`).
+    pub(crate) pregen: Option<Box<crate::operator::pregen::Run>>,
+    /// The tick phase for the watchdog's hang report.
+    pub(crate) phase: Arc<crate::watchdog::WorldPhase>,
+    /// Time spent on input already handled while all worlds were idle.
+    input_time: Option<Duration>,
     /// A `/soulshale profile` runs this tick.
     profiling: bool,
     /// What this world measured for the running or last profile, until the server takes it.
     profile: Option<Box<crate::profiler::WorldProfile>>,
 }
 
-/// The time since the last lap belongs to `$phase` (only while a profile runs).
+/// The time since the last lap belongs to `$phase` (measured only while a profile runs); the
+/// watchdog sees the world past it.
 macro_rules! lap {
     ($world:ident, $phase:ident) => {
+        $world.phase.finished(crate::profiler::Phase::$phase);
         if $world.profiling
             && let Some(profile) = $world.profile.as_deref_mut()
         {
             profile.lap(crate::profiler::Phase::$phase);
         }
     };
+}
+
+mod tick_phases;
+
+pub(crate) fn shared_input(global: &Global) -> bool {
+    use soulshale_abi::events::event;
+    [
+        event::PLAYER_JOIN,
+        event::PLAYER_LEAVE,
+        event::PLAYER_INTERACT,
+        event::PLAYER_INTERACT_ENTITY,
+        event::PLAYER_ATTACK_ENTITY,
+        event::BLOCK_BREAK,
+        event::PLAYER_TOGGLE_SNEAK,
+        event::PLAYER_TOGGLE_SPRINT,
+        event::PLAYER_TOGGLE_FLIGHT,
+        event::PLAYER_ITEM_HELD,
+        event::PLAYER_SWAP_HANDS,
+        event::PLAYER_DROP_ITEM,
+        event::ENTITY_DAMAGE,
+    ]
+    .into_iter()
+    .any(|kind| global.plugin.plugins.wants(kind))
 }
 
 impl fmt::Debug for ServerWorld {
@@ -250,6 +278,16 @@ impl fmt::Debug for ServerWorld {
 }
 
 impl ServerWorld {
+    /// The server's handle and operator tools ([`crate::frame`]).
+    pub(crate) fn frame(&self) -> &Arc<crate::frame::Frame> {
+        &self.frame
+    }
+
+    /// The level to change, with the frame next to it.
+    pub(crate) fn level_and_frame(&mut self) -> (&mut Level, &Arc<crate::frame::Frame>) {
+        (&mut self.level, &self.frame)
+    }
+
     /// Posts the game events of the players' moves (steps, swimming, landing) and those the
     /// survival logic produced.
     fn post_player_game_events(&mut self) {
@@ -262,7 +300,7 @@ impl ServerWorld {
                     .drain(..)
                     .map(|(event, pos, affected)| (id, event, pos, affected)),
             );
-            actions.extend(p.take_world_actions().map(|a| (id, a)));
+            actions.extend(p.survival.world_actions.drain(..).map(|a| (id, a)));
         }
         // The players' contact with blocks: trampled farmland, redstone ore stepped on.
         for (id, action) in actions {
@@ -279,13 +317,18 @@ impl ServerWorld {
             }
         }
         for (id, event, pos, affected) in pending {
-            let context = soulshale_game::level::game_event::GameEventContext {
+            let context = soulshale_game::level::GameEventContext {
                 source: Some(id),
                 affected,
                 owner: None,
             };
             self.level.game_event(event, pos, context);
         }
+        self.post_survival_game_events();
+    }
+
+    /// The game events of the delivered survival effects (`ServerLevel.gameEvent`).
+    fn post_survival_game_events(&mut self) {
         for (event, pos, context) in std::mem::take(&mut self.survival.game_events) {
             self.level.game_event(event, pos, context);
         }
@@ -302,6 +345,7 @@ impl ServerWorld {
         mut mobs: crate::mobs::WorldMobs,
         data: soulshale_storage::saved_data::SavedDataStore,
         dragon_fight: bool,
+        frame: Arc<crate::frame::Frame>,
     ) -> ServerWorld {
         // `dimensionType().hasEnderDragonFight()`.
         if dragon_fight {
@@ -310,11 +354,14 @@ impl ServerWorld {
         mobs.init_raids(&data, &mut level);
         // `MinecraftServer.customSpawners`: the wandering trader spawner of the overworld.
         if dimension == "minecraft:overworld" {
-            mobs.init_trader_spawner(&data);
+            mobs.init_trader_spawner(&data, &level.seeds);
         }
         if let Some(climate) = survival.climate() {
             level.set_climate(Arc::clone(climate));
         }
+        level
+            .entities
+            .set_entity_callbacks(entry::PairAtOnce::of(&*survival.tracker));
         let load_rates = tickets::LoadRates::new(&rules);
         let mut packets = ChunkPackets::default();
         packets.set_anti_xray(&rules.anti_xray, &dimension);
@@ -330,8 +377,6 @@ impl ServerWorld {
             level,
             lent: Arc::default(),
             entity_updates: TrackerOutput::default(),
-            tracked_len: 0,
-            flat_rows: soulshale_world::entity::FlatScratch::default(),
             fan_out: FanOut::default(),
             overload: Overload::default(),
             regulator: overload::Regulator::default(),
@@ -344,8 +389,10 @@ impl ServerWorld {
             moved_viewers: Vec::new(),
             between_until: None,
             due_between: Vec::new(),
+            ready_changes: soulshale_world::chunks::ReadyChanges::default(),
             waiting_players: Vec::new(),
             players,
+            frame,
             packets,
             updates: WorldUpdates::default(),
             player_tickets: FxHashMap::default(),
@@ -354,16 +401,17 @@ impl ServerWorld {
             warm_spawn: (false, None),
             focus: tickets::Focus::default(),
             load_rates,
+            leads: lead::Leads::default(),
             center_tickets: FxHashMap::default(),
-            effects: LevelEffects::default(),
             reported: RuleCounters::default(),
             scratch: Vec::new(),
-            tile_costs: Default::default(),
+            tile_costs: soulshale_game::level::TileCosts::default(),
             survival,
             mobs,
             player_scratch: Vec::new(),
             plates_ahead: Vec::new(),
             data,
+            extra_spawn: None,
             kept_tickets: Vec::new(),
             tickets_dirty: false,
             memory_released: true,
@@ -374,6 +422,9 @@ impl ServerWorld {
             pearl_tickets: FxHashMap::default(),
             portal_requests: crate::survival::PortalRequests::default(),
             plugin_tickets: crate::plugins::PluginTickets::default(),
+            pregen: None,
+            phase: Arc::default(),
+            input_time: None,
             profiling: false,
             profile: None,
         }
@@ -394,6 +445,11 @@ impl ServerWorld {
         &self.level
     }
 
+    /// Heap bytes of the world's cached chunk packets (`/soulshale memory`).
+    pub(crate) fn chunk_packet_bytes(&self) -> usize {
+        self.packets.memory_bytes()
+    }
+
     /// Sets where this world lends the other worlds' levels to its command blocks.
     pub(crate) fn set_lent_levels(&mut self, lent: Arc<crate::commands::LentLevels>) {
         self.lent = lent;
@@ -403,6 +459,12 @@ impl ServerWorld {
     /// tick (parity scenarios after their warm-up ticks, #373).
     pub fn fresh_custom_spawners(&mut self) {
         self.mobs.fresh_custom_spawners();
+    }
+
+    /// The dragon fight's player scan as after its first tick (parity scenarios after their
+    /// warm-up ticks, like `ScenarioRecorder.freshDragonFights`).
+    pub fn fresh_dragon_fight(&mut self) {
+        self.mobs.fresh_dragon_fight();
     }
 
     /// The game state of this world, mutably (block changes go through [`Level::set_block`]).
@@ -430,7 +492,7 @@ impl ServerWorld {
     fn update_player_tickets(&mut self, spectators_generate_chunks: bool) {
         let chunks = &mut self.level.chunks;
         // Full chunks reach this far around the tickets.
-        let radius = i32::from(FULL_LEVEL.saturating_sub(chunks.player_ticket_level()));
+        let radius = chunks.player_full_radius();
         for (id, player) in self.level.entities.all_players() {
             // `ChunkMap.move`: the tickets stay where the player entered the world or the
             // server took its last client move (`updatePlayerStatus`, `move`).
@@ -464,6 +526,11 @@ impl ServerWorld {
             alive
         });
         self.load_rates.retain(|id| entities.player(id).is_some());
+        if matches!(chunks.settings().player_area, PlayerArea::Circle { .. })
+            && self.leads.update(chunks, &self.player_tickets, self.ticks)
+        {
+            self.update_urgent_spawns();
+        }
     }
 
     /// `ServerChunkCache.move` outside a client move (a player the server placed itself): the
@@ -510,12 +577,13 @@ impl ServerWorld {
         );
     }
 
-    /// The players `entity` was shown to at the last tracker update (`ServerEntity.seenBy`).
+    /// The players tracking `entity` (`ServerEntity.seenBy`, see
+    /// [`crate::players::trackers_of`]).
     pub(crate) fn seen_by(
         &self,
         entity: soulshale_world::entity::EntityId,
     ) -> &[soulshale_world::entity::EntityId] {
-        self.survival.tracker.seen_by(entity)
+        crate::players::trackers_of(&*self.survival.tracker, &self.level.entities, entity)
     }
 
     /// The entities of this world.
@@ -538,8 +606,37 @@ impl ServerWorld {
     /// [`PREPARE_CHUNK_RADIUS`] of its spawn position are full (`PrepareSpawnTask`: a
     /// `player_spawn` ticket loads them and the player is placed when they are ready, so it
     /// never stands above chunks that are not there).
-    pub(crate) fn join_player(&mut self, global: &Global, arrival: crate::players::Arrival) {
-        let chunk = self.spawn_chunk(arrival.saved.as_ref().map(|saved| saved.pos));
+    pub(crate) fn join_player(
+        &mut self,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+        arrival: crate::players::Arrival,
+    ) {
+        let mut arrival = arrival;
+        // Saved in a former fork (which no longer loads): it lands at this world's spawn.
+        if let Some(saved) = arrival.saved.as_mut()
+            && frame.operator.retired.was_fork(&saved.dimension)
+        {
+            let (spawn, yaw) = effective_spawn(&self.level, self.players.level.spawn);
+            log::info!(
+                "{} was in the former fork {}: joins at the spawn of {}",
+                arrival.profile.name,
+                saved.dimension,
+                self.dimension()
+            );
+            self.dimension().clone_into(&mut saved.dimension);
+            saved.pos = [spawn.x, spawn.y, spawn.z];
+            saved.rotation = [yaw, 0.0];
+        }
+        // Where it will stand: its saved position, else where a plugin or the harness puts a
+        // new player, else the world spawn.
+        let at = arrival.saved.as_ref().map(|saved| saved.pos).or_else(|| {
+            arrival
+                .spawn_at
+                .as_ref()
+                .map(|at| [at.pos.x, at.pos.y, at.pos.z])
+        });
+        let chunk = self.spawn_chunk(at);
         let prepared = self
             .spawn_prepared
             .iter()
@@ -560,7 +657,13 @@ impl ServerWorld {
         };
         self.spawn_waiting.push((ticket, chunk, arrival));
         self.update_urgent_spawns();
-        self.place_ready_spawns(global);
+        if !global
+            .plugin
+            .plugins
+            .wants(soulshale_abi::events::event::PLAYER_JOIN)
+        {
+            self.place_ready_spawns(global, frame);
+        }
     }
 
     /// This world's id.
@@ -579,6 +682,21 @@ impl ServerWorld {
     /// to go live then go live and are sent at once instead of with the next tick, while the
     /// time before the next tick allows.
     pub(crate) fn pump_chunks(&mut self) {
+        let started =
+            (self.profiling && self.profile.is_some()).then(soulshale_platform::time::now);
+        self.pump_and_send();
+        if let Some(started) = started
+            && let Some(profile) = self.profile.as_deref_mut()
+        {
+            profile.add(
+                crate::profiler::Phase::ChunksBetweenTicks,
+                started.elapsed(),
+            );
+        }
+    }
+
+    /// [`ServerWorld::pump_chunks`] without its time measurement.
+    fn pump_and_send(&mut self) {
         self.level.chunks.pump();
         self.level.chunks.take_due(&mut self.due_between);
         if self.due_between.is_empty() {
@@ -586,7 +704,7 @@ impl ServerWorld {
         }
         if self
             .between_until
-            .is_none_or(|until| Instant::now() >= until)
+            .is_none_or(|until| soulshale_platform::time::now() >= until)
         {
             // The next tick takes them.
             self.due_between.clear();
@@ -607,6 +725,14 @@ impl ServerWorld {
             wanted
         });
         if !self.due_between.is_empty() && self.level.promote_between_ticks(&self.due_between) {
+            // Every player hears of the chunks that may have become ready, not only those
+            // sent to now: the changes are taken once.
+            self.level
+                .chunks
+                .take_ready_changes(&mut self.ready_changes);
+            for (_, player) in self.level.entities.all_players_mut() {
+                player.connection.chunks.note_ready(&self.ready_changes);
+            }
             let source = self
                 .packets
                 .source(&self.level.chunks, &self.level.block_entities);
@@ -619,6 +745,7 @@ impl ServerWorld {
                     connection.sink.flush();
                 }
             }
+            self.packets.mark_sent(&mut self.level.chunks);
         }
         self.due_between.clear();
         self.waiting_players.clear();
@@ -652,6 +779,11 @@ impl ServerWorld {
             .set_anti_xray(&rules.anti_xray, &self.dimension);
         self.packets.set_rules(&rules.chunks);
         self.load_rates.set_rules(&rules);
+        let area = tickets::player_area(&rules.chunks);
+        if self.level.chunks.settings().player_area != area {
+            self.level.chunks.set_player_area(area);
+            self.replace_load_tickets();
+        }
         self.rules = rules;
     }
 
@@ -662,255 +794,32 @@ impl ServerWorld {
     /// clients see: light and block changes, events, chunk sending, entity tracking and the
     /// connection tick.
     pub(crate) fn tick(&mut self, ctx: &mut TickContext<'_>) {
-        debug_assert_eq!(ctx.world, self.id);
-        if self.survival.compute.is_none() {
-            self.survival.compute = Some(ctx.compute.clone());
-        }
-        self.level.entities.elsewhere.set_tick(ctx.tick);
-        self.update_warm_spawn();
-        self.place_ready_spawns(ctx.global);
-        if self.memory_released && self.level.entities.all_players().next().is_some() {
-            // Players are back: the generator is built ahead, off the tick.
-            self.prepare_generator();
-        }
-        let plugins = ctx.global.plugins.clone();
-        let positions = plugins
-            .wants(soulshale_abi::events::event::PLAYERS_MOVED)
-            .then(|| self.player_positions());
-        self.profiling = ctx.global.diagnostics.profiler.is_active();
-        self.mobs.profiling = self.profiling;
-        if self.profiling || self.level.timings.is_some() {
-            self.begin_profile_tick();
-        }
-        let started = Instant::now();
-        if self.players.recording.wants_start(&self.level.entities) {
-            self.start_session_recording(ctx.global);
-        } else if let Some(players) = self.players.recording.checkpoint_due() {
-            self.checkpoint_session_recording(ctx.global, &players);
-        }
-        let protection = self.players.level_spawn_protection(ctx.global, &self.level);
-        if self.level.settings.spawn_protection != protection {
-            self.level.settings.spawn_protection = protection;
-        }
-        self.players.handle_packets(
-            &mut self.level,
-            &self.rules,
-            ctx.runs_normally,
-            ctx.global,
-            self.id,
-            &mut WorldBlocks {
-                effects: &mut self.effects,
-                tracker: &*self.survival.tracker,
-            },
+        let (started, input) = if let Some(elapsed) = self.input_time.take() {
+            if self.profiling
+                && let Some(profile) = self.profile.as_deref_mut()
+            {
+                profile.resume();
+            }
+            (soulshale_platform::time::now(), elapsed)
+        } else {
+            self.phase.start();
+            let started = self.tick_network_in(ctx);
+            self.tick_actions(ctx);
+            (started, Duration::ZERO)
+        };
+        self.tick_level_state(ctx);
+        self.tick_chunk_source(ctx);
+        // The packets of chunks that just became ready are encoded on the workers meanwhile.
+        self.packets.preencode(
+            self.level
+                .entities
+                .all_players()
+                .map(|(_, player)| &player.connection.chunks),
+            &self.level.chunks,
+            &self.level.block_entities,
             ctx.compute,
         );
-        self.effects.flush(&self.level.entities);
-        self.move_tickets_after_packets(ctx.global);
-        // `handleTestInstanceBlockAction` of the players' packets.
-        crate::commands::gametest::handle_actions(&mut crate::commands::Env {
-            level: &mut self.level,
-            global: ctx.global,
-            world: self.id,
-            others: Vec::new(),
-        });
-        if let Some(before) = positions {
-            let moves: Vec<(u128, [f64; 3], [f64; 3])> = self
-                .player_positions()
-                .into_iter()
-                .filter_map(|(uuid, to)| {
-                    let (_, from) = before.iter().find(|(u, _)| *u == uuid)?;
-                    (*from != to).then_some((uuid, *from, to))
-                })
-                .collect();
-            lap!(self, NetworkIn);
-            plugins.players_moved(&mut crate::plugins::PluginWorld(self, ctx.global), &moves);
-            lap!(self, Plugins);
-        }
-        lap!(self, NetworkIn);
-        crate::plugins::chunks::report_saved(self, ctx.global);
-        plugins.run_world_tasks(&mut crate::plugins::PluginWorld(self, ctx.global), ctx.tick);
-        lap!(self, Plugins);
-        self.survival
-            .moves(&mut self.level, ctx.global, &self.dimension);
-        self.post_player_game_events();
-        self.mobs.player_actions(
-            &mut self.level,
-            &mut self.survival,
-            ctx.global,
-            &self.dimension,
-        );
-        for id in self.players.take_respawns() {
-            self.respawn(ctx, id);
-        }
-        self.tick_travel(ctx.global);
-        lap!(self, Players);
-        if self.id.0 == 0 && ctx.runs_normally {
-            // `ServerFunctionManager.tick`: the data pack functions run as the server in the
-            // overworld before the clocks and the worlds tick.
-            crate::commands::tick_functions(
-                &mut self.level,
-                ctx.global,
-                self.id,
-                ctx.other_levels().collect(),
-            );
-            lap!(self, Functions);
-        }
-        let (level, survival, dim) = (&mut self.level, &mut self.survival, &self.dimension);
-        self.mobs
-            .flush_dragon_events(level, survival, ctx.global, dim);
-        // The rules block behaviour reads (sculk shriekers).
-        let state = &ctx.global.level;
-        self.level.settings.peaceful = state.difficulty() == Difficulty::Peaceful;
-        self.level.settings.spawn_wardens = state.rules().bool(Rule::SPAWN_WARDENS);
-        self.level.set_handling_tick(true);
-        if ctx.runs_normally {
-            // `advanceWeatherCycle`, then `tickTime`: the overworld advances the shared game
-            // time, every world runs on it. The world border moves first.
-            self.level.tick_border();
-            self.survival
-                .tick_level(&mut self.level, ctx.global, &self.dimension);
-            self.level.set_weather(self.survival.weather);
-            self.level
-                .settings
-                .apply_game_rules(&ctx.global.level.rules());
-            self.skip_night(ctx.global);
-            self.mobs.update_environment(
-                &mut self.level,
-                &self.survival,
-                ctx.global,
-                &self.dimension,
-            );
-            self.level.settings.difficulty = ctx.global.level.difficulty();
-            self.level.settings.overworld_clock_time =
-                crate::mobs::overworld_clock_time(ctx.global);
-            self.level.settings.moon_brightness =
-                crate::mobs::moon_brightness(ctx.global, &self.dimension);
-            let level = &mut self.level;
-            level.set_game_time(ctx.global.level.game_time());
-            if self.id.0 == 0 {
-                crate::commands::tick_scheduled(
-                    level,
-                    ctx.global,
-                    self.id,
-                    ctx.other_levels().collect(),
-                );
-            }
-            lap!(self, WorldState);
-            // Command blocks run here: `execute in` continues in the other world at once.
-            self.lent
-                .with(ctx.other_levels(), || self.level.run_scheduled_ticks());
-            lap!(self, BlockTicks);
-            // `raids.tick`.
-            self.mobs.tick_raids(
-                &mut self.level,
-                &mut self.survival,
-                ctx.global,
-                &self.dimension,
-            );
-            lap!(self, Raids);
-        }
-        self.update_player_tickets(tickets::spectators_generate_chunks(ctx.global));
-        let level = &mut self.level;
-        // `/save-off` (`ServerLevel.noSave`): chunks without tickets stay loaded.
-        level.chunks.set_no_save(
-            !ctx.global
-                .level
-                .auto_save
-                .load(std::sync::atomic::Ordering::Relaxed),
-        );
-        if ctx.runs_normally {
-            // `ServerChunkCache.tick`: tickets that time out go first.
-            level.chunks.purge_stale_tickets();
-        }
-        crate::plugins::tick_chunk_runtime(self, ctx.global);
-        self.level.post_process();
-        lap!(self, Chunks);
-        let level = &mut self.level;
-        if ctx.runs_normally {
-            let (spawn, _) = effective_spawn(level, self.players.level.spawn);
-            let spawn_point = (self.dimension == "minecraft:overworld")
-                .then(|| soulshale_base::BlockPos::containing(spawn.x, spawn.y, spawn.z));
-            // `performance.region-threading`: spawning and random ticks run per tile on the
-            // compute pool; off, or with one phase thread, both keep Vanilla's serial order.
-            let compute = ctx.compute;
-            let fork = move |n: usize, job: &(dyn Fn(usize) + Sync)| compute.for_each(n, job);
-            let region = &self.rules.region_threading;
-            let tiles = (region.enabled && compute.phase_threads() > 1).then(|| TileRun {
-                size: i32::from(region.tile_size),
-                min_chunks: soulshale_game::level::tiles::MIN_CHUNKS,
-                fork: &fork,
-                threads: compute.phase_threads(),
-                costs: Some(&self.tile_costs),
-            });
-            // `performance.threads.tick-phases`: the read-only parts of both in parallel.
-            let phases = Phases {
-                threads: compute.phase_threads(),
-                fork: &fork,
-            };
-            self.mobs
-                .spawn(level, ctx.global, spawn_point, tiles.as_ref(), &phases);
-            lap!(self, Spawning);
-            match &tiles {
-                Some(run) => level.tick_chunks_tiled(&mut self.scratch, run),
-                None => level.tick_chunks(&mut self.scratch, &phases),
-            }
-            lap!(self, RandomTicks);
-            self.mobs.custom_spawn(level, ctx.global, &self.dimension);
-        }
-        self.updates.chunk_source_tick(level);
-        lap!(self, Chunks);
-        // `ServerChunkCache.tick` → `ChunkMap.tick`: the tracker sends what the entities did
-        // up to the last tick, before the block events and the entities tick.
-        self.track_entities(ctx.compute, ctx.global);
-        lap!(self, Tracking);
-        if ctx.runs_normally {
-            self.level.run_block_events();
-            lap!(self, BlockEvents);
-        }
-        self.level.set_handling_tick(false);
-        if ctx.runs_normally {
-            self.ticks += 1;
-            {
-                // Command block minecarts.
-                let global = ctx.global;
-                let lent = Arc::clone(&self.lent);
-                lent.with(ctx.other_levels(), || self.tick_entities(global));
-            }
-            self.entity_travel(ctx);
-            lap!(self, Entities);
-            self.level.tick_block_entities();
-            crate::scoreboard::entities_destroyed(ctx.global, &mut self.level.entities);
-            // Removed player NPCs leave the clients' player infos.
-            if self.level.entities.has_npcs_gone() {
-                for uuid in self.level.entities.take_npcs_gone() {
-                    crate::border::broadcast_world(
-                        self.level.entities.all_players(),
-                        &soulshale_game::player::join::player_info_remove(uuid),
-                    );
-                }
-            }
-            lap!(self, BlockEntities);
-            // `GameTestTicker.tick` for this world's tests.
-            crate::commands::gametest::tick(&mut crate::commands::Env {
-                level: &mut self.level,
-                global: ctx.global,
-                world: self.id,
-                others: Vec::new(),
-            });
-            self.mobs.apply_magic_hurts(
-                &mut self.level,
-                &mut self.survival,
-                ctx.global,
-                &self.dimension,
-            );
-        }
-        self.players.tick_entities(&mut self.level.entities);
-        if ctx.runs_normally {
-            self.survival.tick_entities(&mut self.level.entities);
-        }
-        // `entityManager.tick()`: entities of chunks that became visible this tick load now.
-        self.level.tick_entity_manager();
-        lap!(self, Entities);
+        self.tick_entity_phase(ctx);
         self.level.chunks.end_tick();
         let (light, ready) = self.updates.light_and_ready();
         self.level.chunks.take_light_changes(light);
@@ -921,98 +830,67 @@ impl ServerWorld {
             self.packets.invalidate_chunk(pos.chunk());
         }
         self.packets.recompress(ctx.compute);
-        self.updates.broadcast(&mut self.level, ctx.global, self.id);
+        self.updates
+            .broadcast(&mut self.level, ctx.global, ctx.frame, self.id);
         lap!(self, Chunks);
+        self.players
+            .tick_progress(&mut self.level, ctx.global, ctx.frame, self.id, ctx.compute);
         // Entities added or removed since `ChunkMap.tick` pair at once (`addEntity`).
-        self.pair_entities(ctx.compute, ctx.global);
+        self.pair_entities(ctx.compute, ctx.global, ctx.frame);
+        // `ChunkMap.sendEntityChanges`: what the entities did this tick.
+        self.send_entity_changes(ctx.compute, ctx.global);
         lap!(self, Tracking);
         // `sendNextChunks` runs after `ChunkMap.tick`: entities in the chunks sent now are
         // still pending for this tick's tracking and become visible from the next one.
+        self.level
+            .chunks
+            .take_ready_changes(&mut self.ready_changes);
         WorldPlayers::send_chunks(
             &mut self.level.entities,
             &mut self.packets,
+            &self.ready_changes,
             (&self.level.chunks, &self.level.block_entities),
             ctx.compute,
         );
+        self.packets.mark_sent(&mut self.level.chunks);
         lap!(self, ChunkSending);
-        let mut portals = std::mem::take(&mut self.portal_requests);
-        // The omen effects see the village and raids at the players (they tick without the
-        // level); raid omens that ran out start their raids right after the players' ticks.
-        self.level.flush_poi_changes();
-        soulshale_game::raid::update_omen_views(&mut self.level.entities);
-        {
-            // `Player.tick`'s sleep part; the sleeping player list follows joins, leaves and
-            // game mode changes.
-            let hooks = crate::plugins::Hooks::of(ctx.global, &self.dimension);
-            soulshale_game::survival::sleep::update_sleeping_player_list(&mut self.level);
-            soulshale_game::survival::sleep::tick_players(&mut self.level, &hooks);
-        }
-        // `applyEffectsFromBlocks` in the players' `aiStep`: Vanilla ticks the players in the
-        // connection tick after the level tick, on the new game time.
-        self.players_inside_blocks(ctx.compute);
-        self.survival.do_tick(
-            &mut self.level,
-            self.mobs.cx_mut(),
-            ctx.global,
-            &self.dimension,
-            &mut portals,
-        );
-        // `BrushItem.onUseTick` in the players' `updateUsingItem`, after this tick's use tick.
-        soulshale_game::player::using::tick_brushes(&mut self.level);
-        self.mobs.after_player_ticks(
-            &mut self.level,
-            &mut self.survival,
-            ctx.global,
-            &self.dimension,
-        );
-        // Where the players are, for the projectiles of the other worlds' next tick.
-        soulshale_game::presence::publish(&self.level.entities, self.id.0, ctx.tick);
-        self.mobs.tick_player_items(
-            &mut self.level,
-            &mut self.survival,
-            ctx.global,
-            &self.dimension,
-        );
-        self.start_pending_raids(ctx.global);
-        for pos in portals.gateways.drain(..) {
-            let state = self.level.block(pos);
-            soulshale_game::block::portal::trigger_gateway_cooldown(&mut self.level, pos, state);
-        }
-        for (id, kind, entry) in portals.travels.drain(..) {
-            self.go_through_portal(ctx, id, kind, entry);
-        }
-        self.portal_requests = portals;
-        self.after_player_ticks(ctx.global);
-        lap!(self, PlayerTicks);
+        self.tick_player_ticks(ctx);
         self.players
             .set_waypoint_interval(self.rules.crowd.waypoint_interval);
         self.players.tick_connections(
             &mut self.level,
             ctx.tick,
             ctx.global,
+            ctx.frame,
             self.id,
             &mut WorldBlocks {
-                effects: &mut self.effects,
                 tracker: &*self.survival.tracker,
             },
             ctx.compute,
         );
-        self.effects.flush(&self.level.entities);
-        crate::scoreboard::flush(ctx.global);
-        self.pair_entities(ctx.compute, ctx.global);
+        crate::scoreboard::flush(&ctx.global.parts());
+        self.pair_entities(ctx.compute, ctx.global, ctx.frame);
+        self.check_tracked();
         // Joins whose spawn chunks became full this tick are placed now (Vanilla: between ticks).
         self.expire_prepared_spawns(ctx.tick);
-        self.place_ready_spawns(ctx.global);
-        crate::blocklog::tick_world(self, ctx.global);
+        if !ctx
+            .global
+            .plugin
+            .plugins
+            .wants(soulshale_abi::events::event::PLAYER_JOIN)
+        {
+            self.place_ready_spawns(ctx.global, ctx.frame);
+        }
         // One write per connection and tick.
         for (_, player) in self.level.entities.all_players() {
             player.connection.sink.flush();
         }
         lap!(self, NetworkOut);
+        let tick_millis = (input + started.elapsed()).as_secs_f64() * 1000.0;
         self.overload
-            .update(started.elapsed(), &self.rules.tracking, &self.dimension);
+            .update(tick_millis, &self.rules.tracking, &self.dimension);
         if let Some(change) = self.regulator.update(
-            self.overload.average_millis,
+            tick_millis,
             &self.rules.overload,
             self.rule_simulation_distance,
             overload::Limited {
@@ -1025,15 +903,16 @@ impl ServerWorld {
         self.update_memory(ctx.tick);
         self.report_rules();
         // Save rounds take only the time left in the tick (#47).
-        let left = ctx.deadline.saturating_sub(ctx.global.clock.now());
+        let left = ctx.deadline.saturating_sub(ctx.global.ticking.clock.now());
         self.level
             .chunks
             .autosave_step(std::time::Duration::from_nanos(left));
         lap!(self, Saving);
-        let left = ctx.deadline.saturating_sub(ctx.global.clock.now());
+        self.phase.end();
+        let left = ctx.deadline.saturating_sub(ctx.global.ticking.clock.now());
         self.between_until = Duration::from_nanos(left)
             .checked_sub(BETWEEN_TICKS_MARGIN)
-            .map(|rest| Instant::now() + rest);
+            .map(|rest| soulshale_platform::time::now() + rest);
     }
 
     /// `applyEffectsFromBlocks` after the players' moves: pressure plates, tripwire and other
@@ -1042,7 +921,7 @@ impl ServerWorld {
     /// first; each player takes its walk only while the blocks are unchanged and walks anew
     /// otherwise, so the outcome is the same as with one thread.
     fn players_inside_blocks(&mut self, compute: &Compute) {
-        use soulshale_game::block::plate;
+        use soulshale_game::block;
         self.player_scratch.clear();
         self.player_scratch
             .extend(self.level.entities.all_players().map(|(id, _)| id));
@@ -1056,7 +935,7 @@ impl ServerWorld {
                 crate::players::AHEAD_PART,
                 |offset, part| {
                     for (out, &id) in part.iter_mut().zip(&ids[offset..]) {
-                        plate::plates_ahead(level, id, out);
+                        block::plates_ahead(level, id, out);
                     }
                 },
             );
@@ -1065,7 +944,7 @@ impl ServerWorld {
         }
         for (i, &id) in self.player_scratch.iter().enumerate() {
             let ahead = self.plates_ahead.get(i).filter(|_| ahead);
-            plate::check_inside_blocks(&mut self.level, id, ahead);
+            block::check_inside_blocks(&mut self.level, id, ahead);
         }
     }
 
@@ -1113,7 +992,10 @@ impl ServerWorld {
         };
         let loads = now.sync_loads.count - self.reported.sync_loads.count;
         if loads > 0 {
-            let waited = now.sync_loads.waited - self.reported.sync_loads.waited;
+            let waited = now
+                .sync_loads
+                .waited
+                .saturating_sub(self.reported.sync_loads.waited);
             log::info!(
                 "{}: {loads} synchronous chunk loads blocked the tick for {} ms in the last minute",
                 self.dimension,
@@ -1148,10 +1030,7 @@ impl ServerWorld {
             self.memory_limit,
             self.rule_view_distance,
             occupied,
-            || {
-                let process = crate::diagnostics::process();
-                process.owned.or(process.rss)
-            },
+            crate::budget::held_memory,
         ) {
             if starting {
                 log::info!(
@@ -1174,7 +1053,8 @@ impl ServerWorld {
         plan: &crate::budget::MemoryPlan,
     ) {
         self.memory_limit = limit;
-        self.memory_relief.start_low(plan.relief_starts_low);
+        self.memory_relief
+            .configure(plan.relief_starts_low, plan.relief_calm_margin);
         self.empty_ticks = plan.release_empty_worlds.then_some(0);
     }
 
@@ -1200,19 +1080,28 @@ impl ServerWorld {
             return;
         }
         chunks.set_view_distance(i32::from(distance));
-        let level = chunks.player_ticket_level();
-        for (center, entry) in &mut self.center_tickets {
-            // The new ticket first: chunks in both distances stay loaded.
-            let ticket = chunks.add_ticket(*center, level);
-            chunks.remove_ticket(entry.1);
-            entry.1 = ticket;
-        }
+        self.replace_load_tickets();
         self.players.set_view_distance(i32::from(distance));
         let packet = soulshale_protocol::packets::play::clientbound::SetChunkCacheRadius {
             radius: i32::from(distance),
         };
         for (_, player) in self.level.entities.all_players() {
             player.connection.sink.send(&packet);
+        }
+    }
+
+    /// Gives every player centre a new load ticket after its level or shape changed.
+    fn replace_load_tickets(&mut self) {
+        let chunks = &mut self.level.chunks;
+        let arrivals = self.leads.clear(chunks);
+        for (center, entry) in &mut self.center_tickets {
+            // The new ticket first: chunks in both areas stay loaded.
+            let ticket = chunks.add_player_ticket(*center);
+            chunks.remove_ticket(entry.1);
+            entry.1 = ticket;
+        }
+        if arrivals {
+            self.update_urgent_spawns();
         }
     }
 
@@ -1257,7 +1146,7 @@ impl ServerWorld {
         self.memory_released = !keep_generator;
     }
 
-    /// Runs `then` once the running save round of this world is committed.
+    /// Runs `then` with the result of this world's save round.
     pub(crate) fn when_saved(&mut self, then: soulshale_world::chunks::SavedCallback) {
         self.level.chunks.when_saved(then);
     }
@@ -1270,8 +1159,14 @@ impl ServerWorld {
     /// One step of `prepareLevels` for the saved tickets: runs the chunk system without a game
     /// tick and returns how many ticketed chunks are not full yet.
     pub(crate) fn prepare_step(&mut self) -> usize {
-        self.level.chunks.prepare_tick();
+        self.level.prepare_chunk_runtime();
         self.level.chunks.pending_full()
+    }
+
+    /// Takes the running save round's chunks for at most `budget` in a tick that runs no
+    /// world (paused, plugin reload), as the world tick does after its work.
+    pub(crate) fn step_save_round(&mut self, budget: Duration) {
+        self.level.chunks.autosave_step(budget);
     }
 
     /// Saves the world like Vanilla (`saveEverything`): the players always, the chunks and the
@@ -1282,32 +1177,58 @@ impl ServerWorld {
         log::debug!("Saving {} (flush: {flush})", self.dimension);
         self.players.save_all(&self.level);
         if !skip_chunks {
-            if let Some(hooks) = self
-                .level
-                .hooks_for(soulshale_abi::events::event::WORLD_SAVE)
-            {
-                hooks.event(
-                    soulshale_game::hooks::HookWorld::NONE,
-                    &mut soulshale_game::hooks::Event::new(
-                        soulshale_abi::events::event::WORLD_SAVE,
-                    ),
-                );
-            }
-            if let Some(border) = self.level.border.take_dirty() {
-                self.data.write(crate::border::SAVED_DATA, border.to_nbt());
-            }
-            if self.level.structure_refs().take_dirty() {
-                self.data.write(
-                    soulshale_game::level::structure_refs::SAVED_DATA,
-                    self.level.structure_refs().to_nbt(),
-                );
-            }
-            if self.level.forced.take_dirty() | std::mem::take(&mut self.tickets_dirty) {
-                crate::chunk_tickets::save(&self.data, &self.level, &self.saved_tickets());
-            }
-            self.data.save();
-            self.level.save(flush);
+            self.fire_save();
+            self.save_world(flush);
         }
+    }
+
+    pub(crate) fn fire_save(&self) {
+        if let Some(hooks) = self
+            .level
+            .hooks_for(soulshale_game::hooks::EventKind::WorldSave)
+        {
+            hooks.event(
+                soulshale_game::hooks::HookWorld::NONE,
+                &mut soulshale_game::hooks::Event::new(soulshale_game::hooks::EventKind::WorldSave),
+            );
+        }
+    }
+
+    pub(crate) fn save_world(&mut self, flush: bool) {
+        if let Some(border) = self.level.border.take_dirty() {
+            self.data.write(crate::border::SAVED_DATA, border.to_nbt());
+        }
+        if self.level.structure_refs().take_dirty() {
+            self.data.write(
+                soulshale_game::level::STRUCTURE_REFS_SAVED_DATA,
+                self.level.structure_refs().to_nbt(),
+            );
+        }
+        if self.level.forced.take_dirty() | std::mem::take(&mut self.tickets_dirty) {
+            crate::chunk_tickets::save(&self.data, &self.level, &self.saved_tickets());
+        }
+        if let (Some(extra), Some(spawn)) = (&mut self.extra_spawn, self.level.own_spawn)
+            && extra.submitted != spawn
+        {
+            extra.save(
+                spawn,
+                &self.dimension,
+                &self.data,
+                &self.frame.global.world.level,
+            );
+        }
+        self.data.save();
+        self.level.save(flush);
+    }
+
+    pub(crate) fn occupied(&self) -> bool {
+        self.level.entities.all_players().next().is_some()
+            || !self.plugin_tickets.requests.is_empty()
+            || !self.spawn_waiting.is_empty()
+            || !self.spawn_prepared.is_empty()
+            || !self.arrivals.is_empty()
+            || !self.entity_arrivals.is_empty()
+            || !self.gateway_waits.is_empty()
     }
 }
 
@@ -1317,6 +1238,10 @@ pub struct TickContext<'a> {
     pub world: WorldId,
     /// The server tick count.
     pub tick: u64,
+    /// The game time when the server tick began, before the overworld advances it: the
+    /// players' packets of every world run on it, as Vanilla handles them between ticks. The
+    /// other worlds' levels already run on the advanced time while the overworld ticks.
+    pub packet_time: i64,
     /// Whether game elements run this tick (`false` while frozen).
     pub runs_normally: bool,
     /// When the tick should end (clock nanoseconds); autosave uses the time left.
@@ -1325,6 +1250,8 @@ pub struct TickContext<'a> {
     pub compute: &'a Compute,
     /// Server-wide state.
     pub global: &'a Global,
+    /// The server's handle and operator tools.
+    pub frame: &'a std::sync::Arc<crate::frame::Frame>,
     /// The other worlds, when they are accessible right now (sequential mode).
     others: Option<OtherWorlds<'a>>,
     /// Cross-world work that runs after the world phase.
@@ -1347,25 +1274,39 @@ impl fmt::Debug for TickContext<'_> {
 }
 
 impl<'a> TickContext<'a> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the tick's parameters as the server sends them"
+    )]
     pub(crate) fn new(
         world: WorldId,
         tick: u64,
+        packet_time: i64,
         runs_normally: bool,
         deadline: u64,
         compute: &'a Compute,
         global: &'a Global,
+        frame: &'a std::sync::Arc<crate::frame::Frame>,
         outbox: &'a mut Vec<(WorldId, WorldTask)>,
     ) -> Self {
         TickContext {
             world,
             tick,
+            packet_time,
             runs_normally,
             deadline,
             compute,
             global,
+            frame,
             others: None,
             outbox,
         }
+    }
+
+    /// The game time the worlds run on once the overworld advanced it this tick (`tickTime`
+    /// while the game runs normally), whether or not it got there yet.
+    pub(crate) fn level_time(&self) -> i64 {
+        self.packet_time + i64::from(self.runs_normally)
     }
 
     /// Gives the context direct access to the other worlds (sequential mode). `before` holds
@@ -1380,17 +1321,13 @@ impl<'a> TickContext<'a> {
     }
 
     /// The levels of the other worlds by world index, with `None` at this world's index, when
-    /// they are at hand (sequential mode); nothing otherwise.
+    /// they are at hand (sequential mode); nothing otherwise. They run on the overworld's
+    /// time (`DerivedLevelData`), also those that tick after this one.
     pub(crate) fn other_levels(&mut self) -> impl Iterator<Item = Option<&mut Level>> {
-        self.others.iter_mut().flat_map(|others| {
-            let before = others
-                .before
-                .iter_mut()
-                .map(|w| w.as_mut().map(|w| &mut w.level));
-            let after = others
-                .after
-                .iter_mut()
-                .map(|w| w.as_mut().map(|w| &mut w.level));
+        let time = self.global.world.level.game_time();
+        self.others.iter_mut().flat_map(move |others| {
+            let before = others.before.iter_mut().map(move |w| level_at(w, time));
+            let after = others.after.iter_mut().map(move |w| level_at(w, time));
             before.chain(std::iter::once(None)).chain(after)
         })
     }
@@ -1427,10 +1364,25 @@ impl<'a> TickContext<'a> {
             .and_then(Option::as_mut)
         });
         match world {
-            Some(world) => op(world),
+            Some(world) => {
+                // All worlds read the overworld's time (`DerivedLevelData`): a world that
+                // ticks after this one this tick already runs on it.
+                world
+                    .level
+                    .set_game_time(self.global.world.level.game_time());
+                op(world);
+            }
             None => self.outbox.push((target, Box::new(op))),
         }
     }
+}
+
+/// The level of another world on the overworld's time (`DerivedLevelData`).
+fn level_at(world: &mut Option<ServerWorld>, time: i64) -> Option<&mut Level> {
+    world.as_mut().map(|w| {
+        w.level.set_game_time(time);
+        &mut w.level
+    })
 }
 
 /// The counters of the world access rules (`docs/architecture/world-access.md`).

@@ -9,18 +9,21 @@
 use std::sync::Arc;
 
 use soulshale_base::{BlockPos, ChunkPos};
+use soulshale_block::StateExt;
+use soulshale_data::block::property::STRUCTURE_MODE;
+use soulshale_data::block::values::StructureMode;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::packets::play::serverbound::SetStructureBlock;
 use soulshale_protocol::text::Component;
-use soulshale_worldgen::behaviour::StateExt;
 use soulshale_worldgen::template::structure::StructureTemplate;
 use soulshale_worldgen::template::transform::{Mirror, Rotation};
 
 use super::Editor;
 use super::templates::PlaceSettings;
 use crate::block::BlockBehaviour;
-use crate::level::{BlockEntity, Level};
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
 /// `MAX_OFFSET_PER_AXIS`.
 const MAX_OFFSET: i32 = 48;
@@ -29,15 +32,7 @@ const MAX_SIZE: i32 = 48;
 /// `SCAN_CORNER_BLOCKS_RANGE`.
 const SCAN_RANGE: i32 = 80;
 
-/// `StructureMode`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Mode {
-    Save,
-    #[default]
-    Load,
-    Corner,
-    Data,
-}
+pub use crate::state::block::technical::structure_block::{Mode, StructureBlock};
 
 impl Mode {
     const ALL: [Mode; 4] = [Mode::Save, Mode::Load, Mode::Corner, Mode::Data];
@@ -69,11 +64,15 @@ impl Mode {
 
     /// The mode of a structure block state.
     pub fn of(state: BlockState) -> Mode {
-        let value = state.value("mode");
-        Mode::ALL
-            .into_iter()
-            .find(|m| Some(m.name()) == value)
-            .unwrap_or_default()
+        // Both enums list the modes in the same (Vanilla) order.
+        state
+            .get(STRUCTURE_MODE)
+            .map_or_else(Mode::default, |m| Mode::ALL[m as usize])
+    }
+
+    /// The value of the `mode` block state property.
+    pub fn value(self) -> StructureMode {
+        StructureMode::ALL[self as usize]
     }
 }
 
@@ -136,56 +135,11 @@ fn float_or(nbt: &Compound, key: &str, default: f32) -> f32 {
     }
 }
 
-/// `ValueInput.getBooleanOr`.
-fn bool_or(nbt: &Compound, key: &str, default: bool) -> bool {
-    match nbt.get(key) {
-        Some(Tag::Float(v)) => *v as i8 != 0,
-        Some(Tag::Double(v)) => *v as i8 != 0,
-        Some(tag) => tag.as_i64().map_or(default, |v| v as i8 != 0),
-        None => default,
-    }
-}
-
 /// `Identifier.tryParse`: `minecraft` for a missing namespace, `None` for invalid text.
 pub(super) fn try_parse_identifier(text: &str) -> Option<String> {
     soulshale_protocol::types::Identifier::new(text)
         .ok()
         .map(|id| id.as_str().to_owned())
-}
-
-/// `StructureBlockEntity`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StructureBlock {
-    /// `structureName`.
-    pub name: Option<String>,
-    /// `author`.
-    pub author: String,
-    /// `metaData`.
-    pub metadata: String,
-    /// `structurePos`: the offset of the area from the block.
-    pub offset: BlockPos,
-    /// `structureSize`.
-    pub size: BlockPos,
-    /// `mirror`.
-    pub mirror: Mirror,
-    /// `rotation`.
-    pub rotation: Rotation,
-    /// `mode`.
-    pub mode: Mode,
-    /// `ignoreEntities`.
-    pub ignore_entities: bool,
-    /// `strict`.
-    pub strict: bool,
-    /// `powered`.
-    pub powered: bool,
-    /// `showAir`.
-    pub show_air: bool,
-    /// `showBoundingBox`.
-    pub show_bounding_box: bool,
-    /// `integrity`.
-    pub integrity: f32,
-    /// `seed`.
-    pub seed: i64,
 }
 
 impl Default for StructureBlock {
@@ -236,8 +190,8 @@ impl StructureBlock {
     /// `loadAdditional` (the mode of the block follows in [`loaded`]).
     pub fn load(&mut self, nbt: &Compound) {
         self.set_name(string_or(nbt, "name", ""));
-        self.author = string_or(nbt, "author", "").to_owned();
-        self.metadata = string_or(nbt, "metadata", "").to_owned();
+        string_or(nbt, "author", "").clone_into(&mut self.author);
+        string_or(nbt, "metadata", "").clone_into(&mut self.metadata);
         let offset = |key, default| int_or(nbt, key, default).clamp(-MAX_OFFSET, MAX_OFFSET);
         self.offset = BlockPos::new(offset("posX", 0), offset("posY", 1), offset("posZ", 0));
         let size = |key| int_or(nbt, key, 0).clamp(0, MAX_SIZE);
@@ -255,11 +209,11 @@ impl StructureBlock {
             .into_iter()
             .find(|m| Some(m.legacy_name()) == legacy("mode"))
             .unwrap_or(Mode::Data);
-        self.ignore_entities = bool_or(nbt, "ignoreEntities", true);
-        self.strict = bool_or(nbt, "strict", false);
-        self.powered = bool_or(nbt, "powered", false);
-        self.show_air = bool_or(nbt, "showair", false);
-        self.show_bounding_box = bool_or(nbt, "showboundingbox", true);
+        self.ignore_entities = nbt.get_bool_or("ignoreEntities", true);
+        self.strict = nbt.get_bool_or("strict", false);
+        self.powered = nbt.get_bool_or("powered", false);
+        self.show_air = nbt.get_bool_or("showair", false);
+        self.show_bounding_box = nbt.get_bool_or("showboundingbox", true);
         self.integrity = float_or(nbt, "integrity", 1.0);
         self.seed = long_or(nbt, "seed", 0);
     }
@@ -308,7 +262,7 @@ impl StructureBlock {
 
     /// `loadStructureInfo(template)`: the template's author and size.
     fn load_info(&mut self, template: &StructureTemplate) {
-        self.author = template.author().to_owned();
+        template.author().clone_into(&mut self.author);
         self.size = template.size();
     }
 
@@ -321,6 +275,7 @@ impl StructureBlock {
             integrity: self.integrity,
             seed: self.seed,
             strict: self.strict,
+            palette: None,
         }
     }
 }
@@ -351,7 +306,7 @@ pub(crate) fn loaded(level: &mut Level, pos: BlockPos) {
 fn set_block_mode(level: &mut Level, pos: BlockPos, mode: Mode) {
     let state = level.block(pos);
     if state.is(ids::STRUCTURE_BLOCK)
-        && let Some(new) = state.with("mode", mode.name())
+        && let Some(new) = state.with(STRUCTURE_MODE, mode.value())
         && new != state
     {
         level.set_block(pos, new, 2);
@@ -532,7 +487,7 @@ pub fn handle(level: &mut Level, p: SetStructureBlock, editor: &Editor<'_>) {
     if !editor.allowed {
         return;
     }
-    let pos = BlockPos::new(p.pos.x, p.pos.y, p.pos.z);
+    let pos = p.pos;
     let mode = Mode::by_id(p.mode);
     let Some(block) = get_mut(level, pos) else {
         return;

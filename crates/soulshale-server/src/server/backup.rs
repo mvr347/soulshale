@@ -2,17 +2,20 @@
 //! background thread, which uploads it to `backup.remote` afterwards. A restore scheduled with
 //! `/soulshale backup restore` is applied at the next start, before the worlds load.
 
+use soulshale_platform::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
 
 use soulshale_config::{BackupFormat, Config};
 use soulshale_storage::backup::remote::Remote;
 use soulshale_storage::backup::{BackupSettings, Format};
 
 use super::{Server, StartError};
+
+/// Gets the archive of a backup or why it failed.
+pub(crate) type BackupDone = Box<dyn FnOnce(Result<PathBuf, String>) + Send>;
 
 /// The backup settings of `config` for the server folder `dir`.
 pub(crate) fn settings(config: &Config, dir: &Path) -> BackupSettings {
@@ -37,7 +40,7 @@ pub(crate) fn remote(config: &Config) -> Option<Remote> {
     }
     let key = |value: &str, env: &str| {
         if value.is_empty() {
-            std::env::var(env).unwrap_or_default()
+            soulshale_platform::env::var(env).unwrap_or_default()
         } else {
             value.to_owned()
         }
@@ -58,7 +61,7 @@ pub(super) fn lock_and_restore(
     dir: &Path,
     level_dir: &Path,
     config: &Config,
-) -> Result<std::fs::File, StartError> {
+) -> Result<soulshale_platform::fs::File, StartError> {
     let lock = super::lock_world(level_dir)?;
     apply_pending_restore(dir, config)?;
     Ok(lock)
@@ -94,10 +97,15 @@ pub(crate) fn apply_pending_restore(dir: &Path, config: &Config) -> Result<(), S
 }
 
 /// Uploads the backup folder `dir` to `remote` and records the result.
-fn upload(global: &crate::global::Global, dir: &Path, remote: &Remote, stop: &AtomicBool) {
-    let backups = &global.operator.backups;
+fn upload(
+    frame: &std::sync::Arc<crate::frame::Frame>,
+    dir: &Path,
+    remote: &Remote,
+    stop: &AtomicBool,
+) {
+    let backups = &frame.operator.backups;
     backups.upload(None);
-    let started = Instant::now();
+    let started = soulshale_platform::time::now();
     let result = soulshale_storage::backup::remote::sync(dir, remote, stop)
         .map(|stats| {
             let text = format!(
@@ -142,15 +150,15 @@ impl Server {
             })
             .and_then(|b| b.modified)
             .and_then(|t| t.elapsed().ok());
-        self.next_backup =
-            Instant::now() + since_newest.map_or(interval, |age| interval.saturating_sub(age));
-        self.global.operator.backups.set_location(backups, level);
+        self.next_backup = soulshale_platform::time::now()
+            + since_newest.map_or(interval, |age| interval.saturating_sub(age));
+        self.frame.operator.backups.set_location(backups, level);
     }
 
     /// When the backup after one starting now is due.
     pub(super) fn backup_due_after(&self) -> Instant {
         let minutes = self.config.server.backup.interval.get().unwrap_or(0);
-        Instant::now() + Duration::from_secs(u64::from(minutes) * 60)
+        soulshale_platform::time::now() + Duration::from_secs(u64::from(minutes) * 60)
     }
 
     /// Ticks until the next autosave round.
@@ -160,12 +168,10 @@ impl Server {
 
     /// When the next automatic backup is due (`backup.interval`); `None` without.
     pub(crate) fn next_backup_in(&self) -> Option<Duration> {
-        self.config
-            .server
-            .backup
-            .interval
-            .get()
-            .map(|_| self.next_backup.saturating_duration_since(Instant::now()))
+        self.config.server.backup.interval.get().map(|_| {
+            self.next_backup
+                .saturating_duration_since(soulshale_platform::time::now())
+        })
     }
 
     /// Whether a backup or its upload runs.
@@ -177,90 +183,113 @@ impl Server {
     /// written (`backup.*`), after `SERVER_BACKUP_START`; whether it started. A `label` names the
     /// archive and keeps it out of the `backup.keep` rotation.
     pub(crate) fn start_backup(&mut self, label: Option<String>) -> bool {
+        self.start_backup_then(label, None)
+    }
+
+    /// [`Self::start_backup`]; `then` gets the archive once it is written, or why the backup
+    /// failed or did not start.
+    pub(crate) fn start_backup_then(
+        &mut self,
+        label: Option<String>,
+        then: Option<BackupDone>,
+    ) -> bool {
+        let refuse = |then: Option<BackupDone>, why: &str| {
+            if let Some(then) = then {
+                then(Err(why.to_owned()));
+            }
+            false
+        };
         if self.backup_running() {
             log::warn!("Skipping a backup: the previous one is still running");
-            return false;
+            return refuse(then, "the previous backup is still running");
         }
         if !crate::operator::events::backup_start(&self.global) {
             log::info!("A plugin cancelled the backup");
-            return false;
+            return refuse(then, "a plugin cancelled the backup");
         }
-        self.global.operator.backups.started();
+        self.frame.operator.backups.started();
         let settings = settings(&self.config, &self.dir);
         let remote = remote(&self.config);
         let base = self.dir.clone();
         let level_name = self.config.properties.level_name.clone();
-        self.global
+        self.frame
             .operator
             .backups
             .set_location(settings.directory.clone(), level_name.clone());
         let mut sources: Vec<PathBuf> = Vec::new();
-        let skip_forks = self.config.server.backup.skip_forks;
-        for world in self.global.dimensions.worlds() {
-            if skip_forks && self.is_fork(world) {
-                continue;
-            }
-            let key = self.global.dimensions.name_or_overworld(world);
-            let dir = match self.global.dimensions.folder(world) {
-                Some(folder) => crate::worlds::plugin_key_dir(&self.dir.join(&level_name), key)
-                    .unwrap_or_else(|| self.dir.join(folder)),
+        for world in self.global.world.dimensions.worlds() {
+            let key = self.global.world.dimensions.name_or_overworld(world);
+            let level_dir = self.dir.join(&level_name);
+            let dims = &self.global.world.dimensions;
+            let dir = match dims.folder(world) {
+                Some(folder) => match dims.dir(world) {
+                    Some(dir) if dir.starts_with(&level_dir) => dir.to_owned(),
+                    _ => crate::worlds::plugin_key_dir(&level_dir, key)
+                        .unwrap_or_else(|| self.dir.join(folder)),
+                },
                 None => self.layout.world_dir(&self.dir, &level_name, key),
             };
-            // A world Paper created lies inside the default world's folder.
+            // A world in a dimension folder lies inside the default world's folder.
             if !sources.iter().any(|s| dir.starts_with(s)) {
                 sources.push(dir);
             }
         }
-        let (saved, wait) = mpsc::channel::<()>();
+        let (saved, wait) = mpsc::channel();
         self.save_everything(
             false,
             false,
-            Some(Box::new(move || {
-                let _ = saved.send(());
+            Some(Box::new(move |ok| {
+                let _ = saved.send(ok);
             })),
         );
-        let writer = self.global.level.writer().clone();
-        let global = Arc::clone(&self.global);
-        let thread = std::thread::Builder::new()
-            .name("Backup".to_owned())
-            .spawn(move || {
-                // A crashed world drops the sender; the backup is made anyway.
-                let _ = wait.recv();
-                writer.flush();
+        let writer = self.global.world.level.writer().clone();
+        let frame = Arc::clone(&self.frame);
+        let thread = soulshale_platform::thread::named("Backup".to_owned()).spawn(move || {
+            // A crashed world drops the sender; still try to back up the remaining files.
+            let saved = wait
+                .recv()
+                .unwrap_or_else(|_| writer.barrier() && writer.health().unwritten() == 0);
+            let started = soulshale_platform::time::now();
+            let archive = if saved {
                 log::info!("Backing up level '{level_name}'");
-                let started = Instant::now();
-                let archive = soulshale_storage::backup::create_backup(
+                soulshale_storage::backup::create_backup(
                     &level_name,
                     label.as_deref(),
                     &base,
                     &sources,
                     &settings,
                 )
-                .map_err(|e| e.to_string());
-                match &archive {
-                    Ok(path) => log::info!(
-                        "Backup saved to {} ({:.1}s)",
-                        path.display(),
-                        started.elapsed().as_secs_f64()
-                    ),
-                    Err(e) => log::error!("Backup of level '{level_name}' failed: {e}"),
-                }
-                let written = archive.is_ok();
-                crate::operator::backup_finished(&global, archive, started.elapsed());
-                if let Some(remote) = remote.filter(|_| written) {
-                    upload(
-                        &global,
-                        &settings.directory,
-                        &remote,
-                        &global.operator.backups.stop,
-                    );
-                }
-            });
+                .map_err(|e| e.to_string())
+            } else {
+                Err("World save failed".to_owned())
+            };
+            match &archive {
+                Ok(path) => log::info!(
+                    "Backup saved to {} ({:.1}s)",
+                    path.display(),
+                    started.elapsed().as_secs_f64()
+                ),
+                Err(e) => log::error!("Backup of level '{level_name}' failed: {e}"),
+            }
+            let written = archive.is_ok();
+            if let Some(then) = then {
+                then(archive.clone());
+            }
+            crate::operator::backup_finished(&frame, archive, started.elapsed());
+            if let Some(remote) = remote.filter(|_| written) {
+                upload(
+                    &frame,
+                    &settings.directory,
+                    &remote,
+                    &frame.operator.backups.stop,
+                );
+            }
+        });
         match thread {
             Ok(thread) => self.backup = Some(thread),
             Err(e) => {
                 log::error!("Cannot start the backup thread: {e}");
-                crate::operator::backup_finished(&self.global, Err(e.to_string()), Duration::ZERO);
+                crate::operator::backup_finished(&self.frame, Err(e.to_string()), Duration::ZERO);
                 return false;
             }
         }

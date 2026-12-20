@@ -5,6 +5,9 @@ mod patch;
 mod simple_block;
 pub(crate) mod util;
 
+use soulshale_base::jcast;
+use soulshale_data::block::property::{AGE, EAST, LEAVES, NORTH, SOUTH, STAGE, UP, WEST};
+use soulshale_data::block::values::BambooLeaves;
 use std::sync::LazyLock;
 
 use serde_json::Value;
@@ -18,15 +21,15 @@ pub use patch::{VegetationPatchFeature, WaterloggedVegetationPatchFeature};
 pub use simple_block::SimpleBlockFeature;
 
 use self::multiface::can_attach_at;
-use self::util::{parse_direction, with, with_bool};
+use self::util::parse_direction;
 use crate::Error;
-use crate::behaviour::{SupportType, can_survive, is_face_sturdy};
 use crate::blocks::BlockSet;
 use crate::carver::providers::IntProvider;
 use crate::feature::{
     BlockPredicate, BlockStateProvider, FeatureContext, FeatureParser, FeatureType,
     PlacedFeatureId, field, float_field, float_or, int_field,
 };
+use soulshale_block::{SupportType, can_survive, is_face_sturdy};
 
 /// A float within `0..=1` (`Codec.floatRange(0, 1)`).
 fn unit_float(value: f32, name: &str) -> Result<f32, Error> {
@@ -46,20 +49,16 @@ struct BambooStates {
 }
 
 static BAMBOO: LazyLock<BambooStates> = LazyLock::new(|| {
-    let trunk = with(
-        with(
-            with(ids::BAMBOO.default_state(), "age", "1"),
-            "leaves",
-            "none",
-        ),
-        "stage",
-        "0",
-    );
+    let trunk = ids::BAMBOO
+        .default_state()
+        .set(AGE, 1)
+        .set(LEAVES, BambooLeaves::None)
+        .set(STAGE, 0);
     BambooStates {
         trunk,
-        final_large: with(with(trunk, "leaves", "large"), "stage", "1"),
-        top_large: with(trunk, "leaves", "large"),
-        top_small: with(trunk, "leaves", "small"),
+        final_large: trunk.set(LEAVES, BambooLeaves::Large).set(STAGE, 1),
+        top_large: trunk.set(LEAVES, BambooLeaves::Large),
+        top_small: trunk.set(LEAVES, BambooLeaves::Small),
     }
 });
 
@@ -247,7 +246,7 @@ impl FeatureType for BlockPileFeature {
                     let zd = origin.z - z;
                     let a = ctx.random.next_float() * 10.0;
                     let b = ctx.random.next_float() * 6.0;
-                    if ((xd * xd + zd * zd) as f32) <= a - b
+                    if jcast::i2f(xd * xd + zd * zd) <= a - b
                         || f64::from(ctx.random.next_float()) < 0.031
                     {
                         self.try_place_block(ctx, pos);
@@ -447,11 +446,11 @@ static VINE_FACES: LazyLock<[BlockState; 6]> = LazyLock::new(|| {
     let vine = ids::VINE.default_state();
     [
         vine,
-        with_bool(vine, "up", true),
-        with_bool(vine, "north", true),
-        with_bool(vine, "south", true),
-        with_bool(vine, "west", true),
-        with_bool(vine, "east", true),
+        vine.set(UP, true),
+        vine.set(NORTH, true),
+        vine.set(SOUTH, true),
+        vine.set(WEST, true),
+        vine.set(EAST, true),
     ]
 });
 

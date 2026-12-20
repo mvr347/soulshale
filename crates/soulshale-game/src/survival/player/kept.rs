@@ -19,7 +19,7 @@ pub(super) fn drops_event(
     if !keep
         || env.rules.bool(Rule::KEEP_INVENTORY)
         || player.game_mode == GameMode::Spectator
-        || !env.hooks.wants(soulshale_abi::events::event::ENTITY_DROPS)
+        || !env.hooks.wants(crate::hooks::EventKind::EntityDrops)
     {
         return None;
     }
@@ -30,9 +30,9 @@ pub(super) fn drops_event(
         entity: entity.as_ref().uuid(),
         entity_type: soulshale_data::entity::ids::PLAYER.name().to_owned(),
         key: env.types.get(source.kind).id.clone(),
-        item: crate::hooks::items_snbt(&take_drops(&mut copy)),
+        item: crate::hooks::items_snbt(&take_drops(env.data, &mut copy)),
         to: crate::hooks::Place::at(pos),
-        ..crate::hooks::Event::new(soulshale_abi::events::event::ENTITY_DROPS)
+        ..crate::hooks::Event::new(crate::hooks::EventKind::EntityDrops)
     };
     Some((event, from))
 }
@@ -40,11 +40,11 @@ pub(super) fn drops_event(
 /// `destroyVanishingCursedItems` + `Inventory.dropAll`: the stacks that drop, taken out of the
 /// inventory, in drop order.
 pub(super) fn take_drops(
+    data: Option<&soulshale_gamedata::GameData>,
     inventory: &mut crate::inventory::PlayerInventory,
 ) -> Vec<crate::item::ItemStack> {
-    let vanishing = |stack: &crate::item::ItemStack| {
-        crate::player::play::game_data().is_some_and(|d| d.prevents_equipment_drop(stack))
-    };
+    let vanishing =
+        |stack: &crate::item::ItemStack| data.is_some_and(|d| d.prevents_equipment_drop(stack));
     let inv = inventory;
     // The main inventory, then the equipment in `EquipmentSlot` order.
     let slots = inv

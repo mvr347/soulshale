@@ -1,6 +1,13 @@
 //! Composite wire types shared by many packets.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "wire packing: Vanilla's casts of the packed velocity and LpVec3 encoding, bit for bit"
+)]
 
 use crate::codec::{Decode, DecodeLimited, Encode, Error, Reader, Result, write_len, write_varint};
+use soulshale_base::jcast;
 use soulshale_nbt::{Budget, Tag};
 use std::fmt;
 
@@ -14,7 +21,7 @@ pub struct Identifier(String);
 impl Identifier {
     /// Parses and validates `namespace:path` (namespace defaults to `minecraft`).
     pub fn new(s: &str) -> Result<Self> {
-        let (ns, path) = s.split_once(':').unwrap_or(("minecraft", s));
+        let (ns, path) = soulshale_data::registry::split_identifier(s);
         let ns_ok = ns
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'));
@@ -29,7 +36,7 @@ impl Identifier {
 
     /// An identifier from trusted static text in `namespace:path` form.
     pub fn vanilla(path: &str) -> Self {
-        Self(format!("minecraft:{path}"))
+        Self(soulshale_data::registry::qualify(path).into_owned())
     }
 
     /// The full `namespace:path` text.
@@ -262,45 +269,20 @@ impl DecodeLimited for BitSet {
     }
 }
 
-/// A block position packed into a long: x 26 bits, z 26 bits, y 12 bits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct BlockPos {
-    pub x: i32,
-    pub y: i32,
-    pub z: i32,
-}
-
-impl BlockPos {
-    /// Packs into Vanilla's long layout.
-    pub fn pack(self) -> i64 {
-        let x = i64::from(self.x) & 0x3FF_FFFF;
-        let y = i64::from(self.y) & 0xFFF;
-        let z = i64::from(self.z) & 0x3FF_FFFF;
-        x.wrapping_shl(38) | z.wrapping_shl(12) | y
-    }
-
-    /// Unpacks Vanilla's long layout.
-    pub fn unpack(v: i64) -> Self {
-        let x = v.wrapping_shr(38);
-        let y = v.wrapping_shl(52).wrapping_shr(52);
-        let z = v.wrapping_shl(26).wrapping_shr(38);
-        Self {
-            x: i32::try_from(x).unwrap_or(0),
-            y: i32::try_from(y).unwrap_or(0),
-            z: i32::try_from(z).unwrap_or(0),
-        }
-    }
-}
+/// A block position, on the wire as `BlockPos.asLong` (protocol `Position`).
+pub use soulshale_base::BlockPos;
 
 impl Encode for BlockPos {
+    #[inline]
     fn encode(&self, out: &mut Vec<u8>) {
-        self.pack().encode(out);
+        self.as_long().encode(out);
     }
 }
 
 impl Decode for BlockPos {
+    #[inline]
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
-        r.i64().map(Self::unpack)
+        r.i64().map(Self::from_long)
     }
 }
 
@@ -326,6 +308,29 @@ impl Decode for Property {
             name: String::decode_limited(r, 64)?,
             value: String::decode_limited(r, MAX_STRING)?,
             signature: Option::<String>::decode_limited(r, 1024)?,
+        })
+    }
+}
+
+/// A key and a value of a `Map<String, String>` (e.g. `transfer` properties).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StringPair {
+    pub key: String,
+    pub value: String,
+}
+
+impl Encode for StringPair {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.key.encode(out);
+        self.value.encode(out);
+    }
+}
+
+impl Decode for StringPair {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            key: String::decode_limited(r, MAX_STRING)?,
+            value: String::decode_limited(r, MAX_STRING)?,
         })
     }
 }
@@ -573,17 +578,17 @@ impl Encode for LpVec3 {
             out.push(0);
             return;
         }
-        let scale = len.ceil() as i64;
+        let scale = jcast::d2l(len.ceil());
         let partial = (scale & 3) != scale;
         let markers = if partial { (scale & 3) | 4 } else { scale };
-        let pack = |v: f64| ((v / scale as f64 * 0.5 + 0.5) * 32766.0 + 0.5).floor() as i64;
+        let pack = |v: f64| ((v / jcast::l2d(scale) * 0.5 + 0.5) * 32766.0 + 0.5).floor() as i64;
         let buffer =
             markers | pack(x).wrapping_shl(3) | pack(y).wrapping_shl(18) | pack(z).wrapping_shl(33);
         out.push(buffer as u8);
         out.push(buffer.wrapping_shr(8) as u8);
-        out.extend_from_slice(&(buffer.wrapping_shr(16) as i32).to_be_bytes());
+        out.extend_from_slice(&jcast::l2i(buffer.wrapping_shr(16)).to_be_bytes());
         if partial {
-            write_varint(out, scale.wrapping_shr(2) as i32);
+            write_varint(out, jcast::l2i(scale.wrapping_shr(2)));
         }
     }
 }
@@ -599,12 +604,12 @@ impl Decode for LpVec3 {
             return Ok(Self(Vec3::default()));
         }
         let middle = r.u8()?;
-        let highest = u64::from(r.i32()? as u32);
+        let highest = u64::from((r.i32()?).cast_unsigned());
         let buffer =
             highest.wrapping_shl(16) | u64::from(middle).wrapping_shl(8) | u64::from(lowest);
         let mut scale = u64::from(lowest & 3);
         if lowest & 4 != 0 {
-            scale |= u64::from(r.varint()? as u32).wrapping_shl(2);
+            scale |= u64::from((r.varint()?).cast_unsigned()).wrapping_shl(2);
         }
         let unpack =
             |v: u64| (((v & 32767) as f64).min(32766.0) * 2.0 / 32766.0 - 1.0) * scale as f64;

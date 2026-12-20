@@ -21,16 +21,16 @@ mod trade;
 mod utility;
 mod vehicle;
 
+use soulshale_platform::time::{Duration, Instant};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use soulshale_platform::net::UdpSocket;
 use soulshale_protocol::Packet;
 use soulshale_protocol::frame::encode_body;
 use soulshale_protocol::packets::play::clientbound::{self as pcb, GameMode, relative};
 use soulshale_protocol::packets::play::serverbound as psb;
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use crate::batch::{self, Codec};
@@ -143,6 +143,10 @@ enum Kind {
 }
 
 #[derive(Debug, Clone, Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent state flags of the Bedrock session"
+)]
 struct Entity {
     pos: [f64; 3],
     yaw: f32,
@@ -181,6 +185,10 @@ struct Entity {
 
 /// The player's world on the Java side, after the Java `login`.
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent state flags of the Bedrock session"
+)]
 struct World {
     /// Java entity id of the first join: the Bedrock runtime id of the own player.
     entity_id: i32,
@@ -326,6 +334,10 @@ pub(crate) enum Link {
 }
 
 /// One player.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent state flags of the Bedrock session"
+)]
 pub(crate) struct Session {
     shared: Arc<Shared>,
     peer: SocketAddr,
@@ -619,14 +631,14 @@ impl Session {
         if self.closing.is_some() {
             return;
         }
-        if !self.name.is_empty() {
-            log::info!("Bedrock player {} disconnected: {message}", self.name);
-        } else {
+        if self.name.is_empty() {
             log::info!(
                 "Bedrock connection {} closed during {:?}: {message}",
                 self.shown(),
                 self.phase
             );
+        } else {
+            log::info!("Bedrock player {} disconnected: {message}", self.name);
         }
         self.send(id::DISCONNECT, &bp::disconnect(message));
         self.flush_batch();
@@ -634,7 +646,7 @@ impl Session {
             rak.disconnect();
         }
         self.java_tx = None;
-        self.closing = Some(Instant::now());
+        self.closing = Some(soulshale_platform::time::now());
     }
 
     /// A restart that keeps the players: sends the client back to the address it joined
@@ -648,10 +660,10 @@ impl Session {
             return false;
         }
         log::info!("Bedrock player {} reconnects for the restart", self.name);
-        self.send(id::TRANSFER, &bp::transfer(&host, port));
+        self.send(id::TRANSFER, &bp::transfer(&host, port, self.version));
         self.flush_batch();
         self.java_tx = None;
-        self.closing = Some(Instant::now());
+        self.closing = Some(soulshale_platform::time::now());
         true
     }
 
@@ -668,7 +680,7 @@ impl Session {
         }
         let transport = match &mut self.link {
             Link::Rak(rak) => format!("RakNet: {} bytes waiting", rak.backlog()),
-            Link::Net(net) => net.describe(Instant::now()),
+            Link::Net(net) => net.describe(soulshale_platform::time::now()),
         };
         log::info!(
             "Bedrock connection {} after {:.1}s: sent {}, received {}; {transport}",
@@ -779,7 +791,7 @@ impl Session {
             let s = soulshale_data::block::BlockState(s);
             s.is_valid()
                 && s.block().name() == "minecraft:lectern"
-                && s.value("has_book") == Some("true")
+                && s.flag(soulshale_data::block::property::HAS_BOOK)
         });
         if let Some(w) = &mut self.world {
             if with_book {
@@ -1090,10 +1102,13 @@ impl Session {
     }
 
     fn send_abilities(&mut self) {
+        use bp::ability::{
+            ATTACK_MOBS, ATTACK_PLAYERS, BUILD, CONTAINERS, DOORS, FLYING, INSTABUILD,
+            INVULNERABLE, MAY_FLY, MINE, NO_CLIP,
+        };
         let Some(w) = &self.world else {
             return;
         };
-        use bp::ability::*;
         let mut values = BUILD | MINE | DOORS | CONTAINERS | ATTACK_PLAYERS | ATTACK_MOBS;
         let flags = w.abilities;
         if flags & 1 != 0 {
@@ -1225,7 +1240,8 @@ impl Session {
         if let Some(d) = delta {
             let steps: Vec<[i16; 3]> = match d {
                 pcb::VecDelta::Linear(d) => vec![*d],
-                pcb::VecDelta::Stepped(s) => s.iter().map(|(_, d)| *d).collect(),
+                pcb::VecDelta::Stepped(s, _) => s.iter().map(|(_, d)| *d).collect(),
+                pcb::VecDelta::OneStep(_, d, _) => vec![*d],
             };
             for d in steps {
                 for (p, v) in e.pos.iter_mut().zip(d) {
@@ -1312,7 +1328,7 @@ pub(crate) async fn run(
         Link::Rak(rak) => log::info!("Bedrock connection from {shown} (MTU {})", rak.mtu()),
         Link::Net(_) => log::info!("Bedrock connection from {shown} (NetherNet)"),
     }
-    let mut s = Session::new(shared, peer, link, Instant::now());
+    let mut s = Session::new(shared, peer, link, soulshale_platform::time::now());
     s.pending = Some(pending);
     let mut java: Option<mpsc::Receiver<Vec<u8>>> = None;
     let mut events = s.events_rx.take();
@@ -1322,7 +1338,7 @@ pub(crate) async fn run(
         tokio::select! {
             d = datagrams.recv() => {
                 let Some((from, d)) = d else { break };
-                let now = Instant::now();
+                let now = soulshale_platform::time::now();
                 s.datagram(from, &d, now);
                 for _ in 0..64 {
                     match datagrams.try_recv() {
@@ -1337,22 +1353,19 @@ pub(crate) async fn run(
                     None => std::future::pending().await,
                 }
             } => {
-                match j {
-                    Some(body) => {
-                        s.java_packet(&body);
-                        if let Some(rx) = &mut java {
-                            for _ in 0..256 {
-                                match rx.try_recv() {
-                                    Ok(body) => s.java_packet(&body),
-                                    Err(_) => break,
-                                }
+                if let Some(body) = j {
+                    s.java_packet(&body);
+                    if let Some(rx) = &mut java {
+                        for _ in 0..256 {
+                            match rx.try_recv() {
+                                Ok(body) => s.java_packet(&body),
+                                Err(_) => break,
                             }
                         }
                     }
-                    None => {
-                        java = None;
-                        s.java_closed();
-                    }
+                } else {
+                    java = None;
+                    s.java_closed();
                 }
             }
             e = async {
@@ -1364,12 +1377,12 @@ pub(crate) async fn run(
                 Some(e) => s.event(e),
                 None => events = None,
             },
-            _ = tick.tick() => s.tick(Instant::now()),
+            _ = tick.tick() => s.tick(soulshale_platform::time::now()),
         }
         if let Some(rx) = s.java_rx.take() {
             java = Some(rx);
         }
-        s.flush(&socket, Instant::now());
+        s.flush(&socket, soulshale_platform::time::now());
         if s.done {
             break;
         }

@@ -12,7 +12,8 @@ use soulshale_base::random::RandomSource;
 use soulshale_nbt::Compound;
 use soulshale_world::entity::EntityId;
 
-use super::{SpawnContext, nbt_bool, nbt_int, spec, state, state_mut};
+use super::{SpawnContext, nbt_int, spec, state, state_mut};
+use crate::entity_data::DataWriter;
 use crate::mob::animal::Interaction;
 use crate::mob::brain::behavior::{self as bh, Shape, Spec};
 use crate::mob::brain::memory::MemoryStatus as S;
@@ -24,8 +25,7 @@ use crate::mob::fam::Interact;
 use crate::mob::nav::{LookKind, MoveKind, NavKind};
 use crate::mob::path::{MalusTable, PathType};
 use crate::mob::{MobData, Tick};
-use crate::player::encode::DataWriter;
-use crate::survival::damage::DamageSource;
+use crate::state::damage::DamageSource;
 
 /// Water is no obstacle.
 pub const MALUS: &MalusTable = &[(PathType::Water, 0.0)];
@@ -37,15 +37,7 @@ pub const SENSOR_MEMORIES: &[M] = &[
     M::HasHuntingCooldown,
 ];
 
-/// The variant names by id (`Axolotl.Variant`).
-pub const VARIANTS: [&str; 5] = ["lucy", "wild", "gold", "cyan", "blue"];
-
-/// The axolotl behaviours.
-#[derive(Clone, Copy, Debug)]
-pub enum Behavior {
-    PlayDead,
-    ValidatePlayDead,
-}
+pub use crate::state::mob::fam::brainy::axolotl::Behavior;
 
 fn ax(b: Behavior) -> Spec {
     spec(super::Behavior::Axolotl(b))
@@ -278,9 +270,16 @@ pub fn attackables_sensor(t: &mut Tick<'_, '_>) {
         |t, id| {
             bh::dist_sqr(t, id) <= 64.0
                 && t.ents.mob(id).is_some_and(|m| m.fluids.in_water())
-                && (brain::sensor::in_entity_tag(t, id, "minecraft:axolotl_always_hostiles")
-                    || (!hunting_cooldown
-                        && brain::sensor::in_entity_tag(t, id, "minecraft:axolotl_hunt_targets")))
+                && (brain::sensor::in_entity_tag(
+                    t,
+                    id,
+                    soulshale_data::tags::entity_type::AXOLOTL_ALWAYS_HOSTILES,
+                ) || (!hunting_cooldown
+                    && brain::sensor::in_entity_tag(
+                        t,
+                        id,
+                        soulshale_data::tags::entity_type::AXOLOTL_HUNT_TARGETS,
+                    )))
         },
         &mut candidates,
     );
@@ -311,7 +310,7 @@ pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
         b
     };
     if ctx.group_index >= 2 {
-        m.age = -24000;
+        m.age = crate::mob::age_lock::baby_start_age(m.kind);
         m.baby = true;
     }
 }
@@ -441,7 +440,12 @@ pub fn bucket_or_feed(ix: &mut Interact<'_, '_>) -> Interaction {
     let Some(kind) = ix.ents.mob(ix.target).map(|m| m.kind) else {
         return Interaction::Pass;
     };
-    if kind == crate::mob::Kind::Tadpole && super::item_in_tag(ix.stack.item, "minecraft:frog_food")
+    if kind == crate::mob::Kind::Tadpole
+        && super::item_in_tag(
+            ix.level.game_data(),
+            ix.stack.item,
+            soulshale_data::tags::item::FROG_FOOD,
+        )
     {
         let fed = super::frog::feed_tadpole(ix);
         if fed != Interaction::Pass {
@@ -453,7 +457,7 @@ pub fn bucket_or_feed(ix: &mut Interact<'_, '_>) -> Interaction {
         && ix
             .ents
             .mob(ix.target)
-            .is_some_and(|m| crate::mob::age_lock::can_use(m, ix.stack, true))
+            .is_some_and(|m| crate::mob::age_lock::can_use(ix.level.game_data(), m, ix.stack, true))
     {
         crate::mob::age_lock::toggle(ix.ents, ix.env, ix.player, ix.target, ix.hand, |m| {
             super::state_mut(m).tadpole_age = 0;
@@ -491,8 +495,8 @@ pub fn bucket_or_feed(ix: &mut Interact<'_, '_>) -> Interaction {
             return Interaction::Consume;
         }
         if let Some(pos) = ix.ents.store.get(ix.target).map(|e| e.pos()) {
-            let seed = crate::survival::sound_seed();
-            crate::survival::play_sound(
+            let seed = crate::output::sound_seed(&ix.level.seeds);
+            crate::output::play_sound(
                 ix.env.out,
                 None,
                 pos,
@@ -567,7 +571,7 @@ pub fn save(m: &MobData, out: &mut Compound) {
 pub fn load(m: &mut MobData, tag: &Compound) {
     let s = state_mut(m);
     s.variant = nbt_int(tag, "Variant", 0).clamp(0, 4);
-    s.from_bucket = nbt_bool(tag, "FromBucket", false);
+    s.from_bucket = tag.get_bool_or("FromBucket", false);
 }
 
 // --- Behaviours -----------------------------------------------------------------------------
@@ -623,8 +627,13 @@ pub fn start(b: &mut Behavior, t: &mut Tick<'_, '_>, _now: i64) {
         br.erase(M::WalkTarget);
         br.erase(M::LookTarget);
         crate::effect::living::add_to_mob(
+            t.level.game_data(),
             t.mob(),
-            crate::effect::EffectInstance::new(crate::effect::MobEffect::REGENERATION, 200, 0),
+            soulshale_item::effect::EffectInstance::new(
+                soulshale_item::effect::MobEffect::REGENERATION,
+                200,
+                0,
+            ),
         );
     }
 }

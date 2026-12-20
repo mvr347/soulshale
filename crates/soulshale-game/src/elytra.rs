@@ -8,18 +8,20 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{FireworkActions, Game};
+
 use soulshale_base::Vec3;
 use soulshale_base::random::RandomSource;
 use soulshale_config::GameMode;
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{EntityFlags, EntityId, EntityMut, EntityRef, Pose};
 
-use crate::entities::Entities;
 use crate::item::{self, EquipmentSlot, ItemStack};
-use crate::player::PlayerData;
-use crate::player::item_use::Used;
-use crate::survival::play_sound;
-use crate::survival::player::Env;
+use crate::output::play_sound;
+use crate::state::Entities;
+use crate::state::PlayerData;
+use crate::state::context::Env;
+use crate::state::using::Used;
 
 /// Whether the stack has the `glider` component (elytras).
 pub fn is_glider(stack: &ItemStack) -> bool {
@@ -57,7 +59,7 @@ pub fn can_glide(entity: &EntityRef<'_>, player: &PlayerData) -> bool {
     !player
         .survival
         .effects
-        .has(crate::effect::MobEffect::LEVITATION)
+        .has(soulshale_item::effect::MobEffect::LEVITATION)
         && !glider_slots(player).is_empty()
 }
 
@@ -65,12 +67,12 @@ pub fn can_glide(entity: &EntityRef<'_>, player: &PlayerData) -> bool {
 /// `level`: the level whose blocks plugins read in the event (its entities are `ents`).
 pub fn start_fall_flying(
     ents: &mut Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     player: EntityId,
 ) {
     // Bukkit's `EntityToggleGlideEvent` before the glide starts or a glide stops.
     if ents
-        .hooks_for(soulshale_abi::events::event::ENTITY_TOGGLE)
+        .hooks_for(crate::hooks::EventKind::EntityToggle)
         .is_some()
         && let Some(entity) = ents.store.get(player)
         && let Some(data) = ents.player(player)
@@ -106,16 +108,19 @@ pub fn start_fall_flying(
     entity.mark_data_dirty();
 }
 
-/// Bukkit's `EntityToggleGlideEvent` of a gliding player about to stop: whether it may.
-pub fn may_stop_gliding(entity: &EntityMut<'_>, env: &Env<'_>) -> bool {
-    crate::gameplay_events::toggle(
-        env.hooks,
-        env.hook_world,
-        entity.as_ref().uuid(),
-        "minecraft:player",
-        crate::gameplay_events::toggle_kind::GLIDE,
-        false,
-    )
+/// Bukkit's `EntityToggleGlideEvent` of a gliding player about to stop (the world lent with
+/// it, [`crate::survival::player::event_world`]): whether it may.
+pub fn may_stop_gliding(
+    entity: &mut EntityMut<'_>,
+    player: &mut PlayerData,
+    env: &mut Env<'_>,
+) -> bool {
+    let uuid = entity.as_ref().uuid();
+    let kind = crate::hooks::EventKind::EntityToggle;
+    crate::survival::player::event_world_if(env, entity, player, kind, true, |hooks, world| {
+        let glide = crate::gameplay_events::toggle_kind::GLIDE;
+        crate::gameplay_events::toggle(hooks, world, uuid, "minecraft:player", glide, false)
+    })
 }
 
 /// `updateFallFlying` of a gliding player (in `aiStep`, before its travel): a slow fall caps
@@ -132,7 +137,7 @@ pub fn update_fall_flying(entity: &mut EntityMut<'_>, player: &mut PlayerData, e
         player.survival.fall_distance = 1.0;
     }
     if !can_glide(&entity.as_ref(), player) {
-        if may_stop_gliding(entity, env) {
+        if may_stop_gliding(entity, player, env) {
             entity.set_flags(EntityFlags::FALL_FLYING, false);
             entity.mark_data_dirty();
         }
@@ -154,9 +159,9 @@ pub fn update_fall_flying(entity: &mut EntityMut<'_>, player: &mut PlayerData, e
         }
     }
     let e = entity.as_ref();
-    crate::survival::game_event(
+    crate::output::game_event(
         env.out,
-        crate::level::game_event::events().elytra_glide,
+        crate::game_events::events().elytra_glide,
         e.pos(),
         Some(e.id()),
     );
@@ -186,7 +191,7 @@ pub(crate) fn hurt_slot(
     let owner = crate::gameplay_events::wants_item(env.hooks).then(|| {
         crate::gameplay_events::ItemOwner::player(env.hooks, env.hook_world, entity.as_ref().uuid())
     });
-    let change = crate::durability::change_by(&stack, 1, false, env.random, owner);
+    let change = crate::durability::change_by(env.data, &stack, 1, false, env.random, owner);
     if change == 0 {
         return;
     }
@@ -203,7 +208,7 @@ pub(crate) fn hurt_slot(
         )
     }) {
         let e = entity.as_ref();
-        env.out.push(crate::survival::Effect::Tracking {
+        env.out.push(crate::output::Effect::Tracking {
             entity: e.id(),
             with_self: true,
             packet: crate::durability::break_packet(e.network_id().0, slot),
@@ -223,7 +228,7 @@ pub fn count_fall_fly_ticks(entity: &EntityMut<'_>, player: &mut PlayerData) {
 
 /// `updateFallFlyingMovement`: lift, the dive and pull-up conversions and drag.
 pub fn fall_flying_movement(movement: Vec3, x_rot: f32, y_rot: f32, gravity: f64) -> Vec3 {
-    let look = crate::firework::view_vector(x_rot, y_rot);
+    let look = Game::firework_view_vector(x_rot, y_rot);
     let lean = x_rot * crate::mob::DEG_TO_RAD;
     let look_h = (look.x * look.x + look.z * look.z).sqrt();
     let move_h = (movement.x * movement.x + movement.z * movement.z).sqrt();
@@ -266,7 +271,8 @@ pub fn fly_into_wall_damage(last_speed: f64, new_speed: f64) -> Option<f32> {
     (damage > 0.0).then_some(damage)
 }
 
-/// `Player.updatePlayerPose`: sleeping and dying stay; nothing changes unless the swimming box
+/// `Player.updatePlayerPose`: sleeping stays (`getDesiredPose`), a dying player stands up again
+/// (its next tick replaces the `DYING` pose of `die`); nothing changes unless the swimming box
 /// fits (`fits`: `canPlayerFitWithinBlocksAndEntitiesWhen`); then the desired pose (swimming,
 /// fall flying, the riptide spin, crouching with the shift key unless flying, standing) when
 /// it fits or the player is exempt (a spectator or passenger), else crouching or swimming.
@@ -279,16 +285,34 @@ pub fn update_player_pose(
     fits: &mut dyn FnMut(Vec3, soulshale_world::entity::Dimensions) -> bool,
 ) {
     let current = entity.as_ref().pose();
-    if matches!(current, Pose::Sleeping | Pose::Dying) {
+    if current == Pose::Sleeping {
         return;
     }
     let pos = entity.as_ref().pos();
-    let mut fits_as = |pose: Pose| fits(pos, crate::player::scaled_dimensions(pose, scale));
-    if !fits_as(Pose::Swimming) {
+    let mut fits_as = |pose: Pose| fits(pos, crate::player_size::scaled_dimensions(pose, scale));
+    let desired = desired_pose(entity.as_ref().flags(), spin_attack, flying);
+    // Every pose here is as wide as swimming and reaches at least as high from the feet, so
+    // its box holds the swimming box: when it fits, the swimming box fits too.
+    let fits_desired = !exempt && fits_as(desired);
+    if !fits_desired && !fits_as(Pose::Swimming) {
         return;
     }
-    let flags = entity.as_ref().flags();
-    let desired = if flags.contains(EntityFlags::SWIMMING) {
+    let pose = if exempt || fits_desired {
+        desired
+    } else if fits_as(Pose::Crouching) {
+        Pose::Crouching
+    } else {
+        Pose::Swimming
+    };
+    if pose != current {
+        entity.set_pose(pose);
+        entity.set_dims(crate::player_size::scaled_dimensions(pose, scale));
+    }
+}
+
+/// The pose [`update_player_pose`] wants for a player with `flags` (`Player.updatePlayerPose`).
+pub fn desired_pose(flags: EntityFlags, spin_attack: bool, flying: bool) -> Pose {
+    if flags.contains(EntityFlags::SWIMMING) {
         Pose::Swimming
     } else if flags.contains(EntityFlags::FALL_FLYING) {
         Pose::FallFlying
@@ -298,17 +322,6 @@ pub fn update_player_pose(
         Pose::Crouching
     } else {
         Pose::Standing
-    };
-    let pose = if exempt || fits_as(desired) {
-        desired
-    } else if fits_as(Pose::Crouching) {
-        Pose::Crouching
-    } else {
-        Pose::Swimming
-    };
-    if pose != current {
-        entity.set_pose(pose);
-        entity.set_dims(crate::player::scaled_dimensions(pose, scale));
     }
 }
 
@@ -332,7 +345,7 @@ pub fn swap_with_equipment(
     };
     let creative = p.game_mode == GameMode::Creative;
     let worn = p.inventory.equipment(slot).clone();
-    let binding = crate::player::play::game_data().is_some_and(|d| d.prevents_armor_change(&worn));
+    let binding = env.data.is_some_and(|d| d.prevents_armor_change(&worn));
     if (binding && !creative) || worn.same_item_same_components(stack) {
         return Used::Pass;
     }
@@ -377,16 +390,18 @@ pub fn swap_with_equipment(
         }
     }
     // `onEquipItem`: the equip sound.
-    if let Some(pos) = ents.store.get(player).map(|e| e.pos()) {
+    if let Some(sound) = sound
+        && let Some(pos) = ents.store.get(player).map(|e| e.pos())
+    {
         play_sound(
             env.out,
             None,
             pos,
-            &format!("minecraft:{sound}"),
+            &soulshale_data::registry::qualify(&sound),
             SoundSource::Players,
             1.0,
             1.0,
-            crate::survival::sound_seed(),
+            crate::output::sound_seed(env.seeds),
         );
     }
     Used::Success

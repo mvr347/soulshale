@@ -7,16 +7,15 @@
 //! `mount_screen_open` and finds the mob by its id.
 
 use soulshale_base::BlockPos;
-use soulshale_base::random::RandomSource;
 use soulshale_world::entity::EntityId;
 
 use super::container::{ContainerView, MenuKind, MenuRequest, Storage};
 use super::{ClickContext, MenuSlots};
-use crate::entities::Entities;
 use crate::inventory::Drop;
 use crate::item::{self, EquipmentSlot, ItemStack};
 use crate::mob::kinds::Kind;
 use crate::mob::{MobData, fam::companion};
+use crate::state::Entities;
 
 /// `SLOT_SADDLE`, `SLOT_BODY_ARMOR`, `SLOT_INVENTORY_START`.
 const SADDLE: usize = 0;
@@ -100,9 +99,14 @@ fn can_use_slot(m: &MobData, slot: EquipmentSlot) -> bool {
 
 /// `isEquippableInSlot(stack, slot)`: the item's `equippable` slot, the mount can use it and
 /// the item allows the mount's type.
-pub fn is_equippable(m: &MobData, stack: &ItemStack, slot: EquipmentSlot) -> bool {
+pub fn is_equippable(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &MobData,
+    stack: &ItemStack,
+    slot: EquipmentSlot,
+) -> bool {
     item::equippable(stack).is_some_and(|e| {
-        e.slot == slot && can_use_slot(m, slot) && e.can_be_equipped_by(m.kind.type_id().0)
+        e.slot == slot && can_use_slot(m, slot) && e.can_be_equipped_by(data, m.kind.type_id().0)
     })
 }
 
@@ -115,91 +119,21 @@ fn equipment_slot(i: usize) -> Option<EquipmentSlot> {
     }
 }
 
-/// `getEquipSound(slot, stack, equippable)` of a mount.
-fn equip_sound(m: &MobData, slot: EquipmentSlot, stack: &ItemStack) -> &'static str {
-    if slot == EquipmentSlot::Saddle {
-        return match m.kind {
-            Kind::Camel => "entity.camel.saddle",
-            Kind::CamelHusk => "entity.camel_husk.saddle",
-            Kind::Nautilus | Kind::ZombieNautilus if m.fluids.eye_in_water => {
-                "item.nautilus_saddle_underwater_equip"
-            }
-            Kind::Nautilus | Kind::ZombieNautilus => "item.nautilus_saddle_equip",
-            _ => "entity.horse.saddle",
-        };
-    }
-    let name = item::item_id(stack).name();
-    if name.ends_with("_horse_armor") {
-        "entity.horse.armor"
-    } else if name.ends_with("_nautilus_armor") {
-        "item.armor.equip_nautilus"
-    } else {
-        "entity.llama.swag"
-    }
-}
-
-/// `LivingEntity.onEquipItem(slot, old, new)`: the equip sound (from the mob's random) and the
-/// equip or unequip game event when the stack changed.
+/// `LivingEntity.onEquipItem(slot, old, new)` of a mount ([`crate::equip::mob_on_equip`]).
 fn on_equip(
-    level: &mut crate::level::Level,
+    level: &mut crate::state::Level,
     id: EntityId,
     slot: EquipmentSlot,
     old: &ItemStack,
     new: &ItemStack,
 ) {
-    if old.same_item_same_components(new) {
-        return;
+    if let Some(m) = level.entities.mob_mut(id) {
+        crate::equip::mob_on_equip(m, slot, old, new).emit(level, id);
     }
-    let Some(pos) = level.entities.store.get(id).map(|e| e.pos()) else {
-        return;
-    };
-    let Some(m) = level.entities.mob_mut(id) else {
-        return;
-    };
-    let equippable = item::equippable(new).filter(|e| e.slot == slot);
-    let sound = equippable.as_ref().filter(|_| !m.silent).map(|e| {
-        let seed = m.random.next_long();
-        let sound = if matches!(
-            item::patched(new, soulshale_protocol::components::ids::EQUIPPABLE),
-            item::Patched::Value(_)
-        ) {
-            soulshale_data::registry::SOUND_EVENT
-                .id(&e.equip_sound)
-                .unwrap_or(0)
-        } else {
-            crate::block::sound_id(equip_sound(m, slot, new))
-        };
-        (sound, seed)
-    });
-    let equippable = equippable.is_some();
-    if let Some((sound, seed)) = sound {
-        level.play_seeded_sound(
-            None,
-            pos.x,
-            pos.y,
-            pos.z,
-            sound,
-            crate::level::SOUND_NEUTRAL,
-            1.0,
-            1.0,
-            seed,
-        );
-    }
-    let events = crate::level::game_event::events();
-    let event = if equippable {
-        events.equip
-    } else {
-        events.unequip
-    };
-    level.game_event(
-        event,
-        pos,
-        crate::level::game_event::GameEventContext::of(Some(id)),
-    );
 }
 
 /// The stack in a slot of a mount's inventory menu.
-pub(super) fn mount_item_in(level: &crate::level::Level, id: EntityId, i: usize) -> &ItemStack {
+pub(super) fn mount_item_in(level: &crate::state::Level, id: EntityId, i: usize) -> &ItemStack {
     let empty = &ItemStack::EMPTY;
     let Some(m) = level.entities.mob(id) else {
         return empty;
@@ -235,14 +169,13 @@ impl ContainerView<'_> {
                     return;
                 };
                 let filled = !stack.is_empty();
-                let old = m.equipment.get(slot).clone();
-                m.equipment.set(slot, stack.clone());
+                let equipped = crate::equip::mob_set_slot(m, slot, stack);
                 if filled {
                     m.equipment.set_guaranteed_drop(slot);
                     m.persistent = true;
                 }
                 self.level.entities.equipment_updates.push(id);
-                on_equip(self.level, id, slot, &old, &stack);
+                equipped.emit(self.level, id);
             }
             None => {
                 if let Some(target) = self
@@ -271,20 +204,30 @@ impl ContainerView<'_> {
     }
 
     /// `ArmorSlot.mayPlace`; chest slots take anything.
-    pub(super) fn mount_may_place(&self, id: EntityId, i: usize, stack: &ItemStack) -> bool {
+    pub(super) fn mount_may_place(
+        &self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        id: EntityId,
+        i: usize,
+        stack: &ItemStack,
+    ) -> bool {
         match equipment_slot(i) {
             Some(slot) => self
                 .level
                 .entities
                 .mob(id)
-                .is_some_and(|m| is_equippable(m, stack, slot)),
+                .is_some_and(|m| is_equippable(game_data, m, stack, slot)),
             None => true,
         }
     }
 
     /// `ArmorSlot.mayPickup`: Curse of Binding keeps the item unless the player is creative.
-    pub(super) fn mount_may_pickup(&self, i: usize) -> bool {
-        equipment_slot(i).is_none() || !self.inv.armor_locked(self.mount_slot_item(i))
+    pub(super) fn mount_may_pickup(
+        &self,
+        data: Option<&soulshale_gamedata::GameData>,
+        i: usize,
+    ) -> bool {
+        equipment_slot(i).is_none() || !self.inv.armor_locked(data, self.mount_slot_item(i))
     }
 
     fn mount_slot_item(&self, i: usize) -> &ItemStack {
@@ -297,6 +240,7 @@ impl ContainerView<'_> {
     /// `AbstractMountInventoryMenu.quickMoveStack`.
     pub(super) fn mount_quick_move(
         &mut self,
+        data: Option<&soulshale_gamedata::GameData>,
         index: usize,
         _ctx: ClickContext,
         _drops: &mut Vec<Drop>,
@@ -310,24 +254,26 @@ impl ContainerView<'_> {
         let player_start = CHEST + inventory;
         let total = self.slot_count();
         if index < player_start {
-            if !super::move_to(self, &mut stack, player_start, total, true) {
+            if !super::move_to(data, self, &mut stack, player_start, total, true) {
                 return ItemStack::EMPTY;
             }
-        } else if self.may_place(BODY, &stack) && self.item(BODY).is_empty() {
-            if !super::move_to(self, &mut stack, BODY, BODY + 1, false) {
+        } else if self.may_place(data, BODY, &stack) && self.item(BODY).is_empty() {
+            if !super::move_to(data, self, &mut stack, BODY, BODY + 1, false) {
                 return ItemStack::EMPTY;
             }
-        } else if self.may_place(SADDLE, &stack) && self.item(SADDLE).is_empty() {
-            if !super::move_to(self, &mut stack, SADDLE, SADDLE + 1, false) {
+        } else if self.may_place(data, SADDLE, &stack) && self.item(SADDLE).is_empty() {
+            if !super::move_to(data, self, &mut stack, SADDLE, SADDLE + 1, false) {
                 return ItemStack::EMPTY;
             }
-        } else if inventory == 0 || !super::move_to(self, &mut stack, CHEST, player_start, false) {
+        } else if inventory == 0
+            || !super::move_to(data, self, &mut stack, CHEST, player_start, false)
+        {
             let container_end = player_start + 27;
             let hotbar_end = container_end + 9;
             if (container_end..hotbar_end).contains(&index) {
-                super::move_to(self, &mut stack, player_start, container_end, false);
+                super::move_to(data, self, &mut stack, player_start, container_end, false);
             } else if (player_start..container_end).contains(&index) {
-                super::move_to(self, &mut stack, container_end, hotbar_end, false);
+                super::move_to(data, self, &mut stack, container_end, hotbar_end, false);
             }
             // Vanilla moved the slot's own stack in place and returns the empty stack, without
             // `setChanged`.
@@ -337,12 +283,12 @@ impl ContainerView<'_> {
             return ItemStack::EMPTY;
         }
         if stack.is_empty() {
-            super::set_by_player(self, index, ItemStack::EMPTY);
+            super::set_by_player(data, self, index, ItemStack::EMPTY);
         } else {
             if let Some(target) = self.item_mut(index) {
                 *target = stack;
             }
-            self.set_changed(index);
+            self.set_changed(data, index);
         }
         original
     }

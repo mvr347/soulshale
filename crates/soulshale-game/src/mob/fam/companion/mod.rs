@@ -15,15 +15,16 @@ pub mod polar_bear;
 pub mod rabbit;
 pub mod wolf;
 
+use soulshale_base::BlockPos;
 use soulshale_base::random::{LegacyRandom, RandomSource};
-use soulshale_base::{BlockPos, Vec3};
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{Dimensions, EntityId};
 
 use super::{FamilyHooks, Hurt, Interact, SpawnContext, SpawnReason};
+use crate::entity_data::DataWriter;
+use crate::entity_data::serializer;
 use crate::item::{self, ItemStack};
-use crate::level::Level;
 use crate::mob::animal::Interaction;
 use crate::mob::common::CommonGoal;
 use crate::mob::goals::{self, Goal as BaseGoal};
@@ -31,97 +32,13 @@ use crate::mob::kinds::{DefaultSound, Kind};
 use crate::mob::missile::{MissileData, MissileTick};
 use crate::mob::path::{MalusTable, PathType};
 use crate::mob::{Environment, MobData, Tick};
-use crate::player::encode::{DataWriter, serializer};
-use crate::survival::damage::DamageSource;
+use crate::state::Level;
 
 /// The family's hooks.
 #[derive(Debug)]
 pub struct Hooks;
 
-/// The kind state of the companion mobs (in [`super::Ext::Companion`]).
-#[derive(Clone, Debug, Default)]
-pub struct State {
-    // --- `AbstractHorse` / `AbstractChestedHorse` / `Llama` ---
-    /// `DATA_ID_FLAGS` (2 tamed, 8 bred, 16 eating, 32 standing, 64 mouth open).
-    pub horse_flags: u8,
-    pub temper: i32,
-    pub eating_counter: i32,
-    pub mouth_counter: i32,
-    pub stand_counter: i32,
-    /// `standAnim` and `standAnimO`: the rearing animation, which lifts and moves the rider.
-    pub stand_anim: f32,
-    pub stand_anim_o: f32,
-    /// `yHeadRotO` and `xRotO`: the head yaw and pitch at the start of the last tick
-    /// (`getViewYRot(0)`, `getViewXRot(0)`), which a new rider takes (`addPassenger`).
-    pub view_rot_o: [f32; 2],
-    pub sprint_counter: i32,
-    /// `AbstractHorse.gallopSoundCounter`.
-    pub gallop_counter: i32,
-    /// `allowStandSliding`.
-    pub stand_sliding: bool,
-    /// `AbstractChestedHorse.hasChest`.
-    pub chest: bool,
-    /// The mount inventory (`inventory`, without the equipment slots).
-    pub inventory: Vec<ItemStack>,
-    /// `Llama.strength` (1–5).
-    pub strength: i32,
-    pub did_spit: bool,
-    pub caravan_head: Option<EntityId>,
-    pub caravan_tail: Option<EntityId>,
-    /// `SkeletonHorse.isTrap` and `trapTime`.
-    pub trap: bool,
-    pub trap_time: i32,
-    /// `TraderLlama.despawnDelay`.
-    pub despawn_delay: i32,
-    // --- Tamable animals ---
-    /// `DATA_COLLAR_COLOR` (dye id; red = 14).
-    pub collar: u8,
-    /// Index into the `*_sound_variant` registry.
-    pub sound_variant: u8,
-    /// `Wolf.isInterested` (begging).
-    pub interested: bool,
-    pub wet: bool,
-    pub shaking: bool,
-    pub shake_anim: f32,
-    /// `Cat.isLying`, `isRelaxStateOne`.
-    pub lying: bool,
-    pub relax_one: bool,
-    /// `Ocelot.isTrusting`.
-    pub trusting: bool,
-    // --- Fox ---
-    /// `DATA_FLAGS_ID` of the fox (1 sitting, 4 crouching, 8 interested, 16 pouncing,
-    /// 32 sleeping, 64 faceplanted, 128 defending).
-    pub fox_flags: u8,
-    pub trusted: [Option<u128>; 2],
-    pub ticks_since_eaten: i32,
-    /// `crouchAmount`: grows by 0.2 a tick while crouching, up to 5 (`isFullyCrouched`).
-    pub crouch_amount: f32,
-    // --- Panda ---
-    pub main_gene: u8,
-    pub hidden_gene: u8,
-    /// `DATA_ID_FLAGS` (2 sneezing, 4 rolling, 8 sitting, 16 on back).
-    pub panda_flags: u8,
-    pub unhappy: i32,
-    pub sneeze: i32,
-    pub eat: i32,
-    pub roll_counter: i32,
-    /// `rollDelta` (x, z).
-    pub roll_delta: (f64, f64),
-    /// `gotBamboo`, `didBite`: the hurt-by goal lets go of the target.
-    pub got_bamboo: bool,
-    pub did_bite: bool,
-    // --- Polar bear ---
-    pub standing: bool,
-    pub warning_sound_ticks: i32,
-    // --- Rabbit ---
-    pub more_carrot_ticks: i32,
-    pub jump_ticks: i32,
-    pub jump_duration: i32,
-    pub jump_delay_ticks: i32,
-    pub was_on_ground: bool,
-    // --- Parrot ---
-    pub flap: f32,
-}
+pub use crate::state::mob::fam::companion::{Cond, Goal, State};
 
 /// The kind state of a companion mob (a default when it has none yet).
 pub fn st(m: &MobData) -> &State {
@@ -141,44 +58,6 @@ pub fn st_mut(m: &mut MobData) -> &mut State {
         super::Ext::Companion(s) => s,
         _ => unreachable!("set above"),
     }
-}
-
-/// A guard on a shared goal (the subclasses that only add a condition).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cond {
-    /// `NonTameRandomTargetGoal`: only while not tamed.
-    NotTame,
-    /// Only while not trusting (ocelots avoid players).
-    NotTrusting,
-    /// Only adults.
-    NotBaby,
-}
-
-/// The family's goals.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// Never runs.
-    Idle,
-    /// A shared goal behind a condition.
-    Guard(Cond, CommonGoal),
-    /// `TamableAnimal.TamableAnimalPanicGoal` (and the plain `PanicGoal` with the
-    /// environmental causes): `env_only` panics only from fire, lava, freezing and the like.
-    TamePanic {
-        speed: f64,
-        env_only: bool,
-        pos: Vec3,
-    },
-    Horse(horse::Goal),
-    Llama(llama::Goal),
-    Wolf(wolf::Goal),
-    Feline(feline::Goal),
-    Parrot(parrot::Goal),
-    Fox(fox::Goal),
-    Panda(panda::Goal),
-    Bear(polar_bear::Goal),
-    Rabbit(rabbit::Goal),
-    /// `ClimbOnTopOfPowderSnowGoal` (rabbits and foxes).
-    ClimbPowderSnow,
 }
 
 /// A family goal as a selector goal.
@@ -235,15 +114,18 @@ pub fn item_name(stack: &ItemStack) -> &'static str {
 }
 
 /// `stack.is(tag)` for an item tag.
-pub fn in_tag(stack: &ItemStack, tag: &str) -> bool {
-    !stack.is_empty()
-        && crate::player::play::game_data().is_some_and(|d| d.item_in_tag(stack.item, tag))
+pub fn in_tag(
+    data: Option<&soulshale_gamedata::GameData>,
+    stack: &ItemStack,
+    tag: soulshale_data::tags::ItemTag,
+) -> bool {
+    !stack.is_empty() && data.is_some_and(|d| d.tags.item(stack.item, tag))
 }
 
 /// The `DyeColor` id of a stack's `dye` component (`DataComponents.DYE`, patched or the
 /// item's default).
 pub fn dye_color(stack: &ItemStack) -> Option<u8> {
-    crate::menu::station::dye_color(stack).and_then(|i| u8::try_from(i).ok())
+    soulshale_item::components::dye_color(stack).and_then(|i| u8::try_from(i).ok())
 }
 
 /// `DyeColor.getMixedColor`: the dye the two colours craft into, else one of them.
@@ -276,8 +158,8 @@ pub fn sound(ix: &mut Interact<'_, '_>, sound: &str, volume: f32, pitch: f32) {
         return;
     }
     let source = m.sound_source();
-    let seed = crate::survival::sound_seed();
-    crate::survival::play_sound(ix.env.out, None, pos, sound, source, volume, pitch, seed);
+    let seed = crate::output::sound_seed(&ix.level.seeds);
+    crate::output::play_sound(ix.env.out, None, pos, sound, source, volume, pitch, seed);
 }
 
 /// `heal(amount)`.
@@ -305,11 +187,6 @@ pub fn owned_by(ix: &Interact<'_, '_>) -> bool {
 /// The UUID of the interacting player.
 pub fn player_uuid(ix: &Interact<'_, '_>) -> Option<u128> {
     ix.ents.store.get(ix.player).map(|e| e.uuid())
-}
-
-/// Whether the interacting player is sneaking (`isSecondaryUseActive`).
-pub fn sneaking(ix: &Interact<'_, '_>) -> bool {
-    ix.sneaking
 }
 
 /// Uses up one item of the held stack (`usePlayerItem` / `consume(1, player)`).
@@ -366,7 +243,7 @@ pub fn tame_by(m: &mut MobData, owner: u128) {
 /// members of a spawn group may be babies.
 pub fn ageable_group(m: &mut MobData, ctx: &SpawnContext<'_>, spawn_baby: bool, chance: f32) {
     if spawn_baby && ctx.group_index > 0 && m.random.next_float() <= chance {
-        m.age = -24000;
+        m.age = crate::mob::age_lock::baby_start_age(m.kind);
         m.baby = true;
     }
 }
@@ -381,7 +258,7 @@ pub fn save_ageable(m: &MobData, out: &mut Compound) {
     }
     out.insert("InLove", m.in_love);
     if let Some(c) = m.love_cause {
-        out.insert("LoveCause", uuid_ints(c));
+        out.insert("LoveCause", Tag::uuid(c));
     }
 }
 
@@ -390,9 +267,9 @@ pub fn load_ageable(m: &mut MobData, tag: &Compound) {
     m.age = int(tag, "Age").unwrap_or(0);
     m.baby = m.age < 0;
     m.forced_age = int(tag, "ForcedAge").unwrap_or(0);
-    m.age_locked = crate::mob::entity_nbt::get_bool(tag, "AgeLocked").unwrap_or(false);
+    m.age_locked = tag.get_bool_or("AgeLocked", false);
     m.in_love = int(tag, "InLove").unwrap_or(0);
-    m.love_cause = crate::mob::nbt::uuid_key_of(tag, "LoveCause");
+    m.love_cause = tag.get_uuid("LoveCause");
 }
 
 /// The `attributes` list of the base values a kind changes (horse stats, tame wolves).
@@ -411,26 +288,9 @@ pub fn save_attributes(m: &MobData, out: &mut Compound) {
     out.insert("attributes", soulshale_nbt::List(list));
 }
 
-/// A UUID as an int array.
-pub fn uuid_ints(u: u128) -> Vec<i32> {
-    #[allow(clippy::cast_possible_truncation, reason = "Java's primitive cast")]
-    let v = vec![
-        (u >> 96) as i32,
-        (u >> 64) as i32,
-        (u >> 32) as i32,
-        u as i32,
-    ];
-    v
-}
-
 /// An int (or byte/short) value of a compound.
 pub fn int(tag: &Compound, key: &str) -> Option<i32> {
     crate::mob::entity_nbt::get_int(tag, key)
-}
-
-/// A boolean (byte) value of a compound.
-pub fn boolean(tag: &Compound, key: &str) -> bool {
-    crate::mob::entity_nbt::get_bool(tag, key).unwrap_or(false)
 }
 
 /// A string value of a compound.
@@ -451,9 +311,10 @@ pub fn encode_tamable(w: &mut DataWriter<'_>, m: &MobData) {
     w.optional_uuid(19, m.owner);
 }
 
-/// A registry holder value (variants): always sent.
-pub fn encode_holder(w: &mut DataWriter<'_>, id: u8, serializer: i32, v: i32) {
-    w.varint(id, serializer, v, -1);
+/// A registry holder value (variants), sent when it is not the entity's default holder
+/// (`getDefaultOrAny` of `defineSynchedData`).
+pub fn encode_holder(w: &mut DataWriter<'_>, id: u8, serializer: i32, v: i32, default: i32) {
+    w.varint(id, serializer, v, default);
 }
 
 /// A `LONG` item.
@@ -483,7 +344,10 @@ pub fn bright_enough(level: &Level, pos: BlockPos, reason: SpawnReason) -> bool 
 
 /// Whether the block below is in a block tag (the `*_spawnable_on` tags).
 pub fn below_is(level: &Level, pos: BlockPos, tag: &crate::block::place::tags::Tag) -> bool {
-    tag.has(level.block(BlockPos::new(pos.x, pos.y - 1, pos.z)))
+    tag.has(
+        level.game_data(),
+        level.block(BlockPos::new(pos.x, pos.y - 1, pos.z)),
+    )
 }
 
 impl FamilyHooks for Hooks {
@@ -546,7 +410,7 @@ impl FamilyHooks for Hooks {
         const PARROT: &MalusTable = &[
             (PathType::FireInNeighbor, -1.0),
             (PathType::Fire, -1.0),
-            (PathType::Cocoa, -1.0),
+            (PathType::AvoidInAir, -1.0),
         ];
         const FOX: &MalusTable = &[
             (PathType::FireInNeighbor, 16.0),
@@ -578,11 +442,14 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
+    fn ambient_sound(
+        game_data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+    ) -> Option<&'static str> {
         match m.kind {
             k if is_horse(k) => horse::ambient_sound(m),
-            Kind::Wolf => wolf::ambient_sound(m),
-            Kind::Cat => feline::cat_ambient_sound(m),
+            Kind::Wolf => wolf::ambient_sound(game_data, m),
+            Kind::Cat => feline::cat_ambient_sound(game_data, m),
             Kind::Ocelot => Some("minecraft:entity.ocelot.ambient"),
             Kind::Parrot => Some("minecraft:entity.parrot.ambient"),
             Kind::Fox => fox::ambient_sound(m),
@@ -597,22 +464,22 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn hurt_sound(m: &MobData) -> &'static str {
+    fn hurt_sound(game_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         match m.kind {
             k if is_horse(k) => horse::hurt_sound(m),
-            Kind::Wolf => wolf::hurt_sound(m),
-            Kind::Cat => feline::cat_sound(m, "hurt"),
+            Kind::Wolf => wolf::hurt_sound(game_data, m),
+            Kind::Cat => feline::cat_sound(game_data, m, "hurt"),
             Kind::Parrot => "minecraft:entity.parrot.hurt",
             Kind::Panda => "minecraft:entity.panda.hurt",
             k => k.default_sound(DefaultSound::Hurt),
         }
     }
 
-    fn death_sound(m: &MobData) -> &'static str {
+    fn death_sound(game_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         match m.kind {
             k if is_horse(k) => horse::death_sound(m),
-            Kind::Wolf => wolf::death_sound(m),
-            Kind::Cat => feline::cat_sound(m, "death"),
+            Kind::Wolf => wolf::death_sound(game_data, m),
+            Kind::Cat => feline::cat_sound(game_data, m, "death"),
             k => k.default_sound(DefaultSound::Death),
         }
     }
@@ -688,22 +555,23 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn is_food(kind: Kind, item: u16) -> bool {
+    fn is_food(game_data: Option<&soulshale_gamedata::GameData>, kind: Kind, item: u16) -> bool {
         let tag = match kind {
-            Kind::Horse | Kind::Donkey | Kind::Mule | Kind::SkeletonHorse => "minecraft:horse_food",
-            Kind::ZombieHorse => "minecraft:zombie_horse_food",
-            Kind::Llama | Kind::TraderLlama => "minecraft:llama_food",
-            Kind::Wolf => "minecraft:wolf_food",
-            Kind::Cat => "minecraft:cat_food",
-            Kind::Ocelot => "minecraft:ocelot_food",
-            Kind::Parrot => "minecraft:parrot_food",
-            Kind::Fox => "minecraft:fox_food",
-            Kind::Panda => "minecraft:panda_food",
-            Kind::PolarBear => "minecraft:polar_bear_food",
-            Kind::Rabbit => "minecraft:rabbit_food",
+            Kind::Horse | Kind::Donkey | Kind::Mule | Kind::SkeletonHorse => {
+                soulshale_data::tags::item::HORSE_FOOD
+            }
+            Kind::ZombieHorse => soulshale_data::tags::item::ZOMBIE_HORSE_FOOD,
+            Kind::Llama | Kind::TraderLlama => soulshale_data::tags::item::LLAMA_FOOD,
+            Kind::Wolf => soulshale_data::tags::item::WOLF_FOOD,
+            Kind::Cat => soulshale_data::tags::item::CAT_FOOD,
+            Kind::Ocelot => soulshale_data::tags::item::OCELOT_FOOD,
+            Kind::Parrot => soulshale_data::tags::item::PARROT_FOOD,
+            Kind::Fox => soulshale_data::tags::item::FOX_FOOD,
+            Kind::Panda => soulshale_data::tags::item::PANDA_FOOD,
+            Kind::Rabbit => soulshale_data::tags::item::RABBIT_FOOD,
             _ => return false,
         };
-        crate::player::play::game_data().is_some_and(|d| d.item_in_tag(item, tag))
+        game_data.is_some_and(|d| d.tags.item(item, tag))
     }
 
     fn anger_range(_kind: Kind) -> (i32, i32) {
@@ -739,14 +607,18 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+    fn finalize_spawn(
+        game_data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+        ctx: &mut SpawnContext<'_>,
+    ) {
         match m.kind {
             k if is_horse(k) && !matches!(k, Kind::Llama | Kind::TraderLlama) => {
-                horse::finalize_spawn(m, ctx);
+                horse::finalize_spawn(game_data, m, ctx);
             }
             Kind::Llama | Kind::TraderLlama => llama::finalize_spawn(m, ctx),
-            Kind::Wolf => wolf::finalize_spawn(m, ctx),
-            Kind::Cat | Kind::Ocelot => feline::finalize_spawn(m, ctx),
+            Kind::Wolf => wolf::finalize_spawn(game_data, m, ctx),
+            Kind::Cat | Kind::Ocelot => feline::finalize_spawn(game_data, m, ctx),
             Kind::Parrot => parrot::finalize_spawn(m, ctx),
             Kind::Fox => fox::finalize_spawn(m, ctx),
             Kind::Panda => panda::finalize_spawn(m, ctx),
@@ -890,7 +762,7 @@ impl FamilyHooks for Hooks {
         match t.mob_ref().kind {
             Kind::Fox => {
                 let rules = crate::mob::equipment::PickupRules {
-                    wants: fox::can_hold,
+                    wants: |_, m, s| fox::can_hold(m, s),
                     preferred_weapon: None,
                 };
                 crate::mob::equipment::pick_up_items(t, &rules, Some(fox::pick_up), reach);
@@ -947,8 +819,8 @@ impl FamilyHooks for Hooks {
     }
 
     fn rider_jump(
-        ents: &mut crate::entities::Entities,
-        env: &mut crate::survival::player::Env<'_>,
+        ents: &mut crate::state::Entities,
+        env: &mut crate::state::context::Env<'_>,
         vehicle: EntityId,
         _strength: i32,
     ) {
@@ -958,6 +830,7 @@ impl FamilyHooks for Hooks {
     }
 
     fn breed_offspring(
+        data: Option<&soulshale_gamedata::GameData>,
         parent: &MobData,
         partner: &MobData,
         child: &mut MobData,
@@ -965,7 +838,7 @@ impl FamilyHooks for Hooks {
     ) {
         match parent.kind {
             Kind::Llama | Kind::TraderLlama => {
-                llama::breed_offspring(parent, partner, child, random)
+                llama::breed_offspring(parent, partner, child, random);
             }
             k if is_horse(k) => horse::breed_offspring(parent, partner, child, random),
             Kind::Wolf | Kind::Cat => {
@@ -985,7 +858,7 @@ impl FamilyHooks for Hooks {
                     }
                 }
                 if child.kind == Kind::Wolf {
-                    st_mut(child).sound_variant = wolf::random_sound_variant(random);
+                    st_mut(child).sound_variant = wolf::random_sound_variant(data, random);
                 }
             }
             Kind::Fox => fox::breed_offspring(parent, partner, child, random),
@@ -1015,7 +888,7 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn save(m: &MobData, out: &mut Compound) {
+    fn save(_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
         save_ageable(m, out);
         if is_horse(m.kind) || m.kind == Kind::Wolf || m.kind == Kind::Panda {
             save_attributes(m, out);
@@ -1043,7 +916,7 @@ impl FamilyHooks for Hooks {
             k if is_horse(k) => horse::load(m, tag),
             Kind::Wolf => wolf::load(m, tag),
             Kind::Cat => feline::cat_load(m, tag),
-            Kind::Ocelot => st_mut(m).trusting = boolean(tag, "Trusting"),
+            Kind::Ocelot => st_mut(m).trusting = tag.get_bool_or("Trusting", false),
             Kind::Parrot => m.variant = int(tag, "Variant").unwrap_or(0).clamp(0, 4),
             Kind::Fox => fox::load(m, tag),
             Kind::Panda => panda::load(m, tag),
@@ -1135,6 +1008,13 @@ impl FamilyHooks for Hooks {
     fn goal_can_continue(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
         match g {
             Goal::Idle => false,
+            // NonTameRandomTargetGoal rechecks the full targeting conditions every time.
+            Goal::Guard(Cond::NotTame, CommonGoal::NearestAttackable { found, filter, .. }) => {
+                let range = t.mob_ref().attrs.follow_range;
+                found.is_some_and(|id| {
+                    filter(t, id) && crate::mob::common::test_combat(t, id, range, true)
+                })
+            }
             Goal::Guard(c, cg) => cond_holds(t, *c) && crate::mob::common::can_continue(t, cg),
             Goal::TamePanic { .. } => !t.nav_ref().is_done(),
             Goal::Horse(g) => horse::can_continue(t, g),
@@ -1217,7 +1097,11 @@ impl FamilyHooks for Hooks {
 fn climb_powder_snow_can_use(t: &Tick<'_, '_>) -> bool {
     let m = t.mob_ref();
     if !(m.was_in_powder_snow || m.in_powder_snow)
-        || !crate::effect::entity_in_tag(m.kind.type_id(), "minecraft:powder_snow_walkable_mobs")
+        || !crate::status::entity_in_tag(
+            t.level.game_data(),
+            m.kind.type_id(),
+            soulshale_data::tags::entity_type::POWDER_SNOW_WALKABLE_MOBS,
+        )
     {
         return false;
     }
@@ -1238,14 +1122,13 @@ fn should_panic(t: &Tick<'_, '_>, env_only: bool) -> bool {
         return false;
     };
     if env_only {
-        t.env.types.is(
-            kind,
-            crate::survival::damage::tag::PANIC_ENVIRONMENTAL_CAUSES,
-        )
+        t.env
+            .types
+            .is(kind, crate::state::damage::tag::PANIC_ENVIRONMENTAL_CAUSES)
     } else {
         t.env
             .types
-            .is(kind, crate::survival::damage::tag::PANIC_CAUSES)
+            .is(kind, crate::state::damage::tag::PANIC_CAUSES)
     }
 }
 
@@ -1267,50 +1150,8 @@ pub fn teleport_to_owner_if_far(t: &mut Tick<'_, '_>) {
     }
 }
 
-/// The nearest live, non-spectator player within `range` of the mob that `test` accepts
-/// (`getNearestPlayer(forNonCombat().range(range))`).
-pub fn nearest_player(
-    t: &mut Tick<'_, '_>,
-    range: f64,
-    test: impl Fn(&crate::player::PlayerData) -> bool,
-) -> Option<EntityId> {
-    let p = t.pos();
-    let area = soulshale_base::Aabb::new(
-        p.x - range,
-        p.y - range,
-        p.z - range,
-        p.x + range,
-        p.y + range,
-        p.z + range,
-    );
-    let mut ids = std::mem::take(&mut t.cx.ids);
-    ids.clear();
-    t.ents.store.for_each_in(&area, true, |id| ids.push(id));
-    let mut best: Option<(EntityId, f64)> = None;
-    for &id in &ids {
-        let Some(pd) = t.ents.player(id) else {
-            continue;
-        };
-        if pd.survival.is_dead_or_dying()
-            || pd.game_mode == soulshale_config::GameMode::Spectator
-            || !test(pd)
-        {
-            continue;
-        }
-        let Some(e) = t.ents.store.get(id) else {
-            continue;
-        };
-        let d = e.pos().distance_to_sqr(p);
-        if d <= range * range && best.is_none_or(|(_, b)| d < b) {
-            best = Some((id, d));
-        }
-    }
-    t.cx.ids = ids;
-    best.map(|(id, _)| id)
-}
-
 /// Whether a player holds a matching stack in either hand.
-pub fn holds(pd: &crate::player::PlayerData, test: impl Fn(&ItemStack) -> bool) -> bool {
+pub fn holds(pd: &crate::state::PlayerData, test: impl Fn(&ItemStack) -> bool) -> bool {
     [
         crate::item::EquipmentSlot::MainHand,
         crate::item::EquipmentSlot::OffHand,
@@ -1344,17 +1185,6 @@ pub fn in_water_or_rain(t: &Tick<'_, '_>) -> bool {
         || (t.env.raining_at)(BlockPos::containing(p.x, t.aabb().max_y, p.z))
 }
 
-/// `random.nextGaussian` stand-in for particles is not needed server-side; the helper picks a
-/// random point near the mob for drops.
-pub fn drop_at(t: &mut Tick<'_, '_>, stack: ItemStack) {
-    crate::mob::equipment::spawn_at_location(t, stack, 0.0);
-}
-
-/// A damage source of `kind` caused by the ticking mob.
-pub fn mob_source(t: &Tick<'_, '_>, kind: crate::survival::damage::DamageKind) -> DamageSource {
-    crate::mob::combat::entity_source(t.ents, kind, t.id, t.id)
-}
-
 /// Shorthand for the goal selector constructors.
 pub use goals::{Goal as G, MeleeKind, TemptItems};
 
@@ -1380,7 +1210,7 @@ pub fn following_owner_malus(kind: Kind) -> &'static MalusTable {
         (PathType::Water, 0.0),
         (PathType::FireInNeighbor, -1.0),
         (PathType::Fire, -1.0),
-        (PathType::Cocoa, -1.0),
+        (PathType::AvoidInAir, -1.0),
     ];
     match kind {
         Kind::Wolf => WOLF,

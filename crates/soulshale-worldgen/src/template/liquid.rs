@@ -1,11 +1,10 @@
 //! `LiquidBlockContainer.placeLiquid` for the blocks templates waterlog.
 
-use std::sync::OnceLock;
-
 use soulshale_base::BlockPos;
+use soulshale_data::block::property::{LIT, SLAB_TYPE, WATERLOGGED};
+use soulshale_data::block::values::SlabType;
 use soulshale_data::block::{BlockState, ids};
 use soulshale_data::fluid::FluidState;
-use soulshale_data::registry::Registry;
 
 use crate::feature::region::{WorldGenRegion, flags};
 
@@ -15,12 +14,9 @@ pub fn is_source(fluid: FluidState) -> bool {
     !fluid.is_empty() && fluid.info().source
 }
 
-/// `fluidState.is(Fluids.WATER)`: still (source) water.
+/// `fluidState.isSourceOfType(Fluids.WATER)` (pre-26.4 `is(Fluids.WATER)`).
 pub fn is_water(fluid: FluidState) -> bool {
-    static WATER: OnceLock<Option<u16>> = OnceLock::new();
-    let water = *WATER
-        .get_or_init(|| Registry::by_name("minecraft:fluid").and_then(|r| r.id("minecraft:water")));
-    !fluid.is_empty() && Some(fluid.info().fluid) == water
+    crate::feature::kinds::terrain::is_still_water(fluid)
 }
 
 /// `state.getBlock() instanceof LiquidBlockContainer`: every `SimpleWaterloggedBlock` (the
@@ -31,7 +27,7 @@ pub fn is_liquid_block_container(state: BlockState) -> bool {
         || block == ids::KELP_PLANT
         || block == ids::SEAGRASS
         || block == ids::TALL_SEAGRASS
-        || state.value("waterlogged").is_some()
+        || state.get(WATERLOGGED).is_some()
 }
 
 /// `((LiquidBlockContainer) state.getBlock()).placeLiquid(level, pos, state, fluidState)`:
@@ -51,26 +47,25 @@ pub fn place_liquid(
     {
         return false;
     }
-    if state.value("type") == Some("double") {
+    if state.get(SLAB_TYPE) == Some(SlabType::Double) {
         // `SlabBlock.placeLiquid`.
         return false;
     }
-    if state.value("waterlogged") != Some("false") || !is_water(fluid) {
+    if state.get(WATERLOGGED) != Some(false) || !is_water(fluid) {
         return false;
     }
-    let waterlogged = state.with("waterlogged", "true").unwrap_or(state);
+    let waterlogged = state.with(WATERLOGGED, true).unwrap_or(state);
     let name = block.name();
     let new_state = if block == ids::CAMPFIRE || block == ids::SOUL_CAMPFIRE {
         // `CampfireBlock.placeLiquid`: always unlit.
-        waterlogged.with("lit", "false").unwrap_or(waterlogged)
-    } else if name.ends_with("candle") && state.value("lit") == Some("true") {
+        waterlogged.with(LIT, false).unwrap_or(waterlogged)
+    } else if name.ends_with("candle") && state.get(LIT) == Some(true) {
         // `CandleBlock.placeLiquid` → `AbstractCandleBlock.extinguish` (`setBlock` flags 11).
-        waterlogged.with("lit", "false").unwrap_or(waterlogged)
+        waterlogged.with(LIT, false).unwrap_or(waterlogged)
     } else {
         waterlogged
     };
     level.set_block(pos, new_state, flags::ALL);
-    // `Fluids.WATER`.
-    level.schedule_fluid_tick(pos, 2);
+    level.schedule_fluid_tick(pos, crate::feature::kinds::terrain::fluid_water());
     true
 }

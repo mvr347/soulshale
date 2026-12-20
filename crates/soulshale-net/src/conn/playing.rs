@@ -2,17 +2,37 @@
 //! (Vanilla's `switchToConfig`).
 
 use super::{Conn, End, Result, exceeded_rate, kick};
+use crate::outbound::Session;
 use crate::player::{Injected, Joined};
-use soulshale_protocol::Inbound;
 use soulshale_protocol::State;
 use soulshale_protocol::packets::common::ClientInfo;
 use soulshale_protocol::packets::play;
 use soulshale_protocol::sets::ServerboundPlay;
 use soulshale_protocol::text::Component;
 use soulshale_protocol::types::GameProfile;
+use soulshale_protocol::{Inbound, InboundSender, Offer, Packet, Reader};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::time::Instant;
+
+/// How often an operator's burst that filled the inbound queue looks for room again: half a
+/// tick, so the world never waits for it.
+const QUEUE_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Only a valid position dropped by a play listener can leave a flying client out of sync.
+/// Never pass the rejected coordinates to the world.
+pub(super) fn note_drop(play: Option<&InboundSender>, body: &[u8]) {
+    use play::serverbound::{MovePlayerPos, MovePlayerPosRot};
+    if let Some(tx) = play
+        && matches!(
+            Reader::new(body).varint(),
+            Ok(MovePlayerPos::ID | MovePlayerPosRot::ID)
+        )
+        && ServerboundPlay::decode(body).is_ok()
+    {
+        tx.position_dropped();
+    }
+}
 
 impl Conn {
     /// Play, and back through configuration into play as often as the world sends the player
@@ -83,7 +103,12 @@ impl Conn {
         }
         let mut seq: u64 = 0;
         loop {
-            let packet = self.recv(ServerboundPlay::decode).await?;
+            let Some(packet) = self
+                .recv_or_released(ServerboundPlay::decode, Some(&tx))
+                .await?
+            else {
+                continue;
+            };
             if self.out.is_closed() {
                 return Err(End::Closed(None));
             }
@@ -120,15 +145,49 @@ impl Conn {
                         self.resource_pack_answer(p.action)?;
                     }
                     seq = seq.wrapping_add(1);
-                    if !tx.try_send(Inbound { seq, packet }) {
-                        // The world is not draining this connection fast enough (SEC-17).
-                        log::warn!(
-                            "{} sent more packets than the server handles: {} wait",
-                            self.who(),
-                            self.shared.config.max_inbound_packets
-                        );
-                        return Err(exceeded_rate());
+                    self.queue(&tx, &session, Inbound { seq, packet }).await?;
+                }
+            }
+        }
+    }
+
+    /// Queues a packet for the world. A full queue means the world is not draining this
+    /// connection fast enough (SEC-17): a player is kicked, an operator's burst (a schematic
+    /// pasted with commands) waits until the world took packets, so nothing is lost or
+    /// reordered and the queue stays bounded. A packet arriving after the world dropped the
+    /// queue is not handled.
+    async fn queue(
+        &mut self,
+        tx: &InboundSender,
+        session: &Session,
+        mut inbound: Inbound,
+    ) -> Result<()> {
+        loop {
+            match tx.offer(inbound) {
+                Offer::Queued => return Ok(()),
+                Offer::Full(back) if self.details.rate_exempt() => {
+                    inbound = back;
+                    tokio::time::sleep(QUEUE_RETRY).await;
+                    if self.out.is_closed() {
+                        return Err(End::Closed(None));
                     }
+                    // The world took the player out: it handles no more of its packets.
+                    if session.has_ended() {
+                        return Ok(());
+                    }
+                }
+                // The world took the player out (it drops the queue before it ends the
+                // session or closes the connection, `waitingForSwitchToConfig`): like
+                // Vanilla's `shouldHandleMessage`, the packet is not handled. Not the client
+                // sending too much.
+                Offer::Closed => return Ok(()),
+                Offer::Full(_) => {
+                    log::warn!(
+                        "{} sent more packets than the server handles: {} wait",
+                        self.who(),
+                        self.shared.config.max_inbound_packets
+                    );
+                    return Err(exceeded_rate());
                 }
             }
         }

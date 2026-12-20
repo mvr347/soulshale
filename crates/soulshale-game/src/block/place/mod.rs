@@ -29,9 +29,14 @@
 mod attached;
 mod building;
 pub use building::copper_chest_from_block;
+use soulshale_base::jcast;
 mod functional;
 mod plants;
 mod signal;
+#[allow(
+    dead_code,
+    reason = "the generated table lists every tag placement reads, also those no rule reads yet"
+)]
 pub mod tags;
 pub mod util;
 
@@ -62,6 +67,11 @@ pub trait BlockReader {
     fn within_border(&self, _pos: BlockPos) -> bool {
         true
     }
+    /// The live level, for placement rules that read block entities; `None` for readers
+    /// without one.
+    fn level(&self) -> Option<&crate::state::Level> {
+        None
+    }
 }
 
 /// `BlockPlaceContext`: a block item used on a block.
@@ -70,6 +80,10 @@ pub struct PlaceContext {
     /// Where the block goes (`BlockPlaceContext.getClickedPos`: the clicked block if it is
     /// replaceable (`replace_clicked`), else clicked + face).
     pub pos: BlockPos,
+    #[allow(
+        dead_code,
+        reason = "`BlockPlaceContext` keeps the clicked block; no rule reads it yet"
+    )]
     pub clicked_pos: BlockPos,
     pub face: Direction,
     /// Absolute click location (`BlockHitResult.getLocation`).
@@ -123,6 +137,7 @@ impl PlaceContext {
 
     /// `BlockPlaceContext.at(context, pos, direction)`: a context aimed at the `direction` face
     /// of `pos`.
+    #[must_use]
     pub fn at(&self, pos: BlockPos, direction: Direction, level: &dyn BlockReader) -> PlaceContext {
         let hit = Vec3::new(
             f64::from(pos.x) + 0.5 + f64::from(direction.step_x()) * 0.5,
@@ -145,24 +160,6 @@ impl PlaceContext {
     /// `BlockPlaceContext.canPlace()`.
     pub fn can_place(&self, level: &dyn BlockReader) -> bool {
         self.replace_clicked || can_be_replaced(level.state(self.pos), self)
-    }
-
-    /// `getClickedFace()`.
-    #[inline]
-    pub fn clicked_face(&self) -> Direction {
-        self.face
-    }
-
-    /// `getClickLocation()`.
-    #[inline]
-    pub fn click_location(&self) -> Vec3 {
-        self.hit
-    }
-
-    /// `isSecondaryUseActive()`.
-    #[inline]
-    pub fn is_secondary_use_active(&self) -> bool {
-        self.sneaking
     }
 
     /// `getRotation()`: the player's yaw.
@@ -195,7 +192,7 @@ impl PlaceContext {
 
     /// `Direction.orderedByNearest(player)`.
     pub fn ordered_by_nearest(&self) -> [Direction; 6] {
-        let to_rad = (std::f64::consts::PI / 180.0) as f32;
+        let to_rad = jcast::d2f(std::f64::consts::PI / 180.0);
         let pitch = self.x_rot * to_rad;
         let yaw = -self.y_rot * to_rad;
         let pitch_sin = soulshale_base::math::sin(f64::from(pitch));
@@ -285,278 +282,99 @@ enum Group {
 fn group(kind: BlockKind) -> Group {
     use BlockKind as K;
     match kind {
-        K::AirBlock
-        | K::AmethystBlock
-        | K::Block
-        | K::BonemealableFeaturePlacerBlock
-        | K::BuddingAmethystBlock
-        | K::CartographyTableBlock
-        | K::ColoredFallingBlock
-        | K::CraftingTableBlock
-        | K::CryingObsidianBlock
-        | K::DragonEggBlock
-        | K::DropExperienceBlock
-        | K::HalfTransparentBlock
-        | K::HoneyBlock
-        | K::IceBlock
-        | K::InfestedBlock
-        | K::MagmaBlock
-        | K::MudBlock
-        | K::NetherrackBlock
-        | K::NyliumBlock
-        | K::PoweredBlock
-        | K::PumpkinBlock
-        | K::RootedDirtBlock
-        | K::SandBlock
-        | K::SculkBlock
-        | K::SlimeBlock
-        | K::SmithingTableBlock
-        | K::SoulSandBlock
-        | K::SpongeBlock
-        | K::WetSpongeBlock
-        | K::StainedGlassBlock
-        | K::TintedGlassBlock
-        | K::TransparentBlock
-        | K::StructureVoidBlock
-        | K::WeatheringCopperFullBlock
-        | K::WebBlock
-        | K::PowderSnowBlock
-        | K::BeaconBlock
-        | K::EnchantingTableBlock
-        | K::SpawnerBlock
-        | K::RedStoneOreBlock => Group::Default,
-
-        K::StairBlock
-        | K::WeatheringCopperStairBlock
-        | K::SlabBlock
-        | K::WeatheringCopperSlabBlock
-        | K::FenceBlock
-        | K::FenceGateBlock
-        | K::WallBlock
-        | K::IronBarsBlock
-        | K::WeatheringCopperBarsBlock
-        | K::StainedGlassPaneBlock
-        | K::DoorBlock
-        | K::WeatheringCopperDoorBlock
-        | K::TrapDoorBlock
-        | K::WeatheringCopperTrapDoorBlock
-        | K::RotatedPillarBlock
-        | K::InfestedRotatedPillarBlock
-        | K::HayBlock
-        | K::ChainBlock
-        | K::WeatheringCopperChainBlock
-        | K::CreakingHeartBlock
-        | K::GlazedTerracottaBlock
-        | K::LadderBlock
-        | K::CarpetBlock
-        | K::WoolCarpetBlock
-        | K::MossyCarpetBlock
-        | K::ScaffoldingBlock
-        | K::SnowLayerBlock
-        | K::BedBlock
-        | K::StrawBedBlock
-        | K::ChestBlock
-        | K::TrappedChestBlock
-        | K::CopperChestBlock
-        | K::WeatheringCopperChestBlock
-        | K::EnderChestBlock
-        | K::ShelfBlock
-        | K::WaterloggedTransparentBlock
-        | K::WeatheringCopperGrateBlock
-        | K::BarrierBlock
-        | K::LightBlock
-        | K::HeavyCoreBlock
-        | K::ConduitBlock
-        | K::DecoratedPotBlock
-        | K::CopperGolemStatueBlock
-        | K::WeatheringCopperGolemStatueBlock
-        | K::LanternBlock
-        | K::WeatheringLanternBlock
-        | K::HugeMushroomBlock
-        | K::LeavesBlock
-        | K::MangroveLeavesBlock
-        | K::TintedParticleLeavesBlock
-        | K::UntintedParticleLeavesBlock
-        | K::ChorusPlantBlock
-        | K::AnvilBlock
-        | K::MangroveRootsBlock
-        | K::CakeBlock
-        | K::FlowerPotBlock
-        | K::GrassBlock
-        | K::MyceliumBlock
-        | K::SnowyBlock
-        | K::FarmlandBlock
-        | K::PathBlock
-        | K::ConcretePowderBlock => Group::Building,
-
-        K::TorchBlock
-        | K::WallTorchBlock
-        | K::RedstoneTorchBlock
-        | K::RedstoneWallTorchBlock
-        | K::StandingSignBlock
-        | K::WallSignBlock
-        | K::CeilingHangingSignBlock
-        | K::WallHangingSignBlock
-        | K::BannerBlock
-        | K::WallBannerBlock
-        | K::SkullBlock
-        | K::WallSkullBlock
-        | K::WitherSkullBlock
-        | K::WitherWallSkullBlock
-        | K::PlayerHeadBlock
-        | K::PlayerWallHeadBlock
-        | K::PiglinWallSkullBlock
-        | K::ButtonBlock
-        | K::LeverBlock
-        | K::GrindstoneBlock
-        | K::BellBlock
-        | K::EndRodBlock
-        | K::LightningRodBlock
-        | K::WeatheringLightningRodBlock
-        | K::AmethystClusterBlock
-        | K::CocoaBlock
-        | K::TripWireHookBlock
-        | K::TripWireBlock
-        | K::ShelfMushroomBlock
-        | K::PointedDripstoneBlock
-        | K::SulfurSpikeBlock
-        | K::MultifaceBlock
-        | K::GlowLichenBlock
-        | K::SculkVeinBlock
-        | K::VineBlock
-        | K::HangingRootsBlock
-        | K::SporeBlossomBlock
-        | K::HangingMossBlock
-        | K::CaveVinesBlock
-        | K::CaveVinesPlantBlock
-        | K::WeepingVinesBlock
-        | K::WeepingVinesPlantBlock
-        | K::TwistingVinesBlock
-        | K::TwistingVinesPlantBlock
-        | K::KelpBlock
-        | K::KelpPlantBlock
-        | K::CandleBlock
-        | K::CandleCakeBlock
-        | K::SeaPickleBlock => Group::Attached,
-
-        K::BushBlock
-        | K::FlowerBlock
-        | K::WitherRoseBlock
-        | K::EyeblossomBlock
-        | K::TallGrassBlock
-        | K::FireflyBushBlock
-        | K::DryVegetationBlock
-        | K::ShortDryGrassBlock
-        | K::TallDryGrassBlock
-        | K::SaplingBlock
-        | K::AzaleaBlock
-        | K::MangrovePropaguleBlock
-        | K::MushroomBlock
-        | K::NetherFungusBlock
-        | K::NetherRootsBlock
-        | K::NetherSproutsBlock
-        | K::CropBlock
-        | K::CarrotBlock
-        | K::PotatoBlock
-        | K::BeetrootBlock
-        | K::TorchflowerCropBlock
-        | K::PitcherCropBlock
-        | K::StemBlock
-        | K::AttachedStemBlock
-        | K::NetherWartBlock
-        | K::SweetBerryBushBlock
-        | K::DoublePlantBlock
-        | K::TallFlowerBlock
-        | K::TallSeagrassBlock
-        | K::SmallDripleafBlock
-        | K::BigDripleafBlock
-        | K::BigDripleafStemBlock
-        | K::SugarCaneBlock
-        | K::CactusBlock
-        | K::CactusFlowerBlock
-        | K::BambooStalkBlock
-        | K::BambooSaplingBlock
-        | K::SeagrassBlock
-        | K::CoralPlantBlock
-        | K::BaseCoralPlantBlock
-        | K::CoralFanBlock
-        | K::BaseCoralFanBlock
-        | K::CoralWallFanBlock
-        | K::BaseCoralWallFanBlock
-        | K::CoralBlock
-        | K::LilyPadBlock
-        | K::FrogspawnBlock
-        | K::FlowerBedBlock
-        | K::LeafLitterBlock
-        | K::TurtleEggBlock
-        | K::SnifferEggBlock
-        | K::ChorusFlowerBlock
-        | K::DriedGhastBlock
-        | K::PotentSulfurBlock => Group::Plants,
-
-        K::RedstoneWireBlock
-        | K::RepeaterBlock
-        | K::ComparatorBlock
-        | K::ObserverBlock
-        | K::PistonBaseBlock
-        | K::PistonHeadBlock
-        | K::MovingPistonBlock
-        | K::DispenserBlock
-        | K::DropperBlock
-        | K::CrafterBlock
-        | K::HopperBlock
-        | K::RailBlock
-        | K::PoweredRailBlock
-        | K::DetectorRailBlock
-        | K::PressurePlateBlock
-        | K::WeightedPressurePlateBlock
-        | K::DaylightDetectorBlock
-        | K::TargetBlock
-        | K::LecternBlock
-        | K::NoteBlock
-        | K::RedstoneLampBlock
-        | K::CopperBulbBlock
-        | K::WeatheringCopperBulbBlock
-        | K::TntBlock
-        | K::CommandBlock
-        | K::StructureBlock
-        | K::JigsawBlock
-        | K::TestBlock
-        | K::TestInstanceBlock
-        | K::SculkSensorBlock
-        | K::CalibratedSculkSensorBlock
-        | K::SculkShriekerBlock
-        | K::SculkCatalystBlock
-        | K::FurnaceBlock
-        | K::BlastFurnaceBlock
-        | K::SmokerBlock
-        | K::BarrelBlock
-        | K::BeehiveBlock
-        | K::CampfireBlock
-        | K::ChiseledBookShelfBlock
-        | K::LoomBlock
-        | K::StonecutterBlock
-        | K::CarvedPumpkinBlock
-        | K::EndPortalFrameBlock
-        | K::ShulkerBoxBlock
-        | K::VaultBlock
-        | K::TrialSpawnerBlock
-        | K::BrewingStandBlock
-        | K::ComposterBlock
-        | K::JukeboxBlock
-        | K::RespawnAnchorBlock
-        | K::CauldronBlock
-        | K::LavaCauldronBlock
-        | K::LayeredCauldronBlock
-        | K::BrushableBlock
-        | K::FireBlock
-        | K::SoulFireBlock
-        | K::BubbleColumnBlock
-        | K::LiquidBlock
-        | K::NetherPortalBlock
-        | K::EndPortalBlock
-        | K::EndGatewayBlock
-        | K::FrostedIceBlock => Group::Functional,
+        K::AirBlock | K::AmethystBlock | K::Block => Group::Default,
+        K::BonemealableFeaturePlacerBlock | K::BuddingAmethystBlock => Group::Default,
+        K::CartographyTableBlock | K::ColoredFallingBlock | K::CraftingTableBlock => Group::Default,
+        K::CryingObsidianBlock | K::DragonEggBlock | K::DropExperienceBlock => Group::Default,
+        K::HalfTransparentBlock | K::HoneyBlock | K::IceBlock | K::InfestedBlock => Group::Default,
+        K::MagmaBlock | K::MudBlock | K::NetherrackBlock | K::NyliumBlock => Group::Default,
+        K::PoweredBlock | K::PumpkinBlock | K::RootedDirtBlock | K::SandBlock => Group::Default,
+        K::SculkBlock | K::SlimeBlock | K::SmithingTableBlock | K::SoulSandBlock => Group::Default,
+        K::SpongeBlock | K::WetSpongeBlock | K::StainedGlassBlock => Group::Default,
+        K::TintedGlassBlock | K::TransparentBlock | K::StructureVoidBlock => Group::Default,
+        K::WeatheringCopperFullBlock | K::WebBlock | K::PowderSnowBlock => Group::Default,
+        K::BeaconBlock | K::EnchantingTableBlock | K::SpawnerBlock => Group::Default,
+        K::RedStoneOreBlock => Group::Default,
+        // TODO(#48): 26.4 brittle ice; its cracking under entities is not built yet.
+        K::BrittleIceBlock => Group::Default,
+        K::StairBlock | K::WeatheringCopperStairBlock | K::SlabBlock => Group::Building,
+        K::WeatheringCopperSlabBlock | K::FenceBlock | K::FenceGateBlock => Group::Building,
+        K::WallBlock | K::IronBarsBlock | K::WeatheringCopperBarsBlock => Group::Building,
+        K::StainedGlassPaneBlock | K::DoorBlock | K::WeatheringCopperDoorBlock => Group::Building,
+        K::TrapDoorBlock | K::WeatheringCopperTrapDoorBlock => Group::Building,
+        K::RotatedPillarBlock | K::InfestedRotatedPillarBlock | K::HayBlock => Group::Building,
+        K::ChainBlock | K::WeatheringCopperChainBlock | K::CreakingHeartBlock => Group::Building,
+        K::GlazedTerracottaBlock | K::LadderBlock | K::CarpetBlock => Group::Building,
+        K::WoolCarpetBlock | K::MossyCarpetBlock | K::ScaffoldingBlock => Group::Building,
+        K::SnowLayerBlock | K::BedBlock | K::StrawBedBlock | K::ChestBlock => Group::Building,
+        K::TrappedChestBlock | K::CopperChestBlock => Group::Building,
+        K::WeatheringCopperChestBlock | K::EnderChestBlock | K::ShelfBlock => Group::Building,
+        K::WaterloggedTransparentBlock | K::WeatheringCopperGrateBlock => Group::Building,
+        K::BarrierBlock | K::LightBlock | K::HeavyCoreBlock | K::ConduitBlock => Group::Building,
+        K::DecoratedPotBlock | K::CopperGolemStatueBlock => Group::Building,
+        K::WeatheringCopperGolemStatueBlock | K::LanternBlock => Group::Building,
+        K::WeatheringLanternBlock | K::HugeMushroomBlock | K::LeavesBlock => Group::Building,
+        K::MangroveLeavesBlock | K::TintedParticleLeavesBlock => Group::Building,
+        K::UntintedParticleLeavesBlock | K::ChorusPlantBlock | K::AnvilBlock => Group::Building,
+        K::MangroveRootsBlock | K::CakeBlock | K::FlowerPotBlock | K::GrassBlock => Group::Building,
+        K::MyceliumBlock | K::SnowyBlock | K::FarmlandBlock | K::PathBlock => Group::Building,
+        K::ConcretePowderBlock => Group::Building,
+        K::TorchBlock | K::WallTorchBlock | K::RedstoneTorchBlock => Group::Attached,
+        K::RedstoneWallTorchBlock | K::StandingSignBlock | K::WallSignBlock => Group::Attached,
+        K::CeilingHangingSignBlock | K::WallHangingSignBlock | K::BannerBlock => Group::Attached,
+        K::WallBannerBlock | K::SkullBlock | K::WallSkullBlock => Group::Attached,
+        K::WitherSkullBlock | K::WitherWallSkullBlock | K::PlayerHeadBlock => Group::Attached,
+        K::PlayerWallHeadBlock | K::PiglinWallSkullBlock | K::ButtonBlock => Group::Attached,
+        K::LeverBlock | K::GrindstoneBlock | K::BellBlock | K::EndRodBlock => Group::Attached,
+        K::LightningRodBlock | K::WeatheringLightningRodBlock => Group::Attached,
+        K::AmethystClusterBlock | K::CocoaBlock | K::TripWireHookBlock => Group::Attached,
+        K::TripWireBlock | K::ShelfMushroomBlock | K::PointedDripstoneBlock => Group::Attached,
+        K::SulfurSpikeBlock | K::MultifaceBlock | K::GlowLichenBlock => Group::Attached,
+        K::IcicleBlock | K::IceCrystalBlock => Group::Attached,
+        K::SculkVeinBlock | K::VineBlock | K::HangingRootsBlock => Group::Attached,
+        K::SporeBlossomBlock | K::HangingMossBlock | K::CaveVinesBlock => Group::Attached,
+        K::CaveVinesPlantBlock | K::WeepingVinesBlock => Group::Attached,
+        K::WeepingVinesPlantBlock | K::TwistingVinesBlock => Group::Attached,
+        K::TwistingVinesPlantBlock | K::KelpBlock | K::KelpPlantBlock => Group::Attached,
+        K::CandleBlock | K::CandleCakeBlock | K::SeaPickleBlock => Group::Attached,
+        K::BushBlock | K::FlowerBlock | K::WitherRoseBlock | K::EyeblossomBlock => Group::Plants,
+        K::TallGrassBlock | K::FireflyBushBlock | K::DryVegetationBlock => Group::Plants,
+        K::ShortDryGrassBlock | K::TallDryGrassBlock | K::SaplingBlock => Group::Plants,
+        K::AzaleaBlock | K::MangrovePropaguleBlock | K::MushroomBlock => Group::Plants,
+        K::NetherFungusBlock | K::NetherRootsBlock | K::NetherSproutsBlock => Group::Plants,
+        K::CropBlock | K::CarrotBlock | K::PotatoBlock | K::BeetrootBlock => Group::Plants,
+        K::TorchflowerCropBlock | K::PitcherCropBlock | K::StemBlock => Group::Plants,
+        K::AttachedStemBlock | K::NetherWartBlock | K::SweetBerryBushBlock => Group::Plants,
+        K::DoublePlantBlock | K::TallFlowerBlock | K::TallSeagrassBlock => Group::Plants,
+        K::SmallDripleafBlock | K::BigDripleafBlock | K::BigDripleafStemBlock => Group::Plants,
+        K::SugarCaneBlock | K::CactusBlock | K::CactusFlowerBlock => Group::Plants,
+        K::BambooStalkBlock | K::BambooSaplingBlock | K::SeagrassBlock => Group::Plants,
+        K::CoralPlantBlock | K::BaseCoralPlantBlock | K::CoralFanBlock => Group::Plants,
+        K::BaseCoralFanBlock | K::CoralWallFanBlock | K::BaseCoralWallFanBlock => Group::Plants,
+        K::CoralBlock | K::LilyPadBlock | K::FrogspawnBlock | K::FlowerBedBlock => Group::Plants,
+        K::LeafLitterBlock | K::TurtleEggBlock | K::SnifferEggBlock => Group::Plants,
+        K::ChorusFlowerBlock | K::DriedGhastBlock | K::PotentSulfurBlock => Group::Plants,
+        K::RedstoneWireBlock | K::RepeaterBlock | K::ComparatorBlock => Group::Functional,
+        K::ObserverBlock | K::PistonBaseBlock | K::PistonHeadBlock => Group::Functional,
+        K::MovingPistonBlock | K::DispenserBlock | K::DropperBlock => Group::Functional,
+        K::CrafterBlock | K::HopperBlock | K::RailBlock | K::PoweredRailBlock => Group::Functional,
+        K::DetectorRailBlock | K::PressurePlateBlock => Group::Functional,
+        K::WeightedPressurePlateBlock | K::DaylightDetectorBlock => Group::Functional,
+        K::TargetBlock | K::LecternBlock | K::NoteBlock | K::RedstoneLampBlock => Group::Functional,
+        K::CopperBulbBlock | K::WeatheringCopperBulbBlock | K::TntBlock => Group::Functional,
+        K::CommandBlock | K::StructureBlock | K::JigsawBlock | K::TestBlock => Group::Functional,
+        K::TestInstanceBlock | K::SculkSensorBlock => Group::Functional,
+        K::CalibratedSculkSensorBlock | K::SculkShriekerBlock => Group::Functional,
+        K::SculkCatalystBlock | K::FurnaceBlock | K::BlastFurnaceBlock => Group::Functional,
+        K::SmokerBlock | K::BarrelBlock | K::BeehiveBlock | K::CampfireBlock => Group::Functional,
+        K::ChiseledBookShelfBlock | K::LoomBlock | K::StonecutterBlock => Group::Functional,
+        K::CarvedPumpkinBlock | K::EndPortalFrameBlock | K::ShulkerBoxBlock => Group::Functional,
+        K::VaultBlock | K::TrialSpawnerBlock | K::BrewingStandBlock => Group::Functional,
+        K::ComposterBlock | K::JukeboxBlock | K::RespawnAnchorBlock => Group::Functional,
+        K::CauldronBlock | K::LavaCauldronBlock | K::LayeredCauldronBlock => Group::Functional,
+        K::BrushableBlock | K::FireBlock | K::SoulFireBlock => Group::Functional,
+        K::BubbleColumnBlock | K::LiquidBlock | K::NetherPortalBlock => Group::Functional,
+        K::EndPortalBlock | K::EndGatewayBlock | K::FrostedIceBlock => Group::Functional,
     }
 }
 
@@ -573,16 +391,17 @@ pub fn can_be_replaced(existing: BlockState, ctx: &PlaceContext) -> bool {
 
 /// `Block.getStateForPlacement(context)` of `block` (no survival check).
 fn block_state_for_placement(
+    data: Option<&soulshale_gamedata::GameData>,
     block: BlockId,
     ctx: &PlaceContext,
     level: &dyn BlockReader,
 ) -> Option<BlockState> {
     match group(block.info().kind) {
         Group::Default => Some(util::default_placement(block, ctx, level)),
-        Group::Building => building::state_for_placement(block, ctx, level),
-        Group::Attached => attached::state_for_placement(block, ctx, level),
-        Group::Plants => plants::state_for_placement(block, ctx, level),
-        Group::Functional => functional::state_for_placement(block, ctx, level),
+        Group::Building => building::state_for_placement(data, block, ctx, level),
+        Group::Attached => attached::state_for_placement(data, block, ctx, level),
+        Group::Plants => plants::state_for_placement(data, block, ctx, level),
+        Group::Functional => functional::state_for_placement(data, block, ctx, level),
     }
 }
 
@@ -592,19 +411,36 @@ pub fn horizontal_direction_of(y_rot: f32) -> Direction {
     util::from_y_rot(f64::from(y_rot))
 }
 
-/// `BaseFireBlock.getState(level, pos)`: soul fire on soul fire bases, else fire facing its
-/// flammable neighbours.
-pub fn fire_state(level: &dyn BlockReader, pos: BlockPos) -> BlockState {
-    functional::base_fire_state(level, pos)
+/// Whether placing the item's block draws a growing plant head's age from the level random
+/// (`nextInt(25)`), also when the placement then fails; a placed head takes that age.
+pub fn draws_growing_plant_age(ctx: &PlaceContext, level: &dyn BlockReader) -> bool {
+    ctx.item
+        .block()
+        .is_some_and(|b| attached::draws_growing_plant_age(b, ctx, level))
 }
 
-pub fn can_survive(state: BlockState, pos: BlockPos, level: &dyn BlockReader) -> bool {
+/// `BaseFireBlock.getState(level, pos)`: soul fire on soul fire bases, else fire facing its
+/// flammable neighbours.
+pub fn fire_state(
+    data: Option<&soulshale_gamedata::GameData>,
+    level: &dyn BlockReader,
+    pos: BlockPos,
+) -> BlockState {
+    functional::base_fire_state(data, level, pos)
+}
+
+pub fn can_survive(
+    data: Option<&soulshale_gamedata::GameData>,
+    state: BlockState,
+    pos: BlockPos,
+    level: &dyn BlockReader,
+) -> bool {
     match group(state.kind()) {
         Group::Default => true,
-        Group::Building => building::can_survive(state, pos, level),
-        Group::Attached => attached::can_survive(state, pos, level),
-        Group::Plants => plants::can_survive(state, pos, level),
-        Group::Functional => functional::can_survive(state, pos, level),
+        Group::Building => building::can_survive(data, state, pos, level),
+        Group::Attached => attached::can_survive(data, state, pos, level),
+        Group::Plants => plants::can_survive(data, state, pos, level),
+        Group::Functional => functional::can_survive(data, state, pos, level),
     }
 }
 
@@ -642,7 +478,7 @@ fn wall_variants() -> &'static [u16] {
             } else {
                 continue;
             };
-            if let Some(wall) = BlockId::by_name(&format!("minecraft:{wall}")) {
+            if let Some(wall) = BlockId::by_name(&wall) {
                 table[id] = wall.0;
             }
         }
@@ -720,7 +556,11 @@ pub fn update_placement_context_checked(
 /// `BlockItem.getPlacementState` for the held item, after `BlockPlaceContext.canPlace`: the
 /// block's state for placement (with wall variants for standing-and-wall items) if it can
 /// survive there. `None` = the item cannot place here. Entity collision is not checked.
-pub fn state_for_placement(ctx: &PlaceContext, level: &dyn BlockReader) -> Option<BlockState> {
+pub fn state_for_placement(
+    data: Option<&soulshale_gamedata::GameData>,
+    ctx: &PlaceContext,
+    level: &dyn BlockReader,
+) -> Option<BlockState> {
     let block = ctx.item.block()?;
     if !ctx.can_place(level) {
         return None;
@@ -733,13 +573,13 @@ pub fn state_for_placement(ctx: &PlaceContext, level: &dyn BlockReader) -> Optio
         } else {
             Direction::Down
         };
-        let wall_state = block_state_for_placement(wall, ctx, level);
+        let wall_state = block_state_for_placement(data, wall, ctx, level);
         for direction in ctx.nearest_looking_directions() {
             if direction == attachment.opposite() {
                 continue;
             }
             let possible = if direction == attachment {
-                block_state_for_placement(block, ctx, level)
+                block_state_for_placement(data, block, ctx, level)
             } else {
                 wall_state
             };
@@ -748,20 +588,20 @@ pub fn state_for_placement(ctx: &PlaceContext, level: &dyn BlockReader) -> Optio
             };
             // `HangingSignItem.canPlace`.
             if possible.kind() == BlockKind::WallHangingSignBlock
-                && !attached::wall_hanging_sign_can_place(possible, ctx.pos, level)
+                && !attached::wall_hanging_sign_can_place(data, possible, ctx.pos, level)
             {
                 continue;
             }
-            if can_survive(possible, ctx.pos, level) {
+            if can_survive(data, possible, ctx.pos, level) {
                 return Some(possible);
             }
         }
         return None;
     }
-    let state = block_state_for_placement(block, ctx, level)?;
+    let state = block_state_for_placement(data, block, ctx, level)?;
     // `ScaffoldingBlockItem.mustSurvive()` is false.
     let must_survive = block.info().kind != BlockKind::ScaffoldingBlock;
-    (!must_survive || can_survive(state, ctx.pos, level)).then_some(state)
+    (!must_survive || can_survive(data, state, ctx.pos, level)).then_some(state)
 }
 
 /// Blocks that `setPlacedBy` (and the item) place or change after `state` was set at `pos`: the
@@ -789,8 +629,12 @@ pub fn placed_extra(
 
 /// `BaseFireBlock.getState(level, pos)`: soul fire on soul fire bases, else fire with its
 /// faces.
-pub fn base_fire_state(level: &dyn BlockReader, pos: BlockPos) -> BlockState {
-    functional::base_fire_state(level, pos)
+pub fn base_fire_state(
+    data: Option<&soulshale_gamedata::GameData>,
+    level: &dyn BlockReader,
+    pos: BlockPos,
+) -> BlockState {
+    functional::base_fire_state(data, level, pos)
 }
 
 /// `MossyCarpetBlock.setPlacedBy`: the carpet to set (flags 3) above a pale moss carpet `state`
@@ -829,6 +673,7 @@ pub fn destroy_extra(
 }
 
 /// Air, for removals.
+#[cfg(test)]
 pub const AIR: BlockState = BlockState::AIR;
 
 /// The water source block state (for halves that leave water behind).

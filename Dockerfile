@@ -129,7 +129,7 @@ RUN mkdir -p /rootfs/data /rootfs/tmp /rootfs/bin && chown 10001:10001 /rootfs/d
 
 FROM busybox:stable-musl@sha256:3c6ae8008e2c2eedd141725c30b20d9c36b026eb796688f88205845ef17aa213 AS busybox
 
-# The glibc files soulshale-gnu and the Bukkit layer's Java runtime load, from Debian of the
+# The glibc files soulshale-gnu and the Open Bukkit Layer's Java runtime load, from Debian of the
 # target platform. Only copied, nothing runs, so no emulation.
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS debian
 FROM scratch AS glibc-amd64
@@ -202,7 +202,7 @@ EXPOSE 25565/tcp
 # Every key of soulshale.toml and server.properties can be set as SOULSHALE_<KEY>, e.g.
 # SOULSHALE_SERVER_PORT, SOULSHALE_MOTD, SOULSHALE_PERFORMANCE__TICK__PARALLEL_DIMENSIONS.
 # SOULSHALE_EULA=true accepts the Minecraft EULA. An empty variable is ignored.
-# The default profile is paper; SOULSHALE_PROFILE=vanilla gives the most exact Vanilla behaviour.
+# The default profile is balanced; SOULSHALE_PROFILE=vanilla gives the most exact Vanilla behaviour.
 # Pterodactyl: the egg deploy/pterodactyl/egg-soulshale.json (STARTUP, /home/container).
 ENV SOULSHALE_LOG=info
 # The first start downloads the Vanilla jar and generates the spawn area.

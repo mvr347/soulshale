@@ -3,18 +3,21 @@
 //! washes dye off leather, banners and shulker boxes. Rain, snow and dripstone filling are in
 //! [`super::weather`] and [`super::dripstone`].
 
-use soulshale_abi::events::cauldron_reason;
+use crate::hooks::codes::cauldron_reason;
 use soulshale_base::BlockPos;
+use soulshale_block::{PosExt, StateExt};
+use soulshale_data::block::property::LEVEL;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_data::item::ids as items;
 use soulshale_protocol::components::ids as components;
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, PlayerEffect, UseContext, sound_id};
+use crate::game_events::events;
 use crate::item::{self, ItemStack};
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{Level, SOUND_BLOCKS};
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
 use crate::stats::{Stat, StatType};
 
 /// Fills the cauldron behaviours.
@@ -42,25 +45,25 @@ pub fn may_change(
 ) -> bool {
     super::hook_events::passes(
         level,
-        soulshale_abi::events::event::CAULDRON_LEVEL_CHANGE,
-        || crate::hooks::Event {
+        crate::hooks::EventKind::CauldronLevelChange,
+        |base| crate::hooks::Event {
             pos,
             key: super::hook_events::state_text(level.block(pos)),
             state: Some(new),
             entity,
             cause: reason,
-            ..crate::hooks::Event::default()
+            ..base
         },
     )
 }
 
 /// The state of a layered cauldron one level lower (`lowerFillLevel`).
 fn lowered(state: BlockState) -> BlockState {
-    let new_level = state.int("level").unwrap_or(1) - 1;
+    let new_level = state.get(LEVEL).unwrap_or(1) - 1;
     if new_level == 0 {
         ids::CAULDRON.default_state()
     } else {
-        state.set_int("level", new_level)
+        state.set(LEVEL, new_level)
     }
 }
 
@@ -82,7 +85,7 @@ fn use_item_on(
     let water = block == ids::WATER_CAULDRON;
     // `addDefaultInteractions`: every cauldron takes the three filled buckets.
     if id == items::WATER_BUCKET {
-        let full = ids::WATER_CAULDRON.default_state().set_int("level", 3);
+        let full = ids::WATER_CAULDRON.default_state().set(LEVEL, 3);
         return empty_bucket(level, pos, ctx, stack, full, "item.bucket.empty");
     }
     if id == items::LAVA_BUCKET {
@@ -96,9 +99,7 @@ fn use_item_on(
         if is_under_water(level, pos) {
             return ItemInteraction::Done(Interaction::Consume);
         }
-        let full = ids::POWDER_SNOW_CAULDRON
-            .default_state()
-            .set_int("level", 3);
+        let full = ids::POWDER_SNOW_CAULDRON.default_state().set(LEVEL, 3);
         return empty_bucket(
             level,
             pos,
@@ -108,7 +109,7 @@ fn use_item_on(
             "item.bucket.empty_powder_snow",
         );
     }
-    let full = state.int("level") == Some(3);
+    let full = state.get(LEVEL) == Some(3);
     if block == ids::CAULDRON {
         if id == items::POTION && is_water_potion(stack) {
             let new = ids::WATER_CAULDRON.default_state();
@@ -134,8 +135,12 @@ fn use_item_on(
             return ItemInteraction::Done(Interaction::Success);
         }
     } else if water {
-        let dye_removable = crate::player::play::game_data()
-            .is_some_and(|d| d.item_in_tag(stack.item, "minecraft:cauldron_can_remove_dye"));
+        let dye_removable = level.game_data().is_some_and(|d| {
+            d.tags.item(
+                stack.item,
+                soulshale_data::tags::item::CAULDRON_CAN_REMOVE_DYE,
+            )
+        });
         if dye_removable {
             return dyed_item(level, state, pos, ctx, stack);
         }
@@ -166,8 +171,8 @@ fn use_item_on(
             }
             // The stat reads the hand stack after `createFilledResult`: a survival player's
             // last potion is gone by then (`used:air`).
-            let level_now = state.int("level").unwrap_or(1);
-            let new = state.set_int("level", level_now % 3 + 1);
+            let level_now = state.get(LEVEL).unwrap_or(1);
+            let new = state.set(LEVEL, level_now % 3 + 1);
             if !may_change(
                 level,
                 pos,
@@ -406,6 +411,10 @@ fn banner(
 
 /// `BannerPatternLayers.removeLast` of the wire value: `None` without layers, `Some(None)`
 /// when no layer is left, else the remaining layers.
+#[allow(
+    clippy::option_option,
+    reason = "None: absent; Some(None): present but empty, like Vanilla's optional of an optional"
+)]
 fn remove_last_layer(value: &[u8]) -> Option<Option<Box<[u8]>>> {
     use soulshale_protocol::codec::Reader;
     let mut r = Reader::new(value);
@@ -498,7 +507,7 @@ pub fn burning_inside(level: &mut Level, pos: BlockPos) {
     let state = if state.is(ids::POWDER_SNOW_CAULDRON) {
         ids::WATER_CAULDRON
             .default_state()
-            .set_int("level", state.int("level").unwrap_or(1))
+            .set(LEVEL, state.get(LEVEL).unwrap_or(1))
     } else if state.is(ids::WATER_CAULDRON) {
         state
     } else {

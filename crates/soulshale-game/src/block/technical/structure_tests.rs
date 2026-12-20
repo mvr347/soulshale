@@ -1,6 +1,8 @@
 //! Structure and jigsaw blocks: block entity data, saving an area into `generated/`, loading
 //! it back and the corner scan.
 
+use soulshale_data::block::property::ORIENTATION;
+use soulshale_data::block::values::FrontAndTop;
 use std::sync::Arc;
 
 use soulshale_base::BlockPos;
@@ -8,7 +10,6 @@ use soulshale_data::block::{BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::SharedPacket;
 use soulshale_protocol::packets::play::serverbound::SetStructureBlock;
-use soulshale_protocol::types::BlockPos as WirePos;
 use soulshale_worldgen::template::StructureTemplateManager;
 use soulshale_worldgen::template::structure::StructureTemplate;
 use soulshale_worldgen::template::transform::{Mirror, Rotation};
@@ -51,7 +52,7 @@ fn editor(sink: &NullSink) -> Editor<'_> {
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir =
         std::env::temp_dir().join(format!("soulshale-structure-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = soulshale_platform::fs::remove_dir_all(&dir);
     dir
 }
 
@@ -72,11 +73,7 @@ fn packet(
     size: [i32; 3],
 ) -> SetStructureBlock {
     SetStructureBlock {
-        pos: WirePos {
-            x: BLOCK.x,
-            y: BLOCK.y,
-            z: BLOCK.z,
-        },
+        pos: BLOCK,
         update_type,
         mode: match mode {
             Mode::Save => 0,
@@ -104,7 +101,10 @@ const BLOCK: BlockPos = BlockPos::new(0, -60, 0);
 fn structure_block(mode: Mode) -> BlockState {
     ids::STRUCTURE_BLOCK
         .default_state()
-        .with("mode", mode.name())
+        .with(
+            soulshale_data::block::property::STRUCTURE_MODE,
+            mode.value(),
+        )
         .expect("mode")
 }
 
@@ -155,7 +155,7 @@ fn structure_block_data_round_trips() {
 fn jigsaw_data_round_trips_and_defaults_the_joint() {
     let up = ids::JIGSAW
         .default_state()
-        .with("orientation", "up_north")
+        .with(ORIENTATION, FrontAndTop::UpNorth)
         .expect("state");
     let mut jigsaw = Jigsaw::new(up);
     jigsaw.name = "minecraft:a".to_owned();
@@ -205,7 +205,7 @@ fn saves_an_area_to_generated_and_loads_it_back() {
         &editor(&sink),
     );
     let file = generated.join("test/structure/box.nbt");
-    let bytes = std::fs::read(&file).expect("saved structure file");
+    let bytes = soulshale_platform::fs::read(&file).expect("saved structure file");
     let template = StructureTemplate::from_gzip(&bytes).expect("valid file");
     assert_eq!(template.size(), BlockPos::new(2, 2, 2));
     let blocks: Vec<_> = template.palettes()[0].blocks().collect();
@@ -235,7 +235,7 @@ fn saves_an_area_to_generated_and_loads_it_back() {
     assert_eq!(level.block(stairs).block(), ids::OAK_STAIRS);
     assert_eq!(level.block(chest).block(), ids::CHEST);
     assert!(level.block_entity(chest).is_some());
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = soulshale_platform::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -3,30 +3,21 @@
 //! big dripleaves). `Projectile.onHitBlock` queues the hit as a world action; it runs after the
 //! entities' tick.
 
+use crate::actions::{Game, MobProjectile, PlayerUse};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_block::{Class, class_of_block};
+use soulshale_data::block::property::{CRACKED, LIT, WATERLOGGED};
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_world::entity::{EntityFlags, EntityId};
-use soulshale_worldgen::behaviour::{Class, StateExt, class_of_block};
 
 use super::{BlockBehaviour, block_tags, sound_id};
-use crate::level::{Level, SOUND_BLOCKS, update};
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::update;
 
-/// A projectile hit on a block.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ProjectileHit {
-    /// The projectile.
-    pub projectile: EntityId,
-    /// The hit location.
-    pub at: Vec3,
-    /// The face hit (`BlockHitResult.getDirection`).
-    pub face: Direction,
-    /// The projectile's speed when it hit (`getDeltaMovement().length()`).
-    pub speed: f64,
-}
-
-/// `onProjectileHit(level, state, hitResult, projectile)`.
-pub type ProjectileHitFn = fn(&mut Level, BlockState, BlockPos, &ProjectileHit);
+pub use crate::state::block::projectile_hit::{ProjectileHit, ProjectileHitFn};
 
 /// Fills the `onProjectileHit` behaviours.
 pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
@@ -101,13 +92,13 @@ pub fn projectile_hit_block(
 
 /// The face of the block's collision shape the hit location lies on (the clip's direction).
 pub fn hit_face(state: BlockState, pos: BlockPos, at: Vec3) -> Direction {
+    const E: f64 = 1.0e-6;
     let l = at - Vec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
     let mut best = (f64::MAX, Direction::Up);
     let mut boxes = state.collision_shape().to_vec();
     if boxes.is_empty() {
         boxes.push([0.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
     }
-    const E: f64 = 1.0e-6;
     for b in boxes {
         let in_x = l.x >= b[0] - E && l.x <= b[3] + E;
         let in_y = l.y >= b[1] - E && l.y <= b[4] + E;
@@ -136,7 +127,7 @@ pub fn owner(level: &Level, projectile: EntityId) -> Option<EntityId> {
         .and_then(|a| a.owner)
         .or_else(|| ents.missile(projectile).and_then(|m| m.owner))
         .or_else(|| match ents.special(projectile) {
-            Some(crate::mob::boss::special::SpecialData::ThrownPotion(p)) => p.owner,
+            Some(crate::state::mob::boss::special::SpecialData::ThrownPotion(p)) => p.owner,
             _ => None,
         })
         .filter(|&o| ents.store.contains(o))
@@ -172,8 +163,11 @@ pub fn may_break(level: &Level, projectile: EntityId, pos: BlockPos) -> bool {
     let Some(kind) = level.entities.store.get(projectile).map(|e| e.kind()) else {
         return false;
     };
-    crate::effect::entity_in_tag(kind, "minecraft:impact_projectiles")
-        && level.settings.projectiles_can_break_blocks
+    crate::status::entity_in_tag(
+        level.game_data(),
+        kind,
+        soulshale_data::tags::entity_type::IMPACT_PROJECTILES,
+    ) && level.settings.projectiles_can_break_blocks
         && can_break_in_adventure_mode(level, projectile, pos)
 }
 
@@ -202,9 +196,9 @@ fn can_break_in_adventure_mode(level: &Level, projectile: EntityId, pos: BlockPo
     else {
         return false;
     };
-    crate::player::play::game_data().is_some_and(|data| {
-        crate::player::play::adventure_allows(&data, Some(level), Some(component), pos)
-    })
+    level
+        .game_data()
+        .is_some_and(|data| Game::adventure_allows(data, Some(level), Some(component), pos))
 }
 
 /// `TargetBlock.onProjectileHit`.
@@ -213,8 +207,7 @@ fn target(level: &mut Level, _: BlockState, pos: BlockPos, hit: &ProjectileHit) 
         return;
     };
     // `projectile instanceof AbstractArrow`: arrows, spectral arrows and tridents.
-    let arrow =
-        crate::mob::projectile::is_arrow_kind(kind) || kind == soulshale_data::entity::ids::TRIDENT;
+    let arrow = Game::is_arrow_kind(kind) || kind == soulshale_data::entity::ids::TRIDENT;
     let owner = owner(level, hit.projectile);
     super::sensor::target_projectile_hit(
         level,
@@ -260,9 +253,9 @@ fn tnt(level: &mut Level, _: BlockState, pos: BlockPos, hit: &ProjectileHit) {
             .arrow(hit.projectile)
             .map(|a| a.item.clone())
             .unwrap_or_default();
-        let allowed = crate::player::play::game_data().is_some_and(|data| {
-            crate::player::play::adventure_allows(
-                &data,
+        let allowed = level.game_data().is_some_and(|data| {
+            Game::adventure_allows(
+                data,
                 Some(level),
                 arrow.component(soulshale_protocol::components::ids::CAN_BREAK),
                 pos,
@@ -275,7 +268,7 @@ fn tnt(level: &mut Level, _: BlockState, pos: BlockPos, hit: &ProjectileHit) {
     if super::tnt::may_prime(
         level,
         pos,
-        soulshale_abi::events::tnt_cause::PROJECTILE,
+        crate::hooks::codes::tnt_cause::PROJECTILE,
         source,
         None,
     ) && super::tnt::prime(level, pos, source)
@@ -288,19 +281,19 @@ fn tnt(level: &mut Level, _: BlockState, pos: BlockPos, hit: &ProjectileHit) {
 fn campfire(level: &mut Level, state: BlockState, pos: BlockPos, hit: &ProjectileHit) {
     if on_fire(level, hit.projectile)
         && may_interact(level, hit.projectile, pos)
-        && !state.flag("lit")
-        && !state.flag("waterlogged")
+        && !state.flag(LIT)
+        && !state.flag(WATERLOGGED)
     {
-        level.set_block(pos, state.set_flag("lit", true), update::ALL_IMMEDIATE);
+        level.set_block(pos, state.set(LIT, true), update::ALL_IMMEDIATE);
     }
 }
 
 /// `AbstractCandleBlock.onProjectileHit`: a burning projectile lights candles (`canBeLit`).
 fn candle(level: &mut Level, state: BlockState, pos: BlockPos, hit: &ProjectileHit) {
-    let can_be_lit = !state.flag("lit")
-        && (block_tags().candle_cakes.contains(state) || !state.flag("waterlogged"));
+    let can_be_lit =
+        !state.flag(LIT) && (block_tags().candle_cakes.contains(state) || !state.flag(WATERLOGGED));
     if on_fire(level, hit.projectile) && can_be_lit {
-        level.set_block(pos, state.set_flag("lit", true), update::ALL_IMMEDIATE);
+        level.set_block(pos, state.set(LIT, true), update::ALL_IMMEDIATE);
     }
 }
 
@@ -316,7 +309,7 @@ fn decorated_pot(level: &mut Level, state: BlockState, pos: BlockPos, hit: &Proj
     if may_interact(level, hit.projectile, pos) && may_break(level, hit.projectile, pos) {
         level.set_block(
             pos,
-            state.set_flag("cracked", true),
+            state.set(CRACKED, true),
             update::SKIP_BLOCK_ENTITY_SIDEEFFECTS | update::INVISIBLE,
         );
         level.destroy_block(pos, true, Some(hit.projectile));

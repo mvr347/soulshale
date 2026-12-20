@@ -1,25 +1,27 @@
 //! The natural spawn round: chunk selection, mob picking and placement per category.
 
+use crate::actions::{Game, LightningActions};
+
 use super::super::MobData;
-use super::super::fam::{GroupData, Relation, SpawnReason};
+use super::super::fam::{ExtraMob, GroupData, Relation, SpawnReason};
 use super::super::kinds::Kind;
-use super::super::nearby::{NearbyPlayers, RADIUS};
+use super::super::nearby::{NearbyPlayers, RADIUS, chunk_center_distance_sqr};
 use super::{
     AroundMemo, Category, LocalCaps, NewMob, Placed, Potential, Round, SpawnEntry, SpawnFlags,
     SpawnInput, SpawnLimits, SpawnState, SpawnTable, Spawner, TickingMemo, TileRound, WorldRound,
     add_mob_looking, counts_for_caps, distance, finalize_in_group, natural_look, pick, spawn_cost,
     surface_y_of, valid_position_for_mob, valid_position_for_type,
 };
-use crate::level::Level;
 use crate::level::tiles::{PHASE_PART, Phase, Phases, TilePos, TileRun, sort_chunks, tile_seed};
+use crate::state::Level;
 use distance::right_distance;
 use soulshale_base::hash::FxHashMap;
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, ChunkPos, Vec3};
 use soulshale_chunk::{HeightmapKind, ProtoChunk};
 use soulshale_data::block::{BlockState, flags, ids};
+use soulshale_platform::time::{Duration, Instant};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 /// `ServerChunkCache.tickChunks`' spawning chunks: counts, caps, and per shuffled chunk near
 /// players the thunder (`tickThunder`) and one attempt per category.
@@ -182,7 +184,7 @@ impl CategoryTimes {
 
     #[inline]
     fn start(&self) -> Option<Instant> {
-        self.0.is_some().then(Instant::now)
+        self.0.is_some().then(soulshale_platform::time::now)
     }
 
     #[inline]
@@ -210,7 +212,7 @@ impl CategoryTimes {
 fn tick_spawning_chunk(level: &mut Level, chunk: ChunkPos, input: &SpawnInput<'_>) {
     level.chunks.increment_inhabited_time(chunk);
     if level.is_thundering() && level.is_raining() && level.chunks.in_entity_ticking_range(chunk) {
-        crate::lightning::tick_thunder(level, chunk, input.thunder);
+        Game::tick_thunder(level, chunk, input.thunder);
     }
 }
 
@@ -371,7 +373,14 @@ pub fn tick_tiled(
         (SpawnState::default(), Vec::new())
     };
     let caps = (!categories.is_empty()).then_some(&state.local);
-    let groups = split_headroom(level, &spawner.nearby, &run.group(&chunks), caps, phases);
+    let groups = split_headroom(
+        level,
+        &spawner.nearby,
+        &run.group(&chunks),
+        run.size,
+        caps,
+        phases,
+    );
     let mut jobs = Vec::with_capacity(groups.len());
     for (tile, chunks, left) in groups {
         let own = spawner.tiles.remove(&tile).unwrap_or_default();
@@ -431,7 +440,7 @@ pub fn tick_tiled(
             // `tickSpawningChunk`.
             level.chunks.increment_inhabited_time(chunk);
             if level.chunks.in_entity_ticking_range(chunk) {
-                crate::lightning::tick_thunder(level, chunk, input.thunder);
+                Game::tick_thunder(level, chunk, input.thunder);
             }
         }
         let mut added = Vec::with_capacity(mobs.len());
@@ -538,6 +547,15 @@ impl TileAttempts<'_> {
     }
 }
 
+/// A player of [`split_headroom`] whose chunk square reaches a tile.
+#[derive(Clone, Copy)]
+struct Reach {
+    slot: u32,
+    pos: Vec3,
+    chunk: ChunkPos,
+    range: f64,
+}
+
 /// Per tile the close players with their number of the tile's spawning chunks.
 type TileCount = (TilePos, Vec<ChunkPos>, Vec<(u32, u32)>);
 
@@ -553,6 +571,7 @@ fn split_headroom(
     level: &Level,
     nearby: &NearbyPlayers,
     tiles: &[(TilePos, Vec<ChunkPos>)],
+    size: i32,
     caps: Option<&LocalCaps>,
     phases: &Phases<'_>,
 ) -> Vec<TileShare> {
@@ -561,35 +580,67 @@ fn split_headroom(
     } else {
         0
     };
+    let size = size.max(1);
+    // The players whose chunk square reaches each tile: the same as looking up the players
+    // around every chunk, without a lookup per chunk.
+    let r = nearby.radius();
+    let mut reaching: FxHashMap<TilePos, Vec<Reach>> = FxHashMap::default();
+    for (slot, pos, chunk) in nearby.players() {
+        let lo = TilePos::of(ChunkPos::new(chunk.x - r, chunk.z - r), size);
+        let hi = TilePos::of(ChunkPos::new(chunk.x + r, chunk.z + r), size);
+        let reach = Reach {
+            slot,
+            pos,
+            chunk,
+            range: nearby.spawn_range(slot),
+        };
+        for x in lo.x..=hi.x {
+            for z in lo.z..=hi.z {
+                reaching.entry(TilePos { x, z }).or_default().push(reach);
+            }
+        }
+    }
+    let reaching = &reaching;
     let counted: Vec<TileCount> = phases.map(tiles, 1, |part, out| {
-        let mut here = vec![0u32; slots];
+        let side = usize::try_from(size).unwrap_or(0);
+        // Per chunk of the tile: 1 block ticking, 2 with a player close enough for spawning.
+        let mut cells = vec![0u8; side * side];
         for (tile, chunks) in part {
-            let mut touched = Vec::new();
-            let mut kept = Vec::with_capacity(chunks.len());
+            let (x0, z0) = (tile.x * size, tile.z * size);
+            let cell = |x: i32, z: i32| {
+                usize::try_from(z - z0).unwrap_or(0) * side + usize::try_from(x - x0).unwrap_or(0)
+            };
             let mut ticking = Vec::with_capacity(chunks.len());
             level.chunks.block_ticking_of(chunks, &mut ticking);
-            for c in ticking {
-                let mut any = false;
-                for &s in nearby.around(c) {
-                    if nearby.is_close_for_spawning(s, c) {
-                        any = true;
-                        let Some(n) = here.get_mut(s as usize) else {
-                            break;
-                        };
-                        if *n == 0 {
-                            touched.push(s);
+            for c in &ticking {
+                cells[cell(c.x, c.z)] = 1;
+            }
+            let mut counts = Vec::new();
+            for p in reaching.get(tile).map_or(&[][..], Vec::as_slice) {
+                let mut n = 0;
+                for x in (p.chunk.x - r).max(x0)..=(p.chunk.x + r).min(x0 + size - 1) {
+                    for z in (p.chunk.z - r).max(z0)..=(p.chunk.z + r).min(z0 + size - 1) {
+                        let i = cell(x, z);
+                        if cells[i] != 0
+                            && chunk_center_distance_sqr(ChunkPos::new(x, z), p.pos) < p.range
+                        {
+                            cells[i] = 2;
+                            n += 1;
                         }
-                        *n += 1;
                     }
                 }
-                if any {
-                    kept.push(c);
+                if n > 0 && (p.slot as usize) < slots {
+                    counts.push((p.slot, n));
                 }
             }
-            let counts = touched
-                .into_iter()
-                .map(|s| (s, std::mem::take(&mut here[s as usize])))
-                .collect();
+            let mut kept = Vec::with_capacity(ticking.len());
+            for c in ticking {
+                let i = cell(c.x, c.z);
+                if cells[i] == 2 {
+                    kept.push(c);
+                }
+                cells[i] = 0;
+            }
             out.push((*tile, kept, counts));
         }
     });
@@ -662,7 +713,9 @@ fn shuffle<T>(chunks: &mut [T], random: &mut LegacyRandom) {
 }
 
 /// `collectSpawningChunks`: ticking chunks with a player within 128 blocks, shuffled with the
-/// level random (`Util.shuffle`). The checks of the chunks around the players run as a
+/// level random (`Util.shuffle`). A ticking chunk is one of the holder (`getTickingChunk`, the
+/// player tickets cover the view distance), not of the simulation distance: mobs also spawn
+/// out to 128 blocks when the simulation distance is smaller. The checks of the chunks around the players run as a
 /// parallel phase; their `canSpawnEntitiesInChunk` is kept for the tick ([`SpawnFlags`]), and
 /// the categories out of every player's reach ([`reach`]) for each spawning chunk
 /// (`Spawner::out_of_reach`, in the order of the chunks).
@@ -694,7 +747,7 @@ fn collect_spawning_chunks(
         let (reach, memo) = (&spawner.reach, &spawner.reach_memo);
         let flags = phases.map(&candidates, crate::level::tiles::PHASE_PART, |part, out| {
             out.extend(part.iter().map(|&c| {
-                let ticking = shared.is_block_ticking(c);
+                let ticking = shared.chunks.is_ticking_chunk(c);
                 let can_spawn = can_spawn_entities_in_chunk(shared, c);
                 let close = ticking && nearby.any_close_for_spawning(c);
                 let out_of_reach = if close && can_spawn && reach.on {
@@ -805,7 +858,7 @@ pub(super) fn mobs_at<'t>(
     };
     let wanted = |name: &str| (monster && name == "minecraft:fortress") || overrides(name);
     if monster || table.any_override(category) {
-        index.structures_at_of(level, pos, wanted, |name, in_piece, in_box| {
+        index.structures_at_of(level, pos, near, wanted, |name, in_piece, in_box| {
             if monster && in_box && name == "minecraft:fortress" && below_bricks() {
                 fortress = true;
             }
@@ -882,22 +935,7 @@ fn spawn_category_for_chunk<R: Round>(
         return;
     }
     let start = BlockPos::new(x0, y, z0);
-    let in_chunk = here.as_deref().and_then(|c| {
-        let index = usize::try_from((y >> 4) - c.chunk.min_section()).ok()?;
-        (index < c.chunk.sections().len()).then_some((c, index))
-    });
-    let conductor = match in_chunk {
-        // A section of conductors only answers without visiting it.
-        Some((c, index)) if c.chunk.section_all_conductors(index) => true,
-        Some((c, index)) => BlockState(c.chunk.sections()[index].block(
-            (x0 & 15) as u32,
-            (y & 15) as u32,
-            (z0 & 15) as u32,
-        ))
-        .has(flags::REDSTONE_CONDUCTOR),
-        None => round.level().block(start).has(flags::REDSTONE_CONDUCTOR),
-    };
-    if conductor {
+    if is_conductor(round.level(), here.as_deref(), start) {
         return;
     }
     // `canSpawnEntitiesInChunk` of the chunks the positions fall into, and the spawn list of
@@ -937,21 +975,9 @@ fn spawn_category_for_chunk<R: Round>(
                 continue;
             }
             if current.is_none() {
-                // `getRandomSpawnMobAt`: most water ambient spawns fail in some biomes.
-                if category == Category::WaterAmbient
-                    && table
-                        .biome(round.level().biome(pos))
-                        .is_some_and(|b| b.is("minecraft:reduced_water_ambient_spawns"))
-                    && round.random().next_float() < 0.98
-                {
-                    break;
-                }
-                let list = {
-                    let (level, structures) = round.level_structures();
-                    mobs_at(level, table, structures, category, pos, here.as_deref())
-                };
-                listed = Some((pos, list));
-                let Some(entry) = pick(list, round.random()) else {
+                let Some(entry) =
+                    random_spawn_mob_at(round, table, category, pos, here.as_deref(), &mut listed)
+                else {
                     break;
                 };
                 max = entry.sample_count(round.random());
@@ -998,34 +1024,9 @@ fn spawn_category_for_chunk<R: Round>(
             }
             let follows = super::super::fam::wildlife::fish::school_leader(kind, group)
                 .and_then(|l| members.get(usize::try_from(l).ok()?).copied());
-            let extra = round.with_level_random(|level, random| {
-                finalize_in_group(
-                    level,
-                    Some(table),
-                    &input.env,
-                    &mut mob,
-                    pos,
-                    input.difficulty,
-                    group_index,
-                    &mut group,
-                    SpawnReason::Natural,
-                    random,
-                )
-            });
-            // `AbstractCubeMob.onSyncedDataUpdated(ID_SIZE)`: a cube whose spawn size changed
-            // turns (and its body) to its head yaw, the constructor's.
-            let resized = matches!(kind, Kind::Slime | Kind::MagmaCube | Kind::SulfurCube)
-                && super::super::fam::undead::cubes::size(&mob) != 1;
-            let y_rot = if resized {
-                super::super::constructor_y_rot(seed)
-            } else {
-                y_rot
-            };
-            let look = if resized {
-                (y_rot, y_rot)
-            } else {
-                natural_look(seed)
-            };
+            let extra =
+                finalize_natural(round, table, input, &mut mob, pos, group_index, &mut group);
+            let (y_rot, look) = spawn_rotation(kind, &mob, seed, y_rot);
             group_index += 1;
             cluster += 1;
             group_size += 1;
@@ -1056,4 +1057,104 @@ fn spawn_category_for_chunk<R: Round>(
             }
         }
     }
+}
+
+/// `isRedstoneConductor` of the start position of a spawn attempt (part of
+/// [`spawn_category_for_chunk`]), from the kept chunk when it holds the position.
+#[inline]
+fn is_conductor(level: &Level, here: Option<&ProtoChunk>, start: BlockPos) -> bool {
+    let (x0, y, z0) = (start.x, start.y, start.z);
+    let in_chunk = here.and_then(|c| {
+        let index = usize::try_from((y >> 4) - c.chunk.min_section()).ok()?;
+        (index < c.chunk.sections().len()).then_some((c, index))
+    });
+    match in_chunk {
+        // A section of conductors only answers without visiting it.
+        Some((c, index)) if c.chunk.section_all_conductors(index) => true,
+        Some((c, index)) => BlockState(c.chunk.sections()[index].block(
+            (x0 & 15) as u32,
+            (y & 15) as u32,
+            (z0 & 15) as u32,
+        ))
+        .has(flags::REDSTONE_CONDUCTOR),
+        None => level.block(start).has(flags::REDSTONE_CONDUCTOR),
+    }
+}
+
+/// `getRandomSpawnMobAt` for the first position of a group (part of
+/// [`spawn_category_for_chunk`]): `listed` keeps the spawn list of `pos`; `None` ends the
+/// group.
+#[inline]
+fn random_spawn_mob_at<'t, R: Round>(
+    round: &mut R,
+    table: &'t SpawnTable,
+    category: Category,
+    pos: BlockPos,
+    here: Option<&ProtoChunk>,
+    listed: &mut Option<(BlockPos, &'t [SpawnEntry])>,
+) -> Option<SpawnEntry> {
+    // `getRandomSpawnMobAt`: most water ambient spawns fail in some biomes.
+    if category == Category::WaterAmbient
+        && table
+            .biome(round.level().biome(pos))
+            .is_some_and(|b| b.is("minecraft:reduced_water_ambient_spawns"))
+        && round.random().next_float() < 0.98
+    {
+        return None;
+    }
+    let list = {
+        let (level, structures) = round.level_structures();
+        mobs_at(level, table, structures, category, pos, here)
+    };
+    *listed = Some((pos, list));
+    pick(list, round.random())
+}
+
+/// `finalizeSpawn` of a naturally spawned mob in its group (part of
+/// [`spawn_category_for_chunk`]).
+#[inline]
+fn finalize_natural<R: Round>(
+    round: &mut R,
+    table: &SpawnTable,
+    input: &SpawnInput<'_>,
+    mob: &mut MobData,
+    pos: BlockPos,
+    group_index: u32,
+    group: &mut GroupData,
+) -> Vec<ExtraMob> {
+    round.with_level_random(|level, random| {
+        finalize_in_group(
+            level,
+            Some(table),
+            &input.env,
+            mob,
+            pos,
+            input.difficulty,
+            group_index,
+            group,
+            SpawnReason::Natural,
+            random,
+        )
+    })
+}
+
+/// The yaw and the head look of a naturally spawned mob (part of
+/// [`spawn_category_for_chunk`]).
+#[inline]
+fn spawn_rotation(kind: Kind, mob: &MobData, seed: i64, y_rot: f32) -> (f32, (f32, f32)) {
+    // `AbstractCubeMob.onSyncedDataUpdated(ID_SIZE)`: a cube whose spawn size changed
+    // turns (and its body) to its head yaw, the constructor's.
+    let resized = matches!(kind, Kind::Slime | Kind::MagmaCube | Kind::SulfurCube)
+        && super::super::fam::undead::cubes::size(mob) != 1;
+    let y_rot = if resized {
+        super::super::constructor_y_rot(seed)
+    } else {
+        y_rot
+    };
+    let look = if resized {
+        (y_rot, y_rot)
+    } else {
+        natural_look(seed)
+    };
+    (y_rot, look)
 }

@@ -1,7 +1,8 @@
 //! Block breaking and placing, item use and dropping (Vanilla's `ServerPlayerGameMode` and the
 //! matching handlers of `ServerGamePacketListenerImpl`).
 
-use std::collections::HashMap;
+use soulshale_base::jcast;
+use soulshale_data::block::property::{EYE, LIT, WATERLOGGED};
 
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
 use soulshale_config::GameMode;
@@ -10,15 +11,13 @@ use soulshale_protocol::codec::Reader;
 use soulshale_protocol::components::ids;
 use soulshale_protocol::packets::play::clientbound::BlockUpdate;
 use soulshale_protocol::packets::play::serverbound::Hand;
-use soulshale_protocol::types::BlockPos as WirePos;
 
 use super::sink::PacketSink;
-use crate::advancements::trigger::Event;
+use crate::advancements::trigger::{Event, TriggerKind};
 use crate::block::place::BlockReader;
 use crate::inventory::{Drop, PlayerInventory};
-use crate::item::{self, ItemStack, ToolTable};
+use crate::item::{self, ItemStack};
 use crate::level::update;
-use crate::loot::LootTables;
 use crate::player::world::PlayLevel;
 use crate::stats::{Stat, custom};
 
@@ -27,169 +26,26 @@ mod creative;
 mod dig_events;
 pub(crate) mod item_use;
 
-pub use item_use::adventure_allows;
-pub(crate) use item_use::flush_equips;
+pub(crate) use item_use::{flush_equips, on_equip_item};
 mod wear;
 use wear::hurt_and_break;
 
 mod breaking;
 mod drops;
-mod game_data;
 mod placing;
 mod use_on;
 pub use drops::*;
-pub use game_data::*;
 
-/// Static gameplay data the handlers read: tool rules, loot tables and enchantment ids.
-#[derive(Clone, Debug, Default)]
-pub struct GameData {
-    /// Tool rules with resolved tags.
-    pub tools: ToolTable,
-    /// Block loot tables.
-    pub loot: std::sync::Arc<LootTables>,
-    /// `minecraft:enchantment` ids by name.
-    pub enchantments: HashMap<String, u32>,
-    /// Item tags: tag id → item ids.
-    pub item_tags: std::sync::Arc<HashMap<String, Vec<u16>>>,
-    /// Entity type tags: tag id → entity type ids.
-    pub entity_tags: HashMap<String, Vec<u16>>,
-    /// The combat effects of the enchantments, by registry id.
-    pub enchants: crate::enchant::Enchantments,
-    /// `#minecraft:enderman_holdable` block ids.
-    pub enderman_holdable: Vec<u16>,
-    /// Block tags: tag id → sorted block ids.
-    pub block_tags: std::sync::Arc<HashMap<String, Vec<u16>>>,
-    /// Recipes.
-    pub recipes: std::sync::Arc<crate::recipe::Recipes>,
-    /// Enchantment data.
-    pub enchanting: std::sync::Arc<crate::enchant::Enchanting>,
-    /// The `minecraft:trial_spawner` registry.
-    pub trial_spawner_configs: crate::block::trial_spawner::TrialConfigs,
-    /// The `minecraft:block_transformer` registry.
-    pub block_transformers: crate::block::transformer::BlockTransformers,
-    /// The `minecraft:banner_pattern` registry.
-    pub banner_patterns: crate::menu::BannerPatterns,
-    /// The tags of the registries: registry → tag id (without `#`) → entry ids in tag order.
-    pub registry_tags: std::sync::Arc<HashMap<String, HashMap<String, Vec<u32>>>>,
-    /// The `minecraft:instrument` registry, by id.
-    pub instruments: Vec<super::items::Instrument>,
-    /// The `minecraft:painting_variant` registry: width and height by id.
-    pub painting_variants: Vec<(i32, i32)>,
-    /// The `minecraft:context_int_provider` registry (compostable layers).
-    pub compostables: HashMap<String, crate::block::composter::IntProvider>,
-    /// The `minecraft:villager_trade` and `minecraft:trade_set` registries.
-    pub trades: std::sync::Arc<crate::trading::data::TradeData>,
-    /// The `minecraft:jukebox_song` registry, by registry id.
-    pub jukebox_songs: Vec<crate::block::jukebox::JukeboxSong>,
-    /// The mob variant and sound variant registries.
-    pub variants: std::sync::Arc<crate::mob::variants::Variants>,
-    /// The entity type tags ticking code tests, as bits per entity type.
-    pub entity_tag_bits: crate::entity_tags::EntityTagBits,
-    /// The block tags of placement and shape updates, as bit sets by
-    /// [`crate::block::place::tags::Tag`] index (empty without data packs).
-    pub place_tags: crate::block::place::tags::PlaceTags,
-    /// The float environment attributes of the dimension types, biomes and timelines.
-    pub environment: std::sync::Arc<crate::environment::EnvironmentAttributes>,
-    /// The `minecraft:sulfur_cube_archetype` registry.
-    pub sulfur_archetypes: std::sync::Arc<crate::mob::SulfurArchetypes>,
-}
-
-impl crate::predicate::EntityTags for GameData {
-    fn entity_in_tag(&self, kind: soulshale_data::entity::EntityTypeId, tag: &str) -> bool {
-        self.entity_tags
-            .get(tag)
-            .is_some_and(|v| v.contains(&kind.0))
-    }
-}
-
-impl GameData {
-    /// `LootTable.getRandomItems(params, random)` of a table with the level's registries (the
-    /// enchantments and tags its functions read) and an optional `origin`.
-    pub fn random_items(
-        &self,
-        table: &str,
-        origin: Option<soulshale_base::Vec3>,
-        rng: &mut dyn crate::loot::LootRandom,
-        out: &mut Vec<crate::item::ItemStack>,
-    ) {
-        let item_in_tag = |item: u16, tag: &str| self.item_in_tag(item, tag);
-        let holder_set = |registry: &str, entry: &str| self.holder_set(registry, entry);
-        let ctx = crate::loot::LootContext {
-            origin,
-            item_in_tag: &item_in_tag,
-            enchanting: Some(&self.enchanting),
-            holder_set: &holder_set,
-            ..crate::loot::LootContext::empty()
-        };
-        self.loot.random_items_in(table, &ctx, rng, out);
-    }
-
-    /// Level of the enchantment `name` on `stack`.
-    pub fn enchantment_level(&self, stack: &ItemStack, name: &str) -> i32 {
-        let Some(&id) = self.enchantments.get(name) else {
-            return 0;
-        };
-        item::enchantments(stack)
-            .into_iter()
-            .find(|(e, _)| *e == id)
-            .map_or(0, |(_, level)| level)
-    }
-
-    /// `EnchantmentHelper.has(stack, PREVENT_ARMOR_CHANGE)` (Curse of Binding).
-    pub fn prevents_armor_change(&self, stack: &ItemStack) -> bool {
-        self.enchants.of(stack).any(|(e, _)| e.prevent_armor_change)
-    }
-
-    /// `EnchantmentHelper.has(stack, PREVENT_EQUIPMENT_DROP)` (Curse of Vanishing).
-    pub fn prevents_equipment_drop(&self, stack: &ItemStack) -> bool {
-        self.enchants
-            .of(stack)
-            .any(|(e, _)| e.prevent_equipment_drop)
-    }
-
-    /// Whether a block (by block id) is in a block tag.
-    pub fn block_in_tag(&self, block: u16, tag: &str) -> bool {
-        self.block_tags
-            .get(tag)
-            .is_some_and(|v| v.binary_search(&block).is_ok())
-    }
-
-    /// Whether an item is in an item tag.
-    pub fn item_in_tag(&self, item: u16, tag: &str) -> bool {
-        self.item_tags.get(tag).is_some_and(|v| v.contains(&item))
-    }
-
-    /// One holder set entry of `registry` (`"ns:id"` or `"#ns:tag"`) as entry ids, in tag
-    /// order; unknown entries give none.
-    pub fn holder_set(&self, registry: &str, entry: &str) -> Vec<u32> {
-        if let Some(tag) = entry.strip_prefix('#') {
-            return self
-                .registry_tags
-                .get(registry)
-                .and_then(|tags| tags.get(tag))
-                .cloned()
-                .unwrap_or_default();
-        }
-        if registry == "minecraft:enchantment" {
-            return self.enchantments.get(entry).copied().into_iter().collect();
-        }
-        if let Some(r) = soulshale_data::registry::Registry::by_name(registry) {
-            return r.id(entry).map(u32::from).into_iter().collect();
-        }
-        use soulshale_protocol::components_nbt::RegistryNames;
-        soulshale_protocol::item::InstalledRegistries
-            .entry_id(registry, entry)
-            .and_then(|id| u32::try_from(id).ok())
-            .into_iter()
-            .collect()
-    }
-}
+use crate::hooks::stat_events;
+pub use soulshale_gamedata::GameData;
 
 /// The acting player.
 #[derive(Clone, Copy, Debug)]
 pub struct Actor {
     /// Entity id in the world (`None` in tests without a world).
     pub entity: Option<soulshale_world::entity::EntityId>,
+    /// Before the first base tick, equipment changes are silent.
+    pub first_tick: bool,
     /// Entity network id.
     pub network_id: i32,
     /// UUID.
@@ -230,8 +86,6 @@ pub struct Actor {
     pub luck: f32,
     /// `isDeadOrDying`: health 0 (on the death screen).
     pub dead: bool,
-    /// The player is vanished (`/soulshale vanish`): it opens containers silently.
-    pub vanished: bool,
 }
 
 /// The mining attributes [`destroy_progress`] reads, in the order of [`OwnMining`].
@@ -279,12 +133,16 @@ pub fn own_mining(own: &crate::effect::attribute::Modifiers) -> Option<OwnMining
 /// The `block_interaction_range` (base 4.5) and `entity_interaction_range` (base 3) of a
 /// player: its equipment's modifiers and the creative mode ones (+0.5 / +2,
 /// `Player.updatePlayerAttributes`).
-pub fn interaction_ranges(inventory: &PlayerInventory, game_mode: GameMode) -> (f64, f64) {
+pub fn interaction_ranges(
+    data: Option<&soulshale_gamedata::GameData>,
+    inventory: &PlayerInventory,
+    game_mode: GameMode,
+) -> (f64, f64) {
     let creative = game_mode == GameMode::Creative;
     let range = |name: &str, base: f64, bonus: f64| {
         let mut modifiers = Vec::new();
         for slot in super::encode::EQUIPMENT_SLOTS {
-            item::attribute_modifiers(inventory.equipment(slot), slot, name, &mut modifiers);
+            item::attribute_modifiers(data, inventory.equipment(slot), slot, name, &mut modifiers);
         }
         if creative {
             modifiers.push((0, bonus));
@@ -338,12 +196,8 @@ pub struct PlayContext<'a> {
     pub level: &'a mut dyn PlayLevel,
     /// The player's inventory.
     pub inventory: &'a mut PlayerInventory,
-    /// The player's experience (`None` in tests).
-    pub xp: Option<&'a mut crate::survival::player::Experience>,
-    /// The player's own random (`Entity.random`; `None` in tests: the level random).
-    pub random: Option<&'a mut soulshale_base::random::LegacyRandom>,
-    /// The player's food (`None` in tests).
-    pub food: Option<&'a mut crate::survival::food::FoodData>,
+    /// The player's survival data, also lent to synchronous event handlers.
+    pub survival: Option<&'a mut crate::survival::Survival>,
     /// The player's recipe book (`None` in tests).
     pub recipe_book: Option<&'a mut crate::recipe::book::PlayerRecipeBook>,
     /// The player.
@@ -359,43 +213,182 @@ pub struct PlayContext<'a> {
     /// Plugin hooks (block breaking and placing).
     pub hooks: &'a dyn crate::hooks::GameHooks,
     /// The player's statistics (`None` in tests).
-    pub stats: Option<&'a mut crate::stats::StatsCounter>,
+    pub stats: Option<std::cell::RefCell<&'a mut crate::stats::StatsCounter>>,
     /// The player's advancements (`None` in tests).
     pub advancements: Option<&'a mut crate::advancements::PlayerAdvancements>,
-    /// The player's item cooldowns (`None` in tests).
-    pub cooldowns: Option<&'a mut crate::player::cooldowns::ItemCooldowns>,
-    /// The player's attribute modifiers, for plugins (`None` in tests).
-    pub attributes: Option<crate::hooks::LentAttributes<'a>>,
+    /// The connection fields available to plugins during this action.
+    pub connection: Option<crate::hooks::LentConnection>,
 }
 
-impl PlayContext<'_> {
+pub(crate) struct PacketMotion<'a> {
+    pub movement: &'a mut super::Movement,
+    pub body: &'a mut super::Body,
+    pub sink: &'a dyn PacketSink,
+}
+
+impl<'a> PlayContext<'a> {
     /// What plugins may read during the hooks of this player's action: the level and the
     /// player's own inventory (out of the level while its packets are handled).
     pub fn hook_world(&self) -> crate::hooks::HookWorld<'_> {
         self.level
             .hook_world()
             .with_player(self.actor.uuid, self.inventory)
-            .with_attributes(self.attributes)
+            .with_attributes(self.survival.as_deref().zip(self.connection).map(
+                |(survival, connection)| {
+                    crate::hooks::LentAttributes {
+                        uuid: self.actor.uuid,
+                        own: &survival.effects.modifiers,
+                        equipment: &survival.equipment_modifiers,
+                        survival,
+                        game_mode: self.actor.game_mode,
+                        selected: self.inventory.selected,
+                        connection,
+                        stats: self
+                            .stats
+                            .as_ref()
+                            .map(|s| -> &dyn crate::hooks::LentStats { s }),
+                    }
+                },
+            ))
+    }
+
+    pub(super) fn player_event(
+        &mut self,
+        kind: crate::hooks::EventKind,
+        fill: impl FnOnce(&Self, &mut crate::hooks::Event),
+    ) -> Option<crate::hooks::Event> {
+        if !self.hooks.wants(kind) {
+            return None;
+        }
+        let mut event = crate::hooks::Event {
+            entity: self.actor.uuid,
+            entity_type: "minecraft:player".to_owned(),
+            ..crate::hooks::Event::new(kind)
+        };
+        fill(self, &mut event);
+        self.lend_event(&mut event);
+        Some(event)
+    }
+
+    fn loan(&mut self) -> breaking::PlayLoan<'_, 'a> {
+        breaking::PlayLoan {
+            ctx: self,
+            active: Vec::new(),
+            motion: None,
+        }
+    }
+
+    pub(super) fn lend_event(&mut self, event: &mut crate::hooks::Event) {
+        let hooks = self.hooks;
+        hooks.event_play(&mut self.loan(), event);
+    }
+
+    fn allow_place(
+        &mut self,
+        hand: Hand,
+        target: BlockPos,
+        state: BlockState,
+        placed: &crate::hooks::BlockPlaced<'_>,
+    ) -> bool {
+        if !self.hooks.wants(crate::hooks::EventKind::BlockPlace) {
+            return true;
+        }
+        let before = self.level.block(target);
+        let player = self.actor.uuid;
+        let hooks = self.hooks;
+        hooks.block_place(&mut self.loan(), player, target, state, placed)
+            && self.placement_unchanged(hand, target, before, placed.item)
+    }
+
+    fn placement_unchanged(
+        &self,
+        hand: Hand,
+        target: BlockPos,
+        before: BlockState,
+        item: &ItemStack,
+    ) -> bool {
+        let current = match hand {
+            Hand::MainHand => self.inventory.selected_item(),
+            Hand::OffHand => &self.inventory.offhand,
+        };
+        current == item && self.level.block(target) == before
+    }
+
+    pub(super) fn event_play(&mut self, event: &mut crate::hooks::Event, motion: PacketMotion<'_>) {
+        self.hooks.event_play(
+            &mut breaking::PlayLoan {
+                ctx: self,
+                active: Vec::new(),
+                motion: Some(motion),
+            },
+            event,
+        );
+    }
+
+    /// `PLAYER_INTERACT` of this player's action with the item in `hand`: `false` when a
+    /// plugin cancelled it. The level is lent writable to the handlers
+    /// ([`crate::hooks::LentPlay`]), so their block writes apply at once and they read them
+    /// back; the action after it reads the world live.
+    pub fn interact_event(
+        &mut self,
+        action: u32,
+        hand: Hand,
+        block: Option<crate::hooks::InteractBlock>,
+    ) -> bool {
+        self.interact_in_packet(action, hand, block, None)
+    }
+
+    fn interact_in_packet(
+        &mut self,
+        action: u32,
+        hand: Hand,
+        block: Option<crate::hooks::InteractBlock>,
+        motion: Option<PacketMotion<'_>>,
+    ) -> bool {
+        if !self.hooks.wants(crate::hooks::EventKind::PlayerInteract) {
+            return true;
+        }
+        let item = match hand {
+            Hand::MainHand => self.inventory.selected_item(),
+            Hand::OffHand => &self.inventory.offhand,
+        };
+        let player = self.actor.uuid;
+        let item = item.clone();
+        let hooks = self.hooks;
+        hooks.player_interact_level(
+            &mut breaking::PlayLoan {
+                ctx: self,
+                active: Vec::new(),
+                motion,
+            },
+            player,
+            action,
+            hand_index(hand),
+            &item,
+            block,
+        )
     }
 
     /// `ServerPlayer.awardStat`.
     /// Bukkit's `PlayerStatisticIncrementEvent` fires at once, as Paper fires it.
     pub fn award_stat(&mut self, stat: Stat, count: i32) {
-        if let Some(stats) = self.stats.as_deref_mut() {
-            stats.award(stat, count);
-            if self
-                .hooks
-                .wants(soulshale_abi::events::event::PLAYER_STATISTIC)
-            {
-                stats.fire_new(self.hooks, self.actor.uuid);
-            }
+        let Some(stats) = self.stats.as_mut().map(std::cell::RefCell::get_mut) else {
+            return;
+        };
+        stats.award(stat, count);
+        let Some(mut events) = stats.prepare_new(stat_events::listened(self.hooks)) else {
+            return;
+        };
+        stat_events::fire_events(&mut events, self.actor.uuid, |ev| self.lend_event(ev));
+        if let Some(stats) = self.stats.as_mut().map(std::cell::RefCell::get_mut) {
+            stats.apply_new(events);
         }
     }
 
     /// Paper's `PlayerInventorySlotChangeEvent` of the inventory's changes at once (the
     /// container listener of a menu closed by the client).
     pub fn slot_changes(&mut self) {
-        let kind = soulshale_abi::events::event::INVENTORY_SLOT_CHANGE;
+        let kind = crate::hooks::EventKind::InventorySlotChange;
         if let Some(advancements) = self.advancements.as_deref_mut()
             && self.hooks.wants(kind)
         {
@@ -406,7 +399,7 @@ impl PlayContext<'_> {
     /// `causeFoodExhaustion` with Bukkit's reason (`exhaustion_reason`): `EntityExhaustionEvent`
     /// fires at once, as Paper fires it.
     pub fn exhaust(&mut self, reason: u32, amount: f32) {
-        if self.actor.creative() || self.food.is_none() {
+        if self.actor.creative() || self.survival.is_none() {
             return;
         }
         let amount = crate::gameplay_events::exhaustion(
@@ -416,8 +409,8 @@ impl PlayContext<'_> {
             reason,
             amount,
         );
-        if let (Some(amount), Some(food)) = (amount, self.food.as_deref_mut()) {
-            food.add_exhaustion(amount);
+        if let (Some(amount), Some(s)) = (amount, self.survival.as_deref_mut()) {
+            s.food.add_exhaustion(amount);
         }
     }
 
@@ -425,6 +418,22 @@ impl PlayContext<'_> {
     pub fn trigger(&mut self, event: Event) {
         if let Some(advancements) = self.advancements.as_deref_mut() {
             advancements.trigger(event);
+        }
+    }
+
+    /// Fires the block trigger `kind` at `pos` that `make` builds from the state there now:
+    /// Vanilla's location triggers read `getBlockState(pos)` when they fire, before the rest
+    /// of the use changes the block (waxing, stripping). Nothing is read or built when no
+    /// criterion listens.
+    pub fn trigger_at(
+        &mut self,
+        kind: TriggerKind,
+        pos: BlockPos,
+        make: impl FnOnce(BlockState) -> Event,
+    ) {
+        if let Some(advancements) = self.advancements.as_deref_mut() {
+            let level = &*self.level;
+            advancements.trigger_with(kind, || make(level.block(pos)));
         }
     }
 }
@@ -435,14 +444,6 @@ impl std::fmt::Debug for PlayContext<'_> {
             .field("actor", &self.actor)
             .finish_non_exhaustive()
     }
-}
-
-/// `Direction.from3DDataValue(abs(v % 6))`.
-pub fn direction_from_byte(v: u8) -> Direction {
-    Direction::ALL
-        .get(usize::from(v % 6))
-        .copied()
-        .unwrap_or(Direction::Down)
 }
 
 /// `Direction.BY_ID` with `WRAP`.
@@ -460,14 +461,6 @@ fn relative(pos: BlockPos, d: Direction) -> BlockPos {
         pos.y.wrapping_add(y),
         pos.z.wrapping_add(z),
     )
-}
-
-fn wire(pos: BlockPos) -> WirePos {
-    WirePos {
-        x: pos.x,
-        y: pos.y,
-        z: pos.z,
-    }
 }
 
 /// `ServerPlayer.sendSpawnProtectionMessage`. A hand as plugins number it (0 main, 1 off).
@@ -488,12 +481,12 @@ fn held<'a>(ctx: &'a PlayContext<'_>, hand: Hand) -> &'a ItemStack {
 
 /// `wasBlockPlacementAttempt`: a block item or a bucket with a fluid, not on cooldown.
 fn was_block_placement_attempt(ctx: &PlayContext<'_>, stack: &ItemStack) -> bool {
+    // `BucketItem` with a fluid: water and lava, and the mob buckets (water).
+    use soulshale_data::item::ids as i;
     if stack.is_empty() {
         return false;
     }
     let id = item::item_id(stack);
-    // `BucketItem` with a fluid: water and lava, and the mob buckets (water).
-    use soulshale_data::item::ids as i;
     let bucket = [
         i::WATER_BUCKET,
         i::LAVA_BUCKET,
@@ -507,9 +500,9 @@ fn was_block_placement_attempt(ctx: &PlayContext<'_>, stack: &ItemStack) -> bool
     .contains(&id);
     (id.block().is_some() || bucket)
         && !ctx
-            .cooldowns
+            .survival
             .as_deref()
-            .is_some_and(|c| c.is_on_cooldown(stack))
+            .is_some_and(|s| s.cooldowns.is_on_cooldown(stack))
 }
 
 /// `ServerPlayer.sendBuildLimitMessage`.
@@ -531,7 +524,7 @@ fn build_limit_message(sink: &dyn PacketSink, too_high: bool, limit: i32) {
 
 pub(crate) fn block_update(sink: &dyn PacketSink, level: &dyn PlayLevel, pos: BlockPos) {
     sink.send(&BlockUpdate {
-        pos: wire(pos),
+        pos,
         state: i32::from(level.block(pos).0),
     });
 }
@@ -609,6 +602,10 @@ impl BlockReader for LevelReader<'_> {
     fn within_border(&self, pos: BlockPos) -> bool {
         self.0.within_border(pos)
     }
+
+    fn level(&self) -> Option<&crate::state::Level> {
+        self.0.level()
+    }
 }
 
 /// How a hand swing shows (`LivingEntity.swing`).
@@ -623,46 +620,7 @@ pub enum Swing {
     Attack,
 }
 
-/// `ServerPlayerGameMode`: the digging state of a player.
-#[derive(Clone, Debug, Default)]
-pub struct Digging {
-    game_ticks: i32,
-    is_destroying: bool,
-    destroy_progress_start: i32,
-    destroy_pos: Option<BlockPos>,
-    destroy_direction: u8,
-    has_delayed_destroy: bool,
-    delayed_destroy_pos: BlockPos,
-    delayed_tick_start: i32,
-    /// Last game tick at which a delayed destroy may still complete (`fast_break_check`).
-    delayed_deadline: i32,
-    last_sent_state: i32,
-    /// The world rule `anticheat.digging.fast-break-check`: stops are checked against the real
-    /// time spent digging instead of Vanilla's start tick, too-fast breaks are rejected.
-    pub fast_break_check: bool,
-    /// Highest block change sequence to acknowledge this tick (`ackBlockChangesUpTo`).
-    pub ack_up_to: i32,
-    /// `dropSpamThrottler` for creative drops.
-    drop_spam: i32,
-    /// Whether the last `use_item_on` reached the item's own use on entities (spawn eggs,
-    /// leads, minecarts): no block reacted and the item has no block use of its own.
-    pub entity_item_use: bool,
-    /// `FenceBlock.useWithoutItem` of the last `use_item_on`: the fence the player's leashed
-    /// mobs get tied to (the world runs it next).
-    pub bind_fence: Option<BlockPos>,
-    /// The block a survival player started to break with its state then: the world runs the
-    /// `hit_block` enchantment effects of the main hand next (`EnchantmentHelper.onHitBlock`).
-    pub hit_block: Option<(BlockPos, BlockState)>,
-    /// `BlockItem.useOn` fell back to `Item.use` of a consumable block item (carrots, berries)
-    /// that could not be placed: the world starts using it with this hand next.
-    pub start_using: Option<Hand>,
-    /// The use on a block was an item interaction (`ItemStack.useOn` succeeded).
-    item_used: bool,
-    /// The use on a block succeeded with `SUCCESS_SERVER`: the player sees its own swing.
-    swing_server: bool,
-    /// The item of the stack in the hand when the use on a block started.
-    use_before: u16,
-}
+pub use crate::state::player::play::Digging;
 
 /// `getDestroyProgress` of `state` for the actor.
 fn destroy_progress(ctx: &PlayContext<'_>, state: BlockState) -> f32 {
@@ -671,41 +629,21 @@ fn destroy_progress(ctx: &PlayContext<'_>, state: BlockState) -> f32 {
 
 /// `getAttributeValue(name)` of a player whose attribute `name` has the base value `base`:
 /// the modifiers of its equipment and of their enchantments (`minecraft:attributes`).
-pub fn equipment_attribute(inventory: &PlayerInventory, name: &str, base: f64) -> f64 {
+pub fn equipment_attribute(
+    data: Option<&soulshale_gamedata::GameData>,
+    inventory: &PlayerInventory,
+    name: &str,
+    base: f64,
+) -> f64 {
     let mut modifiers = Vec::new();
     for slot in super::encode::EQUIPMENT_SLOTS {
-        item::attribute_modifiers(inventory.equipment(slot), slot, name, &mut modifiers);
+        item::attribute_modifiers(data, inventory.equipment(slot), slot, name, &mut modifiers);
     }
     let attribute = item::attribute_id(name)
         .and_then(|id| u8::try_from(id).ok())
         .map(crate::effect::attribute::Attribute);
     let value = item::attribute_value(base, &modifiers, f64::MIN, f64::MAX);
     attribute.map_or(value, |a| a.sanitize(value))
-}
-
-/// `Player.getDestroySpeed`'s effect part: Haste / Conduit Power speed it up by 20 % per level,
-/// Mining Fatigue slows it to `0.3^(level)`.
-pub fn dig_effects(speed: f32, dig_speed: Option<i32>, fatigue: Option<i32>) -> f32 {
-    let mut speed = speed;
-    if let Some(amplification) = dig_speed {
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::as_conversions,
-            reason = "Java's primitive cast"
-        )]
-        let factor = 1.0 + (amplification as f32 + 1.0) * 0.2;
-        speed *= factor;
-    }
-    if let Some(amplifier) = fatigue {
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::as_conversions,
-            reason = "Java's primitive cast"
-        )]
-        let scale = soulshale_base::jmath::pow(0.3, f64::from(amplifier.saturating_add(1))) as f32;
-        speed *= scale;
-    }
-    speed
 }
 
 /// Ticks beyond the dig time seen so far within which a delayed destroy must complete under
@@ -722,7 +660,7 @@ fn crack_state(progress: f32) -> i32 {
             clippy::as_conversions,
             reason = "saturating float-to-int like Java's `(int)`"
         )]
-        let i = v as i32;
+        let i = jcast::f2i(v);
         i
     }
 }
@@ -762,7 +700,9 @@ fn any_block_use(ctx: &mut PlayContext<'_>, hand: Hand, pos: BlockPos, before: u
     } else {
         ItemStack::EMPTY
     };
-    ctx.trigger(Event::AnyBlockUse(pos, held));
+    ctx.trigger_at(TriggerKind::ANY_BLOCK_USE, pos, |state| {
+        Event::AnyBlockUse(pos, state, held)
+    });
 }
 
 /// `ItemStack.applyAfterUseComponentSideEffects` of a successful item interaction on a block:
@@ -775,7 +715,7 @@ fn after_item_use(
     sink: &dyn PacketSink,
 ) {
     if !ctx.actor.creative()
-        && let Some(remainder) = crate::consumable::use_remainder(before)
+        && let Some(remainder) = soulshale_item::consumable::use_remainder(before)
     {
         let slot = match hand {
             Hand::MainHand => ctx.inventory.selected_item_mut(),
@@ -803,8 +743,8 @@ fn after_item_use(
             });
         }
     }
-    if let Some(c) = ctx.cooldowns.as_deref_mut() {
-        c.apply_use_cooldown(before, sink);
+    if let Some(s) = ctx.survival.as_deref_mut() {
+        s.cooldowns.apply_use_cooldown(before, sink);
     }
 }
 
@@ -841,7 +781,7 @@ fn open_stat(block: soulshale_data::block::BlockId) -> Option<Stat> {
 /// `ServerPlayer.openMenu` for a menu a block asked for.
 fn open_menu(
     ctx: &mut PlayContext<'_>,
-    request: crate::menu::container::MenuRequest,
+    request: crate::state::menu::container::MenuRequest,
     sink: &dyn PacketSink,
 ) {
     let Some(level) = ctx.level.level_mut() else {
@@ -851,7 +791,6 @@ fn open_menu(
         spectator: ctx.actor.game_mode == GameMode::Spectator,
         infinite: ctx.actor.creative(),
         disconnected: false,
-        vanished: ctx.actor.vanished,
     };
     // Spectators open menus without using the block, so without its statistic.
     let stat = open_stat(request.block).filter(|_| !who.spectator);
@@ -865,9 +804,9 @@ fn open_menu(
 /// `CampfireBlock.canLight`, `CandleBlock.canLight` and `CandleCakeBlock.canLight`: an unlit
 /// (and, for campfires and candles, dry) one.
 fn can_light(state: BlockState) -> bool {
-    let blocks = &soulshale_worldgen::behaviour::tags().blocks;
-    let unlit = state.value("lit") == Some("false");
-    let dry = state.value("waterlogged") == Some("false");
+    let blocks = &soulshale_block::tags().blocks;
+    let unlit = state.get(LIT) == Some(false);
+    let dry = state.get(WATERLOGGED) == Some(false);
     if blocks.campfires.contains(state) || blocks.candles.contains(state) {
         unlit && dry
     } else {
@@ -879,11 +818,11 @@ fn can_light(state: BlockState) -> bool {
 fn use_ender_eye(ctx: &mut PlayContext<'_>, hand: Hand, pos: BlockPos) -> bool {
     let state = ctx.level.block(pos);
     if state.block() != soulshale_data::block::ids::END_PORTAL_FRAME
-        || state.value("eye") != Some("false")
+        || state.get(EYE) != Some(false)
     {
         return false;
     }
-    let filled = state.with("eye", "true").unwrap_or(state);
+    let filled = state.with(EYE, true).unwrap_or(state);
     // `Block.pushEntitiesUp`: entities on the frame move onto the eye.
     if let Some(level) = ctx.level.level_mut() {
         let (x, y, z) = (f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
@@ -932,7 +871,7 @@ pub(crate) fn apply_block_state_component(
     for _ in 0..n.clamp(0, 64) {
         let key = r.string(32767).ok()?;
         let value = r.string(32767).ok()?;
-        if let Some(s) = out.with(key, value) {
+        if let Some(s) = out.with_by_name(key, value) {
             out = s;
         }
     }
@@ -958,6 +897,6 @@ fn is_double_plant(state: BlockState) -> bool {
 mod tests;
 
 /// The Vanilla game event ids.
-fn events_ids() -> &'static crate::level::game_event::GameEvents {
-    crate::level::game_event::events()
+fn events_ids() -> &'static crate::game_events::GameEvents {
+    crate::game_events::events()
 }

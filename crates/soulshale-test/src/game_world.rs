@@ -33,21 +33,18 @@ use soulshale_chunk::slots::{
     FlatGenerator, LightEngine, LightEngineProvider, MemoryStore, Neighbours, WorldInfo,
 };
 use soulshale_data::block::{BlockId, BlockState};
-use soulshale_game::block::Behaviours;
-use soulshale_game::block::weather::Climate;
+use soulshale_game::block::{Behaviours, Climate};
 use soulshale_game::entities::Entities;
 use soulshale_game::level::{Level, LevelSettings};
 use soulshale_game::mob::{Environment, MobContext};
-use soulshale_game::player::chat::{ChatInbox, ChatSettings};
-use soulshale_game::player::connection::Connection;
-use soulshale_game::player::sink::PacketSink;
-use soulshale_game::player::{ChunkView, ClientInformation, GameProfile, PlayerData};
-use soulshale_game::survival::Effect;
-use soulshale_game::survival::blocks::{BlockAccess, BlockFacts};
-use soulshale_game::survival::damage::DamageTypes;
-use soulshale_game::survival::player::Env;
-use soulshale_game::survival::rules::{Difficulty, GameRules, Rule};
-use soulshale_game::survival::weather::{LevelWeather, WeatherData};
+use soulshale_game::player::{
+    ChatInbox, ChatSettings, ChunkView, ClientInformation, Connection, GameProfile, PacketSink,
+    PlayerData,
+};
+use soulshale_game::survival::{
+    BlockAccess, BlockFacts, DamageTypes, Difficulty, Effect, Env, GameRules, LevelWeather, Rule,
+    WeatherData,
+};
 use soulshale_protocol::SharedPacket;
 use soulshale_storage::{AnvilCodec, Compression};
 use soulshale_world::chunks::{ChunkSettings, ChunkSlots, Chunks, InlineExecutor, Visibility};
@@ -113,10 +110,7 @@ impl PacketSink for NoSink {
 }
 
 /// Blocks of the level's chunks (and the moving pistons' block entities) for survival code.
-struct ChunkBlocks<'a>(
-    &'a Chunks,
-    &'a soulshale_game::level::block_entity::BlockEntities,
-);
+struct ChunkBlocks<'a>(&'a Chunks, &'a soulshale_game::level::BlockEntities);
 
 impl BlockAccess for ChunkBlocks<'_> {
     fn block_state(&self, pos: BlockPos) -> Option<BlockState> {
@@ -128,7 +122,7 @@ impl BlockAccess for ChunkBlocks<'_> {
         pos: BlockPos,
         out: &mut Vec<[f64; 6]>,
     ) -> Option<&'static soulshale_data::block::CollisionGrid> {
-        soulshale_game::block::piston::collision_boxes_at(
+        soulshale_game::block::collision_boxes_at(
             self.1,
             pos,
             || self.0.block(pos).map_or(BlockState::AIR, BlockState),
@@ -144,7 +138,7 @@ static BIOMES: OnceLock<soulshale_worldgen::biome::BiomeRegistry> = OnceLock::ne
 /// The biome ids by protocol id.
 static BIOME_NAMES: OnceLock<Arc<[String]>> = OnceLock::new();
 /// The trees saplings grow into (they do not depend on the seed).
-static TREES: OnceLock<Arc<soulshale_game::block::tree::TreeFeatures>> = OnceLock::new();
+static TREES: OnceLock<Arc<soulshale_game::block::TreeFeatures>> = OnceLock::new();
 
 /// Sea level of Vanilla's flat worlds (`FlatLevelSource.getSeaLevel`).
 pub(crate) const FLAT_SEA_LEVEL: i32 = -63;
@@ -152,6 +146,8 @@ pub(crate) const FLAT_SEA_LEVEL: i32 = -63;
 const OVERWORLD_SEA_LEVEL: i32 = 63;
 /// The Vanilla data pack, for the noise generator of snapshot worlds.
 static PACKS: OnceLock<soulshale_datapack::LoadedPacks> = OnceLock::new();
+/// The game data of the Vanilla packs (loot tables, recipes, tags) the levels get.
+static GAME_DATA: OnceLock<Arc<soulshale_gamedata::GameData>> = OnceLock::new();
 
 /// The sea level of a scenario world.
 fn sea_level(spec: &WorldSpec) -> i32 {
@@ -162,8 +158,11 @@ fn sea_level(spec: &WorldSpec) -> i32 {
     }
 }
 
-/// Chunks around the forced ones whose records a snapshot world takes from its files.
-const SNAPSHOT_MARGIN: i32 = 4;
+/// Chunks around the forced ones whose records a snapshot world takes from its files (the
+/// recorder copies the whole snapshot): the chunks that get their biomes for the decoration
+/// (5 out) blend into the old chunks up to 7 further and read their neighbours (`Blender.of`,
+/// `BlendingData.sideByGenerationAge`), which must be old there too.
+const SNAPSHOT_MARGIN: i32 = 13;
 
 /// Puts the chunk and POI records of the snapshot's region files around the forced chunks
 /// into `store` (the entities stay out, see the scenario documentation).
@@ -243,18 +242,25 @@ pub(crate) fn preload_snapshot(
     Ok(())
 }
 
+/// The Vanilla data pack, extracted into `$SOULSHALE_CACHE` (default
+/// `<workspace>/target/vanilla-cache`) from the pinned server jar (`$SOULSHALE_SERVER_JAR` for
+/// an offline copy) on first use.
+pub(crate) fn vanilla_pack() -> Result<PathBuf, String> {
+    let cache = std::env::var_os("SOULSHALE_CACHE").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/vanilla-cache"),
+        PathBuf::from,
+    );
+    let jar = std::env::var_os("SOULSHALE_SERVER_JAR").map(PathBuf::from);
+    soulshale_datapack::vanilla::ensure_vanilla_pack(&cache, jar.as_deref())
+        .map_err(|e| format!("{e} (set SOULSHALE_SERVER_JAR for an offline copy)"))
+}
+
 /// Installs the chunk facts and the block tags behaviour reads from the Vanilla data pack
 /// (extracted into `$SOULSHALE_CACHE`, default `<workspace>/target/vanilla-cache`), once.
 pub(crate) fn install() {
     static DONE: OnceLock<()> = OnceLock::new();
     DONE.get_or_init(|| {
-        let cache = std::env::var_os("SOULSHALE_CACHE").map_or_else(
-            || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/vanilla-cache"),
-            PathBuf::from,
-        );
-        let jar = std::env::var_os("SOULSHALE_SERVER_JAR").map(PathBuf::from);
-        let pack = soulshale_datapack::vanilla::ensure_vanilla_pack(&cache, jar.as_deref())
-            .expect("Vanilla data pack (set SOULSHALE_SERVER_JAR for an offline copy)");
+        let pack = vanilla_pack().expect("Vanilla data pack");
         let packs = soulshale_datapack::load(&[pack.as_path()]).expect("load Vanilla data pack");
         // The heightmap tags and the biome count, as the server installs them.
         let tag = |name: &str| {
@@ -270,7 +276,7 @@ pub(crate) fn install() {
             &tag("minecraft:blocks_motion_in_heightmap_no_leaves"),
             u32::try_from(biomes).unwrap_or(u32::MAX),
         );
-        soulshale_worldgen::behaviour::init(&packs);
+        soulshale_block::init(&packs);
         let _ = PACK.set((
             soulshale_server::load_damage_types(&packs),
             soulshale_server::load_block_facts(&packs),
@@ -278,7 +284,7 @@ pub(crate) fn install() {
         let _ = BIOMES
             .set(soulshale_worldgen::biome::BiomeRegistry::load(&packs).expect("Vanilla biomes"));
         let _ = TREES.set(Arc::new(
-            soulshale_game::block::tree::TreeFeatures::load(
+            soulshale_game::block::TreeFeatures::load(
                 &packs,
                 BIOMES.get().expect("biomes first"),
                 0,
@@ -296,18 +302,17 @@ pub(crate) fn install() {
         );
         // The biomes' spawn settings and gameplay attributes, as the server installs them.
         if let Some(table) = soulshale_server::spawn_table(Some(&packs)) {
-            soulshale_game::mob::spawn::install_table(Arc::new(table));
+            soulshale_game::mob::install_table(Arc::new(table));
         }
         // Loot tables and item tags (block drops), as the server installs them.
-        soulshale_game::player::play::install_game_data(Arc::new(soulshale_server::game_data(
-            Some(&packs),
-        )));
+        let _ = GAME_DATA.set(Arc::new(soulshale_server::game_data(Some(&packs))));
         let _ = PACKS.set(packs);
     });
 }
 
 /// The server of [`command_server`], once a scenario ran a command.
-static COMMAND_SERVER: OnceLock<Arc<soulshale_server::Global>> = OnceLock::new();
+static COMMAND_SERVER: OnceLock<(Arc<soulshale_server::Global>, Arc<soulshale_server::Frame>)> =
+    OnceLock::new();
 
 /// Held while a scenario's scoreboard is lent to the shared [`command_server`]: scenarios run
 /// side by side, each with its own teams and scores.
@@ -316,7 +321,7 @@ static BOARD_LENDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The server whose command tree, scoreboard and storage `command` actions use: started once
 /// without network in a temporary directory, with the Vanilla data pack of [`install`], and
 /// never run (the commands run on the scenario's level).
-fn command_server() -> &'static soulshale_server::Global {
+fn command_server() -> &'static (Arc<soulshale_server::Global>, Arc<soulshale_server::Frame>) {
     COMMAND_SERVER.get_or_init(|| {
         install();
         let dir = std::env::temp_dir().join(format!("soulshale-scenario-{}", std::process::id()));
@@ -337,12 +342,18 @@ fn command_server() -> &'static soulshale_server::Global {
         builder
             .vanilla_pack(soulshale_server::VanillaPack::Download)
             .network(false);
+        // Its jobs (the spawn chunks of its start, those of commands) run inline like the
+        // scenario servers': no pool beside the scenario threads.
+        builder
+            .scheduler(Box::new(soulshale_server::InlineScheduler))
+            .expect("inline scheduler before the start");
         let server = builder.start().expect("scenario server starts");
         crate::assert_vanilla_profile(server.config().profile);
         let global = server.global().arc().expect("server global");
+        let frame = Arc::clone(server.frame());
         // Kept for the whole test run: its global outlives every scenario.
         std::mem::forget(server);
-        global
+        (global, frame)
     })
 }
 
@@ -380,11 +391,16 @@ pub struct GameWorld {
     ride_walk: soulshale_game::riding::TickWalk,
     /// The packet-level players, in join order.
     clients: Vec<Client>,
+    /// Packets wait in the clients' queues (handled before the next action that is no
+    /// packet, or at the end of the client tick).
+    queued: bool,
     /// Network ids of the scenario entities (they stay valid after an entity is gone).
     network_names: Vec<(String, i32)>,
     /// The scenario's own teams and scores; the command server has them while
     /// [`GameWorld::board_lent`].
     scoreboard: soulshale_game::scoreboard::Scoreboard,
+    /// The scenario's command storage, lent to the command server like the scoreboard.
+    command_storage: soulshale_server::CommandStorage,
     board_lent: bool,
 }
 
@@ -413,15 +429,20 @@ impl std::fmt::Debug for GameWorld {
 /// (`ParityHooks.SHUFFLE_SEED`).
 pub(crate) const PARITY_SHUFFLE_SEED: i64 = 0x5348_5546;
 
+/// The seed streams of a parity scenario, shared by all its levels: the recorder seeds every
+/// shuffled behaviour list's random alike (`ParityHooks.shuffleRandom`).
+pub(crate) fn parity_seeds() -> Arc<std::sync::Mutex<soulshale_game::seeds::ParitySeeds>> {
+    let mut seeds = soulshale_game::seeds::ParitySeeds::default();
+    seeds.set_shuffle_seed(Some(PARITY_SHUFFLE_SEED));
+    Arc::new(std::sync::Mutex::new(seeds))
+}
+
 impl GameWorld {
     /// The world of `spec`. The simulation runs on the world's thread only, so serial and
     /// parallel execution are the same.
     pub fn new(spec: &WorldSpec) -> Result<Self, String> {
         crate::assert_vanilla_environment();
         install();
-        // The recorder seeds every shuffled behaviour list's random alike
-        // (`ParityHooks.shuffleRandom`).
-        soulshale_game::mob::set_parity_shuffle_seed(Some(PARITY_SHUFFLE_SEED));
         let store = Arc::new(MemoryStore::default());
         if let Some(snapshot) = &spec.snapshot {
             preload_snapshot(
@@ -433,7 +454,7 @@ impl GameWorld {
             )?;
         }
         let (mut level, network_ids) = open_level(spec, Arc::clone(&store))?;
-        level.entities.set_partitioned(crate::entity_island());
+        level.seeds.share_parity(parity_seeds());
         let mut rules = GameRules::default();
         apply_rules(&mut LevelSettings::default(), &mut rules, &spec.rules)?;
         let difficulty = match spec.difficulty.as_str() {
@@ -444,6 +465,9 @@ impl GameWorld {
             d => return Err(format!("unknown difficulty `{d}`")),
         };
         level.settings.difficulty = difficulty;
+        if let Some(max) = spec.server.max_chained_neighbor_updates {
+            level.settings.max_chained_neighbor_updates = max;
+        }
         // The world starts at day time 0 unless the scenario sets one; time advances with
         // `advance_time` (off by default). The environment holds the scenario's weather from
         // the start: without `advance_time` and `advance_weather` it is never computed again
@@ -451,13 +475,14 @@ impl GameWorld {
         let weather = level.weather();
         let env = environment(spec, spec.time.unwrap_or(0), weather, &mut level);
         // What spawner blocks and creaking hearts read when the block entities tick.
-        level.spawner_env = soulshale_game::block::spawner::SpawnerEnv {
+        level.spawner_env = soulshale_game::block::SpawnerEnv {
             env,
             difficulty,
             spawn_mobs: rules.bool(Rule::SPAWN_MOBS),
             spawn_monsters: rules.bool(Rule::SPAWN_MONSTERS),
             ..Default::default()
         };
+        level.set_game_time(spec.game_time);
         level.entities.day_time = env.day_time;
         let mut world = Self {
             level,
@@ -480,8 +505,10 @@ impl GameWorld {
             item_scratch: soulshale_server::ItemScratch::default(),
             ride_walk: soulshale_game::riding::TickWalk::default(),
             clients: Vec::new(),
+            queued: false,
             network_names: Vec::new(),
             scoreboard: soulshale_game::scoreboard::Scoreboard::new(),
+            command_storage: soulshale_server::CommandStorage::default(),
             board_lent: false,
         };
         // A snapshot's missing chunks decorate one at a time in the recorder's order first
@@ -501,7 +528,10 @@ impl GameWorld {
                 world.level.entities.despawn(id);
             }
             world.level.tick_entity_manager();
+            // Their ids are free again: the recorder's counter starts at 0 (`ScenarioEntities`).
+            world.network_ids.continue_after(0);
         }
+        world.level.set_entity_seed(!spec.seed);
         Ok(world)
     }
 
@@ -543,6 +573,8 @@ impl GameWorld {
             let names = |name: &str, _| soulshale_protocol::text::Component::text(name.to_owned());
             let mut env = Env {
                 types,
+                data: level.game_data(),
+                seeds: &level.seeds,
                 facts,
                 blocks: &blocks,
                 rules: &self.rules,
@@ -566,14 +598,14 @@ impl GameWorld {
                     if board_lent {
                         COMMAND_SERVER
                             .get()
-                            .and_then(|g| soulshale_server::entity_team(g, holder))
+                            .and_then(|g| soulshale_server::entity_team(&g.0.parts(), holder))
                     } else {
                         board
                             .team_of(holder)
                             .map(soulshale_game::scoreboard::Team::facts)
                     }
                 },
-                inside_ahead: &[],
+                ahead: &[],
                 lend: None,
             };
             f(level, &mut ents, &mut env, &mut self.mobs)
@@ -601,11 +633,9 @@ impl GameWorld {
 
     /// The loaded entity with UUID `uuid`.
     fn by_uuid(&self, uuid: u128) -> Option<EntityId> {
-        self.level.entities.store.parts().iter().find_map(|p| {
-            let core = p.columns();
-            let row = core.uuid.iter().position(|&u| u == uuid)?;
-            core.id.get(row).copied()
-        })
+        let core = self.level.entities.store.columns();
+        let row = core.uuid.iter().position(|&u| u == uuid)?;
+        core.id.get(row).copied()
     }
 
     /// Adds a player of the scenario's entities (`index` is its position there).
@@ -618,13 +648,7 @@ impl GameWorld {
                 name: spec.name.clone(),
                 properties: Vec::new(),
             },
-            game_mode: match spec.game_mode.as_deref() {
-                None | Some("survival") => soulshale_config::GameMode::Survival,
-                Some("creative") => soulshale_config::GameMode::Creative,
-                Some("adventure") => soulshale_config::GameMode::Adventure,
-                Some("spectator") => soulshale_config::GameMode::Spectator,
-                Some(m) => return Err(format!("unknown game mode `{m}`")),
-            },
+            game_mode: spec.game_mode()?,
             previous_game_mode: None,
             client: ClientInformation::default(),
             chunk_view: ChunkView {
@@ -642,7 +666,7 @@ impl GameWorld {
             ),
             inventory: soulshale_game::inventory::PlayerInventory::default(),
             last_equipment: std::array::from_fn(|_| soulshale_game::item::ItemStack::EMPTY),
-            survival: soulshale_game::survival::player::Survival::default(),
+            survival: soulshale_game::survival::Survival::default(),
             post_effects: Vec::new(),
             stats: soulshale_game::stats::StatsCounter::default(),
             advancements: soulshale_game::advancements::PlayerAdvancements::load(
@@ -672,16 +696,14 @@ impl GameWorld {
         // Nobody moves the mock player: the server does, like Vanilla's. A client player
         // moves by its packets.
         data.survival.simulate_movement = !spec.client;
-        // The recorder seeds the player's own random with the spec's seed
-        // (`ParityHooks.seedNext`), then the `LivingEntity` constructor draws the yaw from it.
-        let mut own = LegacyRandom::new(spec.seed);
-        let _ = own.next_float();
-        data.survival.own_random = own.state();
         data.survival.y_body_rot = spec.rot[0];
         // The recorder seeds the player's own random with its `seed` at the end of the
         // `Entity` constructor; the `LivingEntity` constructor then draws the yaw.
         data.survival.random = LegacyRandom::new(spec.seed);
         data.survival.random.next_float();
+        if let Some(state) = spec.random_state {
+            data.survival.random = LegacyRandom::from_state(state);
+        }
         let id =
             self.level
                 .entities
@@ -689,6 +711,18 @@ impl GameWorld {
         self.names.push((spec.uuid(index), spec.name.clone()));
         if spec.op {
             self.ops.push(id);
+        }
+        // `isUnderSpawnProtection` of a recorded server: around its spawn, only while it has
+        // operators, who are exempt.
+        let server = &self.spec.server;
+        if let Some([x, _, z]) = server.spawn
+            && server.operators
+            && server.spawn_protection > 0
+        {
+            self.level.settings.spawn_protection = soulshale_game::level::SpawnProtection {
+                area: Some((x, z, server.spawn_protection)),
+                operators: self.ops.clone(),
+            };
         }
         if spec.client {
             self.clients.push(Client {
@@ -726,12 +760,14 @@ impl GameWorld {
     fn detail(&self, id: EntityId) -> Option<Map<String, Value>> {
         let name_of = |id| self.name_of(id).map(str::to_owned);
         entity_detail(
+            self.level.game_data(),
             &self.level.entities,
             id,
             &name_of,
             &|id| self.clients.iter().any(|c| c.id == id),
             self.spec.player_state,
             self.spec.sleep_state,
+            self.spec.player_rng,
         )
     }
 }
@@ -814,6 +850,7 @@ fn open_level(
         spec.seed,
     );
     level.set_tree_features(Arc::clone(TREES.get().expect("installed")));
+    level.set_game_data(GAME_DATA.get().cloned());
     level.entities.minecart_improvements = spec
         .features
         .iter()
@@ -859,7 +896,7 @@ fn weather_data(spec: &WorldSpec) -> WeatherData {
 
 /// The world simulation rules of a profile other than `vanilla` (budgets, exploits, hoppers,
 /// items, explosions; Vanilla's `max-chained-neighbor-updates`): the fluid fuzzer (#372) runs
-/// its Vanilla recordings in the `paper` and `performance` profiles too. Everything else of
+/// its Vanilla recordings in the `balanced` and `performance` profiles too. Everything else of
 /// the game world stays Vanilla's.
 fn apply_profile(settings: &mut LevelSettings, profile: &str) -> Result<(), String> {
     use soulshale_config::{Profile, RuleSet, WorldRules};
@@ -931,18 +968,20 @@ fn apply_rules(
 }
 
 impl GameWorld {
-    /// Runs `f` with the scenario's scoreboard lent to the command server (other scenarios
-    /// wait meanwhile).
+    /// Runs `f` with the scenario's scoreboard and command storage lent to the command server
+    /// (other scenarios wait meanwhile).
     fn with_board<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        let global = command_server();
+        let global = &command_server().0;
         let _lending = BOARD_LENDING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        soulshale_server::swap_scoreboard(global, &mut self.scoreboard);
+        soulshale_server::swap_scoreboard(&global.systems, &mut self.scoreboard);
+        soulshale_server::swap_command_storage(&global.systems, &mut self.command_storage);
         self.board_lent = true;
         let r = f(self);
         self.board_lent = false;
-        soulshale_server::swap_scoreboard(global, &mut self.scoreboard);
+        soulshale_server::swap_command_storage(&global.systems, &mut self.command_storage);
+        soulshale_server::swap_scoreboard(&global.systems, &mut self.scoreboard);
         r
     }
 }

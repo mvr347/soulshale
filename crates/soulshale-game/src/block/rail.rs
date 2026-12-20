@@ -5,14 +5,18 @@
 //! Detector rails sense minecart entities of every kind and give the fill level of a container
 //! minecart to comparators.
 
+use crate::actions::{Game, MinecartActions};
+
 use soulshale_base::{Aabb, BlockPos, Direction};
+use soulshale_block::{self as shared, PosExt, StateExt};
+use soulshale_data::block::property::{POWERED, RAIL_SHAPE};
+use soulshale_data::block::values;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_data::entity::ids as entity_ids;
-use soulshale_worldgen::behaviour::{self as shared, PosExt, StateExt};
 
 use super::{BlockBehaviour, drops, is_rail};
-use crate::level::Level;
-use crate::level::signal::powered;
+use crate::signal::powered;
+use crate::state::Level;
 
 /// `RailShape`, in the value order of the `shape` property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,11 +65,10 @@ impl RailShape {
 
     /// The shape of a rail state.
     pub fn of(state: BlockState) -> RailShape {
-        let name = state.value("shape").unwrap_or("north_south");
-        Self::ALL
-            .into_iter()
-            .find(|s| s.name() == name)
-            .unwrap_or(RailShape::NorthSouth)
+        // Both enums list the values in the same (Vanilla) order.
+        state
+            .get(RAIL_SHAPE)
+            .map_or(RailShape::NorthSouth, |s| Self::ALL[s as usize])
     }
 
     /// `isSlope()`.
@@ -82,7 +85,7 @@ impl RailShape {
 
 /// `state.setValue(shapeProperty, shape)`.
 fn with_shape(state: BlockState, shape: RailShape) -> BlockState {
-    state.set("shape", shape.name())
+    state.set(RAIL_SHAPE, values::RailShape::ALL[shape as usize])
 }
 
 /// `BaseRailBlock.isStraight()`: every rail but the plain one.
@@ -528,7 +531,7 @@ fn powered_update_state(level: &mut Level, state: BlockState, pos: BlockPos) {
         || find_powered_rail_signal(level, pos, state, false, 0);
     if should_power != is_powered {
         let block = state.block();
-        level.set_block_and_update(pos, state.set_flag("powered", should_power));
+        level.set_block_and_update(pos, state.set(POWERED, should_power));
         level.update_neighbors_at(pos.below(), block);
         if RailShape::of(state).is_slope() {
             level.update_neighbors_at(pos.above(), block);
@@ -721,10 +724,10 @@ fn detector_analog_output(
     ents.store
         .for_each_in(&detector_search_box(pos), false, |id| {
             if let Some(m) = ents.minecart(id) {
-                if m.kind == crate::minecart::MinecartKind::CommandBlock {
+                if m.kind == crate::state::minecart::MinecartKind::CommandBlock {
                     command_block.get_or_insert(m.command.success_count);
                 } else if container.is_none() && m.kind.container_size() > 0 {
-                    container = Some(crate::minecart::container_signal(m));
+                    container = Some(Game::container_signal(m));
                 }
             }
         });
@@ -774,7 +777,7 @@ fn detector_check_pressed(level: &mut Level, pos: BlockPos, state: BlockState) {
         should_be_pressed = crate::block::hook_events::redstone(level, pos, state, old, new) > 0;
     }
     if should_be_pressed != was_pressed {
-        let new_state = state.set_flag("powered", should_be_pressed);
+        let new_state = state.set(POWERED, should_be_pressed);
         level.set_block_and_update(pos, new_state);
         update_power_to_connected(level, pos, new_state);
         level.update_neighbors_at(pos, block);

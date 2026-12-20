@@ -1,13 +1,14 @@
-//! Hook points of the gameplay events (`soulshale.events` 1.4): exhaustion, item
+//! Hook points of the gameplay events: exhaustion, item
 //! durability, mending, experience levels, toggles, item entities and spawning. The hooks name
 //! them by their kind. Each helper asks [`GameHooks::wants`] first, so nothing is built
 //! while no plugin listens.
 
-use soulshale_abi::events::event;
-pub use soulshale_abi::events::{exhaustion_reason, toggle_kind};
-
+use crate::hooks::EventKind;
+use crate::hooks::stat_events::StatEventsExt as _;
 use crate::hooks::{Event, GameHooks, HookWorld, Place, item_snbt};
 use crate::item::ItemStack;
+
+pub use crate::hooks::codes::{exhaustion_reason, toggle_kind};
 
 /// `EntityExhaustionEvent`: `player` is about to get `amount` exhaustion for `reason`
 /// ([`exhaustion_reason`]). The exhaustion to add, `None` when cancelled.
@@ -18,7 +19,7 @@ pub fn exhaustion(
     reason: u32,
     amount: f32,
 ) -> Option<f32> {
-    if !hooks.wants(event::ENTITY_EXHAUSTION) {
+    if !hooks.wants(EventKind::EntityExhaustion) {
         return Some(amount);
     }
     let mut ev = Event {
@@ -26,7 +27,7 @@ pub fn exhaustion(
         entity_type: "minecraft:player".to_owned(),
         cause: reason,
         amount: f64::from(amount),
-        ..Event::new(event::ENTITY_EXHAUSTION)
+        ..Event::new(EventKind::EntityExhaustion)
     };
     hooks.event(world, &mut ev);
     #[allow(clippy::cast_possible_truncation, reason = "exhaustion is f32")]
@@ -68,7 +69,7 @@ impl<'a> ItemOwner<'a> {
 
     /// The entity `id` of `entities`; `None` while no plugin listens to the item events.
     pub fn of(
-        entities: &crate::entities::Entities,
+        entities: &crate::state::Entities,
         hooks: &'a dyn GameHooks,
         world: HookWorld<'a>,
         id: soulshale_world::entity::EntityId,
@@ -92,7 +93,7 @@ impl<'a> ItemOwner<'a> {
 
 /// Whether a plugin listens to an item durability event.
 pub fn wants_item(hooks: &dyn GameHooks) -> bool {
-    hooks.wants(event::ITEM_DAMAGE) || hooks.wants(event::ITEM_BREAK)
+    hooks.wants(EventKind::ItemDamage) || hooks.wants(EventKind::ItemBreak)
 }
 
 /// Bukkit's `PlayerItemDamageEvent` (players) or Paper's `EntityDamageItemEvent` (other
@@ -104,7 +105,7 @@ pub fn item_damage(
     damage: i32,
     original: i32,
 ) -> i32 {
-    let Some(o) = owner.filter(|o| o.hooks.wants(event::ITEM_DAMAGE)) else {
+    let Some(o) = owner.filter(|o| o.hooks.wants(EventKind::ItemDamage)) else {
         return damage;
     };
     let mut ev = Event {
@@ -113,7 +114,7 @@ pub fn item_damage(
         item: item_snbt(stack),
         value: i64::from(damage),
         extra: i64::from(original),
-        ..Event::new(event::ITEM_DAMAGE)
+        ..Event::new(EventKind::ItemDamage)
     };
     o.hooks.event(o.world, &mut ev);
     if ev.cancelled {
@@ -131,7 +132,7 @@ pub fn apply_damage(
     apply: impl FnOnce(&mut ItemStack) -> bool,
 ) -> bool {
     let before = owner
-        .filter(|o| o.is_player() && o.hooks.wants(event::ITEM_BREAK))
+        .filter(|o| o.is_player() && o.hooks.wants(EventKind::ItemBreak))
         .map(|o| (o, stack.clone()));
     let broke = apply(stack);
     if broke && let Some((o, before)) = before {
@@ -142,14 +143,14 @@ pub fn apply_damage(
 
 /// Bukkit's `PlayerItemBreakEvent`: `stack` (as it was) of `owner` broke.
 pub fn item_break(owner: ItemOwner<'_>, stack: &ItemStack) {
-    if !owner.hooks.wants(event::ITEM_BREAK) {
+    if !owner.hooks.wants(EventKind::ItemBreak) {
         return;
     }
     let mut ev = Event {
         entity: owner.uuid,
         entity_type: owner.kind.to_owned(),
         item: item_snbt(stack),
-        ..Event::new(event::ITEM_BREAK)
+        ..Event::new(EventKind::ItemBreak)
     };
     owner.hooks.event(owner.world, &mut ev);
 }
@@ -168,7 +169,7 @@ pub fn item_mend(
     repair: i32,
     experience: i32,
 ) -> Option<i32> {
-    if !hooks.wants(event::PLAYER_ITEM_MEND) {
+    if !hooks.wants(EventKind::PlayerItemMend) {
         return Some(repair);
     }
     let mut ev = Event {
@@ -179,7 +180,7 @@ pub fn item_mend(
         cause: slot,
         value: i64::from(repair),
         extra: i64::from(experience),
-        ..Event::new(event::PLAYER_ITEM_MEND)
+        ..Event::new(EventKind::PlayerItemMend)
     };
     hooks.event(world, &mut ev);
     (!ev.cancelled).then(|| i32::try_from(ev.value.max(0)).unwrap_or(i32::MAX))
@@ -202,7 +203,7 @@ pub fn equipment_slot(slot: crate::item::EquipmentSlot) -> u32 {
 
 /// Bukkit's `PlayerLevelChangeEvent`: `player`'s level changed from `old` to `new`.
 pub fn level_change(hooks: &dyn GameHooks, world: HookWorld<'_>, player: u128, old: i32, new: i32) {
-    if old == new || !hooks.wants(event::PLAYER_LEVEL_CHANGE) {
+    if old == new || !hooks.wants(EventKind::PlayerLevelChange) {
         return;
     }
     let mut ev = Event {
@@ -210,7 +211,7 @@ pub fn level_change(hooks: &dyn GameHooks, world: HookWorld<'_>, player: u128, o
         entity_type: "minecraft:player".to_owned(),
         value: i64::from(old),
         extra: i64::from(new),
-        ..Event::new(event::PLAYER_LEVEL_CHANGE)
+        ..Event::new(EventKind::PlayerLevelChange)
     };
     hooks.event(world, &mut ev);
 }
@@ -225,7 +226,7 @@ pub fn toggle(
     toggle: u32,
     on: bool,
 ) -> bool {
-    if !hooks.wants(event::ENTITY_TOGGLE) {
+    if !hooks.wants(EventKind::EntityToggle) {
         return true;
     }
     let mut ev = Event {
@@ -233,7 +234,7 @@ pub fn toggle(
         entity_type: entity_type.to_owned(),
         cause: toggle,
         flags: u32::from(on),
-        ..Event::new(event::ENTITY_TOGGLE)
+        ..Event::new(EventKind::EntityToggle)
     };
     hooks.event(world, &mut ev);
     !ev.cancelled
@@ -241,13 +242,13 @@ pub fn toggle(
 
 /// [`toggle`] for the entity `id` of `entities`.
 pub fn toggle_of(
-    entities: &crate::entities::Entities,
+    entities: &crate::state::Entities,
     world: HookWorld<'_>,
     id: soulshale_world::entity::EntityId,
     toggle_kind: u32,
     on: bool,
 ) -> bool {
-    let Some(hooks) = entities.hooks_for(event::ENTITY_TOGGLE) else {
+    let Some(hooks) = entities.hooks_for(EventKind::EntityToggle) else {
         return true;
     };
     let Some(e) = entities.store.get(id) else {
@@ -258,10 +259,10 @@ pub fn toggle_of(
 
 /// `ItemDespawnEvent` of the item entity `id`: whether it may despawn.
 pub fn item_despawn(
-    entities: &crate::entities::Entities,
+    entities: &crate::state::Entities,
     id: soulshale_world::entity::EntityId,
 ) -> bool {
-    let Some(hooks) = entities.hooks_for(event::ITEM_DESPAWN) else {
+    let Some(hooks) = entities.hooks_for(EventKind::ItemDespawn) else {
         return true;
     };
     let Some(e) = entities.store.get(id) else {
@@ -271,7 +272,7 @@ pub fn item_despawn(
         entity: e.uuid(),
         entity_type: e.kind().name().to_owned(),
         to: Place::at(e.pos()),
-        ..Event::new(event::ITEM_DESPAWN)
+        ..Event::new(EventKind::ItemDespawn)
     };
     hooks.event(HookWorld::entities(entities), &mut ev);
     !ev.cancelled
@@ -280,11 +281,11 @@ pub fn item_despawn(
 /// `ItemMergeEvent` and Paper's `ExperienceOrbMergeEvent`: `id` is about to merge into
 /// `target`. Whether it may.
 pub fn merge(
-    entities: &crate::entities::Entities,
+    entities: &crate::state::Entities,
     id: soulshale_world::entity::EntityId,
     target: soulshale_world::entity::EntityId,
 ) -> bool {
-    let Some(hooks) = entities.hooks_for(event::ENTITY_MERGE) else {
+    let Some(hooks) = entities.hooks_for(EventKind::EntityMerge) else {
         return true;
     };
     let (Some(e), Some(t)) = (entities.store.get(id), entities.store.get(target)) else {
@@ -295,7 +296,7 @@ pub fn merge(
         entity_type: e.kind().name().to_owned(),
         other: t.uuid(),
         other_type: t.kind().name().to_owned(),
-        ..Event::new(event::ENTITY_MERGE)
+        ..Event::new(EventKind::EntityMerge)
     };
     hooks.event(HookWorld::entities(entities), &mut ev);
     !ev.cancelled
@@ -322,7 +323,7 @@ pub fn pre_spawn(
     reason: u32,
     spawner: Option<soulshale_base::BlockPos>,
 ) -> PreSpawn {
-    if !hooks.wants(event::PRE_CREATURE_SPAWN) {
+    if !hooks.wants(EventKind::PreCreatureSpawn) {
         return PreSpawn::Spawn;
     }
     let mut ev = Event {
@@ -330,7 +331,7 @@ pub fn pre_spawn(
         to: Place::at(pos),
         cause: reason,
         pos: spawner.unwrap_or(soulshale_base::BlockPos::new(0, 0, 0)),
-        ..Event::new(event::PRE_CREATURE_SPAWN)
+        ..Event::new(EventKind::PreCreatureSpawn)
     };
     hooks.event(world, &mut ev);
     match (ev.cancelled, ev.flags & 1 != 0) {
@@ -342,18 +343,18 @@ pub fn pre_spawn(
 
 /// [`pre_spawn`] in `level` for natural spawning, or for the spawner at `spawner`.
 pub fn pre_spawn_in(
-    level: &crate::level::Level,
+    level: &crate::state::Level,
     kind: soulshale_data::entity::EntityTypeId,
     pos: soulshale_base::Vec3,
     spawner: Option<soulshale_base::BlockPos>,
 ) -> PreSpawn {
-    let Some(hooks) = level.hooks_for(event::PRE_CREATURE_SPAWN) else {
+    let Some(hooks) = level.hooks_for(EventKind::PreCreatureSpawn) else {
         return PreSpawn::Spawn;
     };
     let reason = if spawner.is_some() {
-        soulshale_abi::events::spawn_reason::SPAWNER
+        crate::hooks::codes::spawn_reason::SPAWNER
     } else {
-        soulshale_abi::events::spawn_reason::NATURAL
+        crate::hooks::codes::spawn_reason::NATURAL
     };
     pre_spawn(
         &*hooks,
@@ -368,7 +369,7 @@ pub fn pre_spawn_in(
 /// `causeFoodExhaustion` of the player `id` of `ents` outside its tick, with
 /// `EntityExhaustionEvent` at once (as Paper fires it).
 pub fn exhaust_player(
-    ents: &mut crate::entities::Entities,
+    ents: &mut crate::state::Entities,
     id: soulshale_world::entity::EntityId,
     amount: f32,
     reason: u32,
@@ -379,7 +380,10 @@ pub fn exhaust_player(
     {
         return;
     }
-    let amount = match (ents.hooks_for(event::ENTITY_EXHAUSTION), ents.store.get(id)) {
+    let amount = match (
+        ents.hooks_for(EventKind::EntityExhaustion),
+        ents.store.get(id),
+    ) {
         (Some(hooks), Some(e)) => {
             let uuid = e.uuid();
             exhaustion(&*hooks, HookWorld::entities(ents), uuid, reason, amount)
@@ -392,18 +396,84 @@ pub fn exhaust_player(
 }
 
 /// `PlayerStatisticIncrementEvent` of the increases of the player `id` of `ents` so far, at
-/// once (as Paper fires it inside `awardStat`).
+/// once (as Paper fires it inside `awardStat`), with the player in `ents` while they fire;
+/// `level` holds the blocks (`None`: plugins read only the entities).
 pub fn fire_player_stats(
-    ents: &mut crate::entities::Entities,
+    level: Option<&crate::state::Level>,
+    ents: &mut crate::state::Entities,
     id: soulshale_world::entity::EntityId,
 ) {
     let (Some(hooks), Some(uuid)) = (
-        ents.hooks_for(event::PLAYER_STATISTIC),
+        ents.hooks_for(EventKind::PlayerStatistic),
         ents.store.get(id).map(|e| e.uuid()),
     ) else {
         return;
     };
+    let Some(mut events) = ents.player_mut(id).and_then(|p| {
+        p.stats
+            .prepare_new(crate::hooks::stat_events::listened(&*hooks))
+    }) else {
+        return;
+    };
+    let world = match level {
+        Some(level) => HookWorld::split(level, ents),
+        None => HookWorld::entities(ents),
+    };
+    events.fire(&*hooks, world, uuid);
     if let Some(p) = ents.player_mut(id) {
-        p.stats.fire_new(&*hooks, uuid);
+        p.stats.apply_new(events);
     }
+}
+
+/// Fires a player event of `kind` ([`crate::hooks::EventKind`]; `entity` the player) when a plugin
+/// listens: `fill` sets the kind's other fields; handlers may read `world` (the player's).
+/// Returns the event with the handlers' changes, `None` when nobody listens (nothing is built
+/// then).
+pub fn player_event(
+    hooks: &dyn crate::hooks::GameHooks,
+    world: crate::hooks::HookWorld<'_>,
+    kind: crate::hooks::EventKind,
+    player: u128,
+    fill: impl FnOnce(&mut crate::hooks::Event),
+) -> Option<crate::hooks::Event> {
+    if !hooks.wants(kind) {
+        return None;
+    }
+    let mut event = crate::hooks::Event {
+        entity: player,
+        entity_type: "minecraft:player".to_owned(),
+        ..crate::hooks::Event::new(kind)
+    };
+    fill(&mut event);
+    hooks.event(world, &mut event);
+    Some(event)
+}
+
+/// The UUID of `id` in the hook world (its entities or its level's), 0 when unknown.
+pub fn uuid_in(
+    world: &crate::hooks::HookWorld<'_>,
+    id: Option<soulshale_world::entity::EntityId>,
+) -> u128 {
+    let Some(id) = id else {
+        return 0;
+    };
+    world
+        .entities
+        .or(world.level.map(|l| &l.entities))
+        .and_then(|e| e.store.get(id))
+        .map_or(0, |e| e.uuid())
+}
+
+/// The experience a dead player (`dead`) drops at `pos`, with the killer's UUID as the trigger.
+pub fn player_death_orbs(
+    env: &mut crate::state::context::Env<'_>,
+    pos: soulshale_base::Vec3,
+    amount: i32,
+    dead: u128,
+    killer: Option<soulshale_world::entity::EntityId>,
+) {
+    let reason = crate::hooks::codes::xp_orb_reason::PLAYER_DEATH;
+    let cause = crate::output::orb_cause(reason, dead, uuid_in(&env.hook_world, killer));
+    env.out
+        .push(crate::output::Effect::Experience { pos, amount, cause });
 }

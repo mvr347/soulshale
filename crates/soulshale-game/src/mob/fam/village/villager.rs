@@ -6,9 +6,12 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, RidingActions};
+
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::OCCUPIED;
 use soulshale_data::item::ids as items;
 use soulshale_nbt::Compound;
 use soulshale_world::entity::{EntityId, Pose};
@@ -32,6 +35,10 @@ pub struct Hooks;
 // --- Professions and types -------------------------------------------------------------
 
 /// `VillagerProfession` registry ids (registration order).
+#[allow(
+    dead_code,
+    reason = "the complete id table of the registry, also ids no code names yet"
+)]
 pub mod profession {
     pub const NONE: u16 = 0;
     pub const ARMORER: u16 = 1;
@@ -98,9 +105,14 @@ pub fn requested_items(p: u16) -> &'static [u16] {
     if p == profession::FARMER { FARMER } else { &[] }
 }
 
+/// Whether the profession has a `secondaryPoi` (only farmers: farmland).
+pub fn has_secondary_poi(p: u16) -> bool {
+    p == profession::FARMER
+}
+
 /// `secondaryPoi`: farmers work farmland.
 pub fn secondary_poi(p: u16, state: BlockState) -> bool {
-    p == profession::FARMER && state.block().name() == "minecraft:farmland"
+    has_secondary_poi(p) && state.block() == soulshale_data::block::ids::FARMLAND
 }
 
 /// `workSound`.
@@ -123,31 +135,6 @@ pub fn work_sound(p: u16) -> Option<&'static str> {
     })
 }
 
-/// `VillagerData.canLevelUp`.
-pub fn can_level_up(level: i32) -> bool {
-    (1..5).contains(&level)
-}
-
-/// `VillagerData.getMinXpPerLevel`.
-pub fn min_xp_per_level(level: i32) -> i32 {
-    const NEXT: [i32; 5] = [0, 10, 70, 150, 250];
-    if can_level_up(level) {
-        NEXT[usize::try_from(level - 1).unwrap_or(0)]
-    } else {
-        0
-    }
-}
-
-/// `VillagerData.getMaxXpPerLevel`.
-pub fn max_xp_per_level(level: i32) -> i32 {
-    const NEXT: [i32; 5] = [0, 10, 70, 150, 250];
-    if can_level_up(level) {
-        NEXT[usize::try_from(level).unwrap_or(0)]
-    } else {
-        0
-    }
-}
-
 fn type_id(name: &str) -> u16 {
     soulshale_data::registry::VILLAGER_TYPE
         .id(name)
@@ -160,22 +147,14 @@ pub fn plains() -> u16 {
 }
 
 /// The biome name at `pos` (`level.getBiome(pos)`).
-pub fn biome_at(level: &crate::level::Level, pos: BlockPos) -> String {
+pub fn biome_at(level: &crate::state::Level, pos: BlockPos) -> String {
     level.climate().map_or_else(
         || "minecraft:plains".to_owned(),
         |c| c.biomes.get(level.biome(pos)).name.clone(),
     )
 }
 
-// --- State -------------------------------------------------------------------------------
-
-/// `AcquirePoi.JitteredLinearRetry`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Retry {
-    pub previous: i64,
-    pub next: i64,
-    pub delay: i32,
-}
+pub use crate::state::mob::fam::village::villager::{Lobotomy, Retry, Villager};
 
 impl Retry {
     pub fn new(random: &mut impl RandomSource, at: i64) -> Retry {
@@ -195,62 +174,6 @@ impl Retry {
         self.delay = suggested.min(400);
         self.next = at + i64::from(self.delay);
     }
-}
-
-/// The villager state (`Villager` fields besides the merchant ones), with what its
-/// behaviours keep between ticks that does not fit their `Copy` values.
-#[derive(Clone, Debug)]
-pub struct Villager {
-    /// `VillagerData`: type and profession registry ids, level (1 to 5).
-    pub villager_type: u16,
-    pub profession: u16,
-    pub level: i32,
-    /// `DATA_VILLAGER_DATA_FINALIZED`.
-    pub data_finalized: bool,
-    /// `foodLevel`.
-    pub food_level: i32,
-    pub gossips: Gossips,
-    /// `lastGossipTime` and `lastGossipDecayTime`.
-    pub last_gossip_time: i64,
-    pub last_gossip_decay: i64,
-    /// `SLEEPING_POS`.
-    pub sleeping_pos: Option<BlockPos>,
-    /// Was a baby when the brain was built (`ageBoundaryReached` rebuilds it).
-    pub brain_baby: bool,
-    /// `AcquirePoi` batch caches of the job site, bed and meeting point behaviours.
-    pub acquire_cache: [Vec<(BlockPos, Retry)>; 3],
-    /// `NearestBedSensor` and `SetClosestHomeAsWalkTarget` caches (position, expiry).
-    pub bed_cache: Vec<(BlockPos, i64)>,
-    pub bed_tried: i32,
-    pub bed_last_update: i64,
-    pub home_cache: Vec<(BlockPos, i64)>,
-    pub home_last_update: i64,
-    /// `HarvestFarmland.validFarmlandAroundVillager`.
-    pub farmland: Vec<BlockPos>,
-    /// `ShowTradesToPlayer`: the player's stack and the offers shown.
-    pub shown_player_stack: Option<ItemStack>,
-    pub display_items: Vec<ItemStack>,
-    /// `TradeWithVillager.trades`.
-    pub willing_trades: Vec<u16>,
-    /// `SetHiddenState.ticksHidden`.
-    pub ticks_hidden: i32,
-    /// A player used the bed this villager sleeps in (`kickVillagerOutOfBed`): it wakes at
-    /// its next tick.
-    pub kicked_out: bool,
-    /// `performance.mobs.villager-lobotomy`: whether the villager is trapped and skips its
-    /// brain.
-    pub lobotomy: Lobotomy,
-}
-
-/// The state of `performance.mobs.villager-lobotomy` (not saved: checked again after a load).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Lobotomy {
-    /// The villager could not walk away at the last check.
-    pub trapped: bool,
-    /// Game time of the next check.
-    pub next_check: i64,
-    /// Game time a trapped villager last tried to work at its job site.
-    pub last_work: i64,
 }
 
 impl Default for Villager {
@@ -396,8 +319,12 @@ pub fn villager_food(item: u16) -> Option<i32> {
     }
 }
 
-fn item_in_tag(item: u16, tag: &str) -> bool {
-    crate::player::play::game_data().is_some_and(|d| d.item_in_tag(item, tag))
+fn item_in_tag(
+    data: Option<&soulshale_gamedata::GameData>,
+    item: u16,
+    tag: soulshale_data::tags::ItemTag,
+) -> bool {
+    data.is_some_and(|d| d.tags.item(item, tag))
 }
 
 /// `countFoodPointsInInventory`.
@@ -421,12 +348,15 @@ pub fn wants_more_food(m: &MobData) -> bool {
 }
 
 /// `hasFarmSeeds`.
-pub fn has_farm_seeds(m: &MobData) -> bool {
-    state(m)
-        .merchant
-        .inventory
-        .iter()
-        .any(|s| !s.is_empty() && item_in_tag(s.item, "minecraft:villager_plantable_seeds"))
+pub fn has_farm_seeds(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> bool {
+    state(m).merchant.inventory.iter().any(|s| {
+        !s.is_empty()
+            && item_in_tag(
+                data,
+                s.item,
+                soulshale_data::tags::item::VILLAGER_PLANTABLE_SEEDS,
+            )
+    })
 }
 
 /// `canBreed`: enough food, awake and an adult without breeding cooldown.
@@ -460,9 +390,13 @@ pub fn eat_and_digest(m: &mut MobData) {
 }
 
 /// `wantsToPickUp`.
-pub fn wants_to_pick_up(m: &MobData, stack: &ItemStack) -> bool {
+pub fn wants_to_pick_up(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &MobData,
+    stack: &ItemStack,
+) -> bool {
     let item = stack.item;
-    (item_in_tag(item, "minecraft:villager_picks_up")
+    (item_in_tag(data, item, soulshale_data::tags::item::VILLAGER_PICKS_UP)
         || stack_villager_food(stack).is_some()
         || requested_items(vs(m).profession).contains(&item))
         && can_add_item(&state(m).merchant.inventory, stack)
@@ -473,7 +407,7 @@ fn pick_up(t: &mut Tick<'_, '_>, item: EntityId) -> bool {
     let Some(stack) = t.ents.item(item).map(|d| d.stack.clone()) else {
         return false;
     };
-    if !wants_to_pick_up(t.mob_ref(), &stack) {
+    if !wants_to_pick_up(t.level.game_data(), t.mob_ref(), &stack) {
         return false;
     }
     let rest = add_item(&mut state_mut(t.mob()).merchant.inventory, &stack);
@@ -638,6 +572,7 @@ pub fn play_work_sound(t: &mut Tick<'_, '_>) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReputationEvent {
     ZombieVillagerCured,
+    #[allow(dead_code, reason = "Vanilla's event; golem kills are not tracked yet")]
     GolemKilled,
     VillagerHurt,
     VillagerKilled,
@@ -664,7 +599,7 @@ pub fn on_reputation_event(m: &mut MobData, ev: ReputationEvent, source: u128) {
 
 /// `ServerLevel.onReputationEvent(type, source, target)` for a target entity.
 pub fn reputation_event(
-    ents: &mut crate::entities::Entities,
+    ents: &mut crate::state::Entities,
     ev: ReputationEvent,
     source: EntityId,
     target: EntityId,
@@ -835,7 +770,10 @@ fn try_spawn_golem(t: &mut Tick<'_, '_>) -> bool {
         if !found {
             continue;
         }
-        let mut mob = MobData::new(Kind::IronGolem, crate::mob::new_entity_seed());
+        let mut mob = MobData::new(
+            Kind::IronGolem,
+            crate::seeds::new_entity_seed(&t.level.seeds),
+        );
         // `EntityType.create`: `snapTo` with a random yaw before `finalizeSpawn`.
         let yaw = soulshale_base::math::wrap_degrees_f(t.env.random.next_float() * 360.0);
         mob.y_body_rot = yaw;
@@ -868,7 +806,7 @@ fn try_spawn_golem(t: &mut Tick<'_, '_>) -> bool {
         if !rules_ok || !crate::mob::spawn::check_spawn_obstruction(t.level, &env, &mob, at) {
             continue;
         }
-        let uuid = crate::mob::new_uuid();
+        let uuid = crate::seeds::new_uuid(&t.level.seeds);
         let y_rot = mob.y_body_rot;
         let id = crate::mob::spawn(
             t.ents,
@@ -882,7 +820,7 @@ fn try_spawn_golem(t: &mut Tick<'_, '_>) -> bool {
             },
             mob,
         );
-        if !t.spawned(id, soulshale_abi::events::spawn_reason::MOB_SUMMONED, 0) {
+        if !t.spawned(id, crate::hooks::codes::spawn_reason::MOB_SUMMONED, 0) {
             return true;
         }
         crate::mob::fam::undead::spawn_extras(
@@ -896,7 +834,7 @@ fn try_spawn_golem(t: &mut Tick<'_, '_>) -> bool {
         if let Some(sound) = t
             .ents
             .mob_mut(id)
-            .and_then(crate::mob::kinds::ambient_sound)
+            .and_then(|m| crate::mob::kinds::ambient_sound(t.level.game_data(), m))
         {
             crate::mob::combat::mob_sound(t.ents, t.env, id, sound);
         }
@@ -908,14 +846,14 @@ fn try_spawn_golem(t: &mut Tick<'_, '_>) -> bool {
 // --- Sleeping -----------------------------------------------------------------------------
 
 /// `#villagers_can_sleep_on_bed`.
-pub fn is_villager_bed(state: BlockState) -> bool {
-    crate::block::place::tags::VILLAGERS_CAN_SLEEP_ON_BED.has(state)
+pub fn is_villager_bed(data: Option<&soulshale_gamedata::GameData>, state: BlockState) -> bool {
+    crate::block::place::tags::VILLAGERS_CAN_SLEEP_ON_BED.has(data, state)
 }
 
 /// `LivingEntity.startSleeping(bedPos)`.
 pub fn start_sleeping(t: &mut Tick<'_, '_>, bed: BlockPos) -> bool {
     let state = t.level.block(bed);
-    if !is_villager_bed(state) {
+    if !is_villager_bed(t.level.game_data(), state) {
         return false;
     }
     let Some(h) = crate::block::bed::sleep_height(t.level, state, bed) else {
@@ -923,14 +861,14 @@ pub fn start_sleeping(t: &mut Tick<'_, '_>, bed: BlockPos) -> bool {
     };
     if t.ents.vehicle_of(t.id).is_some() {
         let id = t.id;
-        crate::riding::stop_riding(t.ents, t.env, id);
+        Game::stop_riding(t.ents, t.env, id);
     }
     let pos = Vec3::new(
         f64::from(bed.x) + 0.5,
         f64::from(bed.y) + h + 0.125,
         f64::from(bed.z) + 0.5,
     );
-    if let Some(occupied) = state.with("occupied", "true") {
+    if let Some(occupied) = state.with(OCCUPIED, true) {
         t.cx.actions.push(WorldAction::SetBlock(
             bed,
             occupied,
@@ -956,14 +894,14 @@ pub fn stop_sleeping(t: &mut Tick<'_, '_>) {
     vs_mut(t.mob()).sleeping_pos = None;
     if t.level.is_loaded(bed) {
         let state = t.level.block(bed);
-        if is_villager_bed(state) {
-            if let Some(free) = state.with("occupied", "false") {
+        if is_villager_bed(t.level.game_data(), state) {
+            if let Some(free) = state.with(OCCUPIED, false) {
                 t.cx.actions
                     .push(WorldAction::SetBlock(bed, free, crate::level::update::ALL));
             }
-            let forward =
-                <BlockState as soulshale_worldgen::behaviour::StateExt>::direction(state, "facing")
-                    .unwrap_or(soulshale_base::Direction::North);
+            let forward = state
+                .get(soulshale_data::block::property::FACING)
+                .unwrap_or(soulshale_base::Direction::North);
             let yaw = t.core().rot().y_rot;
             let dims = crate::mob::kinds::mob_dimensions(t.mob_ref());
             let stand =
@@ -1057,7 +995,7 @@ pub fn release_all_pois(t: &mut Tick<'_, '_>) {
 /// `Villager.getBreedOffspring(level, this)` of a spawn egg used on `parent` at `pos`: the
 /// biome's type, else the parent's.
 pub fn egg_offspring(
-    level: &crate::level::Level,
+    level: &crate::state::Level,
     parent: &mut MobData,
     pos: BlockPos,
     seed: i64,
@@ -1077,7 +1015,7 @@ pub fn egg_offspring(
         v.profession = profession::NONE;
         v.data_finalized = true;
     }
-    child.age = -24000;
+    child.age = crate::mob::age_lock::baby_start_age(child.kind);
     child.baby = true;
     rebuild_brain(&mut child, None);
     child
@@ -1096,7 +1034,10 @@ pub fn breed(t: &mut Tick<'_, '_>, partner: EntityId) -> Option<EntityId> {
     } else {
         t.ents.mob(partner).map(|m| vs(m).villager_type)?
     };
-    let mut child = MobData::new(Kind::Villager, crate::mob::new_entity_seed());
+    let mut child = MobData::new(
+        Kind::Villager,
+        crate::seeds::new_entity_seed(&t.level.seeds),
+    );
     {
         let v = vs_mut(&mut child);
         v.villager_type = ty;
@@ -1107,12 +1048,12 @@ pub fn breed(t: &mut Tick<'_, '_>, partner: EntityId) -> Option<EntityId> {
     if let Some(p) = t.ents.mob_mut(partner) {
         p.age = 6000;
     }
-    child.age = -24000;
+    child.age = crate::mob::age_lock::baby_start_age(child.kind);
     child.baby = true;
     rebuild_brain(&mut child, Some((t.game_time(), t.cx.env.day_time)));
     let pos = t.pos();
-    let uuid = crate::mob::new_uuid();
-    if let Some(hooks) = t.ents.hooks_for(soulshale_abi::events::event::ENTITY_BREED)
+    let uuid = crate::seeds::new_uuid(&t.level.seeds);
+    if let Some(hooks) = t.ents.hooks_for(crate::hooks::EventKind::EntityBreed)
         && crate::mob::animal::breed_event(
             &*hooks,
             t.ents,
@@ -1135,7 +1076,7 @@ pub fn breed(t: &mut Tick<'_, '_>, partner: EntityId) -> Option<EntityId> {
         child,
     );
     let parent = t.ents.store.get(t.id).map_or(0, |e| e.uuid());
-    if !t.spawned(id, soulshale_abi::events::spawn_reason::BREEDING, parent) {
+    if !t.spawned(id, crate::hooks::codes::spawn_reason::BREEDING, parent) {
         return None;
     }
     entity_event(t, id, 12);
@@ -1149,13 +1090,15 @@ pub fn throw_item(t: &mut Tick<'_, '_>, stack: ItemStack, target: Vec3) {
     }
     crate::mob::brain::behavior::swing(t, false);
     let p = t.pos();
-    let start = Vec3::new(p.x, t.eye_y() - 0.3, p.z);
+    let start = Vec3::new(p.x, t.eye_y() - f64::from(0.3_f32), p.z);
     let aim = Vec3::new(target.x, target.y + 1.0, target.z);
     let d = Vec3::new(aim.x - p.x, aim.y - p.y, aim.z - p.z).normalize();
     let v = f64::from(0.3_f32);
     let velocity = Vec3::new(d.x * v, d.y * v, d.z * v);
-    let (uuid, y_rot, _, item_random) = crate::mob::new_item_entity();
-    t.env.out.push(crate::survival::Effect::DropItem {
+    let (uuid, y_rot, _, item_random) = crate::seeds::new_item_entity(&t.level.seeds);
+    let dropper = Some((t.core().uuid(), t.core().kind()));
+    t.env.out.push(crate::output::Effect::DropItem {
+        dropper,
         random: item_random,
         uuid,
         pos: start,
@@ -1170,13 +1113,14 @@ pub fn throw_item(t: &mut Tick<'_, '_>, stack: ItemStack, target: Vec3) {
 /// data, gossip, offers, experience, nausea.
 #[allow(clippy::too_many_arguments, reason = "one parameter per field")]
 pub fn cured(
+    data: Option<&soulshale_gamedata::GameData>,
     m: &mut MobData,
     villager_type: u16,
     profession: u16,
     level: i32,
     finalized: bool,
-    gossips: Gossips,
-    offers: Option<crate::trading::MerchantOffers>,
+    gossips: &Gossips,
+    offers: Option<soulshale_gamedata::trading::MerchantOffers>,
     xp: i32,
 ) {
     let s = state_mut(m);
@@ -1184,11 +1128,11 @@ pub fn cured(
     s.villager.profession = profession;
     s.villager.level = level;
     s.villager.data_finalized = finalized;
-    s.villager.gossips.put_all(&gossips);
+    s.villager.gossips.put_all(gossips);
     s.merchant.offers = offers;
     s.merchant.villager_xp = xp;
     rebuild_brain(m, None);
-    crate::effect::living::add_to_mob(m, EffectInstance::new(MobEffect::NAUSEA, 200, 0));
+    crate::effect::living::add_to_mob(data, m, EffectInstance::new(MobEffect::NAUSEA, 200, 0));
 }
 
 #[cfg(test)]

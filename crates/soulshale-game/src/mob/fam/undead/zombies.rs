@@ -16,7 +16,6 @@ use soulshale_world::entity::{Dimensions, EntityFlags, EntityId};
 use super::{Goal, HurtBy, Melee, State, goal, sound, state, state_mut};
 use crate::effect as effects;
 use crate::item::{EquipmentSlot, ItemStack};
-use crate::level::Level;
 use crate::mob::animal::Interaction;
 use crate::mob::common::{self, CommonGoal, MoveToBlock};
 use crate::mob::equipment::{self, PickupRules};
@@ -24,66 +23,21 @@ use crate::mob::fam::{Hurt, Interact, SpawnContext, SpawnReason};
 use crate::mob::goals::{self, MeleeKind};
 use crate::mob::nav::{self, MoveKind, NavKind};
 use crate::mob::{Environment, Kind, MobData, Tick, kinds, randompos};
-use crate::survival::rules::{Difficulty, Rule};
+use crate::rules::{Difficulty, Rule};
+use crate::state::Level;
 
 mod conversion;
 mod finalize;
+mod frostbite;
 mod persist;
 mod spear;
 pub use conversion::*;
 pub use finalize::*;
+pub use frostbite::frostbite_throw;
 pub use persist::*;
 pub use spear::*;
 
-/// The state of a zombie (any `Zombie` subclass, the classic one included).
-#[derive(Clone, Debug, Default)]
-pub struct ZombieState {
-    /// `SPAWN_REINFORCEMENTS_CHANCE` with its modifiers.
-    pub reinforcement: f64,
-    /// Its base and its permanent modifiers: the leader bonus (0 = none) and the
-    /// `reinforcement_caller_charge` / `reinforcement_callee_charge` of reinforcements.
-    pub reinforcement_base: f64,
-    pub leader_reinforcement: f64,
-    pub caller_charge: bool,
-    pub callee_charge: bool,
-    /// The `handleAttributes` bonuses folded into `attrs` (0 = none), for the saved
-    /// `attributes`: knockback resistance `random_spawn_bonus`, follow range
-    /// `zombie_random_spawn_bonus` and max health `leader_zombie_bonus`.
-    pub knockback_bonus: f64,
-    pub follow_bonus: f64,
-    pub leader_health: f64,
-    /// The drowning conversion (`ConversionTracker`): ticks with the eyes in water, the
-    /// conversion countdown and whether it converts (`DATA_DROWNED_CONVERSION_ID`).
-    pub in_water_time: i32,
-    pub conversion_time: i32,
-    pub converting: bool,
-    /// `ZombieVillager`: the villager data (type and profession registry ids, level),
-    /// whether it is final, the curing countdown, who started it and the villager's xp.
-    pub villager_type: u16,
-    pub profession: u16,
-    pub villager_level: i32,
-    pub data_finalized: bool,
-    pub curing: bool,
-    pub cure_time: i32,
-    pub cure_starter: Option<u128>,
-    pub villager_xp: i32,
-    /// `ZombieVillager.gossips` and `tradeOffers` of the villager it was.
-    pub gossips: Option<crate::mob::fam::village::gossip::Gossips>,
-    pub offers: Option<crate::trading::MerchantOffers>,
-    /// `ZombifiedPiglin`: the first anger sound, the alert interval and whether the
-    /// attacking speed bonus is on.
-    pub first_anger_sound_in: i32,
-    pub next_alert: i32,
-    pub speed_bonus: bool,
-    /// `Drowned.searchingForLand`.
-    pub searching_for_land: bool,
-    /// `setBaby` (also on load and for an unchanged age) looked up the movement speed
-    /// instance: it is saved from then on.
-    pub speed_instance: bool,
-    /// `MoveThroughVillageGoal`: the village points of interest it reached (`visited`) and
-    /// the path `canUse` made for `start` (boxed: only zombies near villages have it).
-    pub village: Option<Box<VillageWalk>>,
-}
+pub use crate::state::mob::fam::undead::zombies::{VillageWalk, ZombieState};
 
 impl ZombieState {
     /// `SPAWN_REINFORCEMENTS_CHANCE`'s value from its base and modifiers (`-0.05F` per charge).
@@ -100,13 +54,6 @@ impl ZombieState {
     }
 }
 
-/// The state of `MoveThroughVillageGoal`.
-#[derive(Clone, Debug, Default)]
-pub struct VillageWalk {
-    pub visited: Vec<BlockPos>,
-    pub path: Option<crate::mob::path::Path>,
-}
-
 fn village_mut(m: &mut MobData) -> &mut VillageWalk {
     zs_mut(m).village.get_or_insert_with(Box::default)
 }
@@ -115,7 +62,12 @@ fn village_mut(m: &mut MobData) -> &mut VillageWalk {
 pub fn is_zombie(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Zombie | Kind::Husk | Kind::Drowned | Kind::ZombieVillager | Kind::ZombifiedPiglin
+        Kind::Zombie
+            | Kind::Husk
+            | Kind::Frostbite
+            | Kind::Drowned
+            | Kind::ZombieVillager
+            | Kind::ZombifiedPiglin
     )
 }
 
@@ -123,7 +75,7 @@ pub fn is_zombie(kind: Kind) -> bool {
 pub fn zs_mut(m: &mut MobData) -> &mut ZombieState {
     let s = state_mut(m);
     if !matches!(s, State::Zombie(_)) {
-        *s = State::Zombie(ZombieState::default());
+        *s = State::Zombie(Box::default());
     }
     match s {
         State::Zombie(z) => z,
@@ -154,6 +106,7 @@ pub fn baby_speed(m: &mut MobData, baby: bool) {
 pub fn ambient_sound(m: &MobData) -> Option<&'static str> {
     Some(match m.kind {
         Kind::Husk => "minecraft:entity.husk.ambient",
+        Kind::Frostbite => "minecraft:entity.frostbite.ambient",
         Kind::Drowned if m.fluids.in_water() => "minecraft:entity.drowned.ambient_water",
         Kind::Drowned => "minecraft:entity.drowned.ambient",
         Kind::ZombieVillager => "minecraft:entity.zombie_villager.ambient",
@@ -164,9 +117,10 @@ pub fn ambient_sound(m: &MobData) -> Option<&'static str> {
     })
 }
 
-pub fn hurt_sound(m: &MobData) -> &'static str {
+pub fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     match m.kind {
         Kind::Husk => "minecraft:entity.husk.hurt",
+        Kind::Frostbite => "minecraft:entity.frostbite.hurt",
         Kind::Drowned if m.fluids.in_water() => "minecraft:entity.drowned.hurt_water",
         Kind::Drowned => "minecraft:entity.drowned.hurt",
         Kind::ZombieVillager => "minecraft:entity.zombie_villager.hurt",
@@ -177,9 +131,10 @@ pub fn hurt_sound(m: &MobData) -> &'static str {
     }
 }
 
-pub fn death_sound(m: &MobData) -> &'static str {
+pub fn death_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     match m.kind {
         Kind::Husk => "minecraft:entity.husk.death",
+        Kind::Frostbite => "minecraft:entity.frostbite.death",
         Kind::Drowned if m.fluids.in_water() => "minecraft:entity.drowned.death_water",
         Kind::Drowned => "minecraft:entity.drowned.death",
         Kind::ZombieVillager => "minecraft:entity.zombie_villager.death",
@@ -261,6 +216,29 @@ pub fn surface_monster_rules(
         && (is_spawner(reason) || crate::mob::can_see_sky(level, pos))
 }
 
+/// `Monster.checkColdVariantSpawnRules`: in `#spawns_cold_variants_underground` biomes like
+/// any monster, elsewhere only under the open sky above the powder snow.
+pub fn cold_variant_rules(
+    kind: Kind,
+    level: &Level,
+    env: &Environment,
+    pos: BlockPos,
+    random: &mut LegacyRandom,
+    reason: SpawnReason,
+) -> bool {
+    let can_spawn = monster_rules(kind, level, env, pos, random, reason);
+    if biome_is(level, pos, "minecraft:spawns_cold_variants_underground") {
+        return can_spawn;
+    }
+    let mut sky = BlockPos::new(pos.x, pos.y + 1, pos.z);
+    while level.block(sky).block().name() == "minecraft:powder_snow" {
+        sky = BlockPos::new(sky.x, sky.y + 1, sky.z);
+    }
+    can_spawn
+        && (is_spawner(reason)
+            || crate::mob::can_see_sky(level, BlockPos::new(sky.x, sky.y - 1, sky.z)))
+}
+
 pub fn check_spawn_rules(
     kind: Kind,
     level: &Level,
@@ -271,6 +249,7 @@ pub fn check_spawn_rules(
 ) -> bool {
     match kind {
         Kind::Husk => surface_monster_rules(kind, level, env, pos, random, reason),
+        Kind::Frostbite => cold_variant_rules(kind, level, env, pos, random, reason),
         Kind::Drowned => drowned_spawn_rules(level, env, pos, random, reason),
         Kind::ZombifiedPiglin => {
             // `checkZombifiedPiglinSpawnRules`: anywhere but on nether wart blocks.
@@ -329,8 +308,10 @@ pub fn init(m: &mut MobData) {
             // `defineSynchedData`, inside the `Entity` constructor, before the entity's random
             // gets its seed: the draw is not from the mob's random.
             let professions = soulshale_data::registry::VILLAGER_PROFESSION.entries.len();
-            let p = soulshale_base::random::LegacyRandom::new(crate::mob::new_unique_seed())
-                .next_int_bounded(i32::try_from(professions).unwrap_or(1).max(1));
+            let p = soulshale_base::random::LegacyRandom::new(
+                crate::seeds::generate_unique_seed().cast_signed(),
+            )
+            .next_int_bounded(i32::try_from(professions).unwrap_or(1).max(1));
             let plains = soulshale_data::registry::VILLAGER_TYPE
                 .id("minecraft:plains")
                 .unwrap_or(0);
@@ -354,6 +335,7 @@ pub fn register_goals(m: &mut MobData) {
     }
     match m.kind {
         Kind::Giant => {}
+        Kind::Frostbite => frostbite::register_goals(m),
         Kind::Drowned => {
             g.add(8, goals::Goal::look_at_player(8.0));
             g.add(8, goals::Goal::random_look());
@@ -503,9 +485,7 @@ pub fn before_tick(t: &mut Tick<'_, '_>) {
 }
 
 pub fn after_tick(t: &mut Tick<'_, '_>) {
-    if converts_in_water(t.mob_ref().kind) {
-        drowning_tick(t);
-    }
+    conversion_tick(t);
 }
 
 pub fn ai_step(t: &mut Tick<'_, '_>) {
@@ -642,7 +622,8 @@ pub fn drowned_throw_trident(t: &mut Tick<'_, '_>, target: EntityId, _power: f32
     super::trident::throw(
         t,
         start,
-        Vec3::new(xd, yd + dist * f64::from(0.2_f32), zd),
+        // `getTrajectoryCorrectionFactor`: the trident's gravity 0.05 times 4 (26.4).
+        Vec3::new(xd, yd + dist * (0.05 * 4.0), zd),
         item,
         uncertainty,
     );
@@ -703,7 +684,7 @@ fn piglin_server_ai_step(t: &mut Tick<'_, '_>) {
             z.first_anger_sound_in -= 1;
             if z.first_anger_sound_in == 0 {
                 let volume = 2.0;
-                let pitch = voice_pitch(t) * 1.8;
+                let pitch = crate::mob::combat::voice_pitch(t.mob()) * 1.8;
                 sound(t, "minecraft:entity.zombified_piglin.angry", volume, pitch);
             }
         }
@@ -725,18 +706,6 @@ fn piglin_server_ai_step(t: &mut Tick<'_, '_>) {
             let next = t.mob().random.next_int_between_inclusive(80, 120);
             zs_mut(t.mob()).next_alert = next;
         }
-    }
-}
-
-/// `getVoicePitch`.
-fn voice_pitch(t: &mut Tick<'_, '_>) -> f32 {
-    let baby = t.mob_ref().baby;
-    let r = &mut t.mob().random;
-    let (a, b) = (r.next_float(), r.next_float());
-    if baby {
-        (a - b) * 0.2 + 1.5
-    } else {
-        (a - b) * 0.2 + 1.0
     }
 }
 
@@ -766,7 +735,7 @@ fn alert_others(t: &mut Tick<'_, '_>, target: EntityId) {
 // --- Combat ---------------------------------------------------------------------------------
 
 pub fn do_hurt_target(t: &mut Tick<'_, '_>, target: EntityId) -> Option<bool> {
-    let hit = crate::mob::combat::base_mob_attack(t, target);
+    let hit = crate::mob::combat::base_mob_attack(t.level.game_data(), t, target);
     if !hit {
         return Some(false);
     }
@@ -782,17 +751,27 @@ pub fn do_hurt_target(t: &mut Tick<'_, '_>, target: EntityId) -> Option<bool> {
         .is_empty();
     // `Zombie.doHurtTarget`: a burning zombie with an empty hand sets its target on fire.
     if empty && t.mob_ref().is_on_fire() && t.mob().random.next_float() < diff * 0.3 {
-        crate::mob::living::ignite_by(t.ents, target, 2 * diff as i32 * 20, Some(t.id));
+        crate::mob::living::ignite_by(
+            t.level.game_data(),
+            t.ents,
+            target,
+            2 * diff as i32 * 20,
+            Some(t.id),
+        );
     }
     if kind == Kind::Husk && empty {
         let ticks = 140 * diff as i32;
         let me = t.id;
         super::add_effect(
+            t.level.game_data(),
             t.ents,
             target,
             effects::EffectInstance::new(effects::MobEffect::HUNGER, ticks, 0),
             Some(me),
         );
+    }
+    if kind == Kind::Frostbite {
+        frostbite::freeze_target(t, target);
     }
     Some(true)
 }
@@ -840,7 +819,7 @@ pub fn reinforcements(h: &mut Hurt<'_, '_>) {
     {
         return;
     }
-    let seed = crate::mob::new_entity_seed();
+    let seed = crate::seeds::new_entity_seed(&h.level.seeds);
     let mut new = MobData::new(kind, seed);
     let (x, y, z) = (
         soulshale_base::math::floor(pos.x),
@@ -887,24 +866,21 @@ pub fn reinforcements(h: &mut Hurt<'_, '_>) {
             crate::mob::goals::assign_target(&mut new, Some(target));
         }
         let mut ctx = SpawnContext::at(h.level, spawn, SpawnReason::Reinforcement);
-        kinds::finalize_spawn(&mut new, &mut ctx, h.env.random);
+        kinds::finalize_spawn(h.level.game_data(), &mut new, &mut ctx, h.env.random);
         let z = zs_mut(&mut new);
         z.callee_charge = true;
         z.refresh_reinforcement();
-        let uuid = crate::mob::new_uuid();
-        // `setPos` only: the yaw of `LivingEntity`'s constructor, the head and body at 0.
+        let uuid = crate::seeds::new_uuid(&h.level.seeds);
+        // `setPos` only: `LivingEntity`'s constructor yaw, the head facing it, the body at 0.
+        let y_rot = crate::mob::constructor_y_rot(seed);
         let rot = soulshale_world::entity::Rotation {
-            y_rot: crate::mob::constructor_y_rot(seed),
+            y_rot,
             x_rot: 0.0,
-            y_head_rot: 0.0,
+            y_head_rot: y_rot,
         };
         let id = crate::mob::spawn(h.ents, h.level.network_ids(), uuid, at, rot, new);
         let parent = h.ents.store.get(h.target).map_or(0, |e| e.uuid());
-        if !h.spawned(
-            id,
-            soulshale_abi::events::spawn_reason::REINFORCEMENT,
-            parent,
-        ) {
+        if !h.spawned(id, crate::hooks::codes::spawn_reason::REINFORCEMENT, parent) {
             break;
         }
         super::spawn_extras(
@@ -993,7 +969,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         return Interaction::Success;
     };
     let time = m.random.next_int_bounded(2401) + 3600;
-    start_curing(m, starter, time, difficulty);
+    start_curing(ix.level.game_data(), m, starter, time, difficulty);
     crate::mob::animal::entity_event(ix.ents, ix.env, ix.target, 16);
     if let Some(mut e) = ix.ents.store.get_mut(ix.target) {
         e.mark_data_dirty();
@@ -1002,7 +978,13 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
 }
 
 /// `startConverting`: weakness goes, strength for the cure time.
-fn start_curing(m: &mut MobData, starter: Option<u128>, time: i32, difficulty: Difficulty) {
+fn start_curing(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    starter: Option<u128>,
+    time: i32,
+    difficulty: Difficulty,
+) {
     let z = zs_mut(m);
     z.cure_starter = starter;
     z.cure_time = time;
@@ -1012,6 +994,7 @@ fn start_curing(m: &mut MobData, starter: Option<u128>, time: i32, difficulty: D
     let _ = difficulty;
     let amplifier = 0;
     effects::living::add_to_mob(
+        data,
         m,
         effects::EffectInstance::new(effects::MobEffect::STRENGTH, time, amplifier),
     );
@@ -1029,45 +1012,70 @@ pub fn pick_up_items(t: &mut Tick<'_, '_>) {
     let rules = match (t.mob_ref().kind, riding_baby) {
         (Kind::Giant, _) => return,
         (Kind::Drowned, false) => PickupRules {
-            wants: |_, s| zombie_wants(false, s) && !in_tag(s, "minecraft:spears"),
-            preferred_weapon: Some("minecraft:drowned_preferred_weapons"),
+            wants: |d, _, s| {
+                zombie_wants(d, false, s) && !in_tag(d, s, soulshale_data::tags::item::SPEARS)
+            },
+            preferred_weapon: Some(soulshale_data::tags::item::DROWNED_PREFERRED_WEAPONS),
         },
         (Kind::Drowned, true) => PickupRules {
-            wants: |_, s| zombie_wants(true, s) && !in_tag(s, "minecraft:spears"),
-            preferred_weapon: Some("minecraft:drowned_preferred_weapons"),
+            wants: |d, _, s| {
+                zombie_wants(d, true, s) && !in_tag(d, s, soulshale_data::tags::item::SPEARS)
+            },
+            preferred_weapon: Some(soulshale_data::tags::item::DROWNED_PREFERRED_WEAPONS),
+        },
+        (Kind::Frostbite, false) => PickupRules {
+            wants: |d, _, s| zombie_wants(d, false, s),
+            preferred_weapon: Some(soulshale_data::tags::item::FROSTBITE_PREFERRED_WEAPONS),
+        },
+        (Kind::Frostbite, true) => PickupRules {
+            wants: |d, _, s| zombie_wants(d, true, s),
+            preferred_weapon: Some(soulshale_data::tags::item::FROSTBITE_PREFERRED_WEAPONS),
         },
         (Kind::ZombifiedPiglin, false) => PickupRules {
-            wants: |_, s| zombie_can_hold(false, s),
+            wants: |d, _, s| zombie_can_hold(d, false, s),
             preferred_weapon: None,
         },
         (Kind::ZombifiedPiglin, true) => PickupRules {
-            wants: |_, s| zombie_can_hold(true, s),
+            wants: |d, _, s| zombie_can_hold(d, true, s),
             preferred_weapon: None,
         },
         (_, false) => PickupRules {
-            wants: |_, s| zombie_wants(false, s),
+            wants: |d, _, s| zombie_wants(d, false, s),
             preferred_weapon: None,
         },
         (_, true) => PickupRules {
-            wants: |_, s| zombie_wants(true, s),
+            wants: |d, _, s| zombie_wants(d, true, s),
             preferred_weapon: None,
         },
     };
     equipment::pick_up_items(t, &rules, None, (1.0, 0.0, 1.0));
 }
 
-fn in_tag(s: &ItemStack, tag: &str) -> bool {
-    crate::player::play::game_data().is_some_and(|d| d.item_in_tag(s.item, tag))
+fn in_tag(
+    data: Option<&soulshale_gamedata::GameData>,
+    s: &ItemStack,
+    tag: soulshale_data::tags::ItemTag,
+) -> bool {
+    data.is_some_and(|d| d.tags.item(s.item, tag))
 }
 
 /// `Zombie.canHoldItem`: babies riding something do not take eggs.
-fn zombie_can_hold(riding_baby: bool, s: &ItemStack) -> bool {
-    !(riding_baby && in_tag(s, "minecraft:eggs"))
+fn zombie_can_hold(
+    data: Option<&soulshale_gamedata::GameData>,
+    riding_baby: bool,
+    s: &ItemStack,
+) -> bool {
+    !(riding_baby && in_tag(data, s, soulshale_data::tags::item::EGGS))
 }
 
 /// `Zombie.wantsToPickUp`: never glow ink sacs.
-fn zombie_wants(riding_baby: bool, s: &ItemStack) -> bool {
-    crate::item::item_id(s).name() != "minecraft:glow_ink_sac" && zombie_can_hold(riding_baby, s)
+fn zombie_wants(
+    data: Option<&soulshale_gamedata::GameData>,
+    riding_baby: bool,
+    s: &ItemStack,
+) -> bool {
+    crate::item::item_id(s).name() != "minecraft:glow_ink_sac"
+        && zombie_can_hold(data, riding_baby, s)
 }
 
 // --- Client data and storage ------------------------------------------------------------
@@ -1162,7 +1170,7 @@ pub fn goal_flags(g: &Goal) -> u8 {
     use crate::mob::goals::flag::{JUMP, LOOK, MOVE, TARGET};
     match g {
         Goal::DrownedMelee(_) => MOVE | LOOK,
-        Goal::DrownedTrident(c) => c.flags(),
+        Goal::DrownedTrident(c) | Goal::FrostbiteRanged(c) => c.flags(),
         Goal::DrownedGoToWater { .. } => MOVE,
         Goal::DrownedGoToBeach(_) => MOVE | JUMP,
         Goal::HurtByIgnoringDrowned(_) => TARGET,
@@ -1175,7 +1183,10 @@ pub fn goal_flags(g: &Goal) -> u8 {
 pub fn goal_every_tick(g: &Goal) -> bool {
     matches!(
         g,
-        Goal::DrownedMelee(_) | Goal::DrownedTrident(_) | Goal::DrownedGoToBeach(_)
+        Goal::DrownedMelee(_)
+            | Goal::DrownedTrident(_)
+            | Goal::FrostbiteRanged(_)
+            | Goal::DrownedGoToBeach(_)
     )
 }
 
@@ -1192,6 +1203,7 @@ pub fn goal_can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
         Goal::DrownedTrident(c) => {
             common::can_use(t, c) && t.mob_ref().equipment.holds(items::TRIDENT.0)
         }
+        Goal::FrostbiteRanged(c) => frostbite::ranged_can_use(t, c),
         Goal::DrownedGoToWater { wanted, .. } => {
             if !t.cx.env.is_bright_outside() || t.mob_ref().fluids.in_water() {
                 return false;
@@ -1248,6 +1260,7 @@ pub fn goal_can_continue(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
                     .is_some_and(|id| drowned_ok_target(t, id))
         }
         Goal::DrownedTrident(c) => common::can_continue(t, c),
+        Goal::FrostbiteRanged(c) => frostbite::ranged_can_continue(t, c),
         Goal::DrownedGoToWater { .. } => !t.nav_ref().is_done(),
         Goal::DrownedGoToBeach(mtb) => mtb.can_continue(t, beach_target),
         Goal::DrownedSwimUp { stuck, .. } => {
@@ -1274,6 +1287,7 @@ pub fn goal_start(t: &mut Tick<'_, '_>, g: &mut Goal) {
             goals::set_aggressive(t, true);
             crate::mob::projectile::start_using_item(t);
         }
+        Goal::FrostbiteRanged(c) => frostbite::ranged_start(t, c),
         Goal::DrownedGoToWater { speed, wanted } => {
             nav::move_to_pos(t, *wanted, *speed);
         }
@@ -1305,6 +1319,7 @@ pub fn goal_stop(t: &mut Tick<'_, '_>, g: &mut Goal) {
             crate::mob::projectile::stop_using_item(t);
             goals::set_aggressive(t, false);
         }
+        Goal::FrostbiteRanged(c) => frostbite::ranged_stop(t, c),
         Goal::DrownedSwimUp { .. } => zs_mut(t.mob()).searching_for_land = false,
         Goal::HurtByIgnoringDrowned(h) => h.with(t, goals::stop),
         _ => {}
@@ -1315,7 +1330,7 @@ pub fn goal_tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
     match g {
         Goal::SpearUse(s) => spear_tick(t, s),
         Goal::DrownedMelee(melee) => melee.with(t, goals::tick),
-        Goal::DrownedTrident(c) => common::tick(t, c),
+        Goal::DrownedTrident(c) | Goal::FrostbiteRanged(c) => common::tick(t, c),
         Goal::DrownedGoToBeach(mtb) => {
             let b = mtb.block_pos;
             mtb.tick(t, BlockPos::new(b.x, b.y + 1, b.z), 1.0);

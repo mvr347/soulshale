@@ -8,6 +8,7 @@
 //! rounded `float` values the interpreter computes; an instruction without a rule counts with
 //! its static range or as unbounded. A function the rules cannot bound simply proves nothing.
 
+use soulshale_base::jcast;
 use std::rc::Rc;
 
 use super::exec::{SamplerContext, gradient};
@@ -158,9 +159,7 @@ impl Evaluator<'_> {
             self.exact_noises -= 1;
             cheap = true;
         }
-        let bounds = if !cheap {
-            self.eval(op, Mode::Points)
-        } else {
+        let bounds = if cheap {
             // Cheap (no 3D noise): the exact values, in a context of their own so the
             // chunk's cache cells stay as they are.
             let mut values = vec![0.0; self.len()];
@@ -172,6 +171,8 @@ impl Evaluator<'_> {
                 hi: values,
             }
             .map(|lo, hi| (lo, hi))
+        } else {
+            self.eval(op, Mode::Points)
         };
         let bounds = Rc::new(bounds);
         self.points[op as usize] = Some(Rc::clone(&bounds));
@@ -349,6 +350,14 @@ impl Evaluator<'_> {
                 let (l, r) = (self.get(left, mode), self.get(right, mode));
                 l.zip(&r, |a, b| (a.0.max(b.0), a.1.max(b.1)))
             }
+            _ => self.rule_unary(op, mode),
+        }
+    }
+
+    /// Bounds of `op` by its rule: the unary instructions (`rule` continued).
+    fn rule_unary(&mut self, op: OpIndex, mode: Mode) -> Bounds {
+        let program = self.program;
+        match program.ops[op as usize] {
             Op::ConstAdd { input, value } => self
                 .get(input, mode)
                 .map(|lo, hi| (lo + value, hi + value))
@@ -418,6 +427,15 @@ impl Evaluator<'_> {
             Op::Clamp { input, min, max } => self
                 .get(input, mode)
                 .map(|lo, hi| (clamp_f(lo, min, max), clamp_f(hi, min, max))),
+            _ => self.rule_choice(op, mode),
+        }
+    }
+
+    /// Bounds of `op` by its rule: lerps, range choices and splines (`rule` continued).
+    fn rule_choice(&mut self, op: OpIndex, mode: Mode) -> Bounds {
+        let len = self.len();
+        let program = self.program;
+        match program.ops[op as usize] {
             Op::Lerp {
                 alpha,
                 first,
@@ -566,9 +584,11 @@ impl Program {
         }
         // The first cell row whose blocks are all at or above `from_y`.
         let rows = volume.size_y / cy;
-        let first = (i64::from(from_y) - i64::from(volume.min_y) + i64::from(cy) - 1)
-            .div_euclid(i64::from(cy))
-            .clamp(0, i64::from(rows)) as i32;
+        let first = jcast::l2i(
+            (i64::from(from_y) - i64::from(volume.min_y) + i64::from(cy) - 1)
+                .div_euclid(i64::from(cy))
+                .clamp(0, i64::from(rows)),
+        );
         if first >= rows {
             return top;
         }
@@ -617,6 +637,10 @@ impl Program {
     /// be proven (as [`Self::not_positive_in`], whose bounds it uses per cell).
     ///
     /// `scratch` is a context of the caller's other than the one `f` is sampled in.
+    #[allow(
+        clippy::option_option,
+        reason = "None: no bound; Some(None): an empty volume"
+    )]
     pub fn positive_box(
         &self,
         scratch: &mut SamplerContext,

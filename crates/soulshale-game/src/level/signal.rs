@@ -7,20 +7,11 @@
 //! own power ([`Level::wire_signals`], `RedstoneWireBlock.shouldSignal`).
 
 use soulshale_base::{BlockPos, Direction};
+use soulshale_block::StateExt;
+
 use soulshale_data::block::{BlockState, flags, ids};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::Level;
-
-/// `Direction.values()`: the order of `getBestNeighborSignal`.
-pub const DIRECTIONS: [Direction; 6] = [
-    Direction::Down,
-    Direction::Up,
-    Direction::North,
-    Direction::South,
-    Direction::West,
-    Direction::East,
-];
 
 impl Level {
     /// `state.isSignalSource()`.
@@ -187,7 +178,7 @@ impl Level {
         pos: BlockPos,
         source: soulshale_data::block::BlockId,
     ) {
-        for direction in soulshale_worldgen::behaviour::HORIZONTAL {
+        for direction in soulshale_block::HORIZONTAL {
             let mut neighbour = pos.relative(direction);
             if !self.is_loaded(neighbour) {
                 continue;
@@ -246,46 +237,4 @@ impl Level {
     }
 }
 
-/// `DiodeBlock.isDiode(state)`: repeaters and comparators.
-#[inline]
-pub fn is_diode(state: BlockState) -> bool {
-    state.is(ids::REPEATER) || state.is(ids::COMPARATOR)
-}
-
-/// `state.getValue(RedstoneWireBlock.POWER)`.
-#[inline]
-pub fn wire_power(state: BlockState) -> i32 {
-    if state.is(ids::REDSTONE_WIRE) {
-        return i32::from(
-            soulshale_worldgen::behaviour::wire_properties()
-                .power
-                .index(state),
-        );
-    }
-    i32::from(state.value_index("power").unwrap_or(0))
-}
-
-/// `state.getValue(POWER)` of any block with a `power` property (wire, daylight detectors,
-/// weighted plates, sculk sensors, target blocks).
-#[inline]
-pub fn power(state: BlockState) -> i32 {
-    i32::from(state.value_index("power").unwrap_or(0))
-}
-
-/// `state.setValue(POWER, power)`.
-#[inline]
-pub fn with_power(state: BlockState, power: i32) -> BlockState {
-    if state.is(ids::REDSTONE_WIRE) {
-        let property = soulshale_worldgen::behaviour::wire_properties().power;
-        return property.with_index(state, power.clamp(0, 15) as u16);
-    }
-    state
-        .with_index("power", power.clamp(0, 15) as u16)
-        .unwrap_or(state)
-}
-
-/// `state.getValue(POWERED)`.
-#[inline]
-pub fn powered(state: BlockState) -> bool {
-    state.flag("powered")
-}
+pub use crate::signal::*;

@@ -12,7 +12,7 @@ use soulshale_datapack::LoadedPacks;
 
 use super::structure::StructureTemplate;
 use crate::Error;
-use crate::blocks::qualify;
+use soulshale_data::registry::qualify;
 
 /// A thread safe cache of structure templates read from the world's
 /// `generated/<ns>/structure/<path>.nbt` (when it has one) and then from
@@ -159,7 +159,7 @@ impl StructureTemplateManager {
     /// or one read from the files with only its jigsaw blocks, kept as outline. Missing ids
     /// behave as in [`Self::get_or_create`].
     pub fn outline(&self, id: &str) -> Result<Arc<StructureTemplate>, Error> {
-        let id = qualify(id);
+        let id = qualify(id).into_owned();
         if let Some(entry) = self
             .cache
             .read()
@@ -203,7 +203,7 @@ impl StructureTemplateManager {
                 .filter(|id| cache.get(*id).is_none_or(|e| e.template.is_none()))
                 .collect()
         };
-        let threads = std::thread::available_parallelism()
+        let threads = soulshale_platform::thread::cores()
             .map_or(1, std::num::NonZeroUsize::get)
             .min(todo.len())
             .min(16);
@@ -265,7 +265,7 @@ impl StructureTemplateManager {
 
     /// Puts `template` into the cache as `id` (`getOrCreate(id)` filled in place).
     pub fn put(&self, id: &str, template: StructureTemplate) {
-        let id = qualify(id);
+        let id = qualify(id).into_owned();
         self.forget_outline(&id);
         self.cache
             .write()
@@ -280,7 +280,7 @@ impl StructureTemplateManager {
         self.cache
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+            .remove(&*id);
     }
 
     /// The files of `id` may have changed: its outline is read again.
@@ -300,7 +300,7 @@ impl StructureTemplateManager {
             .cache
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&id)
+            .get(&*id)
             .and_then(|e| e.template.clone())
         else {
             return Ok(false);
@@ -317,11 +317,30 @@ impl StructureTemplateManager {
         };
         let bytes = template.to_gzip().map_err(|e| failed(&e))?;
         if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| failed(&e))?;
+            soulshale_platform::fs::create_dir_all(parent).map_err(|e| failed(&e))?;
         }
-        std::fs::write(&file, bytes).map_err(|e| failed(&e))?;
+        soulshale_platform::fs::write(&file, bytes).map_err(|e| failed(&e))?;
         self.forget_outline(&id);
         Ok(true)
+    }
+
+    /// Deletes the file of `id` in the world's `generated` directory (Bukkit's
+    /// `deleteStructure`); whether there was one. The cached template stays.
+    pub fn delete(&self, id: &str) -> Result<bool, Error> {
+        let id = qualify(id);
+        let Some(file) = self
+            .generated
+            .as_deref()
+            .and_then(|dir| Self::generated_file(dir, &id))
+        else {
+            return Ok(false);
+        };
+        self.forget_outline(&id);
+        match soulshale_platform::fs::remove_file(&file) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::new(format!("{}: {e}", file.display()))),
+        }
     }
 
     fn file(root: &Path, id: &str) -> Option<PathBuf> {
@@ -355,7 +374,7 @@ impl StructureTemplateManager {
             .as_deref()
             .and_then(|dir| Self::generated_file(dir, id))
         {
-            match std::fs::read(&file) {
+            match soulshale_platform::fs::read(&file) {
                 Ok(bytes) => {
                     // `tryLoad`: a source that fails counts as not having the template.
                     if let Ok(template) = parse(&bytes) {
@@ -375,7 +394,7 @@ impl StructureTemplateManager {
             let Some(file) = Self::file(root, id) else {
                 return Ok(None);
             };
-            match std::fs::read(&file) {
+            match soulshale_datapack::files::read(&file) {
                 Ok(bytes) => {
                     let template =
                         parse(&bytes).map_err(|e| Error::new(format!("structure {id}: {e}")))?;
@@ -391,7 +410,7 @@ impl StructureTemplateManager {
     /// `get(id)`: the template, loaded on first use; `None` if no pack has it. A file that
     /// cannot be read is an error (Vanilla logs it and treats the template as missing).
     pub fn get(&self, id: &str) -> Result<Option<Arc<StructureTemplate>>, Error> {
-        let id = qualify(id);
+        let id = qualify(id).into_owned();
         let now = self.clock.fetch_add(1, Ordering::Relaxed);
         if let Some(entry) = self
             .cache
@@ -422,7 +441,7 @@ impl StructureTemplateManager {
     /// `getOrCreate(id)`: like [`Self::get`], with an empty template for missing ids (placing it
     /// does nothing).
     pub fn get_or_create(&self, id: &str) -> Result<Arc<StructureTemplate>, Error> {
-        let id = qualify(id);
+        let id = qualify(id).into_owned();
         if let Some(template) = self.get(&id)? {
             return Ok(template);
         }
@@ -439,7 +458,7 @@ impl StructureTemplateManager {
     pub fn list_templates(&self) -> Result<Vec<String>, Error> {
         let mut ids = Vec::new();
         if let Some(dir) = &self.generated
-            && let Ok(namespaces) = std::fs::read_dir(dir)
+            && let Ok(namespaces) = soulshale_platform::fs::read_dir(dir)
         {
             for namespace in namespaces.flatten() {
                 let Some(ns) = namespace.file_name().to_str().map(str::to_owned) else {
@@ -458,7 +477,7 @@ impl StructureTemplateManager {
             .clone();
         for root in &roots {
             let data = root.join("data");
-            let Ok(namespaces) = std::fs::read_dir(&data) else {
+            let Ok(namespaces) = soulshale_platform::fs::read_dir(&data) else {
                 continue;
             };
             for namespace in namespaces {
@@ -500,8 +519,8 @@ const RESERVED: [&str; 24] = [
 ];
 
 fn collect(base: &Path, dir: &Path, ns: &str, out: &mut Vec<String>) -> Result<(), Error> {
-    let entries =
-        std::fs::read_dir(dir).map_err(|e| Error::new(format!("{}: {e}", dir.display())))?;
+    let entries = soulshale_platform::fs::read_dir(dir)
+        .map_err(|e| Error::new(format!("{}: {e}", dir.display())))?;
     for entry in entries {
         let path = entry
             .map_err(|e| Error::new(format!("{}: {e}", dir.display())))?

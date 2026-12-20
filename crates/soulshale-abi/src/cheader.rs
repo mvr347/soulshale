@@ -1,7 +1,7 @@
 //! The C header of the ABI (`include/soulshale.h`), generated from [`crate::layout`]: every
 //! record, constant, function type and interface table with its documentation. Names get the
-//! prefix `Ss` (types) or `SS_` (constants: `SS_<GROUP>_<NAME>`); generic records are spelled
-//! per element type (`SsItems_Uuid`, `SsListSink_Str`).
+//! prefix `Soul` (types) or `SOUL_` (constants: `SOUL_<GROUP>_<NAME>`); generic records are spelled
+//! per element type (`SoulItems_Uuid`, `SoulListSink_Str`).
 
 extern crate alloc;
 
@@ -19,7 +19,7 @@ const GENERICS: [&str; 3] = ["Items", "ItemsMut", "ListSink"];
 
 /// A parsed Rust type of the definition.
 #[derive(Debug, Clone, PartialEq)]
-enum Ty {
+pub(crate) enum Ty {
     /// A named type with an optional type argument.
     Named(String, Option<Box<Ty>>),
     /// `*const T` (true) or `*mut T`.
@@ -133,7 +133,7 @@ impl Parser {
 }
 
 /// Parses a type of the definition.
-fn parse(s: &str) -> Ty {
+pub(crate) fn parse(s: &str) -> Ty {
     Parser {
         tokens: tokens(s),
         at: 0,
@@ -142,7 +142,7 @@ fn parse(s: &str) -> Ty {
 }
 
 /// The aliases that are spelled out in C.
-fn resolve(ty: Ty) -> Ty {
+pub(crate) fn resolve(ty: Ty) -> Ty {
     let Ty::Named(name, arg) = ty else {
         return match ty {
             Ty::Ptr(c, t) => Ty::Ptr(c, Box::new(resolve(*t))),
@@ -173,7 +173,7 @@ fn resolve(ty: Ty) -> Ty {
 }
 
 /// The C name of a named type.
-fn c_name(name: &str, arg: Option<&Ty>) -> String {
+pub(crate) fn c_name(name: &str, arg: Option<&Ty>) -> String {
     let prim = match name {
         "u8" => "uint8_t",
         "u16" => "uint16_t",
@@ -193,13 +193,13 @@ fn c_name(name: &str, arg: Option<&Ty>) -> String {
         return prim.into();
     }
     match arg {
-        Some(Ty::Named(a, None)) => format!("Ss{name}_{a}"),
-        _ => format!("Ss{name}"),
+        Some(Ty::Named(a, None)) => format!("Soul{name}_{a}"),
+        _ => format!("Soul{name}"),
     }
 }
 
 /// A C declaration of `decl` (a name, possibly empty) with type `ty`.
-fn declare(ty: &Ty, decl: &str) -> String {
+pub(crate) fn declare(ty: &Ty, decl: &str) -> String {
     match ty {
         Ty::Named(name, arg) => {
             let base = c_name(name, arg.as_deref());
@@ -289,7 +289,7 @@ fn generics(ty: &Ty, found: &mut BTreeSet<(String, String)>) {
 
 fn record(out: &mut String, s: &StructLayout) {
     doc(out, s.docs, "");
-    let _ = writeln!(out, "struct Ss{} {{", s.name);
+    let _ = writeln!(out, "struct Soul{} {{", s.name);
     for f in s.fields {
         field(out, f);
     }
@@ -337,12 +337,18 @@ pub fn render(units: &[(&str, &Abi)]) -> String {
         crate::ABI_MAJOR,
         crate::ABI_MINOR
     );
-    let _ = writeln!(out, "typedef struct SsContext SsContext;");
+    declarations(&mut out, units);
+    out.push_str("#ifdef __cplusplus\n}\n#endif\n\n#endif /* SOULSHALE_H */\n");
+    out
+}
+
+pub(crate) fn declarations(out: &mut String, units: &[(&str, &Abi)]) {
+    let _ = writeln!(out, "typedef struct SoulContext SoulContext;");
     for s in units.iter().flat_map(|(_, u)| u.structs) {
-        let _ = writeln!(out, "typedef struct Ss{0} Ss{0};", s.name);
+        let _ = writeln!(out, "typedef struct Soul{0} Soul{0};", s.name);
     }
     for i in units.iter().flat_map(|(_, u)| u.interfaces) {
-        let _ = writeln!(out, "typedef struct Ss{0} Ss{0};", i.table);
+        let _ = writeln!(out, "typedef struct Soul{0} Soul{0};", i.table);
     }
     out.push('\n');
     let mut found = BTreeSet::new();
@@ -364,49 +370,57 @@ pub fn render(units: &[(&str, &Abi)]) -> String {
     }
     let scalar = |t: &&crate::layout::TypeLayout| !matches!(parse(t.definition), Ty::Fn(..));
     for t in units.iter().flat_map(|(_, u)| u.types).filter(scalar) {
-        doc(&mut out, t.docs, "");
+        doc(out, t.docs, "");
         let _ = writeln!(
             out,
             "typedef {};\n",
-            declare(&resolve(parse(t.definition)), &format!("Ss{}", t.name))
+            declare(&resolve(parse(t.definition)), &format!("Soul{}", t.name))
         );
     }
     for (name, elem) in &found {
         generic(
-            &mut out,
+            out,
             name,
             &c_name(elem, None),
-            &format!("Ss{name}_{elem}"),
+            &format!("Soul{name}_{elem}"),
         );
     }
     for (_, u) in units {
         for t in u.types.iter().filter(|t| !scalar(t)) {
-            doc(&mut out, t.docs, "");
+            doc(out, t.docs, "");
             let _ = writeln!(
                 out,
                 "typedef {};\n",
-                declare(&resolve(parse(t.definition)), &format!("Ss{}", t.name))
+                declare(&resolve(parse(t.definition)), &format!("Soul{}", t.name))
             );
         }
     }
     for (_, u) in units {
         for s in u.structs {
-            record(&mut out, s);
+            record(out, s);
         }
     }
     for (_, u) in units {
         for i in u.interfaces {
-            doc(&mut out, i.docs, "");
-            let _ = writeln!(out, "#define SS_{}_NAME \"{}\"", upper(i.table), i.name);
-            let _ = writeln!(out, "#define SS_{}_MAJOR {}", upper(i.table), i.major);
-            let _ = writeln!(out, "#define SS_{}_MINOR {}", upper(i.table), i.minor);
+            doc(out, i.docs, "");
+            let tier = crate::tiers::interface(i.name);
+            if !i.name.starts_with("soulshale.embed.") {
+                let _ = writeln!(out, "/* Tier: {}. */", tier.name());
+            }
+            let _ = writeln!(out, "#define SOUL_{}_NAME \"{}\"", upper(i.table), i.name);
+            let _ = writeln!(out, "#define SOUL_{}_MAJOR {}", upper(i.table), i.major);
+            let _ = writeln!(out, "#define SOUL_{}_MINOR {}", upper(i.table), i.minor);
             let _ = writeln!(
                 out,
-                "struct Ss{} {{\n    uint32_t size;\n    uint16_t major;\n    uint16_t minor;",
+                "struct Soul{} {{\n    uint32_t size;\n    uint16_t major;\n    uint16_t minor;",
                 i.table
             );
             for f in i.functions {
-                doc(&mut out, f.docs, "    ");
+                doc(out, f.docs, "    ");
+                let own = crate::tiers::function(i.name, f.name);
+                if own != tier {
+                    let _ = writeln!(out, "    /* Tier: {}. */", own.name());
+                }
                 let mut params: Vec<(String, Ty)> = f
                     .params
                     .iter()
@@ -423,10 +437,10 @@ pub fn render(units: &[(&str, &Abi)]) -> String {
     }
     for (_, u) in units {
         for g in u.groups {
-            doc(&mut out, g.docs, "");
+            doc(out, g.docs, "");
             let prefix = format!("{}::", g.name);
             for c in u.consts.iter().filter(|c| c.name.starts_with(&prefix)) {
-                let name = format!("SS_{}_{}", g.name.to_uppercase(), &c.name[prefix.len()..]);
+                let name = format!("SOUL_{}_{}", g.name.to_uppercase(), &c.name[prefix.len()..]);
                 let value = match normalize_ty(c.ty).as_str() {
                     "u32" | "Key" | "BlockState" | "Bool" => {
                         format!("{}u", c.value.cast_unsigned() & u64::from(u32::MAX))
@@ -439,11 +453,6 @@ pub fn render(units: &[(&str, &Abi)]) -> String {
             out.push('\n');
         }
     }
-    let _ = writeln!(
-        out,
-        "#ifdef __cplusplus\n}}\n#endif\n\n#endif /* SOULSHALE_H */"
-    );
-    out
 }
 
 fn normalize_ty(ty: &str) -> String {
@@ -451,7 +460,7 @@ fn normalize_ty(ty: &str) -> String {
 }
 
 /// `PlayerJoin` as `PLAYER_JOIN`.
-fn upper(name: &str) -> String {
+pub(crate) fn upper(name: &str) -> String {
     let mut out = String::new();
     for (i, c) in name.chars().enumerate() {
         if c.is_uppercase() && i > 0 {

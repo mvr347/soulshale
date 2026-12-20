@@ -12,6 +12,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, MobCombat};
+
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::entity::ids;
 use soulshale_nbt::{Compound, Tag};
@@ -20,40 +22,14 @@ use soulshale_world::entity::{Dimensions, EntityId, NetworkIds, NewEntity};
 use super::living::{add_to_entity_by, with_host_from};
 use super::potion::{self, PotionContents};
 use super::{EffectInstance, HurtKind, active};
-use crate::entities::Entities;
 use crate::item::ItemStack;
-use crate::level::Level;
-use crate::mob::{MobContext, WorldAction};
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::context::MobContext;
+use crate::state::mob::world_action::WorldAction;
 
-/// The kind data of an `area_effect_cloud` entity.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CloudData {
-    /// `DATA_RADIUS`.
-    pub radius: f32,
-    pub radius_on_use: f32,
-    pub radius_per_tick: f32,
-    /// Ticks after the wait time it lasts, `-1` forever.
-    pub duration: i32,
-    pub duration_on_use: i32,
-    pub wait_time: i32,
-    pub reapplication_delay: i32,
-    /// `tickCount` (`Age`).
-    pub age: i32,
-    /// `DATA_WAITING`.
-    pub waiting: bool,
-    pub owner: Option<EntityId>,
-    /// The owner's UUID (`Owner`), kept for saving.
-    pub owner_uuid: Option<u128>,
-    pub contents: PotionContents,
-    pub duration_scale: f32,
-    /// `customParticle` is the dragon's breath (the only custom particle the server sets).
-    pub dragon_breath: bool,
-    /// `victims`: entities and the tick they may be affected again.
-    pub victims: Vec<(EntityId, i32)>,
-    /// The custom name (`CustomName`, from the potion's `custom_name`), encoded.
-    pub custom_name: Option<Box<[u8]>>,
-}
+pub use crate::state::effect::cloud::CloudData;
 
 impl Default for CloudData {
     fn default() -> CloudData {
@@ -97,7 +73,7 @@ impl CloudData {
         if let Some(tag) = self
             .custom_name
             .as_deref()
-            .and_then(crate::mob::nbt::component_tag)
+            .and_then(crate::entity_nbt::component_tag)
         {
             out.insert("CustomName", tag);
         }
@@ -108,7 +84,7 @@ impl CloudData {
             out.insert("custom_particle", Tag::Compound(p));
         }
         if let Some(uuid) = self.owner_uuid {
-            out.insert("Owner", crate::mob::nbt::uuid_tag(uuid));
+            out.insert("Owner", Tag::uuid(uuid));
         }
         if self.contents != PotionContents::default() {
             out.insert("potion_contents", Tag::Compound(self.contents.to_nbt()));
@@ -151,10 +127,10 @@ impl CloudData {
             age: int("Age", 0),
             waiting: false,
             owner: None,
-            owner_uuid: crate::mob::nbt::uuid_from_tag(tag.get("Owner")),
+            owner_uuid: tag.get_uuid("Owner"),
             custom_name: tag
                 .get("CustomName")
-                .and_then(crate::mob::nbt::tag_component),
+                .and_then(crate::entity_nbt::tag_component),
             contents,
             duration_scale: float("potion_duration_scale", 1.0).max(0.0),
             dragon_breath,
@@ -163,8 +139,28 @@ impl CloudData {
     }
 }
 
+impl CloudData {
+    /// `readAdditionalSaveData` into a live cloud (`/data merge`, plugins): what [`Self::save`]
+    /// writes. Whether it waits and whom it affected stay; a new `Owner` is looked up by its
+    /// UUID.
+    pub fn apply(&mut self, tag: &Compound) {
+        let loaded = CloudData::load(tag);
+        let owner = if loaded.owner_uuid == self.owner_uuid {
+            self.owner
+        } else {
+            None
+        };
+        *self = CloudData {
+            owner,
+            waiting: self.waiting,
+            victims: std::mem::take(&mut self.victims),
+            ..loaded
+        };
+    }
+}
+
 /// `EntityDimensions.scalable(radius * 2, 0.5)`.
-fn dims_of(radius: f32) -> Dimensions {
+pub fn dims_of(radius: f32) -> Dimensions {
     Dimensions {
         width: radius * 2.0,
         height: 0.5,
@@ -204,7 +200,15 @@ pub fn potion_hit(
             let at = hit_entity
                 .and_then(|e| ents.store.get(e).map(|e| e.pos()))
                 .unwrap_or(center);
-            let cloud = spawn_lingering(ents, Some(level), level.network_ids(), at, owner, stack);
+            let cloud = spawn_lingering(
+                env.seeds,
+                ents,
+                Some(level),
+                level.network_ids(),
+                at,
+                owner,
+                stack,
+            );
             // Bukkit's `LingeringPotionSplashEvent`: cancelled, the cloud goes again.
             if let Some(potion) = projectile {
                 let hit = hit_entity
@@ -252,8 +256,10 @@ fn affect_entities_around(
     potion_box: Aabb,
     center: Vec3,
 ) {
-    let hurts = contents.is_in("minecraft:hurts_water_sensitive_entities");
-    let extinguishes = contents.is_in("minecraft:extinguishes_entities");
+    // `extinguishFire`: `playEntityOnFireExtinguishedSound`, then `clearFire`.
+    use soulshale_base::random::RandomSource;
+    let hurts = contents.is_in(env.data, "minecraft:hurts_water_sensitive_entities");
+    let extinguishes = contents.is_in(env.data, "minecraft:extinguishes_entities");
     let area = potion_box.inflate(4.0, 2.0, 4.0);
     let mut targets = Vec::new();
     if hurts || extinguishes {
@@ -267,15 +273,13 @@ fn affect_entities_around(
             continue;
         }
         if hurts && ents.mob(id).is_some_and(|m| m.kind.sensitive_to_water()) {
-            let source = crate::survival::damage::DamageSource {
+            let source = crate::state::damage::DamageSource {
                 cause: owner,
                 direct: projectile,
-                ..crate::survival::damage::DamageSource::of(env.types.indirect_magic)
+                ..crate::state::damage::DamageSource::of(env.types.indirect_magic)
             };
-            crate::mob::combat::hurt(level, ents, env, cx, id, source, 1.0);
+            Game::combat_hurt(level, ents, env, cx, id, source, 1.0);
         }
-        // `extinguishFire`: `playEntityOnFireExtinguishedSound`, then `clearFire`.
-        use soulshale_base::random::RandomSource;
         let extinguished = if !extinguishes {
             None
         } else if let Some(m) = ents.mob_mut(id)
@@ -299,7 +303,7 @@ fn affect_entities_around(
             None
         };
         if let Some((source, d)) = extinguished {
-            crate::survival::play_sound(
+            crate::output::play_sound(
                 env.out,
                 None,
                 pos,
@@ -307,12 +311,12 @@ fn affect_entities_around(
                 source,
                 0.7,
                 1.6 + d * 0.4,
-                crate::survival::sound_seed(),
+                crate::output::sound_seed(env.seeds),
             );
         }
     }
     // `#rehydrates_axolotls`: every axolotl in the box gets 1800 air (`rehydrate`).
-    if !contents.is_in("minecraft:rehydrates_axolotls") {
+    if !contents.is_in(env.data, "minecraft:rehydrates_axolotls") {
         return;
     }
     let mut axolotls = Vec::new();
@@ -320,7 +324,7 @@ fn affect_entities_around(
     for id in axolotls {
         let max = ents.max_air(id, 6000);
         if let Some(m) = ents.mob_mut(id)
-            && m.kind == crate::mob::Kind::Axolotl
+            && m.kind == crate::mob_kind::Kind::Axolotl
         {
             m.air = (m.air + 1800).min(max);
         }
@@ -341,6 +345,7 @@ fn splash(
     potion_box: Aabb,
     margin: f32,
 ) {
+    let env_data = env.data;
     let scale_all = potion::duration_scale(stack);
     let effects = contents.all_effects();
     let area = potion_box.inflate(4.0, 2.0, 4.0);
@@ -374,6 +379,7 @@ fn splash(
                 };
                 with_host_from(level, ents, env, cx, id, source, |host| {
                     active::apply_instantaneous(
+                        env_data,
                         effect.effect,
                         host,
                         effect.amplifier(),
@@ -419,7 +425,7 @@ fn splash_event(
     owner: Option<EntityId>,
     affected: Vec<(EntityId, f64)>,
 ) -> Option<Vec<(EntityId, f64)>> {
-    let Some(hooks) = ents.hooks_for(soulshale_abi::events::event::POTION_SPLASH) else {
+    let Some(hooks) = ents.hooks_for(crate::hooks::EventKind::PotionSplash) else {
         return Some(affected);
     };
     let uuid = |id: Option<EntityId>| id.and_then(|i| ents.store.get(i)).map_or(0, |e| e.uuid());
@@ -461,7 +467,7 @@ fn box_distance_sqr(a: &Aabb, b: &Aabb) -> f64 {
 /// entities `getEntitiesOfClass` finds (no spectators).
 fn is_affected_by_potions(ents: &Entities, id: EntityId) -> bool {
     if let Some(m) = ents.mob(id) {
-        return !m.is_dead_or_dying() && m.kind != crate::mob::Kind::ArmorStand;
+        return !m.is_dead_or_dying() && m.kind != crate::mob_kind::Kind::ArmorStand;
     }
     ents.player(id)
         .is_some_and(|p| !p.survival.is_dead_or_dying() && !p.unseen())
@@ -470,8 +476,9 @@ fn is_affected_by_potions(ents: &Entities, id: EntityId) -> bool {
 /// `ThrownLingeringPotion.onHitAsPotion`: a cloud of radius 3 that shrinks to nothing in 600
 /// ticks and by 0.5 per use, after a wait of 10 ticks.
 pub fn spawn_lingering(
+    seeds: &crate::seeds::Seeds,
     ents: &mut Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     network_ids: &NetworkIds,
     pos: Vec3,
     owner: Option<EntityId>,
@@ -489,20 +496,23 @@ pub fn spawn_lingering(
         contents: PotionContents::of_stack(stack),
         duration_scale: potion::duration_scale(stack),
         // `applyComponentsFromItemStack`: the name and the custom data of the potion.
-        custom_name: crate::item_nbt::effective_component(
+        custom_name: soulshale_item::item_nbt::effective_component(
             stack,
             soulshale_protocol::components::ids::CUSTOM_NAME,
         )
         .map(|v| v.into_owned().into_boxed_slice()),
         ..CloudData::default()
     };
-    let id = spawn_cloud(ents, level, network_ids, pos, data);
-    let custom_data = crate::item_nbt::effective_component(
+    let id = spawn_cloud(seeds, ents, level, network_ids, pos, data);
+    let custom_data = soulshale_item::item_nbt::effective_component(
         stack,
         soulshale_protocol::components::ids::CUSTOM_DATA,
     )
     .and_then(|v| {
-        crate::item_nbt::component_to_nbt(soulshale_protocol::components::ids::CUSTOM_DATA, &v)
+        soulshale_item::item_nbt::component_to_nbt(
+            soulshale_protocol::components::ids::CUSTOM_DATA,
+            &v,
+        )
     })
     .and_then(|t| match t {
         Tag::Compound(c) => Some(c),
@@ -530,13 +540,14 @@ pub fn owner(ents: &mut Entities, id: EntityId) -> Option<EntityId> {
 
 /// Adds an area effect cloud.
 pub fn spawn_cloud(
+    seeds: &crate::seeds::Seeds,
     ents: &mut Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     network_ids: &NetworkIds,
     pos: Vec3,
     data: CloudData,
 ) -> EntityId {
-    let uuid = crate::experience_orb::with_entity_random(crate::mob::random_uuid);
+    let uuid = crate::seeds::new_entity_uuid(seeds);
     let mut data = data;
     data.owner_uuid = data.owner.and_then(|o| ents.store.get(o)).map(|e| e.uuid());
     let radius = data.radius;
@@ -549,7 +560,7 @@ pub fn spawn_cloud(
     ents.spawned(
         level,
         id,
-        soulshale_abi::events::spawn_reason::DEFAULT,
+        crate::hooks::codes::spawn_reason::DEFAULT,
         parent,
     );
     id
@@ -611,39 +622,125 @@ pub fn tick(
     };
     let mut targets = Vec::new();
     ents.store.for_each_in(&area, false, |t| targets.push(t));
+    let pass = Pass {
+        id,
+        owner,
+        effects: &effects,
+        pos,
+        age,
+        delay,
+    };
+    if let Some(hooks) = ents.hooks_for(crate::hooks::EventKind::AreaEffectCloudApply) {
+        // Paper's `AreaEffectCloudApplyEvent`: the entities in reach at the start of the pass,
+        // when any living entity is in the cloud's box; those a plugin keeps are all affected.
+        if !targets.iter().any(|&t| is_living(ents, t)) {
+            return;
+        }
+        let eligible: Vec<EntityId> = targets
+            .into_iter()
+            .filter(|&t| pass.eligible(env.data, ents, t, radius))
+            .collect();
+        let uuid = |e: Option<EntityId>| e.and_then(|i| ents.store.get(i)).map_or(0, |e| e.uuid());
+        let ids: Vec<(EntityId, u128)> = eligible.iter().map(|&t| (t, uuid(Some(t)))).collect();
+        let Some(kept) = crate::hook_events::area_effect_cloud_apply(
+            &*hooks,
+            crate::hooks::HookWorld::split(level, ents),
+            uuid(Some(id)),
+            uuid(owner),
+            ids.iter().map(|&(_, u)| u).collect(),
+        ) else {
+            return;
+        };
+        for u in kept {
+            let Some(&(target, _)) = ids.iter().find(|&&(_, i)| i == u) else {
+                continue;
+            };
+            if !pass.affect(level, ents, env, cx, target, &mut radius) {
+                return;
+            }
+        }
+        return;
+    }
     for target in targets {
-        let Some(kind) = ents.store.get(target).map(|e| e.kind()) else {
-            continue;
+        if pass.eligible(env.data, ents, target, radius)
+            && !pass.affect(level, ents, env, cx, target, &mut radius)
+        {
+            return;
+        }
+    }
+}
+
+/// One application pass of a cloud: the cloud, its owner, its effects, its place, its age and
+/// its reapplication delay.
+struct Pass<'a> {
+    id: EntityId,
+    owner: Option<EntityId>,
+    effects: &'a [EffectInstance],
+    pos: Vec3,
+    age: i32,
+    delay: i32,
+}
+
+impl Pass<'_> {
+    /// Whether `target` is one the cloud affects now: not a victim yet, affected by potions and
+    /// by one of the effects, and within `radius` horizontally.
+    fn eligible(
+        &self,
+        data: Option<&soulshale_gamedata::GameData>,
+        ents: &Entities,
+        target: EntityId,
+        radius: f32,
+    ) -> bool {
+        let Some((kind, tp)) = ents.store.get(target).map(|e| (e.kind(), e.pos())) else {
+            return false;
         };
         let known = ents
-            .cloud(id)
+            .cloud(self.id)
             .is_some_and(|c| c.victims.iter().any(|&(v, _)| v == target));
         if known
             || !is_affected_by_potions(ents, target)
-            || !effects
+            || !self
+                .effects
                 .iter()
-                .any(|e| super::can_be_affected(kind, e.effect))
+                .any(|e| super::can_be_affected(data, kind, e.effect))
         {
-            continue;
+            return false;
         }
-        let Some(tp) = ents.store.get(target).map(|e| e.pos()) else {
-            continue;
-        };
-        let (xd, zd) = (tp.x - pos.x, tp.z - pos.z);
-        if xd * xd + zd * zd > f64::from(radius * radius) {
-            continue;
-        }
+        let (xd, zd) = (tp.x - self.pos.x, tp.z - self.pos.z);
+        xd * xd + zd * zd <= f64::from(radius * radius)
+    }
+
+    /// Affects `target` with the effects and uses the cloud up by `radiusOnUse` and
+    /// `durationOnUse`; false once the cloud is gone.
+    fn affect(
+        &self,
+        level: &Level,
+        ents: &mut Entities,
+        env: &mut Env<'_>,
+        cx: &mut MobContext,
+        target: EntityId,
+        radius: &mut f32,
+    ) -> bool {
+        let env_data = env.data;
+        let id = self.id;
         if let Some(c) = ents.cloud_mut(id) {
-            c.victims.push((target, age + delay));
+            c.victims.push((target, self.age + self.delay));
         }
-        for e in &effects {
+        for e in self.effects {
             if e.effect.is_instantaneous() {
                 let source = HurtKind::IndirectMagic {
                     direct: Some(id),
-                    owner,
+                    owner: self.owner,
                 };
                 with_host_from(level, ents, env, cx, target, source, |host| {
-                    active::apply_instantaneous(e.effect, host, e.amplifier(), 0.5, source);
+                    active::apply_instantaneous(
+                        env_data,
+                        e.effect,
+                        host,
+                        e.amplifier(),
+                        0.5,
+                        source,
+                    );
                 });
             } else {
                 // The cloud is the source (`addEffect(effect, this)`).
@@ -660,27 +757,34 @@ pub fn tick(
             }
         }
         let Some(c) = ents.cloud_mut(id) else {
-            return;
+            return false;
         };
         if c.radius_on_use != 0.0 {
-            radius += c.radius_on_use;
-            if radius < 0.5 {
+            *radius += c.radius_on_use;
+            if *radius < 0.5 {
                 ents.despawn(id);
-                return;
+                return false;
             }
-            set_radius(ents, id, radius);
+            set_radius(ents, id, *radius);
         }
         let Some(c) = ents.cloud_mut(id) else {
-            return;
+            return false;
         };
         if c.duration_on_use != 0 && c.duration != -1 {
             c.duration += c.duration_on_use;
             if c.duration <= 0 {
                 ents.despawn(id);
-                return;
+                return false;
             }
         }
+        true
     }
+}
+
+/// A living entity `getEntitiesOfClass(LivingEntity)` finds: a mob (armor stands too) or a
+/// player who is no spectator.
+fn is_living(ents: &Entities, id: EntityId) -> bool {
+    ents.mob(id).is_some() || ents.player(id).is_some_and(|p| !p.unseen())
 }
 
 fn mark_dirty(ents: &mut Entities, id: EntityId) {

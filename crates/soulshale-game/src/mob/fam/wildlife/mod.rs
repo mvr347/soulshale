@@ -15,10 +15,12 @@ pub(crate) mod mooshroom;
 pub mod snowball;
 mod squid;
 mod strider;
-mod turtle;
+pub(crate) mod turtle;
 
 #[cfg(test)]
 mod tests;
+
+use crate::actions::{FireworkActions, FishingActions, Game};
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
@@ -28,99 +30,21 @@ use soulshale_world::entity::{Dimensions, EntityId};
 
 use super::{FamilyHooks, Hurt, Interact, SpawnContext, SpawnReason};
 use crate::effect as effects;
-use crate::effect::EffectInstance;
-use crate::level::Level;
+use crate::entity_data::DataWriter;
 use crate::mob::animal::Interaction;
-use crate::mob::common::MoveToBlock;
 use crate::mob::kinds::{DefaultSound, Kind};
 use crate::mob::missile::{MissileData, MissileKind, MissileTick};
 use crate::mob::path::{MalusTable, PathType};
 use crate::mob::{Environment, MobData, Tick};
-use crate::player::encode::DataWriter;
-use crate::survival::damage::DamageSource;
+use crate::state::Level;
+use crate::state::damage::DamageSource;
+use soulshale_item::effect::EffectInstance;
 
 /// The family's hooks.
 #[derive(Debug)]
 pub struct Hooks;
 
-/// The kind state of the family's mobs (in [`super::Ext::Wildlife`]). One flat record: each
-/// kind uses its own fields.
-#[derive(Clone, Debug)]
-pub struct State {
-    /// The air supply before `baseTick` (`WaterAnimal.handleAirSupply`).
-    pub pre_air: i32,
-    /// Was a baby last tick (turtles drop a scute when they grow up).
-    pub was_baby: bool,
-    // Fish.
-    /// `Bucketable.fromBucket`.
-    pub from_bucket: bool,
-    /// `AbstractSchoolingFish.leader` and `schoolSize`.
-    pub leader: Option<EntityId>,
-    pub school_size: i32,
-    /// Salmon size (0 small, 1 medium, 2 large), the packed tropical fish variant, the
-    /// mooshroom type (0 red, 1 brown).
-    pub variant: i32,
-    /// `MushroomCow.lastLightningBoltUUID` (not saved).
-    pub last_bolt: Option<u128>,
-    /// `TropicalFish.isSchool`.
-    pub is_school: bool,
-    /// Pufferfish puff state, inflate counter and deflate timer.
-    pub puff_state: i32,
-    pub inflate_counter: i32,
-    pub deflate_timer: i32,
-    // Squids.
-    pub tentacle_movement: f32,
-    pub tentacle_speed: f32,
-    pub rotate_speed: f32,
-    pub movement_vector: Vec3,
-    pub x_body_rot: f32,
-    pub x_body_rot_o: f32,
-    /// `yBodyRotO` (the body yaw after `baseTick`), for the ink's direction.
-    pub y_body_rot_o: f32,
-    /// `GlowSquid` dark ticks.
-    pub dark_ticks: i32,
-    // Dolphins.
-    pub got_fish: bool,
-    pub moistness: i32,
-    pub treasure_pos: Option<BlockPos>,
-    // Bees.
-    /// `DATA_FLAGS_ID`: 2 rolling, 4 has stung, 8 has nectar.
-    pub bee_flags: u8,
-    pub time_since_sting: i32,
-    pub ticks_without_nectar: i32,
-    pub stay_out_of_hive: i32,
-    pub crops_grown: i32,
-    pub cooldown_hive: i32,
-    pub cooldown_flower: i32,
-    pub flower_pos: Option<BlockPos>,
-    pub hive_pos: Option<BlockPos>,
-    /// `BeeGoToHiveGoal.blacklistedTargets` (at most three, oldest first).
-    pub hive_blacklist: Vec<BlockPos>,
-    /// The nodes of `BeeGoToHiveGoal.lastPath`.
-    pub hive_last_path: Option<Vec<crate::mob::path::PathNode>>,
-    pub underwater_ticks: i32,
-    pub pollinating: bool,
-    // Turtles.
-    pub home_pos: BlockPos,
-    pub travel_pos: Option<BlockPos>,
-    pub has_egg: bool,
-    pub laying_egg: bool,
-    pub lay_egg_counter: i32,
-    pub going_home: bool,
-    // Striders.
-    pub suffocating: bool,
-    // Golems.
-    pub pumpkin: bool,
-    pub player_created: bool,
-    pub attack_animation: i32,
-    pub offer_flower: i32,
-    // Bats.
-    pub resting: bool,
-    pub bat_target: Option<BlockPos>,
-    // Mooshrooms.
-    /// `stew_effects`: the effect and its duration in ticks.
-    pub stew_effects: Option<(crate::effect::MobEffect, i32)>,
-}
+pub use crate::state::mob::fam::wildlife::{Goal, State};
 
 impl State {
     const EMPTY: State = State {
@@ -203,140 +127,23 @@ pub fn st_mut(m: &mut MobData) -> &mut State {
     }
 }
 
-/// The family's goals.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// Never runs.
-    Idle,
-    /// `RandomSwimmingGoal(mob, speed, interval)`; `fish` adds `FishSwimGoal`'s
-    /// `canRandomSwim` (schooling followers do not swim on their own).
-    Swim {
-        speed: f64,
-        interval: i32,
-        fish: bool,
-        wanted: Vec3,
-    },
-    /// `FollowFlockLeaderGoal`.
-    FollowFlockLeader { recalc: i32, next_start: i32 },
-    /// `PufferfishPuffGoal`.
-    Puff,
-    /// `SquidRandomMovementGoal`.
-    SquidRandomMovement,
-    /// `SquidFleeGoal`.
-    SquidFlee { ticks: i32 },
-    /// `TryFindWaterGoal`.
-    TryFindWater,
-    /// `BreathAirGoal`.
-    BreathAir,
-    /// `DolphinSwimToTreasureGoal`.
-    DolphinSwimToTreasure { stuck: bool },
-    /// `DolphinSwimWithPlayerGoal`.
-    DolphinSwimWithPlayer {
-        speed: f64,
-        player: Option<EntityId>,
-    },
-    /// `DolphinJumpGoal(dolphin, interval)`.
-    DolphinJump { interval: i32, breached: bool },
-    /// `Dolphin.MoveToItemGoal`.
-    DolphinMoveToItem { cooldown: i32 },
-    /// `Dolphin.PlayWithItemsGoal`.
-    DolphinPlayWithItems { cooldown: i32 },
-    /// `FollowPlayerRiddenEntityGoal(mob, AbstractBoat.class)` (`nautilus` false) or
-    /// `(mob, AbstractNautilus.class)`: no control flags.
-    FollowRidden {
-        nautilus: bool,
-        following: Option<EntityId>,
-        recalc: i32,
-        in_direction: bool,
-    },
-    /// `MoveTowardsTargetGoal(mob, speed, within)`.
-    MoveTowardsTarget {
-        speed: f64,
-        within: f32,
-        target: Option<EntityId>,
-        wanted: Vec3,
-    },
-    /// `TurtlePanicGoal`.
-    TurtlePanic { speed: f64, pos: Vec3 },
-    /// `TurtleBreedGoal`.
-    TurtleBreed {
-        speed: f64,
-        partner: Option<EntityId>,
-        love_time: i32,
-    },
-    /// `TurtleLayEggGoal`.
-    TurtleLayEgg(MoveToBlock),
-    /// `TurtleGoToWaterGoal`.
-    TurtleGoToWater(MoveToBlock),
-    /// `TurtleGoHomeGoal`.
-    TurtleGoHome {
-        speed: f64,
-        stuck: bool,
-        close_ticks: i32,
-    },
-    /// `TurtleTravelGoal`.
-    TurtleTravel { speed: f64, stuck: bool },
-    /// `TurtleRandomStrollGoal`.
-    TurtleStroll {
-        speed: f64,
-        interval: i32,
-        wanted: Vec3,
-    },
-    /// `StriderGoToLavaGoal`.
-    StriderGoToLava(MoveToBlock),
-    /// `BeePollinateGoal`.
-    BeePollinate {
-        successful: i32,
-        last_sound: i32,
-        hover: Vec3,
-        has_hover: bool,
-        ticks: i32,
-    },
-    /// `BeeGrowCropGoal`.
-    BeeGrowCrop,
-    /// `BeeWanderGoal`.
-    BeeWander,
-    /// `BeeGoToKnownFlowerGoal`.
-    BeeGoToKnownFlower { travelling: i32 },
-    /// `ValidateFlowerGoal` (its cooldown is rolled at construction).
-    BeeValidateFlower { cooldown: i32, last_validate: i64 },
-    /// `ValidateHiveGoal` (its cooldown is rolled at construction).
-    BeeValidateHive { cooldown: i32, last_validate: i64 },
-    /// `BeeEnterHiveGoal`.
-    BeeEnterHive,
-    /// `BeeLocateHiveGoal`.
-    BeeLocateHive,
-    /// `BeeGoToHiveGoal`.
-    BeeGoToHive { travelling: i32, stuck: i32 },
-    /// `GolemRandomStrollInVillageGoal(0.6)` and (`back`) `MoveBackToVillageGoal(0.6, false)`.
-    GolemStroll {
-        back: bool,
-        speed: f64,
-        interval: i32,
-        wanted: Vec3,
-    },
-    /// `OfferFlowerGoal`.
-    OfferFlower { target: Option<EntityId>, tick: i32 },
-    /// `DefendVillageTargetGoal`: `candidate` is `potentialTarget`, kept between checks.
-    DefendVillage {
-        state: crate::mob::goals::TargetState,
-        candidate: Option<EntityId>,
-    },
-}
-
 /// `Goal.Flag` bits.
 use crate::mob::goals::flag;
+use crate::seeds::Seeds;
+use soulshale_gamedata::GameData;
 
 /// Adds a status effect to a mob or player, applied by `source`.
 pub(crate) fn add_effect(
-    ents: &mut crate::entities::Entities,
+    data: Option<&GameData>,
+    ents: &mut crate::state::Entities,
     target: EntityId,
-    effect: crate::effect::MobEffect,
+    effect: soulshale_item::effect::MobEffect,
     duration: i32,
     amplifier: u8,
     source: Option<EntityId>,
 ) {
     effects::living::add_detached_by(
+        data,
         ents,
         target,
         EffectInstance::new(effect, duration, i32::from(amplifier)),
@@ -368,13 +175,17 @@ pub(crate) fn goal_interruptable(g: &Goal) -> bool {
 }
 
 /// A block of the given block tag (the tag tables of the data packs).
-pub(crate) fn block_tags() -> &'static soulshale_worldgen::behaviour::BlockTags {
+pub(crate) fn block_tags() -> impl std::ops::Deref<Target = soulshale_block::BlockTags> {
     crate::block::block_tags()
 }
 
 /// An item of an item tag.
-pub(crate) fn item_in_tag(item: u16, tag: &str) -> bool {
-    crate::player::play::game_data().is_some_and(|d| d.item_in_tag(item, tag))
+pub(crate) fn item_in_tag(
+    data: Option<&GameData>,
+    item: u16,
+    tag: soulshale_data::tags::ItemTag,
+) -> bool {
+    data.is_some_and(|d| d.tags.item(item, tag))
 }
 
 /// `AgeableMob` / `Animal` save data.
@@ -388,7 +199,7 @@ pub(crate) fn save_ageable(m: &MobData, out: &mut Compound) {
 pub(crate) fn save_love(m: &MobData, out: &mut Compound) {
     out.insert("InLove", m.in_love);
     if let Some(cause) = m.love_cause {
-        out.insert("LoveCause", uuid_ints(cause));
+        out.insert("LoveCause", Tag::uuid(cause));
     }
 }
 
@@ -397,31 +208,14 @@ pub(crate) fn load_ageable(m: &mut MobData, tag: &Compound) {
     m.age = int(tag, "Age").unwrap_or(0);
     m.baby = m.age < 0;
     m.forced_age = int(tag, "ForcedAge").unwrap_or(0);
-    m.age_locked = crate::mob::entity_nbt::get_bool(tag, "AgeLocked").unwrap_or(false);
+    m.age_locked = tag.get_bool_or("AgeLocked", false);
     m.in_love = int(tag, "InLove").unwrap_or(0);
-    m.love_cause = crate::mob::nbt::uuid_key_of(tag, "LoveCause");
-}
-
-/// A UUID as an int array.
-pub(crate) fn uuid_ints(uuid: u128) -> Vec<i32> {
-    #[allow(clippy::cast_possible_truncation, reason = "Java's primitive cast")]
-    let v = vec![
-        (uuid >> 96) as i32,
-        (uuid >> 64) as i32,
-        (uuid >> 32) as i32,
-        uuid as i32,
-    ];
-    v
+    m.love_cause = tag.get_uuid("LoveCause");
 }
 
 /// An int (or byte/short) value.
 pub(crate) fn int(tag: &Compound, key: &str) -> Option<i32> {
     crate::mob::entity_nbt::get_int(tag, key)
-}
-
-/// A boolean value.
-pub(crate) fn boolean(tag: &Compound, key: &str, default: bool) -> bool {
-    crate::mob::entity_nbt::get_bool(tag, key).unwrap_or(default)
 }
 
 /// A block position (`BlockPos.CODEC`: an int array of 3).
@@ -562,7 +356,7 @@ impl FamilyHooks for Hooks {
             (PathType::Fire, -1.0),
             (PathType::Water, -1.0),
             (PathType::WaterBorder, 16.0),
-            (PathType::Cocoa, -1.0),
+            (PathType::AvoidInAir, -1.0),
             (PathType::Fence, -1.0),
         ];
         match kind {
@@ -587,7 +381,7 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
+    fn ambient_sound(_data: Option<&GameData>, m: &mut MobData) -> Option<&'static str> {
         let s = st(m);
         match m.kind {
             Kind::Pufferfish | Kind::IronGolem | Kind::Bee => None,
@@ -611,7 +405,7 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn hurt_sound(m: &MobData) -> &'static str {
+    fn hurt_sound(_data: Option<&GameData>, m: &MobData) -> &'static str {
         match m.kind {
             Kind::Pufferfish => "minecraft:entity.puffer_fish.hurt",
             Kind::Mooshroom => "minecraft:entity.cow.hurt",
@@ -620,7 +414,7 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn death_sound(m: &MobData) -> &'static str {
+    fn death_sound(_data: Option<&GameData>, m: &MobData) -> &'static str {
         match m.kind {
             Kind::Pufferfish => "minecraft:entity.puffer_fish.death",
             Kind::Mooshroom => "minecraft:entity.cow.death",
@@ -746,18 +540,19 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn is_food(kind: Kind, item: u16) -> bool {
+    fn is_food(game_data: Option<&GameData>, kind: Kind, item: u16) -> bool {
         let tag = match kind {
-            Kind::Bee => "minecraft:bee_food",
-            Kind::Turtle => "minecraft:turtle_food",
-            Kind::Mooshroom => "minecraft:cow_food",
-            Kind::Strider => "minecraft:strider_food",
+            Kind::Bee => soulshale_data::tags::item::BEE_FOOD,
+            Kind::Turtle => soulshale_data::tags::item::TURTLE_FOOD,
+            Kind::Mooshroom => soulshale_data::tags::item::COW_FOOD,
+            Kind::Strider => soulshale_data::tags::item::STRIDER_FOOD,
             _ => return false,
         };
-        item_in_tag(item, tag)
+        item_in_tag(game_data, item, tag)
     }
 
     fn init(m: &mut MobData) {
+        use crate::mob::nav::{LookKind, MoveKind, NavKind};
         let mut s = State::default();
         if m.kind == Kind::Squid || m.kind == Kind::GlowSquid {
             // `Squid()`: the tentacle speed from the entity random.
@@ -776,7 +571,6 @@ impl FamilyHooks for Hooks {
             m.can_pick_up_loot = true;
         }
         m.ext = super::Ext::Wildlife(Box::new(s));
-        use crate::mob::nav::{LookKind, MoveKind, NavKind};
         match m.kind {
             k if is_fish(k) => {
                 m.nav.kind = NavKind::Water { breaching: false };
@@ -796,6 +590,7 @@ impl FamilyHooks for Hooks {
             }
             Kind::Turtle => {
                 m.nav.kind = NavKind::Amphibious;
+                m.nav.variant = crate::mob::nav::NavVariant::Turtle;
                 m.move_ctl.kind = MoveKind::Custom;
             }
             Kind::Bee => {
@@ -834,7 +629,7 @@ impl FamilyHooks for Hooks {
         fish::finalize_spawn_own(m);
     }
 
-    fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+    fn finalize_spawn(data: Option<&GameData>, m: &mut MobData, ctx: &mut SpawnContext<'_>) {
         match m.kind {
             k if is_fish(k) => fish::finalize_spawn(m, ctx),
             Kind::Squid | Kind::GlowSquid => ageable_group_baby(m, ctx, 0.05),
@@ -846,7 +641,7 @@ impl FamilyHooks for Hooks {
                 st_mut(m).home_pos = ctx.pos;
                 ageable_group_baby(m, ctx, 0.05);
             }
-            Kind::Strider => strider::finalize_spawn(m, ctx),
+            Kind::Strider => strider::finalize_spawn(data, m, ctx),
             Kind::Bee | Kind::Mooshroom => ageable_group_baby(m, ctx, 0.05),
             _ => {}
         }
@@ -878,6 +673,10 @@ impl FamilyHooks for Hooks {
             let m = t.mob();
             m.air = m.air.max(pre);
         }
+    }
+
+    fn jump_in_liquid(t: &mut Tick<'_, '_>) -> bool {
+        t.mob_ref().kind == Kind::Bee && bee::jump_in_liquid(t)
     }
 
     fn ai_step_start(t: &mut Tick<'_, '_>) {
@@ -979,7 +778,7 @@ impl FamilyHooks for Hooks {
             Kind::IronGolem => Some(golem::iron_hurt_target(t, target)),
             Kind::Bee => Some(bee::sting(t, target)),
             Kind::Dolphin => {
-                let r = crate::mob::combat::base_mob_attack(t, target);
+                let r = crate::mob::combat::base_mob_attack(t.level.game_data(), t, target);
                 if r {
                     crate::mob::kinds::play_sound(t, "minecraft:entity.dolphin.attack", 1.0, 1.0);
                 }
@@ -1073,6 +872,7 @@ impl FamilyHooks for Hooks {
     }
 
     fn breed_offspring(
+        _data: Option<&GameData>,
         parent: &MobData,
         partner: &MobData,
         child: &mut MobData,
@@ -1084,7 +884,7 @@ impl FamilyHooks for Hooks {
     }
 
     fn encode_data(w: &mut DataWriter<'_>, m: &MobData) {
-        use crate::player::encode::serializer;
+        use crate::entity_data::serializer;
         let s = st(m);
         if Self::ageable(m.kind) {
             w.boolean(16, m.baby, false);
@@ -1127,7 +927,7 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn save(m: &MobData, out: &mut Compound) {
+    fn save(_data: Option<&GameData>, m: &MobData, out: &mut Compound) {
         if Self::ageable(m.kind) {
             save_ageable(m, out);
             if !matches!(m.kind, Kind::Squid | Kind::GlowSquid | Kind::Dolphin) {
@@ -1167,7 +967,7 @@ impl FamilyHooks for Hooks {
             Kind::GlowSquid => st_mut(m).dark_ticks = int(tag, "DarkTicksRemaining").unwrap_or(0),
             Kind::Dolphin => {
                 let s = st_mut(m);
-                s.got_fish = boolean(tag, "GotFish", false);
+                s.got_fish = tag.get_bool_or("GotFish", false);
                 s.moistness = int(tag, "Moistness").unwrap_or(2400);
             }
             Kind::Bee => bee::load(m, tag),
@@ -1177,12 +977,12 @@ impl FamilyHooks for Hooks {
                 if let Some(h) = home {
                     s.home_pos = h;
                 }
-                s.has_egg = boolean(tag, "has_egg", false);
+                s.has_egg = tag.get_bool_or("has_egg", false);
             }
             Kind::Mooshroom => mooshroom::load(m, tag),
-            Kind::SnowGolem => st_mut(m).pumpkin = boolean(tag, "Pumpkin", true),
+            Kind::SnowGolem => st_mut(m).pumpkin = tag.get_bool_or("Pumpkin", true),
             Kind::IronGolem => {
-                st_mut(m).player_created = boolean(tag, "PlayerCreated", false);
+                st_mut(m).player_created = tag.get_bool_or("PlayerCreated", false);
                 crate::mob::common::load_anger(m, tag, 0);
             }
             Kind::Bat => st_mut(m).resting = int(tag, "BatFlags").unwrap_or(0) & 1 != 0,
@@ -1204,24 +1004,24 @@ impl FamilyHooks for Hooks {
 
     fn missile_save(d: &MissileData, out: &mut Compound) {
         match d.kind {
-            MissileKind::FireworkRocket => crate::firework::save(d, out),
-            MissileKind::FishingBobber => crate::fishing::save(d, out),
+            MissileKind::FireworkRocket => Game::firework_save(d, out),
+            MissileKind::FishingBobber => Game::fishing_save(d, out),
             _ => {}
         }
     }
 
-    fn missile_load(d: &mut MissileData, tag: &Compound) {
+    fn missile_load(_seeds: &Seeds, _data: Option<&GameData>, d: &mut MissileData, tag: &Compound) {
         match d.kind {
-            MissileKind::FireworkRocket => crate::firework::load(d, tag),
-            MissileKind::FishingBobber => crate::fishing::load(d, tag),
+            MissileKind::FireworkRocket => Game::firework_load(d, tag),
+            MissileKind::FishingBobber => Game::fishing_load(d, tag),
             _ => {}
         }
     }
 
     fn missile_encode(w: &mut DataWriter<'_>, d: &MissileData) {
         match d.kind {
-            MissileKind::FireworkRocket => crate::firework::encode(w, d),
-            MissileKind::FishingBobber => crate::fishing::encode(w, d),
+            MissileKind::FireworkRocket => Game::firework_encode(w, d),
+            MissileKind::FishingBobber => Game::fishing_encode(w, d),
             // `ThrowableItemProjectile.DATA_ITEM_STACK`, `EyeOfEnder.DATA_ITEM_STACK`.
             _ => w.stack(8, &d.item),
         }
@@ -1381,7 +1181,7 @@ impl FamilyHooks for Hooks {
 
     fn goal_stop(t: &mut Tick<'_, '_>, g: &mut Goal) {
         match g {
-            Goal::FollowFlockLeader { .. } | Goal::Puff => fish::stop(t, g),
+            Goal::Swim { .. } | Goal::FollowFlockLeader { .. } | Goal::Puff => fish::stop(t, g),
             Goal::DolphinSwimToTreasure { .. }
             | Goal::DolphinSwimWithPlayer { .. }
             | Goal::DolphinJump { .. }
@@ -1392,9 +1192,10 @@ impl FamilyHooks for Hooks {
             Goal::GolemStroll { .. } | Goal::OfferFlower { .. } | Goal::DefendVillage { .. } => {
                 golem::stop(t, g);
             }
-            Goal::TurtleGoHome { .. } | Goal::TurtleTravel { .. } | Goal::TurtleBreed { .. } => {
-                turtle::stop(t, g);
-            }
+            Goal::TurtleGoHome { .. }
+            | Goal::TurtleTravel { .. }
+            | Goal::TurtleBreed { .. }
+            | Goal::TurtleStroll { .. } => turtle::stop(t, g),
             Goal::BeePollinate { .. }
             | Goal::BeeGoToKnownFlower { .. }
             | Goal::BeeGoToHive { .. } => bee::stop(t, g),
@@ -1437,7 +1238,7 @@ impl FamilyHooks for Hooks {
 /// may be babies.
 pub(crate) fn ageable_group_baby(m: &mut MobData, ctx: &SpawnContext<'_>, chance: f32) {
     if ctx.group_index > 0 && m.random.next_float() <= chance {
-        m.age = -24000;
+        m.age = crate::mob::age_lock::baby_start_age(m.kind);
         m.baby = true;
     }
 }

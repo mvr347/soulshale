@@ -1,10 +1,12 @@
-//! Applying finished jobs: loads, generation steps, cold packing and relights.
+//! Applying finished jobs and store results: the world's (saves, cold packing) here, the
+//! chunk system's through it.
 
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
 
 impl Chunks {
-    pub(super) fn drain_done(&mut self) -> bool {
+    /// Applies the finished jobs and store results that arrived, the system's through it.
+    pub(super) fn drain_done(&mut self, system: &mut system::ChunkSystem) -> bool {
         let mut any = false;
         while let Ok(done) = self
             .done_rx
@@ -13,19 +15,7 @@ impl Chunks {
             .try_recv()
         {
             any = true;
-            match done {
-                Done::Loaded(pos, Ok(Some(chunk)), entities)
-                    if self.between_ticks
-                        && chunk.status == ChunkStatus::Full
-                        && chunk.light_on =>
-                {
-                    // The job is done; the chunk stays busy until it goes live.
-                    self.in_flight -= 1;
-                    self.loaded_between_ticks.push((pos, chunk, entities));
-                    self.due_new.push(pos);
-                }
-                done => self.apply_done(done),
-            }
+            self.apply_done(done, system);
         }
         while let Ok(completion) = self
             .inbox
@@ -34,339 +24,47 @@ impl Chunks {
             .try_recv()
         {
             any = true;
-            self.apply_completion(completion);
+            self.apply_completion(completion, system);
         }
         any
     }
 
-    /// Installs a result of the store.
-    pub(super) fn apply_completion(&mut self, completion: Completion) {
+    /// Installs a result of the store: a load's goes to the system.
+    pub(super) fn apply_completion(
+        &mut self,
+        completion: Completion,
+        system: &mut system::ChunkSystem,
+    ) {
         match completion {
             Completion::Op {
                 token,
                 index,
                 result,
             } => {
-                let Some(load) = self.loads.get_mut(&token) else {
-                    // A save.
-                    if let StoreResult::Failed(e) = result {
-                        log::error!("Couldn't save a chunk in {}: {e}", self.info.dimension);
-                    }
-                    return;
-                };
-                match index {
-                    0 => load.chunk = Some(result),
-                    1 => load.entities = Some(result),
-                    _ => load.poi = Some(result),
-                }
-                if load.chunk.is_none() || load.entities.is_none() || load.poi.is_none() {
-                    return;
-                }
-                let Some(PendingLoad {
-                    pos,
-                    chunk: Some(chunk),
-                    entities: Some(entities),
-                    poi: Some(poi),
-                }) = self.loads.remove(&token)
-                else {
-                    return;
-                };
-                if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
-                    holder.loading = None;
-                }
-                if matches!(chunk, StoreResult::Cancelled)
-                    || matches!(entities, StoreResult::Cancelled)
-                    || matches!(poi, StoreResult::Cancelled)
-                {
-                    self.in_flight -= 1;
-                    if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
-                        holder.busy = false;
-                    }
-                    self.wake(pos);
-                    return;
-                }
-                let needs_decode = matches!(chunk, StoreResult::Record(..))
-                    || matches!(entities, StoreResult::Record(..))
-                    || matches!(poi, StoreResult::Record(..));
-                if !needs_decode {
-                    let chunk = load_result(chunk).map(|_| None);
-                    let entities = load_result(entities).map(|_| None);
-                    let poi = load_result(poi).map(|_| None);
-                    self.apply_done(Done::Loaded(pos, chunk, (entities, poi)));
-                    return;
-                }
-                let codec = Arc::clone(&self.slots.codec);
-                let tx = self.done_tx.clone();
-                let priority = self.holders.get(&pos).map_or(
-                    job_priority(MAX_LEVEL + NOT_URGENT, MAX_LEVEL, 0),
-                    |h| {
-                        let reach = ChunkStatus::Empty.reach();
-                        job_priority(urgency(h.level, reach, h.urgent), h.level, h.rank)
-                    },
-                );
-                self.slots.executor.spawn(
-                    priority,
-                    Box::new(move || {
-                        let chunk = load_result(chunk).and_then(|record| {
-                            guard::decode(pos, || {
-                                record
-                                    .map(|(meta, bytes)| {
-                                        codec.decode(pos, &meta, &bytes).map(Box::new)
-                                    })
-                                    .transpose()
-                            })
-                        });
-                        let entities = load_result(entities).and_then(|record| {
-                            guard::decode(pos, || {
-                                record
-                                    .map(|(meta, bytes)| codec.decode_entities(pos, &meta, &bytes))
-                                    .transpose()
-                            })
-                        });
-                        let poi = load_result(poi).and_then(|record| {
-                            guard::decode(pos, || {
-                                Ok(record
-                                    .map(|(meta, bytes)| codec.decode_poi(pos, &meta, &bytes))
-                                    .transpose()?
-                                    .flatten())
-                            })
-                        });
-                        tx.send(Done::Loaded(pos, chunk, (entities, poi)));
-                    }),
-                );
-            }
-            Completion::Commit { round, result } => {
-                self.committing = false;
-                if let Err(e) = result {
-                    log::error!(
-                        "Couldn't commit saved chunks of {}: {e}",
-                        self.info.dimension
-                    );
-                }
-                let mut index = 0;
-                while index < self.commit_waiters.len() {
-                    if self.commit_waiters[index].0 <= round {
-                        let (_, then) = self.commit_waiters.swap_remove(index);
-                        then();
-                    } else {
-                        index += 1;
-                    }
+                if system.owns(token) {
+                    system.apply_load_result(token, index, result, self);
+                } else if let StoreResult::Failed(e) = result {
+                    // A save: the store keeps the record and retries it; the storage
+                    // health logs the failure once for all of them.
+                    log::debug!("Couldn't save a chunk in {}: {e}", self.info.dimension);
                 }
             }
+            Completion::Commit { round, result } => self.save.committed(round, result),
         }
     }
 
-    /// A finished load: the chunk (or a new one) goes into its holder with its stored entities.
-    pub(super) fn apply_loaded(
-        &mut self,
-        pos: ChunkPos,
-        result: io::Result<Option<Box<ProtoChunk>>>,
-        (entities, poi): LoadedRecords,
-    ) {
-        let mut chunk = match result {
-            Ok(Some(chunk)) => *chunk,
-            Ok(None) => self.slots.generator.new_chunk(pos),
-            Err(e) => {
-                log::error!(
-                    "Couldn't load chunk {}, {} in {}: {e}; generating it again",
-                    pos.x,
-                    pos.z,
-                    self.info.dimension
-                );
-                self.slots.generator.new_chunk(pos)
-            }
-        };
-        let entities_stored = match entities {
-            Ok(Some(entities)) => {
-                chunk.entities = entities;
-                true
-            }
-            Ok(None) => false,
-            Err(e) => {
-                log::error!(
-                    "Couldn't load the entities of chunk {}, {} in {}: {e}",
-                    pos.x,
-                    pos.z,
-                    self.info.dimension
-                );
-                false
-            }
-        };
-        match poi {
-            Ok(poi) => chunk.poi = poi,
-            Err(e) => log::error!(
-                "Couldn't load the POI of chunk {}, {} in {}: {e}",
-                pos.x,
-                pos.z,
-                self.info.dimension
-            ),
-        }
-        let mut dirty = chunk.status == ChunkStatus::Empty;
-        // Stored light that is not trusted is computed again (Vanilla: `isLightOn`): the
-        // chunk runs the light steps again, the holder keeps its stored status.
-        let mut relit_from = None;
-        if chunk.status > ChunkStatus::Features && !chunk.light_on {
-            relit_from = Some(chunk.status);
-            chunk.status = ChunkStatus::Features;
-            dirty = true;
-        }
-        let lit = chunk.status >= ChunkStatus::InitializeLight;
-        if lit && self.info.has_sky_light {
-            chunk.chunk.light_mut().reset_sky_sources();
-        }
-        if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
-            holder.chunk = Slot::Live(Arc::new(chunk));
-            holder.sync_full();
-            holder.busy = false;
-            holder.entities_stored = entities_stored;
-            holder.relit_from = relit_from;
-            if dirty {
-                holder.touch(pos, &mut self.changed);
-            }
-            if lit {
-                self.restore_kept_light(pos);
-            }
-            self.promote(pos);
-            self.wake(pos);
-        }
-    }
-
-    pub(super) fn apply_done(&mut self, done: Done) {
+    /// Applies a finished job: the system's through it.
+    pub(super) fn apply_done(&mut self, done: Done, system: &mut system::ChunkSystem) {
         match done {
-            Done::Loaded(pos, result, entities) => {
-                self.in_flight -= 1;
-                self.apply_loaded(pos, result, entities);
-            }
-            Done::Stepped {
-                status,
-                targets,
-                written,
-                relight,
-                patches,
-            } => {
-                self.in_flight -= 1;
-                self.patch_finished(patches);
-                for mut target in targets {
-                    target.status = status;
-                    let pos = target.pos;
-                    self.put_back(pos, Arc::new(target));
-                    if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
-                        holder.busy = false;
-                        holder.unneeded = None;
-                    }
-                    self.wake(pos);
-                }
-                for mut chunk in written {
-                    let pos = chunk.pos;
-                    if chunk.status >= ChunkStatus::InitializeLight {
-                        self.keep_light(&mut chunk);
-                    }
-                    self.put_back(pos, chunk);
-                    if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
-                        holder.busy = false;
-                    }
-                    self.wake(pos);
-                }
-                for (pos, blocks) in relight {
-                    self.relight.entry(pos).or_default().extend(blocks);
-                }
-            }
-            Done::Lit {
-                targets,
-                neighbours,
-            } => {
-                self.in_flight -= 1;
-                for target in &targets {
-                    let pos = target.pos;
-                    if let Some(holder) = self.holders.map_mut().get_mut(&pos)
-                        && let Some(current) = holder.chunk.as_mut()
-                    {
-                        let current = Arc::make_mut(current);
-                        let light = current.chunk.light_mut();
-                        light.merge_max(target.chunk.light());
-                        // The layers below and above the world the chunk keeps no light in,
-                        // which the step found from the whole area around it, go.
-                        let lit = target.chunk.light();
-                        let top = lit.block().len() - 1;
-                        for index in [0, top] {
-                            if lit.block()[index] == LightNibbles::Absent {
-                                light.block_mut()[index] = LightNibbles::Absent;
-                            }
-                        }
-                        if lit.sky().first() == Some(&LightNibbles::Absent) {
-                            light.sky_mut()[0] = LightNibbles::Absent;
-                        }
-                        current.chunk.adopt_packed_blocks(&target.chunk);
-                        current.light_on = true;
-                        current.status = ChunkStatus::Light;
-                        holder.sync_full();
-                        holder.busy = false;
-                        holder.touch(pos, &mut self.changed);
-                    }
-                    self.wake(pos);
-                }
-                for neighbour in &neighbours {
-                    self.merge_light(neighbour);
-                }
-                self.dead.other.push(Box::new(targets));
-                for neighbour in neighbours {
-                    self.dead.chunk(neighbour);
-                }
-            }
-            Done::Skipped { target, written } => {
-                self.in_flight -= 1;
-                for pos in std::iter::once(target).chain(written) {
-                    if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
-                        holder.busy = false;
-                        if pos == target {
-                            holder.unneeded = None;
-                        }
-                    }
-                    self.wake(pos);
-                }
-            }
-            Done::Relit {
-                changes,
-                read,
-                light,
-            } => {
-                self.relighting.clear();
-                self.apply_relit(changes, read, light);
-                self.start_relights();
-            }
+            Done::System(done) => system.apply_done(done, self),
             Done::Encoded {
                 round,
                 chunks,
                 errors,
                 failed,
             } => {
-                self.encode_jobs -= 1;
-                self.round_jobs -= usize::from(round);
-                self.uncommitted = true;
-                for (pos, e) in errors {
-                    log::error!(
-                        "Couldn't save chunk {}, {} in {}, it is kept in memory and saved again later: {e}",
-                        pos.x,
-                        pos.z,
-                        self.info.dimension
-                    );
-                }
-                for Snapshot { chunk, .. } in chunks {
-                    if !round {
-                        self.unloaded_encoding_bytes = self
-                            .unloaded_encoding_bytes
-                            .saturating_sub(chunk.chunk.heap_bytes());
-                    }
-                    if self
-                        .encoding
-                        .get(&chunk.pos)
-                        .is_some_and(|(encoding, _)| Arc::ptr_eq(encoding, &chunk))
-                    {
-                        self.encoding.remove(&chunk.pos);
-                    }
-                    self.dead.chunk(chunk);
-                }
-                self.keep_failed(failed);
+                self.save.encoded(round, chunks, errors, &mut self.dead);
+                self.keep_failed(failed, system);
             }
             Done::Packed { chunk, packing } => self.apply_packed(chunk, packing),
         }
@@ -375,12 +73,17 @@ impl Chunks {
     // --- Cold chunks (#298) --------------------------------------------------------------
 
     /// Whether a chunk is cold: full and accessible, but neither its holder nor its simulation
-    /// level lets it tick (the border rings, everything outside the simulation distance).
+    /// level lets it tick (the border rings, everything outside the simulation distance). In
+    /// the circle shape ([`PlayerArea::Circle`]) also a full chunk that is no longer
+    /// accessible but stays loaded (the lit ring around the view, and the chunks the
+    /// generation of a chunk nearby keeps): where a moving circle meets the chunks entering
+    /// it, the chunks leaving it stay that way until those are generated.
     pub(super) fn is_cold(&self, pos: ChunkPos, holder: &Holder) -> bool {
-        holder.is_full()
-            && holder.level <= FULL_LEVEL
-            && (holder.level > BLOCK_TICKING_LEVEL
-                || self.simulation.level(pos) > BLOCK_TICKING_LEVEL)
+        if holder.level > FULL_LEVEL {
+            return holder.level <= MAX_LEVEL
+                && matches!(self.settings.player_area, PlayerArea::Circle { .. });
+        }
+        holder.level > BLOCK_TICKING_LEVEL || self.simulation.level(pos) > BLOCK_TICKING_LEVEL
     }
 
     /// The chunks whose simulation level stopped letting them tick since the last tick.
@@ -447,7 +150,7 @@ impl Chunks {
             let Some(chunk) = holder.chunk.live().filter(|_| !holder.chunk.is_cold()) else {
                 continue;
             };
-            if holder.busy || Arc::strong_count(chunk) > 1 {
+            if Arc::strong_count(chunk) > 1 {
                 // A job or a save holds it: try again in a second.
                 self.cold_queue.push_back((self.tick + 20, pos));
                 continue;
@@ -473,7 +176,7 @@ impl Chunks {
         let Some(holder) = self.holders.get(&pos) else {
             return;
         };
-        let cold = self.is_cold(pos, holder) && !holder.busy;
+        let cold = self.is_cold(pos, holder);
         let log = self.thaw_log.clone();
         let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
             return;
@@ -486,131 +189,6 @@ impl Chunks {
             // Changed or shared meanwhile: it is packed again later.
             self.cold_queue
                 .push_back((self.tick + self.settings.cold_after, pos));
-        }
-    }
-
-    /// Puts a chunk a job wrote back into its holder.
-    pub(super) fn put_back(&mut self, pos: ChunkPos, chunk: Arc<ProtoChunk>) {
-        if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
-            if let Slot::Live(old) = std::mem::replace(&mut holder.chunk, Slot::Live(chunk)) {
-                self.dead.chunk(old);
-            }
-            holder.sync_full();
-            holder.touch(pos, &mut self.changed);
-        }
-    }
-
-    /// Applies a light update, unless the light of a chunk it writes changed since the update
-    /// read it (initial light of a neighbour arrived): then its changes are queued again.
-    /// `read` is sorted by position (the job's [`Neighbours`]).
-    pub(super) fn apply_relit(
-        &mut self,
-        changes: Vec<(ChunkPos, Vec<BlockPos>)>,
-        read: Vec<Arc<ProtoChunk>>,
-        light: Vec<(ChunkPos, ChunkLight)>,
-    ) {
-        let unchanged = light.iter().all(|(pos, _)| {
-            let before = read
-                .binary_search_by_key(pos, |chunk| chunk.pos)
-                .ok()
-                .map(|index| &read[index]);
-            let now = self
-                .holders
-                .get(pos)
-                .filter(|holder| !holder.busy)
-                .and_then(|holder| holder.chunk.as_ref());
-            match (now, before) {
-                (Some(now), Some(before)) => {
-                    Arc::ptr_eq(now, before) || now.chunk.light() == before.chunk.light()
-                }
-                // Unloaded meanwhile: nothing to write.
-                (None, _) => !self.holders.contains_key(pos),
-                (Some(_), None) => false,
-            }
-        });
-        // The snapshots share the chunks with the holders: gone before the light is written,
-        // `Arc::make_mut` below copies no chunk that only the holder holds.
-        drop(read);
-        if !unchanged {
-            for (pos, blocks) in changes {
-                self.relight.entry(pos).or_default().extend(blocks);
-            }
-            return;
-        }
-        for (pos, light) in light {
-            let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
-                continue;
-            };
-            let Some(current) = holder.chunk.as_mut() else {
-                continue;
-            };
-            let change = LightChange::between(current.chunk.light(), &light);
-            if change.is_empty() {
-                // Only the sky light sources' state changed: nothing to save or send.
-                if *current.chunk.light() != light {
-                    *Arc::make_mut(current).chunk.light_mut() = light;
-                }
-                continue;
-            }
-            let current = Arc::make_mut(current);
-            *current.chunk.light_mut() = light;
-            let full = current.status == ChunkStatus::Full;
-            holder.touch(pos, &mut self.changed);
-            if full {
-                note_light(&mut self.light_changes, &mut self.light_stamp, pos, &change);
-            }
-        }
-    }
-
-    pub(super) fn merge_light(&mut self, from: &ProtoChunk) {
-        let pos = from.pos;
-        let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
-            return;
-        };
-        let Some(current) = holder.chunk.as_mut() else {
-            return;
-        };
-        Arc::make_mut(current)
-            .chunk
-            .light_mut()
-            .merge_max(from.chunk.light());
-        let full = current.status == ChunkStatus::Full;
-        holder.touch(pos, &mut self.changed);
-        if full {
-            note_light(
-                &mut self.light_changes,
-                &mut self.light_stamp,
-                pos,
-                &LightChange::ALL,
-            );
-        }
-    }
-
-    /// A chunk at `InitializeLight` or later that a neighbour's features wrote blocks into
-    /// keeps the light merged into it meanwhile; the blocks whose change can change light
-    /// (found by the job, [`light_changes`]) get their light updated like any block change.
-    pub(super) fn keep_light(&self, chunk: &mut Arc<ProtoChunk>) {
-        if let Some(old) = self
-            .holders
-            .get(&chunk.pos)
-            .and_then(|holder| holder.chunk.as_ref())
-        {
-            Arc::make_mut(chunk)
-                .chunk
-                .light_mut()
-                .clone_from(old.chunk.light());
-        }
-    }
-}
-
-/// A store result of a load: the record, `None` if it is missing.
-fn load_result(result: StoreResult) -> io::Result<Option<(RecordMeta, Arc<[u8]>)>> {
-    match result {
-        StoreResult::Record(meta, bytes) => Ok(Some((meta, bytes))),
-        StoreResult::Missing => Ok(None),
-        StoreResult::Failed(e) => Err(e),
-        StoreResult::Meta(_) | StoreResult::Done | StoreResult::Cancelled => {
-            Err(io::Error::other("unexpected store result for a load"))
         }
     }
 }

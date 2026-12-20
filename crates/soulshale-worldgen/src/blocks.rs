@@ -2,7 +2,10 @@
 
 use serde_json::Value;
 use soulshale_data::block::{BlockId, BlockState};
+use soulshale_data::registry::{HolderSetRef, qualify};
 use soulshale_datapack::LoadedPacks;
+
+pub use soulshale_block::BlockSet;
 
 use crate::Error;
 
@@ -37,7 +40,7 @@ pub fn parse_block_state(json: &Value) -> Result<BlockState, Error> {
                 .as_str()
                 .ok_or_else(|| Error::new(format!("{name}: property {key} is not a string")))?;
             state = state
-                .with(key, value)
+                .with_by_name(key, value)
                 .ok_or_else(|| Error::new(format!("{name}: invalid property {key}={value}")))?;
         }
     }
@@ -55,68 +58,12 @@ pub fn default_state(name: &str) -> BlockState {
         .default_state()
 }
 
-/// `minecraft:` prefix for unqualified ids.
-pub fn qualify(id: &str) -> String {
-    if id.contains(':') {
-        id.to_owned()
-    } else {
-        format!("minecraft:{id}")
-    }
-}
-
-/// A set of blocks (a resolved block tag), one bit per block id.
-#[derive(Clone, Debug, Default)]
-pub struct BlockSet {
-    bits: Vec<u64>,
-}
-
-impl BlockSet {
-    /// The blocks of tag `tag` (with or without `#`, e.g. `minecraft:uncarvable`); an unknown tag
-    /// is an empty set, as Vanilla treats it.
-    pub fn from_tag(packs: &LoadedPacks, tag: &str) -> Self {
-        let tag = qualify(tag.trim_start_matches('#'));
-        let mut set = Self::default();
-        if let Some(entries) = packs.tags("minecraft:block").and_then(|t| t.get(&tag)) {
-            for entry in entries {
-                if let Some(block) = BlockId::by_name(entry) {
-                    set.insert(block);
-                }
-            }
-        }
-        set
-    }
-
-    /// Adds a block.
-    pub fn insert(&mut self, block: BlockId) {
-        let index = usize::from(block.0);
-        if self.bits.len() <= index / 64 {
-            self.bits.resize(index / 64 + 1, 0);
-        }
-        self.bits[index / 64] |= 1 << (index % 64);
-    }
-
-    /// `state.is(tag)`.
-    #[inline]
-    pub fn contains(&self, state: BlockState) -> bool {
-        let index = usize::from(state.block().0);
-        self.bits
-            .get(index / 64)
-            .is_some_and(|word| word & (1 << (index % 64)) != 0)
-    }
-}
-
 /// Parses a `HolderSet<Block>`: `"minecraft:stone"`, `["minecraft:stone", ...]` or `"#tag"`.
 pub fn parse_block_set(packs: &LoadedPacks, json: &Value) -> Result<BlockSet, Error> {
     let mut set = BlockSet::default();
     let mut add = |name: &str| -> Result<(), Error> {
-        if let Some(tag) = name.strip_prefix('#') {
-            let tagged = BlockSet::from_tag(packs, &qualify(tag));
-            for (i, word) in tagged.bits.iter().enumerate() {
-                if set.bits.len() <= i {
-                    set.bits.resize(i + 1, 0);
-                }
-                set.bits[i] |= word;
-            }
+        if let HolderSetRef::Tag(tag) = HolderSetRef::parse(name) {
+            set.extend(&BlockSet::from_tag(packs, &tag));
             return Ok(());
         }
         let name = qualify(name);

@@ -2,36 +2,24 @@
 //! right side. Living entities within 32 blocks hear the ring (`HEARD_BELL_TIME`); raiders near
 //! a ringing bell make it resonate and then glow.
 
+use crate::actions::{EffectActions, Game};
+
 use soulshale_base::{BlockPos, Direction};
+use soulshale_data::block::property::{ATTACHMENT, FACING, POWERED};
+use soulshale_data::block::values::BellAttachType;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{BlockBehaviour, Interaction, UseContext, sound_id};
-use crate::level::game_event::events;
-use crate::level::{BlockEntity, Level, SOUND_BLOCKS};
+use crate::game_events::events;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
 /// `BellBlock.EVENT_BELL_RING`.
 const EVENT_BELL_RING: i32 = 1;
 
-/// The data of a `BellBlockEntity`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Bell {
-    /// `lastRingTimestamp`.
-    pub last_ring: i64,
-    /// `nearbyEntities`: the living entities within 48 blocks at the last search.
-    pub nearby: Option<Vec<EntityId>>,
-    /// `resonating`.
-    pub resonating: bool,
-    /// `ticks`: ticks since the last ring while shaking.
-    pub ticks: i32,
-    /// `shaking`.
-    pub shaking: bool,
-    /// `clickDirection`.
-    pub click_direction: Option<Direction>,
-    /// `resonationTicks`.
-    pub resonation_ticks: i32,
-}
+pub use crate::state::block::bell::Bell;
 
 /// Fills the bell behaviours.
 pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
@@ -58,11 +46,11 @@ fn from_3d(value: i32) -> Direction {
 /// `BellBlock.neighborChanged`: a rising signal rings the bell.
 fn neighbor_changed(level: &mut Level, state: BlockState, pos: BlockPos, _: BlockId, _: bool) {
     let signal = level.has_neighbor_signal(pos);
-    if signal != state.flag("powered") {
+    if signal != state.flag(POWERED) {
         if signal {
             attempt_to_ring(level, None, pos, None);
         }
-        level.set_block_and_update(pos, state.set_flag("powered", signal));
+        level.set_block_and_update(pos, state.set(POWERED, signal));
     }
 }
 
@@ -123,12 +111,12 @@ fn is_proper_hit(state: BlockState, face: Direction, click_y: f64) -> bool {
     if vertical(face) || click_y > f64::from(0.8124f32) {
         return false;
     }
-    let facing = state.direction("facing").unwrap_or(Direction::North);
+    let facing = state.get(FACING).unwrap_or(Direction::North);
     let same_axis = x_axis(facing) == x_axis(face);
-    match state.value("attachment") {
-        Some("floor") => same_axis,
-        Some("single_wall" | "double_wall") => !same_axis,
-        Some("ceiling") => true,
+    match state.get(ATTACHMENT) {
+        Some(BellAttachType::Floor) => same_axis,
+        Some(BellAttachType::SingleWall | BellAttachType::DoubleWall) => !same_axis,
+        Some(BellAttachType::Ceiling) => true,
         _ => false,
     }
 }
@@ -146,16 +134,16 @@ pub fn attempt_to_ring(
         return false;
     }
     let direction = direction
-        .or_else(|| state.direction("facing"))
+        .or_else(|| state.get(FACING))
         .unwrap_or(Direction::North);
     // `BELL_RING` (Bukkit's `BellRingEvent`).
     let he = crate::block::hook_events::uuid(level, entity);
-    if !crate::block::hook_events::passes(level, soulshale_abi::events::event::BELL_RING, || {
+    if !crate::block::hook_events::passes(level, crate::hooks::EventKind::BellRing, |base| {
         crate::hooks::Event {
             pos,
             cause: direction as u32,
             entity: he,
-            ..crate::hooks::Event::default()
+            ..base
         }
     }) {
         return false;
@@ -260,8 +248,12 @@ fn is_raider_near(level: &Level, pos: BlockPos, id: EntityId, dist: f64) -> bool
     level.entities.mob(id).is_some_and(|m| {
         m.is_alive()
             && !m.removed
-            && crate::entity_tags::has(m.kind.type_id(), crate::entity_tags::bit::RAIDERS)
-                .unwrap_or_else(|| m.kind.is_raider())
+            && crate::tags::entity_known(
+                level.game_data(),
+                m.kind.type_id(),
+                soulshale_data::tags::entity_type::RAIDERS,
+            )
+            .unwrap_or_else(|| m.kind.is_raider())
     }) && closer_to_center(level, pos, id, dist)
 }
 
@@ -274,10 +266,11 @@ fn raiders_near(level: &Level, pos: BlockPos, nearby: &[EntityId], dist: f64) ->
 
 /// `makeRaidersGlow`: Glowing for 3 seconds on the raiders within 48 blocks.
 fn make_raiders_glow(level: &mut Level, pos: BlockPos, nearby: &[EntityId]) {
+    let level_data = level.game_data_arc().cloned();
     // `BELL_RESONATE` (Bukkit's `BellResonateEvent`, Paper's `BellRevealRaiderEvent`).
     let mut revealed: Option<Vec<u128>> = None;
     if level
-        .hooks_for(soulshale_abi::events::event::BELL_RESONATE)
+        .hooks_for(crate::hooks::EventKind::BellResonate)
         .is_some()
     {
         let raiders: Vec<u128> = nearby
@@ -285,15 +278,14 @@ fn make_raiders_glow(level: &mut Level, pos: BlockPos, nearby: &[EntityId]) {
             .filter(|&&id| is_raider_near(level, pos, id, 48.0))
             .map(|&id| crate::block::hook_events::uuid(level, Some(id)))
             .collect();
-        let ev = crate::block::hook_events::fire(
-            level,
-            soulshale_abi::events::event::BELL_RESONATE,
-            || crate::hooks::Event {
-                pos,
-                text: crate::hooks::ids_text(raiders.iter().copied()),
-                ..crate::hooks::Event::default()
-            },
-        );
+        let ev =
+            crate::block::hook_events::fire(level, crate::hooks::EventKind::BellResonate, |base| {
+                crate::hooks::Event {
+                    pos,
+                    text: crate::hooks::ids_text(raiders.iter().copied()),
+                    ..base
+                }
+            });
         if let Some(ev) = ev {
             if ev.cancelled {
                 return;
@@ -308,10 +300,15 @@ fn make_raiders_glow(level: &mut Level, pos: BlockPos, nearby: &[EntityId]) {
             .as_ref()
             .is_none_or(|r| r.contains(&crate::block::hook_events::uuid(level, Some(id))));
         if allowed && is_raider_near(level, pos, id, 48.0) {
-            crate::effect::living::add_detached(
+            Game::add_detached(
+                level_data.as_deref(),
                 &mut level.entities,
                 id,
-                crate::effect::EffectInstance::new(crate::effect::MobEffect::GLOWING, 60, 0),
+                soulshale_item::effect::EffectInstance::new(
+                    soulshale_item::effect::MobEffect::GLOWING,
+                    60,
+                    0,
+                ),
             );
         }
     }
@@ -357,11 +354,11 @@ fn update_entities(level: &mut Level, pos: BlockPos) {
             && m.is_alive()
             && !m.removed
             && let Some(brain) = m.brain.as_deref_mut()
-            && brain.is_registered(crate::mob::brain::MemoryType::HeardBellTime)
+            && brain.is_registered(crate::state::mob::brain::memory::MemoryType::HeardBellTime)
         {
             brain.set(
-                crate::mob::brain::MemoryType::HeardBellTime,
-                crate::mob::brain::MemValue::Long(now),
+                crate::state::mob::brain::memory::MemoryType::HeardBellTime,
+                crate::state::mob::brain::memory::MemValue::Long(now),
             );
         }
     }

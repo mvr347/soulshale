@@ -1,8 +1,8 @@
-//! Chunk sections: 16³ block states, 4³ biomes and a summary.
+//! Chunk sections: 16³ block states, 16³ biomes and a summary.
 //!
 //! Vanilla: `net.minecraft.world.level.chunk.LevelChunkSection`.
 
-use crate::container::{Biomes, BlockStates, ContainerData, PalettedContainer};
+use crate::container::{BlockBiomes, BlockStates, ContainerData, PalettedContainer};
 use crate::facts::{self, BiomeId, BlockStateId};
 use crate::wire::{self, DecodeError};
 
@@ -77,7 +77,7 @@ impl SectionSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
     blocks: PalettedContainer<BlockStates>,
-    biomes: PalettedContainer<Biomes>,
+    biomes: PalettedContainer<BlockBiomes>,
     summary: SectionSummary,
 }
 
@@ -86,7 +86,7 @@ impl Section {
     /// the summary not counted again.
     pub(crate) fn from_trusted(
         blocks: PalettedContainer<BlockStates>,
-        biomes: PalettedContainer<Biomes>,
+        biomes: PalettedContainer<BlockBiomes>,
         summary: SectionSummary,
     ) -> Self {
         Self {
@@ -113,7 +113,7 @@ impl Section {
         bits: u8,
         palette: &[u16],
         data: &[crate::bits::Word],
-        biomes: PalettedContainer<Biomes>,
+        biomes: PalettedContainer<BlockBiomes>,
     ) -> Result<Self, DecodeError> {
         let mut counts = [0u32; 256];
         let blocks = PalettedContainer::from_parts_counted(bits, palette, data, &mut counts)?;
@@ -126,7 +126,10 @@ impl Section {
             ContainerData::Indirect { palette, .. } => {
                 for (&state, &count) in palette.iter().zip(&counts) {
                     if count > 0 {
-                        section.summary.add(facts::block_flags(state), count as u16);
+                        section.summary.add(
+                            facts::block_flags(state),
+                            u16::try_from(count).unwrap_or(u16::MAX),
+                        );
                     }
                 }
             }
@@ -135,10 +138,41 @@ impl Section {
         Ok(section)
     }
 
+    /// A section of block states stored column by column (`column(c)`: the 16 states of column
+    /// `x + z * 16` bottom up, [`PalettedContainer::from_columns_counted`]) and `biomes`; the
+    /// summary is counted while the palette is built.
+    #[inline]
+    pub fn from_columns<'a>(
+        column: impl Fn(usize) -> &'a [BlockStateId; 16],
+        biomes: PalettedContainer<BlockBiomes>,
+    ) -> Self {
+        let mut counts = [0u32; 256];
+        let blocks = PalettedContainer::from_columns_counted(column, &mut counts);
+        let mut section = Self {
+            blocks,
+            biomes,
+            summary: SectionSummary::default(),
+        };
+        match section.blocks.data() {
+            ContainerData::Indirect { palette, .. } => {
+                for (&state, &count) in palette.iter().zip(&counts) {
+                    if count > 0 {
+                        section.summary.add(
+                            facts::block_flags(state),
+                            u16::try_from(count).unwrap_or(u16::MAX),
+                        );
+                    }
+                }
+            }
+            _ => section.recalculate_summary(),
+        }
+        section
+    }
+
     /// A section from containers; the summary is computed.
     pub fn from_containers(
         blocks: PalettedContainer<BlockStates>,
-        biomes: PalettedContainer<Biomes>,
+        biomes: PalettedContainer<BlockBiomes>,
     ) -> Self {
         let mut section = Self {
             blocks,
@@ -155,15 +189,15 @@ impl Section {
         &self.blocks
     }
 
-    /// Biomes.
+    /// Biomes, one per block (Vanilla 26.4 `LevelChunkSection.biomes`).
     #[inline]
-    pub fn biomes(&self) -> &PalettedContainer<Biomes> {
+    pub fn biomes(&self) -> &PalettedContainer<BlockBiomes> {
         &self.biomes
     }
 
     /// Biomes, mutable (biomes do not affect the summary).
     #[inline]
-    pub fn biomes_mut(&mut self) -> &mut PalettedContainer<Biomes> {
+    pub fn biomes_mut(&mut self) -> &mut PalettedContainer<BlockBiomes> {
         &mut self.biomes
     }
 
@@ -205,7 +239,7 @@ impl Section {
         self.recalculate_summary();
     }
 
-    /// Biome at quart coordinates (0..4).
+    /// Biome at local block coordinates (0..16).
     #[inline]
     pub fn biome(&self, x: u32, y: u32, z: u32) -> BiomeId {
         self.biomes.get_at(x, y, z)
@@ -215,7 +249,10 @@ impl Section {
     pub fn recalculate_summary(&mut self) {
         let mut summary = SectionSummary::default();
         self.blocks.for_each_count(|state, count| {
-            summary.add(facts::block_flags(state), count as u16);
+            summary.add(
+                facts::block_flags(state),
+                u16::try_from(count).unwrap_or(u16::MAX),
+            );
         });
         self.summary = summary;
     }

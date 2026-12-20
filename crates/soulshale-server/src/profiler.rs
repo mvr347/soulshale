@@ -8,20 +8,25 @@
 //! the server takes the worlds' profiles between their ticks; a profile writes a text report
 //! under the server folder and sends a summary, a lag measurement keeps its ranked
 //! [`lag::LagReport`] for the pages of `/soulshale lag`.
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "statistics, timings and test data: counts and durations stay far below 2^52 and the target ranges"
+)]
 
 pub(crate) mod lag;
 
+use soulshale_platform::time::{Duration, Instant};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use soulshale_base::ChunkPos;
 use soulshale_base::hash::FxHashMap;
 use soulshale_data::entity::EntityTypeId;
-use soulshale_game::level::timings::{BlockCost, BlockTimings};
-use soulshale_game::mob::spawn::Category;
+use soulshale_game::level::{BlockCost, BlockTimings};
+use soulshale_game::mob::Category;
 use soulshale_plugin_host::PluginTime;
+use soulshale_world::chunks::{ChunkWaste, Relights};
 
 use crate::commands::CommandSource;
 
@@ -30,7 +35,7 @@ use crate::commands::CommandSource;
 pub(crate) enum Phase {
     /// The players' packets.
     NetworkIn,
-    /// Plugin tasks and movement events (also the Paper/Spigot layer).
+    /// Plugin tasks and movement events (also the Open Bukkit Layer).
     Plugins,
     /// Player moves, actions, respawns and travel.
     Players,
@@ -64,11 +69,14 @@ pub(crate) enum Phase {
     NetworkOut,
     /// Autosave rounds.
     Saving,
+    /// Not part of a tick: the chunk system's work between ticks (finished generation, light
+    /// and load jobs applied, next steps started, chunks a player waits for sent at once).
+    ChunksBetweenTicks,
 }
 
 impl Phase {
     /// Every phase.
-    pub(crate) const ALL: [Phase; 18] = [
+    pub(crate) const ALL: [Phase; 19] = [
         Phase::NetworkIn,
         Phase::Plugins,
         Phase::Players,
@@ -87,6 +95,7 @@ impl Phase {
         Phase::PlayerTicks,
         Phase::NetworkOut,
         Phase::Saving,
+        Phase::ChunksBetweenTicks,
     ];
 
     fn index(self) -> usize {
@@ -114,6 +123,7 @@ impl Phase {
             Phase::PlayerTicks => "player ticks",
             Phase::NetworkOut => "network out (flush)",
             Phase::Saving => "saving",
+            Phase::ChunksBetweenTicks => "chunk system between ticks (not in tick time)",
         }
     }
 }
@@ -128,14 +138,14 @@ pub(crate) struct EntityProfile {
 impl EntityProfile {
     /// The next entity's tick starts; the one before ends.
     pub(crate) fn next(&mut self, kind: EntityTypeId, chunk: ChunkPos) {
-        let now = Instant::now();
+        let now = soulshale_platform::time::now();
         self.close(now);
         self.current = Some((kind, chunk, now));
     }
 
     /// The last entity's tick ended.
     pub(crate) fn finish(&mut self) {
-        self.close(Instant::now());
+        self.close(soulshale_platform::time::now());
     }
 
     fn close(&mut self, now: Instant) {
@@ -158,33 +168,48 @@ pub(crate) struct WorldProfile {
     pub(crate) sync_loads_at_start: (u64, Duration),
     /// Synchronous chunk loads during the profile.
     pub(crate) sync_loads: (u64, Duration),
+    /// Light updates after block changes when the profile started.
+    pub(crate) relights_at_start: Relights,
+    /// Light updates after block changes during the profile.
+    pub(crate) relights: Relights,
     pub(crate) entities: EntityProfile,
     /// Block entities, scheduled ticks and block events.
     pub(crate) blocks: BlockTimings,
+    /// Chunk work done for nothing when the profile started, and during it.
+    pub(crate) waste_at_start: ChunkWaste,
+    pub(crate) waste: ChunkWaste,
 }
 
 impl WorldProfile {
-    pub(crate) fn new(sync_loads: (u64, Duration)) -> Self {
+    pub(crate) fn new(sync_loads: (u64, Duration), relights: Relights) -> Self {
         WorldProfile {
             phases: [Duration::ZERO; Phase::ALL.len()],
             ticks: 0,
-            last: Instant::now(),
+            last: soulshale_platform::time::now(),
             sync_loads_at_start: sync_loads,
             sync_loads: (0, Duration::ZERO),
+            relights_at_start: relights,
+            relights: Relights::default(),
             entities: EntityProfile::default(),
             blocks: BlockTimings::default(),
+            waste_at_start: ChunkWaste::default(),
+            waste: ChunkWaste::default(),
         }
     }
 
     /// A world tick starts.
     pub(crate) fn begin_tick(&mut self) {
         self.ticks += 1;
-        self.last = Instant::now();
+        self.resume();
+    }
+
+    pub(crate) fn resume(&mut self) {
+        self.last = soulshale_platform::time::now();
     }
 
     /// The time since the last lap belongs to `phase`.
     pub(crate) fn lap(&mut self, phase: Phase) {
-        let now = Instant::now();
+        let now = soulshale_platform::time::now();
         if let Some(slot) = self.phases.get_mut(phase.index()) {
             *slot += now.saturating_duration_since(self.last);
         }
@@ -201,7 +226,7 @@ impl WorldProfile {
         self.ticks
     }
 
-    #[cfg(test)]
+    /// Adds `time` to `phase` outside the laps of a tick (work between ticks).
     pub(crate) fn add(&mut self, phase: Phase, time: Duration) {
         if let Some(slot) = self.phases.get_mut(phase.index()) {
             *slot += time;
@@ -292,7 +317,7 @@ impl<S> Profiler<S> {
         if session.is_some() || self.collecting.load(Ordering::Acquire) {
             return false;
         }
-        let now = Instant::now();
+        let now = soulshale_platform::time::now();
         *session = Some(Session {
             source,
             kind,
@@ -314,7 +339,7 @@ impl<S> Profiler<S> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match session.as_mut() {
             Some(running) if running.kind == kind => {
-                running.until = Instant::now();
+                running.until = soulshale_platform::time::now();
                 true
             }
             _ => false,
@@ -338,7 +363,7 @@ impl<S> Profiler<S> {
         {
             *slot += lap;
         }
-        if Instant::now() < session.until {
+        if soulshale_platform::time::now() < session.until {
             return None;
         }
         let session = guard.take()?;
@@ -387,6 +412,10 @@ pub(crate) struct Report {
     /// The natural spawn attempts by category.
     pub(crate) spawning: Vec<Row>,
     pub(crate) sync_loads: (u64, Duration),
+    /// Light updates after block changes, all worlds.
+    pub(crate) relights: Relights,
+    /// Chunk work done for nothing, all worlds.
+    pub(crate) waste: ChunkWaste,
 }
 
 /// Rows of the report's top lists.
@@ -429,6 +458,8 @@ pub(crate) fn report<S>(finished: &Finished<S>, worlds: &[(String, WorldProfile)
     let mut types: FxHashMap<EntityTypeId, (Duration, u64)> = FxHashMap::default();
     let mut chunks = Vec::new();
     let mut sync_loads = (0, Duration::ZERO);
+    let mut relights = Relights::default();
+    let mut waste = ChunkWaste::default();
     let mut random_ticks: FxHashMap<&str, (Duration, u64)> = FxHashMap::default();
     let mut spawning = [(Duration::ZERO, 0); 7];
     for (dimension, world) in worlds {
@@ -476,6 +507,10 @@ pub(crate) fn report<S>(finished: &Finished<S>, worlds: &[(String, WorldProfile)
         }
         sync_loads.0 += world.sync_loads.0;
         sync_loads.1 += world.sync_loads.1;
+        relights.computed += world.relights.computed;
+        relights.discarded += world.relights.discarded;
+        relights.time += world.relights.time;
+        waste.add(world.waste);
     }
     let by_time = |a: &Row, b: &Row| b.millis_per_tick.total_cmp(&a.millis_per_tick);
     phases.sort_by(by_time);
@@ -524,6 +559,8 @@ pub(crate) fn report<S>(finished: &Finished<S>, worlds: &[(String, WorldProfile)
         random_ticks,
         spawning,
         sync_loads,
+        relights,
+        waste,
     }
 }
 
@@ -552,6 +589,26 @@ pub(crate) fn report_text(report: &Report, version: &str) -> String {
         "Synchronous chunk loads that blocked the tick: {} ({} ms)",
         report.sync_loads.0,
         report.sync_loads.1.as_millis()
+    );
+    let _ = writeln!(
+        out,
+        "Light after block changes: {} changed chunks computed in {} ms (worker threads), {} of them thrown away and computed again",
+        report.relights.computed,
+        report.relights.time.as_millis(),
+        report.relights.discarded
+    );
+    let w = &report.waste;
+    let _ = writeln!(
+        out,
+        "Chunk work for nothing (of {} chunks made full): {} steps skipped and {} loads cancelled before they ran, {} jobs finished for chunks nobody needed any more, {} chunks unloaded before full, {} full chunks unloaded unsent, {} chunks loaded again within {} s of their unload",
+        w.made_full,
+        w.steps_skipped,
+        w.loads_cancelled,
+        w.done_unneeded,
+        w.unloaded_unfinished,
+        w.unloaded_unsent,
+        w.reloaded,
+        soulshale_world::chunks::RELOAD_WINDOW_TICKS / 20,
     );
     for (title, rows) in [
         ("Tick phases", &report.phases),
@@ -597,7 +654,7 @@ mod tests {
 
     #[test]
     fn report_sorts_phases_types_and_chunks_by_time() {
-        let mut world = WorldProfile::new((0, Duration::ZERO));
+        let mut world = WorldProfile::new((0, Duration::ZERO), Relights::default());
         world.ticks = 20;
         world.add(Phase::Entities, Duration::from_millis(60));
         world.add(Phase::Chunks, Duration::from_millis(30));

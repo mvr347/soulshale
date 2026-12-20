@@ -2,13 +2,16 @@
 //! spawners and the sculk family, silverfish from infested blocks), `IceBlock.playerDestroy`
 //! (water stays) and the `playerWillDestroy` of unstable TNT and piston heads.
 
+use crate::actions::{Game, Spawn};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_block::{PosExt, StateExt};
+use soulshale_data::block::property::UNSTABLE;
 use soulshale_data::block::{BlockState, ids};
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
 
 use crate::item::ItemStack;
-use crate::level::Level;
+use crate::state::Level;
 
 /// The experience a block drops when it breaks (`DropExperienceBlock.xpRange` and the like).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +77,11 @@ pub fn spawn_after_break(
     if is_infested(state) {
         // `InfestedBlock.spawnAfterBreak`: experience does not matter.
         if level.settings.block_drops
-            && !has_enchantment_tag(tool, "minecraft:prevents_infested_spawns")
+            && !has_enchantment_tag(
+                level.game_data(),
+                tool,
+                "minecraft:prevents_infested_spawns",
+            )
         {
             spawn_infestation(level, pos);
         }
@@ -122,7 +129,11 @@ pub(crate) fn spawn_after_break_with(
 ) {
     if is_infested(state) {
         if level.settings.block_drops
-            && !has_enchantment_tag(tool, "minecraft:prevents_infested_spawns")
+            && !has_enchantment_tag(
+                level.game_data(),
+                tool,
+                "minecraft:prevents_infested_spawns",
+            )
         {
             spawn_infestation(level, pos);
         }
@@ -135,14 +146,16 @@ pub(crate) fn spawn_after_break_with(
 
 /// `EnchantmentHelper.processBlockExperience`: silk touch sets it to 0.
 fn process_block_experience(level: &mut Level, tool: &ItemStack, amount: i32) -> i32 {
-    let Some(data) = crate::player::play::game_data() else {
+    let level_data = level.game_data_arc().cloned();
+    let Some(data) = level_data.as_deref() else {
         return amount;
     };
-    data.enchants.block_experience(tool, level.random(), amount)
+    data.enchants
+        .block_experience(level_data.as_deref(), tool, level.random(), amount)
 }
 
 /// `Block.popExperience`.
-fn pop_experience(level: &mut Level, pos: BlockPos, amount: i32) {
+pub(crate) fn pop_experience(level: &mut Level, pos: BlockPos, amount: i32) {
     if level.settings.block_drops {
         let at = Vec3::new(
             f64::from(pos.x) + 0.5,
@@ -151,15 +164,19 @@ fn pop_experience(level: &mut Level, pos: BlockPos, amount: i32) {
         );
         // A player's break names the player (set around it), others no one.
         let cause = level.entities.orb_cause.unwrap_or_else(|| {
-            crate::paper_more::orb_cause(soulshale_abi::entities::xp_orb_reason::BLOCK_BREAK, 0, 0)
+            crate::output::orb_cause(crate::hooks::codes::xp_orb_reason::BLOCK_BREAK, 0, 0)
         });
         level.award_experience_by(at, amount, cause);
     }
 }
 
 /// `EnchantmentHelper.hasTag(stack, tag)`.
-pub fn has_enchantment_tag(stack: &ItemStack, tag: &str) -> bool {
-    let Some(data) = crate::player::play::game_data() else {
+pub fn has_enchantment_tag(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    stack: &ItemStack,
+    tag: &str,
+) -> bool {
+    let Some(data) = game_data else {
         return false;
     };
     let Some(members) = data
@@ -177,25 +194,34 @@ pub fn has_enchantment_tag(stack: &ItemStack, tag: &str) -> bool {
 /// `InfestedBlock.spawnInfestation`: a silverfish at the bottom centre of the block, facing
 /// south, without `finalizeSpawn`.
 fn spawn_infestation(level: &mut Level, pos: BlockPos) {
-    let kind = crate::mob::Kind::Silverfish;
-    let mob = crate::mob::MobData::new(kind, crate::mob::new_entity_seed());
+    let kind = crate::mob_kind::Kind::Silverfish;
+    let mob = crate::state::MobData::new(kind, crate::seeds::new_entity_seed(&level.seeds));
     let at = Vec3::new(
         f64::from(pos.x) + 0.5,
         f64::from(pos.y),
         f64::from(pos.z) + 0.5,
     );
-    let id =
-        crate::mob::spawn::add_mob(level, mob, at, 0.0, crate::mob::fam::SpawnReason::Triggered);
+    // `snapTo(x, y, z, 0, 0)` keeps the constructor's head yaw.
+    let look = (mob.constructor_y_rot, 0.0);
+    let id = Game::add_mob_looking(
+        level,
+        mob,
+        at,
+        (0.0, look),
+        Vec::new(),
+        crate::spawn_data::SpawnReason::Triggered,
+    );
     // `silverfish.spawnAnim()`: entity event 20 (poof particles).
-    level.broadcast_entity_event(id, crate::mob::living::event::SPAWN_POOF);
+    level.spawn_anim(id);
 }
 
 /// `IceBlock.playerDestroy` after the drops: without a melting-preventing enchantment, the ice
 /// leaves water above a block in `#ice_melts_when_destroyed_above` or a liquid (nothing where
 /// water evaporates).
 pub fn ice_player_destroy(level: &mut Level, state: BlockState, pos: BlockPos, tool: &ItemStack) {
-    if !(state.is(ids::ICE) || state.is(ids::FROSTED_ICE))
-        || has_enchantment_tag(tool, "minecraft:prevents_ice_melting")
+    let brittle = state.is(ids::BRITTLE_ICE);
+    if !(state.is(ids::ICE) || state.is(ids::FROSTED_ICE) || brittle)
+        || has_enchantment_tag(level.game_data(), tool, "minecraft:prevents_ice_melting")
     {
         return;
     }
@@ -204,11 +230,17 @@ pub fn ice_player_destroy(level: &mut Level, state: BlockState, pos: BlockPos, t
         return;
     }
     let below = level.block(pos.below());
-    if super::place::tags::ICE_MELTS_WHEN_DESTROYED_ABOVE.contains(below.block())
+    if super::place::tags::ICE_MELTS_WHEN_DESTROYED_ABOVE.contains(level.game_data(), below.block())
         || super::is_liquid(below)
         || below.is(ids::BUBBLE_COLUMN)
     {
-        level.set_block_and_update(pos, ids::WATER.default_state());
+        // `meltsInto`: air for brittle ice.
+        let melted = if brittle {
+            soulshale_data::block::BlockState::AIR
+        } else {
+            ids::WATER.default_state()
+        };
+        level.set_block_and_update(pos, melted);
     }
 }
 
@@ -218,11 +250,11 @@ pub fn player_will_destroy(level: &mut Level, state: BlockState, pos: BlockPos, 
     if state.is(ids::TNT) {
         // `TntBlock.playerWillDestroy`: unstable TNT primes without a source.
         if !creative
-            && state.flag("unstable")
+            && state.flag(UNSTABLE)
             && super::tnt::may_prime(
                 level,
                 pos,
-                soulshale_abi::events::tnt_cause::BLOCK_BREAK,
+                crate::hooks::codes::tnt_cause::BLOCK_BREAK,
                 None,
                 None,
             )

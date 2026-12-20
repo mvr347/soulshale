@@ -1,13 +1,14 @@
 //! Foliage placers (`foliageplacers/`): grow a tree's leaves around its foliage attachments.
 
 use serde_json::Value;
+use soulshale_base::jcast;
 use soulshale_base::math::floor_f;
 use soulshale_base::random::{DecorationRandom, RandomSource};
 use soulshale_base::{BlockPos, Direction};
+use soulshale_data::block::property::{PERSISTENT, WATERLOGGED};
 
 use super::{
-    Axis, HORIZONTAL, TreeWriter, clockwise, dist_manhattan, has_property, is_water_source,
-    relative, try_set_bool, with_axis,
+    Axis, HORIZONTAL, TreeWriter, clockwise, dist_manhattan, is_water_source, relative, with_axis,
 };
 use crate::Error;
 use crate::carver::providers::IntProvider;
@@ -288,6 +289,22 @@ impl FoliagePlacer {
                     double_trunk,
                 );
             }
+            _ => self.create_foliage_rest(w, a, foliage_height, leaf_radius, offset),
+        }
+    }
+
+    /// The rest of [`Self::create_foliage`]'s dispatch (the kinds from `MegaJungle` on).
+    fn create_foliage_rest(
+        &self,
+        w: &mut TreeWriter<'_, '_, '_>,
+        attachment: &FoliageAttachment,
+        foliage_height: i32,
+        leaf_radius: i32,
+        offset: i32,
+    ) {
+        let a = attachment;
+        let double_trunk = a.double_trunk();
+        match &self.kind {
             FoliageKind::MegaJungle { .. } => {
                 let leaf_height = if double_trunk {
                     foliage_height
@@ -308,7 +325,7 @@ impl FoliagePlacer {
                     let yo = a.pos.y - yy;
                     let smooth_radius = leaf_radius
                         + a.radius_offset_xz
-                        + floor_f(yo as f32 / height as f32 * 3.5_f32);
+                        + floor_f(jcast::i2f(yo) / jcast::i2f(height) * 3.5_f32);
                     let jagged_radius = if yo > 0 && smooth_radius == prev_radius && yy & 1 == 0 {
                         smooth_radius + 1
                     } else {
@@ -392,6 +409,13 @@ impl FoliagePlacer {
                 };
                 poplar.create(w, a, foliage_height, leaf_radius, offset);
             }
+            // Handled in `create_foliage`.
+            FoliageKind::Blob { .. }
+            | FoliageKind::Bush { .. }
+            | FoliageKind::Fancy { .. }
+            | FoliageKind::Spruce { .. }
+            | FoliageKind::Pine { .. }
+            | FoliageKind::Acacia => {}
         }
     }
 
@@ -413,9 +437,9 @@ impl FoliagePlacer {
                 dx == radius && dz == radius && random.next_int_bounded(2) == 0
             }
             FoliageKind::Fancy { .. } => {
-                let x = dx as f32 + 0.5;
-                let z = dz as f32 + 0.5;
-                x * x + z * z > (radius * radius) as f32
+                let x = jcast::i2f(dx) + 0.5;
+                let z = jcast::i2f(dz) + 0.5;
+                x * x + z * z > jcast::i2f(radius * radius)
             }
             FoliageKind::Spruce { .. } | FoliageKind::Pine { .. } => {
                 dx == radius && dz == radius && radius > 0
@@ -566,13 +590,13 @@ fn try_place_extension(
 /// `FoliagePlacer.tryPlaceLeaf`.
 fn try_place_leaf(w: &mut TreeWriter<'_, '_, '_>, pos: BlockPos) -> bool {
     let current = w.level().block(pos);
-    let persistent = current.value("persistent") == Some("true");
+    let persistent = current.get(PERSISTENT) == Some(true);
     if persistent || !w.valid_tree_pos(pos) {
         return false;
     }
     let mut state = w.foliage_state(pos);
-    if has_property(state, "waterlogged") {
-        state = try_set_bool(state, "waterlogged", is_water_source(w.level().fluid(pos)));
+    if state.has_property(WATERLOGGED) {
+        state = state.set(WATERLOGGED, is_water_source(w.level().fluid(pos)));
     }
     w.set_foliage(pos, state);
     true

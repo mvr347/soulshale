@@ -8,12 +8,12 @@
 //! after that. Its generators stay registered: worlds that use one keep it. Unlike the
 //! development reload the library is not replaced: the plugin starts anew in the same one.
 
+use crate::lockcheck::CheckedMutex;
+use soulshale_platform::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, PoisonError};
 
 use soulshale_abi::{self as abi, Status, status};
-use soulshale_protocol::text::style;
 
 use crate::{GlobalWorlds, Inner, Plugin, PluginHost, Sender, context};
 
@@ -44,7 +44,7 @@ pub struct ManagerRequest {
     /// The hosted plugin's name, or the file name of a jar for [`manager_op::LOAD`].
     pub name: abi::Str,
     /// Who asked; the plugin answers it.
-    pub sender: abi::commands::Sender,
+    pub sender: *const abi::commands::Sender,
 }
 
 /// The operations of [`ManagerRequest::op`].
@@ -75,7 +75,7 @@ pub struct RestartDone {
 pub(crate) struct Restart {
     /// Set when the background `load` returned; read once per tick.
     loaded: AtomicBool,
-    running: Mutex<Option<Running>>,
+    running: CheckedMutex<Option<Running>>,
 }
 
 struct Running {
@@ -88,8 +88,11 @@ struct Running {
 impl Inner {
     /// Drops what a restarted plugin registered; its generators and populators stay.
     fn drop_registrations(&self, local: u32) {
-        if let (Some(server), Some(plugin)) = (self.server(), self.plugin(local)) {
-            server.plugin_disabled(plugin.id());
+        if let Some(plugin) = self.plugin(local) {
+            crate::hang_report::remove_plugin(plugin.abi_id);
+            if let Some(server) = self.server() {
+                server.plugin_disabled(plugin.id());
+            }
         }
         self.events.remove_plugin(self, local);
         self.packets.remove(local, None);
@@ -165,11 +168,12 @@ impl PluginHost {
             .inner
             .plugin(local)
             .ok_or("the plugin manager is gone")?;
+        let raw_sender = crate::commands::encode_sender(&self.inner, sender);
         let request = ManagerRequest {
             size: abi::size_of::<ManagerRequest>(),
             op,
             name: abi::Str::new(name),
-            sender: crate::commands::encode_sender(&self.inner, sender),
+            sender: &raw const raw_sender,
         };
         // SAFETY: the plugin's function with a request that lives for the call.
         let result = plugin.call("the plugin manager", || unsafe {
@@ -201,16 +205,26 @@ impl PluginHost {
         if !plugin.enabled.load(Ordering::Acquire) {
             return Err(format!("plugin {id} is disabled"));
         }
-        let mut running = inner
-            .restart
-            .running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if running.is_some() {
-            return Err("a reload is running already".into());
+        // The restart is claimed under the lock and the lock released before the plugin runs:
+        // its `disable` may call back into the host (a second restart is refused, not waited
+        // for). `finish_restart` takes it only once `load` returned.
+        {
+            let mut running = inner
+                .restart
+                .running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if running.is_some() {
+                return Err("a reload is running already".into());
+            }
+            *running = Some(Running {
+                plugin: Arc::clone(&plugin),
+                started: soulshale_platform::time::now(),
+                status: None,
+            });
         }
-        let started = Instant::now();
         worlds.lend();
+        inner.plugin_state(&plugin, false);
         {
             let mut ctx = context::CallCtx::lifecycle(worlds, &plugin);
             log::info!("Disabling plugin {id} for a reload");
@@ -220,12 +234,6 @@ impl PluginHost {
         plugin.enabled.store(false, Ordering::Release);
         inner.drop_registrations(plugin.local);
         inner.restarting.store(plugin.local + 1, Ordering::Release);
-        *running = Some(Running {
-            plugin: Arc::clone(&plugin),
-            started,
-            status: None,
-        });
-        drop(running);
         let host = Arc::clone(inner);
         let job = move || {
             // SAFETY: the host table is static; `load` is the validated entry.
@@ -274,10 +282,12 @@ impl PluginHost {
             if enabled == status::OK {
                 log::info!(
                     "{} plugin {} {}",
-                    style::console(style::SUCCESS, "Enabled"),
-                    style::console(style::NAME, &id),
+                    crate::console::success("Enabled"),
+                    crate::console::name(&id),
                     plugin.manifest.version
                 );
+                drop(ctx);
+                inner.plugin_state(&plugin, true);
                 Ok(())
             } else {
                 Err(format!("enabling it failed (status {enabled})"))

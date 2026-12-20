@@ -5,7 +5,7 @@ use crate::outbound::Outbound;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::{Notify, oneshot};
 
@@ -28,7 +28,7 @@ pub struct LoginCheck {
     pub is_virtual: bool,
     /// An in-process client (Vanilla's `memoryConnection`).
     pub memory: bool,
-    /// What the Soulshale proxy in front signed about the player (admin, vanished); `None`
+    /// What the Soulshale proxy in front signed about the player (admin); `None`
     /// without such a proxy.
     pub proxy: Option<crate::velocity::Standing>,
     /// Alive as long as the connection is: what the server prepares for the login (the spawn
@@ -62,6 +62,10 @@ impl LoginCheck {
 /// A player connection handed to the server. Dropping `inbound`'s sender (the connection
 /// ending) shows up as a disconnected channel.
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about the joining connection"
+)]
 pub struct Joined {
     /// Authenticated (or vouched-for) profile.
     pub profile: GameProfile,
@@ -92,7 +96,7 @@ pub struct Joined {
 }
 
 /// Feeds play packets into a connection as if its client sent them (a plugin's
-/// `packet_receive`, ProtocolLib's `receiveClientPacket`). The connection's read loop takes
+/// `packet_receive`, `ProtocolLib`'s `receiveClientPacket`). The connection's read loop takes
 /// them between the client's packets: they pass the packet listeners (unless skipped), the
 /// validating decoder and the rate limits like the client's own, and reach the world through
 /// the one inbound queue, so the world still sees the connection end when the queue closes.
@@ -166,6 +170,10 @@ pub struct ClientDetails {
     resumed: OnceLock<std::time::Duration>,
     received: AtomicU64,
     sent: Arc<crate::sent_log::SentLog>,
+    /// [`ClientDetails::set_rate_exempt`].
+    rate_exempt: AtomicBool,
+    /// The tunnel connection the client came through ([`ClientDetails::tunnel`]).
+    tunnel: AtomicU32,
 }
 
 impl ClientDetails {
@@ -177,7 +185,31 @@ impl ClientDetails {
             resumed: OnceLock::new(),
             received: AtomicU64::new(0),
             sent,
+            rate_exempt: AtomicBool::new(false),
+            tunnel: AtomicU32::new(0),
         }
+    }
+
+    pub(crate) fn set_tunnel(&self, connection: u32) {
+        self.tunnel.store(connection, Ordering::Relaxed);
+    }
+
+    /// The relay connection of the tunnel the client came through (0 = not through the
+    /// tunnel): a move to another relay transfers the players of the old one.
+    pub fn tunnel(&self) -> u32 {
+        self.tunnel.load(Ordering::Relaxed)
+    }
+
+    /// The game marks an operator (Vanilla's spam throttle exempts them too): chat, command
+    /// and plugin message volume never kicks it, and a burst beyond the inbound queue or the
+    /// inbound byte limit makes the connection read slower instead of kicking. Set at the join
+    /// and again whenever the player's permissions change.
+    pub fn set_rate_exempt(&self, exempt: bool) {
+        self.rate_exempt.store(exempt, Ordering::Relaxed);
+    }
+
+    pub(crate) fn rate_exempt(&self) -> bool {
+        self.rate_exempt.load(Ordering::Relaxed)
     }
 
     pub(crate) fn set_protocol(&self, protocol: i32) {

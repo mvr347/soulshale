@@ -1,7 +1,10 @@
 use super::super::is_water;
 use super::*;
 use soulshale_base::RandomSource;
+use soulshale_base::hash::FxHashMap;
 use soulshale_data::block::ids;
+use soulshale_data::block::property::DOUBLE_BLOCK_HALF;
+use soulshale_data::block::values::DoubleBlockHalf;
 
 struct Flat;
 impl Blocks for Flat {
@@ -51,8 +54,12 @@ impl Blocks for Door {
         if pos.x == 3 && pos.y <= 66 {
             if pos.z == 0 && pos.y <= 65 {
                 let door = ids::OAK_DOOR.default_state();
-                let half = if pos.y == 64 { "lower" } else { "upper" };
-                return door.with("half", half).unwrap_or(door);
+                let half = if pos.y == 64 {
+                    DoubleBlockHalf::Lower
+                } else {
+                    DoubleBlockHalf::Upper
+                };
+                return door.set(DOUBLE_BLOCK_HALF, half);
             }
             return ids::STONE.default_state();
         }
@@ -192,6 +199,8 @@ fn node_index_is_a_map() {
 /// over many random worlds, mobs, starts and goals, also after blocks change.
 #[test]
 fn kept_facts_give_the_same_paths() {
+    let game_data: Option<&soulshale_gamedata::GameData> = None;
+    let data: Option<&soulshale_gamedata::GameData> = None;
     let mut random = LegacyRandom::new(318);
     let mut kept = PathFinder::new();
     let water_ok = [(PathType::Water, 0.0), (PathType::Fence, 2.0)];
@@ -201,7 +210,7 @@ fn kept_facts_give_the_same_paths() {
         for round in 0..60 {
             if round % 20 == 19 {
                 // Some blocks change: a new read epoch.
-                for _ in 0..1 + 199 * (world % 3) {
+                for _ in 0..=199 * (world % 3) {
                     let i = usize::try_from(random.next_int_bounded(48 * 48 * 16)).unwrap_or(0);
                     blocks.blocks[i] = if blocks.blocks[i].is_air() {
                         ids::WATER.default_state()
@@ -238,7 +247,7 @@ fn kept_facts_give_the_same_paths() {
             mob.can_open_doors = round % 5 == 0;
             mob.can_walk_over_fences = round % 7 == 0;
             mob.max_up_step = if round % 6 == 0 { 1.0 } else { 0.6 };
-            let targets: Vec<BlockPos> = (0..1 + round % 2)
+            let targets: Vec<BlockPos> = (0..=round % 2)
                 .map(|_| {
                     BlockPos::new(
                         coord(&mut random),
@@ -257,6 +266,7 @@ fn kept_facts_give_the_same_paths() {
             };
             let seed = i64::from(round);
             let with_kept = kept.find_path(
+                game_data,
                 &blocks,
                 &mob,
                 &targets,
@@ -264,6 +274,7 @@ fn kept_facts_give_the_same_paths() {
                 &mut LegacyRandom::new(seed),
             );
             let plain = PathFinder::new().find_path_in(
+                data,
                 &blocks,
                 None,
                 None,
@@ -301,17 +312,25 @@ fn search(malus: &MalusTable) -> Search<'_> {
     }
 }
 
-fn find(blocks: &dyn Blocks, mob: &PathMob, to: BlockPos, malus: &MalusTable) -> Path {
+fn find(
+    data: Option<&soulshale_gamedata::GameData>,
+    blocks: &dyn Blocks,
+    mob: &PathMob,
+    to: BlockPos,
+    malus: &MalusTable,
+) -> Path {
     let mut finder = PathFinder::new();
     let mut random = LegacyRandom::new(1);
     finder
-        .find_path(blocks, mob, &[to], search(malus), &mut random)
+        .find_path(data, blocks, mob, &[to], search(malus), &mut random)
         .unwrap_or_else(|| panic!("no start"))
 }
 
 #[test]
 fn finds_a_path_over_a_step() {
+    let data: Option<&soulshale_gamedata::GameData> = None;
     let path = find(
+        data,
         &Flat,
         &mob(Vec3::new(0.5, 64.0, 0.5)),
         BlockPos::new(6, 64, 0),
@@ -339,6 +358,7 @@ fn walkable_ground_and_open_air() {
 
 #[test]
 fn fish_swim_through_water_only() {
+    let data: Option<&soulshale_gamedata::GameData> = None;
     let pos = Vec3::new(1.5, 61.0, 0.5);
     let aabb = Aabb::new(
         pos.x - 0.25,
@@ -352,7 +372,7 @@ fn fish_swim_through_water_only() {
     fish.evaluator = Evaluator::Swim { breaching: false };
     fish.in_water = true;
     fish.can_pass_doors = false;
-    let path = find(&Pool, &fish, BlockPos::new(8, 61, 0), &[]);
+    let path = find(data, &Pool, &fish, BlockPos::new(8, 61, 0), &[]);
     assert!(path.reached);
     assert!(
         path.nodes
@@ -360,7 +380,7 @@ fn fish_swim_through_water_only() {
             .all(|n| (60..=63).contains(&n.y) && is_water(Pool.state(n.pos())))
     );
     // Out of the water is never a node.
-    let out = find(&Pool, &fish, BlockPos::new(8, 66, 0), &[]);
+    let out = find(data, &Pool, &fish, BlockPos::new(8, 66, 0), &[]);
     assert!(!out.reached);
     assert!(out.nodes.iter().all(|n| n.y <= 63));
 }
@@ -389,6 +409,7 @@ fn dolphins_breach_the_surface() {
 
 #[test]
 fn flyers_cross_a_gap() {
+    let data: Option<&soulshale_gamedata::GameData> = None;
     let pos = Vec3::new(1.5, 64.0, 0.5);
     let aabb = Aabb::new(
         pos.x - 0.25,
@@ -400,15 +421,16 @@ fn flyers_cross_a_gap() {
     );
     let mut parrot = PathMob::walking(pos, aabb, 0.5, 0.9);
     parrot.evaluator = Evaluator::Fly;
-    let path = find(&Gap, &parrot, BlockPos::new(9, 64, 0), &[]);
+    let path = find(data, &Gap, &parrot, BlockPos::new(9, 64, 0), &[]);
     assert!(path.reached);
     // A walker cannot: the gap is deeper than its fall distance.
-    let walker = find(&Gap, &mob(pos), BlockPos::new(9, 64, 0), &[]);
+    let walker = find(data, &Gap, &mob(pos), BlockPos::new(9, 64, 0), &[]);
     assert!(!walker.reached);
 }
 
 #[test]
 fn amphibious_mobs_walk_into_the_water_and_swim() {
+    let data: Option<&soulshale_gamedata::GameData> = None;
     let pos = Vec3::new(12.5, 64.0, 0.5);
     let aabb = Aabb::new(
         pos.x - 0.6,
@@ -423,22 +445,23 @@ fn amphibious_mobs_walk_into_the_water_and_swim() {
         prefers_shallow: false,
         frog: false,
     };
-    let path = find(&Pool, &turtle, BlockPos::new(3, 61, 0), &[]);
+    let path = find(data, &Pool, &turtle, BlockPos::new(3, 61, 0), &[]);
     assert!(path.reached);
     assert!(path.nodes.iter().any(|n| n.y < 63));
     // The amphibious evaluator treats water as free.
-    let walker = find(&Pool, &mob(pos), BlockPos::new(3, 61, 0), &[]);
+    let walker = find(data, &Pool, &mob(pos), BlockPos::new(3, 61, 0), &[]);
     assert!(!walker.reached);
 }
 
 #[test]
 fn doors_need_opening() {
+    let data: Option<&soulshale_gamedata::GameData> = None;
     let pos = Vec3::new(1.5, 64.0, 0.5);
-    let closed = find(&Door, &mob(pos), BlockPos::new(5, 64, 0), &[]);
+    let closed = find(data, &Door, &mob(pos), BlockPos::new(5, 64, 0), &[]);
     assert!(!closed.reached);
     let mut villager = mob(pos);
     villager.can_open_doors = true;
-    let open = find(&Door, &villager, BlockPos::new(5, 64, 0), &[]);
+    let open = find(data, &Door, &villager, BlockPos::new(5, 64, 0), &[]);
     assert!(open.reached);
     assert!(
         open.nodes

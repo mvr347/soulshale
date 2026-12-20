@@ -1,17 +1,19 @@
 //! Mace smash attacks: the fall-distance bonus and the area knockback.
 
+use crate::actions::{ArmorStand, Game};
+
 use super::super::MobContext;
 use super::{
     combat_data, damage_context, ents_is_player, is_allied, knockback_resistance, player_sound,
 };
-use crate::enchant::Enchantments;
-use crate::entities::Entities;
 use crate::item::{self, ItemStack};
-use crate::predicate::EntityTags;
-use crate::survival::Effect;
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
+use crate::output::Effect;
+use crate::state::Entities;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 use soulshale_base::Vec3;
+use soulshale_gamedata::enchant::Enchantments;
+use soulshale_gamedata::predicate::EntityTags;
 use soulshale_protocol::SharedPacket;
 use soulshale_protocol::packets::play::clientbound::SetEntityMotion;
 use soulshale_protocol::types::LpVec3;
@@ -38,10 +40,11 @@ pub(super) fn mace_bonus(
     } else {
         22.0 + f - 8.0
     };
-    let combat = combat_data();
-    let (enchants, tags): (&Enchantments, &dyn EntityTags) = (&combat.enchants, &*combat);
-    let ecx = damage_context(ents, env.types, tags, target, source);
-    let per_block = enchants.modify_fall_based_damage(weapon, &ecx, env.random, 0.0) * f as f32;
+    let combat = combat_data(env.data);
+    let (enchants, tags): (&Enchantments, &dyn EntityTags) = (&combat.enchants, combat);
+    let ecx = damage_context(env.data, ents, env.types, tags, target, source);
+    let per_block =
+        enchants.modify_fall_based_damage(env.data, weapon, &ecx, env.random, 0.0) * f as f32;
 
     bonus as f32 + per_block
 }
@@ -158,8 +161,7 @@ pub(super) fn mace_hurt_enemy(
         }
         if ents.mob(nearby).is_some_and(|m| {
             (m.tame && m.owner.is_some() && m.owner == target_uuid)
-                || (crate::decoration::stand::is_stand(m.kind)
-                    && crate::decoration::stand::is_marker(m))
+                || (Game::is_stand(m.kind) && Game::is_marker(m))
         }) {
             continue;
         }

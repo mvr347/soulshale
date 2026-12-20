@@ -1,15 +1,17 @@
 //! Blocks that spread or decay: grass and mycelium (`SpreadingSnowyBlock`), nylium, leaves,
 //! mushrooms and corals.
 
-use soulshale_abi::events::event::{BLOCK_FADE, BLOCK_SPREAD, LEAVES_DECAY};
+use crate::hooks::EventKind;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction};
+use soulshale_block::{PosExt, StateExt, merged_face_occludes};
+use soulshale_data::block::property::{DISTANCE, FACING, LAYERS, PERSISTENT, SNOWY, WATERLOGGED};
 use soulshale_data::block::{BlockId, BlockKind, BlockState, flags, ids};
-use soulshale_worldgen::behaviour::{PosExt, StateExt, merged_face_occludes};
 
 use super::hook_events as he;
 use super::{block_tags, drops, fluid};
-use crate::level::{Level, update};
+use crate::state::level::Level;
+use crate::update;
 
 /// `LightEngine.getLightDampeningInto(from, to, direction, to.getLightDampening())`.
 fn light_dampening_into(from: BlockState, to: BlockState, direction: Direction) -> i32 {
@@ -40,7 +42,7 @@ fn light_dampening_into(from: BlockState, to: BlockState, direction: Direction) 
 /// `SpreadingSnowyBlock.canStayAlive`.
 fn can_stay_alive(level: &Level, state: BlockState, pos: BlockPos) -> bool {
     let above = level.block(pos.above());
-    if above.is(ids::SNOW) && above.int("layers") == Some(1) {
+    if above.is(ids::SNOW) && above.get(LAYERS) == Some(1) {
         return true;
     }
     if above.fluid_state().info().amount == 8 {
@@ -63,7 +65,7 @@ pub(super) fn spreading_snowy_dirt_random_tick(
 ) {
     let base = ids::DIRT;
     if !can_stay_alive(level, state, pos) {
-        he::set_block_and_update(level, BLOCK_FADE, pos, base.default_state());
+        he::set_block_and_update(level, EventKind::BlockFade, pos, base.default_state());
         return;
     }
     if level.max_local_raw_brightness(pos.above()) < 9 {
@@ -78,8 +80,8 @@ pub(super) fn spreading_snowy_dirt_random_tick(
         let target = pos.offset(dx, dy, dz);
         if level.block(target).is(base) && can_propagate(level, spread, target) {
             let snowy = block_tags().snow.contains(level.block(target.above()));
-            let grown = spread.set_flag("snowy", snowy);
-            he::set_block_and_update(level, BLOCK_SPREAD, target, grown);
+            let grown = spread.set(SNOWY, snowy);
+            he::set_block_and_update(level, EventKind::BlockSpread, target, grown);
         }
     }
 }
@@ -88,7 +90,12 @@ pub(super) fn spreading_snowy_dirt_random_tick(
 pub(super) fn nylium_random_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
     let above = level.block(pos.above());
     if light_dampening_into(state, above, Direction::Up) >= 15 {
-        he::set_block_and_update(level, BLOCK_FADE, pos, ids::NETHERRACK.default_state());
+        he::set_block_and_update(
+            level,
+            EventKind::BlockFade,
+            pos,
+            ids::NETHERRACK.default_state(),
+        );
     }
 }
 
@@ -104,7 +111,7 @@ fn leaves_distance_at(state: BlockState) -> i32 {
             | BlockKind::UntintedParticleLeavesBlock
     ) {
         // `hasProperty(DISTANCE)`: only leaves; scaffolding's `distance` is another property.
-        state.int("distance").unwrap_or(7)
+        state.get(DISTANCE).unwrap_or(7)
     } else {
         7
     }
@@ -119,18 +126,18 @@ pub(super) fn leaves_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
             break;
         }
     }
-    level.set_block_and_update(pos, state.set_int("distance", distance));
+    level.set_block_and_update(pos, state.set(DISTANCE, distance));
 }
 
 /// `LeavesBlock.randomTick`: leaves too far from logs decay.
 pub(super) fn leaves_random_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
-    if !state.flag("persistent") && state.int("distance") == Some(7) {
-        if let Some(hooks) = level.hooks_for(LEAVES_DECAY) {
+    if !state.flag(PERSISTENT) && state.get(DISTANCE) == Some(7) {
+        if let Some(hooks) = level.hooks_for(EventKind::LeavesDecay) {
             let mut ev = crate::hooks::Event {
                 pos,
                 key: he::state_text(state),
                 state: Some(state),
-                ..crate::hooks::Event::new(LEAVES_DECAY)
+                ..crate::hooks::Event::new(EventKind::LeavesDecay)
             };
             hooks.event(crate::hooks::HookWorld::of(level), &mut ev);
             if ev.cancelled {
@@ -164,14 +171,33 @@ pub(super) fn mushroom_random_tick(level: &mut Level, state: BlockState, pos: Bl
     let mut pos = pos;
     let mut offset = random_offset(level, pos);
     for _ in 0..4 {
-        if level.block(offset).is_air() && level.can_survive(state, offset) {
+        if mushroom_can_spread_to(level, offset) {
             pos = offset;
         }
         offset = random_offset(level, pos);
     }
-    if level.block(offset).is_air() && level.can_survive(state, offset) {
-        he::set_block(level, BLOCK_SPREAD, offset, state, update::CLIENTS);
+    if mushroom_can_spread_to(level, offset) {
+        he::set_block(
+            level,
+            EventKind::BlockSpread,
+            offset,
+            state,
+            update::CLIENTS,
+        );
     }
+}
+
+/// `MushroomBlock.canSpreadTo` (26.4): an empty block over a block of
+/// `#overrides_mushroom_light_requirement`, or darker than 13 over a block supporting its
+/// centre.
+fn mushroom_can_spread_to(level: &Level, pos: BlockPos) -> bool {
+    if !level.block(pos).is_air() {
+        return false;
+    }
+    let below = level.block(pos.below());
+    super::place::tags::OVERRIDES_MUSHROOM_LIGHT_REQUIREMENT.has(level.game_data(), below)
+        || (level.raw_brightness(pos) < 13
+            && soulshale_block::can_support_center(level, pos.below(), Direction::Up))
 }
 
 fn random_offset(level: &mut Level, pos: BlockPos) -> BlockPos {
@@ -222,11 +248,17 @@ pub(super) fn coral_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
         return;
     }
     let mut dead_state = dead.default_state();
-    if dead_state.value("waterlogged").is_some() {
-        dead_state = dead_state.set_flag("waterlogged", false);
+    if dead_state.get(WATERLOGGED).is_some() {
+        dead_state = dead_state.set(WATERLOGGED, false);
     }
-    if let Some(facing) = state.direction("facing") {
-        dead_state = dead_state.set_direction("facing", facing);
+    if let Some(facing) = state.get(FACING) {
+        dead_state = dead_state.set(FACING, facing);
     }
-    he::set_block(level, BLOCK_FADE, pos, dead_state, update::CLIENTS);
+    he::set_block(
+        level,
+        EventKind::BlockFade,
+        pos,
+        dead_state,
+        update::CLIENTS,
+    );
 }

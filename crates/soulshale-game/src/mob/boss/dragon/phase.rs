@@ -12,27 +12,13 @@ use soulshale_chunk::HeightmapKind;
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::path::{Node, Path};
-use super::{BODY, HEAD, PARTS, State, alive_crystals, fight, podium, st, st_ref, y_rot};
-use crate::entities::Entities;
+use super::{HEAD, PARTS, State, alive_crystals, fight, podium, st, st_ref, y_rot};
 use crate::mob::Tick;
-use crate::survival::player::Env;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Entities;
+use crate::state::context::Env;
 
-/// `EnderDragonPhase` by id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
-    HoldingPattern,
-    StrafePlayer,
-    LandingApproach,
-    Landing,
-    Takeoff,
-    SittingFlaming,
-    SittingScanning,
-    SittingAttacking,
-    ChargingPlayer,
-    Dying,
-    Hover,
-}
+pub use crate::state::mob::boss::dragon::phase::{Phase, Phases};
 
 impl Phase {
     const ALL: [Phase; 11] = [
@@ -79,70 +65,6 @@ impl Phase {
             _ => 0.6,
         }
     }
-}
-
-/// A phase that flies along a path to a target.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Wander {
-    pub path: Option<Path>,
-    pub target: Option<Vec3>,
-    pub clockwise: bool,
-}
-
-/// `DragonStrafePlayerPhase`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Strafe {
-    pub fireball_charge: i32,
-    pub path: Option<Path>,
-    pub target: Option<Vec3>,
-    pub attack_target: Option<EntityId>,
-    pub clockwise: bool,
-}
-
-/// `DragonTakeoffPhase`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Takeoff {
-    pub first_tick: bool,
-    pub path: Option<Path>,
-    pub target: Option<Vec3>,
-}
-
-/// `DragonSittingFlamingPhase`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Flaming {
-    pub ticks: i32,
-    pub count: i32,
-    pub flame: Option<EntityId>,
-}
-
-/// `DragonChargePlayerPhase`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Charge {
-    pub target: Option<Vec3>,
-    pub time_since: i32,
-}
-
-/// `DragonDeathPhase`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Dying {
-    pub target: Option<Vec3>,
-    pub time: i32,
-}
-
-/// The state of every phase.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Phases {
-    pub holding: Wander,
-    pub strafe: Strafe,
-    pub approach: Wander,
-    pub landing: Option<Vec3>,
-    pub takeoff: Takeoff,
-    pub flaming: Flaming,
-    pub scanning_time: i32,
-    pub attacking_ticks: i32,
-    pub charge: Charge,
-    pub dying: Dying,
-    pub hover: Option<Vec3>,
 }
 
 /// `setPhase` on the state alone: ends the old phase, begins the new one. Returns the flame
@@ -305,6 +227,19 @@ fn find_path(t: &mut Tick<'_, '_>, start: usize, end: usize, last: Option<Node>)
         .and_then(|g| g.find_path(start, end, last, alive))
 }
 
+/// `yTarget = current.getY() + random.nextFloat() * 20.0F` until it is not below the node: an
+/// int plus a float, so the sum is rounded to a float before it widens to the double.
+fn node_height(r: &mut LegacyRandom, node_y: i32) -> f64 {
+    #[allow(clippy::cast_precision_loss, reason = "Java's int to float promotion")]
+    let base = node_y as f32;
+    loop {
+        let y = f64::from(base + r.next_float() * 20.0);
+        if y >= f64::from(node_y) {
+            return y;
+        }
+    }
+}
+
 /// `navigateToNextPathNode`: the next node with a random height up to 20 above it.
 fn navigate(r: &mut LegacyRandom, path: &mut Option<Path>, target: &mut Option<Vec3>) {
     if let Some(p) = path
@@ -312,13 +247,7 @@ fn navigate(r: &mut LegacyRandom, path: &mut Option<Path>, target: &mut Option<V
     {
         let current = p.next_node();
         p.advance();
-        let mut y;
-        loop {
-            y = f64::from(current.y) + f64::from(r.next_float() * 20.0);
-            if y >= f64::from(current.y) {
-                break;
-            }
-        }
+        let y = node_height(r, current.y);
         *target = Some(Vec3::new(f64::from(current.x), y, f64::from(current.z)));
     }
 }
@@ -380,11 +309,7 @@ pub fn nearest_player(
                     if flags.contains(EntityFlags::CROUCHING) {
                         visibility *= 0.8;
                     }
-                    if flags.contains(EntityFlags::INVISIBLE)
-                        || p.survival
-                            .effects
-                            .has(crate::effect::MobEffect::INVISIBILITY)
-                    {
+                    if flags.contains(EntityFlags::INVISIBLE) {
                         visibility *= 0.7 * 0.1;
                     }
                     let d = (cond.range * visibility).max(2.0);
@@ -457,7 +382,7 @@ pub fn on_crystal_destroyed_tick(t: &mut Tick<'_, '_>, player: Option<EntityId>)
 fn can_attack(ents: &Entities, id: EntityId) -> bool {
     ents.player(id)
         .is_some_and(|p| !p.survival.is_dead_or_dying() && !p.unseen_or_creative())
-        || ents.mob(id).is_some_and(crate::mob::MobData::is_alive)
+        || ents.mob(id).is_some_and(crate::state::MobData::is_alive)
 }
 
 /// `strafePlayer(player)`.
@@ -641,7 +566,9 @@ fn strafe_tick(t: &mut Tick<'_, '_>) {
                 as f32
                 + 0.5;
             if st_ref(t).phases.strafe.fireball_charge >= 5 && (0.0..10.0).contains(&angle) {
-                let view = super::view_vector(0.0, yr);
+                // `getViewVector(1.0F)`: the dragon looks along its head yaw
+                // (`LivingEntity.getViewYRot`), which lags its body yaw by up to 75°.
+                let view = super::look_vector(t);
                 let head = st_ref(t).parts[HEAD];
                 let start = Vec3::new(
                     head.x - view.x,
@@ -655,7 +582,9 @@ fn strafe_tick(t: &mut Tick<'_, '_>) {
                         .push(crate::mob::WorldAction::LevelEvent(1017, pos, 0));
                 }
                 let owner = t.id;
-                super::crystal::spawn_fireball(t.level, t.ents, t.env, owner, start, to - start);
+                // `new DragonFireball(level, dragon, direction.normalize())` normalizes again.
+                let direction = (to - start).normalize();
+                super::crystal::spawn_fireball(t.level, t.ents, t.env, owner, start, direction);
                 let s = st(t);
                 s.phases.strafe.fireball_charge = 0;
                 if let Some(p) = &mut s.phases.strafe.path {
@@ -788,10 +717,10 @@ fn takeoff_tick(t: &mut Tick<'_, '_>) {
     let mut target =
         i32::try_from(closest_node_to(t, -look.x * 40.0, 105.0, -look.z * 40.0)).unwrap_or(0);
     let outer = crystals_alive(t);
-    if !outer {
-        target = ((target - 12) & 7) + 12;
-    } else {
+    if outer {
         target = target.rem_euclid(12);
+    } else {
+        target = ((target - 12) & 7) + 12;
     }
     let end = usize::try_from(target).unwrap_or(0);
     let path = find_path(t, current, end, None);
@@ -803,13 +732,7 @@ fn takeoff_tick(t: &mut Tick<'_, '_>) {
         if !p.is_done() {
             let current = p.next_node();
             p.advance();
-            let mut y;
-            loop {
-                y = f64::from(current.y) + f64::from(r.next_float() * 20.0);
-                if y >= f64::from(current.y) {
-                    break;
-                }
-            }
+            let y = node_height(r, current.y);
             s.phases.takeoff.target =
                 Some(Vec3::new(f64::from(current.x), y, f64::from(current.z)));
         }
@@ -819,7 +742,7 @@ fn takeoff_tick(t: &mut Tick<'_, '_>) {
 /// `getHeadLookVector(1.0)`.
 pub fn head_look_vector(t: &Tick<'_, '_>) -> Vec3 {
     let s = st_ref(t);
-    let yr = y_rot(t);
+    let yr = t.core().rot().y_head_rot;
     match s.phase {
         Phase::Landing | Phase::Takeoff => {
             let egg = egg(t);
@@ -828,7 +751,7 @@ pub fn head_look_vector(t: &Tick<'_, '_>) -> Vec3 {
             super::view_vector(-y_offset * 1.5 * 5.0, yr)
         }
         p if p.is_sitting() => super::view_vector(-45.0, yr),
-        _ => super::view_vector(t.core().rot().x_rot, yr),
+        _ => super::look_vector(t),
     }
 }
 
@@ -980,9 +903,6 @@ fn dying_tick(t: &mut Tick<'_, '_>) {
         t.core_mut().mark_data_dirty();
     }
 }
-
-/// The body part index of the main hitbox.
-pub const MAIN_PART: usize = BODY;
 
 #[cfg(test)]
 mod tests {

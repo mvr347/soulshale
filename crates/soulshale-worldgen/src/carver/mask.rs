@@ -1,6 +1,8 @@
 //! `CarvingMask` (`net.minecraft.world.level.chunk.CarvingMask`): the blocks of one chunk that
 //! carvers cut out, one bit per block between a minimum and a maximum Y.
 
+use soulshale_base::jcast;
+
 /// The carved blocks of one chunk (`CarvingMask`, Vanilla's only `CarverOutput`).
 ///
 /// Bits are stored column by column like Vanilla's `BitSet`
@@ -19,7 +21,7 @@ impl CarvingMask {
     pub fn new(min_y: i32, max_y: i32) -> Self {
         let height = max_y - min_y + 1;
         assert!(height > 0, "carving mask height must be positive");
-        let bits = 256 * height as usize;
+        let bits = 256 * jcast::index(height);
         Self {
             min_y,
             max_y,
@@ -30,7 +32,7 @@ impl CarvingMask {
 
     #[inline]
     fn index(&self, x: i32, y: i32, z: i32) -> usize {
-        (y - self.min_y + (z + (x << 4)) * self.height) as usize
+        jcast::index(y - self.min_y + (z + (x << 4)) * self.height)
     }
 
     /// `minY()`: the lowest Y carvers may cut.
@@ -57,6 +59,65 @@ impl CarvingMask {
         }
         let index = self.index(x, y, z);
         self.words[index / 64] & (1 << (index % 64)) != 0
+    }
+
+    /// [`get`](Self::get) for the blocks of the column at `(x, z)` (chunk-relative, in 0..16).
+    pub fn column(&self, x: i32, z: i32) -> impl Fn(i32) -> bool + '_ {
+        let base = self.index(x, self.min_y, z);
+        move |y| {
+            (self.min_y..=self.max_y).contains(&y) && {
+                let index = base + jcast::index(y - self.min_y);
+                self.words[index / 64] & (1 << (index % 64)) != 0
+            }
+        }
+    }
+
+    /// The lowest and the highest carved Y of the column at `(x, z)` (chunk-relative) from
+    /// `from_y` through `to_y`, if any: [`get`](Self::get) over the column, a word at a time.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "bit offsets within a word: below 64"
+    )]
+    pub fn carved_range(&self, x: i32, z: i32, from_y: i32, to_y: i32) -> Option<(i32, i32)> {
+        let (from_y, to_y) = (from_y.max(self.min_y), to_y.min(self.max_y));
+        if from_y > to_y || !(0..16).contains(&x) || !(0..16).contains(&z) {
+            return None;
+        }
+        let (from, to) = (self.index(x, from_y, z), self.index(x, to_y, z));
+        let (first, last) = (from / 64, to / 64);
+        let word = |index: usize| {
+            let mut word = self.words[index];
+            if index == last && to % 64 < 63 {
+                word &= (1u64 << (to % 64 + 1)) - 1;
+            }
+            if index == first {
+                word &= !0u64 << (from % 64);
+            }
+            word
+        };
+        let low = (first..=last).find_map(|i| {
+            let w = word(i);
+            (w != 0).then(|| i * 64 + w.trailing_zeros() as usize)
+        })?;
+        let high = (first..=last).rev().find_map(|i| {
+            let w = word(i);
+            (w != 0).then(|| i * 64 + 63 - w.leading_zeros() as usize)
+        })?;
+        let y_of = |index: usize| from_y + jcast::len(index - from);
+        Some((y_of(low), y_of(high)))
+    }
+
+    /// `applyFilter(filter)`: clears the carved blocks `keep` rejects (`x`, `z` chunk-relative,
+    /// `y` absolute).
+    pub fn retain(&mut self, keep: impl Fn(i32, i32, i32) -> bool) {
+        let height = jcast::index(self.height);
+        for index in self.set_bits().collect::<Vec<_>>() {
+            let (x, rest) = (index / (16 * height), index % (16 * height));
+            let (z, y) = (rest / height, rest % height);
+            if !keep(jcast::len(x), jcast::len(y) + self.min_y, jcast::len(z)) {
+                self.words[index / 64] &= !(1 << (index % 64));
+            }
+        }
     }
 
     /// `isEmpty()`.
@@ -102,15 +163,15 @@ impl CarvingMask {
         start: usize,
         end: usize,
     ) {
-        let height = self.height as usize;
+        let height = jcast::index(self.height);
         let start_column = start / height;
         let end_column = end / height;
         for column in start_column..=end_column {
-            let column_x = (column >> 4 & 15) as i32;
-            let column_z = (column & 15) as i32;
+            let column_x = jcast::len(column >> 4 & 15);
+            let column_z = jcast::len(column & 15);
             let base = column * height;
-            let bottom = start.saturating_sub(base) as i32 + self.min_y;
-            let top = (end - base).min(height - 1) as i32 + self.min_y;
+            let bottom = jcast::len(start.saturating_sub(base)) + self.min_y;
+            let top = jcast::len((end - base).min(height - 1)) + self.min_y;
             visitor(column_x, column_z, bottom, top);
         }
     }

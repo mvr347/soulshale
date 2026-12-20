@@ -2,17 +2,20 @@
 //! `LargeDripstoneFeature`, with the shared `SpeleothemUtils`.
 
 use serde_json::Value;
+use soulshale_base::jcast;
 use soulshale_base::jmath;
 use soulshale_base::math::{clamped_map, cos, d2i, floor, java_max, sin};
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction};
 use soulshale_chunk::HeightmapKind;
+use soulshale_data::block::property::{ATTACHED, THICKNESS, VERTICAL_DIRECTION, WATERLOGGED};
+use soulshale_data::block::values::DripstoneThickness;
 use soulshale_data::block::{BlockId, BlockState, ids};
 
 use super::column::Column;
-use super::{HORIZONTAL, direction_name, is, is_water, random_direction, state_field};
+use super::{HORIZONTAL, is, is_water, random_direction, state_field};
 use crate::Error;
-use crate::blocks::BlockSet;
+use crate::blocks::{BlockSet, parse_block_state};
 use crate::carver::providers::{
     FloatProvider, IntProvider, normal, random_between, random_between_inclusive,
 };
@@ -23,11 +26,11 @@ use crate::feature::{
 use crate::mth::{clamp_f, sqrt_f};
 
 /// `SpeleothemThickness` property values.
-const TIP_MERGE: &str = "tip_merge";
-const TIP: &str = "tip";
-const FRUSTUM: &str = "frustum";
-const MIDDLE: &str = "middle";
-const BASE: &str = "base";
+const TIP_MERGE: DripstoneThickness = DripstoneThickness::TipMerge;
+const TIP: DripstoneThickness = DripstoneThickness::Tip;
+const FRUSTUM: DripstoneThickness = DripstoneThickness::Frustum;
+const MIDDLE: DripstoneThickness = DripstoneThickness::Middle;
+const BASE: DripstoneThickness = DripstoneThickness::Base;
 
 /// The blocks a speleothem feature works with (`baseBlock`, `pointedBlock`,
 /// `replaceableBlocks`).
@@ -63,12 +66,10 @@ impl SpeleothemBlocks {
     }
 
     /// `SpeleothemUtils.createPointedBlock`.
-    fn pointed_block(&self, direction: Direction, thickness: &str) -> BlockState {
+    fn pointed_block(&self, direction: Direction, thickness: DripstoneThickness) -> BlockState {
         let state = self.pointed.default_state();
-        let state = state
-            .with("vertical_direction", direction_name(direction))
-            .unwrap_or(state);
-        state.with("thickness", thickness).unwrap_or(state)
+        let state = state.with(VERTICAL_DIRECTION, direction).unwrap_or(state);
+        state.set(THICKNESS, thickness)
     }
 
     /// `SpeleothemUtils.growSpeleothem`: builds the column base to tip if the block behind the
@@ -80,20 +81,21 @@ impl SpeleothemBlocks {
         tip_direction: Direction,
         height: i32,
         merged_tip: bool,
+        attach_base: bool,
     ) {
         if !self.is_base(level.block(start.relative(tip_direction.opposite()))) {
             return;
         }
         let mut pos = start;
-        let mut place = |thickness: &str, level: &mut WorldGenRegion<'_>| {
+        let mut first = true;
+        let mut place = |thickness: DripstoneThickness, level: &mut WorldGenRegion<'_>| {
             let mut state = self.pointed_block(tip_direction, thickness);
+            // `BaseBlockTransformer.SET_ATTACHED` on the column's base (26.4).
+            if std::mem::replace(&mut first, false) && attach_base {
+                state = state.set(ATTACHED, true);
+            }
             if is(state, self.pointed) {
-                let water = if is_water(level.fluid(pos)) {
-                    "true"
-                } else {
-                    "false"
-                };
-                state = state.with("waterlogged", water).unwrap_or(state);
+                state = state.set(WATERLOGGED, is_water(level.fluid(pos)));
             }
             level.set_block(pos, state, flags::CLIENTS);
             pos = pos.relative(tip_direction);
@@ -148,12 +150,12 @@ fn is_circle_mostly_embedded_in_stone(
     if is_empty_or_water_or_lava(level.block(center)) {
         return false;
     }
-    let increment = 6.0f32 / radius as f32;
-    let full_turn = (std::f64::consts::PI * 2.0) as f32;
+    let increment = 6.0f32 / jcast::i2f(radius);
+    let full_turn = jcast::d2f(std::f64::consts::PI * 2.0);
     let mut angle = 0.0f32;
     while angle < full_turn {
-        let dx = (cos(f64::from(angle)) * radius as f32) as i32;
-        let dz = (sin(f64::from(angle)) * radius as f32) as i32;
+        let dx = jcast::f2i(cos(f64::from(angle)) * jcast::i2f(radius));
+        let dz = jcast::f2i(sin(f64::from(angle)) * jcast::i2f(radius));
         if is_empty_or_water_or_lava(level.block(center.offset(dx, 0, dz))) {
             return false;
         }
@@ -237,7 +239,7 @@ impl FeatureType for SpeleothemFeature {
         } else {
             1
         };
-        self.blocks.grow(level, origin, tip, height, false);
+        self.blocks.grow(level, origin, tip, height, false, false);
         true
     }
 }
@@ -287,6 +289,64 @@ pub struct SpeleothemClusterFeature {
     max_distance_from_edge_affecting_chance_of_speleothem: i32,
     max_distance_from_center_affecting_height_bias: i32,
     base_stone_overworld: BlockSet,
+    options: PlacementOptions,
+}
+
+/// `SpeleothemClusterFeature.PlacementMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlacementMode {
+    FloorAndCeiling,
+    FloorOnly,
+    CeilingOnly,
+}
+
+/// `SpeleothemClusterFeature.PlacementOptions` (26.4).
+#[derive(Clone, Copy, Debug)]
+struct PlacementOptions {
+    mode: PlacementMode,
+    /// `base_block_transformer` is `set_attached`.
+    attach_base: bool,
+    allow_water: bool,
+}
+
+impl PlacementOptions {
+    /// `PlacementOptions.DEFAULT`.
+    const DEFAULT: Self = Self {
+        mode: PlacementMode::FloorAndCeiling,
+        attach_base: false,
+        allow_water: true,
+    };
+
+    fn parse(json: Option<&Value>) -> Result<Self, Error> {
+        let Some(json) = json else {
+            return Ok(Self::DEFAULT);
+        };
+        let text = |name: &str| -> Result<&str, Error> {
+            field(json, name)?
+                .as_str()
+                .ok_or_else(|| Error::new(format!("placement_options: {name} is not a string")))
+        };
+        Ok(Self {
+            mode: match text("placement_mode")? {
+                "floor_and_ceiling" => PlacementMode::FloorAndCeiling,
+                "floor_only" => PlacementMode::FloorOnly,
+                "ceiling_only" => PlacementMode::CeilingOnly,
+                other => return Err(Error::new(format!("unknown placement_mode {other}"))),
+            },
+            attach_base: match text("base_block_transformer")? {
+                "none" => false,
+                "set_attached" => true,
+                other => {
+                    return Err(Error::new(format!(
+                        "unknown base_block_transformer {other}"
+                    )));
+                }
+            },
+            allow_water: field(json, "allow_water_placement")?
+                .as_bool()
+                .ok_or_else(|| Error::new("placement_options: allow_water_placement"))?,
+        })
+    }
 }
 
 impl FeatureType for SpeleothemClusterFeature {
@@ -330,6 +390,7 @@ impl FeatureType for SpeleothemClusterFeature {
                 64,
             )?,
             base_stone_overworld: parser.block_tag("minecraft:base_stone_overworld"),
+            options: PlacementOptions::parse(json.get("placement_options"))?,
         })
     }
 
@@ -385,30 +446,54 @@ impl SpeleothemClusterFeature {
     ) {
         let pos = spot.pos;
         let at_y = |y: i32| BlockPos::new(pos.x, y, pos.z);
-        let Some(base_column) = Column::scan(
+        let allow_water = self.options.allow_water;
+        let can_place = |s: BlockState| {
+            if allow_water {
+                is_empty_or_water(s)
+            } else {
+                s.is_air()
+            }
+        };
+        let Some(scanned) = Column::scan(
             level,
             pos,
             self.floor_to_ceiling_search_range,
-            is_empty_or_water,
+            can_place,
             |s| !is_empty_or_water(s),
         ) else {
             return;
         };
-        let ceiling = base_column.ceiling;
-        let base_floor = base_column.floor;
+        // `filterPlacementColumn`.
+        let placement = Column {
+            floor: scanned
+                .floor
+                .filter(|_| self.options.mode != PlacementMode::CeilingOnly),
+            ceiling: scanned
+                .ceiling
+                .filter(|_| self.options.mode != PlacementMode::FloorOnly),
+        };
+        let ceiling = placement.ceiling;
+        let base_floor = placement.floor;
         if ceiling.is_none() && base_floor.is_none() {
             return;
         }
+        // `getMaxHeightForThisColumn`.
+        let max_for_column = match scanned.height() {
+            Some(h) if self.options.mode != PlacementMode::FloorAndCeiling => {
+                spot.cluster_height.min(h)
+            }
+            _ => spot.cluster_height,
+        };
         let want_pool = random.next_float() < spot.chance_of_water;
         let column = match base_floor {
             Some(floor_y) if want_pool && self.can_place_pool(level, at_y(floor_y)) => {
                 level.set_block(at_y(floor_y), ids::WATER.default_state(), flags::CLIENTS);
                 Column {
                     floor: Some(floor_y - 1),
-                    ceiling,
+                    ceiling: placement.ceiling,
                 }
             }
-            _ => base_column,
+            _ => placement,
         };
         let floor = column.floor;
 
@@ -423,8 +508,10 @@ impl SpeleothemClusterFeature {
                     Direction::Up,
                 );
                 let max_height = match floor {
-                    Some(floor_y) => spot.cluster_height.min(ceiling_y - floor_y),
-                    None => spot.cluster_height,
+                    Some(floor_y) if self.options.mode == PlacementMode::FloorAndCeiling => {
+                        spot.cluster_height.min(ceiling_y - floor_y)
+                    }
+                    _ => max_for_column,
                 };
                 self.speleothem_height(random, spot.dx, spot.dz, spot.density, max_height)
             }
@@ -445,19 +532,13 @@ impl SpeleothemClusterFeature {
                     let diff = self.max_stalagmite_stalactite_height_diff;
                     0.max(stalactite_height + random_between_inclusive(random, -diff, diff))
                 } else {
-                    self.speleothem_height(
-                        random,
-                        spot.dx,
-                        spot.dz,
-                        spot.density,
-                        spot.cluster_height,
-                    )
+                    self.speleothem_height(random, spot.dx, spot.dz, spot.density, max_for_column)
                 }
             }
             _ => 0,
         };
 
-        let (actual_stalactite, actual_stalagmite) = match (ceiling, floor) {
+        let (mut actual_stalactite, mut actual_stalagmite) = match (ceiling, floor) {
             (Some(ceiling_y), Some(floor_y))
                 if ceiling_y - stalactite_height <= floor_y + stalagmite_height =>
             {
@@ -472,6 +553,28 @@ impl SpeleothemClusterFeature {
             }
             _ => (stalactite_height, stalagmite_height),
         };
+        // `getAvailableSpeleothemHeight` (26.4).
+        let available = |level: &WorldGenRegion<'_>, start: BlockPos, dir: Direction, want: i32| {
+            let mut pos = start;
+            let mut n = 0;
+            while n < want && can_place(level.block(pos)) {
+                n += 1;
+                pos = pos.relative(dir);
+            }
+            n
+        };
+        if let Some(ceiling_y) = ceiling {
+            actual_stalactite = available(
+                level,
+                at_y(ceiling_y - 1),
+                Direction::Down,
+                actual_stalactite,
+            );
+        }
+        if let Some(floor_y) = floor {
+            actual_stalagmite =
+                available(level, at_y(floor_y + 1), Direction::Up, actual_stalagmite);
+        }
 
         let merge_tips = random.next_boolean()
             && actual_stalactite > 0
@@ -484,6 +587,7 @@ impl SpeleothemClusterFeature {
                 Direction::Down,
                 actual_stalactite,
                 merge_tips,
+                self.options.attach_base,
             );
         }
         if let Some(floor_y) = floor {
@@ -493,6 +597,7 @@ impl SpeleothemClusterFeature {
                 Direction::Up,
                 actual_stalagmite,
                 merge_tips,
+                self.options.attach_base,
             );
         }
     }
@@ -510,16 +615,16 @@ impl SpeleothemClusterFeature {
             return 0;
         }
         let distance = dx.abs() + dz.abs();
-        let mean = clamped_map(
+        let mean = jcast::d2f(clamped_map(
             f64::from(distance),
             0.0,
             f64::from(self.max_distance_from_center_affecting_height_bias),
             f64::from(max_height) / 2.0,
             0.0,
-        ) as f32;
+        ));
         // `randomBetweenBiased` = `ClampedNormalFloat.sample(random, mean, deviation, 0, max)`
-        let value = normal(random, mean, self.height_deviation as f32);
-        clamp_f(value, 0.0, max_height as f32) as i32
+        let value = normal(random, mean, jcast::i2f(self.height_deviation));
+        jcast::f2i(clamp_f(value, 0.0, jcast::i2f(max_height)))
     }
 
     /// `canPlacePool`.
@@ -569,9 +674,9 @@ impl SpeleothemClusterFeature {
         dz: i32,
     ) -> f64 {
         let distance_from_edge = (x_radius - dx.abs()).min(z_radius - dz.abs());
-        let from_max = self.max_distance_from_edge_affecting_chance_of_speleothem as f32;
+        let from_max = jcast::i2f(self.max_distance_from_edge_affecting_chance_of_speleothem);
         let to_min = self.chance_of_speleothem_at_max_distance_from_center;
-        let factor = (distance_from_edge as f32 - 0.0) / (from_max - 0.0);
+        let factor = (jcast::i2f(distance_from_edge) - 0.0) / (from_max - 0.0);
         let chance = if factor < 0.0 {
             to_min
         } else if factor > 1.0 {
@@ -583,9 +688,11 @@ impl SpeleothemClusterFeature {
     }
 }
 
-/// `large_dripstone`: a big stalactite and stalagmite pair, optionally bent by wind.
+/// `large_speleothem` (26.4, `large_dripstone` before): a big stalactite and stalagmite pair
+/// of `base_block`, optionally bent by wind.
 #[derive(Debug)]
 pub struct LargeDripstoneFeature {
+    base_block: BlockState,
     replaceable_blocks: BlockSet,
     floor_to_ceiling_search_range: i32,
     column_radius: IntProvider,
@@ -610,9 +717,12 @@ impl FeatureType for LargeDripstoneFeature {
         let ratio = float_field(json, "max_column_radius_to_cave_height_ratio")?;
         let min_bluntness_for_wind = float_field(json, "min_bluntness_for_wind")?;
         if !(0.1..=1.0).contains(&ratio) || !(0.0..=5.0).contains(&min_bluntness_for_wind) {
-            return Err(Error::new("large_dripstone: value out of range"));
+            return Err(Error::new("large_speleothem: value out of range"));
         }
         Ok(Self {
+            base_block: parse_block_state(field(json, "base_block")?)?
+                .block()
+                .default_state(),
             replaceable_blocks: parser.block_set(field(json, "replaceable_blocks")?)?,
             floor_to_ceiling_search_range: search_range,
             column_radius: IntProvider::from_json_in_range(field(json, "column_radius")?, 1, 16)?,
@@ -651,7 +761,7 @@ impl FeatureType for LargeDripstoneFeature {
             origin,
             self.floor_to_ceiling_search_range,
             is_empty_or_water,
-            |s| is(s, ids::DRIPSTONE_BLOCK) || replaceable.contains(s) || is(s, ids::LAVA),
+            |s| s.block() == self.base_block.block() || replaceable.contains(s) || is(s, ids::LAVA),
         );
         let Some(Column {
             floor: Some(floor_y),
@@ -664,7 +774,8 @@ impl FeatureType for LargeDripstoneFeature {
         if column_height < 4 {
             return false;
         }
-        let by_height = (column_height as f32 * self.max_column_radius_to_cave_height_ratio) as i32;
+        let by_height =
+            jcast::f2i(jcast::i2f(column_height) * self.max_column_radius_to_cave_height_ratio);
         let (min_radius, max_radius) = (
             self.column_radius.min_inclusive(),
             self.column_radius.max_inclusive(),
@@ -700,10 +811,22 @@ impl FeatureType for LargeDripstoneFeature {
         let stalactite_embedded = stalactite.move_back_until_base_is_inside_stone(level, &wind);
         let stalagmite_embedded = stalagmite.move_back_until_base_is_inside_stone(level, &wind);
         if stalactite_embedded {
-            stalactite.place_blocks(level, random, &wind, &self.base_stone_overworld);
+            stalactite.place_blocks(
+                level,
+                random,
+                &wind,
+                &self.base_stone_overworld,
+                self.base_block,
+            );
         }
         if stalagmite_embedded {
-            stalagmite.place_blocks(level, random, &wind, &self.base_stone_overworld);
+            stalagmite.place_blocks(
+                level,
+                random,
+                &wind,
+                &self.base_stone_overworld,
+                self.base_block,
+            );
         }
         true
     }
@@ -784,8 +907,8 @@ impl LargeDripstone {
         random: &mut R,
         wind: &WindOffsetter,
         base_stone_overworld: &BlockSet,
+        dripstone: BlockState,
     ) {
-        let dripstone = ids::DRIPSTONE_BLOCK.default_state();
         let step = if self.pointing_up {
             Direction::Up
         } else {
@@ -793,8 +916,8 @@ impl LargeDripstone {
         };
         for dx in -self.radius..=self.radius {
             for dz in -self.radius..=self.radius {
-                let current_radius = sqrt_f((dx * dx + dz * dz) as f32);
-                if current_radius > self.radius as f32 {
+                let current_radius = sqrt_f(jcast::i2f(dx * dx + dz * dz));
+                if current_radius > jcast::i2f(self.radius) {
                     continue;
                 }
                 let mut height = self.height_at_radius(current_radius);
@@ -802,7 +925,7 @@ impl LargeDripstone {
                     continue;
                 }
                 if f64::from(random.next_float()) < 0.2 {
-                    height = (height as f32 * random_between(random, 0.8, 1.0)) as i32;
+                    height = jcast::f2i(jcast::i2f(height) * random_between(random, 0.8, 1.0));
                 }
                 let mut pos = self.root.offset(dx, 0, dz);
                 let mut has_been_out_of_stone = false;

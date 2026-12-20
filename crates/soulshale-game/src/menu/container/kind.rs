@@ -2,58 +2,7 @@
 
 use crate::recipe::CookingKind;
 
-/// The menu types this server opens (`MenuType`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuKind {
-    /// `generic_9xN`: chests, barrels, ender chests.
-    Generic {
-        /// Rows of nine slots (3 or 6).
-        rows: u8,
-    },
-    /// `generic_3x3`: dispensers and droppers.
-    Dispenser,
-    /// `hopper`.
-    Hopper,
-    /// `shulker_box`.
-    ShulkerBox,
-    /// `crafting`: the crafting table.
-    Crafting,
-    /// `furnace`, `blast_furnace`, `smoker`.
-    Furnace(CookingKind),
-    /// `stonecutter`.
-    Stonecutter,
-    /// `anvil`.
-    Anvil,
-    /// `grindstone`.
-    Grindstone,
-    /// `smithing`.
-    Smithing,
-    /// `brewing_stand`.
-    BrewingStand,
-    /// `enchantment`: the enchanting table.
-    Enchantment,
-    /// `loom`.
-    Loom,
-    /// `cartography_table`.
-    CartographyTable,
-    /// `crafter_3x3`: the grid of a crafter block entity and a result display slot after the
-    /// player's inventory.
-    Crafter,
-    /// `lectern`: the book of a lectern, without the player's inventory.
-    Lectern,
-    /// `beacon`: the payment slot (the menu's own) and the beacon's levels and powers.
-    Beacon,
-    /// `merchant`: two payment slots and the result of a villager's or wandering trader's
-    /// offer (the menu's own slots).
-    Merchant,
-    /// The inventory of a horse, llama, camel or nautilus (`HorseInventoryMenu`,
-    /// `NautilusInventoryMenu`): saddle, body armour, then the chest columns (three rows each).
-    /// It has no `minecraft:menu` type: `mount_screen_open` opens it.
-    Mount {
-        /// `inventoryColumns`.
-        columns: u8,
-    },
-}
+pub use crate::state::menu::container::kind::MenuKind;
 
 impl MenuKind {
     /// The `minecraft:menu` registry id.
@@ -77,6 +26,7 @@ impl MenuKind {
                 5 => "minecraft:generic_9x5",
                 _ => "minecraft:generic_9x6",
             },
+            MenuKind::Jukebox => "minecraft:jukebox",
             MenuKind::Dispenser => "minecraft:generic_3x3",
             MenuKind::Hopper => "minecraft:hopper",
             MenuKind::ShulkerBox => "minecraft:shulker_box",
@@ -104,6 +54,7 @@ impl MenuKind {
     pub fn container_slots(self) -> usize {
         match self {
             MenuKind::Generic { rows } => usize::from(rows) * 9,
+            MenuKind::Jukebox => 27,
             MenuKind::Dispenser => 9,
             MenuKind::Hopper => 5,
             MenuKind::ShulkerBox => 27,
@@ -142,7 +93,8 @@ impl MenuKind {
             | MenuKind::Anvil
             | MenuKind::Smithing
             | MenuKind::Loom
-            | MenuKind::Lectern => 1,
+            | MenuKind::Lectern
+            | MenuKind::Jukebox => 1,
             MenuKind::Enchantment | MenuKind::Crafter => 10,
             MenuKind::Beacon => 3,
             _ => 0,

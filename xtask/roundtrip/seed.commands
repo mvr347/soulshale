@@ -1,6 +1,9 @@
 # The commands that fill the round-trip test world (cargo xtask roundtrip, #476), sent over RCON
 # one by one. ${PDC} and ${BPDC} become Bukkit PDC tags on Paper and Spigot (nothing else),
 # ${PLAYER} the joining test player. The commands after [player] run once the player is online.
+# Saved data: game rules, weather, clocks, world border, spawn, chunk tickets, scoreboard and
+# teams, command storage, boss bars, stopwatches, random sequences, a map (the shipwreck map's
+# exploration map), the dragon fight and the wandering trader.
 tick freeze
 forceload add 0 0 47 47
 fill 0 199 0 47 199 47 stone
@@ -139,7 +142,7 @@ summon minecraft:fox 18.5 200.1 16.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,T
 summon minecraft:panda 20.5 200.1 16.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,MainGene:"lazy",HiddenGene:"brown"}
 summon minecraft:bee 22.5 200.1 16.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,HasNectar:1b,HasStung:0b,hive_pos:[I;36,200,2],CannotEnterHiveTicks:100}
 summon minecraft:allay 24.5 200.1 16.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,Inventory:[{id:"minecraft:diamond",count:1}],equipment:{mainhand:{id:"minecraft:diamond",count:1}}}
-summon minecraft:wolf 26.5 200.1 16.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,variant:"minecraft:ashen",CollarColor:5b,Owner:[I;1,2,3,4],equipment:{body:{id:"minecraft:wolf_armor",count:1,components:{"minecraft:dyed_color":255,"minecraft:damage":3}}},leash:[I;10,200,14]}
+summon minecraft:wolf 11.5 200.1 16.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,variant:"minecraft:ashen",CollarColor:5b,Owner:[I;1,2,3,4],equipment:{body:{id:"minecraft:wolf_armor",count:1,components:{"minecraft:dyed_color":255,"minecraft:damage":3}}},leash:[I;10,200,14]}
 summon minecraft:sheep 2.5 200.1 20.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,Color:5b,Sheared:1b}
 summon minecraft:goat 4.5 200.1 20.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,HasLeftHorn:0b,IsScreamingGoat:1b}
 summon minecraft:camel 6.5 200.1 20.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b}
@@ -170,10 +173,12 @@ summon minecraft:piglin 2.5 200.1 28.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b
 summon minecraft:hoglin 4.5 200.1 28.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,IsImmuneToZombification:1b}
 summon minecraft:iron_golem 6.5 200.1 28.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,PlayerCreated:1b}
 summon minecraft:snow_golem 8.5 200.1 28.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,Pumpkin:0b}
-summon minecraft:enderman 10.5 200.1 28.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,carriedBlockState:{id:"minecraft:grass_block",properties:{snowy:"false"}}}
+# Invulnerable: rain hurts it and every hit teleports it with an unseeded random, so the chunk it
+# ends in and the sculk sensors its teleports reach would differ from run to run.
+summon minecraft:enderman 10.5 200.1 28.5 {NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Silent:1b,carriedBlockState:{id:"minecraft:grass_block",properties:{snowy:"false"}}}
 summon minecraft:creeper 12.5 200.1 28.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,powered:1b,Fuse:30s,ExplosionRadius:3b}
 summon minecraft:pillager 14.5 200.1 28.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,PatrolLeader:1b,Patrolling:1b}
-summon minecraft:vex 16.5 200.1 28.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,life_ticks:1000000}
+summon minecraft:vex 16.5 200.1 28.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,NoGravity:1b,life_ticks:1000000}
 summon minecraft:rabbit 18.5 200.1 28.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,RabbitType:99}
 summon minecraft:mooshroom 20.5 200.1 28.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,Type:"brown"}
 summon minecraft:strider 22.5 200.1 28.5 {NoAI:1b,PersistenceRequired:1b,Silent:1b,equipment:{saddle:{id:"minecraft:saddle",count:1}}}
@@ -210,6 +215,9 @@ bossbar set test:b color red
 bossbar set test:b max 50
 bossbar set test:b value 20
 stopwatch create test:w
+random value 1..6 test:seq
+setblock 30 200 14 barrel
+loot insert 30 200 14 loot minecraft:chests/shipwreck_map
 execute in minecraft:the_end run summon minecraft:zombie 3 70 3 {NoAI:1b,PersistenceRequired:1b,Silent:1b,CustomName:"EndZed"}
 [player]
 tp ${PLAYER} 2.5 200 2.5 45 10

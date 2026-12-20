@@ -6,140 +6,39 @@
 //! [`Level::tick_block_entities`] in Vanilla's order: in the order their tickers were added,
 //! tickers added during a tick run from the next tick on.
 
-use soulshale_base::hash::{FxHashMap, FxHashSet};
+use crate::actions::{ExperienceOrbActions, Game};
+
+use soulshale_base::hash::FxHashMap;
 use soulshale_base::{BlockPos, ChunkPos};
+use soulshale_block::StateExt;
 use soulshale_chunk::slots::BlockEntityData;
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::TRIGGERED;
 use soulshale_nbt::{Compound, Tag};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::Level;
-use super::game_event::{GameEventListeners, Listener};
+use super::game_event::Listener;
 use super::timings::{BlockCost, Timer, Untimed};
 use crate::block::bell::Bell;
 use crate::block::lectern::Lectern;
-use crate::block::piston::MovingPiston;
 use crate::block::sculk::SculkSensor;
-use crate::item::ItemStack;
-use soulshale_protocol::text::Component;
 
 mod item_components;
 mod nbt;
+mod order;
+mod pass;
+mod update;
 pub use item_components::*;
 pub use nbt::*;
 
-/// The data of one block entity, by kind. Kinds whose behaviour does not exist yet have no
-/// variant; their blocks simply have no live block entity.
-#[derive(Clone, Debug, PartialEq)]
-pub enum BlockEntity {
-    /// `ComparatorBlockEntity`: the output signal.
-    Comparator {
-        /// `output`.
-        output: i32,
-    },
-    /// `PistonMovingBlockEntity`.
-    MovingPiston(Box<MovingPiston>),
-    /// `DaylightDetectorBlockEntity` (no data; it ticks).
-    DaylightDetector,
-    /// `BellBlockEntity`.
-    Bell(Bell),
-    /// `LecternBlockEntity`.
-    Lectern(Lectern),
-    /// `SculkSensorBlockEntity` and `CalibratedSculkSensorBlockEntity`.
-    SculkSensor(Box<SculkSensor>),
-    /// `HopperBlockEntity`: its stacks and the transfer timing.
-    Hopper(Box<crate::block::hopper::Hopper>),
-    /// Chests, trapped chests, barrels, shulker boxes, dispensers and droppers.
-    Container(Box<crate::block::container::Container>),
-    /// `EnderChestBlockEntity`: the viewers of the lid (the stacks are the player's).
-    EnderChest {
-        /// Players that have it open.
-        openers: i32,
-        /// A plugin keeps the lid open (Paper's `openersCounter.opened`; not saved).
-        plugin_open: bool,
-    },
-    /// Furnaces, blast furnaces and smokers.
-    Furnace(Box<crate::block::furnace::Furnace>),
-    /// Brewing stands.
-    BrewingStand(Box<crate::block::brewing::BrewingStand>),
-    /// Signs and hanging signs.
-    Sign(Box<crate::block::sign::Sign>),
-    /// Heads and skulls.
-    Skull(Box<crate::block::decor::Skull>),
-    /// Banners.
-    Banner(Box<crate::block::decor::Banner>),
-    /// Decorated pots.
-    DecoratedPot(Box<crate::block::pot::DecoratedPot>),
-    /// Chiseled bookshelves.
-    ChiseledBookshelf(Box<crate::block::bookshelf::Bookshelf>),
-    /// Campfires and soul campfires.
-    Campfire(Box<crate::block::campfire::Campfire>),
-    /// Suspicious sand and gravel.
-    Brushable(Box<crate::block::brushable::Brushable>),
-    /// Crafters.
-    Crafter(Box<crate::block::crafter::Crafter>),
-    /// Beacons.
-    Beacon(Box<crate::block::beacon::Beacon>),
-    /// Conduits.
-    Conduit(Box<crate::block::beacon::Conduit>),
-    /// `SpawnerBlockEntity` (`BaseSpawner`).
-    Spawner(Box<crate::block::spawner::MobSpawner>),
-    /// `TrialSpawnerBlockEntity`.
-    TrialSpawner(Box<crate::block::trial_spawner::TrialSpawner>),
-    /// `VaultBlockEntity`.
-    Vault(Box<crate::block::vault::Vault>),
-    /// `SculkShriekerBlockEntity`.
-    SculkShrieker(Box<crate::block::sculk_shrieker::Shrieker>),
-    /// `SculkCatalystBlockEntity` with its `SculkSpreader`.
-    SculkCatalyst(Box<crate::block::sculk_catalyst::Catalyst>),
-    /// `TheEndPortalBlockEntity` (no data; clients render the portal from it).
-    EndPortal,
-    /// `TheEndGatewayBlockEntity`.
-    EndGateway(crate::block::portal::Gateway),
-    /// `CommandBlockEntity` (impulse, chain and repeating command blocks).
-    CommandBlock(Box<crate::block::technical::command_block::CommandBlock>),
-    /// `StructureBlockEntity`.
-    StructureBlock(Box<crate::block::technical::structure_block::StructureBlock>),
-    /// `JigsawBlockEntity`.
-    Jigsaw(Box<crate::block::technical::jigsaw::Jigsaw>),
-    /// `TestBlockEntity`.
-    TestBlock(Box<crate::block::technical::test_block::TestBlock>),
-    /// `TestInstanceBlockEntity`.
-    TestInstance(Box<crate::block::technical::test_instance::TestInstance>),
-    /// `BeehiveBlockEntity` (beehives and bee nests).
-    Beehive(Box<crate::block::beehive::Beehive>),
-    /// `CreakingHeartBlockEntity`.
-    CreakingHeart(Box<crate::block::creaking_heart::CreakingHeart>),
-    /// `JukeboxBlockEntity`.
-    Jukebox(Box<crate::block::jukebox::Jukebox>),
-    /// `EnchantingTableBlockEntity`: its custom name.
-    EnchantingTable(Option<Box<Component>>),
-    /// `ShelfBlockEntity`.
-    Shelf(Box<Shelf>),
-    /// `CopperGolemStatueBlockEntity`: the components it keeps for the golem (its name).
-    CopperGolemStatue(Option<Box<Compound>>),
-    /// `PotentSulfurBlockEntity`: the eruption countdown.
-    PotentSulfur {
-        /// `countdown` (`waitingCountdown`).
-        countdown: i32,
-    },
-}
-
-/// `ShelfBlockEntity`: three stacks.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Shelf {
-    /// `Items`.
-    pub items: [ItemStack; 3],
-    /// `align_items_to_bottom`.
-    pub align_items_to_bottom: bool,
-}
+pub use crate::state::level::block_entity::{BlockEntities, BlockEntity, Shelf};
+use crate::state::level::block_entity::{Entry, Kept};
 
 impl Shelf {
     fn load(&mut self, nbt: &Compound) {
         self.items = Default::default();
         crate::block::container::load_items(nbt, &mut self.items);
-        self.align_items_to_bottom =
-            matches!(nbt.get("align_items_to_bottom"), Some(Tag::Byte(v)) if *v != 0);
+        self.align_items_to_bottom = nbt.get_bool_or("align_items_to_bottom", false);
     }
 
     fn save(&self, nbt: &mut Compound) {
@@ -155,32 +54,6 @@ impl Shelf {
 /// `pos`.
 pub type TickerFn = fn(&mut Level, BlockPos, BlockState);
 
-#[derive(Debug)]
-struct Entry {
-    entity: BlockEntity,
-    /// Which block entity instance this is: kept while the entry is replaced in place, new
-    /// when one is added where there was none (what Vanilla compares by object identity).
-    id: u32,
-    /// The ticker slot of this block entity, if it ticks.
-    ticker: Option<u32>,
-    /// What the block entity keeps without using it; boxed, so a block entity without any costs
-    /// one pointer.
-    kept: Option<Box<Kept>>,
-    /// [`BlockEntities::change_seq`] of the last mutable access or replacement.
-    changed: u64,
-}
-
-/// The saved data a live block entity keeps without using it.
-#[derive(Debug, Default)]
-struct Kept {
-    /// `BlockEntity.components`: the item components the block entity keeps without using them
-    /// (`item_name`, `lore`, `custom_data`, ...), in their saved form (`"components"`).
-    components: Compound,
-    /// Keys other servers add to block entity data ([`foreign_key`]): Bukkit's persistent data
-    /// (`PublicBukkitValues`) and Paper's own keys, kept as they were loaded and saved again.
-    foreign: Compound,
-}
-
 impl Kept {
     /// `kept` without what is empty, `None` when nothing is left.
     fn pruned(kept: Kept) -> Option<Box<Kept>> {
@@ -188,14 +61,16 @@ impl Kept {
     }
 }
 
-/// Whether a key of saved block entity data is one another server adds and Vanilla never reads:
-/// Bukkit's persistent data (`PublicBukkitValues`) and keys with a `Bukkit.`, `Paper.` or
-/// `Spigot.` prefix. Soulshale keeps them on the block entity and saves them again.
+/// Whether a key of saved block entity data is one another server or a mod adds and Vanilla
+/// never reads: Bukkit's persistent data (`PublicBukkitValues`), keys with a `Bukkit.`, `Paper.`
+/// or `Spigot.` prefix and mod data ([`crate::state::entities::mod_data_key`]). Soulshale keeps them
+/// on the block entity and saves them again.
 pub fn foreign_key(key: &str) -> bool {
     key == "PublicBukkitValues"
         || key.starts_with("Bukkit.")
         || key.starts_with("Paper.")
         || key.starts_with("Spigot.")
+        || crate::state::entities::mod_data_key(key)
 }
 
 /// The foreign keys ([`foreign_key`]) of saved block entity data; empty compounds are dropped.
@@ -207,37 +82,6 @@ fn foreign_of(nbt: &Compound) -> Compound {
         }
     }
     out
-}
-
-/// The block entities of a level, per chunk.
-#[derive(Debug, Default)]
-pub struct BlockEntities {
-    chunks: FxHashMap<ChunkPos, FxHashMap<BlockPos, Entry>>,
-    /// Chunks whose block entities changed in a way the stored list does not show yet
-    /// (removed or added ones); written back on save.
-    touched: FxHashSet<ChunkPos>,
-    /// `blockEntityTickers`: positions and slot ids in tick order; a slot is live while the
-    /// entry at its position still holds its id.
-    tickers: Vec<(BlockPos, u32)>,
-    /// `pendingBlockEntityTickers`.
-    pending: Vec<(BlockPos, u32)>,
-    next_ticker: u32,
-    /// The next [`Entry::id`].
-    next_id: u32,
-    /// Game event listeners, of block entities and (later) entities.
-    pub(super) listeners: GameEventListeners,
-    /// The number of loaded End gateways: entities look for gateways around them only while
-    /// there are any.
-    gateways: usize,
-    /// The number of moving pistons (`PistonMovingBlockEntity`), whose collision boxes change
-    /// without a block change.
-    moving_pistons: usize,
-    /// Bumped whenever a shulker box lid moves, which changes the box's collision shape
-    /// without a block change.
-    lid_epoch: u64,
-    /// Bumped by every mutable access to a block entity and every replacement: sleeping
-    /// hoppers wake when a block entity they depend on has a newer [`Entry::changed`].
-    change_seq: u64,
 }
 
 impl BlockEntities {
@@ -269,13 +113,27 @@ impl BlockEntities {
     }
 
     /// The block entity at `pos`, mutably, without counting as a change: only for data no
-    /// other block entity's behaviour reads (a hopper's own timing).
+    /// other block entity's behaviour reads (timers, a lid; hoppers read the slots only).
     #[inline]
     pub(crate) fn get_mut_unchanged(&mut self, pos: BlockPos) -> Option<&mut BlockEntity> {
         self.chunks
             .get_mut(&pos.chunk())?
             .get_mut(&pos)
             .map(|e| &mut e.entity)
+    }
+
+    /// Counts the block entity at `pos` as changed ([`Self::changed`]): for tickers that
+    /// change their timers unchanged and their slots now and then.
+    #[inline]
+    pub(crate) fn mark_changed(&mut self, pos: BlockPos) {
+        if let Some(entry) = self
+            .chunks
+            .get_mut(&pos.chunk())
+            .and_then(|chunk| chunk.get_mut(&pos))
+        {
+            self.change_seq += 1;
+            entry.changed = self.change_seq;
+        }
     }
 
     /// The change sequence: grows with every mutable access to a block entity and every
@@ -345,7 +203,10 @@ impl BlockEntities {
                 self.pending.push((pos, id));
                 Some(id)
             }
-            (false, _) => None,
+            (false, old) => {
+                self.ticker_deaths += usize::from(old.is_some());
+                None
+            }
         };
         let new_listener = listener_of(pos, &entity);
         self.change_seq += 1;
@@ -395,6 +256,7 @@ impl BlockEntities {
         let chunk = pos.chunk();
         let entries = self.chunks.get_mut(&chunk)?;
         let removed = entries.remove(&pos)?;
+        self.ticker_deaths += usize::from(removed.ticker.is_some());
         if entries.is_empty() {
             self.chunks.remove(&chunk);
         }
@@ -679,7 +541,7 @@ pub fn new_block_entity(state: BlockState) -> Option<BlockEntity> {
     } else if block == ids::CRAFTER {
         Some(BlockEntity::Crafter(Box::new(
             crate::block::crafter::Crafter {
-                triggered: state.value("triggered") == Some("true"),
+                triggered: state.get(TRIGGERED) == Some(true),
                 ..Default::default()
             },
         )))
@@ -786,7 +648,7 @@ fn is_valid(entity: &BlockEntity, state: BlockState) -> bool {
 /// `shouldChangedStateKeepBlockEntity`: copper chests and copper golem statues keep their block
 /// entity (stacks, components) when they weather, get waxed or scraped.
 fn keeps_block_entity(old: BlockState, new: BlockState) -> bool {
-    let tags = &soulshale_worldgen::behaviour::tags().blocks;
+    let tags = &soulshale_block::tags().blocks;
     (tags.copper_chests.contains(old) && tags.copper_chests.contains(new))
         || (is_golem_statue(new.block()) && tags.copper_golem_statues.contains(old))
 }
@@ -830,6 +692,7 @@ impl Level {
         new: BlockState,
         pos: BlockPos,
         flags: u32,
+        drops: Option<&mut crate::block::drops::BreakDrops>,
     ) {
         if old.block() != new.block()
             && old.block().info().block_entity != u16::MAX
@@ -846,12 +709,16 @@ impl Level {
                     crate::block::chest_loot::unpack(self, pos, None);
                 }
                 if let Some(entity) = self.block_entities.get(pos).cloned() {
-                    crate::block::container::pre_remove_side_effects(self, pos, old, &entity);
+                    let mut immediate = crate::block::drops::BreakDrops::default();
+                    let drops = drops.unwrap_or(&mut immediate);
+                    crate::block::container::pre_remove_side_effects(
+                        drops, self, pos, old, &entity,
+                    );
                     if let BlockEntity::Lectern(lectern) = &entity {
-                        crate::block::lectern::drop_book(self, pos, old, lectern);
+                        crate::block::lectern::drop_book(drops, self, pos, old, lectern);
                     }
                     if let BlockEntity::Jukebox(_) = entity {
-                        crate::block::jukebox::pop_out_the_item(self, pos);
+                        crate::block::jukebox::eject_into(drops, self, pos);
                     }
                     if let BlockEntity::SculkShrieker(_) = entity {
                         crate::block::sculk_shrieker::pre_remove(self, pos, old);
@@ -861,8 +728,8 @@ impl Level {
                     }
                     if let BlockEntity::Furnace(_) = entity {
                         let at = crate::block::furnace::center(pos);
-                        let cause = crate::paper_more::orb_cause(
-                            soulshale_abi::entities::xp_orb_reason::FURNACE,
+                        let cause = crate::output::orb_cause(
+                            crate::hooks::codes::xp_orb_reason::FURNACE,
                             0,
                             0,
                         );
@@ -873,17 +740,14 @@ impl Level {
                 }
             }
             // `setRemoved`, also without the side effects.
-            match self.block_entities.remove(pos) {
-                Some(BlockEntity::Jukebox(_)) => crate::block::jukebox::removed(self, pos, old),
-                Some(BlockEntity::Beacon(_)) => crate::block::beacon::removed(self, pos),
-                _ => {}
-            }
+            let removed = self.block_entities.remove(pos);
+            self.finish_removal(pos, old, removed.as_ref());
         }
     }
 
     /// `ExperienceOrb.award(level, pos, amount)`: experience orbs at `pos`.
     pub fn award_experience(&mut self, pos: soulshale_base::Vec3, amount: i32) {
-        crate::experience_orb::award(self, pos, amount);
+        Game::award(self, pos, amount);
     }
 
     /// The block entity part of `LevelChunk.setBlockState` after `onPlace`: a block with a
@@ -920,43 +784,71 @@ impl Level {
         }
     }
 
+    /// The pass, with the chunk of each ticker asked once per run of tickers in it
+    /// ([`pass::ChunkMemo`]): tickers of a chunk that does not tick are passed over without
+    /// looking up their slot, so a dead one among them leaves the list only once its chunk
+    /// ticks, unloads or the dead slots add up ([`BlockEntities::ticker_deaths`]). It never
+    /// runs, so the tickers that run, their order and their checks are Vanilla's.
     fn tick_block_entities_with<T: Timer>(&mut self, timer: &mut T) {
         let store = &mut self.block_entities;
         let pending = std::mem::take(&mut store.pending);
         store.tickers.extend(pending);
+        let sweep = store.ticker_deaths > store.tickers.len() / 16 + 64;
+        if sweep {
+            store.ticker_deaths = 0;
+        }
+        let mut memo = pass::ChunkMemo::default();
         let mut index = 0;
         let mut kept = 0;
         while index < self.block_entities.tickers.len() {
             let (pos, id) = self.block_entities.tickers[index];
             index += 1;
-            let ticker = match self.block_entities.entry(pos) {
-                Some(entry) if entry.ticker == Some(id) => ticker_of(&entry.entity),
-                _ => continue,
+            let keep = match memo.of(self, pos.chunk()) {
+                pass::Chunk::Gone => false,
+                pass::Chunk::Idle if !sweep => true,
+                pass::Chunk::Idle => self
+                    .block_entities
+                    .entry(pos)
+                    .is_some_and(|entry| entry.ticker == Some(id)),
+                pass::Chunk::Ticks => self.tick_ticker(timer, pos, id),
             };
-            let tickers = &mut self.block_entities.tickers;
-            tickers[kept] = (pos, id);
-            kept += 1;
-            let Some(ticker) = ticker else {
-                continue;
-            };
-            // `LevelChunk.isTicking`: inside the world border and in a ticking chunk.
-            if !self.border.is_block_within_bounds(pos) || !self.is_block_ticking(pos.chunk()) {
-                continue;
-            }
-            let state = self.block(pos);
-            if self
-                .block_entities
-                .get(pos)
-                .is_some_and(|entity| is_valid(entity, state))
-            {
-                let mark = timer.start();
-                ticker(self, pos, state);
-                timer.record(pos, mark, || {
-                    BlockCost::BlockEntity(state.block().info().block_entity)
-                });
+            if keep {
+                self.block_entities.tickers[kept] = (pos, id);
+                kept += 1;
             }
         }
         self.block_entities.tickers.truncate(kept);
+    }
+
+    /// One ticker `(pos, id)` in a block ticking chunk: it runs if its slot is live, it is
+    /// inside the world border and its block fits its block entity. Returns whether it stays
+    /// in the list (its slot is live).
+    #[inline]
+    fn tick_ticker<T: Timer>(&mut self, timer: &mut T, pos: BlockPos, id: u32) -> bool {
+        let ticker = match self.block_entities.entry(pos) {
+            Some(entry) if entry.ticker == Some(id) => ticker_of(&entry.entity),
+            _ => return false,
+        };
+        let Some(ticker) = ticker else {
+            return true;
+        };
+        // `LevelChunk.isTicking`: inside the world border (the chunk ticks).
+        if !self.border.is_block_within_bounds(pos) {
+            return true;
+        }
+        let state = self.block(pos);
+        if self
+            .block_entities
+            .get(pos)
+            .is_some_and(|entity| is_valid(entity, state))
+        {
+            let mark = timer.start();
+            ticker(self, pos, state);
+            timer.record(pos, mark, || {
+                BlockCost::BlockEntity(state.block().info().block_entity)
+            });
+        }
+        true
     }
 }
 
@@ -1039,25 +931,10 @@ impl Level {
             return false;
         }
         if modelled(state) {
-            let Some(mut entity) = load(state, nbt) else {
+            let Some(entity) = load(self.game_data(), state, nbt) else {
                 return false;
             };
-            // `SignBlockEntity.loadAdditional` in a level: `resolveLines`.
-            if let BlockEntity::Sign(sign) = &mut entity {
-                crate::block::sign::resolve_lines(self, pos, sign);
-            }
-            let previous_auto = match self.block_entities.get(pos) {
-                Some(BlockEntity::CommandBlock(c)) => Some(c.auto),
-                _ => None,
-            };
-            let statue = matches!(entity, BlockEntity::CopperGolemStatue(_));
-            self.block_entities.insert(pos, entity);
-            if !statue {
-                self.block_entities
-                    .set_kept_components(pos, saved_components(nbt));
-            }
-            self.block_entities.set_kept_foreign(pos, foreign_of(nbt));
-            crate::block::technical::command_block::loaded(self, pos, previous_auto);
+            self.install_entity(pos, entity, nbt, None, state);
         } else {
             let mut data = nbt.clone();
             for key in ["id", "x", "y", "z"] {
@@ -1097,12 +974,19 @@ impl Level {
     ///
     /// `runPostLoad` puts them into the chunk's `Object2ObjectOpenHashMap<BlockPos,
     /// BlockEntity>` in stored order, then `registerAllBlockEntitiesAfterLevelLoad` adds their tickers in the map's
-    /// iteration order: that is the order they tick in.
+    /// iteration order: that is the order they tick in. A chunk stored before `Full` has them
+    /// pending instead: `postProcessGeneration` creates them in the order of its
+    /// `java.util.HashMap`.
     pub(super) fn load_block_entities(&mut self, chunk: ChunkPos) {
         let Some(stored) = self.chunks.chunk(chunk).map(|c| c.block_entities.clone()) else {
             return;
         };
-        let order = fastutil_map_order(&stored.iter().map(|d| d.pos).collect::<Vec<_>>());
+        let positions = stored.iter().map(|d| d.pos).collect::<Vec<_>>();
+        let order = if self.chunks.take_block_entities_pending(chunk) {
+            pending_map_order(&positions)
+        } else {
+            fastutil_map_order(&positions)
+        };
         for data in order.into_iter().map(|i| &stored[i]) {
             let state = self.block(data.pos);
             if data.kind != Some(state.block().info().block_entity)
@@ -1117,7 +1001,7 @@ impl Level {
             else {
                 continue;
             };
-            if let Some(entity) = load(state, &nbt) {
+            if let Some(entity) = load(self.game_data(), state, &nbt) {
                 let statue = matches!(entity, BlockEntity::CopperGolemStatue(_));
                 self.block_entities.insert(data.pos, entity);
                 if !statue && let Some(kept) = saved_components(&nbt) {
@@ -1184,11 +1068,11 @@ impl Level {
         let mut chunks = std::mem::take(&mut self.chunk_scratch);
         chunks.clear();
         self.chunks.unloading_next_tick(&mut chunks);
-        if let Some(hooks) = self.hooks_for(soulshale_abi::events::event::CHUNK_UNLOAD) {
+        if let Some(hooks) = self.hooks_for(crate::hooks::EventKind::ChunkUnload) {
             for &chunk in &chunks {
                 let mut ev = crate::hooks::Event {
                     pos: BlockPos::new(chunk.x, 0, chunk.z),
-                    ..crate::hooks::Event::new(soulshale_abi::events::event::CHUNK_UNLOAD)
+                    ..crate::hooks::Event::new(crate::hooks::EventKind::ChunkUnload)
                 };
                 hooks.event(crate::hooks::HookWorld::of(self), &mut ev);
             }
@@ -1203,12 +1087,7 @@ impl Level {
             }
         }
         chunks.clear();
-        self.chunks.take_promoted(&mut chunks);
-        for &chunk in &chunks {
-            self.take_generation_entities(chunk);
-            self.load_block_entities(chunk);
-        }
-        self.chunks_loaded_event(&chunks);
+        self.finish_promotions(&mut chunks);
         self.apply_visibility();
         self.chunk_scratch = chunks;
     }
@@ -1223,13 +1102,7 @@ impl Level {
         if !self.chunks.promote_between_ticks(chunks) {
             return false;
         }
-        let mut promoted = Vec::new();
-        self.chunks.take_promoted(&mut promoted);
-        for &chunk in &promoted {
-            self.take_generation_entities(chunk);
-            self.load_block_entities(chunk);
-        }
-        self.chunks_loaded_event(&promoted);
+        self.finish_promotions(&mut Vec::new());
         self.apply_visibility();
         self.post_process();
         true
@@ -1244,27 +1117,43 @@ impl Level {
     /// [`Chunks::apply_tickets_between_ticks`]: soulshale_world::chunks::Chunks::apply_tickets_between_ticks
     pub fn apply_tickets_between_ticks(&mut self) {
         self.chunks.apply_tickets_between_ticks();
-        let mut promoted = Vec::new();
-        self.chunks.take_promoted(&mut promoted);
-        for &chunk in &promoted {
-            self.take_generation_entities(chunk);
-            self.load_block_entities(chunk);
-        }
-        self.chunks_loaded_event(&promoted);
+        self.finish_promotions(&mut Vec::new());
         self.apply_visibility();
         self.post_process();
     }
 
+    /// Makes saved ticket chunks readable before the world opens. Preparation may run on a
+    /// worker before the world is attached, so leave notifications to the usual owner.
+    pub fn prepare_chunk_runtime(&mut self) {
+        self.chunks.prepare_tick();
+        let mut prepared = std::mem::take(&mut self.prepared_chunks);
+        self.activate_promoted(&mut prepared);
+        self.prepared_chunks = prepared;
+    }
+
+    fn activate_promoted(&mut self, chunks: &mut Vec<ChunkPos>) {
+        let start = chunks.len();
+        self.chunks.take_promoted(chunks);
+        for &chunk in &chunks[start..] {
+            self.take_generation_entities(chunk);
+            self.load_block_entities(chunk);
+        }
+    }
+
     /// Fires `CHUNK_LOAD` for chunks that became live (`flags` 1: generated now).
-    pub(super) fn chunks_loaded_event(&self, chunks: &[ChunkPos]) {
-        let Some(hooks) = self.hooks_for(soulshale_abi::events::event::CHUNK_LOAD) else {
+    pub(super) fn finish_promotions(&mut self, chunks: &mut Vec<ChunkPos>) {
+        if !self.prepared_chunks.is_empty() {
+            std::mem::swap(chunks, &mut self.prepared_chunks);
+        }
+        self.activate_promoted(chunks);
+        let Some(hooks) = self.hooks_for(crate::hooks::EventKind::ChunkLoad) else {
             return;
         };
-        for &chunk in chunks {
+        for &chunk in chunks.iter() {
             let mut ev = crate::hooks::Event {
                 pos: BlockPos::new(chunk.x, 0, chunk.z),
                 flags: u32::from(self.chunks.generated_now(chunk)),
-                ..crate::hooks::Event::new(soulshale_abi::events::event::CHUNK_LOAD)
+                ..crate::hooks::Event::new(crate::hooks::EventKind::ChunkLoad)
             };
             hooks.event(crate::hooks::HookWorld::of(self), &mut ev);
         }
@@ -1280,7 +1169,7 @@ impl Level {
     /// (`PersistentEntitySectionManager.saveAll`).
     pub fn save(&mut self, flush: bool) {
         if flush {
-            self.tick_entity_manager();
+            self.load_pending_entities();
         }
         let mut chunks: Vec<ChunkPos> = self.block_entities.chunks.keys().copied().collect();
         chunks.extend(self.block_entities.touched.iter().copied());
@@ -1315,9 +1204,41 @@ impl Level {
     }
 }
 
+/// `BlockEntity.getUpdatePacket` of the block entity at `pos`: its client data, `None` without
+/// a block entity there or for kinds whose client data is empty.
+pub fn update_packet(
+    level: &Level,
+    pos: BlockPos,
+) -> Option<soulshale_protocol::packets::play::clientbound::BlockEntityData> {
+    let entity = level.block_entity(pos)?;
+    let state = level.block(pos);
+    let kind = state.block().info().block_entity;
+    if kind == u16::MAX {
+        return None;
+    }
+    let tag = update_tag(entity, state)?;
+    let mut nbt = Vec::new();
+    soulshale_nbt::write::write_network_compound(&tag, &mut nbt).ok()?;
+    Some(
+        soulshale_protocol::packets::play::clientbound::BlockEntityData {
+            pos,
+            kind: i32::from(kind),
+            nbt,
+        },
+    )
+}
+
 /// `BlockEntity.getUpdateTag`: what clients see of a block entity, `None` for kinds whose
 /// client data is empty.
 pub fn update_tag(entity: &BlockEntity, state: BlockState) -> Option<Compound> {
+    // Vanilla's tags are hash maps: their entries go out in hash order.
+    let mut tag = update_tag_entries(entity, state)?;
+    tag.sort_java_hash_order_deep();
+    Some(tag)
+}
+
+/// The entries of [`update_tag`].
+fn update_tag_entries(entity: &BlockEntity, state: BlockState) -> Option<Compound> {
     match entity {
         BlockEntity::Sign(sign) => {
             let mut nbt = Compound::new();

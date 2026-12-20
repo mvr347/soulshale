@@ -1,14 +1,13 @@
-//! The operator subcommands of `soulshale`: `players`, `ping`, `worlds`, `save`, `vanish`,
-//! `maintenance`, `restart`, `backup`, `pregen` and `dump`. What changes the server runs on the
-//! global owner and answers a moment later; what only reads costs nothing while nobody asks.
+//! The operator subcommands of `soulshale`: `players`, `ping`, `worlds`, `restart`, `backup`
+//! (with `backup save`), `pregen` and `dump`. What changes the server runs on the global owner
+//! and answers a moment later; what only reads costs nothing while nobody asks.
 
+use soulshale_platform::time::{Duration, SystemTime};
 use std::fmt::Write as _;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
 
 use soulshale_command::error::CommandError;
 use soulshale_command::{Parsed, Source as _};
-use soulshale_game::commands::{CommandId, SoulshaleOp};
+use soulshale_command_exec::syntax::{CommandId, SoulshaleOp};
 use soulshale_protocol::text::style;
 use soulshale_protocol::text::{ClickEvent, Component, HoverEvent};
 
@@ -17,7 +16,7 @@ use super::soulshale_cmd::{arg, count, err, name, not_running, plain, short, t, 
 use super::soulshale_debug::{client_short, client_text, ping_value};
 use super::source::CommandSource;
 use crate::global::Global;
-use crate::operator::{maintenance, restart, vanish};
+use crate::operator::restart;
 use crate::player_list::Uuid;
 use crate::server::Server;
 use crate::world::WorldId;
@@ -28,20 +27,17 @@ pub(crate) fn run(
     parsed: &Parsed<CommandId>,
     source: &CommandSource,
     env: &mut Env<'_>,
+    server: &crate::frame::Frame,
 ) -> Result<i32, CommandError> {
-    let global = env.global;
+    let global = &*server.global;
+    let frame = &server.shared();
     match op {
         SoulshaleOp::Players => Ok(players(source, global, page(parsed))),
         SoulshaleOp::Ping => ping(parsed, source, env),
-        SoulshaleOp::Worlds => worlds(source, global),
-        SoulshaleOp::SaveStatus => save_status(source, global),
-        SoulshaleOp::Vanish => vanish_cmd(parsed, source, env),
-        SoulshaleOp::Maintenance
-        | SoulshaleOp::MaintenanceOn
-        | SoulshaleOp::MaintenanceKick
-        | SoulshaleOp::MaintenanceOff => maintenance_cmd(op, parsed, source, global),
+        SoulshaleOp::Worlds => worlds(source, frame),
+        SoulshaleOp::BackupSave => save_status(source, frame),
         SoulshaleOp::Restart | SoulshaleOp::RestartCancel | SoulshaleOp::RestartUpdate => {
-            super::restart_cmd::run(op, parsed, source, global)
+            super::restart_cmd::run(op, parsed, source, frame)
         }
         SoulshaleOp::BackupNow
         | SoulshaleOp::BackupStatus
@@ -49,40 +45,32 @@ pub(crate) fn run(
         | SoulshaleOp::BackupRestore
         | SoulshaleOp::BackupRestoreConfirm
         | SoulshaleOp::BackupRestoreCancel
-        | SoulshaleOp::BackupExport => super::backup_cmd::run(op, parsed, source, global),
+        | SoulshaleOp::BackupExport => super::backup_cmd::run(op, parsed, source, frame),
         SoulshaleOp::PregenStart
         | SoulshaleOp::PregenConfirm
         | SoulshaleOp::PregenStatus
         | SoulshaleOp::PregenPause
         | SoulshaleOp::PregenResume
-        | SoulshaleOp::PregenCancel => super::pregen_cmd::run(op, parsed, source, global),
-        SoulshaleOp::TrimStart
-        | SoulshaleOp::TrimConfirm
-        | SoulshaleOp::TrimStatus
-        | SoulshaleOp::TrimPause
-        | SoulshaleOp::TrimResume
-        | SoulshaleOp::TrimCancel
-        | SoulshaleOp::TrimUndo
-        | SoulshaleOp::TrimPurge => super::trim_cmd::run(op, parsed, source, global),
-        SoulshaleOp::Dump => dump(source, global),
+        | SoulshaleOp::PregenCancel => super::pregen_cmd::run(op, parsed, source, global, frame),
+        SoulshaleOp::Dump => dump(source, frame),
         _ => Err(err("unknown", "Unknown subcommand")),
     }
 }
 
 /// Runs `task` on the global owner with the source.
 pub(super) fn on_server(
-    global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
     source: &CommandSource,
     task: impl FnOnce(&mut Server, &CommandSource) + Send + 'static,
 ) -> Result<i32, CommandError> {
-    let handle = global.handle.get().ok_or_else(not_running)?;
+    let handle = frame.handle.get().ok_or_else(not_running)?;
     let source = source.clone();
     handle.run_global(move |server| task(server, &source));
     Ok(1)
 }
 
 pub(super) fn reply(source: &CommandSource, line: Component) {
-    source.send_system(&source.global, line);
+    source.send_system(&source.global(), line);
 }
 
 /// Entries per page of `players` and `backup list`.
@@ -113,10 +101,10 @@ pub(super) fn file(path: &std::path::Path) -> Component {
 /// `soulshale players [<page>]`: the players with ping, client and world, by name; a click
 /// shows a player's debug.
 fn players(source: &CommandSource, global: &Global, page: usize) -> i32 {
-    let mut list = global.players.snapshot();
+    let mut list = global.roster.players.snapshot();
     list.sort_by_key(|p| p.name.to_lowercase());
     // Addresses only for those who may see them in `debug` too.
-    let addresses = source.permission_level() >= soulshale_game::commands::level::OWNERS;
+    let addresses = source.permission_level() >= soulshale_command_exec::syntax::level::OWNERS;
     let (entries, page, pages) = style::page(&list, page, PER_PAGE);
     reply(
         source,
@@ -126,7 +114,7 @@ fn players(source: &CommandSource, global: &Global, page: usize) -> i32 {
                 "Players online: %s/%s",
                 vec![
                     plain(list.len().to_string()),
-                    plain(global.players.max_players().to_string()),
+                    plain(global.roster.players.max_players().to_string()),
                 ],
             ),
             page,
@@ -140,7 +128,7 @@ fn players(source: &CommandSource, global: &Global, page: usize) -> i32 {
         );
     }
     for p in entries {
-        let world = global.dimensions.name_or_overworld(p.world);
+        let world = global.world.dimensions.name_or_overworld(p.world);
         let mut hover = format!(
             "{}\n{}\n{}",
             p.uuid,
@@ -151,16 +139,13 @@ fn players(source: &CommandSource, global: &Global, page: usize) -> i32 {
             let _ = write!(hover, "\n{}", p.ip);
         }
         hover.push_str("\nClick for details");
-        let mut line = style::item(style::name(p.name.clone()))
+        let line = style::item(style::name(p.name.clone()))
             .append(style::separator())
             .append(ping_value(p.sink.latency_ms()))
             .append(style::separator())
             .append(style::value(client_short(p.bedrock, p.details.as_deref())))
             .append(style::separator())
             .append(style::colored(short(world), style::TEXT));
-        if global.players.is_vanished(p.uuid.0) {
-            line = line.append(style::colored(" (vanished)", style::DECOR));
-        }
         reply(
             source,
             style::run(
@@ -207,6 +192,7 @@ fn ping(
             .ok_or_else(|| err("ping.player", "Only players have a ping"))?,
     };
     let entry = global
+        .roster
         .players
         .snapshot()
         .into_iter()
@@ -270,12 +256,15 @@ fn save_text(save: (usize, Option<usize>, usize)) -> String {
 }
 
 /// `soulshale worlds`: the loaded worlds; a click teleports to the center of a world.
-fn worlds(source: &CommandSource, global: &Global) -> Result<i32, CommandError> {
-    on_server(global, source, |server, source| {
+fn worlds(
+    source: &CommandSource,
+    frame: &std::sync::Arc<crate::frame::Frame>,
+) -> Result<i32, CommandError> {
+    on_server(frame, source, |server, source| {
         server.gather_worlds(world_facts, {
             let source = source.clone();
             move |facts| {
-                let global = Arc::clone(&source.global);
+                let global = source.global();
                 reply(
                     &source,
                     style::header(t(
@@ -285,8 +274,9 @@ fn worlds(source: &CommandSource, global: &Global) -> Result<i32, CommandError> 
                     )),
                 );
                 for f in facts {
-                    let kind = global.dimensions.kind(f.id).unwrap_or("?").to_owned();
-                    let (view, simulation) = global.dimensions.distances(f.id).unwrap_or((0, 0));
+                    let kind = global.world.dimensions.kind(f.id).unwrap_or("?").to_owned();
+                    let (view, simulation) =
+                        global.world.dimensions.distances(f.id).unwrap_or((0, 0));
                     let hover = format!(
                         "{}\nType: {kind}\nFull chunks: {}\nView distance: {view}, simulation \
                          distance: {simulation}\nSaving: {}\nClick to teleport to its center",
@@ -321,11 +311,15 @@ fn worlds(source: &CommandSource, global: &Global) -> Result<i32, CommandError> 
     })
 }
 
-/// `soulshale save [status]`: what the worlds still have to write.
-fn save_status(source: &CommandSource, global: &Global) -> Result<i32, CommandError> {
-    on_server(global, source, |server, source| {
+/// `soulshale backup save`: what the worlds still have to write.
+fn save_status(
+    source: &CommandSource,
+    frame: &std::sync::Arc<crate::frame::Frame>,
+) -> Result<i32, CommandError> {
+    on_server(frame, source, |server, source| {
         let auto = server
             .global()
+            .world
             .level
             .auto_save
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -389,122 +383,8 @@ fn save_status(source: &CommandSource, global: &Global) -> Result<i32, CommandEr
     })
 }
 
-/// `soulshale vanish [<player>]`: vanishes the player (itself without an argument) or shows
-/// it again; another player needs `soulshale.command.vanish.others`.
-fn vanish_cmd(
-    parsed: &Parsed<CommandId>,
-    source: &CommandSource,
-    env: &mut Env<'_>,
-) -> Result<i32, CommandError> {
-    let (uuid, who) = if let Some(selector) = parsed.args.selector("player") {
-        let target = super::select::single(env, source, selector)?;
-        if target.uuid != source.uuid().unwrap_or(0) && !source.meets(&vanish::others_requirement())
-        {
-            return Err(err("vanish.others", "You may not vanish other players"));
-        }
-        (target.uuid, target.name.clone())
-    } else {
-        let uuid = source
-            .uuid()
-            .ok_or_else(|| err("vanish.player", "Only players can vanish"))?;
-        (uuid, source.display_name().plain())
-    };
-    on_server(env.global, source, move |server, source| {
-        let global = server.global();
-        let vanished = !global.players.is_vanished(uuid);
-        let line = match vanish::set(global, uuid, vanished) {
-            vanish::Outcome::Cancelled => {
-                style::error(t("vanish.cancelled", "A plugin prevented it", vec![]))
-            }
-            _ if vanished => style::success(t("vanish.on", "%s is vanished", vec![name(who)])),
-            _ => style::success(t("vanish.off", "%s is visible again", vec![name(who)])),
-        };
-        reply(source, line);
-    })
-}
-
-/// `soulshale maintenance [on [<reason>] | kick [<reason>] | off]`.
-fn maintenance_cmd(
-    op: SoulshaleOp,
-    parsed: &Parsed<CommandId>,
-    source: &CommandSource,
-    global: &Global,
-) -> Result<i32, CommandError> {
-    if op == SoulshaleOp::Maintenance {
-        let on = global.operator.maintenance();
-        let label = t("maintenance", "Maintenance mode", vec![]);
-        reply(source, style::header(label.clone()));
-        let (state, button) = match &on {
-            Some(_) => (
-                style::warning(Component::text("on")),
-                style::button(
-                    Component::text("Turn off"),
-                    Component::text("/soulshale maintenance off"),
-                    ClickEvent::SuggestCommand("/soulshale maintenance off".to_owned()),
-                ),
-            ),
-            None => (
-                style::success(Component::text("off")),
-                style::button(
-                    Component::text("Turn on"),
-                    Component::text("/soulshale maintenance on [<reason>]"),
-                    ClickEvent::SuggestCommand("/soulshale maintenance on ".to_owned()),
-                ),
-            ),
-        };
-        reply(
-            source,
-            style::field(t("maintenance.state", "State", vec![]), state),
-        );
-        if let Some(reason) = on.filter(|r| !r.is_empty()) {
-            reply(
-                source,
-                style::field(
-                    t("maintenance.reason", "Reason", vec![]),
-                    style::value(reason),
-                ),
-            );
-        }
-        reply(source, button);
-        return Ok(i32::from(global.operator.maintenance_on()));
-    }
-    let reason = (op != SoulshaleOp::MaintenanceOff)
-        .then(|| parsed.args.string("reason").cloned().unwrap_or_default());
-    let kick = op == SoulshaleOp::MaintenanceKick;
-    on_server(global, source, move |server, source| {
-        let on = reason.is_some();
-        let line = match maintenance::set(server, reason.as_deref(), kick) {
-            maintenance::Outcome::Cancelled => {
-                style::error(t("maintenance.cancelled", "A plugin prevented it", vec![]))
-            }
-            maintenance::Outcome::Unchanged if on => style::warning(t(
-                "maintenance.already_on",
-                "Maintenance mode is already on",
-                vec![],
-            )),
-            maintenance::Outcome::Unchanged => style::warning(t(
-                "maintenance.already_off",
-                "Maintenance mode is already off",
-                vec![],
-            )),
-            maintenance::Outcome::Changed(kicked) if on && kicked > 0 => style::success(t(
-                "maintenance.kicked",
-                "Maintenance mode is on, %s players kicked",
-                vec![value(kicked.to_string())],
-            )),
-            maintenance::Outcome::Changed(_) if on => {
-                style::success(t("maintenance.enabled", "Maintenance mode is on", vec![]))
-            }
-            maintenance::Outcome::Changed(_) => {
-                style::success(t("maintenance.disabled", "Maintenance mode is off", vec![]))
-            }
-        };
-        reply(source, line);
-    })
-}
-
 pub(super) fn age_text(at: SystemTime) -> String {
-    let secs = SystemTime::now()
+    let secs = soulshale_platform::time::wall()
         .duration_since(at)
         .map_or(0, |d| d.as_secs());
     format!("{} ago", readable_duration(secs))
@@ -558,8 +438,11 @@ pub(super) fn took_text(took: Duration) -> String {
 }
 
 /// `soulshale dump`: a zip for bug reports in `dumps/`.
-fn dump(source: &CommandSource, global: &Global) -> Result<i32, CommandError> {
-    on_server(global, source, |server, source| {
+fn dump(
+    source: &CommandSource,
+    frame: &std::sync::Arc<crate::frame::Frame>,
+) -> Result<i32, CommandError> {
+    on_server(frame, source, |server, source| {
         reply(
             source,
             style::text(t("dump.writing", "Writing the dump...", vec![])),

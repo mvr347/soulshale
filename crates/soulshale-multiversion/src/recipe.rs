@@ -404,8 +404,15 @@ impl Items<'_> {
                 }
             }
             "tag" => {
-                // Tag contents are unknown here (the server sends direct lists).
-                r.string(io::MAX_STRING)?;
+                let tag = r.string(io::MAX_STRING)?;
+                for &id in self.regs.item_tags.get(tag).into_iter().flatten() {
+                    let item = self.id("minecraft:item", id).unwrap_or(1);
+                    let mut s = Vec::with_capacity(5);
+                    write_varint(&mut s, 1);
+                    write_varint(&mut s, item);
+                    s.extend_from_slice(&[0, 0]);
+                    stacks.push(s);
+                }
             }
             "smithing_trim" => {
                 self.old_stacks(r, stacks, depth)?;
@@ -539,6 +546,8 @@ pub(crate) struct OldBook {
     book: BTreeMap<i32, (Vec<u8>, Vec<u8>)>,
     /// Book settings: open and filtering of the four book types.
     settings: [u8; 8],
+    /// `recipe` packets (bodies after the id) of the unlocks not yet sent ([`OldBook::flush`]).
+    unlocks: Vec<Vec<u8>>,
 }
 
 impl OldBook {
@@ -628,21 +637,14 @@ impl OldBook {
         }
     }
 
-    /// `recipe_book_add` → the old `update_recipes` with every recipe the book now has (body
-    /// after the id in `out`) and the `recipe` packet that unlocks the new ones (body after
-    /// the id in `unlock`).
-    pub(crate) fn add(
-        &mut self,
-        items: &Items<'_>,
-        r: &mut Reader<'_>,
-        out: &mut Vec<u8>,
-        unlock: &mut Vec<u8>,
-    ) -> Result<()> {
+    /// `recipe_book_add`: the book takes the entries at once; the client learns them with the
+    /// next [`flush`](Self::flush), so several unlocks of one tick resend the recipes once.
+    pub(crate) fn add(&mut self, items: &Items<'_>, r: &mut Reader<'_>) -> Result<()> {
         let n = io::len(r, MAX_LIST, 3)?;
         let mut entries = Vec::with_capacity(n);
         for _ in 0..n {
             let id = r.varint()?;
-            let recipe = self.recipe(items, id, r)?;
+            let recipe = Self::recipe(items, id, r)?;
             let flags = r.u8()?;
             entries.push((id, recipe, flags));
         }
@@ -660,14 +662,28 @@ impl OldBook {
                 highlight.push(id);
             }
         }
-        self.write_recipes(out);
-        write_varint(unlock, if replace { INIT } else { ADD });
+        let mut unlock = Vec::new();
+        write_varint(&mut unlock, if replace { INIT } else { ADD });
         unlock.extend_from_slice(&self.settings);
-        write_names(unlock, &ids);
+        write_names(&mut unlock, &ids);
         if replace {
-            write_names(unlock, &highlight);
+            write_names(&mut unlock, &highlight);
         }
+        self.unlocks.push(unlock);
         Ok(())
+    }
+
+    /// Whether unlocks wait for [`flush`](Self::flush).
+    pub(crate) fn dirty(&self) -> bool {
+        !self.unlocks.is_empty()
+    }
+
+    /// The unlocks since the last flush: the old `update_recipes` with every recipe the book
+    /// has (body after the id in `out`), then one `recipe` packet per `recipe_book_add` (bodies
+    /// after the id).
+    pub(crate) fn flush(&mut self, out: &mut Vec<u8>) -> Vec<Vec<u8>> {
+        self.write_recipes(out);
+        std::mem::take(&mut self.unlocks)
     }
 
     /// `recipe_book_remove` → `recipe` (remove).
@@ -718,7 +734,6 @@ impl OldBook {
     /// for displays without old recipe (stonecutter displays: the stonecutter recipes come from
     /// `update_recipes`; displays without result).
     fn recipe(
-        &self,
         items: &Items<'_>,
         id: i32,
         r: &mut Reader<'_>,

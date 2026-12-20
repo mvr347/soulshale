@@ -4,6 +4,14 @@
 //! build in its place when the CPU has its features; `SOULSHALE_CPU=baseline` turns that off.
 //! `soulshale-gnu` (plugins, see runtime.rs) never does: it runs as it is.
 
+/// Logs which CPU build runs and, from [`dispatch`], why not another one.
+pub fn log(why: Option<String>) {
+    match why {
+        Some(why) => log::info!("CPU build: {} ({why})", level()),
+        None => log::info!("CPU build: {}", level()),
+    }
+}
+
 /// The CPU level this binary was built for.
 pub fn level() -> &'static str {
     if cfg!(all(target_arch = "x86_64", target_feature = "avx2")) {
@@ -24,7 +32,7 @@ pub fn level() -> &'static str {
     target_arch = "x86_64",
     not(target_feature = "avx2")
 ))]
-pub fn dispatch() -> Option<String> {
+pub fn dispatch(note: Option<&str>) -> Option<String> {
     use std::os::unix::process::CommandExt as _;
 
     /// File name of the x86-64-v3 build next to the baseline binary.
@@ -51,7 +59,12 @@ pub fn dispatch() -> Option<String> {
     }
     let mut args = std::env::args_os();
     let arg0 = args.next().unwrap_or_else(|| v3.clone().into_os_string());
-    let err = std::process::Command::new(&v3).arg0(arg0).args(args).exec();
+    let mut command = std::process::Command::new(&v3);
+    command.arg0(arg0).args(args);
+    if let Some(note) = note {
+        command.env(crate::update::NOTE, note);
+    }
+    let err = command.exec();
     Some(format!("starting {} failed: {err}", v3.display()))
 }
 
@@ -61,6 +74,6 @@ pub fn dispatch() -> Option<String> {
     target_arch = "x86_64",
     not(target_feature = "avx2")
 )))]
-pub fn dispatch() -> Option<String> {
+pub fn dispatch(_note: Option<&str>) -> Option<String> {
     None
 }

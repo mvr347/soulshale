@@ -2,231 +2,22 @@
 //! composter gives bone meal. How many layers an item adds is the `minecraft:context_int_provider`
 //! its `minecraft:compostable` component names, evaluated in a `BLOCK_INTERACT` loot context.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use soulshale_data::block::property::LEVEL;
 
 use serde_json::Value;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, UseContext, sound_id};
+use crate::game_events::events;
 use crate::item::{self, ItemStack};
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{Level, SOUND_BLOCKS};
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
 use crate::stats::{Stat, StatType};
-
-/// A `minecraft:context_int_provider` as far as compostables use it.
-#[derive(Clone, Debug, PartialEq)]
-pub enum IntProvider {
-    /// A plain number.
-    Constant(i32),
-    /// `minecraft:number_dispatcher`: the value of the first case whose condition holds.
-    Dispatcher {
-        cases: Vec<(BlockCondition, IntProvider)>,
-        default: Box<IntProvider>,
-    },
-    /// `minecraft:weighted_list`: one entry by weight (`WeightedList.getRandomOrThrow`).
-    Weighted(Vec<(IntProvider, i32)>),
-    /// Any other provider of the packs: evaluated by the full `context_int_provider` engine
-    /// of the loot tables (the block state in the context).
-    Full(Box<str>),
-}
-
-/// A `minecraft:match_block` condition on the block of the loot context.
-#[derive(Clone, Debug, PartialEq)]
-pub struct BlockCondition {
-    /// Matching blocks (`None` = any).
-    pub blocks: Option<Vec<BlockId>>,
-    /// Required property values.
-    pub state: Vec<(String, String)>,
-}
-
-impl BlockCondition {
-    fn test(&self, state: BlockState) -> bool {
-        self.blocks
-            .as_ref()
-            .is_none_or(|b| b.contains(&state.block()))
-            && self
-                .state
-                .iter()
-                .all(|(k, v)| state.value(k).is_some_and(|x| x == v))
-    }
-
-    fn parse(v: &Value) -> Option<BlockCondition> {
-        if v["type"].as_str()? != "minecraft:match_block" {
-            return None;
-        }
-        let blocks = match &v["blocks"] {
-            Value::Null => None,
-            Value::String(s) => Some(vec![BlockId::by_name(s)?]),
-            Value::Array(a) => Some(
-                a.iter()
-                    .filter_map(|b| b.as_str().and_then(BlockId::by_name))
-                    .collect(),
-            ),
-            _ => return None,
-        };
-        let state = v["state"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .map(|(k, v)| {
-                        let v = match v {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        (k.clone(), v)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Some(BlockCondition { blocks, state })
-    }
-}
-
-impl IntProvider {
-    /// Parses the JSON of a provider (the subset compostables use).
-    pub fn parse(v: &Value) -> Option<IntProvider> {
-        if let Some(n) = v.as_i64() {
-            return Some(IntProvider::Constant(i32::try_from(n).ok()?));
-        }
-        match v["type"].as_str()? {
-            "minecraft:constant" => Some(IntProvider::Constant(
-                i32::try_from(v["value"].as_i64()?).ok()?,
-            )),
-            "minecraft:number_dispatcher" => {
-                let cases = v["cases"]
-                    .as_array()?
-                    .iter()
-                    .map(|c| {
-                        Some((
-                            BlockCondition::parse(&c["condition"])?,
-                            IntProvider::parse(&c["value"])?,
-                        ))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                let default = match v.get("default") {
-                    Some(d) => IntProvider::parse(d)?,
-                    None => IntProvider::Constant(0),
-                };
-                Some(IntProvider::Dispatcher {
-                    cases,
-                    default: Box::new(default),
-                })
-            }
-            "minecraft:weighted_list" => {
-                let entries = v["distribution"]
-                    .as_array()?
-                    .iter()
-                    .map(|e| {
-                        Some((
-                            IntProvider::parse(&e["data"])?,
-                            i32::try_from(e["weight"].as_i64()?).ok()?,
-                        ))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                Some(IntProvider::Weighted(entries))
-            }
-            _ => None,
-        }
-    }
-
-    /// [`Self::get`] at the block `pos` of `level`, read by the interacting entity `source`.
-    pub fn get_at<R: RandomSource>(
-        &self,
-        level: &Level,
-        pos: BlockPos,
-        source: Option<EntityId>,
-        state: BlockState,
-        random: &mut R,
-    ) -> i32 {
-        self.get(Some(&ProviderSite { level, pos, source }), state, random)
-    }
-
-    /// `getInt(context)` with the context's block state and random, at `site` (the origin,
-    /// the interacting entity and the level that conditions of the full engine read).
-    pub fn get<R: RandomSource>(
-        &self,
-        site: Option<&ProviderSite<'_>>,
-        state: BlockState,
-        random: &mut R,
-    ) -> i32 {
-        match self {
-            IntProvider::Constant(n) => *n,
-            IntProvider::Full(id) => {
-                let Some(data) = crate::player::play::game_data() else {
-                    return 0;
-                };
-                let world = site.and_then(|s| {
-                    crate::loot::LevelLootWorld::of(s.level, &s.level.entities, s.source)
-                });
-                let ctx = crate::loot::LootContext {
-                    block_state: Some(state),
-                    origin: site.map(|s| crate::level::attributes::center(s.pos)),
-                    interacting_entity: site.and_then(|s| s.source),
-                    world: world.as_ref().map(crate::loot::LevelLootWorld::as_dyn),
-                    ..crate::loot::LootContext::empty()
-                };
-                match data.loot.compute_int(Some(id), None, &ctx, random) {
-                    Ok(Ok(n)) => n,
-                    _ => 0,
-                }
-            }
-            IntProvider::Dispatcher { cases, default } => cases
-                .iter()
-                .find(|(c, _)| c.test(state))
-                .map_or(default.as_ref(), |(_, v)| v)
-                .get(site, state, random),
-            IntProvider::Weighted(entries) => {
-                let total: i32 = entries.iter().map(|(_, w)| *w).sum();
-                if total <= 0 {
-                    return 0;
-                }
-                let mut selection = random.next_int_bounded(total);
-                for (value, weight) in entries {
-                    if selection < *weight {
-                        return value.get(site, state, random);
-                    }
-                    selection -= weight;
-                }
-                0
-            }
-        }
-    }
-}
-
-/// Loads the `minecraft:context_int_provider` entries (later packs override) of the kinds
-/// [`IntProvider`] covers.
-pub fn load_providers(roots: &[PathBuf]) -> HashMap<String, IntProvider> {
-    let mut files = BTreeMap::new();
-    for root in roots {
-        let Ok(namespaces) = std::fs::read_dir(root.join("data")) else {
-            continue;
-        };
-        for ns in namespaces.flatten() {
-            let ns_name = ns.file_name().to_string_lossy().into_owned();
-            crate::loot::collect_json(
-                &ns.path().join("context_int_provider"),
-                &format!("{ns_name}:"),
-                &mut files,
-            );
-        }
-    }
-    // Every entry: patched `compostable` and `brewing_fuel` components may name any of them.
-    // The kinds this module covers run here; the others through the loot tables' engine.
-    let mut out = HashMap::new();
-    for (id, json) in crate::loot::read_files(&files) {
-        let p = json
-            .ok()
-            .and_then(|v| IntProvider::parse(&v))
-            .unwrap_or_else(|| IntProvider::Full(id.as_str().into()));
-        out.insert(id, p);
-    }
-    out
-}
+pub use soulshale_gamedata::int_provider::{IntProvider, ProviderSite, load_providers};
 
 /// Fills the composter behaviours (its `onPlace` and `tick` are in [`super::redstone`]).
 pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
@@ -237,19 +28,20 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
 }
 
 /// The compostable provider of a stack's item, if any.
-pub(crate) fn compostable(stack: &ItemStack) -> Option<IntProvider> {
+pub(crate) fn compostable(
+    data: Option<&soulshale_gamedata::GameData>,
+    stack: &ItemStack,
+) -> Option<IntProvider> {
+    // The stack's own `compostable` (patched or removed): a number or a provider id.
+    use soulshale_protocol::components::ids::COMPOSTABLE;
     if stack.is_empty() {
         return None;
     }
-    // The stack's own `compostable` (patched or removed): a number or a provider id.
-    use soulshale_protocol::components::ids::COMPOSTABLE;
     if let Some(p) = stack.patch() {
         if let Some(v) = p.get(COMPOSTABLE) {
             let mut r = soulshale_protocol::codec::Reader::new(v);
             return match crate::recipe::read_resolvable(&mut r, false)? {
-                Value::String(id) => {
-                    crate::player::play::game_data().and_then(|d| d.compostables.get(&id).cloned())
-                }
+                Value::String(id) => data.and_then(|d| d.compostables.get(&id).cloned()),
                 n => Some(IntProvider::Constant(
                     n.as_i64().and_then(|n| i32::try_from(n).ok())?,
                 )),
@@ -263,7 +55,7 @@ pub(crate) fn compostable(stack: &ItemStack) -> Option<IntProvider> {
     if name.is_empty() {
         return None;
     }
-    crate::player::play::game_data().and_then(|d| d.compostables.get(name).cloned())
+    data.and_then(|d| d.compostables.get(name).cloned())
 }
 
 /// `ComposterBlock.useItemOn`.
@@ -274,8 +66,8 @@ fn use_item_on(
     ctx: &UseContext,
     stack: &mut ItemStack,
 ) -> ItemInteraction {
-    let fill_level = state.int("level").unwrap_or(0);
-    let Some(provider) = compostable(stack).filter(|_| fill_level < 8) else {
+    let fill_level = state.get(LEVEL).unwrap_or(0);
+    let Some(provider) = compostable(level.game_data(), stack).filter(|_| fill_level < 8) else {
         return ItemInteraction::TryWithEmptyHand;
     };
     if fill_level < 7 {
@@ -294,29 +86,11 @@ fn use_without_item(
     pos: BlockPos,
     ctx: &UseContext,
 ) -> Interaction {
-    if state.int("level") == Some(8) {
+    if state.get(LEVEL) == Some(8) {
         extract_produce(level, Some(ctx.player), state, pos);
         Interaction::Success
     } else {
         Interaction::Pass
-    }
-}
-
-/// `ComposterBlock.insertItem` (hoppers and farmers): a layer for one compostable item.
-pub fn insert_item(
-    level: &mut Level,
-    source: Option<EntityId>,
-    state: BlockState,
-    pos: BlockPos,
-    stack: &mut ItemStack,
-) -> BlockState {
-    match compostable(stack) {
-        Some(provider) if state.int("level").unwrap_or(0) < 7 => {
-            let new_state = add_layer(level, source, state, pos, &provider);
-            stack.shrink(1);
-            new_state
-        }
-        _ => state,
     }
 }
 
@@ -358,7 +132,7 @@ pub fn empty(
     state: BlockState,
     pos: BlockPos,
 ) -> BlockState {
-    let new_state = state.set_int("level", 0);
+    let new_state = state.set(LEVEL, 0);
     level.set_block_and_update(pos, new_state);
     level.game_event_block(
         events().block_change,
@@ -372,14 +146,6 @@ pub fn empty(
     new_state
 }
 
-/// Where a provider of a block is read: the level, the block and the interacting entity.
-#[allow(missing_debug_implementations, reason = "Level has no Debug")]
-pub struct ProviderSite<'a> {
-    pub level: &'a Level,
-    pub pos: BlockPos,
-    pub source: Option<EntityId>,
-}
-
 /// `ComposterBlock.addLayer`.
 pub(super) fn add_layer(
     level: &mut Level,
@@ -389,14 +155,13 @@ pub(super) fn add_layer(
     provider: &IntProvider,
 ) -> BlockState {
     let mut random = level.lend_random();
-    let site = ProviderSite { level, pos, source };
-    let layers = provider.get(Some(&site), state, &mut random);
+    let layers = provider_at(provider, level, pos, source, state, &mut random);
     level.restore_random(random);
     if layers <= 0 {
         return state;
     }
-    let new_level = (state.int("level").unwrap_or(0) + layers).clamp(0, 7);
-    let new_state = state.set_int("level", new_level);
+    let new_level = (state.get(LEVEL).unwrap_or(0) + layers).clamp(0, 7);
+    let new_state = state.set(LEVEL, new_level);
     level.set_block_and_update(pos, new_state);
     level.game_event_block(
         events().block_change,
@@ -422,15 +187,15 @@ pub(super) fn hopper_insert(
     state: BlockState,
     stack: &ItemStack,
 ) {
-    let Some(provider) = compostable(stack) else {
+    let Some(provider) = compostable(level.game_data(), stack) else {
         return;
     };
-    let kind = soulshale_abi::events::event::COMPOST_ITEM;
-    let ev = super::hook_events::fire(level, kind, || crate::hooks::Event {
+    let kind = crate::hooks::EventKind::CompostItem;
+    let ev = super::hook_events::fire(level, kind, |base| crate::hooks::Event {
         pos,
         item: crate::hooks::item_snbt(stack),
         flags: 1,
-        ..crate::hooks::Event::default()
+        ..base
     });
     let new_state = match ev {
         Some(ev) if ev.cancelled => return,
@@ -438,6 +203,24 @@ pub(super) fn hopper_insert(
         _ => add_layer(level, None, state, pos, &provider),
     };
     level.level_event(None, 1500, pos, i32::from(new_state != state));
+}
+
+/// [`IntProvider::get`] at the block `pos` of `level`, read by the interacting entity `source`.
+pub fn provider_at<R: RandomSource>(
+    provider: &IntProvider,
+    level: &Level,
+    pos: BlockPos,
+    source: Option<EntityId>,
+    state: BlockState,
+    random: &mut R,
+) -> i32 {
+    let world = crate::loot::LevelLootWorld::of(level, &level.entities, source);
+    let site = ProviderSite {
+        world: world.as_ref().map(crate::loot::LevelLootWorld::as_dyn),
+        origin: crate::game_events::center(pos),
+        source,
+    };
+    provider.get(level.game_data(), Some(&site), state, random)
 }
 
 #[cfg(test)]
@@ -454,11 +237,11 @@ mod provider_tests {
             ("cooking/other.json", r#"{"type": "minecraft:div"}"#),
         ] {
             let path = dir.join(file);
-            std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
-            std::fs::write(path, json).expect("write");
+            soulshale_platform::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+            soulshale_platform::fs::write(path, json).expect("write");
         }
         let providers = load_providers(std::slice::from_ref(&root));
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = soulshale_platform::fs::remove_dir_all(&root);
         assert_eq!(
             providers,
             [

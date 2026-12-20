@@ -30,6 +30,8 @@ decl! {
             SMITHING_TRANSFORM = 9,
             /// `smithing_trim`: `ingredients` are template, base and addition; `trim_pattern`.
             SMITHING_TRIM = 10,
+            /// Since 1.4. `brewing`: the two ingredients are the input and the reagent.
+            BREWING = 11,
         }
         /// Recipe book categories, as the recipe files name them.
         pub mod recipe_category: u32 {
@@ -56,6 +58,10 @@ decl! {
             ITEM = 1,
             /// An item tag without `#`, e.g. `minecraft:planks`.
             TAG = 2,
+            /// Since 1.3. An exact item stack (Bukkit's `ExactChoice`), its SNBT as
+            /// `items.from_snbt` reads it: a stack matches with the same item and the same
+            /// components, its count aside. An ingredient's choices are all stacks or none.
+            STACK = 3,
         }
     }
     structs {
@@ -63,7 +69,7 @@ decl! {
         pub struct RecipeChoice {
             /// One of [`choice_kind`].
             pub kind: u32,
-            /// The item or tag id.
+            /// The item or tag id; the stack's SNBT for [`choice_kind::STACK`].
             pub key: Str,
         }
         /// An ingredient: any of its choices (one tag, or items).
@@ -115,7 +121,7 @@ interface! {
     /// manager; after a change every player gets the recipes and the recipe book again
     /// (changes are applied together at the next tick). A plugin's recipes go when it is
     /// disabled. From any thread.
-    pub interface Recipes = "soulshale.recipes" (1, 2), export soulshale_recipes {
+    pub interface Recipes = "soulshale.recipes" (1, 4), export soulshale_recipes {
         /// The ids of all loaded recipes.
         fn list(plugin: PluginId) -> Each<Str> [global];
         /// A recipe (one element); [`status::NOT_FOUND`] for an unknown id. Special recipes

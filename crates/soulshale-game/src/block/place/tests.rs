@@ -6,7 +6,6 @@ use soulshale_base::{BlockPos, Direction, Vec3};
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_data::item::ItemId;
 
-use super::util::StateExt;
 use super::{BlockReader, PlaceContext};
 
 /// A level of explicitly set blocks; everything else is air. Build height -64..320.
@@ -118,19 +117,25 @@ pub(super) fn assert_state(state: Option<BlockState>, name: &str, props: &[(&str
     let state = state.unwrap_or_else(|| panic!("expected {name}, got None"));
     assert_eq!(state.block(), block(name), "block of {}", describe(state));
     for (k, v) in props {
-        assert_eq!(state.get(k), Some(*v), "{k} of {}", describe(state));
+        assert_eq!(
+            state.value_by_name(k),
+            Some(*v),
+            "{k} of {}",
+            describe(state)
+        );
     }
 }
 
 #[test]
 fn stone_goes_next_to_the_clicked_face() {
+    let data: Option<&soulshale_gamedata::GameData> = None;
     let mut level = TestLevel::new();
     let ground = BlockPos::new(0, 64, 0);
     level.set_block(ground, "stone");
     let c = ctx(&level, "stone", ground, Direction::Up, 0.0, 45.0);
     assert_eq!(c.pos, BlockPos::new(0, 65, 0));
     assert!(!c.replace_clicked);
-    assert_state(super::state_for_placement(&c, &level), "stone", &[]);
+    assert_state(super::state_for_placement(data, &c, &level), "stone", &[]);
     // Short grass is replaceable: the clicked block itself is replaced.
     level.set_block(BlockPos::new(0, 65, 0), "short_grass");
     let c = ctx(

@@ -8,17 +8,17 @@ use soulshale_data::entity::EntityTypeId;
 use soulshale_game::entities::Entities;
 use soulshale_game::level::Level;
 use soulshale_game::minecart::{self, MinecartKind};
-use soulshale_game::mob::common::CommonGoal;
-use soulshale_game::mob::fam::FamGoal;
-use soulshale_game::mob::goals::{Goal, MeleeKind, Slot};
-use soulshale_game::mob::movement::{MoveGoal, RemoveSounds};
-use soulshale_game::mob::{self, Environment, Kind, MobData, kinds};
-use soulshale_game::survival::rules::Difficulty;
+use soulshale_game::mob::{
+    self, CommonGoal, Environment, FamGoal, Goal, Kind, MeleeKind, MobData, MoveGoal, RemoveSounds,
+    Slot,
+};
+use soulshale_game::survival::Difficulty;
+use soulshale_game::vehicle::{BoatData, BoatKind, spawn_boat};
 use soulshale_world::entity::{EntityId, NetworkIds, Rotation};
 use std::sync::Mutex;
 
-/// A scenario entity besides players like `ScenarioEntities.mob` makes it: a minecart, a leash
-/// knot, or a mob created with its seed, `finalizeSpawn` with the level random, made a baby if
+/// A scenario entity besides players like `ScenarioEntities.mob` makes it: a minecart, a boat,
+/// a leash knot, or a mob created with its seed, `finalizeSpawn` with the level random, made a baby if
 /// asked.
 pub(crate) fn spawn_mob(
     level: &mut Level,
@@ -48,14 +48,32 @@ pub(crate) fn spawn_mob(
         }
         return Ok(id);
     }
-    if EntityTypeId::by_name(&spec.kind) == Some(soulshale_data::entity::ids::LEASH_KNOT) {
-        let pos = BlockPos::containing(spec.pos[0], spec.pos[1], spec.pos[2]);
-        let knot = soulshale_game::mob::tame::new_knot(
+    if let Some(kind) = EntityTypeId::by_name(&spec.kind).and_then(BoatKind::of) {
+        let pos = Vec3::new(spec.pos[0], spec.pos[1], spec.pos[2]);
+        let id = spawn_boat(
             &mut level.entities,
             network_ids,
-            pos,
             spec.uuid(index),
+            pos,
+            spec.rot[0],
+            BoatData::new(kind, spec.seed),
         );
+        if let Some(mut e) = level.entities.store.get_mut(id) {
+            e.set_rot(Rotation {
+                y_rot: spec.rot[0],
+                x_rot: spec.rot[1],
+                y_head_rot: spec.rot[0],
+            });
+            if let Some(m) = spec.motion {
+                e.set_velocity(Vec3::new(m[0], m[1], m[2]));
+            }
+        }
+        return Ok(id);
+    }
+    if EntityTypeId::by_name(&spec.kind) == Some(soulshale_data::entity::ids::LEASH_KNOT) {
+        let pos = BlockPos::containing(spec.pos[0], spec.pos[1], spec.pos[2]);
+        let knot =
+            soulshale_game::mob::new_knot(&mut level.entities, network_ids, pos, spec.uuid(index));
         return Ok(knot);
     }
     let kind = EntityTypeId::by_name(&spec.kind)
@@ -68,26 +86,25 @@ pub(crate) fn spawn_mob(
         let pos = BlockPos::containing(spec.pos[0], spec.pos[1], spec.pos[2]);
         let mut random = std::mem::replace(level.random(), LegacyRandom::new(0));
         {
-            let mut ctx = soulshale_game::mob::fam::SpawnContext::simple(
+            let mut ctx = soulshale_game::mob::SpawnContext::simple(
                 difficulty,
-                soulshale_game::mob::fam::SpawnReason::Command,
+                soulshale_game::mob::SpawnReason::Command,
             );
             ctx.pos = pos;
             ctx.level = Some(level);
             ctx.env = env;
-            kinds::finalize_spawn(&mut m, &mut ctx, &mut random);
+            mob::finalize_spawn(level.game_data(), &mut m, &mut ctx, &mut random);
         }
         *level.random() = random;
     }
     if let Some(baby) = spec.baby {
         // `setBaby`: zombies also change their speed modifier.
-        soulshale_game::mob::fam::undead::set_baby(&mut m, baby);
+        soulshale_game::mob::set_baby(&mut m, baby);
         m.baby = baby;
         m.age = if baby { -24000 } else { 0 };
     }
     if let Some(state) = &spec.weather_state {
-        use soulshale_game::mob::fam::mount::copper_golem;
-        copper_golem::golem_mut(&mut m).weather = copper_golem::Weather::of(state);
+        mob::golem_mut(&mut m).weather = mob::Weather::of(state);
     }
     m.y_body_rot = spec.rot[0];
     let rot = Rotation {
@@ -109,13 +126,16 @@ pub(crate) fn spawn_mob(
 
 /// The trace detail of the entity `id` (see [`crate::trace`]); `name_of` gives the
 /// scenario names, `is_client` tells the packet-level players.
+#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub(crate) fn entity_detail(
+    data: Option<&soulshale_gamedata::GameData>,
     ents: &Entities,
     id: EntityId,
     name_of: &dyn Fn(EntityId) -> Option<String>,
     is_client: &dyn Fn(EntityId) -> bool,
     player_state: bool,
     sleep_state: bool,
+    player_rng: bool,
 ) -> Option<Map<String, Value>> {
     let entity = ents.store.get(id)?;
     let mut d = Map::new();
@@ -166,6 +186,10 @@ pub(crate) fn entity_detail(
                 })
                 .collect();
             d.insert("inv".into(), Value::Array(inv));
+            if player_rng {
+                d.insert("prng".into(), json!(p.survival.random.state()));
+                d.insert("exh".into(), bits(p.survival.food.exhaustion));
+            }
             d.insert(
                 "food".into(),
                 json!([p.survival.food.food_level, bits(p.survival.food.saturation)]),
@@ -194,7 +218,7 @@ pub(crate) fn entity_detail(
                 json!({
                     "pos": s.sleeping_pos.map(|b| json!([b.x, b.y, b.z])),
                     "timer": s.sleep_timer,
-                    "pose": soulshale_game::player::encode::pose_id(entity.pose()),
+                    "pose": soulshale_game::player::pose_id(entity.pose()),
                     "spawn": s.respawn.as_ref().map(|r| json!([r.pos.x, r.pos.y, r.pos.z, r.forced])),
                 }),
             );
@@ -212,24 +236,25 @@ pub(crate) fn entity_detail(
         .filter(|m| m.kind.family() != soulshale_game::mob::Family::Decor)
     {
         d.insert("rng".into(), json!(m.random.state()));
-        // `Mob.getTarget()` (`asValidTarget`): no creative or spectator player.
-        if let Some(t) = m
-            .target
-            .filter(|&t| ents.player(t).is_none_or(|p| !p.unseen_or_creative()))
+        // A respawn removes the old player before the goal selector clears its raw
+        // target. Like Mob.getTarget(), report only a living, attackable target.
+        if let Some(t) = m.target
+            && let Some(target) = ents.store.get(t)
+            && (ents
+                .player(t)
+                .is_some_and(|p| !p.unseen_or_creative() && !p.survival.is_dead_or_dying())
+                || ents
+                    .mob(t)
+                    .is_some_and(soulshale_game::mob::MobData::is_alive))
         {
-            let name = name_of(t).unwrap_or_else(|| {
-                ents.store
-                    .get(t)
-                    .map_or("?", |e| e.kind().name())
-                    .to_owned()
-            });
+            let name = name_of(t).unwrap_or_else(|| target.kind().name().to_owned());
             d.insert("target".into(), json!(name));
         }
         d.insert("goals".into(), running(m.kind, &m.goals.slots));
         d.insert("targets".into(), running(m.kind, &m.targets.slots));
         // `getNavigation()`: a rider steering a mob vehicle reports the vehicle's.
         let nav = ents
-            .mob(soulshale_game::mob::nav_owner(ents, id))
+            .mob(soulshale_game::mob::nav_owner(data, ents, id))
             .map_or(&m.nav, |o| &o.nav);
         if let Some(path) = nav.path.as_ref().filter(|p| !p.is_done()) {
             let nodes: Vec<Value> = path
@@ -278,6 +303,7 @@ fn goal_name(kind: Kind, goal: &Goal) -> &'static str {
         Goal::Melee { .. } if kind == Kind::Bee => "BeeAttackGoal",
         Goal::Melee { .. } if kind == Kind::Panda => "PandaAttackGoal",
         Goal::Melee { .. } if kind == Kind::Fox => "FoxMeleeAttackGoal",
+        Goal::Melee { .. } if kind == Kind::Frostbite => "RangedZombieMeleeAttackGoal",
         Goal::Melee { kind, .. } => match kind {
             MeleeKind::Plain => "MeleeAttackGoal",
             MeleeKind::Zombie => "ZombieAttackGoal",
@@ -314,7 +340,7 @@ fn goal_name(kind: Kind, goal: &Goal) -> &'static str {
         Goal::Common(c) => common_goal_name(c),
         Goal::Fam(f) => fam_goal_name(kind, f),
         Goal::Guardian(g) => {
-            use soulshale_game::mob::boss::guardian::GuardianGoal as Gg;
+            use soulshale_game::mob::GuardianGoal as Gg;
             match g {
                 Gg::Attack { .. } => "GuardianAttackGoal",
                 Gg::MoveTowardsRestriction { .. } => "MoveTowardsRestrictionGoal",
@@ -324,7 +350,7 @@ fn goal_name(kind: Kind, goal: &Goal) -> &'static str {
             }
         }
         Goal::Wither(w) => {
-            use soulshale_game::mob::boss::wither::WitherGoal as Wg;
+            use soulshale_game::mob::WitherGoal as Wg;
             match w {
                 Wg::DoNothing => "WitherDoNothingGoal",
                 Wg::RangedAttack { .. } => "RangedAttackGoal",
@@ -354,7 +380,7 @@ fn common_goal_name(goal: &CommonGoal) -> &'static str {
             MoveGoal::BreathAir => "BreathAirGoal",
             MoveGoal::TryFindLiquid { .. } => "TryFindWaterGoal",
             MoveGoal::ClimbOnTopOfPowderSnow => "ClimbOnTopOfPowderSnowGoal",
-            _ => "RandomStrollGoal",
+            MoveGoal::Wander { .. } => "RandomStrollGoal",
         },
     }
 }
@@ -379,6 +405,7 @@ fn fam_goal_name(kind: Kind, goal: &FamGoal) -> &'static str {
     match (family, variant) {
         ("Undead", "DrownedMelee") => "DrownedAttackGoal",
         ("Undead", "DrownedTrident") => "DrownedTridentAttackGoal",
+        ("Undead", "FrostbiteRanged") => "RangedZombieRangedAttackGoal",
         ("Undead", "HurtByIgnoringDrowned") => "HurtByTargetGoal",
         ("Undead", "SkeletonMelee") => "MeleeAttackGoal",
         ("Undead", "CubeFloat") => "CubeMobFloatGoal",
@@ -402,6 +429,7 @@ fn fam_goal_name(kind: Kind, goal: &FamGoal) -> &'static str {
             _ => "NearestAttackableTargetGoal",
         },
         ("Illager", "WitchHeal") => "NearestHealableRaiderTargetGoal",
+        ("Illager", "MoveThroughVillage") => "RaiderMoveThroughVillageGoal",
         ("Illager", "Crossbow") => "RangedCrossbowAttackGoal",
         ("Illager", "SpellCasting") => match kind {
             Kind::Evoker => "EvokerCastingSpellGoal",
@@ -511,7 +539,7 @@ fn leak(name: String) -> &'static str {
 }
 
 /// `PathType.name()`: `WalkableDoor` → `WALKABLE_DOOR`.
-fn path_type_name(t: mob::path::PathType) -> String {
+fn path_type_name(t: mob::PathType) -> String {
     let mut out = String::new();
     for (i, c) in format!("{t:?}").chars().enumerate() {
         if c.is_ascii_uppercase() && i > 0 {

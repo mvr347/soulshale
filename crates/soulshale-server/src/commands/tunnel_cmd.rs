@@ -5,16 +5,15 @@
 
 use soulshale_command::error::CommandError;
 use soulshale_command::{Arg as ErrArg, Parsed};
+use soulshale_command_exec::syntax::{CommandId, SoulshaleOp};
 use soulshale_config::edit::{self, KeyPath};
 use soulshale_config::toml;
-use soulshale_game::commands::{CommandId, SoulshaleOp};
 use soulshale_net::tunnel::TunnelState;
 use soulshale_protocol::text::style::{self, Rating};
 use soulshale_protocol::text::{ClickEvent, Component, HoverEvent};
 
 use super::soulshale_cmd::{field, not_running, t};
 use super::source::CommandSource;
-use crate::global::Global;
 use crate::server::Server;
 
 const COMMAND: &str = "/soulshale tunnel";
@@ -26,9 +25,9 @@ pub(super) fn run(
     op: SoulshaleOp,
     parsed: &Parsed<CommandId>,
     source: &CommandSource,
-    global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
 ) -> Result<i32, CommandError> {
-    let handle = global.handle.get().ok_or_else(not_running)?;
+    let handle = frame.handle.get().ok_or_else(not_running)?;
     let name = parsed
         .args
         .string("name")
@@ -58,7 +57,7 @@ pub(super) fn run(
             _ => status(s),
         };
         for line in lines {
-            source.send_system(&source.global, line);
+            source.send_system(&source.global(), line);
         }
     });
     Ok(1)
@@ -193,7 +192,7 @@ fn status(server: &Server) -> Vec<Component> {
             lines.push(field("tunnel.relay", "Relay", relay));
         }
         TunnelState::Retrying { error, at } => {
-            let left = at.saturating_duration_since(std::time::Instant::now());
+            let left = at.saturating_duration_since(soulshale_platform::time::now());
             lines.push(field(
                 "tunnel.state",
                 "State",
@@ -206,6 +205,30 @@ fn status(server: &Server) -> Vec<Component> {
             ));
             lines.push(field("tunnel.relay", "Relay", relay));
             lines.push(style::item(style::value(error)));
+        }
+        TunnelState::Captcha { link, message } => {
+            lines.push(field(
+                "tunnel.state",
+                "State",
+                style::rated("waiting for the captcha", Rating::Fair)
+                    .append(Component::text(" "))
+                    .append(off),
+            ));
+            lines.push(field("tunnel.relay", "Relay", relay));
+            if link.is_empty() {
+                lines.push(style::item(style::value(message)));
+            } else {
+                lines.push(style::text(t(
+                    "tunnel.captcha",
+                    "Confirm once in a browser that a person runs this server; it connects by itself afterwards:",
+                    vec![],
+                )));
+                lines.push(style::item(
+                    style::name(link.clone())
+                        .hover(HoverEvent::ShowText(Component::text("Click to open")))
+                        .click(ClickEvent::OpenUrl(link)),
+                ));
+            }
         }
         TunnelState::Refused { code, message } => {
             lines.push(field(

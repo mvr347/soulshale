@@ -6,8 +6,9 @@
 //! can use this path. A bot walks in a circle around its spawn point, sneaks now and then and
 //! respawns after dying.
 
+use soulshale_base::jcast;
+use soulshale_platform::time::Duration;
 use std::io::{self, Read, Write};
-use std::time::{Duration, Instant};
 
 use soulshale_net::{VirtualConnection, VirtualOpener};
 use soulshale_protocol::Packet;
@@ -47,16 +48,16 @@ pub(crate) fn uuids(count: u8) -> Vec<u128> {
 
 /// Starts `count` bots named `TestBot`, `TestBot2`, ... on their own threads. A bot ends when
 /// its connection closes.
-pub(crate) fn spawn(opener: VirtualOpener, count: u8) {
+pub(crate) fn spawn(opener: &VirtualOpener, count: u8) {
     for n in 1..=count {
         let name = name(n);
         let opener = opener.clone();
-        let spawned = std::thread::Builder::new()
-            .name(format!("Test bot {name}"))
-            .spawn(move || match run(&opener, &name, f64::from(n)) {
+        let spawned = soulshale_platform::thread::named(format!("Test bot {name}")).spawn(
+            move || match run(&opener, &name, f64::from(n)) {
                 Ok(()) => log::info!("Test bot {name} stopped"),
                 Err(e) => log::warn!("Test bot {name} stopped: {e}"),
-            });
+            },
+        );
         if let Err(e) = spawned {
             log::warn!("Cannot start a test bot: {e}");
         }
@@ -186,7 +187,7 @@ fn walk(play: &mut Play, n: f64) -> Result<(), String> {
     // The tick the bot died at, while it is dead.
     let mut dead_since: Option<u64> = None;
     let tick = Duration::from_millis(50);
-    let mut next = Instant::now();
+    let mut next = soulshale_platform::time::now();
     loop {
         loop {
             let body = match play.conn.from_server.try_recv() {
@@ -270,7 +271,7 @@ fn walk(play: &mut Play, n: f64) -> Result<(), String> {
             let (sin, cos) = angle.sin_cos();
             let (x, z) = (cx + distance * cos, cz + distance * sin);
             // Facing the way it walks: Minecraft's yaw is atan2(-dx, dz).
-            let yaw = (last.0 - x).atan2(z - last.1).to_degrees() as f32;
+            let yaw = jcast::d2f((last.0 - x).atan2(z - last.1).to_degrees());
             last = (x, z);
             play.send(&MovePlayerPosRot {
                 x,
@@ -295,9 +296,9 @@ fn walk(play: &mut Play, n: f64) -> Result<(), String> {
         }
         ticks += 1;
         next += tick;
-        let now = Instant::now();
+        let now = soulshale_platform::time::now();
         if next > now {
-            std::thread::sleep(next - now);
+            soulshale_platform::thread::sleep(next - now);
         } else {
             next = now;
         }

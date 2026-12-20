@@ -1,8 +1,8 @@
 //! Joining players and their incoming packets.
 
 use super::{
-    AHEAD_PART, Arrival, PACKETS_PER_TICK, WorldBlocks, WorldPlayers, actor_of, arrival, body_of,
-    chunk_of, game_mode, works_ahead,
+    AHEAD_PART, Arrival, PACKETS_PER_TICK, SpawnProtection, WorldBlocks, WorldPlayers, actor_of,
+    arrival, body_of, chunk_of, game_mode, works_ahead,
 };
 use crate::blocks::WorldLevel;
 use crate::compute::Compute;
@@ -11,24 +11,19 @@ use crate::player_list::Uuid;
 use arrival::{load_motion, load_post_effects, load_tags};
 use game_mode::game_mode_by_id;
 use soulshale_base::hash::FxHashSet;
-use soulshale_base::{BlockPos, Vec3};
+use soulshale_base::{BlockPos, ChunkPos, Vec3};
 use soulshale_config::{GameMode, WorldRules};
 use soulshale_game::advancements::PlayerAdvancements;
-use soulshale_game::entities::Entities;
-use soulshale_game::entities::PERSISTENT_DATA;
+use soulshale_game::entities::{Entities, PERSISTENT_DATA};
 use soulshale_game::inventory::{Drop, PlayerInventory};
 use soulshale_game::item::ItemStack;
 use soulshale_game::level::Level;
-use soulshale_game::level::block_log::Cause;
-use soulshale_game::player::encode::EQUIPMENT_SLOTS;
-use soulshale_game::player::join;
-use soulshale_game::player::play::{PlayContext, Swing, throw_item};
 use soulshale_game::player::{
-    Body, ChatContext, ChunkView, Connection, Handled, MoveContext, PlayerData, PlayerState,
-    effective_view_distance,
+    self, Actor, Body, ChatContext, ChunkView, Connection, EQUIPMENT_SLOTS, Handled, MoveContext,
+    PacketSink, PlayContext, PlayerData, PlayerState, Swing, effective_view_distance, throw_item,
 };
 use soulshale_game::stats::{Stat, StatType, StatsCounter, custom};
-use soulshale_game::survival::player::Survival;
+use soulshale_game::survival::Survival;
 use soulshale_nbt::Tag;
 use soulshale_protocol::SharedPacket;
 use soulshale_protocol::packets::play::clientbound::{SetHeldSlot, SwingAnimation};
@@ -45,17 +40,16 @@ impl WorldPlayers {
         &mut self,
         entities: &mut Entities,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         world: crate::world::WorldId,
         arrival: Arrival,
         fresh_spawn: Option<Vec3>,
         weather: &[soulshale_protocol::packets::play::clientbound::GameEvent],
-        state: &join::LevelPackets,
+        state: &player::LevelPackets,
     ) {
         let mut arrival = arrival;
-        // Creative forks (#717): creative inside, the game mode from before back outside.
-        if let Some(mode) =
-            crate::operator::fork::visitor_mode(global, world, arrival.uuid, arrival.game_mode)
-        {
+        // Visitors of the former creative forks get their game mode from before back.
+        if let Some(mode) = frame.operator.retired.take_game_mode(arrival.uuid) {
             arrival.game_mode = mode;
         }
         let mut survival = arrival
@@ -95,57 +89,23 @@ impl WorldPlayers {
             .as_ref()
             .map(|saved| load_post_effects(&saved.other))
             .unwrap_or_default();
-        let mut stats = match arrival.stats.as_deref().map(StatsCounter::from_json) {
-            Some(Ok(stats)) => stats,
-            Some(Err(e)) => {
-                log::error!("Couldn't parse statistics of {name}: {e}");
-                StatsCounter::default()
-            }
-            None => StatsCounter::default(),
-        };
-        stats.mark_all_dirty();
-        let mut advancements = PlayerAdvancements::load(
-            global.systems.advancements(),
+        let (stats, advancements, recipe_book) = load_progress(
+            global,
+            arrival.uuid,
+            arrival.saved.as_ref(),
+            arrival.stats.as_deref(),
             arrival.advancements.as_deref(),
+            &name,
         );
-        advancements.grant_gate = Some(crate::plugins::grant_gate(global, arrival.uuid));
-        let recipe_book = match (
-            arrival
-                .saved
-                .as_ref()
-                .and_then(|saved| saved.other.get("recipeBook"))
-                .and_then(soulshale_nbt::Tag::as_compound),
-            soulshale_game::player::play::game_data(),
-        ) {
-            (Some(c), Some(d)) => {
-                soulshale_game::recipe::book::PlayerRecipeBook::load(c, &d.recipes.book)
-            }
-            _ => soulshale_game::recipe::book::PlayerRecipeBook::default(),
-        };
         self.store
             .joined(arrival.uuid, arrival.saved.as_ref(), &arrival.profile.name);
         global
+            .roster
             .access
             .remember_user(arrival.uuid, &arrival.profile.name);
         let saved = arrival.saved.as_ref().map(|saved| &saved.other);
-        let previous_game_mode = saved
-            .and_then(|d| d.get("previousPlayerGameType"))
-            .and_then(Tag::as_i64)
-            .and_then(|v| i32::try_from(v).ok())
-            .and_then(game_mode_by_id);
-        let tags = saved.map(load_tags).unwrap_or_default();
-        let persistent = saved.and_then(|d| match d.get(PERSISTENT_DATA) {
-            Some(Tag::Compound(c)) => Some(c.clone()),
-            _ => None,
-        });
-        let motion = saved.map_or(Vec3::ZERO, load_motion);
-        let icon = saved
-            .and_then(|d| d.get("locator_bar_icon"))
-            .and_then(Tag::as_compound)
-            .and_then(crate::command_state::WaypointIcon::from_nbt);
-        if let Some(icon) = icon {
-            global.systems.waypoints().insert(arrival.uuid, icon);
-        }
+        let (previous_game_mode, tags, persistent, motion) =
+            load_saved_extras(global, arrival.uuid, saved);
         let mut data = PlayerData {
             stats,
             advancements,
@@ -166,19 +126,19 @@ impl WorldPlayers {
                 pos,
                 arrival.memory_connection,
                 arrival.virtual_connection,
-                &global.chat,
+                &global.roster.chat,
                 Arc::clone(&arrival.inbox),
             ),
             survival,
             post_effects,
         };
         // Published for the other worlds through the player list entry.
-        if let Some((_, presence)) = global.players.presence(Uuid(arrival.uuid)) {
+        if let Some((_, presence)) = global.roster.players.presence(Uuid(arrival.uuid)) {
             data.connection.presence = presence;
         }
         data.connection.paper.transferred = arrival.transferred;
         let id = entities.spawn_player(
-            &global.network_ids,
+            &global.roster.network_ids,
             arrival.uuid,
             pos,
             Rotation {
@@ -196,85 +156,132 @@ impl WorldPlayers {
         };
         entity.set_flags(EntityFlags::ON_GROUND, on_ground);
         entity.set_velocity(motion);
+        // A new `ServerPlayer`'s values (its health) are dirty until the tracker sends them.
+        entity.mark_data_dirty();
         let network_id = entity.as_ref().network_id().0;
         let mut body = body_of(entities, id);
         let Some(player) = entities.player_mut(id) else {
             return;
         };
+        let info = JoinInfo {
+            world,
+            uuid: arrival.uuid,
+            name: &name,
+            address: &arrival.address,
+            network_id,
+            sink: &sink,
+            resumed,
+            pos,
+            rot,
+            transferred: arrival.transferred,
+            center,
+            view_distance,
+            state,
+            weather,
+        };
+        self.send_login(global, player, &info);
+        self.send_join(global, frame, player, &mut body, &info);
+    }
+
+    /// The login part of `placeNewPlayer` ([`WorldPlayers::join`]): the log line, the login,
+    /// difficulty and abilities packets.
+    fn send_login(&self, global: &Global, player: &PlayerData, info: &JoinInfo<'_>) {
+        let network_id = info.network_id;
         log::info!(
             "{}[{}] logged in with entity id {network_id} at ({}, {}, {})",
-            style::console(style::NAME, &name),
-            arrival.address,
-            pos.x,
-            pos.y,
-            pos.z
+            style::console(style::NAME, info.name),
+            info.address,
+            info.pos.x,
+            info.pos.y,
+            info.pos.z
         );
         arrival::initial_client_options(
             global,
             self.level.dimension.as_str(),
-            arrival.uuid,
+            info.uuid,
             &player.client,
         );
-        let rules = global.level.rules().clone();
-        join::send_login(
-            sink.as_ref(),
+        let rules = global.world.level.rules().clone();
+        player::send_login(
+            info.sink.as_ref(),
             &self.level,
             network_id,
             player,
-            global.chat.enforce_secure,
+            global.roster.chat.enforce_secure,
             &rules,
         );
-        sink.send(&crate::survival::change_difficulty(&global.level));
-        join::send_abilities(sink.as_ref(), &player.survival);
-        let Some(global_arc) = global.arc() else {
-            return;
-        };
+        info.sink
+            .send(&crate::survival::change_difficulty(&global.world.level));
+        player::send_abilities(info.sink.as_ref(), &player.survival);
+    }
+
+    /// The rest of `placeNewPlayer` ([`WorldPlayers::join`]) after the login: commands,
+    /// scoreboard, boss bars, the join message, the position, tab list, level info, chunks,
+    /// recipes and inventory.
+    fn send_join(
+        &self,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+        player: &mut PlayerData,
+        body: &mut Body,
+        info: &JoinInfo<'_>,
+    ) {
         let source = crate::commands::CommandSource::new(
-            global_arc,
+            frame.shared(),
             crate::commands::SourceKind::Player {
-                uuid: arrival.uuid,
-                name: name.clone(),
-                sink: Arc::clone(&sink),
+                uuid: info.uuid,
+                name: info.name.to_owned(),
+                sink: Arc::clone(info.sink),
             },
-            crate::commands::permission_level(global, arrival.uuid),
-            world,
-            pos,
-            rot,
+            crate::commands::permission_level(&global.parts(), info.uuid),
+            info.world,
+            info.pos,
+            info.rot,
             None,
         );
-        crate::commands::send_permissions(global, sink.as_ref(), network_id, &source);
-        crate::scoreboard::send_all(global, sink.as_ref(), arrival.uuid);
+        crate::commands::send_permissions(
+            &global.parts(),
+            info.sink.as_ref(),
+            info.network_id,
+            &source,
+        );
+        crate::client_views::send_scoreboard(&**frame, info.sink.as_ref(), info.uuid);
         // `CustomBossEvents.onPlayerConnect`.
         let mut bars = Vec::new();
         global
             .systems
+            .game
             .bossbars()
-            .player_connected(arrival.uuid, &mut bars);
+            .player_connected(info.uuid, &mut bars);
         for (_, packet) in bars {
-            sink.send_shared(&packet);
+            info.sink.send_shared(&packet);
         }
         // With join listeners the message goes out after them (they may change it).
-        let quiet = crate::operator::vanish::on_join(global, arrival.uuid, &mut player.connection);
-        if let Some(pause) = resumed {
+        if let Some(pause) = info.resumed {
+            let name = info.name;
             log::info!(
                 "{name} is back after the restart ({:.1}s)",
                 pause.as_secs_f64()
             );
-            sink.send(
+            info.sink.send(
                 &soulshale_protocol::packets::play::clientbound::SystemChat {
                     content: crate::operator::restart::resumed_message(pause),
                     overlay: false,
                 },
             );
         }
-        if !quiet
-            && resumed.is_none()
+        if info.resumed.is_none()
             && !global
+                .plugin
                 .plugins
                 .wants(soulshale_abi::events::event::PLAYER_JOIN)
         {
-            global.players.broadcast_system(
-                join::joined_message(crate::scoreboard::display_name(global, &name, arrival.uuid)),
+            global.roster.players.broadcast_system(
+                player::joined_message(crate::scoreboard::display_name(
+                    &global.parts(),
+                    info.name,
+                    info.uuid,
+                )),
                 false,
                 None,
             );
@@ -282,58 +289,66 @@ impl WorldPlayers {
         let connection = &mut player.connection;
         connection
             .movement
-            .teleport(&mut body, pos, rot.0, rot.1, sink.as_ref());
-        if !arrival.transferred {
+            .teleport(body, info.pos, info.rot.0, info.rot.1, info.sink.as_ref());
+        if !info.transferred {
             let data = global
+                .edge
                 .server_data
                 .read()
                 .map_or_else(|e| Arc::clone(&e.into_inner()), |d| Arc::clone(&d));
-            sink.send_shared(&data);
+            info.sink.send_shared(&data);
         }
         // The tab list: everyone to the new player (itself included), the new player to everyone else.
-        let entries = global.players.info_entries_for(Uuid(arrival.uuid));
-        sink.send(&join::player_info_add(&entries));
-        if let Some(own) = entries.iter().find(|e| e.uuid == arrival.uuid) {
+        let entries = global.roster.players.info_entries_for(Uuid(info.uuid));
+        info.sink.send(&player::player_info_add(&entries));
+        if let Some(own) = entries.iter().find(|e| e.uuid == info.uuid) {
             global
+                .roster
                 .players
-                .broadcast_info(&join::player_info_add([own]), Some(Uuid(arrival.uuid)));
+                .broadcast_info(&player::player_info_add([own]), Some(Uuid(info.uuid)));
         }
-        join::send_level_info(
-            sink.as_ref(),
+        player::send_level_info(
+            info.sink.as_ref(),
             &self.level,
-            state,
-            &crate::survival::full_time_sync(&global.level),
-            weather,
+            info.state,
+            &crate::survival::full_time_sync(&global.world.level),
+            info.weather,
         );
+        crate::client_views::joined(&**frame, info.sink.as_ref(), info.uuid);
         connection
             .chunks
-            .update_view(center, view_distance, sink.as_ref());
+            .update_view(info.center, info.view_distance, info.sink.as_ref());
         // `placeNewPlayer`: the selected slot, then `initInventoryMenu`.
-        sink.send(&SetHeldSlot {
+        info.sink.send(&SetHeldSlot {
             slot: i32::try_from(player.inventory.selected).unwrap_or(0),
         });
         let recipes = Arc::clone(
             &global
+                .world
                 .recipes_packet
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        sink.send_shared(&recipes);
-        if let Some(d) = soulshale_game::player::play::game_data() {
-            let (settings, book) = player.recipe_book.initial(&d.recipes.book);
-            sink.send(&settings);
-            sink.send(&book);
-        }
-        player.inventory.send_all(sink.as_ref());
+        info.sink.send_shared(&recipes);
+        let game = global.world.game();
+        let (settings, book) = player.recipe_book.initial(Some(&game), &game.recipes.book);
+        info.sink.send(&settings);
+        info.sink.send(&book);
+        player.inventory.send_all(info.sink.as_ref());
         for (last, slot) in player.last_equipment.iter_mut().zip(EQUIPMENT_SLOTS) {
             *last = player.inventory.equipment(slot).clone();
         }
         // The first `collectEquipmentChanges`: the equipment's attribute modifiers.
-        player.survival.equipment_modifiers = Default::default();
-        if let Some(update) =
-            soulshale_game::effect::living::player_equipment_update(network_id, player, true)
-        {
-            sink.send(&update);
+        player.survival.equipment_modifiers =
+            soulshale_game::effect::attribute::Modifiers::default();
+        if let Some(update) = soulshale_game::effect::player_equipment_update(
+            Some(&*global.world.game()),
+            info.network_id,
+            player,
+            true,
+            &[],
+        ) {
+            info.sink.send(&update);
         }
         // `sendPostEffects` of the first tick (an empty list changes nothing on the client).
         if !player.post_effects.is_empty() {
@@ -342,7 +357,9 @@ impl WorldPlayers {
     }
 
     /// Handles the queued packets of all players (Vanilla handles them between ticks), applies
-    /// their effects to the entities and moves chunk views.
+    /// their effects to the entities and moves chunk views. `resume`: only the packets that
+    /// waited for the players' entity actions, after the world ran them
+    /// ([`WorldPlayers::waiting`]).
     #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
     pub(crate) fn handle_packets(
         &mut self,
@@ -350,13 +367,16 @@ impl WorldPlayers {
         rules: &WorldRules,
         runs_normally: bool,
         global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
         world: crate::world::WorldId,
         blocks: &mut WorldBlocks<'_>,
         compute: &Compute,
+        resume: bool,
     ) {
+        self.waiting = false;
         let (movement_check, elytra_movement_check) = {
-            use soulshale_game::survival::rules::Rule;
-            let game_rules = global.level.rules();
+            use soulshale_game::survival::Rule;
+            let game_rules = global.world.level.rules();
             (
                 game_rules.bool(Rule::PLAYER_MOVEMENT_CHECK),
                 game_rules.bool(Rule::ELYTRA_MOVEMENT_CHECK),
@@ -370,14 +390,18 @@ impl WorldPlayers {
             dims: Dimensions::of(soulshale_data::entity::ids::PLAYER),
             blocks: None,
             movement_check,
+            too_fast_exempt: false,
+            fall_distance: 0.0,
+            staying_on_surface: false,
             elytra_movement_check,
             ahead: None,
-            allow_flight: global.allow_flight,
+            allow_flight: global.world.allow_flight,
             may_fly: false,
             chunks: None,
             sleeping: false,
             fail_move: None,
             solids: None,
+            resend_block: None,
         };
         let protection = self.spawn_protection(global, level);
         let dimension_name = self.level.dimension.clone();
@@ -385,9 +409,19 @@ impl WorldPlayers {
         // The player kind data leaves the level while the packets are handled, so the block
         // handlers can change the level (`setBlock` with its updates) meanwhile. Nothing in
         // between adds or removes players.
-        self.recording.begin_tick(&mut level.entities);
+        if !resume {
+            global.diagnostics.session.begin_tick(
+                world,
+                dimension_name,
+                &mut level.entities,
+                global,
+            );
+        }
+        if !resume {
+            self.chat_ahead(level, global, frame, world);
+        }
         let mut players = level.entities.lend_players();
-        let ahead = self.collide_ahead(&mut players, level, ctx, compute);
+        let ahead = !resume && self.collide_ahead(&mut players, level, ctx, compute);
         // The holders of leads (`FenceBlock.useWithoutItem` ties their mobs to fences).
         let lead_holders: FxHashSet<EntityId> =
             level.entities.all_leashes().map(|(_, h)| h).collect();
@@ -396,346 +430,366 @@ impl WorldPlayers {
             .filter(|(_, p)| p.unseen())
             .map(|(id, _)| id)
             .collect();
-        let mut swings: Vec<(EntityId, (Hand, Swing))> = Vec::new();
-        for (row, (id, player)) in players.iter_mut().enumerate() {
-            player.connection.play.fast_break_check = rules.digging.fast_break_check;
-            player.connection.guard.immobile_check = rules.interaction.immobile_check;
-            player.connection.guard.throttle = rules.interaction.throttle;
-            let Some(entity) = level.entities.store.get(id) else {
+        let mut tick = PacketTick {
+            frame,
+            rules,
+            global,
+            world,
+            ctx,
+            protection,
+            dimension_name,
+            lead_holders,
+            spectators,
+            ahead,
+            resume,
+            swings: Vec::new(),
+        };
+        // Vanilla sends the sounds, level events and particles of a packet while it handles
+        // it, between what the handler sends its player directly.
+        level.output().live.begin(
+            players
+                .iter()
+                .map(|(id, p)| (id, std::sync::Arc::clone(&p.connection.sink))),
+        );
+        let peers = players.len() > 1 && crate::world::shared_input(global);
+        for row in 0..players.len() {
+            let Some(&id) = players.rows().0.get(row) else {
                 continue;
             };
-            let chat = ChatContext {
-                uuid: entity.uuid(),
-                name: &player.profile.name,
-                settings: &global.chat,
-            };
-            let flags = entity.flags();
-            let rot = entity.rot();
-            let before = PlayerState {
-                body: Body {
-                    pos: entity.pos(),
-                    velocity: entity.velocity(),
-                    y_rot: rot.y_rot,
-                    x_rot: rot.x_rot,
-                    on_ground: flags.contains(EntityFlags::ON_GROUND),
-                    horizontal_collision: false,
-                    fall_flying: flags.contains(EntityFlags::FALL_FLYING),
-                },
-                shift_key_down: flags.contains(EntityFlags::CROUCHING),
-                sprinting: flags.contains(EntityFlags::SPRINTING),
-                client: None,
-                respawn: false,
-                flying: player.survival.flying,
-            };
-            let mut state = before.clone();
-            let mut actor = actor_of(
-                &entity,
-                player.game_mode,
-                &player.survival,
-                &player.inventory,
-                global,
-                &level.chunks,
-            );
-            actor.respawn_here = player
-                .survival
-                .respawn
-                .as_ref()
-                .filter(|r| r.dimension == dimension_name)
-                .map(|r| r.pos);
-            actor.leads_mobs = lead_holders.contains(&id);
-            actor.vanished = player.vanished();
-            let op = actor.permission_level > 0;
-            let protected = |pos: BlockPos| protection.protects(pos, op);
-            let (aabb, dims) = (entity.aabb(), entity.dims());
-            let mut drops: Vec<Drop> = Vec::new();
-            let mut hands: Vec<(Hand, Swing)> = Vec::new();
-            let may_fly = soulshale_game::player::floating::may_fly(player);
-            // The block log names the player as the cause of what its packets change.
-            let player_uuid = chat.uuid;
-            let logged = level.log_cause_begin(|_| Cause::Player(player_uuid));
-            let handled = {
-                let mut level = WorldLevel {
-                    level: &mut *level,
-                    effects: &mut *blocks.effects,
-                    spectators: &spectators,
-                    actor: Some((id, aabb)),
-                    dimension: dimension_name,
-                };
-                let hooks = crate::plugins::Hooks::of(global, self.level.dimension.as_str());
-                // `ServerPlayer.tick` before the player's packets and `doTick`: the inventory
-                // listener notices what a plugin changed since the last tick (Paper's
-                // `PlayerInventorySlotChangeEvent`) before `detectEquipmentUpdates`.
-                let slot_change = soulshale_abi::events::event::INVENTORY_SLOT_CHANGE;
-                if soulshale_game::hooks::GameHooks::wants(&hooks, slot_change) {
-                    player
-                        .advancements
-                        .check_inventory(&player.inventory, Some((&hooks, player_uuid)));
-                }
-                let mut play = PlayContext {
-                    level: &mut level,
-                    inventory: &mut player.inventory,
-                    xp: Some(&mut player.survival.xp),
-                    random: Some(&mut player.survival.random),
-                    food: Some(&mut player.survival.food),
-                    recipe_book: Some(&mut player.recipe_book),
-                    actor,
-                    data: &global.game(),
-                    spawn_protected: &protected,
-                    drops: &mut drops,
-                    swings: &mut hands,
-                    hooks: &hooks,
-                    stats: Some(&mut player.stats),
-                    advancements: Some(&mut player.advancements),
-                    cooldowns: Some(&mut player.survival.cooldowns),
-                    attributes: Some(soulshale_game::hooks::LentAttributes {
-                        uuid: player_uuid,
-                        own: &player.survival.effects.modifiers,
-                        equipment: &player.survival.equipment_modifiers,
-                        input: player.connection.vehicle.input,
-                        fall_distance: player.survival.fall_distance,
-                    }),
-                };
-                let handled = player.connection.handle_packets(
-                    &mut state,
-                    MoveContext {
-                        no_wrong_move_check: matches!(
-                            player.game_mode,
-                            GameMode::Spectator | GameMode::Creative
-                        ),
-                        no_physics: player.game_mode == GameMode::Spectator,
-                        dims,
-                        ahead: ahead.then(|| self.moves_ahead.get(row)).flatten(),
-                        may_fly,
-                        sleeping: player.survival.sleeping_pos.is_some(),
-                        ..ctx
-                    },
-                    chat,
-                    &mut play,
-                    PACKETS_PER_TICK,
-                );
-                actor = play.actor;
-                for (i, mut drop) in drops.into_iter().enumerate() {
-                    // Thrown from where the player was when its packet dropped it.
-                    let actor = player.connection.drop_actor(&actor, i);
-                    // `LivingEntity.drop`: a stack to drop swings the main hand.
-                    if !drop.stack.is_empty() {
-                        hands.push((
-                            soulshale_protocol::packets::play::serverbound::Hand::MainHand,
-                            Swing::Use,
-                        ));
-                    }
-                    // Bukkit's `PlayerDropItemEvent` with the item entity before it joins the
-                    // world: cancelled, the stack goes back into the inventory (what no longer
-                    // fits still falls).
-                    if drop.thrown
-                        && !drop.stack.is_empty()
-                        && soulshale_game::hooks::GameHooks::wants(
-                            &hooks,
-                            soulshale_abi::events::event::PLAYER_DROP_ITEM,
-                        )
-                    {
-                        let (item, count) = (drop.stack.item, drop.stack.count);
-                        match soulshale_game::player::play::throw_item_event(
-                            level.level,
-                            &hooks,
-                            &player.inventory,
-                            &actor,
-                            std::mem::take(&mut drop.stack),
-                            &mut player.survival.own_random,
-                        ) {
-                            Ok(()) => {
-                                player.stats.award(Stat::of(StatType::Dropped, item), count);
-                                player.stats.award(custom::DROP, 1);
-                                // As Paper: the statistic events right after the drop's.
-                                if soulshale_game::hooks::GameHooks::wants(
-                                    &hooks,
-                                    soulshale_abi::events::event::PLAYER_STATISTIC,
-                                ) {
-                                    player.stats.fire_new(&hooks, player_uuid);
-                                }
-                                continue;
-                            }
-                            Err(mut back) => {
-                                let selected = player.inventory.selected;
-                                player.inventory.add(Some(selected), &mut back, false);
-                                player.inventory.add(None, &mut back, false);
-                                if back.is_empty() {
-                                    continue;
-                                }
-                                drop.stack = back;
-                            }
-                        }
-                    }
-                    // `ServerPlayer.drop` of a stack thrown from the hand.
-                    if drop.thrown && !drop.stack.is_empty() {
-                        let item = drop.stack.item;
-                        player
-                            .stats
-                            .award(Stat::of(StatType::Dropped, item), drop.stack.count);
-                        player.stats.award(custom::DROP, 1);
-                    }
-                    throw_item(&mut level, &actor, drop, &mut player.survival.own_random);
-                }
-                handled
-            };
-            level.log_cause_end(logged);
-            crate::blocklog::inspect(global, world, player, player_uuid);
-            self.recording.packets(id, player, &level.entities, global);
-            swings.extend(hands.into_iter().map(|h| (id, h)));
-            // `player-idle-timeout` (`ServerGamePacketListenerImpl.tick`; not while the end
-            // credits show).
-            let idle_minutes = u64::try_from(global.access.idle_timeout()).unwrap_or(0);
-            let handled = match handled {
-                Handled::Ok
-                    if idle_minutes > 0
-                        && !player.survival.portal.won_game
-                        && player.connection.last_action.elapsed()
-                            > std::time::Duration::from_secs(idle_minutes.saturating_mul(60)) =>
-                {
-                    let reason = soulshale_protocol::text::Component::translatable(
-                        "multiplayer.disconnect.idling",
-                        vec![],
-                    );
-                    match crate::plugins::player_kick(
-                        &global.plugins,
-                        u32::from(world.0),
-                        actor.uuid,
-                        reason,
-                    ) {
-                        Some(reason) => Handled::Kick(Box::new(reason)),
-                        None => Handled::Ok,
-                    }
-                }
-                other => other,
-            };
-            match handled {
-                Handled::Ok => {}
-                Handled::Disconnected => self.leaving.push((id, None)),
-                Handled::Kick(reason) => self.leaving.push((id, Some(reason))),
-                Handled::Reconfigure => self.reconfiguring.push(id),
-            }
-            soulshale_game::player::client_options(level, actor.uuid, &player.client, &state);
-            let Some(mut entity) = level.entities.store.get_mut(id) else {
+            let Ok(index) = u32::try_from(row) else {
                 continue;
             };
-            let body = state.body;
-            if body.pos != before.body.pos {
-                entity.set_pos(body.pos);
-            }
-            if body.velocity != before.body.velocity {
-                entity.set_velocity(body.velocity);
-            }
-            if body.y_rot != before.body.y_rot || body.x_rot != before.body.x_rot {
-                entity.set_rot(Rotation {
-                    y_rot: body.y_rot,
-                    x_rot: body.x_rot,
-                    y_head_rot: body.y_rot,
-                });
-            }
-            entity.set_flags(EntityFlags::ON_GROUND, body.on_ground);
-            entity.set_flags(EntityFlags::SPRINTING, state.sprinting);
-            player.survival.flying = state.flying;
-            if state.shift_key_down != before.shift_key_down {
-                // `setShiftKeyDown`; the pose follows in the player's tick
-                // (`Player.updatePlayerPose`, with Bukkit's `EntityPoseChangeEvent`).
-                entity.set_flags(EntityFlags::CROUCHING, state.shift_key_down);
-            }
-            if let Some(client) = state.client {
-                if client.model_customisation != player.client.model_customisation
-                    || client.main_hand != player.client.main_hand
-                {
-                    entity.mark_data_dirty();
+            with_packet_player(level, &mut players, index, id, peers, |player, level| {
+                if !resume || player.connection.waiting() {
+                    self.handle_player(&mut tick, level, row, id, player);
+                    self.waiting |= player.connection.waiting();
                 }
-                global.players.set_client_options(
-                    Uuid(entity.as_ref().uuid()),
-                    client.model_customisation,
-                    client.allows_listing,
-                );
-                player.client = client;
-            }
-            if state.respawn {
-                self.respawns.push(id);
-            }
-            if !player.connection.chat.requests.is_empty() {
-                self.chatting.push(id);
-            }
-            let view = ChunkView {
-                center: chunk_of(body.pos),
-                view_distance: player
-                    .connection
-                    .paper
-                    .view_distance(&player.client, self.view_distance),
-            };
-            if view != player.chunk_view {
-                player.chunk_view = view;
-                player.connection.chunks.update_view(
-                    view.center,
-                    view.view_distance,
-                    player.connection.sink.as_ref(),
-                );
-            }
+            });
         }
+        level.output().live.end();
+        let swings = tick.swings;
         level.entities.restore_players(players);
-        soulshale_game::block::contact::push_up_deferred(level);
+        soulshale_game::block::push_up_deferred(level);
         // The bed and anchor clicks, then `STOP_SLEEPING`.
         {
-            let hooks = crate::plugins::Hooks::of(global, dimension_name);
-            soulshale_game::survival::sleep::run_block_uses(level, &hooks);
+            let hooks = crate::plugins::hooks(global, dimension_name);
+            soulshale_game::survival::run_block_uses(level, &hooks);
             let leaving: Vec<EntityId> = level
                 .entities
                 .all_players_mut()
                 .filter_map(|(id, p)| std::mem::take(&mut p.connection.leave_bed).then_some(id))
                 .collect();
             for id in leaving {
-                soulshale_game::survival::sleep::stop_sleep_in_bed(level, id, false, true, &hooks);
+                soulshale_game::survival::stop_sleep_in_bed(level, id, false, true, &hooks);
             }
         }
         let entities = &mut level.entities;
-        // Hand swings go to the players that see the swinging one (`sendToTrackingPlayers`).
-        for (id, (hand, swing)) in swings {
-            let Some(network_id) = entities.store.get(id).map(|e| e.network_id().0) else {
-                continue;
-            };
-            // `LivingEntity.swing(hand, animation, false)`: only when `startIfAble` lets it.
-            let Some((kind, duration)) = entities.player_mut(id).and_then(|p| {
-                let animation = if swing == Swing::Attack {
-                    soulshale_game::item::attack_animation(p.inventory.selected_item())
-                } else {
-                    (1, 6)
-                };
-                soulshale_game::survival::player::start_swing(&mut p.survival, animation.1)
-                    .then_some(animation)
-            }) else {
-                continue;
-            };
-            let packet = SharedPacket::of(&SwingAnimation {
-                entity_id: network_id,
-                hand,
-                kind,
-                duration,
-            });
-            for viewer in blocks.tracker.seen_by(id) {
-                if let Some(p) = entities.player(*viewer) {
-                    p.connection.sink.send_shared(&packet);
-                }
-            }
-            // `sendToTrackingPlayersAndSelf` for a `SUCCESS_SERVER` use.
-            if swing == Swing::UseServer
-                && let Some(p) = entities.player(id)
-            {
-                p.connection.sink.send_shared(&packet);
-            }
-        }
+        send_swings(entities, blocks.tracker, swings);
         for id in std::mem::take(&mut self.chatting) {
-            crate::chat::handle_requests(level, global, id, world, &mut self.leaving);
+            crate::chat::handle_requests(level, global, frame, id, world, &mut self.leaving);
         }
         for (id, reason) in std::mem::take(&mut self.leaving) {
-            self.leave(level, global, id, reason);
+            self.leave(level, global, frame, id, reason);
         }
         for id in std::mem::take(&mut self.reconfiguring) {
-            self.leave_as(level, global, id, super::tick::Leave::Reconfigure);
+            self.leave_as(level, global, frame, id, super::tick::Leave::Reconfigure);
         }
-        self.recording.end_tick(&level.entities);
+        if !resume {
+            global
+                .diagnostics
+                .session
+                .end_tick(world, &level.entities, global);
+        }
+    }
+
+    /// The chat messages and commands of this tick's packets, handled and run before the
+    /// other packets ([`soulshale_game::player::Connection::handle_chat_ahead`]).
+    fn chat_ahead(
+        &mut self,
+        level: &mut Level,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+        world: crate::world::WorldId,
+    ) {
+        let mut players = level.entities.lend_players();
+        for (id, player) in players.iter_mut() {
+            let Some(uuid) = level.entities.store.get(id).map(|e| e.uuid()) else {
+                continue;
+            };
+            let chat = ChatContext {
+                uuid,
+                name: &player.profile.name,
+                settings: &global.roster.chat,
+            };
+            player.connection.handle_chat_ahead(PACKETS_PER_TICK, chat);
+            if !player.connection.chat.requests.is_empty() {
+                self.chatting.push(id);
+            }
+        }
+        level.entities.restore_players(players);
+        for id in std::mem::take(&mut self.chatting) {
+            crate::chat::handle_requests(level, global, frame, id, world, &mut self.leaving);
+        }
+    }
+
+    /// Some player's packets of this tick wait for its entity actions: the world runs them,
+    /// then [`WorldPlayers::handle_packets`] with `resume`.
+    pub(crate) fn waiting(&self) -> bool {
+        self.waiting
+    }
+
+    /// One player's packets of [`WorldPlayers::handle_packets`] and what they change of its
+    /// entity, its client options and chunk view.
+    #[inline]
+    fn handle_player(
+        &mut self,
+        t: &mut PacketTick<'_>,
+        level: &mut Level,
+        row: usize,
+        id: EntityId,
+        player: &mut PlayerData,
+    ) {
+        player.connection.play.fast_break_check = t.rules.digging.fast_break_check;
+        player.connection.guard.immobile_check = t.rules.interaction.immobile_check;
+        player.connection.guard.throttle = t.rules.interaction.throttle;
+        let Some(entity) = level.entities.store.get(id) else {
+            return;
+        };
+        let flags = entity.flags();
+        let rot = entity.rot();
+        let before = PlayerState {
+            body: Body {
+                pos: entity.pos(),
+                velocity: entity.velocity(),
+                y_rot: rot.y_rot,
+                x_rot: rot.x_rot,
+                on_ground: flags.contains(EntityFlags::ON_GROUND),
+                horizontal_collision: false,
+                fall_flying: flags.contains(EntityFlags::FALL_FLYING),
+            },
+            shift_key_down: flags.contains(EntityFlags::CROUCHING),
+            sprinting: flags.contains(EntityFlags::SPRINTING),
+            client: None,
+            respawn: false,
+            flying: player.survival.flying,
+        };
+        let mut state = before.clone();
+        let mut actor = actor_of(
+            &entity,
+            player.game_mode,
+            &player.survival,
+            &player.inventory,
+            t.global,
+            &level.chunks,
+        );
+        actor.respawn_here = player
+            .survival
+            .respawn
+            .as_ref()
+            .filter(|r| r.dimension == t.dimension_name)
+            .map(|r| r.pos);
+        actor.leads_mobs = t.lead_holders.contains(&id);
+        let (aabb, dims) = (entity.aabb(), entity.dims());
+        let may_fly = soulshale_game::player::may_fly(player);
+        let me = PacketPlayer {
+            row,
+            id,
+            uuid: entity.uuid(),
+            aabb,
+            dims,
+            may_fly,
+            actor,
+        };
+        let (handled, actor, hands) = self.play_packets(t, level, player, &me, &mut state);
+        let global = t.global;
+        global
+            .diagnostics
+            .session
+            .packets(id, player, &level.entities, global);
+        t.swings.extend(hands.into_iter().map(|h| (id, h)));
+        let handled = idle_timeout(global, t.world, player, actor.uuid, handled);
+        match handled {
+            Handled::Ok => {}
+            Handled::Disconnected => self.leaving.push((id, None)),
+            Handled::Kick(reason) => self.leaving.push((id, Some(reason))),
+            Handled::Reconfigure => self.reconfiguring.push(id),
+        }
+        soulshale_game::player::client_options(level, actor.uuid, &player.client, &state);
+        self.apply_state(level, global, id, player, state, &before);
+    }
+
+    /// The packet handling of one player ([`WorldPlayers::handle_player`]): returns how it
+    /// went, the actor as the handlers left it and the hand swings.
+    #[inline]
+    fn play_packets(
+        &self,
+        t: &mut PacketTick<'_>,
+        level: &mut Level,
+        player: &mut PlayerData,
+        me: &PacketPlayer,
+        state: &mut PlayerState,
+    ) -> (Handled, Actor, Vec<(Hand, Swing)>) {
+        let PacketPlayer {
+            row,
+            id,
+            uuid,
+            aabb,
+            dims,
+            may_fly,
+            mut actor,
+        } = *me;
+        let global = t.global;
+        let chat = ChatContext {
+            uuid,
+            name: &player.profile.name,
+            settings: &global.roster.chat,
+        };
+        let op = actor.permission_level > 0;
+        let protection = t.protection;
+        let protected = |pos: BlockPos| protection.protects(pos, op);
+        let mut drops: Vec<Drop> = Vec::new();
+        let mut hands: Vec<(Hand, Swing)> = Vec::new();
+        let player_uuid = chat.uuid;
+        let mut level = WorldLevel {
+            level: &mut *level,
+            spectators: &t.spectators,
+            actor: Some((id, aabb)),
+            dimension: t.dimension_name,
+        };
+        let hooks =
+            crate::plugins::hooks(global, self.level.dimension.as_str()).with_frame(t.frame);
+        // `ServerPlayer.tick` before the player's packets and `doTick`: the inventory
+        // listener notices what a plugin changed since the last tick (Paper's
+        // `PlayerInventorySlotChangeEvent`) before `detectEquipmentUpdates`.
+        let slot_change = soulshale_game::hooks::EventKind::InventorySlotChange;
+        if soulshale_game::hooks::GameHooks::wants(&hooks, slot_change) {
+            player
+                .advancements
+                .check_inventory(&player.inventory, Some((&hooks, player_uuid)));
+        }
+        let ctx = MoveContext {
+            no_wrong_move_check: matches!(
+                player.game_mode,
+                GameMode::Spectator | GameMode::Creative
+            ),
+            no_physics: player.game_mode == GameMode::Spectator,
+            dims,
+            ahead: t.ahead.then(|| self.moves_ahead.get(row)).flatten(),
+            may_fly,
+            sleeping: player.survival.sleeping_pos.is_some(),
+            fall_distance: player.survival.fall_distance,
+            too_fast_exempt: t
+                .ctx
+                .rules
+                .too_fast_exempts(&player.profile.name, player_uuid),
+            ..t.ctx
+        };
+        let mut play = PlayContext {
+            level: &mut level,
+            inventory: &mut player.inventory,
+            survival: Some(&mut player.survival),
+            recipe_book: Some(&mut player.recipe_book),
+            actor,
+            data: &global.world.game(),
+            spawn_protected: &protected,
+            drops: &mut drops,
+            swings: &mut hands,
+            hooks: &hooks,
+            stats: Some(std::cell::RefCell::new(&mut player.stats)),
+            advancements: Some(&mut player.advancements),
+            connection: Some(soulshale_game::hooks::LentConnection::new(
+                &player.connection,
+                state.flying,
+            )),
+        };
+        let handled = if t.resume {
+            player
+                .connection
+                .resume_packets(state, ctx, chat, &mut play)
+        } else {
+            player
+                .connection
+                .handle_packets(state, ctx, chat, &mut play, PACKETS_PER_TICK)
+        };
+        actor = play.actor;
+        handle_drops(&mut play, &player.connection);
+        (handled, actor, hands)
+    }
+
+    /// What one player's handled packets change of its entity, flying, client options,
+    /// respawn, chat and chunk view ([`WorldPlayers::handle_player`]).
+    #[inline]
+    fn apply_state(
+        &mut self,
+        level: &mut Level,
+        global: &Global,
+        id: EntityId,
+        player: &mut PlayerData,
+        state: PlayerState,
+        before: &PlayerState,
+    ) {
+        let Some(mut entity) = level.entities.store.get_mut(id) else {
+            return;
+        };
+        let body = state.body;
+        if body.pos != before.body.pos {
+            entity.set_pos(body.pos);
+        }
+        if body.velocity != before.body.velocity {
+            entity.set_velocity(body.velocity);
+        }
+        // By bits: a teleport turns -0.0 into 0.0, which `!=` would not see.
+        if body.y_rot.to_bits() != before.body.y_rot.to_bits()
+            || body.x_rot.to_bits() != before.body.x_rot.to_bits()
+        {
+            entity.set_rot(Rotation {
+                y_rot: body.y_rot,
+                x_rot: body.x_rot,
+                y_head_rot: entity.as_ref().rot().y_head_rot,
+            });
+        }
+        entity.set_flags(EntityFlags::ON_GROUND, body.on_ground);
+        entity.set_flags(EntityFlags::SPRINTING, state.sprinting);
+        player.survival.flying = state.flying;
+        if state.shift_key_down != before.shift_key_down {
+            // `setShiftKeyDown`; the pose follows in the player's tick
+            // (`Player.updatePlayerPose`, with Bukkit's `EntityPoseChangeEvent`).
+            entity.set_flags(EntityFlags::CROUCHING, state.shift_key_down);
+        }
+        if let Some(client) = state.client {
+            if client.model_customisation != player.client.model_customisation
+                || client.main_hand != player.client.main_hand
+            {
+                entity.mark_data_dirty();
+            }
+            global.roster.players.set_client_options(
+                Uuid(entity.as_ref().uuid()),
+                client.model_customisation,
+                client.allows_listing,
+            );
+            player.client = client;
+        }
+        if state.respawn {
+            self.respawns.push(id);
+        }
+        if !player.connection.chat.requests.is_empty() {
+            self.chatting.push(id);
+        }
+        let view = ChunkView {
+            center: chunk_of(body.pos),
+            view_distance: player
+                .connection
+                .paper
+                .view_distance(&player.client, self.view_distance),
+        };
+        if view != player.chunk_view {
+            player.chunk_view = view;
+            player.connection.chunks.update_view(
+                view.center,
+                view.view_distance,
+                player.connection.sink.as_ref(),
+            );
+        }
     }
 
     /// Takes the players' packets of this tick and works out the collisions of their moves
@@ -745,10 +799,10 @@ impl WorldPlayers {
     /// as with one thread. Only with several threads and enough players; returns whether it
     /// ran.
     ///
-    /// [`Connection::take_ahead`]: soulshale_game::player::connection::Connection::take_ahead
+    /// [`Connection::take_ahead`]: soulshale_game::player::Connection::take_ahead
     fn collide_ahead(
         &mut self,
-        players: &mut soulshale_game::entities::LentPlayers,
+        players: &mut soulshale_world::entity::Dense<soulshale_game::player::PlayerData>,
         level: &Level,
         ctx: MoveContext<'_>,
         compute: &Compute,
@@ -760,32 +814,233 @@ impl WorldPlayers {
             return false;
         }
         self.moves_ahead.clear();
-        self.moves_ahead.resize(players.len(), Default::default());
+        self.moves_ahead
+            .resize(players.len(), soulshale_game::player::MovesAhead::default());
         let store = &level.entities.store;
-        // Partition by partition, in the order the handling walks the players.
-        let mut base = 0;
-        for part in players.parts_mut() {
-            let n = part.len();
-            let (ids, rows) = part.rows_mut();
-            let Some(moves) = self.moves_ahead.get_mut(base..base + n) else {
-                break;
-            };
-            base += n;
-            collide_part(compute, store, level, ctx, ids, rows, moves);
+        let (ids, rows) = players.rows_mut();
+        if let Some(moves) = self.moves_ahead.get_mut(..rows.len()) {
+            collide_players(compute, store, level, ctx, ids, rows, moves);
         }
         true
     }
 }
 
-/// The collisions ahead (`collide_ahead`) of the players of one partition.
-fn collide_part(
+/// Keep the acting player out of the level, preserving the row order used by collision
+/// jobs. A menu backed by another player's slots needs the exclusive menu loan.
+fn with_packet_player(
+    level: &mut Level,
+    players: &mut soulshale_world::entity::Dense<PlayerData>,
+    row: u32,
+    id: EntityId,
+    peers: bool,
+    f: impl FnOnce(&mut PlayerData, &mut Level),
+) {
+    if !peers || players.get(row).and_then(|p| p.inventory.container.as_ref()).is_some_and(|menu| {
+        matches!(menu.storage, soulshale_game::menu::Storage::Player(owner, _) if owner != id)
+    }) {
+        soulshale_game::menu::with_menu_owner(level, players, row, f);
+        return;
+    }
+    let Some((mut actor, moved)) = players.swap_remove(row) else {
+        return;
+    };
+    let last = u32::try_from(players.len()).unwrap_or(u32::MAX);
+    if let Some(other) = moved {
+        level.entities.store.set_kind_row(other, row);
+        level.entities.store.set_kind_row(id, last);
+    }
+    level.entities.restore_players(std::mem::take(players));
+    f(&mut actor, level);
+    *players = level.entities.lend_players();
+    players.restore_row(row, id, actor);
+    if let Some(other) = moved {
+        level.entities.store.set_kind_row(other, last);
+        level.entities.store.set_kind_row(id, row);
+    }
+}
+
+/// The stacks the handled packets of one player dropped ([`WorldPlayers::play_packets`]),
+/// with Bukkit's `PlayerDropItemEvent` and the drop statistics.
+#[inline]
+fn handle_drops(play: &mut PlayContext<'_>, connection: &Connection) {
+    let drops = std::mem::take(play.drops);
+    let hooks = play.hooks;
+    for (i, mut drop) in drops.into_iter().enumerate() {
+        // Thrown from where the player was when its packet dropped it.
+        let actor = connection.drop_actor(&play.actor, i);
+        // `LivingEntity.drop`: a stack to drop swings the main hand.
+        if !drop.stack.is_empty() {
+            play.swings.push((
+                soulshale_protocol::packets::play::serverbound::Hand::MainHand,
+                Swing::Use,
+            ));
+        }
+        // Bukkit's `PlayerDropItemEvent` with the item entity before it joins the
+        // world: cancelled, the stack goes back into the inventory (what no longer
+        // fits still falls).
+        if drop.thrown
+            && !drop.stack.is_empty()
+            && soulshale_game::hooks::GameHooks::wants(
+                hooks,
+                soulshale_game::hooks::EventKind::PlayerDropItem,
+            )
+        {
+            let (item, count) = (drop.stack.item, drop.stack.count);
+            match soulshale_game::player::throw_item_event(
+                play,
+                &actor,
+                std::mem::take(&mut drop.stack),
+            ) {
+                Ok(false) => continue,
+                Ok(true) => {
+                    play.award_stat(Stat::of(StatType::Dropped, item), count);
+                    play.award_stat(custom::DROP, 1);
+                    continue;
+                }
+                Err(mut back) => {
+                    let selected = play.inventory.selected;
+                    play.inventory.add(Some(selected), &mut back, false);
+                    play.inventory.add(None, &mut back, false);
+                    if back.is_empty() {
+                        continue;
+                    }
+                    drop.stack = back;
+                }
+            }
+        }
+        // `ServerPlayer.drop` of a stack thrown from the hand.
+        if drop.thrown
+            && !drop.stack.is_empty()
+            && let Some(stats) = play.stats.as_mut().map(std::cell::RefCell::get_mut)
+        {
+            stats.award(
+                Stat::of(StatType::Dropped, drop.stack.item),
+                drop.stack.count,
+            );
+            stats.award(custom::DROP, 1);
+        }
+        if let Some(survival) = &mut play.survival {
+            throw_item(play.level, &actor, drop, &mut survival.random);
+        }
+    }
+}
+
+/// `player-idle-timeout` (`ServerGamePacketListenerImpl.tick`; not while the end credits
+/// show): a player idle for too long is kicked.
+#[inline]
+fn idle_timeout(
+    global: &Global,
+    world: crate::world::WorldId,
+    player: &PlayerData,
+    uuid: u128,
+    handled: Handled,
+) -> Handled {
+    let idle_minutes = u64::try_from(global.roster.access.idle_timeout()).unwrap_or(0);
+    match handled {
+        Handled::Ok
+            if idle_minutes > 0
+                && !player.survival.portal.won_game
+                && player.connection.last_action.elapsed()
+                    > std::time::Duration::from_secs(idle_minutes.saturating_mul(60)) =>
+        {
+            let reason = soulshale_protocol::text::Component::translatable(
+                "multiplayer.disconnect.idling",
+                vec![],
+            );
+            match crate::plugins::player_kick(
+                &global.plugin.plugins,
+                u32::from(world.0),
+                uuid,
+                reason,
+            ) {
+                Some(reason) => Handled::Kick(Box::new(reason)),
+                None => Handled::Ok,
+            }
+        }
+        other => other,
+    }
+}
+
+/// Hand swings go to the players that see the swinging one (`sendToTrackingPlayers`).
+fn send_swings(
+    entities: &mut Entities,
+    tracker: &dyn soulshale_world::tracking::EntityTracker,
+    swings: Vec<(EntityId, (Hand, Swing))>,
+) {
+    for (id, (hand, swing)) in swings {
+        let Some(network_id) = entities.store.get(id).map(|e| e.network_id().0) else {
+            continue;
+        };
+        // `LivingEntity.swing(hand, animation, false)`: only when `startIfAble` lets it.
+        let Some((kind, duration)) = entities.player_mut(id).and_then(|p| {
+            let animation = if swing == Swing::Attack {
+                soulshale_game::item::attack_animation(p.inventory.selected_item())
+            } else {
+                (1, 6)
+            };
+            soulshale_game::survival::start_swing(&mut p.survival, animation.1).then_some(animation)
+        }) else {
+            continue;
+        };
+        let packet = SharedPacket::of(&SwingAnimation {
+            entity_id: network_id,
+            hand,
+            kind,
+            duration,
+        });
+        for viewer in super::trackers_of(tracker, entities, id) {
+            if let Some(p) = entities.player(*viewer) {
+                p.connection.sink.send_shared(&packet);
+            }
+        }
+        // `sendToTrackingPlayersAndSelf` for a `SUCCESS_SERVER` use.
+        if swing == Swing::UseServer
+            && let Some(p) = entities.player(id)
+        {
+            p.connection.sink.send_shared(&packet);
+        }
+    }
+}
+
+/// What [`WorldPlayers::handle_packets`] has for all players of one tick.
+struct PacketTick<'a> {
+    frame: &'a crate::frame::Frame,
+    rules: &'a WorldRules,
+    global: &'a Global,
+    world: crate::world::WorldId,
+    ctx: MoveContext<'a>,
+    protection: SpawnProtection,
+    dimension_name: &'a str,
+    /// The holders of leads (`FenceBlock.useWithoutItem` ties their mobs to fences).
+    lead_holders: FxHashSet<EntityId>,
+    spectators: FxHashSet<EntityId>,
+    /// Whether the collisions of the moves were worked out ahead.
+    ahead: bool,
+    /// Only the packets that waited for the entity actions ([`WorldPlayers::handle_packets`]).
+    resume: bool,
+    swings: Vec<(EntityId, (Hand, Swing))>,
+}
+
+/// The player of [`WorldPlayers::play_packets`].
+struct PacketPlayer {
+    row: usize,
+    id: EntityId,
+    uuid: u128,
+    aabb: soulshale_base::Aabb,
+    dims: Dimensions,
+    may_fly: bool,
+    actor: Actor,
+}
+
+/// The collisions ahead (`collide_ahead`) of the players, in parts on the tick phase threads.
+fn collide_players(
     compute: &Compute,
     store: &soulshale_world::entity::EntityStore,
     level: &Level,
     ctx: MoveContext<'_>,
     ids: &[EntityId],
-    rows: &mut [PlayerData],
-    moves: &mut [soulshale_game::player::movement::MovesAhead],
+    rows: &mut [soulshale_game::player::PlayerData],
+    moves: &mut [soulshale_game::player::MovesAhead],
 ) {
     compute.parts_zip(rows, moves, AHEAD_PART, |offset, rows, out| {
         for (i, (player, out)) in rows.iter_mut().zip(out).enumerate() {
@@ -812,6 +1067,9 @@ fn collide_part(
                 dims: entity.dims(),
                 blocks: Some(level),
                 sleeping: player.survival.sleeping_pos.is_some(),
+                fall_distance: player.survival.fall_distance,
+                staying_on_surface: flags.contains(EntityFlags::CROUCHING)
+                    && !player.survival.flying,
                 ..ctx
             };
             player
@@ -819,4 +1077,95 @@ fn collide_part(
                 .take_ahead(PACKETS_PER_TICK, &body, ctx, out);
         }
     });
+}
+
+/// What [`WorldPlayers::join`] hands to the packets of the join sequence.
+struct JoinInfo<'a> {
+    world: crate::world::WorldId,
+    uuid: u128,
+    name: &'a str,
+    address: &'a str,
+    network_id: i32,
+    sink: &'a Arc<dyn PacketSink>,
+    resumed: Option<std::time::Duration>,
+    pos: Vec3,
+    rot: (f32, f32),
+    transferred: bool,
+    center: ChunkPos,
+    view_distance: i32,
+    state: &'a player::LevelPackets,
+    weather: &'a [soulshale_protocol::packets::play::clientbound::GameEvent],
+}
+
+/// The statistics, advancements and recipe book of a joining player
+/// ([`WorldPlayers::join`]).
+fn load_progress(
+    global: &Global,
+    uuid: u128,
+    saved: Option<&soulshale_storage::player_data::PlayerData>,
+    stats: Option<&str>,
+    advancements: Option<&str>,
+    name: &str,
+) -> (
+    StatsCounter,
+    PlayerAdvancements,
+    soulshale_game::recipe::book::PlayerRecipeBook,
+) {
+    let mut stats = match stats.map(StatsCounter::from_json) {
+        Some(Ok(stats)) => stats,
+        Some(Err(e)) => {
+            log::error!("Couldn't parse statistics of {name}: {e}");
+            StatsCounter::default()
+        }
+        None => StatsCounter::default(),
+    };
+    stats.mark_all_dirty();
+    let mut advancements =
+        PlayerAdvancements::load(global.systems.game.advancements(), advancements);
+    advancements.grant_gate = Some(crate::plugins::grant_gate(&global.plugin, uuid));
+    let recipe_book = match (
+        saved
+            .and_then(|saved| saved.other.get("recipeBook"))
+            .and_then(soulshale_nbt::Tag::as_compound),
+        Some(&*global.world.game()),
+    ) {
+        (Some(c), Some(d)) => {
+            soulshale_game::recipe::book::PlayerRecipeBook::load(c, &d.recipes.book)
+        }
+        _ => soulshale_game::recipe::book::PlayerRecipeBook::default(),
+    };
+    (stats, advancements, recipe_book)
+}
+
+/// The previous game mode, tags, persistent data and motion of a joining player's saved data
+/// ([`WorldPlayers::join`]); its locator bar icon goes to the waypoints.
+fn load_saved_extras(
+    global: &Global,
+    uuid: u128,
+    saved: Option<&soulshale_nbt::Compound>,
+) -> (
+    Option<GameMode>,
+    Vec<String>,
+    Option<soulshale_nbt::Compound>,
+    Vec3,
+) {
+    let previous_game_mode = saved
+        .and_then(|d| d.get("previousPlayerGameType"))
+        .and_then(Tag::as_i64)
+        .and_then(|v| i32::try_from(v).ok())
+        .and_then(game_mode_by_id);
+    let tags = saved.map(load_tags).unwrap_or_default();
+    let persistent = saved.and_then(|d| match d.get(PERSISTENT_DATA) {
+        Some(Tag::Compound(c)) => Some(c.clone()),
+        _ => None,
+    });
+    let motion = saved.map_or(Vec3::ZERO, load_motion);
+    let icon = saved
+        .and_then(|d| d.get("locator_bar_icon"))
+        .and_then(Tag::as_compound)
+        .and_then(crate::command_state::WaypointIcon::from_nbt);
+    if let Some(icon) = icon {
+        global.systems.game.waypoints().insert(uuid, icon);
+    }
+    (previous_game_mode, tags, persistent, motion)
 }

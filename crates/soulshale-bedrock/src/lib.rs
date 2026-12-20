@@ -9,14 +9,29 @@
 //!
 //! Translated: join, chunks (blocks, water layer, biomes), movement, other players (Bedrock
 //! skins, Java skins from the texture server) and mobs with their flags, names, equipment and
-//! effects, item entities, falling blocks and TNT, server authoritative block breaking and
-//! placing, the inventory (item stack requests as Java clicks, creative slots, the creative
-//! palette), attacking, health, hunger, experience, death and respawn, dimension changes and
-//! server switches behind a proxy, time and weather, block break particles and sounds, chat,
-//! commands (the Java command tree with syntax hints), titles and boss bars, game mode and
-//! abilities. Forms are offered to plugins through [`Forms`]. Not translated yet: other
-//! containers (chests, crafting tables, furnaces), crafting, interacting with entities, Java
-//! particles.
+//! effects, item entities, falling blocks and TNT, vehicles and riding, server authoritative
+//! block breaking and placing, pistons, the inventory (item stack requests as Java clicks,
+//! creative slots, the creative palette), every Java container menu (chests, crafting, furnaces,
+//! anvils, trading and the rest) with the recipes, interacting with and attacking entities,
+//! knockback, explosions, health, hunger, experience, death and respawn, dimension changes and
+//! server switches behind a proxy, time and weather, the world border, particles and sounds that
+//! have a Bedrock counterpart, chat, commands (the Java command tree with syntax hints), titles,
+//! boss bars, scoreboards and teams, advancements, maps, dialogs, game mode and abilities. Biome
+//! changes (`/fillbiome`) reach a Bedrock player as the whole chunk again, as Bedrock cannot
+//! replace a chunk's biomes; removed recipes as the whole crafting data again, as Bedrock cannot
+//! take single recipes back; the border warning time widens the particle wall of a moving
+//! border. Sounds and particles Bedrock lacks take the closest Bedrock one (ice sounds as glass,
+//! the pufferfish sting as a bee sting, landing drips as falling ones, ...). Forms are offered
+//! to plugins through [`Forms`].
+//!
+//! Not translated, for want of a Bedrock counterpart: statistics (Bedrock has no statistics
+//! screen and nothing in its menus to ask for one), custom chat completions (Bedrock completes
+//! commands only), deleted chat messages (Bedrock cannot take a chat line back), the tab list
+//! header and footer (Bedrock's player list has neither), and particles and sounds with nothing
+//! close on Bedrock or that need options Bedrock effects cannot take (block, item, dust and
+//! potion colours, vibrations and trails, the pufferfish puffing up).
+
+#![forbid(unsafe_code)]
 
 mod batch;
 mod blockentity;
@@ -43,15 +58,15 @@ mod skin;
 mod text;
 pub mod version;
 
+use soulshale_platform::time::{Duration, Instant};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
 use soulshale_net::{VirtualConnection, logged_addr};
+use soulshale_platform::net::{TcpListener, UdpSocket};
 use soulshale_protocol::types::GameProfile;
-use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
 pub use forms::{BedrockPlayer, FormHandler, Forms, SendError};
@@ -233,7 +248,10 @@ pub struct Frontend {
     shared: Arc<session::Shared>,
     socket: Arc<UdpSocket>,
     /// The `NetherNet` signaling listener's accept loop and a second descriptor of it.
-    signaling: Option<(tokio::task::AbortHandle, Option<std::net::TcpListener>)>,
+    signaling: Option<(
+        tokio::task::AbortHandle,
+        Option<soulshale_platform::net::blocking::TcpListener>,
+    )>,
 }
 
 impl std::fmt::Debug for Frontend {
@@ -270,7 +288,12 @@ impl Frontend {
     ) -> std::io::Result<Self> {
         login::check_name_prefix(&config.name_prefix)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "its threads get the server's stack below"
+        )]
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .thread_stack_size(soulshale_platform::thread::STACK)
             .worker_threads(threads.max(1))
             .thread_name("soulshale-bedrock")
             .enable_io()
@@ -283,7 +306,10 @@ impl Frontend {
                 let _guard = runtime.enter();
                 (UdpSocket::from_std(s.udp)?, s.signaling)
             }
-            None => (runtime.block_on(UdpSocket::bind(config.bind))?, None),
+            None => (
+                runtime.block_on(soulshale_platform::net::bind_udp(config.bind))?,
+                None,
+            ),
         };
         let local_addr = socket.local_addr()?;
         let inherited_signaling = inherited_signaling
@@ -296,9 +322,10 @@ impl Frontend {
         // NetherNet signaling on the same port over TCP (clients since 1.26.60 need it).
         let signaling = match java {
             Some(java) => Some(nethernet::Incoming::Java(java)),
-            None => match inherited_signaling
-                .map_or_else(|| runtime.block_on(TcpListener::bind(local_addr)), Ok)
-            {
+            None => match inherited_signaling.map_or_else(
+                || runtime.block_on(soulshale_platform::net::listen(local_addr)),
+                Ok,
+            ) {
                 Ok(l) => Some(nethernet::Incoming::Listener(l)),
                 Err(e) => {
                     log::warn!(
@@ -420,34 +447,14 @@ impl Frontend {
 }
 
 /// A second descriptor of a listening socket, kept for [`Frontend::hand_over`].
-#[cfg(unix)]
-fn second_descriptor(listener: &TcpListener) -> Option<std::net::TcpListener> {
-    use std::os::fd::AsFd;
-    listener
-        .as_fd()
-        .try_clone_to_owned()
-        .ok()
-        .map(std::net::TcpListener::from)
+fn second_descriptor(
+    listener: &TcpListener,
+) -> Option<soulshale_platform::net::blocking::TcpListener> {
+    soulshale_platform::net::duplicate_listener(listener).ok()
 }
 
-#[cfg(not(unix))]
-fn second_descriptor(_listener: &TcpListener) -> Option<std::net::TcpListener> {
-    None
-}
-
-#[cfg(unix)]
-fn udp_copy(socket: &UdpSocket) -> Option<std::net::UdpSocket> {
-    use std::os::fd::AsFd;
-    socket
-        .as_fd()
-        .try_clone_to_owned()
-        .ok()
-        .map(std::net::UdpSocket::from)
-}
-
-#[cfg(not(unix))]
-fn udp_copy(_socket: &UdpSocket) -> Option<std::net::UdpSocket> {
-    None
+fn udp_copy(socket: &UdpSocket) -> Option<soulshale_platform::net::blocking::UdpSocket> {
+    soulshale_platform::net::duplicate_udp(socket).ok()
 }
 
 /// Entity identifiers the client knows (from the `available_actor_identifiers` data).
@@ -541,12 +548,12 @@ async fn listen(
     let mut unconnected = raknet::PerNetwork::new(
         Duration::from_secs(1),
         UNCONNECTED_PER_NETWORK,
-        Instant::now(),
+        soulshale_platform::time::now(),
     );
-    let mut cookies = raknet::Cookies::new(Instant::now());
+    let mut cookies = raknet::Cookies::new(soulshale_platform::time::now());
     let guid = shared.guid;
     let port = socket.local_addr().map_or(0, |a| a.port());
-    let mut pongs = (Instant::now(), 0u32);
+    let mut pongs = (soulshale_platform::time::now(), 0u32);
     // Refused handshakes are logged at most every few seconds (spoofed floods cannot spam).
     let mut refusal_logged: Option<Instant> = None;
     let mut log_refusal = |now: Instant, message: std::fmt::Arguments<'_>| {
@@ -611,7 +618,10 @@ async fn listen(
             peers.insert(from, Peer::Net(tx));
             continue;
         }
-        let (now, shown) = (Instant::now(), logged_addr(from, shared.config.log_ips));
+        let (now, shown) = (
+            soulshale_platform::time::now(),
+            logged_addr(from, shared.config.log_ips),
+        );
         cookies.rotate(now);
         let unanswered = matches!(
             kind,
@@ -731,7 +741,7 @@ fn spawn_rak(
         from,
         mtu,
         shared.config.raknet,
-        Instant::now(),
+        soulshale_platform::time::now(),
     )));
     tokio::spawn(async move {
         let _closed = Defer(Some(move || {

@@ -21,6 +21,7 @@
 //! `respawn_radius` 0: the join's spawn search draws from an unseeded random otherwise.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
@@ -94,24 +95,7 @@ pub fn run(players: usize, mode: Mode) -> Result<Vec<(String, Stream)>, String> 
     let mut world = ServerWorld::with_scheduler(&scenario.world, scheduler)?;
     let block = |s: &str| parse_state(s);
     let target_lane = lanes_i - 1;
-    // The lanes' blocks: one kind per lane, walls in some, none in the placer's target lane.
-    for row in 0..rows_i {
-        let x = 1 + row * ROW;
-        for lane in 0..lanes_i - 1 {
-            let kind = match lane % 4 {
-                0 => "minecraft:stone_pressure_plate",
-                1 => "minecraft:tripwire",
-                2 => "minecraft:sweet_berry_bush[age=3]",
-                _ => "minecraft:fire",
-            };
-            world.set_block_raw(BlockPos::new(x + 3, -60, lane), block(kind)?);
-            if lane % 8 == 6 {
-                for y in [-60, -59] {
-                    world.set_block_raw(BlockPos::new(x + 7, y, lane), block("minecraft:stone")?);
-                }
-            }
-        }
-    }
+    lane_blocks(&mut world, rows_i, lanes_i)?;
     // A sticky piston beside lane 0 pushes stone into it while its redstone block is there.
     world.place_block(
         BlockPos::new(6, -60, -2),
@@ -147,32 +131,7 @@ pub fn run(players: usize, mode: Mode) -> Result<Vec<(String, Stream)>, String> 
     let mut streams: Vec<(String, Stream)> = Vec::new();
     for tick in 0..TICKS {
         // The clients accept the server's teleports (the join's, turned back moves).
-        for (i, spec) in entities.iter().enumerate() {
-            let id = world.player_id(&spec.name)?;
-            let pending = world
-                .server_mut()
-                .world(soulshale_server::WorldId(0))
-                .level()
-                .entities
-                .player(id)
-                .and_then(|p| p.connection.movement.pending_teleport());
-            if let Some((teleport, to)) = pending {
-                world.send_packet(
-                    &spec.name,
-                    ServerboundPlay::AcceptTeleportation(AcceptTeleportation {
-                        id: teleport,
-                        x: to.x,
-                        y: to.y,
-                        z: to.z,
-                        y_rot: 0.0,
-                        x_rot: 0.0,
-                    }),
-                )?;
-                if let Some(p) = pos.get_mut(i) {
-                    *p = to;
-                }
-            }
-        }
+        accept_teleports(&mut world, &entities, &mut pos)?;
         let forwards = tick < TICKS / 2;
         let step = if forwards { SPEED } else { -SPEED };
         // The placer puts stone into the cell the target walker enters now.
@@ -227,6 +186,64 @@ pub fn run(players: usize, mode: Mode) -> Result<Vec<(String, Stream)>, String> 
     Ok(streams)
 }
 
+/// The lanes' blocks: one kind per lane, walls in some, none in the placer's target lane.
+fn lane_blocks(world: &mut ServerWorld, rows_i: i32, lanes_i: i32) -> Result<(), String> {
+    let block = |s: &str| parse_state(s);
+    for row in 0..rows_i {
+        let x = 1 + row * ROW;
+        for lane in 0..lanes_i - 1 {
+            let kind = match lane % 4 {
+                0 => "minecraft:stone_pressure_plate",
+                1 => "minecraft:tripwire",
+                2 => "minecraft:sweet_berry_bush[age=3]",
+                _ => "minecraft:fire",
+            };
+            world.set_block_raw(BlockPos::new(x + 3, -60, lane), block(kind)?);
+            if lane % 8 == 6 {
+                for y in [-60, -59] {
+                    world.set_block_raw(BlockPos::new(x + 7, y, lane), block("minecraft:stone")?);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The clients accept the server's teleports (the join's, turned back moves); `pos` follows.
+fn accept_teleports(
+    world: &mut ServerWorld,
+    entities: &[EntitySpec],
+    pos: &mut [Vec3],
+) -> Result<(), String> {
+    for (i, spec) in entities.iter().enumerate() {
+        let id = world.player_id(&spec.name)?;
+        let pending = world
+            .server_mut()
+            .world(soulshale_server::WorldId(0))
+            .level()
+            .entities
+            .player(id)
+            .and_then(|p| p.connection.movement.pending_teleport());
+        if let Some((teleport, to)) = pending {
+            world.send_packet(
+                &spec.name,
+                ServerboundPlay::AcceptTeleportation(AcceptTeleportation {
+                    id: teleport,
+                    x: to.x,
+                    y: to.y,
+                    z: to.z,
+                    y_rot: 0.0,
+                    x_rot: 0.0,
+                }),
+            )?;
+            if let Some(p) = pos.get_mut(i) {
+                *p = to;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The packet `id + body` with what differs between runs by itself set to fixed values: the
 /// times advancement criteria were obtained and the sound seeds.
 fn normalise(packet: Vec<u8>) -> Vec<u8> {
@@ -258,6 +275,7 @@ fn normalise(packet: Vec<u8>) -> Vec<u8> {
 /// its hand.
 fn player(name: &str, pos: [f64; 3], yaw: f32, index: usize) -> EntitySpec {
     EntitySpec {
+        random_state: None,
         name: name.to_owned(),
         kind: "minecraft:player".to_owned(),
         pos,
@@ -273,6 +291,7 @@ fn player(name: &str, pos: [f64; 3], yaw: f32, index: usize) -> EntitySpec {
         game_mode: None,
         join: None,
         op: false,
+        dimension: None,
     }
 }
 
@@ -280,11 +299,7 @@ fn player(name: &str, pos: [f64; 3], yaw: f32, index: usize) -> EntitySpec {
 fn place_on(pos: BlockPos) -> ServerboundPlay {
     ServerboundPlay::UseItemOn(UseItemOn {
         hand: Hand::MainHand,
-        pos: soulshale_protocol::types::BlockPos {
-            x: pos.x,
-            y: pos.y,
-            z: pos.z,
-        },
+        pos,
         face: 1,
         cursor_x: 0.5,
         cursor_y: 1.0,
@@ -312,10 +327,10 @@ pub fn first_difference(a: &[(String, Stream)], b: &[(String, Stream)]) -> Optio
         for (i, (p, q)) in x.iter().zip(y).enumerate() {
             if p != q {
                 let hex = |b: &[u8]| {
-                    b.iter()
-                        .take(48)
-                        .map(|x| format!("{x:02x}"))
-                        .collect::<String>()
+                    b.iter().take(48).fold(String::new(), |mut s, x| {
+                        let _ = write!(s, "{x:02x}");
+                        s
+                    })
                 };
                 return Some(format!(
                     "{player}, packet {i}: tick {} {} {} against tick {} {} {}",

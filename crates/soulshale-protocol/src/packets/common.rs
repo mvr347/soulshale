@@ -386,6 +386,9 @@ macro_rules! common_clientbound {
             pub host: String,
             #[field(varint)]
             pub port: i32,
+            /// Properties the client sends on in the transfer handshake (26.4).
+            #[field(max_len = 1024)]
+            pub properties: Vec<$crate::types::StringPair>,
         }
 
         /// `update_tags`: tags of every networked registry.
@@ -396,4 +399,29 @@ macro_rules! common_clientbound {
             pub registries: Vec<$crate::packets::common::RegistryTags>,
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `client_information` in 26.4's field order (`ClientInformation.write`): language, view
+    /// distance byte, chat visibility, chat colours, skin parts byte, main hand, text
+    /// filtering, listing, particle status. Encoded and read back without bytes left.
+    #[test]
+    fn client_information_matches_the_vanilla_layout() {
+        let info = ClientInfo {
+            view_distance: 4,
+            ..ClientInfo::default()
+        };
+        let mut bytes = Vec::new();
+        info.encode(&mut bytes);
+        assert_eq!(
+            bytes,
+            [5, b'e', b'n', b'_', b'u', b's', 4, 0, 1, 0, 1, 0, 0, 0]
+        );
+        let mut r = Reader::new(&bytes);
+        assert_eq!(ClientInfo::decode(&mut r).unwrap(), info);
+        r.finish(0).unwrap();
+    }
 }

@@ -16,8 +16,9 @@ use super::{
     Cond, G, Goal as FamGoal, Interact, MeleeKind, SpawnContext, common, consume, dirty, event,
     fam, guard, in_tag, item_name, owned_by, sound, st, st_mut,
 };
+use crate::entity_data::DataWriter;
+use crate::entity_data::serializer;
 use crate::item::EquipmentSlot;
-use crate::level::Level;
 use crate::mob::animal::Interaction;
 use crate::mob::common::{CommonGoal, TargetFilter};
 use crate::mob::fam::{GroupData, Hurt, SpawnReason};
@@ -25,7 +26,7 @@ use crate::mob::goals::{flag, reduced};
 use crate::mob::kinds::Kind;
 use crate::mob::variants;
 use crate::mob::{MobData, Tick};
-use crate::player::encode::{DataWriter, serializer};
+use crate::state::Level;
 
 /// `wolf_variant` registry ids (alphabetical): ashen, black, chestnut, pale, rusty, snowy,
 /// spotted, striped, woods.
@@ -38,17 +39,7 @@ pub(crate) const VARIANT_NAMES: [&str; 9] = [
     "ashen", "black", "chestnut", "pale", "rusty", "snowy", "spotted", "striped", "woods",
 ];
 
-/// The wolf goals.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// `WolfAvoidEntityGoal` (untamed wolves flee strong llamas).
-    AvoidLlama(CommonGoal),
-    /// `BegGoal`.
-    Beg {
-        player: Option<EntityId>,
-        look_time: i32,
-    },
-}
+pub use crate::state::mob::fam::companion::wolf::Goal;
 
 pub fn flags(g: &Goal) -> u8 {
     match g {
@@ -149,26 +140,37 @@ pub fn register_goals(m: &mut MobData) {
 }
 
 /// The wolf variant of a spawn (`wolf_variant` spawn conditions), pale without data.
-pub fn variant_for(ctx: &SpawnContext<'_>, random: &mut LegacyRandom) -> i32 {
-    variants::pick(variants::Variant::Wolf, ctx, random).unwrap_or(VARIANT_PALE)
+pub fn variant_for(
+    data: Option<&soulshale_gamedata::GameData>,
+    ctx: &SpawnContext<'_>,
+    random: &mut LegacyRandom,
+) -> i32 {
+    variants::pick(data, variants::Variant::Wolf, ctx, random).unwrap_or(VARIANT_PALE)
 }
 
 /// `WolfSoundVariants.pickRandomSoundVariant`.
-pub fn random_sound_variant(r: &mut LegacyRandom) -> u8 {
-    variants::random_sound(variants::SoundVariant::Wolf, r, SOUND_NAMES.len())
+pub fn random_sound_variant(
+    data: Option<&soulshale_gamedata::GameData>,
+    r: &mut LegacyRandom,
+) -> u8 {
+    variants::random_sound(data, variants::SoundVariant::Wolf, r, SOUND_NAMES.len())
 }
 
 /// `finalizeSpawn`: the pack variant of the biome and a random sound variant, before
 /// `Mob.finalizeSpawn`; a pack (`WolfPackData`) has no babies.
-pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+pub fn finalize_spawn(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+) {
     m.variant = if let GroupData::Wolf(v) = ctx.group {
         v
     } else {
-        let v = variant_for(ctx, &mut m.random);
+        let v = variant_for(data, ctx, &mut m.random);
         ctx.group = GroupData::Wolf(v);
         v
     };
-    st_mut(m).sound_variant = random_sound_variant(&mut m.random);
+    st_mut(m).sound_variant = random_sound_variant(data, &mut m.random);
 }
 
 /// `applyTamingSideEffects`: 40 health when tame, 8 wild. `setBaseValue` marks the max health
@@ -185,8 +187,14 @@ pub fn apply_taming_side_effects(m: &mut MobData) {
     m.health = if m.tame { 40.0 } else { m.health.min(8.0) };
 }
 
-fn sound_set(m: &MobData, sound: &str) -> &'static str {
+fn sound_set(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    m: &MobData,
+    sound: &str,
+) -> &'static str {
+    static TABLE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     if let Some(s) = variants::sound(
+        game_data,
         variants::SoundVariant::Wolf,
         st(m).sound_variant,
         m.baby,
@@ -200,7 +208,6 @@ fn sound_set(m: &MobData, sound: &str) -> &'static str {
         .copied()
         .unwrap_or("classic");
     let baby = m.baby;
-    static TABLE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let table = TABLE.get_or_init(|| {
         let mut out = Vec::new();
         for v in SOUND_NAMES {
@@ -229,31 +236,34 @@ fn sound_set(m: &MobData, sound: &str) -> &'static str {
 }
 
 /// `getAmbientSound`: growls when angry, whines when hurt and tame, pants.
-pub fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
+pub fn ambient_sound(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+) -> Option<&'static str> {
     if m.anger_end > 0 {
-        return Some(sound_set(m, "growl"));
+        return Some(sound_set(data, m, "growl"));
     }
     if m.random.next_int_bounded(3) == 0 {
         return Some(if m.tame && m.health < 20.0 {
-            sound_set(m, "whine")
+            sound_set(data, m, "whine")
         } else {
-            sound_set(m, "pant")
+            sound_set(data, m, "pant")
         });
     }
-    Some(sound_set(m, "ambient"))
+    Some(sound_set(data, m, "ambient"))
 }
 
 /// `getHurtSound`: the armour sound when the armour takes the hit.
-pub fn hurt_sound(m: &MobData) -> &'static str {
+pub fn hurt_sound(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     if wearing_armor(m) {
         "minecraft:entity.wolf.armor_damage"
     } else {
-        sound_set(m, "hurt")
+        sound_set(data, m, "hurt")
     }
 }
 
-pub fn death_sound(m: &MobData) -> &'static str {
-    sound_set(m, "death")
+pub fn death_sound(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
+    sound_set(data, m, "death")
 }
 
 fn wearing_armor(m: &MobData) -> bool {
@@ -325,7 +335,7 @@ pub fn ai_step(t: &mut Tick<'_, '_>) {
 pub fn hurt_filter(h: &mut Hurt<'_, '_>, amount: f32) -> Option<f32> {
     let bypasses = h.env.types.is(
         h.source.kind,
-        crate::survival::damage::tag::BYPASSES_WOLF_ARMOR,
+        crate::state::damage::tag::BYPASSES_WOLF_ARMOR,
     );
     let m = h.ents.mob_mut(h.target)?;
     m.order_to_sit = false;
@@ -338,8 +348,14 @@ pub fn hurt_filter(h: &mut Hurt<'_, '_>, amount: f32) -> Option<f32> {
     // `hurtAndBreak(ceil(damage), this, BODY)`: Unbreaking from the level random.
     let owner =
         crate::gameplay_events::ItemOwner::of(h.ents, h.env.hooks, h.env.hook_world, h.target);
-    let change =
-        crate::durability::change_by(&armor, amount.ceil() as i32, false, h.env.random, owner);
+    let change = crate::durability::change_by(
+        h.level.game_data(),
+        &armor,
+        amount.ceil() as i32,
+        false,
+        h.env.random,
+        owner,
+    );
     let m = h.ents.mob_mut(h.target)?;
     let d = before + change;
     let broke = change != 0 && crate::durability::apply(&mut armor, d);
@@ -352,10 +368,8 @@ pub fn hurt_filter(h: &mut Hurt<'_, '_>, amount: f32) -> Option<f32> {
             3
         } else if f < 0.69 {
             2
-        } else if f < 0.95 {
-            1
         } else {
-            0
+            i32::from(f < 0.95)
         }
     };
     if broke {
@@ -389,14 +403,19 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         return Interaction::Pass;
     };
     let (tame, baby) = (m.tame, m.baby);
-    let food = crate::mob::fam::is_food(Kind::Wolf, ix.stack.item);
+    let food = crate::mob::fam::is_food(ix.level.game_data(), Kind::Wolf, ix.stack.item);
     if tame {
         let owned = owned_by(ix);
         if food && m.health < m.max_health() {
             super::feed(ix, 2.0, 2.0, None);
             return Interaction::Success;
         }
-        if in_tag(ix.stack, "minecraft:wolf_collar_dyes") && owned {
+        if in_tag(
+            ix.level.game_data(),
+            ix.stack,
+            soulshale_data::tags::item::WOLF_COLLAR_DYES,
+        ) && owned
+        {
             if let Some(c) = super::dye_color(ix.stack)
                 && c != st(m).collar
             {
@@ -476,7 +495,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
                 m.order_to_sit = true;
             }
             let (target, player) = (ix.target, ix.player);
-            crate::mob::tame::award_tame(ix.ents, target, player);
+            crate::mob::tame::award_tame(ix.level.game_data(), ix.ents, target, player);
             event(ix, 7);
         } else {
             event(ix, 6);
@@ -494,12 +513,13 @@ pub fn encode(w: &mut DataWriter<'_>, m: &MobData) {
     w.boolean(20, s.interested, false);
     w.int(21, i32::from(s.collar), 14);
     super::encode_long(w, 22, m.anger_end, -1);
-    super::encode_holder(w, 23, serializer::WOLF_VARIANT, m.variant);
+    super::encode_holder(w, 23, serializer::WOLF_VARIANT, m.variant, VARIANT_PALE);
     super::encode_holder(
         w,
         24,
         serializer::WOLF_SOUND_VARIANT,
         i32::from(s.sound_variant),
+        i32::from(SOUND_CLASSIC),
     );
 }
 
@@ -511,7 +531,7 @@ pub fn save(m: &MobData, out: &mut Compound) {
             .get(usize::try_from(m.variant).unwrap_or(3))
             .copied()
             .unwrap_or("pale");
-        format!("minecraft:{v}")
+        soulshale_data::registry::qualify(v).into_owned()
     });
     out.insert("variant", v);
     crate::mob::common::save_anger(m, out);
@@ -521,7 +541,7 @@ pub fn save(m: &MobData, out: &mut Compound) {
             .get(usize::from(sound))
             .copied()
             .unwrap_or("classic");
-        format!("minecraft:{sv}")
+        soulshale_data::registry::qualify(sv).into_owned()
     });
     out.insert("sound_variant", sv);
 }
@@ -570,9 +590,9 @@ pub fn spawn_rules(level: &Level, pos: BlockPos, reason: SpawnReason) -> bool {
 // --- Goals --------------------------------------------------------------------------------
 
 /// The things a wolf begs for: bones and its food.
-fn interesting(pd: &crate::player::PlayerData) -> bool {
+fn interesting(data: Option<&soulshale_gamedata::GameData>, pd: &crate::state::PlayerData) -> bool {
     super::holds(pd, |s| {
-        item_name(s) == "minecraft:bone" || crate::mob::fam::is_food(Kind::Wolf, s.item)
+        item_name(s) == "minecraft:bone" || crate::mob::fam::is_food(data, Kind::Wolf, s.item)
     })
 }
 
@@ -591,8 +611,14 @@ pub fn can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
             !t.mob_ref().tame && strength >= t.mob().random.next_int_bounded(5)
         }
         Goal::Beg { player, .. } => {
-            *player = super::nearest_player(t, 8.0, |_| true);
-            player.is_some_and(|p| t.ents.player(p).is_some_and(interesting))
+            // `getNearestPlayer(TargetingConditions.forNonCombat().range(8), wolf)`: the
+            // visibility and the line of sight count.
+            *player = crate::mob::goals::nearest_player(t, false, 8.0, true);
+            player.is_some_and(|p| {
+                t.ents
+                    .player(p)
+                    .is_some_and(|pd| interesting(t.level.game_data(), pd))
+            })
         }
     }
 }
@@ -610,7 +636,10 @@ pub fn can_continue(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
             if o.pos.distance_to_sqr(t.pos()) > 64.0 {
                 return false;
             }
-            *look_time > 0 && t.ents.player(p).is_some_and(interesting)
+            *look_time > 0
+                && t.ents
+                    .player(p)
+                    .is_some_and(|pd| interesting(t.level.game_data(), pd))
         }
     }
 }

@@ -12,7 +12,7 @@ use soulshale_data::block::ids;
 use crate::Error;
 use soulshale_nbt::{Compound, List, Tag};
 
-use crate::feature::region::{block_entity_type, entity_tag};
+use crate::feature::region::entity_tag;
 use crate::structure::piece::{PieceContext, data_2d, set_loot_table};
 use crate::structure::structure::lowest_y_in_5by5_box;
 use crate::structure::{
@@ -658,6 +658,10 @@ fn is_in_spawnable_bounds(pos: BlockPos) -> bool {
 ///
 /// The frame's position is the centre of its bounding box (`ItemFrame.createBoundingBox`): the
 /// block's centre moved 0.46875 against `direction`, towards the wall it hangs on.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Vanilla's (float)/(double)/(byte) casts of small counters and indices, bit for bit"
+)]
 fn elytra_item_frame(pos: BlockPos, direction: Direction) -> Compound {
     const SHIFT_TO_BLOCK_WALL: f64 = 0.46875;
     let [dx, _, dz] = direction.normal();
@@ -686,7 +690,9 @@ pub(crate) fn set_block_entity_loot_table(
     pos: BlockPos,
     loot: &str,
 ) {
-    if block_entity_type(ctx.level.block(pos))
+    if ctx
+        .level
+        .block_entity_id(pos)
         .is_some_and(|kind| RANDOMIZABLE_CONTAINERS.contains(&kind))
     {
         let seed = ctx.random.next_long();

@@ -1,8 +1,13 @@
 //! Redstone behaviour on the flat test world (grass at Y -61).
+#![allow(
+    clippy::cast_possible_truncation,
+    reason = "test data: golden counts, indices and hashes fit the target types"
+)]
 
-use soulshale_base::BlockPos;
+use soulshale_base::{BlockPos, Direction};
+use soulshale_data::block::property::{COMPARATOR_MODE, DELAY, FACING, LEVEL, LIT, POWER};
+use soulshale_data::block::values::ComparatorMode;
 use soulshale_data::block::{BlockState, ids};
-use soulshale_worldgen::behaviour::StateExt;
 
 use crate::level::tests::{flat_level, tick};
 use crate::level::{Level, update};
@@ -12,7 +17,7 @@ fn place(level: &mut Level, pos: BlockPos, state: BlockState) {
 }
 
 fn power(level: &Level, pos: BlockPos) -> i32 {
-    level.block(pos).int("power").unwrap_or(-1)
+    level.block(pos).get(POWER).unwrap_or(-1)
 }
 
 #[test]
@@ -46,7 +51,7 @@ fn wire_line_fades_and_lights_a_lamp() {
         BlockPos::new(16, y, 0),
         ids::REDSTONE_LAMP.default_state(),
     );
-    assert!(level.block(BlockPos::new(16, y, 0)).flag("lit"));
+    assert!(level.block(BlockPos::new(16, y, 0)).flag(LIT));
     place(&mut level, BlockPos::new(0, y, 0), BlockState::AIR);
     for x in 1..=15 {
         assert_eq!(power(&level, BlockPos::new(x, y, 0)), 0, "x={x}");
@@ -55,9 +60,9 @@ fn wire_line_fades_and_lights_a_lamp() {
     for _ in 0..3 {
         tick(&mut level);
     }
-    assert!(level.block(BlockPos::new(16, y, 0)).flag("lit"));
+    assert!(level.block(BlockPos::new(16, y, 0)).flag(LIT));
     tick(&mut level);
-    assert!(!level.block(BlockPos::new(16, y, 0)).flag("lit"));
+    assert!(!level.block(BlockPos::new(16, y, 0)).flag(LIT));
 }
 
 #[test]
@@ -67,8 +72,8 @@ fn repeater_delays_and_torch_inverts() {
     // Block at x=0, repeater (delay 2 = 4 ticks) facing west (input from the west), lamp.
     let repeater = ids::REPEATER
         .default_state()
-        .set("facing", "west")
-        .set_int("delay", 2);
+        .set(FACING, Direction::West)
+        .set(DELAY, 2);
     place(&mut level, BlockPos::new(1, y, 0), repeater);
     place(
         &mut level,
@@ -82,7 +87,7 @@ fn repeater_delays_and_torch_inverts() {
     );
     for t in 1..=4 {
         tick(&mut level);
-        let lit = level.block(BlockPos::new(2, y, 0)).flag("lit");
+        let lit = level.block(BlockPos::new(2, y, 0)).flag(LIT);
         assert_eq!(lit, t == 4, "tick {t}");
     }
     // A torch on a block that becomes a power source turns off after 2 ticks.
@@ -102,18 +107,18 @@ fn repeater_delays_and_torch_inverts() {
         ids::REDSTONE_BLOCK.default_state(),
     );
     tick(&mut level);
-    assert!(level.block(BlockPos::new(5, y + 1, 5)).flag("lit"));
+    assert!(level.block(BlockPos::new(5, y + 1, 5)).flag(LIT));
     tick(&mut level);
-    assert!(!level.block(BlockPos::new(5, y + 1, 5)).flag("lit"));
+    assert!(!level.block(BlockPos::new(5, y + 1, 5)).flag(LIT));
 }
 
 #[test]
 fn comparator_subtracts_and_reads_a_composter() {
     let mut level = flat_level();
     let y = -60;
-    let composter = ids::COMPOSTER.default_state().set_int("level", 5);
+    let composter = ids::COMPOSTER.default_state().set(LEVEL, 5);
     place(&mut level, BlockPos::new(0, y, 0), composter);
-    let comparator = ids::COMPARATOR.default_state().set("facing", "west");
+    let comparator = ids::COMPARATOR.default_state().set(FACING, Direction::West);
     place(&mut level, BlockPos::new(1, y, 0), comparator);
     place(
         &mut level,
@@ -127,7 +132,9 @@ fn comparator_subtracts_and_reads_a_composter() {
     assert_eq!(level.comparator_output(BlockPos::new(1, y, 0)), 5);
     assert_eq!(power(&level, BlockPos::new(2, y, 0)), 5);
     // Subtract mode with a side input of 3.
-    let state = level.block(BlockPos::new(1, y, 0)).set("mode", "subtract");
+    let state = level
+        .block(BlockPos::new(1, y, 0))
+        .set(COMPARATOR_MODE, ComparatorMode::Subtract);
     level.set_block(BlockPos::new(1, y, 0), state, update::ALL);
     place(
         &mut level,
@@ -153,7 +160,7 @@ fn comparator_subtracts_and_reads_a_composter() {
 /// powers. `cargo test -p soulshale-game --release -- --ignored alternate_current_bench
 /// --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "benchmark: run explicitly with --ignored"]
 fn alternate_current_bench() {
     use crate::block::Behaviours;
     use crate::level::NEIGHBOR_STEPS;
@@ -180,7 +187,7 @@ fn alternate_current_bench() {
         }
         let ground = level.block(BlockPos::new(0, y - 1, 0));
         let mut snapshots = Vec::new();
-        let steps = NEIGHBOR_STEPS.with(|s| s.get());
+        let steps = NEIGHBOR_STEPS.with(std::cell::Cell::get);
         let start = std::time::Instant::now();
         for _ in 0..ROUNDS {
             for on in [true, false] {
@@ -202,7 +209,7 @@ fn alternate_current_bench() {
             }
         }
         let elapsed = start.elapsed();
-        let steps = NEIGHBOR_STEPS.with(|s| s.get()) - steps;
+        let steps = NEIGHBOR_STEPS.with(std::cell::Cell::get) - steps;
         (snapshots, elapsed, steps)
     };
     let (vanilla, vanilla_time, vanilla_steps) = run(false);
@@ -245,7 +252,7 @@ fn keep_unknown_ticket(level: &mut Level, ticket: Option<BlockPos>) {
 /// switched on and off at one end. Prints the time and update steps per switch of all lines.
 /// `cargo test -p soulshale-game --release -- --ignored wire_lines_bench --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "benchmark: run explicitly with --ignored"]
 fn wire_lines_bench() {
     use crate::level::NEIGHBOR_STEPS;
 
@@ -271,7 +278,7 @@ fn wire_lines_bench() {
         .ok()
         .and_then(|r| r.parse().ok())
         .unwrap_or(ROUNDS);
-    let steps = NEIGHBOR_STEPS.with(|s| s.get());
+    let steps = NEIGHBOR_STEPS.with(std::cell::Cell::get);
     let start = std::time::Instant::now();
     for _ in 0..rounds {
         for (source, first) in [
@@ -289,7 +296,7 @@ fn wire_lines_bench() {
     println!(
         "{:?} and {} neighbour/shape update steps per switch",
         start.elapsed() / switches,
-        (NEIGHBOR_STEPS.with(|s| s.get()) - steps) / u64::from(switches)
+        (NEIGHBOR_STEPS.with(std::cell::Cell::get) - steps) / u64::from(switches)
     );
 }
 
@@ -298,7 +305,7 @@ fn wire_lines_bench() {
 /// the mean and the worst tick. `cargo test -p soulshale-game --release -- --ignored
 /// redstone_clocks_bench --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "benchmark: run explicitly with --ignored"]
 fn redstone_clocks_bench() {
     use crate::level::NEIGHBOR_STEPS;
 
@@ -318,7 +325,9 @@ fn redstone_clocks_bench() {
         place(
             &mut level,
             unit.offset(17, 0, 0),
-            ids::STICKY_PISTON.default_state().set("facing", "up"),
+            ids::STICKY_PISTON
+                .default_state()
+                .set(FACING, Direction::Up),
         );
         place(
             &mut level,
@@ -328,11 +337,11 @@ fn redstone_clocks_bench() {
     }
     for unit in &units {
         let observer = ids::OBSERVER.default_state();
-        place(&mut level, *unit, observer.set("facing", "east"));
+        place(&mut level, *unit, observer.set(FACING, Direction::East));
         place(
             &mut level,
             unit.offset(1, 0, 0),
-            observer.set("facing", "west"),
+            observer.set(FACING, Direction::West),
         );
     }
     for _ in 0..20 {
@@ -343,7 +352,7 @@ fn redstone_clocks_bench() {
         .ok()
         .and_then(|r| r.parse().ok())
         .unwrap_or(600u32);
-    let steps = NEIGHBOR_STEPS.with(|s| s.get());
+    let steps = NEIGHBOR_STEPS.with(std::cell::Cell::get);
     let mut worst = std::time::Duration::ZERO;
     let start = std::time::Instant::now();
     let mut lit = 0;
@@ -359,6 +368,6 @@ fn redstone_clocks_bench() {
         "mean tick {:?}, worst tick {:?}, {} neighbour/shape update steps per tick",
         start.elapsed() / ticks,
         worst,
-        (NEIGHBOR_STEPS.with(|s| s.get()) - steps) / u64::from(ticks)
+        (NEIGHBOR_STEPS.with(std::cell::Cell::get) - steps) / u64::from(ticks)
     );
 }

@@ -1,6 +1,8 @@
 //! Beacons (`BeaconBlockEntity`, `BeaconMenu`) and conduits (`ConduitBlockEntity`): their
 //! ticks, the effects they give and the beacon's power selection.
 
+use crate::actions::{EffectActions, Game};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos};
 use soulshale_chunk::HeightmapKind;
@@ -8,8 +10,11 @@ use soulshale_data::block::{BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::EntityId;
 
-use crate::effect::{EffectInstance, MobEffect};
-use crate::level::{BlockEntity, Level, SOUND_BLOCKS};
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
+use crate::status::EffectInstance;
+use crate::status::MobEffect;
 
 /// `BeaconBlockEntity.BEACON_EFFECTS`: the powers by the pyramid level they need.
 const BEACON_EFFECTS: [&[MobEffect]; 4] = [
@@ -19,28 +24,7 @@ const BEACON_EFFECTS: [&[MobEffect]; 4] = [
     &[MobEffect::REGENERATION],
 ];
 
-/// The live data of a beacon.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Beacon {
-    /// `primaryPower`.
-    pub primary: Option<MobEffect>,
-    /// `secondaryPower`.
-    pub secondary: Option<MobEffect>,
-    /// `levels`: the pyramid tiers below it (0–4).
-    pub levels: i32,
-    /// `lastCheckY`.
-    last_check_y: i32,
-    /// Sections of the beam being checked (only whether the beam is clear matters here).
-    checking_sections: u32,
-    /// `beamSections`: the sections of the last full check.
-    beam_sections: u32,
-    /// `CustomName`.
-    pub custom_name: Option<soulshale_protocol::text::Component>,
-    /// `lock` (`LockCode`).
-    pub lock: Option<Tag>,
-    /// Paper's effect range (`Paper.Range`, a plugin's), `None`: Vanilla's by the levels.
-    pub range: Option<f64>,
-}
+pub use crate::state::block::beacon::{Beacon, Conduit};
 
 impl Default for Beacon {
     fn default() -> Beacon {
@@ -141,13 +125,12 @@ impl Beacon {
 }
 
 /// Whether a block is in a block tag of the loaded data packs.
-fn in_block_tag(state: BlockState, tag: &str) -> bool {
-    crate::player::play::game_data().is_some_and(|d| {
-        d.registry_tags
-            .get("minecraft:block")
-            .and_then(|tags| tags.get(tag))
-            .is_some_and(|ids| ids.contains(&u32::from(state.block().0)))
-    })
+fn in_block_tag(
+    data: Option<&soulshale_gamedata::GameData>,
+    state: BlockState,
+    tag: soulshale_data::tags::BlockTag,
+) -> bool {
+    data.is_some_and(|d| d.tags.block(state.block().0, tag))
 }
 
 /// `getHeight(WORLD_SURFACE, x, z)`.
@@ -239,14 +222,14 @@ pub fn tick(level: &mut Level, pos: BlockPos, _state: BlockState) {
             // `BEACON_ACTIVATE` / `BEACON_DEACTIVATE` (Paper's `BeaconActivatedEvent`,
             // `BeaconDeactivatedEvent`).
             let kind = if active {
-                soulshale_abi::events::event::BEACON_ACTIVATE
+                crate::hooks::EventKind::BeaconActivate
             } else {
-                soulshale_abi::events::event::BEACON_DEACTIVATE
+                crate::hooks::EventKind::BeaconDeactivate
             };
-            super::hook_events::fire(level, kind, || crate::hooks::Event {
+            super::hook_events::fire(level, kind, |base| crate::hooks::Event {
                 pos,
                 state: Some(level.block(pos)),
-                ..crate::hooks::Event::default()
+                ..base
             });
         }
         if !was_active && active {
@@ -271,7 +254,7 @@ pub fn tick(level: &mut Level, pos: BlockPos, _state: BlockState) {
             for p in players {
                 level.trigger(
                     p,
-                    crate::advancements::trigger::Event::ConstructBeacon(b.levels),
+                    crate::state::advancements::trigger::Event::ConstructBeacon(b.levels),
                 );
             }
         } else if was_active && !active {
@@ -294,8 +277,9 @@ fn update_base(level: &Level, x: i32, y: i32, z: i32) -> i32 {
         let ok = (x - step..=x + step).all(|lx| {
             (z - step..=z + step).all(|lz| {
                 in_block_tag(
+                    level.game_data(),
                     level.block(BlockPos::new(lx, ly, lz)),
-                    "minecraft:beacon_base_blocks",
+                    soulshale_data::tags::block::BEACON_BASE_BLOCKS,
                 )
             })
         });
@@ -318,19 +302,19 @@ fn effect_event(
     duration: i32,
     primary: bool,
 ) -> Option<(i32, i32)> {
-    let Some(ev) = super::hook_events::fire(
-        level,
-        soulshale_abi::events::event::BEACON_APPLY_EFFECT,
-        || crate::hooks::Event {
-            pos,
-            player: super::hook_events::uuid(level, Some(player)),
-            key: effect.key(),
-            value: i64::from(amplifier),
-            extra: i64::from(duration),
-            flags: u32::from(primary),
-            ..crate::hooks::Event::default()
-        },
-    ) else {
+    let Some(ev) =
+        super::hook_events::fire(level, crate::hooks::EventKind::BeaconApplyEffect, |base| {
+            crate::hooks::Event {
+                pos,
+                player: super::hook_events::uuid(level, Some(player)),
+                key: effect.key(),
+                value: i64::from(amplifier),
+                extra: i64::from(duration),
+                flags: u32::from(primary),
+                ..base
+            }
+        })
+    else {
         return Some((amplifier, duration));
     };
     if ev.cancelled {
@@ -351,6 +335,7 @@ fn apply_effects(
     primary: Option<MobEffect>,
     secondary: Option<MobEffect>,
 ) {
+    let level_data = level.game_data_arc().cloned();
     let Some(primary) = primary else {
         return;
     };
@@ -382,7 +367,7 @@ fn apply_effects(
             continue;
         };
         let e = EffectInstance::with_flags(primary, duration, amplifier, true, true, true);
-        crate::effect::living::add_to_player(&mut level.entities, p, e);
+        Game::add_to_player(level_data.as_deref(), &mut level.entities, p, e);
     }
     if levels >= 4
         && Some(primary) != secondary
@@ -395,14 +380,15 @@ fn apply_effects(
                 continue;
             };
             let e = EffectInstance::with_flags(secondary, duration, amplifier, true, true, true);
-            crate::effect::living::add_to_player(&mut level.entities, p, e);
+            Game::add_to_player(level_data.as_deref(), &mut level.entities, p, e);
         }
     }
 }
 
 /// `BeaconMenu.updateEffects` from `set_beacon` of `player`: with an item in the payment slot
 /// and valid powers for the beacon's tier, the powers are set and the payment is used up.
-/// Returns whether it happened.
+/// Returns false for a request Vanilla refuses (no payment, powers the tier cannot give: the
+/// player is kicked); a plugin that cancels it leaves everything as it was and returns true.
 pub fn update_effects(
     level: &mut Level,
     pos: BlockPos,
@@ -425,7 +411,7 @@ pub fn update_effects(
     // Paper's `PlayerChangeBeaconEffectEvent`: cancelled, nothing changes and the payment
     // stays; plugins may change the powers and keep the payment.
     let mut consume = true;
-    if let Some(hooks) = level.hooks_for(soulshale_abi::events::event::BEACON_EFFECT) {
+    if let Some(hooks) = level.hooks_for(crate::hooks::EventKind::BeaconEffect) {
         let (p, s) = (primary.map(MobEffect::key), secondary.map(MobEffect::key));
         let Some((p, s, c)) = crate::inventory_events::beacon_effect(
             &*hooks,
@@ -434,7 +420,7 @@ pub fn update_effects(
             p.as_deref(),
             s.as_deref(),
         ) else {
-            return false;
+            return true;
         };
         primary = p.as_deref().and_then(MobEffect::by_name);
         secondary = s.as_deref().and_then(MobEffect::by_name);
@@ -461,64 +447,27 @@ pub fn update_effects(
 /// `BeaconBlockEntity.setRemoved`: the deactivation sound.
 pub fn removed(level: &mut Level, pos: BlockPos) {
     if matches!(level.block_entity(pos), Some(BlockEntity::Beacon(b)) if b.levels > 0) {
-        super::hook_events::fire(
-            level,
-            soulshale_abi::events::event::BEACON_DEACTIVATE,
-            || crate::hooks::Event {
+        super::hook_events::fire(level, crate::hooks::EventKind::BeaconDeactivate, |base| {
+            crate::hooks::Event {
                 pos,
                 state: Some(level.block(pos)),
-                ..crate::hooks::Event::default()
-            },
-        );
+                ..base
+            }
+        });
     }
     play(level, pos, "minecraft:block.beacon.deactivate");
-}
-
-/// The live data of a conduit.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Conduit {
-    /// `isActive`.
-    pub active: bool,
-    /// `isHunting`.
-    pub hunting: bool,
-    /// `effectBlocks`: the frame blocks found by the last shape check.
-    pub frame: u32,
-    /// `destroyTarget`: the UUID of the hunted mob.
-    pub target: Option<u128>,
-    /// `nextAmbientSoundActivation`.
-    next_ambient: i64,
-    /// `tickCount`.
-    tick_count: i32,
 }
 
 impl Conduit {
     /// `loadAdditional`.
     pub fn load(&mut self, nbt: &Compound) {
-        self.target = match nbt.get("Target") {
-            Some(Tag::IntArray(a)) => match a.as_slice() {
-                [a, b, c, d] => Some(
-                    u128::from(u32::from_ne_bytes(a.to_ne_bytes())) << 96
-                        | u128::from(u32::from_ne_bytes(b.to_ne_bytes())) << 64
-                        | u128::from(u32::from_ne_bytes(c.to_ne_bytes())) << 32
-                        | u128::from(u32::from_ne_bytes(d.to_ne_bytes())),
-                ),
-                _ => None,
-            },
-            _ => None,
-        };
+        self.target = nbt.get_uuid("Target");
     }
 
     /// `saveAdditional`.
     pub fn save(&self, nbt: &mut Compound) {
         if let Some(uuid) = self.target {
-            let part = |shift: u32| {
-                let v = u32::try_from((uuid >> shift) & 0xFFFF_FFFF).unwrap_or(0);
-                i32::from_ne_bytes(v.to_ne_bytes())
-            };
-            nbt.insert(
-                "Target",
-                Tag::IntArray(vec![part(96), part(64), part(32), part(0)]),
-            );
+            nbt.insert("Target", Tag::uuid(uuid));
         }
     }
 }
@@ -589,7 +538,11 @@ fn conduit_shape(level: &Level, pos: BlockPos) -> Option<u32> {
                         || oz == 0 && (ax == 2 || ay == 2))
                 {
                     let p = BlockPos::new(pos.x + ox, pos.y + oy, pos.z + oz);
-                    if in_block_tag(level.block(p), "minecraft:conduit_effect_block") {
+                    if in_block_tag(
+                        level.game_data(),
+                        level.block(p),
+                        soulshale_data::tags::block::CONDUIT_EFFECT_BLOCK,
+                    ) {
                         count += 1;
                     }
                 }
@@ -601,6 +554,7 @@ fn conduit_shape(level: &Level, pos: BlockPos) -> Option<u32> {
 
 /// `applyEffects`: Conduit Power for players in range that are in water or rain.
 fn conduit_effects(level: &mut Level, pos: BlockPos, frame: u32) {
+    let level_data = level.game_data_arc().cloned();
     let range = i32::try_from(frame / 7 * 16).unwrap_or(0);
     let r = f64::from(range);
     let height = f64::from(level.chunks.info().height);
@@ -639,7 +593,7 @@ fn conduit_effects(level: &mut Level, pos: BlockPos, frame: u32) {
             || level.is_raining_at(BlockPos::containing(at.x, e.aabb().max_y, at.z));
         if wet {
             let e = EffectInstance::with_flags(MobEffect::CONDUIT_POWER, 260, 0, true, true, true);
-            crate::effect::living::add_to_player(&mut level.entities, p, e);
+            Game::add_to_player(level_data.as_deref(), &mut level.entities, p, e);
         }
     }
 }
@@ -678,7 +632,7 @@ fn conduit_attack(level: &mut Level, pos: BlockPos, c: &mut Conduit) {
         level
             .entities
             .mob(id)
-            .is_some_and(crate::mob::MobData::is_alive)
+            .is_some_and(crate::state::MobData::is_alive)
             || level
                 .entities
                 .player(id)
@@ -695,8 +649,8 @@ fn conduit_attack(level: &mut Level, pos: BlockPos, c: &mut Conduit) {
         let mut candidates = Vec::new();
         level.entities.store.for_each_in(&area, false, |id| {
             let enemy = level.entities.store.get(id).is_some_and(|e| {
-                crate::mob::spawn::Category::of(e.kind())
-                    == Some(crate::mob::spawn::Category::Monster)
+                crate::spawn_data::Category::of(e.kind())
+                    == Some(crate::spawn_data::Category::Monster)
             });
             if enemy && level.entities.mob(id).is_some() {
                 candidates.push(id);

@@ -19,6 +19,28 @@ fn main() {
     println!("cargo:rustc-env=SOULSHALE_COMMIT={commit}");
     third_party();
     allocator();
+    windows_stack();
+}
+
+/// On Windows the executable's header sets the stack of the main thread and of every thread
+/// started without a size of its own (a JVM's threads without `-Xss`, the system's pools): the
+/// same reservation as the server's own threads (`soulshale_platform::thread::STACK`) instead of
+/// the linker's 1 MiB. Only touched pages take memory.
+fn windows_stack() {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    if var("CARGO_CFG_TARGET_OS") != "windows" {
+        return;
+    }
+    let stack = if var("CARGO_CFG_TARGET_POINTER_WIDTH") == "64" {
+        16 << 20
+    } else {
+        4 << 20
+    };
+    if var("CARGO_CFG_TARGET_ENV") == "msvc" {
+        println!("cargo:rustc-link-arg-bins=/STACK:{stack}");
+    } else {
+        println!("cargo:rustc-link-arg-bins=-Wl,--stack,{stack}");
+    }
 }
 
 /// Sets `alloc` to the allocator `src/alloc.rs` links: in the static (musl) builds and with the
@@ -48,24 +70,20 @@ fn third_party() {
     let source = std::env::var_os("SOULSHALE_THIRD_PARTY_LICENSES")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    let embedded = match source {
-        Some(path) => {
-            println!("cargo:rerun-if-changed={}", path.display());
-            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-                panic!("SOULSHALE_THIRD_PARTY_LICENSES={}: {e}", path.display())
-            });
-            std::fs::write(&out, text).expect("write THIRD-PARTY-LICENSES");
-            true
-        }
-        None => {
-            std::fs::write(
-                &out,
-                "This build does not include the third-party licences. Release builds do; \
-                 scripts/release/third-party-licenses.py writes them.\n",
-            )
-            .expect("write THIRD-PARTY-LICENSES");
-            false
-        }
+    let embedded = if let Some(path) = source {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("SOULSHALE_THIRD_PARTY_LICENSES={}: {e}", path.display()));
+        std::fs::write(&out, text).expect("write THIRD-PARTY-LICENSES");
+        true
+    } else {
+        std::fs::write(
+            &out,
+            "This build does not include the third-party licences. Release builds do; \
+             scripts/release/third-party-licenses.py writes them.\n",
+        )
+        .expect("write THIRD-PARTY-LICENSES");
+        false
     };
     println!(
         "cargo:rustc-env=SOULSHALE_THIRD_PARTY={}",

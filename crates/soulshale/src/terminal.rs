@@ -34,9 +34,8 @@ pub fn read_early() -> EarlyConsole {
         return EarlyConsole(None);
     }
     let (tx, rx) = mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("Server console handler".to_owned())
-        .spawn(move || {
+    let spawned =
+        soulshale_platform::thread::named("Server console handler".to_owned()).spawn(move || {
             for line in std::io::stdin().lock().lines() {
                 let Ok(line) = line else {
                     return;
@@ -64,8 +63,7 @@ pub fn spawn_console(handle: ServerHandle, early: EarlyConsole) {
         while let Ok(line) = lines.try_recv() {
             handle.console(line);
         }
-        let spawned = std::thread::Builder::new()
-            .name("Server console forwarder".to_owned())
+        let spawned = soulshale_platform::thread::named("Server console forwarder".to_owned())
             .spawn(move || {
                 for line in lines {
                     handle.console(line);
@@ -78,9 +76,8 @@ pub fn spawn_console(handle: ServerHandle, early: EarlyConsole) {
     }
     let (ready, editor) = mpsc::channel();
     let interactive = interactive();
-    let spawned = std::thread::Builder::new()
-        .name("Server console handler".to_owned())
-        .spawn(move || {
+    let spawned =
+        soulshale_platform::thread::named("Server console handler".to_owned()).spawn(move || {
             if interactive {
                 // The editor is not `Send`: it lives on this thread, its printer goes back.
                 let saved = Mode::save();
@@ -157,7 +154,8 @@ impl rustyline::completion::Completer for Completion {
             let (tx, rx) = mpsc::sync_channel(1);
             self.0.run_global(move |server| {
                 let _ = tx.send(soulshale_server::console_suggestions(
-                    server.global(),
+                    &server.global().parts(),
+                    &**server.frame(),
                     &command,
                 ));
             });
@@ -260,22 +258,22 @@ fn interactive() -> bool {
 
 /// The terminal settings of stdin (Unix).
 #[cfg(unix)]
-struct Mode(libc::termios);
+struct Mode(nix::sys::termios::Termios);
 
 #[cfg(unix)]
 impl Mode {
     fn save() -> Option<Mode> {
-        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
-        // SAFETY: `tcgetattr` fills the termios it points to when it returns 0.
-        unsafe {
-            (libc::tcgetattr(libc::STDIN_FILENO, termios.as_mut_ptr()) == 0)
-                .then(|| Mode(termios.assume_init()))
-        }
+        nix::sys::termios::tcgetattr(std::io::stdin())
+            .ok()
+            .map(Mode)
     }
 
     fn restore(&self) {
-        // SAFETY: `self.0` is a termios `tcgetattr` filled.
-        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0) };
+        let _ = nix::sys::termios::tcsetattr(
+            std::io::stdin(),
+            nix::sys::termios::SetArg::TCSANOW,
+            &self.0,
+        );
     }
 }
 
@@ -349,14 +347,20 @@ mod kernel32 {
 }
 
 /// After a failed start: when the console window belongs to this process alone (started with a
-/// double click), waits for Enter so the window does not close before the message is read.
+/// double click), or to it and the Java process of the server jar (`SOULSHALE_JAR`), waits for
+/// Enter so the window does not close before the message is read.
 #[cfg(windows)]
 pub fn hold_window() {
     use kernel32::GetConsoleProcessList;
-    let mut ids = [0u32; 2];
-    // SAFETY: `ids` has room for the 2 entries the call may write.
-    let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 2) };
-    if count == 1 && std::io::stdin().is_terminal() {
+    let own = if std::env::var_os("SOULSHALE_JAR").is_some() {
+        2
+    } else {
+        1
+    };
+    let mut ids = [0u32; 3];
+    // SAFETY: `ids` has room for the 3 entries the call may write.
+    let count = unsafe { GetConsoleProcessList(ids.as_mut_ptr(), 3) };
+    if count == own && std::io::stdin().is_terminal() {
         print!("Press Enter to close this window");
         let _ = std::io::stdout().flush();
         let _ = std::io::stdin().lock().read_line(&mut String::new());

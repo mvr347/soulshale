@@ -9,17 +9,18 @@
 //! Each owner has its own queue ordered by due tick, so a tick takes only its due tasks (no
 //! scan of the waiting ones) and owners never wait for each other's queue.
 
+use crate::lockcheck::{CheckedMutex, CheckedRwLock};
+use soulshale_platform::time::{Duration, Instant};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, PoisonError};
 
 use soulshale_abi::{self as abi, Status, status};
 
 use crate::api::{Error, Subject};
 use crate::context::CallCtx;
-use crate::{GlobalWorlds, Inner, Plugin, SendPtr};
+use crate::{GlobalWorlds, Inner, Plugin, SendPtr, Shared};
 
 /// A stop-the-world task slower than this is logged as a warning.
 const SLOW_EXCLUSIVE: Duration = Duration::from_millis(50);
@@ -95,6 +96,7 @@ pub struct ChunkRequest<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Request {
     queue: Queue,
+    generation: Option<u32>,
     entity: Option<u128>,
     background: bool,
     delay: u64,
@@ -128,8 +130,17 @@ impl Request {
             }
             _ => return Err(Error::invalid("unknown owner kind")),
         };
+        let generation = match queue {
+            Queue::World(index) if owner.world.index == abi::WorldHandle::NONE.index => inner
+                .server()
+                .and_then(|s| s.current_handle(index))
+                .map(|h| h.generation),
+            Queue::World(_) => Some(owner.world.generation),
+            _ => None,
+        };
         Ok(Request {
             queue,
+            generation,
             entity,
             background: owner.kind == abi::owner::BACKGROUND,
             delay: spec.delay_ticks,
@@ -155,6 +166,7 @@ fn world_queue(inner: &Inner, world: u32) -> Result<Queue, Status> {
 /// The waiting tasks of one owner, by due tick and id.
 #[derive(Debug, Default)]
 struct Waiting {
+    closing: bool,
     due: BTreeMap<(u64, u64), Task>,
     /// The due tick of each waiting task.
     at: HashMap<u64, u64>,
@@ -208,14 +220,14 @@ impl Waiting {
 #[derive(Debug, Default)]
 pub(crate) struct Tasks {
     next_id: AtomicU64,
-    queues: RwLock<HashMap<Queue, Arc<Mutex<Waiting>>>>,
+    queues: CheckedRwLock<HashMap<Queue, Arc<CheckedMutex<Waiting>>>>,
     /// Tasks cancelled while they ran (they are not put back), with a count for the fast path.
-    cancelled: Mutex<std::collections::HashSet<u64>>,
+    cancelled: CheckedMutex<std::collections::HashSet<u64>>,
     cancelled_count: AtomicUsize,
     /// Tasks that run once their chunk request ended, by task id ([`Tasks::request_chunk`]).
-    chunk_requests: Mutex<HashMap<u64, Task>>,
+    chunk_requests: CheckedMutex<HashMap<u64, Task>>,
     /// Slow stop-the-world tasks per plugin id since its last warning ([`SLOW_REPORT`]).
-    slow: Mutex<HashMap<String, SlowTasks>>,
+    slow: CheckedMutex<HashMap<String, SlowTasks>>,
 }
 
 /// A plugin's slow stop-the-world tasks since its last warning.
@@ -232,16 +244,42 @@ fn drop_task(inner: &Inner, task: &Task) {
     let (Some(drop), Some(plugin)) = (task.drop, inner.plugin(task.plugin)) else {
         return;
     };
-    plugin.call_always("dropping a task", || {
+    plugin.call_drop("dropping a task", || {
         // SAFETY: the plugin's drop function for its own user data, called once.
         unsafe { drop(task.user.0) };
         status::OK
     });
 }
 
+/// Prevent new tasks while the server decides whether to remove a world.
+struct Closing(Arc<CheckedMutex<Waiting>>);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closing = false;
+    }
+}
+
+impl crate::PluginHost {
+    /// Reserve an empty world queue for unloading without holding a lock across plugin calls.
+    pub fn close_world_queue(&self, index: u32) -> Result<impl Drop + use<>, Status> {
+        let queue = self.inner.tasks.queue(Queue::World(index));
+        let mut waiting = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting.closing || !waiting.due.is_empty() {
+            return Err(status::DENIED);
+        }
+        waiting.closing = true;
+        drop(waiting);
+        Ok(Closing(queue))
+    }
+}
+
 impl Tasks {
     /// The queue of an owner, created on first use.
-    fn queue(&self, queue: Queue) -> Arc<Mutex<Waiting>> {
+    fn queue(&self, queue: Queue) -> Arc<CheckedMutex<Waiting>> {
         if let Some(q) = self
             .queues
             .read()
@@ -260,7 +298,7 @@ impl Tasks {
     }
 
     /// The queue of an owner if it has one.
-    fn existing(&self, queue: Queue) -> Option<Arc<Mutex<Waiting>>> {
+    fn existing(&self, queue: Queue) -> Option<Arc<CheckedMutex<Waiting>>> {
         self.queues
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -268,7 +306,7 @@ impl Tasks {
             .cloned()
     }
 
-    fn all(&self) -> Vec<Arc<Mutex<Waiting>>> {
+    fn all(&self) -> Vec<Arc<CheckedMutex<Waiting>>> {
         self.queues
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -284,7 +322,7 @@ impl Tasks {
             .push(due, task);
     }
 
-    /// Schedules a task; its id. On an error the caller frees the user data.
+    /// Schedules a task; its id. On an error the caller keeps its user data.
     pub(crate) fn schedule(
         &self,
         inner: &Inner,
@@ -302,7 +340,7 @@ impl Tasks {
             run: request.run,
             retired: request.retired,
             drop: request.drop,
-            user: SendPtr(request.user),
+            user: Shared(request.user),
         };
         if request.background && request.delay == 0 {
             let server = inner.server().ok_or(status::WRONG_PHASE)?;
@@ -310,10 +348,21 @@ impl Tasks {
             server.spawn_background(Box::new(move || run_background(&host.0, task)));
             return Ok(id);
         }
+        let queue = self.queue(request.queue);
+        let mut waiting = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting.closing {
+            return Err(status::DENIED);
+        }
+        if let Queue::World(index) = request.queue
+            && let Some(server) = inner.server()
+            && server.current_handle(index).map(|h| h.generation) != request.generation
+        {
+            return Err(status::NOT_FOUND);
+        }
         if request.delay == 0 && matches!(request.queue, Queue::World(_)) {
             SAME_TICK_WORLD_TASKS.with(|c| c.set(c.get().wrapping_add(1)));
         }
-        self.push(request.queue, now.saturating_add(request.delay), task);
+        waiting.push(now.saturating_add(request.delay), task);
         Ok(id)
     }
 
@@ -399,7 +448,7 @@ impl Tasks {
             }
             let ran = match inner.plugin(task.plugin) {
                 Some(plugin) => {
-                    let start = Instant::now();
+                    let start = soulshale_platform::time::now();
                     let mut ctx = CallCtx::global(worlds, &plugin);
                     let ran = call_task(&plugin, &task, task.run, &mut ctx);
                     self.log_exclusive(&plugin, start.elapsed());
@@ -440,7 +489,7 @@ impl Tasks {
         slow.insert(
             plugin.id().to_owned(),
             SlowTasks {
-                since: Instant::now(),
+                since: soulshale_platform::time::now(),
                 count: 0,
                 longest: Duration::ZERO,
                 total: Duration::ZERO,
@@ -513,6 +562,11 @@ impl Tasks {
         spec: &abi::chunks::ChunkRequestSpec,
     ) -> Result<u64, Status> {
         let server = inner.server().ok_or(status::WRONG_PHASE)?;
+        let queue = self.queue(Queue::World(world.index));
+        let waiting = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if waiting.closing {
+            return Err(status::DENIED);
+        }
         if server
             .current_handle(world.index)
             .is_none_or(|h| h.generation != world.generation)
@@ -529,7 +583,7 @@ impl Tasks {
             run: spec.run,
             retired: None,
             drop: spec.drop,
-            user: SendPtr(spec.user),
+            user: Shared(spec.user),
         };
         self.chunk_requests
             .lock()

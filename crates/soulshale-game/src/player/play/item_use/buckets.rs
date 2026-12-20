@@ -2,18 +2,19 @@
 //! `PlayerBucketFillEvent`.
 
 use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_block::StateExt;
+use soulshale_data::block::property::{LEVEL, WATERLOGGED};
 use soulshale_data::block::{BlockKind, BlockState, ids as blocks};
 use soulshale_data::item::ids as items;
 use soulshale_protocol::packets::play::serverbound::Hand;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{
     PlayContext, Used, can_place_on, filled_result, held, may_interact, pov_hit, used_stat,
 };
 use crate::advancements::trigger::{Event, TriggerKind};
 use crate::block::sound_id;
+use crate::game_events::events;
 use crate::item::ItemStack;
-use crate::level::game_event::events;
 use crate::level::{Level, SOUND_NEUTRAL, SOUND_PLAYERS};
 
 /// What a bucket item holds (`BucketItem.content`, mob buckets with their mob).
@@ -105,7 +106,7 @@ pub(super) fn bucket(
         };
         match event.fire(level, &stack, result) {
             Some(r) => result = r,
-            None => return Used::Fail,
+            None => return Used::Cancelled,
         }
     }
     let emptied = if let Content::Mob(kind) = content
@@ -137,7 +138,9 @@ pub(super) fn bucket(
             level.game_event_at(player, events().entity_place, place_pos);
         }
         if fluid.is_some() {
-            ctx.trigger(Event::PlacedBlock(place_pos, stack.clone()));
+            ctx.trigger_at(TriggerKind::PLACED_BLOCK, place_pos, |state| {
+                Event::PlacedBlock(place_pos, state, stack.clone())
+            });
         }
         used_stat(ctx, stack.item);
         filled_result(ctx, hand, result);
@@ -157,7 +160,7 @@ pub(super) fn bucket(
             };
             match event.fire(level, &stack, ItemStack::new(filled.0, 1)) {
                 Some(r) => taken = Some(r),
-                None => return Used::Fail,
+                None => return Used::Cancelled,
             }
         }
         if let Some(taken) = taken
@@ -230,18 +233,16 @@ pub(crate) fn release_mob(
 /// The bucket `pickup_block` would fill from `state`, without taking it.
 fn fill_result(state: BlockState, creative: bool) -> Option<soulshale_data::item::ItemId> {
     match state.block().info().kind {
-        BlockKind::LiquidBlock if state.int("level") == Some(0) => {
-            Some(if state.is(blocks::LAVA) {
-                items::LAVA_BUCKET
-            } else {
-                items::WATER_BUCKET
-            })
-        }
+        BlockKind::LiquidBlock if state.get(LEVEL) == Some(0) => Some(if state.is(blocks::LAVA) {
+            items::LAVA_BUCKET
+        } else {
+            items::WATER_BUCKET
+        }),
         BlockKind::LiquidBlock => None,
         BlockKind::PowderSnowBlock => Some(items::POWDER_SNOW_BUCKET),
         BlockKind::BubbleColumnBlock => Some(items::WATER_BUCKET),
         _ if state.is(blocks::BARRIER) && !creative => None,
-        _ if state.flag("waterlogged") => Some(items::WATER_BUCKET),
+        _ if state.flag(WATERLOGGED) => Some(items::WATER_BUCKET),
         _ => None,
     }
 }
@@ -262,7 +263,7 @@ impl BucketUse<'_> {
     /// Fires the event: `None` when a handler cancelled it, else the stack the hand holds
     /// afterwards (`result`, or what a handler put in its place).
     fn fire(&self, level: &Level, bucket: &ItemStack, result: ItemStack) -> Option<ItemStack> {
-        let kind = soulshale_abi::events::event::PLAYER_BUCKET;
+        let kind = crate::hooks::EventKind::PlayerBucket;
         let (clicked, face) = self.clicked;
         let event = crate::player::player_event(
             self.hooks,

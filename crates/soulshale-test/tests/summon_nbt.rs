@@ -9,8 +9,8 @@
 )]
 
 use soulshale_data::entity::{EntityTypeId, ids};
-use soulshale_game::effect::living::mob_pairing_attributes;
-use soulshale_game::player::encode::all_entity_data;
+use soulshale_game::effect::mob_pairing_attributes;
+use soulshale_game::player::all_entity_data;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_test::game_world::GameWorld;
 use soulshale_test::scenario::Scenario;
@@ -95,7 +95,7 @@ fn no_ai_sheep_with_a_name_stays() {
         let id = summon(&mut world, ids::SHEEP, nbt);
         let m = world.level().entities.mob(id).unwrap();
         assert!(m.no_ai);
-        let expected = soulshale_game::mob::nbt::tag_component(&Tag::String(name.into())).unwrap();
+        let expected = soulshale_game::mob::tag_component(&Tag::String(name.into())).unwrap();
         assert_eq!(m.custom_name.as_deref(), Some(&*expected));
         let start = world.level().entities.store.get(id).unwrap().pos();
         let rot = world.level().entities.store.get(id).unwrap().rot();
@@ -132,7 +132,7 @@ fn entity_flags_act_and_survive_a_reload() {
         assert!(synched(&mut world, id, 5).1);
         // The server does not burn it.
         assert!(!has_flag(&mut world, id, EntityFlags::ON_FIRE));
-        assert!(world.level().entities.part_of(id).unwrap().portals[&id].cooldown > 0);
+        assert!(world.level().entities.kinds_of(id).unwrap().portals[&id].cooldown > 0);
         run(&mut world, "damage @e[type=sheep,limit=1] 5");
         assert_eq!(health(&mut world, id), 8.0, "round {round}");
         let nbt = saved(&mut world, id);
@@ -162,7 +162,7 @@ fn entity_flags_act_and_survive_a_reload() {
         world
             .level()
             .entities
-            .part_of(id)
+            .kinds_of(id)
             .and_then(|p| p.portals.get(&id))
             .map_or(0, |p| p.cooldown),
         0
@@ -240,7 +240,7 @@ fn attributes_apply_before_health() {
             assert_eq!(m.max_health(), 40.0);
             let given = &world.level().entities.extra(id).unwrap().attributes.clone();
             let m = world.level().entities.mob(id).unwrap();
-            assert!(mob_pairing_attributes(1, m, Some(given)).is_some());
+            assert!(mob_pairing_attributes(1, m, false, Some(given)).is_some());
             for _ in 0..5 {
                 world.step();
             }
@@ -352,7 +352,7 @@ fn enderman_carries_its_block() {
     let id = reload(&mut world, id);
     let carried = |world: &mut GameWorld| {
         let m = world.level().entities.mob(id).unwrap();
-        soulshale_game::mob::fam::classic::enderman(m).carried
+        soulshale_game::mob::enderman(m).carried
     };
     assert_eq!(
         carried(&mut world),
@@ -382,7 +382,10 @@ fn pig_drops(nbt: &str) -> Vec<String> {
 #[test]
 fn death_loot_table_replaces_the_types_table() {
     assert!(pig_drops("{NoAI:1b}").contains(&"minecraft:porkchop".to_owned()));
-    assert!(pig_drops("{NoAI:1b,DeathLootTable:\"minecraft:empty\"}").is_empty());
+    assert_eq!(
+        pig_drops("{NoAI:1b,DeathLootTable:\"minecraft:empty\"}"),
+        [] as [std::string::String; 0]
+    );
     for seed in ["", ",DeathLootTableSeed:42L"] {
         let drops = pig_drops(&format!(
             "{{NoAI:1b,DeathLootTable:\"minecraft:entities/cow\"{seed}}}"
@@ -399,4 +402,186 @@ fn team_joins_the_entity() {
     summon(&mut world, ids::PIG, "{NoAI:1b,Team:\"nbt_team\"}");
     run(&mut world, "kill @e[type=pig,team=nbt_team]");
     run(&mut world, "team remove nbt_team");
+}
+
+/// A kind, the data merged into it and keys its live data then shows.
+type Merged<'a> = (EntityTypeId, &'a str, &'a [(&'a str, Tag)]);
+
+/// `/data merge entity` reaches the own data of orbs, arrows, clouds, falling blocks,
+/// projectiles and special entities, and
+/// their live data (what `/data get` and plugins read) shows it, as plugins set them through it.
+#[test]
+fn data_merge_reaches_the_kind_data_of_objects() {
+    let mut world = world();
+    let cases: [Merged<'_>; 4] = [
+        (
+            ids::EXPERIENCE_ORB,
+            "{Value:7s,Count:2}",
+            &[("Value", Tag::Short(7)), ("Count", Tag::Int(2))],
+        ),
+        (
+            ids::ARROW,
+            "{damage:5.0d,crit:1b,PierceLevel:3b,pickup:1b}",
+            &[("damage", Tag::Double(5.0)), ("PierceLevel", Tag::Byte(3))],
+        ),
+        (
+            ids::AREA_EFFECT_CLOUD,
+            "{Radius:2.0f,Duration:300}",
+            &[("Radius", Tag::Float(2.0)), ("Duration", Tag::Int(300))],
+        ),
+        (
+            ids::FALLING_BLOCK,
+            "{DropItem:0b,HurtEntities:1b,Time:-100}",
+            &[("Time", Tag::Int(-100))],
+        ),
+    ];
+    let projectiles: [Merged<'_>; 11] = [
+        (
+            ids::SNOWBALL,
+            "{HasBeenShot:1b,LeftOwner:1b}",
+            &[("HasBeenShot", Tag::Byte(1)), ("LeftOwner", Tag::Byte(1))],
+        ),
+        (
+            ids::FIREBALL,
+            "{ExplosionPower:3b,acceleration_power:0.5d}",
+            &[
+                ("ExplosionPower", Tag::Byte(3)),
+                ("acceleration_power", Tag::Double(0.5)),
+            ],
+        ),
+        (
+            ids::WIND_CHARGE,
+            "{acceleration_power:0.2d}",
+            &[("acceleration_power", Tag::Double(0.2))],
+        ),
+        (
+            ids::TRIDENT,
+            "{DealtDamage:1b,damage:4.0d}",
+            &[("DealtDamage", Tag::Byte(1)), ("damage", Tag::Double(4.0))],
+        ),
+        (
+            ids::SHULKER_BULLET,
+            "{Steps:5,TXD:0.5d}",
+            &[("Steps", Tag::Int(5)), ("TXD", Tag::Double(0.5))],
+        ),
+        (
+            ids::EVOKER_FANGS,
+            "{Warmup:40}",
+            &[("Warmup", Tag::Int(40))],
+        ),
+        (
+            ids::WITHER_SKULL,
+            "{dangerous:1b,acceleration_power:0.3d}",
+            &[
+                ("dangerous", Tag::Byte(1)),
+                ("acceleration_power", Tag::Double(0.3)),
+            ],
+        ),
+        (
+            ids::END_CRYSTAL,
+            "{ShowBottom:0b,beam_target:[I;1,2,3]}",
+            &[
+                ("ShowBottom", Tag::Byte(0)),
+                ("beam_target", Tag::IntArray(vec![1, 2, 3])),
+            ],
+        ),
+        (
+            ids::DRAGON_FIREBALL,
+            "{HasBeenShot:1b}",
+            &[("HasBeenShot", Tag::Byte(1))],
+        ),
+        (
+            ids::SPLASH_POTION,
+            "{LeftOwner:1b}",
+            &[("LeftOwner", Tag::Byte(1))],
+        ),
+        (
+            ids::OMINOUS_ITEM_SPAWNER,
+            "{spawn_item_after_ticks:99L}",
+            &[("spawn_item_after_ticks", Tag::Long(99))],
+        ),
+    ];
+    for (kind, merge, shown) in cases.into_iter().chain(projectiles) {
+        let id = summon(&mut world, kind, "{NoGravity:1b}");
+        let target = format!("@e[type={},limit=1]", kind.name());
+        run(&mut world, &format!("data merge entity {target} {merge}"));
+        let level = world.level();
+        let ents = &level.entities;
+        let live = soulshale_game::mob::nbt_save_full(level.game_data(), ents, id).unwrap();
+        for (key, value) in shown {
+            assert_eq!(live.get(key), Some(value), "{} {key}", kind.name());
+        }
+        if let Some(o) = ents.experience_orb(id) {
+            assert_eq!((o.value, o.count), (7, 2));
+        } else if let Some(a) = ents.arrow(id) {
+            assert_eq!(
+                (a.base_damage, a.crit, a.pierce_level, a.pickup),
+                (5.0, true, 3, 1)
+            );
+        } else if let Some(c) = ents.cloud(id) {
+            assert_eq!((c.radius, c.duration), (2.0, 300));
+            assert_eq!(ents.store.get(id).unwrap().dims().width, 4.0);
+        } else if let Some(f) = ents.falling_block(id) {
+            assert_eq!((f.drop_item, f.hurt_entities, f.time), (false, true, -100));
+        } else if let Some(m) = ents.missile(id) {
+            // As Vanilla shows them: the entity's keys and the kind's default item.
+            assert_eq!(live.get("Air"), Some(&Tag::Short(300)), "{}", kind.name());
+            let item = live.get("Item").or_else(|| live.get("item"));
+            let has_item = [ids::SNOWBALL, ids::FIREBALL, ids::TRIDENT].contains(&kind);
+            assert_eq!(item.is_some(), has_item, "{}", kind.name());
+            if kind == ids::EVOKER_FANGS {
+                // `lifeTicks` is not saved and stays.
+                assert_eq!((m.ints[0], m.ints[1]), (40, 22));
+            }
+        } else {
+            assert!(ents.special(id).is_some(), "{}", kind.name());
+        }
+        run(&mut world, &format!("kill {target}"));
+    }
+}
+
+/// `/data merge entity` (plugins' `Item.setOwner`, `setThrower`, `setHealth`,
+/// `TNTPrimed.setSource`, `setBlockData`) reaches an item's owner, thrower and health and
+/// primed TNT's block and owner.
+#[test]
+fn data_merge_reaches_item_and_tnt_keys() {
+    let mut world = world();
+    let item = summon(
+        &mut world,
+        ids::ITEM,
+        "{NoGravity:1b,Item:{id:\"minecraft:stone\",count:1}}",
+    );
+    run(
+        &mut world,
+        "data merge entity @e[type=item,limit=1] {Owner:[I;1,2,3,4],Thrower:[I;5,6,7,8],Health:3s}",
+    );
+    let i = world.level().entities.item(item).unwrap();
+    let uuid = |a: u128, b: u128, c: u128, d: u128| (a << 96) | (b << 64) | (c << 32) | d;
+    assert_eq!(
+        (i.target, i.thrower, i.health),
+        (Some(uuid(1, 2, 3, 4)), Some(uuid(5, 6, 7, 8)), 3)
+    );
+    let pig = summon(&mut world, ids::PIG, "{NoAI:1b}");
+    let tnt = summon(&mut world, ids::TNT, "{NoGravity:1b,fuse:200s}");
+    let u = world.level().entities.store.get(pig).unwrap().uuid();
+    let part = |s: u32| u32::try_from((u >> s) & u128::from(u32::MAX)).map_or(0, u32::cast_signed);
+    run(
+        &mut world,
+        &format!(
+            "data merge entity @e[type=tnt,limit=1] {{block_state:{{Name:\"minecraft:stone\"}},owner:[I;{},{},{},{}]}}",
+            part(96),
+            part(64),
+            part(32),
+            part(0)
+        ),
+    );
+    let t = world.level().entities.primed_tnt(tnt).unwrap();
+    assert_eq!(
+        (t.state, t.owner, t.fuse),
+        (
+            soulshale_data::block::ids::STONE.default_state(),
+            Some(pig),
+            200
+        )
+    );
 }

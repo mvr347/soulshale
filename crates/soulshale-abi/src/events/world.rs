@@ -87,6 +87,33 @@ decl! {
             /// The box of the whole structure.
             pub bounds: BlockBox,
         }
+        /// `STRUCTURES_LOCATE`. Since 1.27.
+        pub struct StructuresLocateEvent {
+            /// Header; cancellable: the search finds nothing.
+            pub header: EventHeader,
+            /// The world.
+            pub world: WorldHandle,
+            /// Where the search starts.
+            pub origin: BlockPos,
+            /// The structures searched, e.g. `minecraft:stronghold`.
+            pub structures: Items<Key>,
+            /// Replaces the structures searched: their names separated by spaces (plain text;
+            /// names of no structure of the world are left out).
+            pub structures_out: *const TextOut,
+            /// How far to search, in chunks (in placement spacings for spread structures);
+            /// changeable.
+            pub radius: i32,
+            /// Whether only structures no exploration map leads to yet are found (the one
+            /// found is then marked as found); changeable.
+            pub find_unexplored: Bool,
+            /// Whether `result` and `result_structure` are the result: a handler that sets it
+            /// ends the search with them, unless the event ends cancelled; changeable.
+            pub found: Bool,
+            /// The result's position; changeable.
+            pub result: BlockPos,
+            /// The result's structure; changeable. A result without a known key is left out.
+            pub result_structure: Key,
+        }
         /// `CHUNKS_SAVED`. Since 1.12.
         pub struct ChunksSavedEvent {
             /// Header (not cancellable).
@@ -280,6 +307,19 @@ decl! {
             pub closed: Bool,
             /// The client's answer as JSON text, as the Bedrock form protocol defines it.
             pub data: Str,
+        }
+        /// `ENTITIES_LOAD` and `ENTITIES_UNLOAD`. Since 1.30.
+        pub struct ChunkEntitiesEvent {
+            /// Header (not cancellable).
+            pub header: EventHeader,
+            /// The world.
+            pub world: WorldHandle,
+            /// Chunk X.
+            pub x: i32,
+            /// Chunk Z.
+            pub z: i32,
+            /// The chunk's entities (players excepted).
+            pub entities: Items<Uuid>,
         }
     }
 }

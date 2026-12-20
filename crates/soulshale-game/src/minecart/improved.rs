@@ -10,9 +10,9 @@
 
 use soulshale_base::math::{floor, wrap_degrees_f};
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_block::StateExt;
 use soulshale_data::block::{BlockState, ids as block_ids};
 use soulshale_world::entity::{EntityFlags, EntityId, Rotation};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::LerpStep;
 use super::movement::{
@@ -21,13 +21,13 @@ use super::movement::{
 };
 use crate::block::is_rail;
 use crate::block::rail::RailShape;
-use crate::entities::Entities;
-use crate::level::Level;
 use crate::level::signal::powered;
 use crate::mob::MobContext;
+use crate::rules::Rule;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 use crate::survival::inside::Movement;
-use crate::survival::player::Env;
-use crate::survival::rules::Rule;
 
 /// `1.0E-5F` widened, the threshold Vanilla compares lengths with.
 fn epsilon() -> f64 {
@@ -125,6 +125,7 @@ pub(super) fn tick(
     cx: &mut MobContext,
     id: EntityId,
 ) {
+    let seeds = env.seeds;
     let Some(e) = ents.store.get(id) else {
         return;
     };
@@ -147,7 +148,7 @@ pub(super) fn tick(
         let v = c.velocity();
         c.set_velocity(v + Vec3::new(0.0, -g, 0.0));
     }
-    move_along_track(&mut c);
+    move_along_track(seeds, &mut c);
     sync_step_flags(c.ents, id);
 }
 
@@ -218,12 +219,12 @@ pub(super) fn adjust_to_rails(
     set_pos_of(ents, id, previous + (target_pos - previous));
     let mut x_rot = 0.0;
     let p = pos_of(ents, id);
-    if exit0.y != exit1.y {
+    if exit0.y == exit1.y {
+        set_pos_of(ents, id, p + Vec3::new(0.0, 0.1, 0.0));
+    } else {
         let from_in = distance(bottom_center(target) + in_dir, p);
         set_pos_of(ents, id, p + Vec3::new(0.0, from_in + 0.1, 0.0));
         x_rot = if flipped(ents, id) { 45.0 } else { -45.0 };
-    } else {
-        set_pos_of(ents, id, p + Vec3::new(0.0, 0.1, 0.0));
     }
     set_rotation(ents, id, y_rot, x_rot);
     let adjusted = distance(previous, pos_of(ents, id));
@@ -302,7 +303,7 @@ impl TrackIteration {
 }
 
 /// `NewMinecartBehavior.moveAlongTrack`.
-fn move_along_track(c: &mut Cart<'_, '_>) {
+fn move_along_track(seeds: &crate::seeds::Seeds, c: &mut Cart<'_, '_>) {
     let mut path: Vec<Movement> = Vec::new();
     let mut it = TrackIteration {
         movement_left: 0.0,
@@ -337,7 +338,7 @@ fn move_along_track(c: &mut Cart<'_, '_>) {
                 it.movement_left += horizontal_distance(speed) - horizontal_distance(initial);
             }
             c.set_velocity(speed);
-            it.movement_left = step_along_track(c, &mut path, rail, shape, it.movement_left);
+            it.movement_left = step_along_track(seeds, c, &mut path, rail, shape, it.movement_left);
             // `MinecartHopper.makeStepAlongTrack`: `tryConsumeItems` after each step.
             if c.ents.minecart(c.id).is_some_and(|m| {
                 m.kind == super::MinecartKind::Hopper && m.enabled && !m.consumed_item
@@ -349,7 +350,7 @@ fn move_along_track(c: &mut Cart<'_, '_>) {
                     .push(crate::mob::WorldAction::HopperMinecart(c.id, pos));
             }
         } else {
-            come_off_track(c, Some(&mut path));
+            come_off_track(seeds, c, Some(&mut path));
             it.movement_left = 0.0;
         }
         if !c.ents.store.contains(c.id) {
@@ -558,6 +559,7 @@ fn redstone_direction(c: &Cart<'_, '_>, pos: BlockPos) -> Vec3 {
 /// `NewMinecartBehavior.stepAlongTrack`: moves towards the rail's exit; returns the movement
 /// left for the next rail.
 fn step_along_track(
+    seeds: &crate::seeds::Seeds,
     c: &mut Cart<'_, '_>,
     path: &mut Vec<Movement>,
     pos: BlockPos,
@@ -599,7 +601,7 @@ fn step_along_track(
     } else {
         movement_left = 0.0;
     }
-    move_cart(c, new_pos - old, path);
+    move_cart(seeds, c, new_pos - old, path);
     if !c.ents.store.contains(c.id) {
         return 0.0;
     }
@@ -658,15 +660,20 @@ fn is_descending(movement: Vec3, shape: RailShape) -> bool {
 
 /// `AbstractMinecart.move(SELF, delta)` with the experiment: the move, then the entities it
 /// meets; if it picked one up without pushing, the rest of the way.
-pub(super) fn move_cart(c: &mut Cart<'_, '_>, delta: Vec3, path: &mut Vec<Movement>) {
+pub(super) fn move_cart(
+    seeds: &crate::seeds::Seeds,
+    c: &mut Cart<'_, '_>,
+    delta: Vec3,
+    path: &mut Vec<Movement>,
+) {
     let to = c.pos() + delta;
-    super::movement::move_cart(c, delta, Some(path));
+    super::movement::move_cart(seeds, c, delta, Some(path));
     if !c.exists() {
         return;
     }
     if push_and_pickup_entities(c) && c.exists() {
         let rest = to - c.pos();
-        super::movement::move_cart(c, rest, Some(path));
+        super::movement::move_cart(seeds, c, rest, Some(path));
     }
 }
 

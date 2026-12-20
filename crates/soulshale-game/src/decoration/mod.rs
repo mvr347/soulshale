@@ -7,12 +7,17 @@
 //! block-attached entities check their support every 100 ticks, framed maps reach the players
 //! every 10 ticks. Hits, interactions, drops and sounds use the same [`Env`] as the mobs.
 
-pub mod cushion;
-pub mod display;
-pub mod hanging;
-pub mod matrix;
-pub mod stand;
+pub(crate) mod cushion;
+pub(crate) mod display;
+pub(crate) mod hanging;
+pub(crate) mod matrix;
+pub(crate) mod stand;
 
+pub use display::{last_attacker, target as display_target};
+pub use hanging::{held_item, set_frame_item};
+pub use stand::{can_use_slot, interact as stand_interact, is_stand, state_mut as stand_state_mut};
+
+use soulshale_base::jcast;
 use soulshale_base::{BlockPos, Direction, Vec3};
 use soulshale_data::entity::{EntityTypeId, ids};
 use soulshale_nbt::{Compound, List, Tag};
@@ -20,52 +25,20 @@ use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_protocol::packets::play::serverbound::Hand;
 use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds, NewEntity, Rotation};
 
-use crate::entities::Entities;
+use crate::entity_data::DataWriter;
 use crate::item::ItemStack;
-use crate::level::Level;
 use crate::mob::MobContext;
 use crate::mob::animal::Interaction;
-use crate::player::encode::DataWriter;
-use crate::survival::damage::{DamageSource, tag};
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::{DamageSource, tag};
 
-/// The kind data of a decoration entity.
-#[derive(Clone, Debug, PartialEq)]
-pub enum DecorData {
-    /// `item_frame` and `glow_item_frame`.
-    Frame(Box<hanging::Frame>),
-    Painting(hanging::Painting),
-    Cushion(cushion::Cushion),
-    /// `Marker`: no data, never sent to clients.
-    Marker,
-    Interaction(Box<display::Interaction>),
-    /// `block_display`, `item_display` and `text_display`.
-    Display(Box<display::Display>),
-}
-
-/// A decoration entity: its kind data and the `Entity` fields it keeps.
-#[derive(Clone, Debug)]
-pub struct Decor {
-    pub data: DecorData,
-    /// `getCustomName` as network NBT.
-    pub name: Option<Box<[u8]>>,
-    /// `isCustomNameVisible`.
-    pub name_visible: bool,
-    /// `isSilent`.
-    pub silent: bool,
-    /// `isInvulnerable`.
-    pub invulnerable: bool,
-    /// `tickCount`.
-    pub tick_count: i32,
-    /// The stored fields the game does not model (custom data, fire, …), written back.
-    pub extra: Compound,
-    /// The entity's own random (`Entity.random`, seeded from the entity seed stream).
-    pub random: soulshale_base::random::LegacyRandom,
-}
+pub use crate::state::decoration::{Decor, DecorData};
 
 impl Decor {
     /// A decoration with the `Entity` defaults (`new Entity`: a fresh random).
-    pub fn new(data: DecorData) -> Decor {
+    pub fn new(seeds: &crate::seeds::Seeds, data: DecorData) -> Decor {
         Decor {
             data,
             name: None,
@@ -74,7 +47,7 @@ impl Decor {
             invulnerable: false,
             tick_count: 0,
             extra: Compound::new(),
-            random: soulshale_base::random::LegacyRandom::new(crate::mob::new_entity_seed()),
+            random: soulshale_base::random::LegacyRandom::new(crate::seeds::new_entity_seed(seeds)),
         }
     }
 }
@@ -97,12 +70,19 @@ impl Decor {
 
 /// `spawnAtLocation` / `new ItemEntity(level, x, y, z, stack)` with the default pickup delay:
 /// the item draws its yaw and motion from its own random.
-pub(crate) fn spawn_item(env: &mut Env<'_>, pos: Vec3, stack: ItemStack) {
+/// `dropper` is the entity that drops it (its UUID and type), `None` for none.
+pub(crate) fn spawn_item(
+    env: &mut Env<'_>,
+    pos: Vec3,
+    stack: ItemStack,
+    dropper: Option<(u128, EntityTypeId)>,
+) {
     if stack.is_empty() {
         return;
     }
-    let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
-    env.out.push(crate::survival::Effect::DropItem {
+    let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
+    env.out.push(crate::output::Effect::DropItem {
+        dropper,
         random: item_random,
         uuid,
         pos,
@@ -135,7 +115,9 @@ pub fn ticks(kind: EntityTypeId) -> bool {
 }
 
 /// Adds a decoration entity with its bounding box (`setPos` of the kind).
+#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub fn spawn(
+    data: Option<&soulshale_gamedata::GameData>,
     ents: &mut Entities,
     network_ids: &NetworkIds,
     kind: EntityTypeId,
@@ -147,12 +129,16 @@ pub fn spawn(
     let mut new = NewEntity::new(kind, network_ids.next(), uuid, pos);
     new.rot = rot;
     let id = ents.spawn_decor(new, decor);
-    refresh_box(ents, id);
+    refresh_box(data, ents, id);
     id
 }
 
 /// `recalculateBoundingBox` / `refreshDimensions` after the kind data changed.
-pub fn refresh_box(ents: &mut Entities, id: EntityId) {
+pub fn refresh_box(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    id: EntityId,
+) {
     let Some(e) = ents.store.get(id) else {
         return;
     };
@@ -163,7 +149,7 @@ pub fn refresh_box(ents: &mut Entities, id: EntityId) {
     };
     match &d.data {
         DecorData::Frame(_) | DecorData::Painting(_) => {
-            let Some(aabb) = hanging::bounding_box(kind, &d.data) else {
+            let Some(aabb) = hanging::bounding_box(game_data, kind, &d.data) else {
                 return;
             };
             if let Some(mut e) = ents.store.get_mut(id) {
@@ -298,8 +284,8 @@ pub fn survives(level: &Level, ents: &Entities, id: EntityId) -> bool {
     }
 }
 
-/// `kill(level, attributedTo)` of a block-attached entity: `onKilled` (a framed map forgets
-/// the frame), then the removal.
+/// `kill(level, source)` of a block-attached entity: a framed map forgets the frame, then the
+/// removal and `ENTITY_DIE` with the entity itself as the source.
 pub fn kill(
     level: &Level,
     ents: &mut Entities,
@@ -315,6 +301,15 @@ pub fn kill(
         hanging::remove_framed_map(level, ents, id, &stack);
     }
     let _ = env;
+    if let Some(pos) = ents.store.get(id).map(|e| e.pos()) {
+        cx.actions.push(crate::mob::WorldAction::Level(
+            crate::mob::boss::warden::LevelAction::GameEvent {
+                event: crate::game_events::events().entity_die,
+                pos,
+                context: crate::level::game_event::GameEventContext::of(Some(id)),
+            },
+        ));
+    }
     cx.discarded.push(id);
 }
 
@@ -418,7 +413,7 @@ pub(crate) fn hurt_attached(
         return false;
     }
     let mob_cause = source.cause.is_some_and(|c| ents.mob(c).is_some());
-    if mob_cause && !env.rules.bool(crate::survival::rules::Rule::MOB_GRIEFING) {
+    if mob_cause && !env.rules.bool(crate::rules::Rule::MOB_GRIEFING) {
         return false;
     }
     // Bukkit's `EntityDamageEvent`, then `HangingBreakByEntityEvent` of paintings and frames.
@@ -551,7 +546,7 @@ pub(crate) fn play_sound(
     let Some(pos) = ents.store.get(id).map(|e| e.pos()) else {
         return;
     };
-    crate::survival::play_sound(
+    crate::output::play_sound(
         env.out,
         None,
         pos,
@@ -559,7 +554,7 @@ pub(crate) fn play_sound(
         SoundSource::Neutral,
         volume,
         pitch,
-        crate::survival::sound_seed(),
+        crate::output::sound_seed(env.seeds),
     );
 }
 
@@ -672,6 +667,7 @@ pub fn save(ents: &Entities, id: EntityId) -> Option<Compound> {
 
 /// `EntityType.create` + `load` of stored decoration data; `None` for other kinds.
 pub fn load(
+    seeds: &crate::seeds::Seeds,
     tag: &Compound,
 ) -> Option<(
     EntityTypeId,
@@ -686,7 +682,7 @@ pub fn load(
     let base = crate::mob::nbt::load_entity_base(tag)?;
     let mut flags = EntityFlags::EMPTY;
     let data = read_data(kind, tag, base.pos, &mut flags)?;
-    let mut d = Decor::new(data);
+    let mut d = Decor::new(seeds, data);
     read_base(&mut d, tag, &mut flags);
     d.extra = tag.clone();
     for k in BASE_KEYS.iter().chain(kind_keys(kind)) {
@@ -724,12 +720,12 @@ fn read_base(d: &mut Decor, tag: &Compound, flags: &mut EntityFlags) {
     d.name = tag
         .get("CustomName")
         .and_then(crate::mob::nbt::tag_component);
-    d.name_visible = flag(tag, "CustomNameVisible");
-    d.silent = flag(tag, "Silent");
-    d.invulnerable = flag(tag, "Invulnerable");
-    flags.set(EntityFlags::GLOWING, flag(tag, "Glowing"));
-    flags.set(EntityFlags::NO_GRAVITY, flag(tag, "NoGravity"));
-    flags.set(EntityFlags::ON_GROUND, flag(tag, "OnGround"));
+    d.name_visible = tag.get_bool_or("CustomNameVisible", false);
+    d.silent = tag.get_bool_or("Silent", false);
+    d.invulnerable = tag.get_bool_or("Invulnerable", false);
+    flags.set(EntityFlags::GLOWING, tag.get_bool_or("Glowing", false));
+    flags.set(EntityFlags::NO_GRAVITY, tag.get_bool_or("NoGravity", false));
+    flags.set(EntityFlags::ON_GROUND, tag.get_bool_or("OnGround", false));
 }
 
 /// The kind keys `load` reads for `kind` (the others stay in [`Decor::extra`]).
@@ -759,7 +755,12 @@ fn kind_keys(kind: EntityTypeId) -> &'static [&'static str] {
 
 /// `/data` and `/summon` on a live decoration: the stored data is read again from `tag` (the
 /// whole compound, as `Entity.load`), the entity keeps its id.
-pub fn apply_nbt(ents: &mut Entities, id: EntityId, tag: &Compound) -> bool {
+pub fn apply_nbt(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    id: EntityId,
+    tag: &Compound,
+) -> bool {
     let Some(kind) = ents.store.get(id).map(|e| e.kind()) else {
         return false;
     };
@@ -819,7 +820,7 @@ pub fn apply_nbt(ents: &mut Entities, id: EntityId, tag: &Compound) -> bool {
         }
         e.mark_data_dirty();
     }
-    refresh_box(ents, id);
+    refresh_box(game_data, ents, id);
     true
 }
 
@@ -827,10 +828,6 @@ fn or_default(nbt: &mut Compound, name: &str, value: Tag) {
     if nbt.get(name).is_none() {
         nbt.insert(name, value);
     }
-}
-
-pub(crate) fn flag(nbt: &Compound, name: &str) -> bool {
-    nbt.get(name).and_then(Tag::as_i64).is_some_and(|v| v != 0)
 }
 
 pub(crate) fn int(nbt: &Compound, name: &str) -> Option<i32> {
@@ -983,6 +980,12 @@ pub fn break_in_level(level: &mut Level, id: EntityId) {
         },
         None => None,
     };
+    // `kill`: `ENTITY_DIE` with the entity itself as the source, before `dropItem`.
+    level.game_event(
+        crate::game_events::events().entity_die,
+        pos,
+        crate::level::game_event::GameEventContext::of(Some(id)),
+    );
     level.entities.despawn(id);
     if !(silent || kind == ids::PAINTING && !drops) {
         level.play_sound(
@@ -991,7 +994,7 @@ pub fn break_in_level(level: &mut Level, id: EntityId) {
             pos.y,
             pos.z,
             hanging::sound_id(sound),
-            crate::level::SOUND_NEUTRAL,
+            crate::output::SOUND_NEUTRAL,
             1.0,
             1.0,
         );
@@ -1003,9 +1006,9 @@ pub fn break_in_level(level: &mut Level, id: EntityId) {
         Some(d) => {
             let [x, _, z] = d.normal();
             Vec3::new(
-                pos.x + f64::from(x as f32 * 0.15),
+                pos.x + f64::from(jcast::i2f(x) * 0.15),
                 pos.y,
-                pos.z + f64::from(z as f32 * 0.15),
+                pos.z + f64::from(jcast::i2f(z) * 0.15),
             )
         }
         None => pos,
@@ -1015,5 +1018,23 @@ pub fn break_in_level(level: &mut Level, id: EntityId) {
             continue;
         }
         crate::block::drops::spawn_item_moving(level, at, stack, None, 10, None);
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+
+    /// Entity flags read like `getBooleanOr`: `byteValue() != 0`, so `256` is `false`.
+    #[test]
+    fn flags_read_like_java() {
+        let mut c = Compound::new();
+        c.insert("Glowing", Tag::Int(256));
+        c.insert("Silent", Tag::Int(257));
+        c.insert("Fixed", Tag::Double(1.5));
+        assert!(!c.get_bool_or("Glowing", false));
+        assert!(c.get_bool_or("Silent", false));
+        assert!(c.get_bool_or("Fixed", false));
+        assert!(!c.get_bool_or("Invisible", false));
     }
 }

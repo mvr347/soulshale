@@ -51,9 +51,9 @@ pub trait Event<'a>: Sized {
     /// The record of the ABI.
     type Raw: 'static;
 
-    /// The view of a record the host passed.
+    /// The view of a record the host passed; only the SDK has the [`Lent`] for it.
     #[doc(hidden)]
-    fn wrap(raw: &'a mut Self::Raw) -> Self;
+    fn wrap(raw: &'a mut Self::Raw, lent: Lent) -> Self;
 
     /// The record's header.
     fn header(&self) -> &EventHeader;
@@ -79,6 +79,75 @@ pub trait Event<'a>: Sized {
     /// Cancels it or lets it happen again.
     fn set_cancelled(&mut self, cancelled: bool) {
         self.header_mut().cancelled = u32::from(cancelled);
+    }
+}
+
+/// Proof that a record comes from the host: only the SDK makes one, where the host passes a
+/// record to a handler. A view exists only with it, so its accessors trust the pointers of the
+/// record for the view's lifetime.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct Lent(());
+
+#[allow(
+    clippy::unused_self,
+    reason = "the token is the proof that the record its view reads is lent"
+)]
+impl Lent {
+    /// # Safety
+    /// The record to wrap is one the host passed to the running handler: its strings, lists
+    /// and out records are valid while the handler runs.
+    pub(crate) unsafe fn new() -> Lent {
+        Lent(())
+    }
+
+    /// A string of the lent record, valid for the view's lifetime `'a`.
+    pub(crate) fn str<'a>(&self, s: abi::Str) -> &'a str {
+        // SAFETY: the record is lent (`Lent::new`): its strings are valid while the view is.
+        unsafe { crate::text::str(s) }
+    }
+
+    /// Bytes of the lent record.
+    pub(crate) fn bytes<'a>(&self, bytes: abi::Bytes) -> &'a [u8] {
+        // SAFETY: as `str`.
+        unsafe { bytes.as_slice() }
+    }
+
+    /// A list of the lent record.
+    pub(crate) fn items<'a, T>(&self, items: abi::Items<T>) -> &'a [T] {
+        // SAFETY: as `str`.
+        unsafe { items.as_slice() }
+    }
+
+    /// A changeable list of the lent record; only the view of the record uses it.
+    pub(crate) fn items_mut<'a, T>(&self, items: abi::ItemsMut<T>) -> &'a mut [T] {
+        // SAFETY: as `str`; the view hands it out for its own `&mut self` only.
+        unsafe { items.as_mut_slice() }
+    }
+
+    /// A list of strings of the lent record.
+    pub(crate) fn strs<'a>(&self, items: abi::Items<abi::Str>) -> Vec<&'a str> {
+        // SAFETY: as `str`.
+        unsafe { strs(items) }
+    }
+
+    /// Replaces a text through an [`abi::TextOut`] of the lent record.
+    pub(crate) fn set_text(&self, out: *const abi::TextOut, text: &crate::Text) {
+        // SAFETY: the record is lent: `out` is null or its out record, valid for the call.
+        if let Some(out) = unsafe { out.as_ref() } {
+            let raw = text.raw();
+            // SAFETY: the function takes its own state and the text for the call.
+            unsafe { (out.set)(out.state, raw.text, raw.format) };
+        }
+    }
+
+    /// Replaces a list of stacks through an [`abi::ItemsOut`] of the lent record.
+    pub(crate) fn set_items(&self, out: *const abi::ItemsOut, items: &[abi::ItemStack]) {
+        // SAFETY: as `set_text`.
+        if let Some(out) = unsafe { out.as_ref() } {
+            // SAFETY: the function takes its own state and the handles for the call.
+            unsafe { (out.set)(out.state, abi::Items::new(items)) };
+        }
     }
 }
 
@@ -138,68 +207,13 @@ impl ItemRef<'_> {
 /// Strings of a list a record lends.
 ///
 /// # Safety
-/// The strings are valid for `'a`.
+/// The list and its strings are valid for `'a`.
 pub(crate) unsafe fn strs<'a>(items: abi::Items<abi::Str>) -> Vec<&'a str> {
     // SAFETY: guaranteed by the caller.
-    let items = unsafe { slice(items) };
-    // SAFETY: as above.
+    let items = unsafe { items.as_slice() };
     items
         .iter()
+        // SAFETY: as above.
         .map(|s| unsafe { crate::text::str(*s) })
         .collect()
-}
-
-/// A list a record lends.
-///
-/// # Safety
-/// `items` holds `len` valid elements for `'a` (or `len` is 0).
-pub(crate) unsafe fn slice<'a, T>(items: abi::Items<T>) -> &'a [T] {
-    if items.len == 0 || items.ptr.is_null() {
-        return &[];
-    }
-    // SAFETY: guaranteed by the caller.
-    unsafe { std::slice::from_raw_parts(items.ptr, items.len) }
-}
-
-/// A list a record lends for changes.
-///
-/// # Safety
-/// `items` holds `len` valid elements for `'a` that nobody else uses (or `len` is 0).
-pub(crate) unsafe fn slice_mut<'a, T>(items: abi::ItemsMut<T>) -> &'a mut [T] {
-    if items.len == 0 || items.ptr.is_null() {
-        return &mut [];
-    }
-    // SAFETY: guaranteed by the caller.
-    unsafe { std::slice::from_raw_parts_mut(items.ptr, items.len) }
-}
-
-/// Replaces a text through a record's [`abi::TextOut`].
-pub(crate) fn set_text(out: *const abi::TextOut, text: &crate::Text) {
-    // SAFETY: the host's out record is valid during the handler, or null.
-    if let Some(out) = unsafe { out.as_ref() } {
-        let raw = text.raw();
-        // SAFETY: the function takes its own state and the text for the call.
-        unsafe { (out.set)(out.state, raw.text, raw.format) };
-    }
-}
-
-/// Replaces a list of stacks through a record's [`abi::ItemsOut`].
-pub(crate) fn set_items(out: *const abi::ItemsOut, items: &[abi::ItemStack]) {
-    // SAFETY: the host's out record is valid during the handler, or null.
-    if let Some(out) = unsafe { out.as_ref() } {
-        // SAFETY: the function takes its own state and the handles for the call.
-        unsafe { (out.set)(out.state, abi::Items::new(items)) };
-    }
-}
-
-/// Bytes a record lends.
-///
-/// # Safety
-/// The bytes are valid for `'a`.
-pub(crate) unsafe fn slice_bytes<'a>(b: abi::Bytes) -> &'a [u8] {
-    if b.len == 0 || b.ptr.is_null() {
-        return &[];
-    }
-    // SAFETY: guaranteed by the caller.
-    unsafe { std::slice::from_raw_parts(b.ptr, b.len) }
 }

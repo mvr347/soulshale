@@ -1,12 +1,12 @@
 //! `cargo xtask parity fuzz`: random parity scenarios against Vanilla (#132); `cargo xtask
 //! parity replay`: recorded server sessions against Vanilla (#152); `cargo xtask parity
 //! soak`: long scenarios against Vanilla (#166); `cargo xtask parity quick`: the quick tier of
-//! the parity scenarios for the quick check (#257).
+//! the parity scenarios (#257).
 //!
 //! Compiles the Java recorder on the pinned jar (like `golden regen`) and runs the
 //! `parity_fuzz` binary of `soulshale-test` with its class path; that binary generates (or
 //! converts a session recording), records, compares and shrinks (see
-//! `crates/soulshale-test/src/bin/parity_fuzz.rs`). Results go to `target/parity-fuzz/`
+//! `crates/soulshale-test/src/bin/parity_fuzz/main.rs`). Results go to `target/parity-fuzz/`
 //! (`found/*.json`, `summary.md`).
 
 use std::path::Path;
@@ -58,10 +58,111 @@ pub fn replay(root: &Path, args: &[&str]) -> Result<()> {
     driver(root, &pass, None)
 }
 
+/// `cargo xtask parity kit <dir>`: the replay kit (see the usage). `replay` builds the class
+/// path like [`golden::harness`]: the classes first, then the server jar and its libraries in
+/// path order.
+pub fn kit(root: &Path, out: &Path) -> Result<()> {
+    let key = golden::Key::current(root)?;
+    let (_, agent, work_dir) = recorder(root)?;
+    let classes = work_dir.join("golden-classes");
+    run(
+        Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
+            .current_dir(root)
+            .args([
+                "build",
+                "--locked",
+                "--profile",
+                "release-fast",
+                "-p",
+                "soulshale-test",
+            ])
+            .args(["--bin", "parity_fuzz"]),
+    )?;
+    remove_dir(out)?;
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let copy = |from: &Path, to: &str| {
+        std::fs::copy(from, out.join(to))
+            .map(|_| ())
+            .map_err(|e| format!("{}: {e}", from.display()))
+    };
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root.join("target"), std::path::PathBuf::from);
+    copy(&target.join("release-fast/parity_fuzz"), "parity_fuzz")?;
+    copy(&agent, "golden-agent.jar")?;
+    run(Command::new("cp")
+        .arg("-r")
+        .arg(&classes)
+        .arg(out.join("classes")))?;
+    let commit = Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    let env = format!(
+        "MINECRAFT={}\nJAR_URL={}\nJAR_SHA1={}\nCOMMIT={}\n",
+        key.minecraft,
+        key.jar_url,
+        key.jar_sha1,
+        String::from_utf8_lossy(&commit.stdout).trim()
+    );
+    std::fs::write(out.join("kit.env"), env).map_err(|e| e.to_string())?;
+    let script = out.join("replay");
+    std::fs::write(&script, KIT_REPLAY).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+    }
+    println!(
+        "replay kit for Minecraft {} in {}",
+        key.minecraft,
+        out.display()
+    );
+    Ok(())
+}
+
+/// The kit's `replay` script.
+const KIT_REPLAY: &str = r#"#!/usr/bin/env bash
+# replay <out dir> <parity_fuzz arguments>...: replays with this kit (cargo xtask parity kit),
+# e.g. `replay out --session <recording dir> --segments`. The pinned Vanilla server is
+# downloaded (SHA-1 checked) and unpacked once into $SOULSHALE_REPLAY_VANILLA/<version>/, which
+# is also the recorder's work dir and the source of Soulshale's Vanilla data pack. Java from
+# $JAVA (default: java on PATH).
+set -euo pipefail
+kit=$(cd "$(dirname "$0")" && pwd)
+out=${1:?usage: replay <out dir> <parity_fuzz arguments>...}
+shift
+. "$kit/kit.env"
+java=${JAVA:-java}
+vanilla=${SOULSHALE_REPLAY_VANILLA:?set SOULSHALE_REPLAY_VANILLA}/$MINECRAFT
+inner=$vanilla/versions/$MINECRAFT/server-$MINECRAFT.jar
+if [ ! -f "$inner" ]; then
+    mkdir -p "$vanilla"
+    curl -fsSL --retry 3 -o "$vanilla/server.jar.tmp" "$JAR_URL"
+    echo "$JAR_SHA1  $vanilla/server.jar.tmp" | sha1sum -c --quiet
+    mv "$vanilla/server.jar.tmp" "$vanilla/server.jar"
+    (cd "$vanilla" && "$java" -DbundlerMainClass=net.minecraft.data.Main -jar server.jar --help > /dev/null)
+    [ -f "$inner" ] || { echo "replay: $inner missing after unpacking" >&2; exit 1; }
+fi
+# Soulshale's side reads the Vanilla data pack from the same server jar, unpacked next to it.
+export SOULSHALE_SERVER_JAR=$vanilla/server.jar
+export SOULSHALE_CACHE=${SOULSHALE_CACHE:-$vanilla/soulshale-cache}
+cp=$kit/classes
+while IFS= read -r jar; do
+    cp+=:$jar
+done < <({ echo "$inner"; find "$vanilla/libraries" -name '*.jar'; } | LC_ALL=C sort)
+exec "$kit/parity_fuzz" --java "$java" --agent "$kit/golden-agent.jar" --classpath "$cp" \
+    --work-dir "$vanilla" --out "$out" "$@"
+"#;
+
 /// Copies a recording of the test server instance on `port` into `target/recordings/`.
 fn fetch_recording(root: &Path, port: &str, name: &str) -> Result<std::path::PathBuf> {
-    let host = crate::devenv::host();
-    let remote = format!("/opt/soulshale/{port}/recordings");
+    let host = std::env::var("SOULSHALE_TEST_HOST")
+        .map_err(|_| "set SOULSHALE_TEST_HOST to fetch remote recordings")?;
+    let base =
+        std::env::var("SOULSHALE_RECORDINGS_ROOT").unwrap_or_else(|_| "/opt/soulshale".into());
+    let remote = format!("{base}/{port}/recordings");
     let name = if name == "latest" {
         let out = Command::new("ssh")
             .args([host.as_str(), &format!("ls -1 {remote} | sort | tail -n 1")])
@@ -78,7 +179,14 @@ fn fetch_recording(root: &Path, port: &str, name: &str) -> Result<std::path::Pat
     let local = root
         .join("target/recordings")
         .join(format!("{port}-{name}"));
-    if !local.exists() {
+    if local.exists() {
+        // A session that was still running when fetched has more packets now.
+        run(Command::new("scp").args([
+            "-q",
+            &format!("{host}:{remote}/{name}/packets.jsonl"),
+            &local.join("packets.jsonl").to_string_lossy(),
+        ]))?;
+    } else {
         std::fs::create_dir_all(root.join("target/recordings")).map_err(|e| e.to_string())?;
         println!("fetching {host}:{remote}/{name}");
         run(Command::new("scp").args([
@@ -86,13 +194,6 @@ fn fetch_recording(root: &Path, port: &str, name: &str) -> Result<std::path::Pat
             "-q",
             &format!("{host}:{remote}/{name}"),
             &local.to_string_lossy(),
-        ]))?;
-    } else {
-        // A session that was still running when fetched has more packets now.
-        run(Command::new("scp").args([
-            "-q",
-            &format!("{host}:{remote}/{name}/packets.jsonl"),
-            &local.join("packets.jsonl").to_string_lossy(),
         ]))?;
     }
     Ok(local)
@@ -161,8 +262,8 @@ pub fn soak(root: &Path, args: &[&str]) -> Result<()> {
 ///
 /// Both test binaries are built once; then three processes run side by side: the scenarios that
 /// share the process, the data pack scenarios that must run alone in theirs
-/// (`SOULSHALE_SCENARIO_ALONE`), and the stream identity check. A given `command` (the quick
-/// check's clippy) runs beside them once the build is done, so it does not wait for the tests
+/// (`SOULSHALE_SCENARIO_ALONE`), and the stream identity check. A given `command` (e.g.
+/// `cargo xtask lints`) runs beside them once the build is done, so it does not wait for the tests
 /// nor they for it; it fails the run like a failing test.
 pub fn quick(root: &Path, beside: &[&str]) -> Result<()> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
@@ -212,7 +313,7 @@ pub fn quick(root: &Path, beside: &[&str]) -> Result<()> {
     let test = |bin: &str, name: &str, alone: Option<&str>| {
         let mut cmd = Command::new(bin);
         cmd.current_dir(&dir)
-            .args(["--ignored", "--exact", name])
+            .args(["--include-ignored", "--exact", name])
             .stdin(std::process::Stdio::null());
         if let Some(a) = alone {
             cmd.env("SOULSHALE_SCENARIO_ALONE", a);
@@ -293,11 +394,12 @@ pub fn fuzz(root: &Path, args: &[&str]) -> Result<()> {
         println!("fuzz: weighting the scenarios by {coverage}");
         pass.extend(["--coverage", coverage.as_ref()]);
     }
-    driver(root, &pass, None)?;
-    if !adopt {
-        return Ok(());
+    // The found divergences are adopted even though they fail the run; its result stays.
+    let run = driver(root, &pass, None);
+    if adopt {
+        adopt_found(root)?;
     }
-    adopt_found(root)
+    run
 }
 
 /// Runs the `parity_fuzz` driver with the recorder's class path, with an extra environment

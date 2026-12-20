@@ -1,35 +1,26 @@
 //! Campfires (`CampfireBlock`, `CampfireBlockEntity`): four slots of food that cook while the
 //! fire is lit and cool down while it is not; shovels douse the fire.
 
-use soulshale_abi::events::event;
+use crate::hooks::EventKind;
 use soulshale_base::BlockPos;
+use soulshale_data::block::property::LIT;
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_nbt::{Compound, Tag};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, UseContext};
+use crate::game_events::events;
 use crate::hooks::HookWorld;
 use crate::inventory_events;
 use crate::item::ItemStack;
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{BlockEntity, Level};
+use crate::output::GameEventContext;
 use crate::recipe::CookingKind;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
 /// `BURN_COOL_SPEED`.
 const BURN_COOL_SPEED: i32 = 2;
 
-/// The data of a `CampfireBlockEntity`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Campfire {
-    /// The four slots.
-    pub items: [ItemStack; 4],
-    /// `cookingProgress`.
-    pub progress: [i32; 4],
-    /// `cookingTime`.
-    pub time: [i32; 4],
-    /// Paper's `stopCooking`: slots that do not cook (a plugin's, saved as [`STOPPED_KEY`]).
-    pub stopped: [bool; 4],
-}
+pub use crate::state::block::campfire::Campfire;
 
 /// Paper's saved key of [`Campfire::stopped`] (a byte per slot).
 pub const STOPPED_KEY: &str = "Paper.StopCooking";
@@ -104,14 +95,14 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
     }
 }
 
-fn recipes() -> Option<std::sync::Arc<crate::player::play::GameData>> {
-    crate::player::play::game_data()
+fn recipes(data: Option<&soulshale_gamedata::GameData>) -> Option<&soulshale_gamedata::GameData> {
+    data
 }
 
 /// The ticker: `cookTick` while lit, `cooldownTick` otherwise (Vanilla picks the ticker by the
 /// `lit` state).
 pub fn tick(level: &mut Level, pos: BlockPos, state: BlockState) {
-    if state.flag("lit") {
+    if state.flag(LIT) {
         cook_tick(level, pos, state);
     } else {
         cooldown_tick(level, pos);
@@ -120,7 +111,7 @@ pub fn tick(level: &mut Level, pos: BlockPos, state: BlockState) {
 
 /// `cookTick`.
 fn cook_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
-    let hooks = level.hooks_for(event::CAMPFIRE_COOK);
+    let hooks = level.hooks_for(EventKind::CampfireCook);
     let mut changed = false;
     for slot in 0..4 {
         let Some(BlockEntity::Campfire(c)) = level.block_entity_mut(pos) else {
@@ -144,7 +135,7 @@ fn cook_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
             continue;
         }
         let input = stack.clone();
-        let result = recipes()
+        let result = recipes(level.game_data())
             .and_then(|r| {
                 r.recipes
                     .cooking_for(CookingKind::Campfire, &input)
@@ -210,7 +201,8 @@ fn use_item_on(
     stack: &mut ItemStack,
 ) -> ItemInteraction {
     if matches!(level.block_entity(pos), Some(BlockEntity::Campfire(_)))
-        && recipes().is_some_and(|r| r.recipes.is_cooking_input(CookingKind::Campfire, stack))
+        && recipes(level.game_data())
+            .is_some_and(|r| r.recipes.is_cooking_input(CookingKind::Campfire, stack))
     {
         if place_food(level, pos, Some(ctx.player), stack) {
             level.award_stat(ctx.player, crate::stats::custom::INTERACT_WITH_CAMPFIRE, 1);
@@ -218,16 +210,18 @@ fn use_item_on(
         }
         return ItemInteraction::Done(Interaction::Consume);
     }
-    let douses = crate::player::play::game_data()
-        .is_some_and(|d| d.item_in_tag(stack.item, "minecraft:douses_campfires"));
-    if douses && state.flag("lit") {
+    let douses = level.game_data().is_some_and(|d| {
+        d.tags
+            .item(stack.item, soulshale_data::tags::item::DOUSES_CAMPFIRES)
+    });
+    if douses && state.flag(LIT) {
         level.level_event(None, 1009, pos, 0);
         level.game_event_block(
             events().block_change,
             pos,
             GameEventContext::of(Some(ctx.player)),
         );
-        level.set_block_and_update(pos, state.set_flag("lit", false));
+        level.set_block_and_update(pos, state.set(LIT, false));
         super::hurt_used_item(level, stack, 1, ctx.player, ctx.hand_slot(), ctx.infinite);
         return ItemInteraction::Done(Interaction::Success);
     }
@@ -241,7 +235,7 @@ pub fn place_food(
     source: Option<soulshale_world::entity::EntityId>,
     stack: &mut ItemStack,
 ) -> bool {
-    let Some(data) = recipes() else {
+    let Some(data) = recipes(level.game_data()) else {
         return false;
     };
     let Some(recipe) = data.recipes.cooking_for(CookingKind::Campfire, stack) else {
@@ -251,14 +245,14 @@ pub fn place_food(
     let state = level.block(pos);
     // Bukkit's `CampfireStartEvent` once a free slot is found: plugins may change the cook
     // time.
-    if let Some(hooks) = level.hooks_for(event::CAMPFIRE_START)
+    if let Some(hooks) = level.hooks_for(EventKind::CampfireStart)
         && let Some(BlockEntity::Campfire(c)) = level.block_entity(pos)
         && c.items.iter().any(ItemStack::is_empty)
     {
         time = inventory_events::cook_start(
             &*hooks,
             HookWorld::of(level),
-            event::CAMPFIRE_START,
+            EventKind::CampfireStart,
             pos,
             state,
             &stack.with_count(1),

@@ -2,14 +2,18 @@
 //! the climbable limits, the collision move and the motion it leaves; the position stays the
 //! client's.
 
+use crate::actions::{ElytraActions, Game, MobActions, MobLiving};
+
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_config::GameMode;
 use soulshale_world::entity::{EntityFlags, EntityId, EntityMut};
 
 use super::{
-    Env, MoveBlocks, block_pos, player_gravity, pos_below_affecting_movement, reset_fall_distance,
+    Env, MoveBlocks, MoveRecord, block_pos, emits_movement, movement_emission, player_gravity,
+    reset_fall_distance,
 };
-use crate::player::PlayerData;
+use crate::state::PlayerData;
+use crate::state::motion::SupportingBlock;
 
 /// The vertical collision of the server's own move of a player (`Entity.move`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -32,6 +36,12 @@ pub(super) struct VerticalCollision {
     /// The collided movement (`setPos` adds it unless it is tiny): the bounce looks at the
     /// block below where it took the player.
     movement: Vec3,
+    /// The collided movement even where it is too tiny to move the player
+    /// (`setOnGroundWithMovement` checks the supporting block with it).
+    pub(super) collided: Vec3,
+    /// The way `Entity.move` records for the move (`addMovementThisTick`): the block effects
+    /// of the tick walk it too.
+    pub(super) way: Option<crate::survival::inside::Movement>,
 }
 
 /// `handleOnClimbable` before the server's own move of a player its client moves
@@ -78,7 +88,7 @@ pub(super) fn handle_on_climbable(
 /// The boxes of the entities (boats, shulkers, happy ghasts) the server's own move of the
 /// player `id` ([`server_step`]) may collide with (`getEntityCollisions`), into `out`: those
 /// around its motion and its step up. Costs a few bit tests in a world without such entities.
-pub fn server_step_solids(ents: &crate::entities::Entities, id: EntityId, out: &mut Vec<Aabb>) {
+pub fn server_step_solids(ents: &crate::state::Entities, id: EntityId, out: &mut Vec<Aabb>) {
     out.clear();
     if let Some(e) = ents.store.get(id) {
         let v = e.velocity();
@@ -92,7 +102,9 @@ pub fn server_step_solids(ents: &crate::entities::Entities, id: EntityId, out: &
 
 /// The `Entity.move(MoverType.SELF, deltaMovement)` of `Player.travel` for a player its client
 /// moves: how far the motion takes it past the blocks and the `solid` entity boxes in the way
-/// (after the small motion cut-off of `aiStep`), and its vertical collision.
+/// (after the small motion cut-off of `aiStep`, slowed by the `stuck` multiplier it takes,
+/// backed off from edges with the fall distance `edge_fall` of a player that stays on the
+/// ground surface, [`edge_fall`]), and its vertical collision.
 #[allow(
     clippy::float_cmp,
     reason = "`Entity.move` compares the asked and the collided motion exactly"
@@ -101,29 +113,20 @@ pub(super) fn server_step(
     entity: &EntityMut<'_>,
     env: &Env<'_>,
     solid: &[Aabb],
+    stuck: Option<Vec3>,
+    edge_fall: Option<f64>,
+    fast_fall: bool,
 ) -> (Vec3, VerticalCollision) {
-    let v = entity.as_ref().velocity();
-    let (x, z) = if v.x * v.x + v.z * v.z < 9.0e-6 {
-        (0.0, 0.0)
-    } else {
-        (v.x, v.z)
-    };
-    let y = if v.y.abs() < 0.003 { 0.0 } else { v.y };
-    let delta = Vec3::new(x, y, z);
-    let blocks = MoveBlocks(env.blocks, env.border);
-    let mut scratch = Vec::new();
-    let movement = crate::mob::physics::collide_with_entities(
-        &blocks,
-        entity.as_ref().aabb(),
-        delta,
-        0.6,
-        entity.as_ref().flags().contains(EntityFlags::ON_GROUND),
-        &mut scratch,
-        false,
-        crate::mob::physics::SnowCollision::None,
-        false,
-        solid,
-    );
+    let e = entity.as_ref();
+    let asked = server_step_delta(e.velocity(), stuck);
+    let (aabb, on_ground) = (e.aabb(), e.flags().contains(EntityFlags::ON_GROUND));
+    let row = usize::try_from(e.kind_row()).unwrap_or(usize::MAX);
+    let step = (aabb, asked, on_ground, edge_fall, fast_fall);
+    let (delta, movement) = env
+        .ahead
+        .get(row)
+        .and_then(|a| a.step(env.blocks, step, solid))
+        .unwrap_or_else(|| server_collide(env.blocks, env.border, step, solid));
     let any = delta.y != movement.y;
     // `Mth.equal`.
     let differs = |a: f64, b: f64| (b - a).abs() >= 1.0e-5;
@@ -135,20 +138,98 @@ pub(super) fn server_step(
         z: differs(delta.z, movement.z),
         dy: movement.y,
         movement,
+        collided: movement,
+        way: None,
     };
-    let length = movement.length_sqr();
-    let step = if length > 1.0e-7 || delta.length_sqr() - length < 1.0e-7 {
-        movement
-    } else {
-        Vec3::ZERO
-    };
+    let way = step_way(e.pos(), delta, movement);
+    let step = way.map_or(Vec3::ZERO, |_| movement);
     (
         step,
         VerticalCollision {
             movement: step,
+            way,
             ..vertical
         },
     )
+}
+
+/// The way `Entity.move` records (`addMovementThisTick`) when the motion `delta` collided to
+/// `movement` takes the player from `pos`: none when the collided movement is tiny and the
+/// collision took most of the motion (the player stays where it is then).
+pub(super) fn step_way(
+    pos: Vec3,
+    delta: Vec3,
+    movement: Vec3,
+) -> Option<crate::survival::inside::Movement> {
+    let length = movement.length_sqr();
+    (length > 1.0e-7 || delta.length_sqr() - length < 1.0e-7).then_some(
+        crate::survival::inside::Movement {
+            from: pos,
+            to: pos + movement,
+            original: Some(delta),
+        },
+    )
+}
+
+/// The motion [`server_step`] moves by: the velocity after the small motion cut-off of
+/// `aiStep`, slowed by the `stuck` multiplier.
+pub(super) fn server_step_delta(v: Vec3, stuck: Option<Vec3>) -> Vec3 {
+    let (x, z) = if v.x * v.x + v.z * v.z < 9.0e-6 {
+        (0.0, 0.0)
+    } else {
+        (v.x, v.z)
+    };
+    let y = if v.y.abs() < 0.003 { 0.0 } else { v.y };
+    let delta = Vec3::new(x, y, z);
+    stuck.map_or(delta, |s| delta.multiply(s.x, s.y, s.z))
+}
+
+/// The fall distance of a player whose own moves back off from edges
+/// (`isStayingOnGroundSurface`: sneaking, and not flying); `None`: they do not.
+pub(super) fn edge_fall(flags: EntityFlags, player: &PlayerData) -> Option<f64> {
+    (flags.contains(EntityFlags::CROUCHING) && !player.survival.flying)
+        .then_some(player.survival.fall_distance)
+}
+
+/// The question of the server's step: the box, the motion, `onGround` and the fall distance
+/// of a player that backs off from edges ([`edge_fall`]).
+pub(super) type StepQuestion = (Aabb, Vec3, bool, Option<f64>, bool);
+
+/// The motion of the server's step of the box past the edges it backs off from
+/// (`maybeBackOffFromEdge`) and how far that takes it past the blocks and the `solid` entity
+/// boxes (the collision of [`server_step`]); only reads the blocks.
+pub(super) fn server_collide(
+    blocks: &dyn super::BlockAccess,
+    border: Option<&crate::state::level::border::WorldBorder>,
+    (aabb, delta, on_ground, edge_fall, fast_fall): StepQuestion,
+    solid: &[Aabb],
+) -> (Vec3, Vec3) {
+    let blocks = MoveBlocks(blocks, border);
+    let delta = edge_fall.map_or(delta, |fall_distance| {
+        let edge = crate::edge::Edge {
+            on_ground,
+            fall_distance,
+            max_step: 0.6,
+        };
+        crate::edge::back_off(&blocks, solid, aabb, delta, edge)
+    });
+    let movement = crate::physics::collide_with_entities(
+        &blocks,
+        aabb,
+        delta,
+        0.6,
+        on_ground,
+        &mut Vec::new(),
+        false,
+        if fast_fall {
+            crate::physics::SnowCollision::Falling
+        } else {
+            crate::physics::SnowCollision::None
+        },
+        true,
+        solid,
+    );
+    (delta, movement)
 }
 
 /// `LivingEntity.aiStep` → `Player.travel` without input for a player its client moves
@@ -166,32 +247,26 @@ pub(super) fn travel_motion(
     env: &mut Env<'_>,
     vertical: VerticalCollision,
     climbing: bool,
+    support_before: SupportingBlock,
 ) {
-    let v = entity.as_ref().velocity();
+    // aiStep cuts off small motion before the collision. A wall stopping one
+    // horizontal component must not zero the other one a second time.
+    let v = server_step_delta(entity.as_ref().velocity(), None);
     // `Entity.restituteMovementAfterCollisions`: a collision on a horizontal axis turns the
     // motion along it around by the player's bounciness (none while sneaking).
     let crouching = entity.as_ref().flags().contains(EntityFlags::CROUCHING);
     let restitution = if !(vertical.x || vertical.z || vertical.any) || crouching {
         0.0
     } else {
-        crate::mob::attack::player_data_attribute(player, "minecraft:bounciness", 0.0, 0.0, 1.0)
+        Game::player_data_attribute(player, "minecraft:bounciness", 0.0, 0.0, 1.0)
     };
     let v = Vec3::new(
         if vertical.x { -v.x * restitution } else { v.x },
         v.y,
         if vertical.z { -v.z * restitution } else { v.z },
     );
-    let (x, z) = if v.x * v.x + v.z * v.z < 9.0e-6 {
-        (0.0, 0.0)
-    } else {
-        (v.x, v.z)
-    };
-    let y = if v.y.abs() < 0.003 { 0.0 } else { v.y };
-    let v = Vec3::new(x, y, z);
-    if player.survival.is_dead_or_dying() {
-        entity.set_velocity(v);
-        return;
-    }
+    // A dying player travels on as well (`aiStep` only drops its input): its knockback decays
+    // with friction and gravity, and `pushEntities` pushes from where that takes it.
     let flags = entity.as_ref().flags();
     let flying = player.survival.flying;
     let gravity = player_gravity(entity, player);
@@ -204,8 +279,9 @@ pub(super) fn travel_motion(
     {
         // `travelFallFlying`: the server glides on its own motion and the look the client
         // sent, never on the client's reported moves.
+        step_emission(entity, player, env, vertical, v);
         let rot = entity.as_ref().rot();
-        let m = crate::elytra::fall_flying_movement(v, rot.x_rot, rot.y_rot, gravity);
+        let m = Game::fall_flying_movement(v, rot.x_rot, rot.y_rot, gravity);
         entity.set_velocity(m);
         return;
     }
@@ -214,7 +290,7 @@ pub(super) fn travel_motion(
     // (`restituteMovementAfterCollisions`); the ground the client reports does not: over the
     // hole of a block it just broke, the server's motion keeps falling.
     let effect = if vertical.any || restitution > 0.0 {
-        effect_pos(entity, env, vertical)
+        effect_pos(entity, player, env, vertical)
     } else {
         (entity.as_ref().pos(), BlockPos::new(0, 0, 0))
     };
@@ -232,26 +308,29 @@ pub(super) fn travel_motion(
     if bounced_up || restitution > 0.0 && (vertical.x || vertical.z) {
         bounced(player, env, effect);
     }
+    step_emission(entity, player, env, vertical, Vec3::new(v.x, fall, v.z));
     let m = if fluids.in_water() {
-        let slow_down = if player
-            .survival
-            .effects
-            .has(crate::effect::MobEffect::DOLPHINS_GRACE)
-        {
-            0.96_f32
-        } else {
-            0.8
-        };
+        let slow_down = super::travel::player_water_slow_down(player, flags);
         Vec3::new(
             v.x * f64::from(slow_down),
             fall * f64::from(0.8_f32) - gravity / 16.0,
             v.z * f64::from(slow_down),
         )
     } else if fluids.in_lava() {
-        Vec3::new(v.x * 0.5, fall * 0.5 - gravity / 4.0, v.z * 0.5)
+        Game::lava_motion(
+            Vec3::new(v.x, fall, v.z),
+            gravity,
+            v.y <= 0.0,
+            fluids.lava_height <= 0.4,
+            flags.contains(EntityFlags::SPRINTING),
+        )
     } else {
         let pos = entity.as_ref().pos();
-        let below = env.blocks.block_state(pos_below_affecting_movement(pos));
+        // `getBlockPosBelowThatAffectsMyMovement` before the move.
+        let blocks = MoveBlocks(env.blocks, env.border);
+        let below = env
+            .blocks
+            .block_state(support_before.on_pos(&blocks, pos, 0.500_001));
         let block_friction = match below {
             Some(state) if on_ground => state.block().info().friction,
             _ => 1.0,
@@ -267,7 +346,7 @@ pub(super) fn travel_motion(
         let y = if let Some(a) = player
             .survival
             .effects
-            .amplifier(crate::effect::MobEffect::LEVITATION)
+            .amplifier(soulshale_item::effect::MobEffect::LEVITATION)
         {
             fall + (0.05 * f64::from(a + 1) - fall) * 0.2
         } else {
@@ -279,6 +358,47 @@ pub(super) fn travel_motion(
     // `Player.travel` while flying keeps 60 % of the vertical motion instead.
     let y = if flying { v.y * 0.6 } else { m.y };
     entity.set_velocity(Vec3::new(m.x, y, m.z));
+}
+
+/// `Entity.move` → `applyMovementEmissionAndPlaySound` of the server's own move of a player its
+/// client moves, with `velocity` the motion after the collision (the swim sound's volume): the
+/// collided movement counts towards the next step or swim sound like a client move does, so a
+/// player pushed by a current or knocked back gets its swim sounds (and their random pitch) and
+/// step game events where Vanilla does.
+fn step_emission(
+    entity: &mut EntityMut<'_>,
+    player: &mut PlayerData,
+    env: &mut Env<'_>,
+    vertical: VerticalCollision,
+    velocity: Vec3,
+) {
+    entity.set_velocity(velocity);
+    let flags = entity.as_ref().flags();
+    let was_on_ground = flags.contains(EntityFlags::ON_GROUND);
+    let on_ground = if vertical.moved {
+        vertical.below
+    } else {
+        was_on_ground
+    };
+    if !emits_movement(player, flags, on_ground) {
+        return;
+    }
+    let from = entity.as_ref().pos();
+    let mv = MoveRecord {
+        from,
+        to: from + vertical.movement,
+        was_on_ground,
+        on_ground,
+        moved_upwards: false,
+        accepted: true,
+        sprinting: false,
+        y_rot: entity.as_ref().rot().y_rot,
+        stuck: false,
+        collision: None,
+        known_movement: player.connection.movement.known_movement,
+    };
+    let support = player.survival.supporting;
+    movement_emission(entity, player, env, mv, vertical.collided, support);
 }
 
 /// The vertical motion `restituteMovementAfterCollisions` leaves after the server's own move
@@ -317,44 +437,17 @@ fn vertical_restitution(
     ((portion * gravity - y) * drag * restitution, true)
 }
 
-/// Where the server's own move took the player, and `getOnPosLegacy` there: a move that
-/// landed it (`checkSupportingBlock`) looks at the column of the block it stands on (the block
-/// itself under fences, walls and fence gates), else at the block 0.2 below its feet.
+/// Where the server's own move took the player, and `getOnPosLegacy` there (from the
+/// supporting block the move checked).
 fn effect_pos(
     entity: &EntityMut<'_>,
+    player: &PlayerData,
     env: &Env<'_>,
     vertical: VerticalCollision,
 ) -> (Vec3, BlockPos) {
-    use soulshale_base::math::floor;
-    let m = vertical.movement;
-    let to = entity.as_ref().pos() + m;
-    let y = floor(to.y - f64::from(0.2_f32));
-    let below = BlockPos::new(floor(to.x), y, floor(to.z));
-    if !vertical.below {
-        return (to, below);
-    }
-    let b = entity.as_ref().aabb().offset(m.x, m.y, m.z);
-    let test = Aabb::new(
-        b.min_x,
-        b.min_y - 1.0e-6,
-        b.min_z,
-        b.max_x,
-        b.min_y,
-        b.max_z,
-    );
+    let to = entity.as_ref().pos() + vertical.movement;
     let blocks = MoveBlocks(env.blocks, env.border);
-    let find = |area: &Aabb| crate::mob::physics::supporting_block(&blocks, area, to, b.min_y);
-    let Some(s) = find(&test).or_else(|| find(&test.offset(-m.x, 0.0, -m.z))) else {
-        return (to, below);
-    };
-    let tags = crate::block::block_tags();
-    let keeps = env.blocks.block_state(s).is_some_and(|state| {
-        tags.fences.contains(state)
-            || tags.walls.contains(state)
-            || soulshale_worldgen::behaviour::class_of_block(state.block())
-                == soulshale_worldgen::behaviour::Class::FenceGate
-    });
-    (to, if keeps { s } else { BlockPos::new(s.x, y, s.z) })
+    (to, player.survival.supporting.on_pos(&blocks, to, 0.2))
 }
 
 /// `bounceOn` of the block below (the shelf mushroom's sound) and the `bounce` game event.
@@ -364,10 +457,10 @@ fn bounced(player: &mut PlayerData, env: &mut Env<'_>, (to, effect): (Vec3, Bloc
         .block_state(effect)
         .is_some_and(|s| s.block() == soulshale_data::block::ids::SHELF_MUSHROOM)
     {
-        super::shelf_mushroom_bounce(env.out, to);
+        super::shelf_mushroom_bounce(env.seeds, env.out, to);
     }
     player
         .survival
         .game_events
-        .push((crate::level::game_event::events().bounce, to, None));
+        .push((crate::game_events::events().bounce, to, None));
 }

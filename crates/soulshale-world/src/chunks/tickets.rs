@@ -1,20 +1,59 @@
 //! Chunk tickets, simulation tickets and the level changes they cause.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "view and simulation distances are clamped to 2..32, chunk levels fit u8"
+)]
 
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    Player,
+    Pregen,
+    Other,
+}
 
 impl Chunks {
     /// Adds a ticket: chunks within `33 - level` of `pos` become full, one ring further at
     /// least lit; what is missing is generated (forced chunks: level 31, Vanilla's `ChunkLevel.byStatus(ENTITY_TICKING)`).
     pub fn add_ticket(&mut self, pos: ChunkPos, level: u8) -> TicketId {
-        let id = self.insert_ticket(pos, level);
-        if self.settings.blocking_tickets && level <= FULL_LEVEL {
-            let radius = i32::from(FULL_LEVEL - level);
-            self.run_blocking(|c| {
-                (-radius..=radius).all(|dx| {
-                    (-radius..=radius).all(|dz| c.is_full_at(ChunkPos::new(pos.x + dx, pos.z + dz)))
-                })
-            });
+        self.add_shaped_ticket(pos, level, TicketShape::Square, Source::Other)
+    }
+
+    /// Adds a player's load ticket at `pos`: Vanilla's `PLAYER_LOADING` ticket at
+    /// [`Chunks::player_ticket_level`], in the shape of [`ChunkSettings::player_area`].
+    pub fn add_player_ticket(&mut self, pos: ChunkPos) -> TicketId {
+        self.add_shaped_ticket(
+            pos,
+            self.player_ticket_level(),
+            self.player_shape.clone(),
+            Source::Player,
+        )
+    }
+
+    fn add_shaped_ticket(
+        &mut self,
+        pos: ChunkPos,
+        level: u8,
+        shape: TicketShape,
+        source: Source,
+    ) -> TicketId {
+        let blocking = self.settings.blocking_tickets && level <= FULL_LEVEL;
+        let radius = shape.reach(level, FULL_LEVEL);
+        let full: Vec<ChunkPos> = if blocking {
+            (-radius..=radius)
+                .flat_map(|dz| (-radius..=radius).map(move |dx| (dx, dz)))
+                .filter(|&(dx, dz)| shape.given(level, dx, dz) <= FULL_LEVEL)
+                .map(|(dx, dz)| ChunkPos::new(pos.x + dx, pos.z + dz))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let id = self.insert_from(pos, level, shape, source);
+        if blocking {
+            self.run_blocking(false, |c, _| full.iter().all(|&p| c.is_full_at(p)));
         }
         id
     }
@@ -24,7 +63,16 @@ impl Chunks {
     /// `getChunk` (the dragon fight's), whose chunks load with the next run of the chunk
     /// system.
     pub fn add_ticket_deferred(&mut self, pos: ChunkPos, level: u8) -> TicketId {
-        self.insert_ticket(pos, level)
+        self.insert_ticket(pos, level, TicketShape::Square)
+    }
+
+    /// A deferred ticket from the pregeneration driver. Only generation steps within
+    /// its reach can run in groups, and only while this world has no player load tickets.
+    pub fn add_pregen_ticket(&mut self, pos: ChunkPos, level: u8) -> TicketId {
+        if self.settings.pregen_group_side <= 1 {
+            return self.add_ticket_deferred(pos, level);
+        }
+        self.insert_from(pos, level, TicketShape::Square, Source::Pregen)
     }
 
     /// Vanilla's `getChunk(x, z, status, true)` on the server thread for every chunk of
@@ -42,40 +90,67 @@ impl Chunks {
             .unwrap_or(FULL_LEVEL);
         let ids = positions
             .iter()
-            .map(|&pos| self.insert_ticket(pos, level))
+            .map(|&pos| self.insert_ticket(pos, level, TicketShape::Square))
             .collect();
-        let reached = self.run_blocking(|c| {
+        let reached = self.run_blocking(true, |c, system| {
             positions.iter().all(|pos| {
-                c.holders
-                    .get(pos)
-                    .and_then(Holder::status)
-                    .is_some_and(|s| s >= status)
+                c.holders.contains_key(pos) || system.status(*pos).is_some_and(|s| s >= status)
             })
         });
         (ids, reached)
     }
 
-    pub(super) fn insert_ticket(&mut self, pos: ChunkPos, level: u8) -> TicketId {
+    pub(super) fn insert_ticket(
+        &mut self,
+        pos: ChunkPos,
+        level: u8,
+        shape: TicketShape,
+    ) -> TicketId {
+        self.insert_from(pos, level, shape, Source::Other)
+    }
+
+    fn insert_from(
+        &mut self,
+        pos: ChunkPos,
+        level: u8,
+        shape: TicketShape,
+        source: Source,
+    ) -> TicketId {
+        match source {
+            Source::Player => self.player_tickets += 1,
+            Source::Pregen => self.pregen.add(pos, level, &shape, &mut Vec::new()),
+            Source::Other => {}
+        }
         let id = TicketId(self.next_ticket);
         self.next_ticket += 1;
-        self.tickets.insert(id, (pos, level));
-        self.levels.add(pos, level, &mut self.level_changes);
+        self.levels.add(pos, level, &shape, &mut self.level_changes);
+        self.tickets.insert(id, (pos, level, shape, source));
         id
     }
 
     /// Removes a ticket.
     pub fn remove_ticket(&mut self, id: TicketId) {
-        if let Some((pos, level)) = self.tickets.remove(&id) {
-            self.levels.remove(pos, level, &mut self.level_changes);
+        if let Some((pos, level, shape, source)) = self.tickets.remove(&id) {
+            match source {
+                Source::Player => self.player_tickets -= 1,
+                Source::Pregen => self.pregen.remove(pos, level, &shape, &mut Vec::new()),
+                Source::Other => {}
+            }
+            self.levels
+                .remove(pos, level, &shape, &mut self.level_changes);
         }
     }
 
     /// Moves a ticket to `pos` (a player changing chunk): only the chunks whose level changes
     /// are touched.
     pub fn move_ticket(&mut self, id: TicketId, pos: ChunkPos) {
-        if let Some((from, level)) = self.tickets.get_mut(&id) {
+        if let Some((from, level, shape, source)) = self.tickets.get_mut(&id) {
+            if matches!(source, Source::Pregen) {
+                self.pregen
+                    .shift(*from, pos, *level, shape, &mut Vec::new());
+            }
             self.levels
-                .shift(*from, pos, *level, &mut self.level_changes);
+                .shift(*from, pos, *level, shape, &mut self.level_changes);
             *from = pos;
         }
     }
@@ -83,9 +158,23 @@ impl Chunks {
     /// The ticket level of a player's load ticket at its centre chunk: Vanilla's
     /// `PlayerTicketTracker` puts a `PLAYER_LOADING` ticket at entity-ticking level (31) on
     /// every chunk within the view distance, so chunks one further block tick (and are spawn
-    /// candidates) and two further are full.
+    /// candidates) and two further are full. A circle ([`ChunkSettings::player_area`]) has
+    /// its own level: the one at which its full chunks are the client view.
     pub fn player_ticket_level(&self) -> u8 {
-        ENTITY_TICKING_LEVEL.saturating_sub(self.settings.view_distance as u8)
+        match &self.player_shape {
+            TicketShape::Square => {
+                ENTITY_TICKING_LEVEL.saturating_sub(self.settings.view_distance as u8)
+            }
+            TicketShape::Area(area) => area.full_level(),
+        }
+    }
+
+    /// How far (Chebyshev distance in chunks) a player's load ticket keeps chunks full.
+    pub fn player_full_radius(&self) -> i32 {
+        match &self.player_shape {
+            TicketShape::Square => i32::from(FULL_LEVEL - self.player_ticket_level()),
+            TicketShape::Area(area) => area.full_radius(),
+        }
     }
 
     /// The ticket level of a chunk (above [`MAX_TICKET_LEVEL`]: no ticket reaches it).
@@ -101,6 +190,7 @@ impl Chunks {
         self.simulation_tickets.insert(id, (pos, level));
         self.simulation.add_ticket(pos, level);
         self.simulation.run_updates();
+        self.ticking_epoch += 1;
         id
     }
 
@@ -109,6 +199,7 @@ impl Chunks {
         if let Some((pos, level)) = self.simulation_tickets.remove(&id) {
             self.simulation.remove_ticket(pos, level);
             self.simulation.run_updates();
+            self.ticking_epoch += 1;
         }
     }
 
@@ -122,6 +213,7 @@ impl Chunks {
             self.simulation.remove_ticket(*from, *level);
             self.simulation.add_ticket(pos, *level);
             self.simulation.run_updates();
+            self.ticking_epoch += 1;
             *from = pos;
         }
     }
@@ -129,16 +221,25 @@ impl Chunks {
     /// The simulation ticket level that lets a player's surroundings tick
     /// (`DistanceManager.getPlayerTicketLevel`).
     pub fn player_simulation_level(&self) -> u8 {
-        (ENTITY_TICKING_LEVEL as i32 - self.settings.simulation_distance).max(0) as u8
+        (i32::from(ENTITY_TICKING_LEVEL) - self.settings.simulation_distance).max(0) as u8
     }
 
     /// Whether a chunk is full and loaded to block ticking (Vanilla's ticking chunk: its
-    /// ticking future completes once the 3 × 3 chunks around it are full).
-    pub(super) fn is_ticking_chunk(&self, pos: ChunkPos) -> bool {
+    /// ticking future completes once the 3 × 3 chunks around it are full; `getTickingChunk`).
+    /// The holder level counts, not the simulation distance.
+    pub fn is_ticking_chunk(&self, pos: ChunkPos) -> bool {
         self.holders
             .get(&pos)
-            .is_some_and(|h| h.level <= BLOCK_TICKING_LEVEL && h.is_full())
+            .is_some_and(|h| h.level <= BLOCK_TICKING_LEVEL)
             && neighbours_full(&self.holders, pos)
+    }
+
+    /// Moves on with every change that can change [`Chunks::is_block_ticking`] of any chunk:
+    /// a holder added or removed, a holder level, entities loaded or a simulation ticket.
+    /// While it stands still, every chunk's answer stays what it was.
+    #[inline]
+    pub fn ticking_epoch(&self) -> u64 {
+        self.ticking_epoch
     }
 
     /// Whether scheduled ticks run in a chunk (`isPositionTickingWithEntitiesLoaded`).
@@ -149,7 +250,10 @@ impl Chunks {
     /// The ticket level of a chunk's holder (`ChunkHolder.getTicketLevel`), `None` without a
     /// holder. `LevelChunk.getFullStatus` follows it.
     pub fn holder_level(&self, pos: ChunkPos) -> Option<u8> {
-        self.holders.get(&pos).map(|h| h.level)
+        match self.holders.get(&pos) {
+            Some(holder) => Some(holder.level),
+            None => self.system.as_ref()?.level(pos),
+        }
     }
 
     /// Whether the stored entities of a chunk are live (`areEntitiesLoaded`).
@@ -161,6 +265,7 @@ impl Chunks {
     pub fn set_entities_loaded(&mut self, pos: ChunkPos, loaded: bool) {
         if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
             holder.entities_loaded = loaded;
+            self.ticking_epoch += 1;
         }
     }
 
@@ -192,13 +297,13 @@ impl Chunks {
         self.is_ticking_chunk(pos)
     }
 
-    pub(super) fn apply_level_changes(&mut self) {
+    pub(super) fn apply_level_changes(&mut self, system: &mut system::ChunkSystem) {
         // Moving a generation ticket reports more changes; apply them too.
         while !self.level_changes.is_empty() {
             let mut changes = std::mem::take(&mut self.level_changes);
             self.keep_read_chunks(&changes);
             for change in &changes {
-                self.apply_level_change(change.pos);
+                self.apply_level_change(change.pos, system);
             }
             changes.clear();
             if self.level_changes.is_empty() {
@@ -231,7 +336,7 @@ impl Chunks {
             if self.levels.level(pos).min(self.generation.level(pos)) <= FULL_LEVEL {
                 continue;
             }
-            let id = self.insert_ticket(pos, FULL_LEVEL);
+            let id = self.insert_ticket(pos, FULL_LEVEL, TicketShape::Square);
             self.unknown.insert(pos, (id, AtomicBool::new(read)));
             if !read {
                 *self.unread.get_mut() += 1;
@@ -239,18 +344,19 @@ impl Chunks {
         }
     }
 
-    /// Brings a chunk's holder to its current level (the lower of ticket and generation level).
-    pub(super) fn apply_level_change(&mut self, pos: ChunkPos) {
+    /// Brings a chunk's holder to its current level (the lower of ticket and generation level):
+    /// a full chunk's here, any other's in the chunk system.
+    pub(super) fn apply_level_change(&mut self, pos: ChunkPos, system: &mut system::ChunkSystem) {
         let ticket = self.levels.level(pos);
         if self.generation_tickets.contains_key(&pos) {
             // The pyramid of a chunk being generated follows its ticket level.
             self.set_generation_ticket(pos, generation_ticket_level(ticket));
         }
         let new = ticket.min(self.generation.level(pos));
-        let old = self
-            .holders
-            .get(&pos)
-            .map_or(levels::UNLOADED, |holder| holder.level);
+        let old = match self.holders.get(&pos) {
+            Some(holder) => holder.level,
+            None => system.level(pos).unwrap_or(levels::UNLOADED),
+        };
         if old == new {
             return;
         }
@@ -258,71 +364,21 @@ impl Chunks {
         if visibility_of_level(old) != visibility_of_level(new) {
             self.visibility_check.push(pos);
         }
+        let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
+            system.apply_level(pos, ticket, old, new, self);
+            return;
+        };
+        holder.level = new;
+        self.ticking_epoch += 1;
         if new <= MAX_LEVEL {
-            // Chunks only the generation pyramid reaches are added once a step needs them.
-            if ticket > MAX_TICKET_LEVEL && !self.holders.contains_key(&pos) {
-                return;
-            }
-            let visibility = &self.visibility;
-            let holder = self.holders.map_mut().entry(pos).or_insert_with(|| Holder {
-                accessible: visibility.contains_key(&pos),
-                ..Holder::default()
-            });
-            if holder.queued {
-                let job = !holder.queued_inline;
-                let reach = holder.queued_reach;
-                let (level, rank, urgent) = (holder.level, holder.rank, holder.urgent);
-                self.check
-                    .remove(&(job, urgency(level, reach, urgent), level, rank, pos));
-                self.check
-                    .insert((job, urgency(new, reach, urgent), new, rank, pos));
-            }
-            // A step beyond what the chunk needs now is skipped if it did not start (#798).
-            if let Some(unneeded) = &holder.unneeded {
-                let beyond = holder.planned > required_status(new);
-                unneeded.store(beyond, Ordering::Relaxed);
-            }
-            holder.level = new;
             holder.unload_at = None;
             self.unload_candidates.remove(&pos);
-            // Only a new required status gives the chunk work: a full chunk moving
-            // closer to a player (level 25 to 24) needs no check.
-            if new < old && required_status(new) != required_status(old) {
-                self.enqueue(pos);
-            } else if new > old
-                && required_status(new) != required_status(old)
-                && self.settings.vanilla_feature_order
-            {
-                // Chunks waiting to decorate after it may not have to any more.
-                self.wake(pos);
-            }
-        } else if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
-            if holder.queued {
-                let job = !holder.queued_inline;
-                let reach = holder.queued_reach;
-                let (level, rank, urgent) = (holder.level, holder.rank, holder.urgent);
-                self.check
-                    .remove(&(job, urgency(level, reach, urgent), level, rank, pos));
-                holder.queued = false;
-            }
-            // A generation step nobody needs any more is skipped if it did not start.
-            if let Some(unneeded) = &holder.unneeded {
-                unneeded.store(true, Ordering::Relaxed);
-            }
-            holder.level = new;
+        } else {
             // At least one tick later: the game writes back what the chunk holds first.
             holder.unload_at = Some(self.tick + self.settings.unload_delay.max(1));
             self.unload_candidates.insert(pos);
-            // A queued load nobody needs any more is dropped before IO and decoding.
-            if holder.chunk.is_none()
-                && let Some(token) = holder.loading
-            {
-                self.slots.store.cancel(token);
-            }
-            if self.settings.vanilla_feature_order {
-                self.wake(pos);
-            }
         }
+        system.level_moved(pos, old, new, self);
     }
 
     /// Places, moves or (`None`) removes the generation ticket of a chunk.
@@ -333,45 +389,14 @@ impl Chunks {
         }
         if let Some(current) = current {
             self.generation
-                .remove(pos, current, &mut self.level_changes);
+                .remove(pos, current, &TicketShape::Square, &mut self.level_changes);
             self.generation_tickets.remove(&pos);
         }
         if let Some(level) = level {
-            self.generation.add(pos, level, &mut self.level_changes);
+            self.generation
+                .add(pos, level, &TicketShape::Square, &mut self.level_changes);
             self.generation_tickets.insert(pos, level);
         }
-    }
-
-    pub(super) fn enqueue(&mut self, pos: ChunkPos) {
-        let rank = self.rank(pos);
-        let urgent = self.is_urgent(pos);
-        if let Some(holder) = self.holders.map_mut().get_mut(&pos)
-            && !holder.queued
-            && holder.level <= MAX_LEVEL
-        {
-            holder.queued = true;
-            holder.rank = rank;
-            holder.urgent = urgent;
-            holder.queued_inline = holder.inline_next();
-            holder.queued_reach = holder.next_reach();
-            self.check.insert((
-                !holder.queued_inline,
-                urgency(holder.level, holder.queued_reach, urgent),
-                holder.level,
-                rank,
-                pos,
-            ));
-        }
-    }
-
-    /// Re-checks the chunks parked on `pos`.
-    pub(super) fn wake(&mut self, pos: ChunkPos) {
-        if let Some(waiters) = self.waiters.remove(&pos) {
-            for waiter in waiters {
-                self.enqueue(waiter);
-            }
-        }
-        self.enqueue(pos);
     }
 
     // --- Synchronous loads ---------------------------------------------------------------

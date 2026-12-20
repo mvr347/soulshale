@@ -13,6 +13,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, PlayerActions, RidingActions};
+
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{ChunkPos, Vec3};
 use soulshale_config::GameMode;
@@ -23,14 +25,16 @@ use soulshale_protocol::packets::play::serverbound::Hand;
 use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds, Rotation};
 
 use super::snowball::{Flight, fly, thrown_source};
-use crate::entities::Entities;
 use crate::item::ItemStack;
+use crate::mob::WorldAction;
 use crate::mob::missile::{self, MissileData, MissileKind, MissileTick};
-use crate::portal::{PearlArrival, TravelRequest};
-use crate::survival::damage::DamageSource;
-use crate::survival::play_sound;
-use crate::survival::player::Env;
-use crate::survival::rules::{Difficulty, Rule};
+use crate::output::play_sound;
+use crate::rules::{Difficulty, Rule};
+use crate::state::Entities;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
+use crate::state::portal::PearlArrival;
+use crate::state::portal::TravelRequest;
 
 /// The item's cooldown group.
 pub const ITEM: &str = "minecraft:ender_pearl";
@@ -44,7 +48,7 @@ pub const TICKET_RADIUS: i32 = 2;
 /// player has infinite materials, and the cooldown. Returns `false` while the item cools down.
 pub fn throw(
     ents: &mut Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     env: &mut Env<'_>,
     network_ids: &NetworkIds,
     player: EntityId,
@@ -69,7 +73,7 @@ pub fn throw(
         e.flags().contains(EntityFlags::ON_GROUND),
         e.uuid(),
     );
-    let eye = crate::player::player_eye_height(ents, player);
+    let eye = crate::player_size::player_eye_height(ents, player);
     let pitch = 0.4 / (env.random.next_float() * 0.4 + 0.8);
     play_sound(
         env.out,
@@ -79,11 +83,11 @@ pub fn throw(
         SoundSource::Neutral,
         0.5,
         pitch,
-        crate::survival::sound_seed(),
+        crate::output::sound_seed(env.seeds),
     );
     // The pearl's own random (its constructor), then `shootFromRotation` draws from it.
-    let mut own = LegacyRandom::new(crate::mob::new_entity_seed());
-    let pearl_uuid = crate::mob::new_uuid();
+    let mut own = LegacyRandom::new(crate::seeds::new_entity_seed(env.seeds));
+    let pearl_uuid = crate::seeds::new_uuid(env.seeds);
     let rad = crate::mob::DEG_TO_RAD;
     let (y, x) = (rot.y_rot * rad, rot.x_rot * rad);
     let sin = |a: f32| soulshale_base::math::sin(f64::from(a));
@@ -167,7 +171,9 @@ fn owner(t: &mut MissileTick<'_, '_>) -> Owner {
 }
 
 /// `Projectile.onHit` of a pearl: `onHitEntity` (a damage-free hit), the block's reaction,
-/// the `PROJECTILE_LAND` game event, then the owner's teleport.
+/// the `PROJECTILE_LAND` game event, then the owner's teleport. Returns `true` when the hit
+/// made an explosion (an end crystal's): Vanilla's explodes inside the hit, while the owner is
+/// still away, so the teleport waits behind the queued explosion ([`WorldAction::PearlLanding`]).
 fn pearl_hit(
     t: &mut MissileTick<'_, '_>,
     owner: Owner,
@@ -175,16 +181,55 @@ fn pearl_hit(
     target: Option<EntityId>,
     block: Option<soulshale_base::BlockPos>,
     at: Vec3,
-) {
+) -> bool {
+    let queued = t.cx.actions.len();
     if let Some(target) = target {
         let source = thrown_source(t, owner_id);
         crate::mob::combat::hurt(t.level, t.ents, t.env, t.cx, target, source, 0.0);
     }
+    let exploded = t.cx.actions.get(queued..).is_some_and(|new| {
+        new.iter()
+            .any(|a| matches!(a, WorldAction::Explode(_) | WorldAction::ExplodeWith { .. }))
+    });
     if let Some(block) = block {
         crate::mob::missile::hit_block(t.level, t.cx, t.id, block, at);
     }
     crate::mob::missile::land_event(t.env.out, t.level, t.id, owner_id, block, at);
-    on_hit(t, owner);
+    if exploded {
+        t.cx.actions.push(WorldAction::PearlLanding(t.id));
+    } else {
+        on_hit(t, owner);
+    }
+    exploded
+}
+
+/// [`WorldAction::PearlLanding`]: the owner's teleport of `pearl` after the explosion its hit
+/// made; the owner is looked up again (the explosion may have killed it).
+pub fn land_after(
+    level: &crate::state::Level,
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    cx: &mut crate::mob::MobContext,
+    pearl: EntityId,
+) {
+    if ents
+        .missile(pearl)
+        .is_none_or(|d| d.kind != MissileKind::EnderPearl || d.removed)
+    {
+        return;
+    }
+    let mut t = MissileTick {
+        level,
+        ents,
+        env,
+        cx,
+        id: pearl,
+    };
+    let owner = owner(&mut t);
+    on_hit(&mut t, owner);
+    if t.ents.missile(pearl).is_some_and(|d| d.removed) {
+        t.cx.discarded.push(pearl);
+    }
 }
 
 /// Paper's `Projectile.hitEntity` of a pearl: its hit on `target` at `at`, the owner's
@@ -222,7 +267,12 @@ pub(super) fn tick(t: &mut MissileTick<'_, '_>) {
     } else {
         let owner_id = t.ents.missile(t.id).and_then(|d| d.owner);
         match fly(t) {
-            Flight::Hit(target, block, at) => pearl_hit(t, owner, owner_id, target, block, at),
+            Flight::Hit(target, block, at) => {
+                // The landing waits for the explosion; the pearl keeps no ticket meanwhile.
+                if pearl_hit(t, owner, owner_id, target, block, at) {
+                    return;
+                }
+            }
             Flight::Miss | Flight::Gone => {}
             // Its new world moves it; no ticket stays here.
             Flight::Away => return,
@@ -280,7 +330,7 @@ fn on_hit(t: &mut MissileTick<'_, '_>, owner: Owner) {
     let (to, cooldown) = (
         e.old_pos(),
         t.ents
-            .part_of(t.id)
+            .kinds_of(t.id)
             .and_then(|p| p.portals.get(&t.id))
             .is_some_and(|p| p.cooldown > 0),
     );
@@ -305,7 +355,7 @@ fn on_hit(t: &mut MissileTick<'_, '_>, owner: Owner) {
             if let Some(to) = landing {
                 let endermite = random.next_float() < 0.05 && spawn_monsters;
                 if endermite && let Some(e) = t.ents.store.get(id) {
-                    t.env.out.push(crate::survival::Effect::SpawnMob {
+                    t.env.out.push(crate::output::Effect::SpawnMob {
                         kind: entity_ids::ENDERMITE,
                         pos: e.pos(),
                         y_rot: e.rot().y_rot,
@@ -315,7 +365,7 @@ fn on_hit(t: &mut MissileTick<'_, '_>, owner: Owner) {
                 if let Some(p) = t.ents.player_mut(id)
                     && cooldown
                 {
-                    p.survival.portal.cooldown = crate::portal::PLAYER_PORTAL_COOLDOWN;
+                    p.survival.portal.cooldown = crate::state::portal::PLAYER_PORTAL_COOLDOWN;
                 }
                 arrive(t.ents, t.env, id, to, turn);
                 teleport_sound(t, to);
@@ -335,7 +385,7 @@ fn on_hit(t: &mut MissileTick<'_, '_>, owner: Owner) {
             teleport_sound(t, to);
         }
         Owner::Entity(id) => {
-            let alive = t.ents.mob(id).is_none_or(crate::mob::MobData::is_alive);
+            let alive = t.ents.mob(id).is_none_or(crate::state::MobData::is_alive);
             if alive {
                 if let Some(mut e) = t.ents.store.get_mut(id) {
                     e.set_pos(to);
@@ -364,20 +414,16 @@ fn pearl_event(
     to: Vec3,
     turn: &mut (f32, f32),
 ) -> Option<Vec3> {
-    if !t
-        .env
-        .hooks
-        .wants(soulshale_abi::events::event::PLAYER_TELEPORT)
-    {
+    if !t.env.hooks.wants(crate::hooks::EventKind::PlayerTeleport) {
         return Some(to);
     }
     let rot = t.ents.store.get(player)?.rot();
     let place = crate::hooks::Place::looking(to, rot.y_rot, rot.x_rot);
-    let landing = crate::player::movement::teleport_event(
+    let landing = Game::teleport_event(
         Some(t.env.hooks),
         crate::hooks::HookWorld::split(t.level, t.ents),
         player,
-        soulshale_abi::events::teleport_cause::ENDER_PEARL,
+        crate::hooks::codes::teleport_cause::ENDER_PEARL,
         place,
     )?;
     if landing.world.is_some() {
@@ -394,11 +440,9 @@ fn arrive(ents: &mut Entities, env: &mut Env<'_>, player: EntityId, pos: Vec3, t
     let rotation = relative::Y_ROT | relative::X_ROT;
     // `ServerPlayer.teleport`: not `asPassenger`, so `removeVehicle` first.
     if ents.vehicle_of(player).is_some() {
-        crate::riding::stop_riding(ents, env, player);
+        Game::stop_riding(ents, env, player);
     }
-    if crate::player::movement::teleport_within_world(ents, player, pos, turn.0, turn.1, rotation)
-        .is_some()
-    {
+    if Game::teleport_within_world(ents, player, pos, turn.0, turn.1, rotation).is_some() {
         land(ents, env, player);
     }
 }
@@ -406,15 +450,15 @@ fn arrive(ents: &mut Entities, env: &mut Env<'_>, player: EntityId, pos: Vec3, t
 /// After the owner's teleport to a pearl (in the pearl's world or brought over from another
 /// one): `resetFallDistance`, `resetCurrentImpulseContext`, then 5 ender pearl damage.
 pub fn land(ents: &mut Entities, env: &mut Env<'_>, player: EntityId) {
-    let Some((mut entity, data)) = ents.player_entity_mut(player) else {
-        return;
-    };
-    // `ServerPlayer.resetFallDistance`: `FALL_FROM_HEIGHT` and the start of the fall.
-    crate::advancements::tracking::reset_fall_distance(data);
-    data.survival.impulse_impact = None;
-    data.survival.impulse_grace = 0;
     let source = DamageSource::of(env.types.named("minecraft:ender_pearl"));
-    crate::survival::player::hurt(&mut entity, data, env, source, 5.0);
+    // The plugins' events of the hurt see the player in the world.
+    crate::survival::player::lend_player(None, ents, env, &mut None, player, |e, data, env| {
+        // `ServerPlayer.resetFallDistance`: `FALL_FROM_HEIGHT` and the start of the fall.
+        crate::advancements::tracking::reset_fall_distance(data);
+        data.survival.impulse_impact = None;
+        data.survival.impulse_grace = 0;
+        crate::survival::player::hurt(e, data, env, source, 5.0);
+    });
 }
 
 /// `playSound(PLAYER_TELEPORT)` at the landing.
@@ -427,7 +471,7 @@ fn teleport_sound(t: &mut MissileTick<'_, '_>, pos: Vec3) {
         SoundSource::Players,
         1.0,
         1.0,
-        crate::survival::sound_seed(),
+        crate::output::sound_seed(&t.level.seeds),
     );
 }
 
@@ -448,6 +492,17 @@ pub fn take_owned(ents: &mut Entities, owner: u128, dimension: &str) -> Vec<Comp
     for id in ids {
         if let (Some(core), Some(d)) = (ents.store.get(id), ents.missile(id)) {
             let mut tag = missile::save(&core, d, None);
+            if let Some(tags) = ents.tags_nbt(id) {
+                tag.insert("Tags", tags);
+            }
+            if let Some(data) = ents.persistent_data(id) {
+                tag.insert(crate::state::entities::PERSISTENT_DATA, data.clone());
+            }
+            if let Some(foreign) = ents.foreign_data(id) {
+                for (key, value) in foreign.iter() {
+                    tag.insert(key, value.clone());
+                }
+            }
             tag.insert(DIMENSION_TAG, Tag::String(dimension.to_owned()));
             out.push(tag);
         }
@@ -473,13 +528,23 @@ pub fn arrived(ents: &mut Entities, id: EntityId, is_player: impl FnOnce(u128) -
 /// `loadAndSpawnEnderPearl` when its owner joins: the pearl back in this world. Returns its
 /// chunk for the ender pearl ticket.
 pub fn spawn_saved(
+    seeds: &crate::seeds::Seeds,
+    game_data: Option<&soulshale_gamedata::GameData>,
     ents: &mut Entities,
     network_ids: &NetworkIds,
     tag: &Compound,
 ) -> Option<ChunkPos> {
-    let (e, mut data) = missile::load(tag)?;
+    let (e, mut data) = missile::load(seeds, game_data, tag)?;
     data.ints[1] = 1;
     let id = missile::spawn(ents, network_ids, e.uuid, e.pos, e.velocity, e.rot, data);
+    if let Some(Tag::List(tags)) = tag.get("Tags") {
+        let tags = tags.0.iter().filter_map(|t| t.as_str().map(str::to_owned));
+        ents.set_tags(id, tags.collect());
+    }
+    if let Some(Tag::Compound(data)) = tag.get(crate::state::entities::PERSISTENT_DATA) {
+        ents.set_persistent_data(id, Some(data.clone()));
+    }
+    ents.set_foreign_data(id, crate::state::entities::foreign_entity_data(tag));
     let pos = ents.store.get(id)?.pos();
     Some(ChunkPos::new(
         soulshale_base::math::floor(pos.x) >> 4,

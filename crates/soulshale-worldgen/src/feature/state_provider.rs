@@ -9,6 +9,7 @@
 //! Providers are cheap to clone (nested data sits behind [`Arc`]s), since registry entries are
 //! parsed once and cloned into every feature that refers to them.
 
+use soulshale_base::jcast;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -305,7 +306,7 @@ impl RandomizedIntProvider {
             .values
             .iter()
             .find(|v| v.parse::<i32>() == Ok(value))
-            .and_then(|v| state.with(property.name, v))
+            .and_then(|v| state.with_by_name(property.name, v))
             // A value the property lacks (Vanilla throws and stops the server): keep the state.
             .unwrap_or(state)
     }
@@ -322,7 +323,7 @@ impl RotatedProvider {
         let direction = match self.direction {
             Some(direction) => direction,
             // `Direction.getRandom(random)`.
-            None => Direction::ALL[random.next_int_bounded(6) as usize],
+            None => Direction::ALL[jcast::index(random.next_int_bounded(6))],
         };
         rotate(self.state.get_state(level, random, pos), direction)
     }
@@ -368,16 +369,16 @@ impl DualNoiseProvider {
     /// the noises use no randomness, so only the picked candidate is computed.
     fn get_state(&self, pos: BlockPos) -> BlockState {
         let variety_noise = f64::from(self.slow_noise_value(pos));
-        let local_variety = clamped_map(
+        let local_variety = jcast::d2i(clamped_map(
             variety_noise,
             -1.0,
             1.0,
             f64::from(self.variety_min),
             f64::from(self.variety_max) + 1.0,
-        ) as i32;
+        ));
         let base = &self.base;
         let fast = noise_value(&base.noise, pos, f64::from(base.scale));
-        let index = random_index(local_variety as usize, fast) as i32;
+        let index = jcast::len(random_index(jcast::index(local_variety), fast));
         let candidate_pos = pos.offset(index.wrapping_mul(54545), 0, index.wrapping_mul(34234));
         random_state(&base.states, self.slow_noise_value(candidate_pos))
     }
@@ -386,9 +387,9 @@ impl DualNoiseProvider {
     fn slow_noise_value(&self, pos: BlockPos) -> f32 {
         let scale = self.slow_scale;
         self.slow_noise.get(
-            f64::from(pos.x as f32 * scale),
-            f64::from(pos.y as f32 * scale),
-            f64::from(pos.z as f32 * scale),
+            f64::from(jcast::i2f(pos.x) * scale),
+            f64::from(jcast::i2f(pos.y) * scale),
+            f64::from(jcast::i2f(pos.z) * scale),
         )
     }
 }
@@ -438,9 +439,13 @@ fn noise_value(noise: &Noise, pos: BlockPos, scale: f64) -> f32 {
 }
 
 /// The index `NoiseProvider.getRandomState(states, noiseValue)` picks among `len` states.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "Vanilla's (float)/(double)/(byte) casts of small counters and indices, bit for bit"
+)]
 fn random_index(len: usize, noise_value: f32) -> usize {
     let placement = clamp_f((1.0 + noise_value) / 2.0, 0.0, 0.9999);
-    (placement * len as f32) as i32 as usize
+    jcast::index(jcast::f2i(placement * len as f32))
 }
 
 /// `NoiseProvider.getRandomState(states, noiseValue)`.
@@ -450,7 +455,7 @@ fn random_state(states: &[BlockState], noise_value: f32) -> BlockState {
 
 /// `Util.getRandom(list, random)`.
 fn pick<R: RandomSource>(states: &[BlockState], random: &mut R) -> BlockState {
-    states[random.next_int_bounded(states.len() as i32) as usize]
+    states[jcast::index(random.next_int_bounded(jcast::len(states.len())))]
 }
 
 /// `Util.getRandomSafe(list, random)`.
@@ -506,7 +511,7 @@ fn is_integer_property(info: &PropertyInfo) -> bool {
 /// `state.trySetValue(property, value)`: unchanged if the block lacks that exact property.
 fn try_set_value(state: BlockState, property: &Property, value: &str) -> BlockState {
     if block_properties(state).any(|p| same_property(p, property.name, property.values)) {
-        state.with(property.name, value).unwrap_or(state)
+        state.with_by_name(property.name, value).unwrap_or(state)
     } else {
         state
     }
@@ -518,9 +523,9 @@ pub fn with_properties_of(state: BlockState, source: BlockState) -> BlockState {
     let mut result = state;
     for property in block_properties(source) {
         if block_properties(result).any(|p| same_property(p, property.name, property.values))
-            && let Some(value) = source.value(property.name)
+            && let Some(value) = source.value_by_name(property.name)
         {
-            result = result.with(property.name, value).unwrap_or(result);
+            result = result.with_by_name(property.name, value).unwrap_or(result);
         }
     }
     result
@@ -560,7 +565,7 @@ fn float(json: &Value, name: &str) -> Result<f32, Error> {
     let value = field(json, name)?;
     value
         .as_f64()
-        .map(|v| v as f32)
+        .map(jcast::d2f)
         .ok_or_else(|| Error::new(format!("block state provider: {name} is not a number")))
 }
 
@@ -654,13 +659,13 @@ mod tests {
         let state = |name: &str| BlockId::by_name(name).unwrap().default_state();
         // `AXIS` applies to logs but not to the nether portal's `HORIZONTAL_AXIS`.
         let log = try_set_value(state("minecraft:oak_log"), &AXIS, "x");
-        assert_eq!(log.value("axis"), Some("x"));
+        assert_eq!(log.value_by_name("axis"), Some("x"));
         let portal = state("minecraft:nether_portal");
         assert_eq!(try_set_value(portal, &AXIS, "z"), portal);
         // `FACING` does not apply to a hopper (down and horizontal only).
         let hopper = state("minecraft:hopper");
         assert_eq!(try_set_value(hopper, &FACING, "north"), hopper);
         let furnace = try_set_value(state("minecraft:furnace"), &HORIZONTAL_FACING, "west");
-        assert_eq!(furnace.value("facing"), Some("west"));
+        assert_eq!(furnace.value_by_name("facing"), Some("west"));
     }
 }

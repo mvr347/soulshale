@@ -105,6 +105,14 @@ decl! {
             /// Not decided: the server's default applies (operators and the console).
             UNDEFINED = 2,
         }
+        /// Flags of [`CommandSpec::flags`]. Since 1.4.
+        pub mod command_flag: u32 {
+            /// The tree's suggestion providers may wait (a database, a web request): while a
+            /// plugin has such a tree, the host answers every player's tab completion off the
+            /// tick, on a thread of its own, so a slow provider holds up no world. Providers
+            /// never get a world either way.
+            ASYNC_SUGGEST = 1,
+        }
         /// Who has a registered permission node when no provider decides.
         pub mod permission_default: u32 {
             /// Nobody.
@@ -159,9 +167,13 @@ decl! {
             /// Passed to `execute` and `suggest`; never freed (commands live as long as the
             /// server).
             pub user: *mut c_void,
+            /// Since 1.4. Bits of [`command_flag`] (a smaller record has none).
+            pub flags: u32,
         }
         /// Who runs a command.
         pub struct Sender {
+            /// Size of this record in bytes.
+            pub size: u32,
             /// One of [`sender`].
             pub kind: u32,
             /// The player or entity (`PLAYER`, `ENTITY`).
@@ -171,8 +183,10 @@ decl! {
             /// The sender's position.
             pub pos: Vec3,
         }
-        /// A parsed command argument.
+        /// A parsed command argument. In an array the arguments are `size` bytes apart.
         pub struct CommandArg {
+            /// Size of this record in bytes (the same for all arguments of an array).
+            pub size: u32,
             /// The argument's name.
             pub name: Str,
             /// One of [`arg`].
@@ -197,10 +211,10 @@ decl! {
             /// The plugin's number of the command ([`CommandNode::executes`]).
             pub command: u32,
             /// Who runs it.
-            pub sender: Sender,
+            pub sender: *const Sender,
             /// The whole command line without `/`.
             pub line: Str,
-            /// The arguments.
+            /// The arguments, `size` bytes apart.
             pub args: Items<CommandArg>,
         }
         /// What a command [`Commands::run`] ran ended with.
@@ -236,11 +250,17 @@ decl! {
             /// The plugin's number of the provider ([`CommandNode::suggests`]).
             pub provider: u32,
             /// Who asks.
-            pub sender: Sender,
+            pub sender: *const Sender,
             /// The text of the argument typed so far.
             pub remaining: Str,
-            /// The arguments parsed before this one.
+            /// The arguments parsed before this one, `size` bytes apart.
             pub args: Items<CommandArg>,
+            /// Since 1.6. Non-zero when the sender's position includes a rotation.
+            pub has_rotation: Bool,
+            /// Since 1.6. Yaw of the command source in degrees.
+            pub yaw: f32,
+            /// Since 1.6. Pitch of the command source in degrees.
+            pub pitch: f32,
         }
     }
 }
@@ -249,7 +269,7 @@ output_by_pointer!(CommandResult);
 
 interface! {
     /// Command trees, running commands and permissions.
-    pub interface Commands = "soulshale.commands" (1, 2), export soulshale_commands {
+    pub interface Commands = "soulshale.commands" (1, 6), export soulshale_commands {
         /// Adds a command tree, also after `load`: the server adds the trees registered during
         /// a tick at its next tick and sends every player its command tree again. A top-level
         /// name of a server command replaces it (the server's stays as `minecraft:<name>`), one
@@ -285,6 +305,33 @@ interface! {
         /// server's and the plugins' added so far) in registration order, with the permission
         /// nodes they are checked by (Bukkit's `minecraft.command.<name>` for Vanilla's).
         fn server_commands(plugin: PluginId) -> Each<ServerCommand> [global];
+        /// Since 1.4. Grants (`value` non-zero) or denies a permission node to an online
+        /// player for `ticks` server ticks (0: until revoked or the player leaves), as Bukkit's
+        /// `PermissionAttachment`: the host answers `has_permission` and the checks of command
+        /// nodes from the newest grant of the node before it asks the permission provider.
+        /// The player gets its command tree again and `PERMISSIONS_CHANGED` fires. Writes the
+        /// grant's handle; the plugin's grants end when it is disabled.
+        /// [`status::NOT_FOUND`] for a player who is offline.
+        fn grant(plugin: PluginId, player: Uuid, node: Str, value: Bool, ticks: u32) -> u64 [global];
+        /// Since 1.4. Ends a grant of the plugin (the player gets its command tree again and
+        /// `PERMISSIONS_CHANGED` fires); [`status::NOT_FOUND`] for one that ended already.
+        fn revoke(plugin: PluginId, grant: u64) [global];
+        /// Since 1.4. Removes a top-level command the plugin added (a server command it
+        /// replaced comes back under its name); every player gets its command tree again.
+        /// Writes whether the plugin had a command of that name.
+        fn remove(plugin: PluginId, name: Str) -> Bool [host];
+        /// Since 1.5. The command storage compound of an id (`CommandStorage.get`, what
+        /// `/data get storage` reads): uncompressed NBT with a named root compound, an empty
+        /// one when the id has none. [`status::INVALID`] for an id that is no resource location.
+        fn storage(plugin: PluginId, id: Str) -> Bytes [global];
+        /// Since 1.5. Replaces the command storage compound of an id (`CommandStorage.set`,
+        /// saved with the world): `nbt` is uncompressed NBT with a named root compound, an
+        /// empty one removes the id. [`status::INVALID`] for an id that is no resource location
+        /// or data that is no compound.
+        fn set_storage(plugin: PluginId, id: Str, nbt: Bytes) [global];
+        /// Since 1.5. The ids of the command storage that hold a compound
+        /// (`CommandStorage.keys`).
+        fn storage_keys(plugin: PluginId) -> Each<Str> [global];
     }
 }
 

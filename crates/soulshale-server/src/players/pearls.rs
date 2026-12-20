@@ -2,7 +2,7 @@
 //! `loadAndSpawnEnderPearls`).
 
 use soulshale_game::level::Level;
-use soulshale_game::mob::fam::wildlife::ender_pearl;
+use soulshale_game::mob;
 
 use super::WorldPlayers;
 use crate::global::Global;
@@ -13,9 +13,15 @@ pub(super) const PEARLS_TAG: &str = "ender_pearls";
 impl WorldPlayers {
     /// `saveEnderPearls` and the removal of a leaving player's ender pearls: those of this
     /// world go into its data file now, the other worlds add theirs when they get the request.
-    pub(super) fn store_pearls(&self, level: &mut Level, global: &Global, uuid: u128) {
+    pub(super) fn store_pearls(
+        &self,
+        level: &mut Level,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+        uuid: u128,
+    ) {
         let dimension = self.level.dimension.as_str().to_owned();
-        let pearls = ender_pearl::take_owned(&mut level.entities, uuid, &dimension);
+        let pearls = mob::take_owned(&mut level.entities, uuid, &dimension);
         self.store.update(uuid, move |data| {
             if pearls.is_empty() {
                 data.other.remove(PEARLS_TAG);
@@ -30,11 +36,11 @@ impl WorldPlayers {
                 );
             }
         });
-        for (world, other, _) in global.dimensions.iter() {
+        for (world, other, _) in global.world.dimensions.iter() {
             if other == dimension.as_str() {
                 continue;
             }
-            global.run_in_world(world, move |world| {
+            frame.run_in_world(world, move |world| {
                 world.add_pearls_of(uuid);
             });
         }
@@ -44,7 +50,7 @@ impl WorldPlayers {
     /// file.
     pub(crate) fn add_pearls(&self, level: &mut Level, uuid: u128) {
         let dimension = self.level.dimension.as_str();
-        let pearls = ender_pearl::take_owned(&mut level.entities, uuid, dimension);
+        let pearls = mob::take_owned(&mut level.entities, uuid, dimension);
         if pearls.is_empty() {
             return;
         }

@@ -19,6 +19,7 @@
 //! rule a dropdown, everything else a text field; the order is the order of the egg.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -91,12 +92,12 @@ const ESSENTIALS: &[Essential] = &[
     Essential {
         key: "profile",
         name: "Profile",
-        description: "Preset of all technical settings below: paper (behaves like a default \
-                      Paper server), vanilla (reproduces Vanilla behaviour as exactly as \
-                      possible: choose it for exact Vanilla), technical (Vanilla plus what \
-                      technical players need), spigot (its defaults) or performance (faster, \
-                      deviates a little from Vanilla). default: the profile in soulshale.toml \
-                      (paper on a new server).",
+        description: "Preset of all technical settings below: balanced (faster than Vanilla \
+                      without changing anything players notice), vanilla (reproduces Vanilla \
+                      behaviour as exactly as possible: choose it for exact Vanilla), spigot \
+                      (its defaults), performance (faster, deviates a little from Vanilla) or \
+                      crowd (performance plus crowd mode). default: the profile in \
+                      soulshale.toml (balanced on a new server).",
     },
     Essential {
         key: "motd",
@@ -173,11 +174,12 @@ const SIMPLE: &[Essential] = &[
     Essential {
         key: "profile",
         name: "Server Type (Profile)",
-        description: "How the server plays. default: the type saved on the server (paper \
-                      on a new server). paper: behaves like a default Paper server. vanilla: as close to the official Minecraft server as possible; \
-                      choose it for exact Vanilla behaviour. performance: faster with many \
-                      players, a few small differences to Vanilla. spigot: behaves like a \
-                      Spigot server. technical: like Vanilla, with extras for technical players.",
+        description: "How the server plays. default: the type saved on the server (balanced \
+                      on a new server). balanced: faster than Vanilla without changing anything \
+                      players notice. vanilla: as close to the official Minecraft server as \
+                      possible; choose it for exact Vanilla behaviour. performance: faster with \
+                      many players, a few small differences to Vanilla. spigot: behaves like a \
+                      Spigot server.",
     },
     Essential {
         key: "motd",
@@ -249,20 +251,6 @@ const SIMPLE: &[Essential] = &[
         description: "Leave empty to use the same port number as Java. Or enter the port of a \
                       second allocation of this server (Network tab), e.g. 19132 so Bedrock \
                       players need not type a port; Bedrock uses UDP and TCP on it.",
-    },
-    Essential {
-        key: "voice.enabled",
-        name: "Voice Chat",
-        description: "Switch on for proximity voice chat for players with the Simple Voice Chat \
-                      mod. It needs a UDP port of its own: see Voice Chat Port.",
-    },
-    Essential {
-        key: "voice.port",
-        name: "Voice Chat Port",
-        description: "The UDP port of the voice chat. -1 uses the server's port (no extra \
-                      allocation), but not together with Bedrock players on that port: then \
-                      enter the port of a second allocation (Network tab). Empty: 24454, which \
-                      also needs an allocation with that port.",
     },
 ];
 
@@ -411,7 +399,12 @@ pub fn render(root: &Path, kind: Egg) -> Result<String> {
             description: String::new(),
             env: "SOULSHALE_PROFILE".to_owned(),
             default: KEEP.to_owned(),
-            rules: format!("required|string|in:{KEEP},vanilla,technical,paper,spigot,performance"),
+            rules: format!(
+                "required|string|in:{KEEP},{}",
+                soulshale_config::Profile::ALL
+                    .map(soulshale_config::Profile::name)
+                    .join(",")
+            ),
         },
         Entry {
             key: "log".to_owned(),
@@ -425,52 +418,7 @@ pub fn render(root: &Path, kind: Egg) -> Result<String> {
         },
     ];
 
-    let mut defaults = std::collections::BTreeMap::new();
-    ServerProperties::default().write_to_map(&mut defaults);
-    for info in ServerProperties::INFO.iter().filter(|i| i.panel) {
-        // Empty or `default`: server.properties decides.
-        let fixed = matches!(info.kind, PropertyKind::Bool | PropertyKind::Enum(_));
-        let rules = match (info.kind, info.range) {
-            (PropertyKind::Bool, _) => format!("nullable|string|in:{KEEP},true,false"),
-            (PropertyKind::Integer, Some((min, max))) => {
-                format!("nullable|integer|between:{min},{max}")
-            }
-            (PropertyKind::Integer, None) => "nullable|integer".to_owned(),
-            (PropertyKind::Text, _) => "nullable|string".to_owned(),
-            (PropertyKind::Enum(names), _) => {
-                format!("nullable|string|in:{KEEP},{}", names.join(","))
-            }
-        };
-        let mut description = sentence(info.doc);
-        if let Some((min, max)) = info.range {
-            description.push_str(&format!(" Range: {min} to {max}."));
-        }
-        let minecraft = defaults.get(info.key).map_or("", String::as_str);
-        let minecraft = if minecraft.is_empty() {
-            "empty"
-        } else {
-            minecraft
-        };
-        let keep = if fixed { KEEP } else { "Empty" };
-        description.push_str(&format!(
-            " {keep}: the value in server.properties (Minecraft's default: {minecraft}). \
-             server.properties: {}.",
-            info.key
-        ));
-        entries.push(Entry {
-            key: info.key.to_owned(),
-            area: "Server".to_owned(),
-            name: title(info.key),
-            description,
-            env: env_name(info.key),
-            default: if fixed {
-                KEEP.to_owned()
-            } else {
-                String::new()
-            },
-            rules,
-        });
-    }
+    property_entries(&mut entries);
 
     rule_entries::<ServerRules>(&mut entries, "");
     rule_entries::<WorldRules>(&mut entries, " Applies to every world.");
@@ -568,6 +516,57 @@ pub fn render(root: &Path, kind: Egg) -> Result<String> {
     let mut out = serde_json::to_string_pretty(&egg).map_err(|e| e.to_string())?;
     out.push('\n');
     Ok(out)
+}
+
+/// The entries of the server.properties settings the panel shows.
+fn property_entries(entries: &mut Vec<Entry>) {
+    let mut defaults = std::collections::BTreeMap::new();
+    ServerProperties::default().write_to_map(&mut defaults);
+    for info in ServerProperties::INFO.iter().filter(|i| i.panel) {
+        // Empty or `default`: server.properties decides.
+        let fixed = matches!(info.kind, PropertyKind::Bool | PropertyKind::Enum(_));
+        let rules = match (info.kind, info.range) {
+            (PropertyKind::Bool, _) => format!("nullable|string|in:{KEEP},true,false"),
+            (PropertyKind::Integer, Some((min, max))) => {
+                format!("nullable|integer|between:{min},{max}")
+            }
+            (PropertyKind::Integer, None) => "nullable|integer".to_owned(),
+            (PropertyKind::Text, _) => "nullable|string".to_owned(),
+            (PropertyKind::Enum(names), _) => {
+                format!("nullable|string|in:{KEEP},{}", names.join(","))
+            }
+        };
+        let mut description = sentence(info.doc);
+        if let Some((min, max)) = info.range {
+            let _ = write!(description, " Range: {min} to {max}.");
+        }
+        let minecraft = defaults.get(info.key).map_or("", String::as_str);
+        let minecraft = if minecraft.is_empty() {
+            "empty"
+        } else {
+            minecraft
+        };
+        let keep = if fixed { KEEP } else { "Empty" };
+        let _ = write!(
+            description,
+            " {keep}: the value in server.properties (Minecraft's default: {minecraft}). \
+             server.properties: {}.",
+            info.key
+        );
+        entries.push(Entry {
+            key: info.key.to_owned(),
+            area: "Server".to_owned(),
+            name: title(info.key),
+            description,
+            env: env_name(info.key),
+            default: if fixed {
+                KEEP.to_owned()
+            } else {
+                String::new()
+            },
+            rules,
+        });
+    }
 }
 
 /// The images the panel offers, the default first: "Latest Minecraft" (`latest`: the newest stable
@@ -700,7 +699,7 @@ fn render_versions(root: &Path) -> Result<String> {
     let versions = minecraft_versions(root)?;
     let mut out = VERSIONS_HEADER.to_owned();
     for v in versions {
-        out.push_str(&format!("{} {}\n", v.id, v.channel));
+        let _ = writeln!(out, "{} {}", v.id, v.channel);
     }
     Ok(out)
 }
@@ -723,10 +722,10 @@ fn rule_entries<R: RuleSet>(entries: &mut Vec<Entry>, scope: &str) {
         let mut description = sentence(info.doc);
         description.push_str(scope);
         if let Some((min, max)) = info.range {
-            description.push_str(&format!(" Range: {min} to {max}."));
+            let _ = write!(description, " Range: {min} to {max}.");
         }
         if let Some(keyword) = info.value.keyword {
-            description.push_str(&format!(" Also accepts {keyword}."));
+            let _ = write!(description, " Also accepts {keyword}.");
         }
         let keep = if info.key == "bedrock.port" {
             BEDROCK_PORT_EMPTY.to_owned()
@@ -736,7 +735,7 @@ fn rule_entries<R: RuleSet>(entries: &mut Vec<Entry>, scope: &str) {
                 "{keep}: soulshale.toml decides, else the profile ({profile} profile: {shown})."
             )
         };
-        description.push_str(&format!(" {keep} soulshale.toml: {}.", info.key));
+        let _ = write!(description, " {keep} soulshale.toml: {}.", info.key);
         let (area, sub) = info.group.split_once('.').unwrap_or((info.group, ""));
         let name = if sub.is_empty() {
             title(info.name)
@@ -825,7 +824,7 @@ fn title(key: &str) -> String {
         .join(" ")
 }
 
-/// Checks the egg against the PTDL_v2 format the panel imports, and every default value against
+/// Checks the egg against the `PTDL_v2` format the panel imports, and every default value against
 /// its own validation rules (the panel checks them when a server is created).
 pub fn check_format(egg: &str) -> Result<()> {
     let egg: Value = serde_json::from_str(egg).map_err(|e| format!("egg: {e}"))?;

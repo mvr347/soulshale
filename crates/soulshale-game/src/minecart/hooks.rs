@@ -1,17 +1,18 @@
-//! The plugins' vehicle events of boats and minecarts (`soulshale.events` 1.5): what the
+//! The plugins' vehicle events of boats and minecarts: what the
 //! vehicles' code hands to [`crate::inventory_events`]. Each asks the subscription mask first,
 //! so vehicles without listeners pay one branch.
 
-use soulshale_abi::events::{event, vehicle_collision};
+use crate::hooks::EventKind;
+use crate::hooks::codes::vehicle_collision;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_world::entity::EntityId;
 
-use crate::entities::Entities;
 use crate::hooks::{GameHooks, HookWorld, Place};
 use crate::inventory_events as events;
-use crate::level::Level;
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 
 /// The UUID and type name of entity `id`.
 fn ident(ents: &Entities, id: EntityId) -> Option<(u128, &'static str)> {
@@ -30,32 +31,23 @@ fn place_of(ents: &Entities, id: EntityId) -> Option<Place> {
     Some(Place::looking(e.pos(), r.y_rot, r.x_rot))
 }
 
-/// `VehicleCreateEvent` of the boat or minecart `id` just built (before the spawn event and
-/// before any client sees it), placed by `player`. `false`: cancelled, the vehicle is
-/// removed again.
-pub(crate) fn created(
-    level: &Level,
-    ents: &mut Entities,
-    id: EntityId,
-    player: Option<EntityId>,
-) -> bool {
-    // Bukkit's `EntityPlaceEvent` of a player's boat or minecart, against the block below it.
-    if player.is_some() && !placed(ents, id, player) {
+/// A boat or minecart `id` just built from `player`'s item enters the world: Bukkit's
+/// `EntityPlaceEvent` against the block below it, then `addFreshEntity`'s create and spawn
+/// events ([`Entities::spawned_by`]). `false`: cancelled, the vehicle is removed again (the
+/// caller keeps the item).
+pub(crate) fn created(level: &Level, ents: &mut Entities, id: EntityId, player: EntityId) -> bool {
+    if !placed(ents, id, Some(player)) {
         ents.despawn_unspawned(id);
         return false;
     }
-    let Some(hooks) = ents.hooks_for(event::VEHICLE_CREATE) else {
-        return true;
-    };
-    let Some((uuid, kind)) = ident(ents, id) else {
-        return true;
-    };
-    let player = uuid_of(ents, player);
-    if events::vehicle_create(&*hooks, HookWorld::split(level, ents), uuid, kind, player) {
-        return true;
-    }
-    ents.despawn_unspawned(id);
-    false
+    let placer = uuid_of(ents, Some(player));
+    ents.spawned_by(
+        Some(level),
+        id,
+        crate::hooks::codes::spawn_reason::DEFAULT,
+        0,
+        placer,
+    )
 }
 
 /// `ENTITY_PLACE` of the vehicle `id` a player placed: whether it may stay.
@@ -74,21 +66,6 @@ fn placed(ents: &Entities, id: EntityId, player: Option<EntityId>) -> bool {
                 .cause(soulshale_base::Direction::Up as u32)
         },
     )
-}
-
-/// [`created`] of a vehicle a block put into the whole `level` (a dispenser).
-pub(crate) fn created_in(level: &mut Level, id: EntityId) -> bool {
-    let Some(hooks) = level.hooks_for(event::VEHICLE_CREATE) else {
-        return true;
-    };
-    let Some((uuid, kind)) = ident(&level.entities, id) else {
-        return true;
-    };
-    if events::vehicle_create(&*hooks, HookWorld::of(level), uuid, kind, 0) {
-        return true;
-    }
-    level.entities.despawn(id);
-    false
 }
 
 /// The world plugins may read while a vehicle is hurt.
@@ -110,7 +87,7 @@ pub(crate) fn damage(
     source: &DamageSource,
     amount: f32,
 ) -> Option<f32> {
-    if !env.hooks.wants(event::VEHICLE_DAMAGE) {
+    if !env.hooks.wants(EventKind::VehicleDamage) {
         return Some(amount);
     }
     let Some((uuid, kind)) = ident(ents, id) else {
@@ -130,7 +107,7 @@ pub(crate) fn damage(
 /// `VehicleDestroyEvent` right before a hurt vehicle breaks (or a creative player's hit
 /// removes it). `false`: cancelled, it stays (the caller sets its damage to 40).
 pub(crate) fn destroy(ents: &Entities, env: &Env<'_>, id: EntityId, source: &DamageSource) -> bool {
-    if !env.hooks.wants(event::VEHICLE_DESTROY) {
+    if !env.hooks.wants(EventKind::VehicleDestroy) {
         return true;
     }
     let Some((uuid, kind)) = ident(ents, id) else {
@@ -149,7 +126,7 @@ pub(crate) fn destroy(ents: &Entities, env: &Env<'_>, id: EntityId, source: &Dam
 /// The place of vehicle `id` at the start of its tick when a plugin listens to
 /// `VEHICLE_MOVE` (the `from` of [`update_and_move`]).
 pub(crate) fn tick_start(ents: &Entities, env: &Env<'_>, id: EntityId) -> Option<Place> {
-    if !env.hooks.wants(event::VEHICLE_MOVE) {
+    if !env.hooks.wants(EventKind::VehicleMove) {
         return None;
     }
     place_of(ents, id)
@@ -157,7 +134,7 @@ pub(crate) fn tick_start(ents: &Entities, env: &Env<'_>, id: EntityId) -> Option
 
 /// Whether a plugin listens to the events of [`update_and_move`].
 pub(crate) fn wants_tick(env: &Env<'_>) -> bool {
-    env.hooks.wants(event::VEHICLE_UPDATE) || env.hooks.wants(event::VEHICLE_MOVE)
+    env.hooks.wants(EventKind::VehicleUpdate) || env.hooks.wants(EventKind::VehicleMove)
 }
 
 /// `VehicleUpdateEvent` of vehicle `id`'s tick, then `VehicleMoveEvent` when it is no longer
@@ -171,8 +148,8 @@ pub(crate) fn update_and_move(
     from: Option<Place>,
 ) -> Option<Place> {
     let (update, moves) = (
-        env.hooks.wants(event::VEHICLE_UPDATE),
-        env.hooks.wants(event::VEHICLE_MOVE),
+        env.hooks.wants(EventKind::VehicleUpdate),
+        env.hooks.wants(EventKind::VehicleMove),
     );
     if !update && !moves {
         return None;
@@ -202,7 +179,7 @@ pub(crate) fn block_collision(
     delta: Vec3,
     movement: Vec3,
 ) {
-    if !hooks.wants(event::VEHICLE_BLOCK_COLLISION) {
+    if !hooks.wants(EventKind::VehicleBlockCollision) {
         return;
     }
     let Some((uuid, kind)) = ident(ents, id) else {
@@ -240,7 +217,7 @@ fn collision(
     other: EntityId,
     suppressed: u32,
 ) -> bool {
-    let Some(hooks) = ents.hooks_for(event::VEHICLE_ENTITY_COLLISION) else {
+    let Some(hooks) = ents.hooks_for(EventKind::VehicleEntityCollision) else {
         return true;
     };
     if crate::mob::root_vehicle(ents, vehicle) == crate::mob::root_vehicle(ents, other) {

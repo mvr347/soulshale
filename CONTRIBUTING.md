@@ -4,6 +4,16 @@ Thank you for helping. Issues and pull requests are welcome. Please read the
 [Code of Conduct](CODE_OF_CONDUCT.md) first, and report security problems privately as described
 in [SECURITY.md](SECURITY.md), never in a public issue.
 
+## What gets in
+
+The project owner ([@hthoene](https://github.com/hthoene)) decides what goes into Soulshale and
+how it changes.
+
+- **Bug fixes** are always welcome: open a pull request directly.
+- **Features and other changes** (new behaviour, new commands or options, changes to existing
+  behaviour, larger refactors) need agreement first: open an issue and describe what you want to
+  change. Pull requests for such changes without prior agreement may be closed.
+
 ## Branches
 
 `dev` is the development branch: base every pull request on `dev`. `main` is the release branch
@@ -19,7 +29,8 @@ and only moves when a release is made.
 - `cargo run -p soulshale` starts a server; `cargo xtask` lists the repository tasks.
 
 The [development guide](docs/development.md) covers setup, build profiles, the data pipeline
-and everything else in detail.
+and everything else in detail. The [architecture guide](docs/architecture/README.md) explains
+the crates, who owns which state, how a tick runs and where to extend the server.
 
 ## Testing
 
@@ -38,10 +49,12 @@ Before you push, run
 scripts/quick-check.sh
 ```
 
-It runs what CI checks first: `cargo fmt`, the provenance scan (below), the generated-file
-checks (`cargo xtask codegen --check`, `egg --check`, `golden check`), clippy with the clean-code
-ratchet (`cargo xtask lints`, below) and the quick tier of the parity scenarios. `cargo deny check` checks the
-licences and advisories of dependencies.
+It runs what CI checks first, in a minute or two: `cargo fmt`, the provenance scan (below), the
+package check, the generated-file checks (`cargo xtask codegen --check`, `egg --check`, `golden
+check`) and clippy with the clean-code rules (`cargo xtask lints`, below) over the packages your
+change can affect (`cargo xtask affected origin/dev` lists them). The tests run in the full check;
+`cargo xtask parity quick` runs the quick tier of the parity scenarios by hand. `cargo deny check`
+checks the licences and advisories of dependencies.
 
 ## Clean code
 
@@ -60,14 +73,70 @@ automatically:
   switch lints off for a whole crate.
 - **Small units**: source files at most 1500 lines, functions at most 150 lines. Split along a
   clear seam (a submodule per concern) instead of growing a file.
+- **Unsafe code only where nothing safe can do it**: the plugin C ABI, platform calls without a
+  safe crate, the process handover across `exec`, measured SIMD kernels. Each `unsafe` block
+  names why it holds in a `// SAFETY:` comment, and a value from the other side of the ABI is
+  read through the views of `soulshale-abi` (`Str::to_str`, `Items::as_slice`, ...), not with
+  own pointer code. Crates without unsafe code declare `#![forbid(unsafe_code)]`.
+- **No plugin code under a lock**: copy out what a plugin callback, sink or `drop` needs and
+  release the lock first. The plugin host's locks are `lockcheck::CheckedMutex` and
+  `CheckedRwLock` (the lints fail on a plain `std::sync` lock there), as are the server systems
+  the plugin API reaches; debug builds fail every call into a plugin made while the thread holds
+  one. Structure pieces are placed under their start's lock, so the plugins' transformers run
+  after it (`WorldGenRegion::apply_transform`).
 
-`cargo xtask lints` runs clippy over the workspace and compares every warning with the committed
-baseline `lint-baseline.toml`: the existing debt per file and lint, and the length of each file
-over 1500 lines. That debt may only shrink. A warning or a file length beyond the baseline fails
-the check (the output shows the warnings of the file and lint concerned). After a clean-up, lower
-the baseline with `cargo xtask lints --update` and commit `lint-baseline.toml`. `--update` lets
-warnings move between the files of one crate (when you split a file) but refuses to raise the
-debt of a crate or to let a file grow; never raise the baseline by hand.
+`cargo xtask lints` runs clippy over the workspace and fails on any warning and on any source
+file longer than 1500 lines; the output shows the warnings of each file and lint concerned. It
+also counts the `unsafe` keywords in the code of each crate against `unsafe-baseline.toml`: a
+crate may not gain any, and one that lost some records its lower count there in the same change
+(never raise it).
+
+## Platform layer
+
+The core (every library crate) never talks to the operating system itself. Files, sockets,
+threads, the clocks, random bytes from the system, memory and CPU limits, the process and
+dynamic libraries go through `soulshale-platform` (`crates/soulshale-platform`), so the server
+builds for any target the layer has a backend for: `native` (Linux, macOS, Windows) and `wasi`
+(`wasm32-wasip1-threads`).
+
+- **The seam:** every area is a trait in `soulshale-platform` (`time::Clock`,
+  `thread::Threads`, `limits::Limits`, ...), implemented by every backend in `src/native/` and
+  `src/wasi/`. The core calls the area's functions (`soulshale_platform::time::now()`,
+  `thread::named(..)`, `limits::memory_limit()`), which the compiler binds to the backend of the
+  target: no `dyn` and no runtime choice, on native the same machine code as before. A facade
+  keeps the inlining of what it stands for: `#[inline(always)]` for a std call on a hot path
+  (the clock), a plain function for what was a function of the core.
+- **Files:** `soulshale_platform::fs` is `std::fs` (the same types on every target) plus what
+  std offers only per system: positional reads and writes (`fs::read_exact_at`,
+  `fs::write_all_at`), files and folders only the owner may read (`fs::owner_only`,
+  `fs::restrict_dir`) and symbolic links (`fs::symlink`).
+- **Sockets and HTTP:** `soulshale_platform::net` has the socket types (tokio's; std's in
+  `net::blocking`). Sockets are opened only through `net::{listen, connect, bind_udp, lookup}`
+  and `net::blocking::bind_udp`, never through a type's own `bind` or `connect` (the check
+  forbids those), so a target that opens sockets its own way (the host's listener on WASI, a
+  relay stream in the browser) can serve them; `net::UDP` says whether the target has UDP.
+  HTTP requests go through `soulshale_platform::http::Client`, the small client API the core
+  needs, so a target brings its own client.
+- **Process and environment:** `soulshale_platform::env` (variables, `env::temp_dir`) and
+  `soulshale_platform::process` (`process::id`, `process::program`, starting programs, the
+  handover across `exec` with `process::HANDOVER`). Native plugins load through
+  `soulshale_platform::dylib::Library` (`dylib::DYNAMIC`), and a fatal fault runs the report
+  registered with `soulshale_platform::fault::on_fatal`.
+- **The rule:** outside the platform crate, the program shells (`soulshale`, `soulshale-proxy`,
+  `soulshale-web`), the test harness, tools and tests, no code uses `std::fs`, `std::net`,
+  `std::process`,
+  `std::env`, `std::os`, `std::thread::{spawn, Builder, sleep, available_parallelism}`,
+  `std::time::{Instant::now, SystemTime::now}` or the crates `libc`, `nix`, `windows-sys`,
+  `libloading`, `getrandom`, `socket2`, `ureq`, `ctrlc` and tokio's `net`, `fs`, `signal`,
+  `process`. `std::sync`, `std::io` traits, `std::path` and the std types of time stay allowed.
+- **Something the layer lacks:** add it to the trait of its area and to every backend. What a
+  target cannot do is a capability of its backend (a `const` such as `thread::CLASSES`, or an
+  `io::ErrorKind::Unsupported` error on cold paths); the feature depending on it switches itself
+  off with a clear message. No `cfg(target_os)` in the core.
+- **The check:** `cargo xtask lints` fails for any core crate that uses an operating-system path
+  or depends on an operating-system crate (`cargo xtask platform-check --where <crate dir>`
+  lists the files). CI builds the whole core for `wasm32-wasip1-threads` and Windows as well
+  (job Portability).
 
 ## Provenance
 

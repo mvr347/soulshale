@@ -1,12 +1,22 @@
+#![allow(
+    clippy::disallowed_methods,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "test data: small values built for the test; tests start plain threads"
+)]
+
 use super::*;
 use crate::blocking;
 use crate::compression::Compression;
-use soulshale_chunk::store::Completion;
+use soulshale_base::jcast;
+use soulshale_chunk::store::{Completion, DimensionId};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("soulshale-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let _ = soulshale_platform::fs::remove_dir_all(&dir);
+    soulshale_platform::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
@@ -17,7 +27,7 @@ fn key(pos: ChunkPos) -> RecordKey {
 /// A record whose bytes depend on the chunk and a version.
 fn record(pos: ChunkPos, version: u8) -> Arc<[u8]> {
     let tag = (pos.x as u8).wrapping_mul(31) ^ (pos.z as u8) ^ version.wrapping_mul(17);
-    let mut bytes = vec![tag; 3000 + (pos.x as usize & 7) * 1000 + usize::from(version)];
+    let mut bytes = vec![tag; 3000 + (jcast::index(pos.x) & 7) * 1000 + usize::from(version)];
     bytes[0] = Compression::None.id();
     Arc::from(bytes)
 }
@@ -75,7 +85,7 @@ fn read_your_writes_in(format: WorldFormat) {
         Some(record(pos, 199))
     );
     pool.shutdown();
-    std::fs::remove_dir_all(dir).unwrap();
+    soulshale_platform::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A write that fails (disk full, read-only, here a file where the folder must be) is
@@ -85,7 +95,7 @@ fn read_your_writes_in(format: WorldFormat) {
 fn failed_writes_are_kept_and_retried() {
     for format in [WorldFormat::Anvil, WorldFormat::Soulshale] {
         let dir = temp_dir(&format!("store-failed-{}", format.name()));
-        std::fs::write(dir.join("region"), b"in the way").unwrap();
+        soulshale_platform::fs::write(dir.join("region"), b"in the way").unwrap();
         let pool = IoPool::new(2).unwrap();
         let store = RegionStore::new(dir.clone(), format, StoreSettings::default(), pool.clone());
         let pos = ChunkPos::new(-40, 17);
@@ -114,7 +124,7 @@ fn failed_writes_are_kept_and_retried() {
         );
         assert!(blocking::commit(&store).is_err());
         // The disk takes writes again: the next commit writes the kept record.
-        std::fs::remove_file(dir.join("region")).unwrap();
+        soulshale_platform::fs::remove_file(dir.join("region")).unwrap();
         blocking::commit(&store).unwrap();
         let reopened =
             RegionStore::new(dir.clone(), format, StoreSettings::default(), pool.clone());
@@ -126,7 +136,7 @@ fn failed_writes_are_kept_and_retried() {
             Some(record(pos, 1))
         );
         pool.shutdown();
-        std::fs::remove_dir_all(dir).unwrap();
+        soulshale_platform::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -186,7 +196,7 @@ fn writes_failing_on_the_disk_damage_nothing() {
             );
         }
         pool.shutdown();
-        std::fs::remove_dir_all(&dir).unwrap();
+        soulshale_platform::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -230,7 +240,7 @@ fn killed_while_saving() {
                 continue;
             };
             found += 1;
-            let version = bytes.len() - 3000 - (pos.x as usize & 7) * 1000;
+            let version = bytes.len() - 3000 - (jcast::index(pos.x) & 7) * 1000;
             assert_eq!(bytes, record(*pos, version as u8), "{format:?} {pos:?}");
         }
         assert!(found > 0, "{format:?}: nothing was saved");
@@ -241,14 +251,13 @@ fn killed_while_saving() {
     }
 }
 
-/// A damaged own-format file is kept aside when it is written to; a new one takes the
-/// writes (#167).
+/// A damaged index cannot be replaced by an empty region.
 #[test]
-fn damaged_own_files_are_kept_aside() {
+fn damaged_own_files_stay_in_place() {
     let dir = temp_dir("store-damaged-vwr");
-    std::fs::create_dir_all(dir.join("region")).unwrap();
+    soulshale_platform::fs::create_dir_all(dir.join("region")).unwrap();
     let path = dir.join("region").join("r.0.0.vwr");
-    std::fs::write(&path, vec![7u8; 100_000]).unwrap();
+    soulshale_platform::fs::write(&path, vec![7u8; 100_000]).unwrap();
     let pool = IoPool::new(1).unwrap();
     let store = RegionStore::new(
         dir.clone(),
@@ -258,27 +267,19 @@ fn damaged_own_files_are_kept_aside() {
     );
     let pos = ChunkPos::new(2, 3);
     assert!(blocking::get(&store, &[key(pos)]).pop().unwrap().is_err());
-    blocking::put(&store, vec![(key(pos), record(pos, 1))])
-        .pop()
-        .unwrap()
-        .unwrap();
-    blocking::commit(&store).unwrap();
-    let kept: Vec<_> = std::fs::read_dir(dir.join("region"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| n.starts_with("r.0.0.vwr.damaged-"))
-        .collect();
-    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(
+        blocking::put(&store, vec![(key(pos), record(pos, 1))])
+            .pop()
+            .unwrap()
+            .is_err()
+    );
+    assert!(blocking::commit(&store).is_err());
     assert_eq!(
-        std::fs::read(dir.join("region").join(&kept[0])).unwrap(),
+        soulshale_platform::fs::read(&path).unwrap(),
         vec![7u8; 100_000]
     );
-    assert_eq!(
-        blocking::get(&store, &[key(pos)]).pop().unwrap().unwrap(),
-        Some(record(pos, 1))
-    );
     pool.shutdown();
-    std::fs::remove_dir_all(dir).unwrap();
+    soulshale_platform::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A write that never reached the header (a crash between the record and its header
@@ -291,21 +292,21 @@ fn crash_keeps_the_old_record() {
     let mut region = RegionFile::open(&path, true).unwrap().unwrap();
     region.write_record(pos, &record(pos, 1)).unwrap();
     region.sync().unwrap();
-    let header = std::fs::read(&path).unwrap()[..8192].to_vec();
+    let header = soulshale_platform::fs::read(&path).unwrap()[..8192].to_vec();
     // Two more versions before the next sync: neither may land on the synced sectors.
     region.write_record(pos, &record(pos, 2)).unwrap();
     region.write_record(pos, &record(pos, 3)).unwrap();
     drop(region);
     // The crash: the new header entry is lost, the records were written.
-    let mut file = std::fs::read(&path).unwrap();
+    let mut file = soulshale_platform::fs::read(&path).unwrap();
     file[..8192].copy_from_slice(&header);
-    std::fs::write(&path, &file).unwrap();
+    soulshale_platform::fs::write(&path, &file).unwrap();
     let region = RegionFile::open(&path, false).unwrap().unwrap();
     assert_eq!(
         region.read_record(pos).unwrap().as_deref(),
         Some(&record(pos, 1)[..])
     );
-    std::fs::remove_dir_all(dir).unwrap();
+    soulshale_platform::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Many threads writing into far more region files than stay open, then reading them back
@@ -331,17 +332,17 @@ fn own_format_chunks_reload_from_many_threads() {
     let biomes = anvil.info().biomes.len();
     let base: Vec<_> = chunks
         .iter()
-        .map(|(pos, bytes, _)| anvil.read_bytes(*pos, bytes).unwrap())
+        .map(|(pos, bytes, _)| anvil.read_bytes(*pos, bytes).unwrap().value)
         .collect();
     let (regions, per_region, threads) = (12, 6, 8);
     let pos = |n: i32| ChunkPos::new((n % regions - 6) * 32 + n / regions * 5, n % 3 * 32 - 40);
     let chunk_at = |n: i32| {
-        let mut chunk = base[n as usize % base.len()].clone();
+        let mut chunk = base[jcast::index(n) % base.len()].clone();
         chunk.pos = pos(n);
         for entity in &mut chunk.block_entities {
             entity.pos = crate::chunk_nbt::in_chunk(chunk.pos, entity.pos);
         }
-        with_unused_biomes(&mut chunk, biomes, n as usize);
+        with_unused_biomes(&mut chunk, biomes, jcast::index(n));
         chunk
     };
     let count = regions * per_region;
@@ -356,7 +357,7 @@ fn own_format_chunks_reload_from_many_threads() {
         for t in 0..threads {
             let (store, own) = (&store, &own);
             scope.spawn(move || {
-                for n in (t..count).step_by(threads as usize) {
+                for n in (t..count).step_by(jcast::index(threads)) {
                     let chunk = chunk_at(n);
                     let results = blocking::save(store, own, DimensionId(0), &[&chunk]);
                     assert!(results.iter().all(Result::is_ok), "{results:?}");
@@ -376,7 +377,7 @@ fn own_format_chunks_reload_from_many_threads() {
         );
     }
     pool.shutdown();
-    std::fs::remove_dir_all(dir).unwrap();
+    soulshale_platform::fs::remove_dir_all(dir).unwrap();
 }
 
 fn many_threads_many_regions_in(format: WorldFormat) {
@@ -440,5 +441,5 @@ fn many_threads_many_regions_in(format: WorldFormat) {
         pool.clone(),
     ));
     pool.shutdown();
-    std::fs::remove_dir_all(dir).unwrap();
+    soulshale_platform::fs::remove_dir_all(dir).unwrap();
 }

@@ -10,19 +10,28 @@ use soulshale_world::entity::EntityId;
 
 use super::animal::Interaction;
 use super::{MobData, Tick};
-use crate::entities::Entities;
 use crate::item::ItemStack;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::context::Env;
 
 /// `AGE_LOCK_COOLDOWN_TICKS`.
 const COOLDOWN: u8 = 40;
 
 /// `AgeableMob.canUseGoldenDandelion(item, isBaby, ageLockParticleTimer, mob)`.
-pub fn can_use(m: &MobData, stack: &ItemStack, baby: bool) -> bool {
+pub fn can_use(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &MobData,
+    stack: &ItemStack,
+    baby: bool,
+) -> bool {
     Some(stack.item) == soulshale_data::registry::ITEM.id("minecraft:golden_dandelion")
         && baby
         && m.age_lock_timer == 0
-        && !crate::effect::entity_in_tag(m.kind.type_id(), "minecraft:cannot_be_age_locked")
+        && !crate::status::entity_in_tag(
+            data,
+            m.kind.type_id(),
+            soulshale_data::tags::entity_type::CANNOT_BE_AGE_LOCKED,
+        )
 }
 
 /// `AgeableMob.setAgeLocked(mob, ..)` with `setAgeLockedData`: toggles the lock, resets the age
@@ -64,8 +73,8 @@ pub fn toggle(
     } else {
         "minecraft:item.golden_dandelion.unuse"
     };
-    let seed = crate::survival::sound_seed();
-    crate::survival::play_sound(
+    let seed = crate::output::sound_seed(env.seeds);
+    crate::output::play_sound(
         env.out,
         None,
         at,
@@ -92,7 +101,7 @@ pub fn interact(
     stack: &ItemStack,
 ) -> Option<Interaction> {
     let m = ents.mob(target)?;
-    if !can_use(m, stack, m.baby) {
+    if !can_use(env.data, m, stack, m.baby) {
         return None;
     }
     let start = baby_start_age(m.kind);
@@ -103,12 +112,15 @@ pub fn interact(
     Some(Interaction::Success)
 }
 
-/// `getBabyStartAge`: sniffers take twice as long.
+/// `AgeableMob.BABY_START_AGE`.
+pub const BABY_START_AGE: i32 = -24_000;
+
+/// `getBabyStartAge`, what `setBaby(true)` sets: sniffers take twice as long.
 pub fn baby_start_age(kind: super::Kind) -> i32 {
     if kind == super::Kind::Sniffer {
-        -48_000
+        2 * BABY_START_AGE
     } else {
-        -24_000
+        BABY_START_AGE
     }
 }
 

@@ -3,14 +3,16 @@
 //! is the flint and steel's ([`crate::player::play`]).
 
 use soulshale_base::BlockPos;
+use soulshale_data::block::property::{BITES, LIT};
 use soulshale_data::block::{BlockId, BlockKind, BlockState, ids};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, PlayerEffect, UseContext, sound_id};
+use crate::game_events::events;
 use crate::item::{self, ItemStack};
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{Level, SOUND_BLOCKS};
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
 use crate::stats::{Stat, StatType};
 
 /// Fills the cake and candle behaviours.
@@ -19,7 +21,7 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
     if block == ids::CAKE {
         b.use_item_on = Some(cake_use_item_on);
         b.use_without_item = Some(cake_use_without_item);
-        b.analog_output = Some(|_, state, _, _| output_signal(state.int("bites").unwrap_or(0)));
+        b.analog_output = Some(|_, state, _, _| output_signal(state.get(BITES).unwrap_or(0)));
     } else if kind == BlockKind::CandleCakeBlock {
         b.use_item_on = Some(candle_cake_use_item_on);
         b.use_without_item = Some(candle_cake_use_without_item);
@@ -48,14 +50,15 @@ fn cake_use_item_on(
     stack: &mut ItemStack,
 ) -> ItemInteraction {
     let id = item::item_id(stack);
-    let is_candle = crate::player::play::game_data()
-        .is_some_and(|d| d.item_in_tag(stack.item, "minecraft:candles"));
+    let is_candle = level
+        .game_data()
+        .is_some_and(|d| d.tags.item(stack.item, soulshale_data::tags::item::CANDLES));
     let cake = id
         .block()
         .filter(|b| b.info().kind == BlockKind::CandleBlock)
         .and_then(candle_cake_of);
     match cake {
-        Some(cake) if is_candle && state.int("bites") == Some(0) => {
+        Some(cake) if is_candle && state.get(BITES) == Some(0) => {
             stack.shrink(1);
             level.play_block_sound(
                 None,
@@ -96,10 +99,10 @@ fn eat(level: &mut Level, pos: BlockPos, state: BlockState, ctx: &UseContext) ->
     );
     // `FoodData.eat(2, 0.1F)`: saturation `nutrition * modifier * 2`.
     level.player_effect(ctx.player, PlayerEffect::Eat(2, 2.0 * 0.1 * 2.0));
-    let bites = state.int("bites").unwrap_or(0);
+    let bites = state.get(BITES).unwrap_or(0);
     level.game_event_at(Some(ctx.player), events().eat, pos);
     if bites < 6 {
-        level.set_block_and_update(pos, state.set_int("bites", bites + 1));
+        level.set_block_and_update(pos, state.set(BITES, bites + 1));
     } else {
         level.remove_block(pos, false);
         level.game_event_at(Some(ctx.player), events().block_destroy, pos);
@@ -122,7 +125,7 @@ fn candle_cake_use_item_on(
         return ItemInteraction::Pass;
     }
     // `candleHit`: above half the block.
-    if ctx.hit.y - f64::from(pos.y) > 0.5 && stack.is_empty() && state.flag("lit") {
+    if ctx.hit.y - f64::from(pos.y) > 0.5 && stack.is_empty() && state.flag(LIT) {
         extinguish(level, Some(ctx.player), state, pos);
         return ItemInteraction::Done(Interaction::Success);
     }
@@ -151,7 +154,7 @@ fn candle_use_item_on(
     ctx: &UseContext,
     stack: &mut ItemStack,
 ) -> ItemInteraction {
-    if stack.is_empty() && ctx.may_build && state.flag("lit") {
+    if stack.is_empty() && ctx.may_build && state.flag(LIT) {
         extinguish(level, Some(ctx.player), state, pos);
         return ItemInteraction::Done(Interaction::Success);
     }
@@ -160,11 +163,7 @@ fn candle_use_item_on(
 
 /// `AbstractCandleBlock.extinguish` (the smoke particles are client side).
 pub fn extinguish(level: &mut Level, player: Option<EntityId>, state: BlockState, pos: BlockPos) {
-    level.set_block(
-        pos,
-        state.set_flag("lit", false),
-        crate::level::update::ALL_IMMEDIATE,
-    );
+    level.set_block(pos, state.set(LIT, false), crate::update::ALL_IMMEDIATE);
     level.play_block_sound(
         None,
         pos,

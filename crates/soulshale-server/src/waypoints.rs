@@ -18,12 +18,10 @@ use soulshale_base::hash::{FxHashMap, FxHashSet};
 use soulshale_base::{BlockPos, ChunkPos, Vec3};
 use soulshale_config::GameMode;
 use soulshale_data::entity::ids::PLAYER;
-use soulshale_game::effect::attribute::Attribute;
-use soulshale_game::effect::attribute_map;
+use soulshale_game::effect::{attribute::Attribute, attribute_map};
 use soulshale_game::entities::Entities;
 use soulshale_game::item::EquipmentSlot;
-use soulshale_game::player::ChunkView;
-use soulshale_game::player::sink::PacketSink;
+use soulshale_game::player::{ChunkView, PacketSink};
 use soulshale_protocol::packets::play::clientbound::{Waypoint, WaypointOperation, WaypointTarget};
 use soulshale_protocol::types::{Identifier, Uuid};
 use soulshale_world::entity::{EntityId, Pose};
@@ -31,7 +29,7 @@ use soulshale_world::entity::{EntityId, Pose};
 use soulshale_protocol::compress::Codec;
 use soulshale_protocol::frame::encode_frame;
 use soulshale_protocol::tap::{BatchMark, PacketTap, Stage, Verdict};
-use soulshale_protocol::{Direction, Packet, SharedPacket, State};
+use soulshale_protocol::{Direction, Encode, Packet, SharedPacket, State};
 
 use crate::compute::Compute;
 use crate::global::Global;
@@ -72,8 +70,6 @@ struct Snapshot {
     transmit_range: f64,
     receive_range: f64,
     spectator: bool,
-    /// A vanished player (`/soulshale vanish`) transmits only to players who see it.
-    vanish: soulshale_game::player::chunks::Vanish,
     /// The vehicles it rides, innermost first (`hasIndirectPassenger`).
     vehicles: Vec<EntityId>,
     icon: Icon,
@@ -251,13 +247,39 @@ impl Framing<'_> {
         }
         out
     }
+
+    /// [`Self::frame`] appended to `out`. Untapped, a body below the compression threshold is
+    /// encoded in place and gets its header put in front: no buffer per packet.
+    fn frame_into(&self, packet: &Waypoint, codec: &mut Codec, out: &mut Vec<u8>) {
+        if self.tapped {
+            out.extend_from_slice(&self.frame(packet, codec));
+            return;
+        }
+        let start = out.len();
+        soulshale_protocol::codec::write_varint(out, Waypoint::ID);
+        packet.encode(out);
+        let body = out.len() - start;
+        let marker = usize::from(self.threshold.is_some());
+        // A body this short has a one-byte length: `encode_frame`'s frame is length (with the
+        // uncompressed marker), marker, body.
+        if body + marker < 0x80 && self.threshold.is_none_or(|t| body < t) {
+            let len = u8::try_from(body + marker).unwrap_or(0);
+            if marker == 1 {
+                out.splice(start..start, [len, 0]);
+            } else {
+                out.insert(start, len);
+            }
+            return;
+        }
+        let body = out.split_off(start);
+        if encode_frame(&body, self.threshold, codec, out).is_err() {
+            out.truncate(start);
+        }
+    }
 }
 
 /// `WaypointTransmitter.doesSourceIgnoreReceiver`.
 fn ignores(source_id: EntityId, source: &Snapshot, receiver: &Snapshot) -> bool {
-    if source.vanish.vanished && !receiver.vanish.sees {
-        return true;
-    }
     if receiver.spectator {
         return false;
     }
@@ -354,7 +376,11 @@ fn untrack(sink: Option<&Arc<dyn PacketSink>>, uuid: u128) {
 
 /// `waypoint_transmit_range` of a player: the default with the modifiers of its equipment
 /// (heads, carved pumpkins), sneaking and its effects (invisibility).
-fn transmit_range(player: &soulshale_game::player::PlayerData, crouching: bool) -> f64 {
+fn transmit_range(
+    data: Option<&soulshale_gamedata::GameData>,
+    player: &soulshale_game::player::PlayerData,
+    crouching: bool,
+) -> f64 {
     let attribute = Attribute::WAYPOINT_TRANSMIT_RANGE;
     let mut modifiers = Vec::new();
     for slot in [
@@ -366,6 +392,7 @@ fn transmit_range(player: &soulshale_game::player::PlayerData, crouching: bool) 
         EquipmentSlot::Head,
     ] {
         soulshale_game::item::attribute_modifiers(
+            data,
             player.inventory.equipment(slot),
             slot,
             attribute.name(),
@@ -437,6 +464,9 @@ struct Fast {
     changed: Vec<u64>,
     /// Fast sources that did not change.
     unchanged: Vec<u64>,
+    /// Sources that only stepped to another block of the same chunk (see [`Fast::new`]): a
+    /// block connection to them gets the source's shared update.
+    movers: Vec<u64>,
     /// The other sources that changed.
     slow_changed: Vec<u64>,
     /// The other sources that did not change.
@@ -457,6 +487,7 @@ impl Fast {
         let mut fast = Fast {
             changed: vec![0; words],
             unchanged: vec![0; words],
+            movers: vec![0; words],
             slow_changed: vec![0; words],
             slow_unchanged: vec![0; words],
             transmitting: vec![0; words],
@@ -467,12 +498,12 @@ impl Fast {
                 continue;
             };
             let (word, bit) = (slot / 32, 1u64 << (slot % 32 * 2 + 1));
-            let same = before
+            let b = before
                 .get(slot)
                 .and_then(Option::as_ref)
-                .is_some_and(|(_, b)| {
+                .map(|(_, b)| b)
+                .filter(|b| {
                     b.uuid == s.uuid
-                        && b.block == s.block
                         && b.chunk == s.chunk
                         && b.spectator == s.spectator
                         && b.transmit_range.to_bits() == s.transmit_range.to_bits()
@@ -481,16 +512,27 @@ impl Fast {
                         && b.team_changes == s.team_changes
                         && !s.retrack
                 });
+            let same = b.is_some_and(|b| b.block == s.block);
             let eligible =
                 same && (!s.transmitting() || (!s.spectator && s.transmit_range >= FAST_RANGE));
-            let mask = match (eligible, changed[slot]) {
-                (true, true) => &mut fast.changed,
-                (true, false) => &mut fast.unchanged,
-                (false, true) => &mut fast.slow_changed,
-                (false, false) => &mut fast.slow_unchanged,
+            // A transmitting player that only stepped to a neighbouring block: within range of
+            // a covered receiver, so a block connection to it is not broken and only sends the
+            // new block, the same frame for every receiver.
+            let mover = !same
+                && changed[slot]
+                && s.transmitting()
+                && !s.spectator
+                && s.transmit_range >= FAST_RANGE
+                && b.is_some_and(|b| manhattan(b.block, s.block) == 1);
+            let mask = match (eligible, mover, changed[slot]) {
+                (true, _, true) => &mut fast.changed,
+                (true, _, false) => &mut fast.unchanged,
+                (false, true, _) => &mut fast.movers,
+                (false, false, true) => &mut fast.slow_changed,
+                (false, false, false) => &mut fast.slow_unchanged,
             };
             mask[word] |= bit;
-            if eligible && s.transmitting() {
+            if (eligible || mover) && s.transmitting() {
                 fast.transmitting[word] |= bit;
                 let (lo, hi, range) = fast.bounds.get_or_insert((s.pos, s.pos, s.transmit_range));
                 *lo = Vec3::new(lo.x.min(s.pos.x), lo.y.min(s.pos.y), lo.z.min(s.pos.z));
@@ -562,9 +604,10 @@ impl Waypoints {
         let interval = self.interval;
         let retrack = std::mem::take(&mut entities.waypoint_retrack);
         let enabled = global
+            .world
             .level
             .rules()
-            .bool(soulshale_game::survival::rules::Rule::LOCATOR_BAR);
+            .bool(soulshale_game::survival::Rule::LOCATOR_BAR);
         if !enabled {
             // `breakAllConnections`.
             for (receiver, row) in self.players.iter().zip(&self.kinds) {
@@ -606,16 +649,15 @@ impl Waypoints {
         let mut now: Vec<Option<(EntityId, Snapshot)>> = Vec::new();
         now.resize_with(self.players.len(), || None);
         for (id, snap) in now_list.drain(..) {
-            let slot = match self.slot_of.get(&id) {
-                Some(&slot) => slot,
-                None => {
-                    let slot = self
-                        .free
-                        .pop()
-                        .unwrap_or_else(|| u32::try_from(self.players.len()).unwrap_or(u32::MAX));
-                    self.slot_of.insert(id, slot);
-                    slot
-                }
+            let slot = if let Some(&slot) = self.slot_of.get(&id) {
+                slot
+            } else {
+                let slot = self
+                    .free
+                    .pop()
+                    .unwrap_or_else(|| u32::try_from(self.players.len()).unwrap_or(u32::MAX));
+                self.slot_of.insert(id, slot);
+                slot
             };
             let i = slot as usize;
             if self.players.len() <= i {
@@ -657,6 +699,22 @@ impl Waypoints {
             return;
         }
 
+        self.send_pairs(entities, compute, tap, &now, &changed, &changed_slots);
+        self.players = now;
+    }
+
+    /// The pair updates of the players that `changed`: each receiver's packets as one batch,
+    /// built in parallel over the receivers.
+    #[inline]
+    fn send_pairs(
+        &mut self,
+        entities: &Entities,
+        compute: &Compute,
+        tap: &PacketTap,
+        now: &[Option<(EntityId, Snapshot)>],
+        changed: &[bool],
+        changed_slots: &[u32],
+    ) {
         let threshold = entities
             .all_players()
             .next()
@@ -682,12 +740,12 @@ impl Waypoints {
                 })
             })
             .collect();
-        let fast = Fast::new(&now, &self.players, &changed);
+        let fast = Fast::new(now, &self.players, changed);
         let ctx = PairCtx {
-            now: &now,
+            now,
             before: &self.players,
-            changed: &changed,
-            changed_slots: &changed_slots,
+            changed,
+            changed_slots,
             sources: &sources,
             fast: &fast,
             frames: &frames,
@@ -740,7 +798,6 @@ impl Waypoints {
             }
         });
         drop(rows);
-        self.players = now;
     }
 
     /// Drops the player or mob in `slot`: untracks its connections both ways and frees the slot.
@@ -849,7 +906,10 @@ impl PairCtx<'_> {
                     fast.slow_unchanged[word],
                 )
             };
+            // Block connections to movers: the source's update ([`Self::step`]).
+            let steps = fast.movers[word] & k & HI & !lo_up;
             let mut todo = fast.slow_changed[word]
+                | fast.movers[word]
                 | checked
                 | (fast_sources & (azimuth | (none & fast.transmitting[word])));
             while todo != 0 {
@@ -857,6 +917,9 @@ impl PairCtx<'_> {
                 todo &= todo - 1;
                 let s = w * 32 + bit / 2;
                 if s == r {
+                    continue;
+                }
+                if steps & (1 << bit) != 0 && self.step(s, row, codec, batch) {
                     continue;
                 }
                 if checked & (1 << bit) != 0
@@ -870,6 +933,31 @@ impl PairCtx<'_> {
                 self.pair(receiver, s, row, codec, batch);
             }
         }
+    }
+
+    /// [`Self::pair`] for a block connection of a covered receiver to a mover ([`Fast::movers`])
+    /// that keeps no icon of its own: not broken (one block away, not ignored), so the update
+    /// to the new block goes into `batch`. `false` (nothing done) for a connection that keeps
+    /// an icon.
+    fn step(&self, s: u32, row: &Row<'_>, codec: &mut Codec, batch: &mut Vec<u8>) -> bool {
+        let Some((_, source)) = &self.now[s as usize] else {
+            return true;
+        };
+        if row.icons.contains_key(&s) {
+            return false;
+        }
+        batch.extend_from_slice(cached(&self.frames[s as usize].update_block, || {
+            self.framing.frame(
+                &packet(
+                    WaypointOperation::Update,
+                    source.uuid,
+                    Some(&source.icon),
+                    Some(Connection::Block(source.block)),
+                ),
+                codec,
+            )
+        }));
+        true
     }
 
     /// The untrack packet of a source into `batch`.
@@ -936,7 +1024,7 @@ impl PairCtx<'_> {
                     |c| packet(WaypointOperation::Update, source.uuid, Some(icon), Some(c));
                 let mut send = |cell: &OnceLock<Vec<u8>>, c| {
                     if kept.is_some() {
-                        batch.extend_from_slice(&self.framing.frame(&update(c), codec));
+                        self.framing.frame_into(&update(c), codec, batch);
                     } else {
                         batch.extend_from_slice(cached(cell, || {
                             self.framing.frame(&update(c), codec)
@@ -949,7 +1037,7 @@ impl PairCtx<'_> {
                         if (now - angle).abs() > 0.008_726_646 {
                             row.angles.insert(s, now);
                             let p = update(Connection::Azimuth(now));
-                            batch.extend_from_slice(&self.framing.frame(&p, codec));
+                            self.framing.frame_into(&p, codec, batch);
                         }
                     }
                     Connection::Block(last) => {
@@ -981,7 +1069,7 @@ impl PairCtx<'_> {
                     Connection::Azimuth(angle) => {
                         set_kind(row.kinds, s, Kind::Azimuth);
                         row.angles.insert(s, angle);
-                        batch.extend_from_slice(&self.framing.frame(&track(c), codec));
+                        self.framing.frame_into(&track(c), codec, batch);
                     }
                     Connection::Block(_) => {
                         set_kind(row.kinds, s, Kind::Block);
@@ -1012,8 +1100,8 @@ impl PairCtx<'_> {
 
 /// The players of the world as the locator bar sees them.
 fn snapshots(entities: &Entities, global: &Global) -> Vec<(EntityId, Snapshot)> {
-    let icons = global.systems.waypoints().clone();
-    let board = global.systems.scoreboard();
+    let icons = global.systems.game.waypoints().clone();
+    let board = global.systems.game.scoreboard();
     let receive = Attribute::WAYPOINT_RECEIVE_RANGE.base_of(PLAYER);
     let mut out = Vec::with_capacity(entities.player_count());
     for (id, player) in entities.all_players() {
@@ -1021,7 +1109,7 @@ fn snapshots(entities: &Entities, global: &Global) -> Vec<(EntityId, Snapshot)> 
             continue;
         };
         let pos = entity.pos();
-        let block = soulshale_game::player::play::block_pos_of(pos);
+        let block = soulshale_game::player::block_pos_of(pos);
         let mut vehicles = Vec::new();
         let mut at = id;
         while let Some(v) = entities.vehicle_of(at) {
@@ -1052,10 +1140,13 @@ fn snapshots(entities: &Entities, global: &Global) -> Vec<(EntityId, Snapshot)> 
                 block,
                 chunk: ChunkPos::new(block.x >> 4, block.z >> 4),
                 view: player.connection.chunks.view(),
-                transmit_range: transmit_range(player, entity.pose() == Pose::Crouching),
+                transmit_range: transmit_range(
+                    Some(&*global.world.game()),
+                    player,
+                    entity.pose() == Pose::Crouching,
+                ),
                 receive_range: receive,
                 spectator: player.game_mode == GameMode::Spectator,
-                vanish: player.connection.chunks.vanish,
                 vehicles,
                 icon: Icon {
                     style: own.and_then(|i| i.style.clone()),
@@ -1107,8 +1198,8 @@ fn mob_snapshots(
     if entities.waypoint_mobs.is_empty() {
         return;
     }
-    let icons = global.systems.waypoints().clone();
-    let board = global.systems.scoreboard();
+    let icons = global.systems.game.waypoints().clone();
+    let board = global.systems.game.scoreboard();
     let mut ids: Vec<EntityId> = entities.waypoint_mobs.iter().copied().collect();
     ids.sort_unstable();
     for id in ids {
@@ -1120,7 +1211,7 @@ fn mob_snapshots(
             continue;
         };
         let pos = entity.pos();
-        let block = soulshale_game::player::play::block_pos_of(pos);
+        let block = soulshale_game::player::block_pos_of(pos);
         let uuid = entity.uuid();
         let own = icons.get(&uuid);
         // `cloneAndAssignStyle`: the icon's colour, else the team's (by the mob's UUID).
@@ -1145,7 +1236,6 @@ fn mob_snapshots(
                 transmit_range: range,
                 receive_range: 0.0,
                 spectator: false,
-                vanish: soulshale_game::player::chunks::Vanish::default(),
                 vehicles: Vec::new(),
                 icon: Icon {
                     style: own.and_then(|i| i.style.clone()),
@@ -1159,5 +1249,41 @@ fn mob_snapshots(
                 retrack: retrack.contains(&id),
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The in-place frame is byte for byte the frame of `encode_frame`, also where it falls back.
+    #[test]
+    fn frame_into_matches_frame() {
+        let tap = PacketTap::new();
+        let mut codec = Codec::default();
+        let icon = Icon {
+            style: None,
+            color: Some(0x12_34_56),
+        };
+        let targets = [
+            None,
+            Some(Connection::Azimuth(1.5)),
+            Some(Connection::Chunk(ChunkPos { x: -3, z: 7 })),
+        ];
+        for threshold in [None, Some(0), Some(20), Some(256)] {
+            let framing = Framing {
+                threshold,
+                tap: &tap,
+                tapped: false,
+            };
+            for c in targets {
+                let p = packet(WaypointOperation::Update, 7 << 64 | 9, Some(&icon), c);
+                let mut out = vec![1, 2, 3];
+                framing.frame_into(&p, &mut codec, &mut out);
+                let mut want = vec![1, 2, 3];
+                want.extend_from_slice(&framing.frame(&p, &mut codec));
+                assert_eq!(out, want, "{threshold:?} {c:?}");
+            }
+        }
     }
 }

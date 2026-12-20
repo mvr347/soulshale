@@ -1,4 +1,4 @@
-# Worlds: formats, layouts, saving and backups
+# Worlds: formats, layouts, data packs, saving and backups
 
 Crate: `soulshale-storage`. All keys below are in `soulshale.toml`; their defaults and ranges
 are in the [configuration reference](configuration.md).
@@ -12,6 +12,13 @@ are in the [configuration reference](configuration.md).
 
 `level.dat`, player data (`players/`) and the saved data in `data/` are Vanilla files in both
 formats. A world keeps the format it was found in until it is converted.
+
+The player data can live elsewhere, e.g. in a database or shared across a network: a plugin
+that declares `provides = ["player-data"]` ([providers](plugins-providers.md#player-data-store))
+or a custom build (`ServerBuilder::player_data`) fills the `player-data` slot, and the server
+reads and writes each player's data, statistics and advancements through it instead of the
+files in `players/`. A join waits for the store's answer and is refused when it cannot read the
+player, so nothing is ever saved over data that could not be read.
 
 Vanilla, Paper and Spigot cannot read the own format: an own-format world copied into them is
 generated anew. Use `soulshale export` (below) first. As a reminder, Soulshale keeps a short
@@ -37,7 +44,6 @@ the file as of its last completed save.
 | `soulshale convert [--to soulshale\|anvil]` | Converts a stopped world into the given format (default: `storage.world-format`). |
 | `storage.convert-world = true` | The same at startup, before the world loads. |
 | `soulshale export <folder> [--to anvil\|soulshale]` | Writes a copy of the world in the other format into `<folder>`: by default a Vanilla (Anvil) copy of an own-format world, with `--to soulshale` an own-format copy of an Anvil world. Every file is copied, every record verified; the world itself stays unchanged. |
-| `soulshale trim [--confirm]` | Removes chunks players only passed through from a stopped world ([Trimming barely visited chunks](#trimming-barely-visited-chunks)). |
 | `soulshale upgrade-world` | Rewrites every chunk of an own-format world that an older Minecraft version wrote (otherwise chunks are upgraded when they are saved). |
 
 A conversion never risks the original: the new files are written next to the old ones, read
@@ -45,14 +51,75 @@ back and compared record by record before the switch. Then the originals are mov
 `world-format-backup/<time>/` (`storage.keep-converted-files`, on by default) or deleted. If the
 check fails, the world stays as it was and the server starts with it.
 
+Converting an Anvil world to the own format pays off: in a measurement on a Paper world of
+66,000 chunks, reading a chunk took 0.22 instead of 0.38 ms and saving it 0.08 instead of
+0.51 ms, 12–31 % less CPU per loaded chunk. A server that starts on an Anvil world while
+`storage.world-format = "soulshale"` says so in one log line with the command; it never converts
+on its own.
+
+Paper does not mark the light it stores as complete (`isLightOn = 0`), so every chunk of a Paper
+world is lit again and saved again when it first loads (about 0.8 ms per chunk). The conversion
+to the own format does this once: each such chunk whose eight neighbours are stored full chunks
+gets the light the server would compute for it when it loads, cell by cell the same, and is
+stored as lit. Chunks at the edge of the generated area and chunks Vanilla stored as lit are
+converted as they are. The log line of the conversion counts the chunks it lit.
+
 A conversion that stopped (killed, disk full, an unreadable chunk) is resumed by running it
 again: files that were already verified and whose original did not change since are kept. One
 that stopped after every file was verified is finished at the next start. Dimensions of the
 world's enabled data packs are converted and exported with the others; a world with dimension
-folders the server does not load (those of a removed data pack) is not converted.
+folders the server does not load (those of a removed data pack) is not converted. An [extra
+world](#extra-worlds) in a dimension folder (one with its own world settings) is not part of the
+default world: it is converted on its own when it loads, and `soulshale export` leaves it out
+like an extra world in a folder beside the default world.
 
 An own-format world written by an older Minecraft version is read by newer servers (block and
 entity ids are mapped by name); a world of a newer version is refused.
+
+### Worlds from before 1.20
+
+Worlds and chunks from Minecraft 1.20 on are upgraded when they load. A world last saved by an
+older version (1.12 to 1.19) is upgraded once at start; with `storage.upgrade-old-worlds = false`
+it is refused instead, and nothing in it is changed (see
+[Worlds of older Minecraft versions](#worlds-of-older-minecraft-versions)). A newer world can
+still hold single chunks that no version since 1.20 has loaded. Such a chunk is refused when
+it would load: the log names the chunk, the world folder and the dimension, and the chunk stays
+unloaded. It is never generated again and never saved, so its data on disk stays as it is.
+Players see a gap there, and new chunks right next to it are not generated. For both cases,
+stop the server, open the world once with the matching Vanilla server
+(`java -jar server.jar --forceUpgrade`), and start Soulshale again.
+
+## Worlds of older Minecraft versions
+
+| Last saved by | What happens at startup |
+|---|---|
+| Minecraft 1.20 or later | The world is opened as it is; chunks, entities and player data of older versions are upgraded when they load, like Vanilla does. |
+| Minecraft 1.12 to 1.19 | The server upgrades the whole world once before it loads (below; `storage.upgrade-old-worlds`, on by default). With the switch off the world is refused and nothing is changed. |
+| Before 1.12 | Refused. Open the world once with the Vanilla server of this version (`java -jar server.jar --forceUpgrade`) and start again. |
+
+The upgrade of a 1.12–1.19 world does what Vanilla's `--forceUpgrade` does, in Soulshale and
+without Java: the 1.13 block changes, the new chunk format and height of 1.18, block entities,
+entities, items, signs, books, maps, animals and villagers, the Nether and the End, `level.dat`
+and the player data. It runs once, at the first start with the old world:
+
+- **The original is kept.** The server writes an upgraded copy next to the world folder
+  (`<level>.upgrading/`) and reads the original only. When the copy is complete, the original
+  folder is renamed into `<level>-before-upgrade-<data version>/` and the copy takes its place.
+  Spigot worlds' `<level>_nether/` and `<level>_the_end/` are upgraded the same way. Delete the
+  backup folder once the world works.
+- **Nothing is guessed.** If anything cannot be converted safely, the start stops with a list of
+  the chunks and the reason (for example blocks of a mod, a damaged chunk, a customized world),
+  the copy is removed and the world stays as it was.
+- **Interrupted?** Start again: a copy that was not complete is made again; a complete one is put
+  in place.
+- It needs as much free disk space as the world takes, and some time for large worlds (several
+  region files are upgraded at the same time).
+- Not upgraded: statistics and advancements (they are kept), and [extra worlds](#extra-worlds);
+  upgrade those once with Vanilla `--forceUpgrade`.
+
+Every night, worlds of every version from 1.12 to 1.19 are upgraded once by Vanilla and once by
+Soulshale and compared block by block, with block entities, entities and their items. The switch
+is on by default because these comparisons are free of differences.
 
 ## Folder layouts
 
@@ -76,21 +143,34 @@ between Soulshale and Paper or Spigot without manual moving (Anvil format, or af
 ## Extra worlds
 
 Besides the default world (`level-name` with its Overworld, Nether and End) a server can run
-more independent worlds at once, like Multiverse on Paper. Each one is a single dimension with
-its own folder, as Bukkit keeps a world:
+more independent worlds at once, like Multiverse on Paper. Each one is a single dimension. A new
+one is stored as Paper 26 stores the worlds it creates, as a dimension folder of the default
+world, so a server folder moves between Soulshale and Paper 26 as it is:
 
-| File | What |
+| File in `<level>/dimensions/minecraft/<name>/` | What |
 |---|---|
-| `<name>/level.dat` | Its name and spawn. |
-| `<name>/data/minecraft/world_gen_settings.dat` | Its seed and generator (Vanilla's file). |
-| `<name>/dimensions/minecraft/<name>/` | Its chunks, entities and POI, in the format it was found in (new worlds in `storage.world-format`). |
-| `<name>/session.lock` | Held while it is loaded. |
+| `region/`, `entities/`, `poi/` | Its chunks, entities and POI, in `storage.world-format` (Paper reads the Anvil format). |
+| `data/minecraft/world_gen_settings.dat` | Its seed and generator (Vanilla's file; the dimension under the Vanilla key of its environment, as Paper reads it). |
+| `data/paper/level_overrides.dat` | Its spawn (Paper's file, also its game time, game mode and difficulty for Paper). |
+| `data/` | Its other saved data (raids, chunk tickets, ...). |
+| `level.dat` | Soulshale's: its name and its [stored generator choice](#world-generators); Paper and Vanilla ignore it. |
+| `session.lock` | Held while it is loaded. |
 
-A world Paper 26 created (with Multiverse or a plugin) is a dimension folder of the default
-world instead, `<level>/dimensions/minecraft/<name>/` with its chunks and its own `data/`
-directly in it: when `<name>/` holds no world, Soulshale opens it there, in place, with the
-spawn of Paper's `data/paper/level_overrides.dat`. A world a Bukkit server created keeps
-Vanilla's dimension keys in its files; the one of its environment is used.
+`level.dat` and the world settings are written as soon as the world is created, so plugins that
+check the folder (Multiverse-Core) see a world also when the server stopped before its first
+save. Paper and Multiverse-Core look for a world's folder there (`World.getWorldFolder` is that
+folder); the default world's own dimensions, `level.dat` and `world_gen_settings.dat` stay as
+they are, and Vanilla does not see the extra world.
+
+A world saved in its own folder `<name>/` before (by an older Soulshale, Spigot or CraftBukkit:
+`<name>/level.dat`, `<name>/data/minecraft/world_gen_settings.dat`, chunks in
+`<name>/dimensions/minecraft/<name>/`) stays there and loads from there; it is never moved. A
+folder `<level>/dimensions/minecraft/<name>/` that holds no world (empty, or leftovers without
+world settings, `level.dat` or chunks) would hide such a world from plugins that look in the
+dimension folder first, so at the start an empty one is removed and one with leftovers moved
+aside to `<name>.moved-<seconds>/` (both logged). A world Paper 26 created opens in place, with
+the spawn of `data/paper/level_overrides.dat`; a world a Bukkit server created keeps Vanilla's
+dimension keys in its files, the one of its environment is used.
 
 Its dimension key is `minecraft:<name in lower case>` (for `/execute in`, `/tp` and data
 packs), and its rules come from `[worlds."minecraft:<name>"]` like those of any dimension.
@@ -118,7 +198,8 @@ Plugins create, load and unload extra worlds while the server runs (`Server::cre
 `load_world`, `unload_world`; events `on_world_load` and `on_world_unload`) and move players
 between worlds (`Server::move_player`). A world loads in the next global phase (the server
 thread waits for its spawn area, like Bukkit's `createWorld`); unloading saves it, releases its
-folder and frees its memory, and is refused while players are in it. Each world ticks on its
+folder and frees its memory, and is refused while players are in it. A plugin that deletes an
+unloaded world (Multiverse's `/mv delete`) removes its folder. Each world ticks on its
 own thread with `performance.tick.parallel-dimensions`, like every dimension.
 
 **Portals and respawns** work as on Spigot: a nether portal in an extra world leads to the
@@ -163,6 +244,39 @@ generator = "bukkit:VoidGen"           # a Bukkit plugin's getDefaultWorldGenera
 - `world_gen_settings.dat` of a world with a plugin generator keeps Vanilla's terrain, so
   Vanilla and other servers can open it.
 
+## Data packs
+
+Data packs in the world's `datapacks/` folder (folders or zip files) load as in Vanilla: a new
+pack is enabled at the start and by `/reload`, `/datapack` enables and disables packs, and the
+selection is kept in `level.dat`.
+
+A file of a reloadable registry that cannot be loaded (a loot table, predicate, item modifier,
+context provider, slot source, advancement or recipe with broken JSON, a missing field or an old
+format, such as a predicate with `condition` instead of `type`) is a registry loading error. As
+in Vanilla it fails the whole load, not just that file. The server log lists every broken file
+by registry and id:
+
+```
+Registry loading errors:
+> Errors in registry minecraft:predicate:
+>> Errors in element orbital:c_nuke: missing field `type`
+```
+
+- **At the start** the server then stops with `Failed to load datapacks, can't proceed with
+  server load. You can either fix your datapacks or reset to vanilla with --safeMode`. Fix or
+  remove the pack, or start once with `soulshale run --safeMode`: only the Vanilla data pack (and
+  the feature packs the world needs) is loaded. The other packs stay in the folder and are not
+  disabled, so the next normal start or `/reload` enables them again.
+- **`/reload`**, `/datapack enable` and a plugin's `Bukkit.reloadData()` fail with "Reload
+  failed; keeping old data": the packs, functions, loot tables, recipes and advancements loaded
+  before stay. The selection in `level.dat` stays as it was, so the next `/reload` tries the
+  pack again once it is fixed.
+
+A function file that does not parse only leaves out that function (`Failed to load function`),
+and a broken tag file only that tag, both logged, as in Vanilla. Broken JSON in the other
+registries of data packs (biomes, dimensions, structures, variants and the rest, which load only
+at the start) stops the start.
+
 ## Saving
 
 - **Autosave** runs at Vanilla's interval (every 5 minutes of game time, or
@@ -181,7 +295,8 @@ generator = "bukkit:VoidGen"           # a Bukkit plugin's getDefaultWorldGenera
   server keeps running and logs the error, and every save tries them again until the disk takes
   them. Records written before stay intact.
 - **Damaged files** are never saved over without a copy: an unreadable chunk, entity or POI
-  record goes to `<dimension>/unreadable/` before the chunk is generated again, a damaged
+  record goes to `<dimension>/unreadable/` before the chunk is generated again (a chunk from
+  before 1.20 is not generated again at all, see [above](#worlds-from-before-120)), a damaged
   own-format region file is kept as `<file>.damaged-<time>`, and a damaged `level.dat`, player,
   statistics, advancements or saved data file as `<file>.corrupted-<hash>`.
 - **Oversized records:** a chunk, entity or player record above 100 MiB uncompressed is not
@@ -205,7 +320,10 @@ covers and how much disk space they take (see [Commands](commands.md)):
 ```
 
 - The chunks are generated exactly as when players walk there (the same generator, structures,
-  light), saved and unloaded again, so memory use stays flat however large the area is.
+  light), saved and unloaded again, so memory use stays flat however large the area is. It
+  goes in a spiral from the center and, once a ring of the spiral takes longer than chunks stay
+  loaded, region by region (32 × 32 chunks) around it, so the neighbours a chunk needs are
+  still in memory.
 - Chunks that exist are skipped from the region index without loading them; a stopped
   pregeneration (`pause`, `cancel`, a restart) costs nothing to start again. In Anvil worlds
   every stored chunk counts as generated, since their index keeps no generation status.
@@ -220,48 +338,17 @@ covers and how much disk space they take (see [Commands](commands.md)):
 - Plugins that pregenerate (Chunky through the Paper layer, native plugins through the plugin
   API) keep working as before.
 
-## Forks: test copies of a world
-
-`/soulshale fork <world> [<name>]` copies a running world into a separate world to try builds,
-redstone or plugins without risk, and `/soulshale fork delete <name>` removes it again (see
-[Commands](commands.md)):
-
-```text
-/soulshale fork minecraft:overworld redstone-test
-/soulshale fork tp redstone-test
-/soulshale fork reset redstone-test
-/soulshale fork delete redstone-test
-```
-
-- The source is saved in its normal save round, so the server does not stall, and then copied
-  on a background thread; players can keep playing in it. Region files are copied while no
-  chunk is written into them, so every chunk in the fork is complete. On file systems with
-  copy-on-write (Btrfs, XFS, ZFS) the copy shares the data blocks with the source: it is
-  nearly instant and takes no extra space until either world changes. Elsewhere the files are
-  copied in full.
-- Nothing is written into the source world. The fork is an extra world in its own folder
-  `<name>/` next to the default world, with the source's seed, generator and spawn, so chunks
-  generated in the fork match the source. One dimension is copied per fork (the overworld,
-  the nether, the end or an extra world).
-- The fork is marked by the file `soulshale-fork.json` in its folder. Only folders with it can
-  be reset or deleted with the command; the default world and the worlds of `[extra-worlds]`
-  never can. Forks load again at the next start.
-- **Players and inventories:** players keep their inventory, experience and advancements in a
-  fork (they are the same players), but the world is a separate copy: blocks, chests and
-  entities changed there stay there. Items taken out of a fork's chests come back with the
-  player. With `creative` (`/soulshale fork <world> <name> creative`) visitors play in creative
-  mode inside the fork; the game mode they had before comes back when they arrive in or join
-  any other world (kept in `soulshale-forks.json` across restarts).
-- Backups leave forks out (`backup.skip-forks = true`).
-
 ## Trimming barely visited chunks
 
-Players who explore leave behind many chunks they only flew or rode past. `/soulshale trim`
-removes such chunks to save disk space; when someone comes back, they are generated again
-from the world seed, the same as before. A chunk is only removed when its stored data shows
+Players who explore leave behind many chunks they only flew or rode past. The first-party
+plugin `soulshale-trim` (`/trim`) removes such chunks to save disk space; when someone comes
+back, they are generated again from the world seed, the same as before. It is not part of the
+server: put its package (`<release>-trim.soul` of a release) into `plugins/`. The plugin never
+touches a world file itself: it asks the server (plugin interface `soulshale.trim`), which
+judges, stores and removes the chunks. A chunk is only removed when its stored data shows
 nothing of players:
 
-- players spent at most `trim.max-inhabited-seconds` (10 seconds) near it (Vanilla's
+- players spent at most `max-inhabited-seconds` (10 seconds) near it (Vanilla's
   `InhabitedTime`, counted while a player is within 128 blocks): flying past with elytra stays
   below that, while walking, riding, building or mining near a chunk take longer;
 - no block entity players made or used: signs, banners, player heads, beacons, shulker boxes,
@@ -272,20 +359,20 @@ nothing of players:
   named, tamed, leashed, saddled, persistent, from a bucket, built by players or a villager
   that traded;
 - no data of plugins or mods, and every record of it is readable;
-- the block log ([block log](commands.md#block-log)) recorded no change in it;
-- it is not within `trim.protect-radius` chunks (4) of a place of players: their respawn points
+- it is not within `protect-radius` chunks (4) of a place of players: their respawn points
   (beds, respawn anchors), last positions and death locations, lit nether portals and
-  lodestones; not within `trim.spawn-radius` chunks (16) of the world spawn (in the End of
-  0 0); not loaded and no player within the view distance.
+  lodestones; not within `spawn-radius` chunks (16) of the world spawn (in the End of
+  0 0); not loaded and no player within the view distance;
+- its records are still the ones the scan looked at: a chunk saved after the scan stays.
 
-Pregenerated chunks nobody visited are removed as well. Worlds of plugin generators are not trimmed: they may not generate removed chunks the same way
-again.
+Pregenerated chunks nobody visited are removed as well. Worlds of plugin generators are not
+trimmed: they may not generate removed chunks the same way again.
 
 ```text
-/soulshale trim start minecraft:overworld
-/soulshale trim confirm
-/soulshale trim status
-/soulshale trim undo
+/trim start minecraft:overworld
+/trim confirm
+/trim status
+/trim undo
 ```
 
 - `start` only looks: it shows the chunks to remove, their area and the disk space freed, how
@@ -293,26 +380,23 @@ again.
   there). `inhabited <seconds>` uses another limit for this trim. Nothing changes before
   `confirm` (within 30 minutes).
 - The trim works region by region in the background and waits while ticks get slow. For each
-  region it reads the chunks again, judges them again, writes them into the undo store
-  (`trim/` in the server folder) and syncs it, and only then removes them, where the world did
-  not save them meanwhile; then the region files are rewritten without the removed chunks, into
-  a new file that replaces the old one only when it is complete, so a crash leaves the old or
-  the new file. Its progress survives restarts.
-- `trim undo` puts the chunks of the newest trim back where no chunk was generated meanwhile.
-  The undo store is kept for `trim.keep-days` days (14) or until `trim purge`.
+  region the server reads the chunks again, judges them again, writes them into the undo
+  store (`trim/` in the server folder) and syncs it, and only then removes them on the world's
+  thread, where they are not loaded, no player is near and the world did not save them
+  meanwhile; then the region files are rewritten without the removed chunks, into a new file
+  that replaces the old one only when it is complete, so a crash leaves the old or the new
+  file. Its progress survives restarts.
+- `/trim undo` puts the chunks of the newest trim back where no chunk was generated meanwhile.
+  The undo store is kept for `keep-days` days (14) or until `/trim purge`.
 - The trim refuses to start when the disk has too little free space for the undo store. Before
   the first trim of a world a named backup `pre-trim` is made when backups are set up
-  (`backup.interval`, `trim.backup-first`).
+  (`backup.interval`, the plugin's `backup-first`).
 - The world must stay in its format between a trim and its undo.
 
-From the command line, while the server is stopped:
-
-```sh
-soulshale trim                      # shows what a trim would remove
-soulshale trim --confirm            # trims (and finishes an interrupted trim first)
-soulshale trim undo --world minecraft:overworld
-soulshale trim purge
-```
+The settings are in `plugins/soulshale-trim/config.toml` (an environment variable
+`SOULSHALE_TRIM__<KEY>`, e.g. `SOULSHALE_TRIM__KEEP_DAYS`, wins over the file). A `[trim]`
+section of an older `soulshale.toml` moves there once at the start; undo stores of trims made
+before stay usable.
 
 ## Backups
 

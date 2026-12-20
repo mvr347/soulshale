@@ -2,18 +2,22 @@
 //! `MossyCarpetBlock.placeAt`.
 
 use serde_json::Value;
+use soulshale_base::BlockPos;
 use soulshale_base::random::RandomSource;
-use soulshale_base::{BlockPos, Direction};
+use soulshale_data::block::property::{BOTTOM, DOUBLE_BLOCK_HALF, WATERLOGGED};
+use soulshale_data::block::values::DoubleBlockHalf;
 use soulshale_data::block::{BlockId, BlockState, ids};
 
 use super::multiface::can_attach_at;
-use super::util::{HORIZONTAL, bool_value, is_water, with, with_bool};
+use super::util::{HORIZONTAL, is_water};
 use crate::Error;
-use crate::behaviour::{can_be_replaced, can_survive};
 use crate::feature::region::WorldGenRegion;
 use crate::feature::{
     BlockStateProvider, FeatureContext, FeatureParser, FeatureType, bool_or, field,
 };
+use soulshale_block::wall_side_property;
+use soulshale_block::{can_be_replaced, can_survive};
+use soulshale_data::block::values::WallSide;
 
 /// `simple_block`: one block from a provider if it can survive; double plants get both halves,
 /// pale moss carpets their side growth.
@@ -41,6 +45,15 @@ impl FeatureType for SimpleBlockFeature {
         if !can_survive(ctx.level, state, origin) {
             return false;
         }
+        // The level and the feature share one random. Neighbour updates (e.g. a
+        // displaced berry bush dropping berries) draw before the next placement.
+        let swap_random = |ctx: &mut FeatureContext<'_, '_>| {
+            if let Some(level) = ctx.level.live_level().and_then(|l| l.shared_random())
+                && let Some(random) = ctx.random.legacy_mut()
+            {
+                std::mem::swap(level, random);
+            }
+        };
         let block = state.block();
         if is_double_plant(block) {
             let above = ctx.level.block(origin.offset(0, 1, 0));
@@ -49,12 +62,16 @@ impl FeatureType for SimpleBlockFeature {
             {
                 return false;
             }
+        }
+        swap_random(ctx);
+        if is_double_plant(block) {
             place_double_plant(ctx.level, state, origin, 2);
         } else if block == ids::PALE_MOSS_CARPET {
             place_mossy_carpet(ctx.level, origin, 2);
         } else {
             ctx.level.set_block(origin, state, 2);
         }
+        swap_random(ctx);
         if self.schedule_tick {
             let placed = ctx.level.block(origin).block();
             ctx.level.schedule_block_tick(origin, placed);
@@ -87,8 +104,8 @@ fn copy_waterlogged_from(
     pos: BlockPos,
     state: BlockState,
 ) -> BlockState {
-    if state.value("waterlogged").is_some() {
-        with_bool(state, "waterlogged", is_water(level.fluid(pos)))
+    if state.get(WATERLOGGED).is_some() {
+        state.set(WATERLOGGED, is_water(level.fluid(pos)))
     } else {
         state
     }
@@ -102,25 +119,23 @@ pub(crate) fn place_double_plant(
     update_flags: i32,
 ) {
     let upper = lower.offset(0, 1, 0);
-    let lower_state = copy_waterlogged_from(level, lower, with(state, "half", "lower"));
+    let lower_state = copy_waterlogged_from(
+        level,
+        lower,
+        state.set(DOUBLE_BLOCK_HALF, DoubleBlockHalf::Lower),
+    );
     level.set_block(lower, lower_state, update_flags);
-    let upper_state = copy_waterlogged_from(level, upper, with(state, "half", "upper"));
+    let upper_state = copy_waterlogged_from(
+        level,
+        upper,
+        state.set(DOUBLE_BLOCK_HALF, DoubleBlockHalf::Upper),
+    );
     level.set_block(upper, upper_state, update_flags);
-}
-
-/// `MossyCarpetBlock.PROPERTY_BY_DIRECTION` for a horizontal direction.
-fn wall_property(direction: Direction) -> &'static str {
-    match direction {
-        Direction::North => "north",
-        Direction::East => "east",
-        Direction::South => "south",
-        _ => "west",
-    }
 }
 
 /// `MossyCarpetBlock.BASE` (`bottom`).
 fn is_base(state: BlockState) -> bool {
-    bool_value(state, "bottom")
+    state.flag(BOTTOM)
 }
 
 /// `MossyCarpetBlock.hasFaces`.
@@ -128,7 +143,7 @@ fn has_carpet_faces(state: BlockState) -> bool {
     is_base(state)
         || HORIZONTAL
             .iter()
-            .any(|&d| state.value(wall_property(d)) != Some("none"))
+            .any(|&d| state.get(wall_side_property(d)) != Some(WallSide::None))
 }
 
 /// `MossyCarpetBlock.getUpdatedState(state, level, pos, createSides)`.
@@ -142,33 +157,35 @@ fn updated_carpet_state(
     let mut below: Option<BlockState> = None;
     let create_sides = create_sides || is_base(state);
     for direction in HORIZONTAL {
-        let property = wall_property(direction);
+        let property = wall_side_property(direction);
         // `canSupportAtFace`: never for up, which is not horizontal anyway.
         let mut side = if can_attach_at(level, pos, direction) {
             if create_sides {
-                "low"
+                WallSide::Low
             } else {
-                state.value(property).unwrap_or("none")
+                state.get(property).unwrap_or(WallSide::None)
             }
         } else {
-            "none"
+            WallSide::None
         };
-        if side == "low" {
+        if side == WallSide::Low {
             let above = *above.get_or_insert_with(|| level.block(pos.offset(0, 1, 0)));
             if above.block() == ids::PALE_MOSS_CARPET
-                && above.value(property) != Some("none")
+                && above.get(property) != Some(WallSide::None)
                 && !is_base(above)
             {
-                side = "tall";
+                side = WallSide::Tall;
             }
             if !is_base(state) {
                 let below = *below.get_or_insert_with(|| level.block(pos.offset(0, -1, 0)));
-                if below.block() == ids::PALE_MOSS_CARPET && below.value(property) == Some("none") {
-                    side = "none";
+                if below.block() == ids::PALE_MOSS_CARPET
+                    && below.get(property) == Some(WallSide::None)
+                {
+                    side = WallSide::None;
                 }
             }
         }
-        state = with(state, property, side);
+        state = state.set(property, side);
     }
     state
 }
@@ -182,13 +199,13 @@ fn carpet_topper(level: &mut WorldGenRegion<'_>, pos: BlockPos) -> BlockState {
     if (carpet_above && is_base(previous)) || (!carpet_above && !can_be_replaced(previous)) {
         return BlockState::AIR;
     }
-    let no_base = with_bool(ids::PALE_MOSS_CARPET.default_state(), "bottom", false);
+    let no_base = ids::PALE_MOSS_CARPET.default_state().set(BOTTOM, false);
     let mut state = updated_carpet_state(level, no_base, above, true);
     let random = level.random();
     for direction in HORIZONTAL {
-        let property = wall_property(direction);
-        if state.value(property) != Some("none") && !random.next_boolean() {
-            state = with(state, property, "none");
+        let property = wall_side_property(direction);
+        if state.get(property) != Some(WallSide::None) && !random.next_boolean() {
+            state = state.set(property, WallSide::None);
         }
     }
     if has_carpet_faces(state) && state != previous {

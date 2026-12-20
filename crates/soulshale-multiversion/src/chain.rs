@@ -27,6 +27,10 @@ pub(crate) trait ClientboundStep: Send + std::fmt::Debug {
 
     /// The older id of a newer entity type id.
     fn entity_type_older(&self, new: i32) -> Option<i32>;
+
+    /// Packets the step held back to send once per write batch (recipe unlocks), in its older
+    /// version, into `out`.
+    fn flush(&mut self, _out: &mut Vec<Vec<u8>>) {}
 }
 
 /// Most entities a connection keeps the type of (more than any client sees at once).
@@ -118,7 +122,12 @@ impl Adapter {
         }
         // The newest step keeps every item component for its own clients; below it only the
         // ones the older steps translate survive.
-        let (cb, sb) = crate::v26_2::open(!cbs.is_empty());
+        if version.protocol <= crate::generated::v26_2::PROTOCOL {
+            let (cb, sb) = crate::v26_2::open(!cbs.is_empty());
+            cbs.push(cb);
+            sbs.push(sb);
+        }
+        let (cb, sb) = crate::v26_3::open(!cbs.is_empty());
         cbs.push(cb);
         sbs.push(sb);
         let replies = Arc::new(Replies::default());
@@ -273,7 +282,7 @@ impl ServerboundHalf {
             if !keep {
                 return Ok(false);
             }
-            std::mem::swap(&mut input, &mut output);
+            (input, output) = (output, input);
             in_a = !in_a;
         }
         let id = packet_id(input)?;
@@ -367,6 +376,30 @@ impl ClientboundHalf {
     pub fn pending(&mut self) -> Option<&[u8]> {
         self.held = self.pending.pop_front()?;
         Some(&self.held)
+    }
+
+    /// Packets the steps held back until the end of a write batch (one server tick): call
+    /// before writing what was translated, then take them from [`Self::pending`].
+    pub fn flush(&mut self) {
+        let mut held = Vec::new();
+        for k in (0..self.steps.len()).rev() {
+            let mut bodies = Vec::new();
+            if let Some(step) = self.steps.get_mut(k) {
+                step.flush(&mut bodies);
+            }
+            held.extend(bodies.into_iter().map(|body| (k, body)));
+        }
+        if held.is_empty() {
+            return;
+        }
+        // `run_extra` takes the queue from its end.
+        let queue = held.into_iter().rev().collect();
+        if let Err(e) = self.run_extra(self.state, queue) {
+            log::debug!(
+                "multiversion: dropped held packets for {}: {e}",
+                self.version.id
+            );
+        }
     }
 
     /// Runs packets steps sent in addition through the steps below the one that sent them.
@@ -479,7 +512,7 @@ impl ClientboundHalf {
                 if !kept {
                     break;
                 }
-                std::mem::swap(&mut input, &mut output);
+                (input, output) = (output, input);
                 in_a = !in_a;
             }
         }

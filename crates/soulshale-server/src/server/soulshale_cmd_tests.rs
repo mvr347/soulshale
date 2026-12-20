@@ -2,6 +2,8 @@
 //! every world between the ticks, the profiler writes its report, and the commands only
 //! exist where they should. No Vanilla data: the texts are the English fallbacks.
 
+use std::sync::mpsc;
+
 use super::*;
 
 fn start(name: &str, toml: &str) -> (PathBuf, Server) {
@@ -36,7 +38,7 @@ fn run(server: &mut Server, line: &str, until: &str) -> String {
         Worlds::Sequential(worlds) => worlds[0].as_mut().unwrap(),
         Worlds::Parallel(_) => panic!("sequential worlds"),
     };
-    crate::commands::run_collected(world, &global, line, &buffer);
+    crate::commands::run_collected(world, &global.parts(), line, &buffer);
     let deadline = Instant::now() + Duration::from_secs(20);
     while !buffer.text().contains(until) && Instant::now() < deadline {
         step(server);
@@ -51,11 +53,11 @@ fn soulshale_commands_answer() {
         step(&mut server);
     }
     let help = run(&mut server, "soulshale", "Page");
-    assert!(help.contains("--- Soulshale commands (1/5) ---"), "{help}");
+    assert!(help.contains("--- Soulshale commands (1/3) ---"), "{help}");
     assert!(help.contains("/soulshale profile [<seconds>] - "), "{help}");
-    let page = run(&mut server, "soul help 4", "Page");
+    let page = run(&mut server, "soul help 3", "Page");
     assert!(
-        page.contains("(4/5)") && page.contains("/soulshale dump"),
+        page.contains("(3/3)") && page.contains("/soulshale dump"),
         "{page}"
     );
     let usage = run(&mut server, "soul debug", "Usage");
@@ -73,7 +75,7 @@ fn soulshale_commands_answer() {
 
     let tps = run(&mut server, "soulshale:tps", "TPS");
     assert!(tps.starts_with("TPS from last 5s, 1m, 5m: "), "{tps}");
-    let mspt = run(&mut server, "soul mspt", "◴");
+    let mspt = run(&mut server, "soulshale:mspt", "◴");
     assert!(mspt.contains("Server tick times (avg/min/max)"), "{mspt}");
     // Plain `/tps` only with the Paper commands.
     let plain = run(&mut server, "tps", "");
@@ -127,7 +129,7 @@ fn soulshale_commands_answer() {
     assert!(text.contains("Tick phases:"), "{text}");
     // The chat shows only the top phases; the report lists all of them.
     assert!(text.contains("overworld: "), "{text}");
-    assert!(!server.global.diagnostics.profiler.is_active());
+    assert!(!server.global.diagnostics.stats.profiler.is_active());
 
     server.stop();
     drop(server);
@@ -135,10 +137,10 @@ fn soulshale_commands_answer() {
 }
 
 #[test]
-fn paper_profile_has_plain_tps_and_mspt() {
+fn balanced_profile_has_plain_tps_and_mspt() {
     let (dir, mut server) = start(
-        "paper",
-        "profile = \"paper\"\n[performance.tick]\nparallel-dimensions = false\n",
+        "balanced",
+        "profile = \"balanced\"\n[performance.tick]\nparallel-dimensions = false\n",
     );
     step(&mut server);
     let tps = run(&mut server, "tps", "TPS");
@@ -160,7 +162,11 @@ fn console_completion_suggests_from_the_tree() {
         let (tx, rx) = mpsc::channel();
         let input = input.to_owned();
         server.handle().run_global(move |s| {
-            let _ = tx.send(crate::commands::console_suggestions(s.global(), &input));
+            let _ = tx.send(crate::commands::console_suggestions(
+                &s.global().parts(),
+                &**s.frame(),
+                &input,
+            ));
         });
         step(server);
         rx.recv_timeout(Duration::from_secs(5)).expect("an answer")
@@ -177,18 +183,92 @@ fn console_completion_suggests_from_the_tree() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The control socket's `suggest`: character offsets, spaces at the end count, blocked commands
+/// only for the `admin` source; `run` with `colors` keeps the colours as `§` codes.
+#[test]
+fn control_socket_suggests_without_blocked_commands() {
+    let (dir, mut server) = start(
+        "control-suggest",
+        "profile = \"vanilla\"\n[commands]\nblocked = [\"stop\"]\n",
+    );
+    step(&mut server);
+    let ask = |server: &mut Server, request: serde_json::Value| {
+        let (tx, rx) = mpsc::channel();
+        server.handle().control(
+            &request,
+            Box::new(move |answer| {
+                let _ = tx.send(answer);
+            }),
+        );
+        step(server);
+        rx.recv_timeout(Duration::from_secs(5)).expect("an answer")
+    };
+    let answer = ask(
+        &mut server,
+        serde_json::json!({"op": "suggest", "line": "gamemode cr"}),
+    );
+    assert_eq!(answer["start"], 9);
+    assert_eq!(answer["suggestions"], serde_json::json!(["creative"]));
+    let answer = ask(
+        &mut server,
+        serde_json::json!({"op": "suggest", "line": "st"}),
+    );
+    assert!(
+        !answer["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "stop"),
+        "{answer}"
+    );
+    let answer = ask(
+        &mut server,
+        serde_json::json!({"op": "suggest", "line": "st", "source": "admin"}),
+    );
+    assert!(
+        answer["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "stop"),
+        "{answer}"
+    );
+    let answer = ask(
+        &mut server,
+        serde_json::json!({"op": "suggest", "line": "gamerule "}),
+    );
+    assert_eq!(answer["start"], 9);
+    assert!(
+        answer["suggestions"].as_array().unwrap().len() > 10,
+        "{answer}"
+    );
+    let answer = ask(
+        &mut server,
+        serde_json::json!({"op": "run", "line": "soulshale version", "colors": true}),
+    );
+    assert!(answer["feedback"].to_string().contains('§'), "{answer}");
+    let answer = ask(
+        &mut server,
+        serde_json::json!({"op": "run", "line": "soulshale version"}),
+    );
+    assert!(!answer["feedback"].to_string().contains('§'), "{answer}");
+    server.stop();
+    drop(server);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_plugin_command_runs_at_once_with_its_result() {
     // A plugin's command runs now (`soulshale.commands.run`, #600): the result comes back at
     // once and the next line sees what the previous one did.
-    use crate::commands::plugin_run::{self, Sender};
+    use crate::plugins::plugin_run::{self, Sender};
     let (dir, mut server) = start("plugin-run", "profile = \"vanilla\"\n");
-    let global = Arc::clone(&server.global);
+    let frame = Arc::clone(&server.frame);
     let world = match &mut server.worlds {
         Worlds::Sequential(worlds) => worlds[0].as_mut().unwrap(),
         Worlds::Parallel(_) => panic!("sequential worlds"),
     };
-    let mut run = |line: &str| plugin_run::run(world, &global, Sender::Console, line).unwrap();
+    let mut run = |line: &str| plugin_run::run(world, &*frame, Sender::Console, line).unwrap();
 
     let added = run("scoreboard objectives add t dummy");
     assert!(
@@ -263,7 +343,8 @@ fn schedule_commands_change_the_file_and_answer() {
     let (tx, rx) = mpsc::channel();
     server.handle().run_global(move |s| {
         let _ = tx.send(crate::commands::console_suggestions(
-            s.global(),
+            &s.global().parts(),
+            &**s.frame(),
             "soul schedule run ",
         ));
     });

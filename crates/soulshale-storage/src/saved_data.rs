@@ -23,16 +23,25 @@ use crate::writer::FileWriter;
 /// The file of saved data `id` (e.g. `minecraft:world_gen_settings`) below `dir`:
 /// `<dir>/data/<namespace>/<path>.dat`.
 pub fn saved_data_path(dir: &Path, id: &str) -> PathBuf {
-    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+    let (namespace, path) = soulshale_data::registry::split_identifier(id);
     dir.join("data").join(namespace).join(format!("{path}.dat"))
 }
 
-/// Reads the `data` compound of saved data `id` below `dir`; `None` if there is none.
+/// Reads the `data` compound of saved data `id` below `dir`, upgraded from the version that
+/// wrote it ([`crate::datafix::upgrade_saved_data`]; the file itself stays until the data
+/// changes, like Vanilla's); `None` if there is none.
 pub fn read_saved_data(dir: &Path, id: &str) -> io::Result<Option<Compound>> {
     let root = files::read_gzip_nbt(&saved_data_path(dir, id))?;
-    Ok(root.map(|mut root| match root.remove("data") {
-        Some(Tag::Compound(data)) => data,
-        _ => Compound::default(),
+    Ok(root.map(|mut root| {
+        let mut data = match root.remove("data") {
+            Some(Tag::Compound(data)) => data,
+            _ => Compound::default(),
+        };
+        let version = crate::datafix::data_version(&root);
+        if crate::datafix::is_old(version) {
+            crate::datafix::upgrade_saved_data(id, &mut data, version);
+        }
+        data
     }))
 }
 
@@ -59,6 +68,8 @@ pub trait SavedData: Send + Sync {
 pub struct SavedDataStore {
     dir: PathBuf,
     writer: FileWriter,
+    /// Pending writes and failures in this scope.
+    pub writes: crate::writer::WriteGroup,
     registered: Mutex<Vec<Arc<dyn SavedData>>>,
 }
 
@@ -76,6 +87,7 @@ impl SavedDataStore {
         SavedDataStore {
             dir: dir.into(),
             writer,
+            writes: crate::writer::WriteGroup::default(),
             registered: Mutex::new(Vec::new()),
         }
     }
@@ -102,11 +114,15 @@ impl SavedDataStore {
     pub fn write(&self, id: &str, data: Compound) {
         let dir = self.dir.clone();
         let id = id.to_owned();
-        self.writer.submit(move || {
-            if let Err(e) = write_saved_data(&dir, &id, data) {
-                log::error!("Could not save data {id}: {e}");
-            }
+        let key = format!("saved data {} {id}", dir.display());
+        self.writes.submit(&self.writer, key, move || {
+            write_saved_data(&dir, &id, data.clone())
         });
+    }
+
+    /// Waits until every write queued before this call is done.
+    pub fn flush(&self) {
+        self.writer.flush();
     }
 
     /// Queues the writes of every registered system whose data changed.
@@ -133,7 +149,7 @@ mod tests {
     struct Counter(AtomicBool);
 
     impl SavedData for Counter {
-        fn id(&self) -> &str {
+        fn id(&self) -> &'static str {
             "soulshale:counter"
         }
 
@@ -158,13 +174,13 @@ mod tests {
         let out = std::env::temp_dir().join(format!("soulshale-saved-rt-{}", std::process::id()));
         let mut count = 0;
         for scope in scopes {
-            let Ok(namespaces) = std::fs::read_dir(scope.join("data")) else {
+            let Ok(namespaces) = soulshale_platform::fs::read_dir(scope.join("data")) else {
                 continue;
             };
             for namespace in namespaces {
                 let namespace = namespace.unwrap();
                 let ns = namespace.file_name().into_string().unwrap();
-                for file in std::fs::read_dir(namespace.path()).unwrap() {
+                for file in soulshale_platform::fs::read_dir(namespace.path()).unwrap() {
                     let name = file.unwrap().file_name().into_string().unwrap();
                     let Some(path) = name.strip_suffix(".dat") else {
                         continue;
@@ -184,15 +200,16 @@ mod tests {
             }
         }
         assert!(count > 10, "only {count} files");
-        std::fs::remove_dir_all(&out).unwrap();
+        soulshale_platform::fs::remove_dir_all(&out).unwrap();
     }
 
     #[test]
     fn registered_data_is_written_when_dirty_and_others_are_untouched() {
         let dir = std::env::temp_dir().join(format!("soulshale-saved-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = soulshale_platform::fs::remove_dir_all(&dir);
         write_saved_data(&dir, "minecraft:raids", Compound::new().with("tick", 5)).unwrap();
-        let before = std::fs::read(saved_data_path(&dir, "minecraft:raids")).unwrap();
+        let before =
+            soulshale_platform::fs::read(saved_data_path(&dir, "minecraft:raids")).unwrap();
         let writer = FileWriter::start().unwrap();
         let store = SavedDataStore::new(&dir, writer.clone());
         store.register(Arc::new(Counter(AtomicBool::new(true))));
@@ -204,14 +221,14 @@ mod tests {
             store.read("soulshale:counter").unwrap(),
             Some(Compound::new().with("n", 7))
         );
-        std::fs::remove_file(&path).unwrap();
+        soulshale_platform::fs::remove_file(&path).unwrap();
         store.save();
         writer.flush();
         assert!(!path.exists());
         assert_eq!(
-            std::fs::read(saved_data_path(&dir, "minecraft:raids")).unwrap(),
+            soulshale_platform::fs::read(saved_data_path(&dir, "minecraft:raids")).unwrap(),
             before
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        soulshale_platform::fs::remove_dir_all(&dir).unwrap();
     }
 }

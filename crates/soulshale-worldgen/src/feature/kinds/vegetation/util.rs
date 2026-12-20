@@ -3,9 +3,9 @@
 //! iteration order of `java.util.HashSet<BlockPos>`.
 
 use serde_json::Value;
+use soulshale_base::jcast;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction};
-use soulshale_data::block::BlockState;
 use soulshale_data::fluid::FluidState;
 
 use crate::Error;
@@ -18,15 +18,10 @@ pub(crate) const HORIZONTAL: [Direction; 4] = [
     Direction::West,
 ];
 
-/// Registry id of `minecraft:flowing_water` in `minecraft:fluid`.
-const FLOWING_WATER: u16 = 1;
-/// Registry id of `minecraft:water` in `minecraft:fluid`.
-const WATER: u16 = 2;
-
 /// `Util.shuffle(list, random)`: Vanilla's Fisher–Yates variant (swap from the end).
 pub(crate) fn shuffle<T, R: RandomSource>(list: &mut [T], random: &mut R) {
     for i in (2..=list.len()).rev() {
-        let swap_to = random.next_int_bounded(i as i32) as usize;
+        let swap_to = jcast::index(random.next_int_bounded(jcast::len(i)));
         list.swap(i - 1, swap_to);
     }
 }
@@ -72,37 +67,20 @@ pub(crate) fn parse_block_pos(json: &Value) -> Result<BlockPos, Error> {
 
 /// `Vec3i.distManhattan`: the sum is taken in `float`, as Vanilla does.
 pub(crate) fn dist_manhattan(a: BlockPos, b: BlockPos) -> i32 {
-    let xd = (b.x.wrapping_sub(a.x) as f32).abs();
-    let yd = (b.y.wrapping_sub(a.y) as f32).abs();
-    let zd = (b.z.wrapping_sub(a.z) as f32).abs();
-    (xd + yd + zd) as i32
-}
-
-/// `state.setValue(property, value)`. A block without the property (a data pack's state where
-/// Vanilla throws and stops the server) keeps its state.
-pub(crate) fn with(state: BlockState, property: &str, value: &str) -> BlockState {
-    state.with(property, value).unwrap_or(state)
-}
-
-/// `state.setValue(property, flag)` for a boolean property (see [`with`]).
-pub(crate) fn with_bool(state: BlockState, property: &str, flag: bool) -> BlockState {
-    with(state, property, if flag { "true" } else { "false" })
-}
-
-/// `state.getValue(property)` of a boolean property; `false` if the state has none
-/// (`getValueOrElse(property, false)`).
-pub(crate) fn bool_value(state: BlockState, property: &str) -> bool {
-    state.value(property) == Some("true")
+    let xd = jcast::i2f(b.x.wrapping_sub(a.x)).abs();
+    let yd = jcast::i2f(b.y.wrapping_sub(a.y)).abs();
+    let zd = jcast::i2f(b.z.wrapping_sub(a.z)).abs();
+    jcast::f2i(xd + yd + zd)
 }
 
 /// `fluidState.is(FluidTags.WATER)`.
 pub(crate) fn is_water(fluid: FluidState) -> bool {
-    matches!(fluid.info().fluid, FLOWING_WATER | WATER)
+    crate::feature::kinds::terrain::is_water(fluid)
 }
 
-/// `fluidState.is(Fluids.WATER)`: the (source type) water fluid, not flowing water.
+/// Pre-26.4 `fluidState.is(Fluids.WATER)`, since 26.4 `isSourceOfType(Fluids.WATER)`.
 pub(crate) fn is_water_fluid(fluid: FluidState) -> bool {
-    fluid.info().fluid == WATER
+    crate::feature::kinds::terrain::is_still_water(fluid)
 }
 
 /// `fluidState.isSourceOfType(Fluids.WATER)`.
@@ -122,8 +100,8 @@ mod tests {
         let mut expected = [0, 1, 2, 3];
         let mut check = LegacyRandom::new(0);
         for i in (2..=4).rev() {
-            let j = check.next_int_bounded(i) as usize;
-            expected.swap(i as usize - 1, j);
+            let j = jcast::index(check.next_int_bounded(i));
+            expected.swap(jcast::index(i) - 1, j);
         }
         shuffle(&mut list, &mut random);
         assert_eq!(list, expected);

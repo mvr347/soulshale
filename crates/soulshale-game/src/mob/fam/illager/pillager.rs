@@ -1,5 +1,7 @@
 //! Pillagers: crossbows (`CrossbowAttackMob`, `RangedCrossbowAttackGoal`).
 
+use crate::actions::{CrossbowActions, Game};
+
 use soulshale_base::Vec3;
 use soulshale_base::random::RandomSource;
 use soulshale_world::entity::EntityId;
@@ -14,27 +16,9 @@ use super::{
     Goal, avoid_creaking, dirty, fam, look_at_player, st, st_mut, target_mobs, target_players,
 };
 use crate::item::EquipmentSlot;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
 
-/// The crossbow state of `RangedCrossbowAttackGoal`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CrossbowState {
-    Uncharged,
-    Charging,
-    Charged,
-    ReadyToAttack,
-}
-
-/// `RangedCrossbowAttackGoal(mob, speed, radius)`.
-#[derive(Clone, Copy, Debug)]
-pub struct Crossbow {
-    pub speed: f64,
-    pub radius_sqr: f32,
-    pub state: CrossbowState,
-    pub see_time: i32,
-    pub attack_delay: i32,
-    pub update_path_delay: i32,
-}
+pub use crate::state::mob::fam::illager::pillager::{Crossbow, CrossbowState};
 
 /// `Pillager.registerGoals`.
 pub fn register_goals(m: &mut MobData) {
@@ -66,15 +50,25 @@ pub fn register_goals(m: &mut MobData) {
 }
 
 /// `Pillager.finalizeSpawn`: the crossbow, its enchantments (1 in 300 with Piercing).
-pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+pub fn finalize_spawn(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+) {
     m.equipment.set(
         EquipmentSlot::MainHand,
         equipment::stack("minecraft:crossbow"),
     );
     // `enchantSpawnedWeapon`, then the Piercing chance.
-    equipment::enchant_spawned(m, EquipmentSlot::MainHand, 0.25, ctx.special_multiplier);
+    equipment::enchant_spawned(
+        data,
+        m,
+        EquipmentSlot::MainHand,
+        0.25,
+        ctx.special_multiplier,
+    );
     if m.random.next_int_bounded(300) == 0 {
-        enchant_piercing(m, ctx.special_multiplier);
+        enchant_piercing(data, m, ctx.special_multiplier);
     }
     for slot in [
         EquipmentSlot::Feet,
@@ -82,13 +76,17 @@ pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
         EquipmentSlot::Chest,
         EquipmentSlot::Head,
     ] {
-        equipment::enchant_spawned(m, slot, 0.5, ctx.special_multiplier);
+        equipment::enchant_spawned(data, m, slot, 0.5, ctx.special_multiplier);
     }
 }
 
 /// `enchantItemFromProvider(mainHand, PILLAGER_SPAWN_CROSSBOW)` on a crossbow.
-fn enchant_piercing(m: &mut MobData, special_multiplier: f32) {
-    let Some(data) = crate::player::play::game_data() else {
+fn enchant_piercing(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    special_multiplier: f32,
+) {
+    let Some(data) = game_data else {
         return;
     };
     let mut s = m.equipment.get(EquipmentSlot::MainHand).clone();
@@ -128,9 +126,9 @@ pub fn crossbow_can_continue(t: &mut Tick<'_, '_>) -> bool {
 }
 
 /// `CrossbowItem.getChargeDuration` of the crossbow in use.
-fn charge_duration(m: &mut MobData) -> i32 {
-    let s = m.equipment.get(crate::crossbow::mob_hand(m)).clone();
-    crate::crossbow::charge_duration(&s, &mut m.random)
+fn charge_duration(data: Option<&soulshale_gamedata::GameData>, m: &mut MobData) -> i32 {
+    let s = m.equipment.get(Game::mob_hand(m)).clone();
+    Game::charge_duration(data, &s, &mut m.random)
 }
 
 fn set_charging(t: &mut Tick<'_, '_>, on: bool) {
@@ -165,7 +163,7 @@ pub fn use_tick(t: &mut Tick<'_, '_>) {
 /// `CrossbowItem.onUseTick` after `used` ticks.
 fn crossbow_use_tick(t: &mut Tick<'_, '_>, used: i32) {
     let mut flags = st(t.mob_ref()).crossbow_sounds;
-    crate::crossbow::mob_use_tick(t, &mut flags, used);
+    Game::crossbow_mob_use_tick(t, &mut flags, used);
     if t.exists() {
         st_mut(t.mob()).crossbow_sounds = flags;
     }
@@ -222,7 +220,7 @@ pub fn crossbow_tick(t: &mut Tick<'_, '_>, c: &mut Crossbow) {
                 c.state = CrossbowState::Uncharged;
             }
             let pull = t.mob_ref().using_item;
-            if pull >= charge_duration(t.mob()) {
+            if pull >= charge_duration(t.level.game_data(), t.mob()) {
                 // `releaseUsingItem`: one more use tick (the load), then the use stops.
                 crossbow_use_tick(t, pull);
                 projectile::stop_using_item(t);
@@ -250,7 +248,7 @@ pub fn crossbow_tick(t: &mut Tick<'_, '_>, c: &mut Crossbow) {
 /// target.
 pub fn perform_crossbow_attack(t: &mut Tick<'_, '_>, _target: EntityId) {
     let target = t.target();
-    crate::crossbow::mob_shoot(t, target, crate::crossbow::MOB_ARROW_POWER);
+    Game::mob_shoot(t, target, crate::state::crossbow::MOB_ARROW_POWER);
     // `onCrossbowAttackPerformed`.
     t.mob().no_action_time = 0;
     let _ = Difficulty::Peaceful;

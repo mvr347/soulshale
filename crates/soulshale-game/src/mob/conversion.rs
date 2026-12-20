@@ -1,19 +1,27 @@
 //! `ConversionType.SINGLE` and `convertCommon`: what a mob that turns into another kind
 //! (`Mob.convertTo`) hands to the new mob, shared by every family's conversion.
 
+use crate::actions::{Game, RidingActions};
+
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::brain::{self, MemoryType};
 use super::{MobData, Tick, WorldAction};
-use crate::entities::Entities;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::context::Env;
 
 /// The `MobData` part of `SINGLE.convert` and `convertCommon`, before the conversion's
 /// `afterConversion` runs: equipment with its drop chances, fall distance, hurt state, body
 /// yaw, absorption, effects, baby and age, the brain's `ANGRY_AT`, loot pickup, handedness,
 /// `NoAI`, persistence, silence, invulnerable time, the custom name and a zombie's door
 /// breaking. The fire ticks stay with the old mob (only the shared flag is copied).
-pub fn copy_data(old: &MobData, new: &mut MobData, keep_equipment: bool, preserve_loot: bool) {
+pub fn copy_data(
+    data: Option<&soulshale_gamedata::GameData>,
+    old: &MobData,
+    new: &mut MobData,
+    keep_equipment: bool,
+    preserve_loot: bool,
+) {
     if keep_equipment {
         for slot in super::equipment::SLOTS {
             let stack = old.equipment.get(slot);
@@ -30,7 +38,7 @@ pub fn copy_data(old: &MobData, new: &mut MobData, keep_equipment: bool, preserv
     new.y_body_rot = old.y_body_rot;
     new.absorption = old.absorption;
     for e in old.effects.iter() {
-        crate::effect::living::add_to_mob(new, e.clone());
+        crate::effect::living::add_to_mob(data, new, e.clone());
     }
     if old.baby {
         super::fam::undead::set_baby(new, true);
@@ -116,8 +124,8 @@ pub fn finish_in(
         e.mark_data_dirty();
     }
     if let Some(&root) = ents.passengers_of(old).first() {
-        crate::riding::stop_riding(ents, env, root);
-        crate::riding::start_riding(ents, env, root, new, false);
+        Game::stop_riding(ents, env, root);
+        Game::start_riding(ents, env, root, new, false);
     }
     if let Some(v) = ents.vehicle_of(old) {
         ents.remove_passenger(old);
@@ -128,13 +136,13 @@ pub fn finish_in(
         crate::mob::tame::set_leashed_to(ents, env, new, holder);
     }
     let cooldown = ents
-        .part_of(old)
+        .kinds_of(old)
         .and_then(|p| p.portals.get(&old))
         .map_or(0, |p| p.cooldown);
     if cooldown > 0
-        && let Some(part) = ents.part_of_mut(new)
+        && let Some(kinds) = ents.kinds_of_mut(new)
     {
-        part.portals.entry(new).or_default().cooldown = cooldown;
+        kinds.portals.entry(new).or_default().cooldown = cooldown;
     }
     let tags = ents.tags_of(old).to_vec();
     if !tags.is_empty() {

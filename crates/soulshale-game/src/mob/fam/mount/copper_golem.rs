@@ -2,18 +2,22 @@
 //! axes scrape it back), turn into a statue when fully oxidized, lose their antenna item to
 //! shears and sort items between chests with their brain (in [`super::ai`]).
 
-use soulshale_base::BlockPos;
+use soulshale_base::jcast;
 use soulshale_base::random::RandomSource;
+use soulshale_base::{BlockPos, Direction};
+use soulshale_data::block::property::{COPPER_GOLEM_POSE, FACING};
+use soulshale_data::block::values::CopperGolemPose;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::EntityId;
 
 use super::State;
+use crate::entity_data::DataWriter;
+use crate::entity_data::serializer;
 use crate::item::{EquipmentSlot, ItemStack};
 use crate::mob::animal::{self, Interaction};
 use crate::mob::fam::{Hurt, Interact};
 use crate::mob::{MobData, Tick, WorldAction};
-use crate::player::encode::{DataWriter, serializer};
 
 /// `WEATHERING_TICK_FROM` and `WEATHERING_TICK_TO`.
 const WEATHERING_TICKS: (i32, i32) = (504_000, 552_000);
@@ -24,17 +28,10 @@ pub const UNSET: i64 = -1;
 /// `TURN_TO_STATUE_CHANCE`.
 const TURN_TO_STATUE_CHANCE: f32 = 0.0058;
 
-/// `WeatheringCopper.WeatherState`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Weather {
-    #[default]
-    Unaffected,
-    Exposed,
-    Weathered,
-    Oxidized,
-}
+pub use crate::state::mob::fam::mount::copper_golem::{CopperGolem, GolemState, Weather};
 
 impl Weather {
+    #[must_use]
     pub fn next(self) -> Weather {
         match self {
             Weather::Unaffected => Weather::Exposed,
@@ -43,6 +40,7 @@ impl Weather {
         }
     }
 
+    #[must_use]
     pub fn previous(self) -> Weather {
         match self {
             Weather::Oxidized => Weather::Weathered,
@@ -71,32 +69,6 @@ impl Weather {
     }
 }
 
-/// `CopperGolemState`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum GolemState {
-    #[default]
-    Idle,
-    GettingItem,
-    GettingNoItem,
-    DroppingItem,
-    DroppingNoItem,
-}
-
-/// The copper golem part of a mob.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct CopperGolem {
-    pub weather: Weather,
-    pub state: GolemState,
-    /// `nextWeatheringTick`.
-    pub next_weathering_tick: i64,
-    /// `TRANSPORT_ITEMS_COOLDOWN_TICKS` set in the constructor.
-    pub transport_cooldown: i32,
-    /// `openedChestPos` with the container whose lid it opened.
-    pub opened_chest: Option<(BlockPos, crate::block::container::ContainerRef)>,
-    /// `lastLightningBoltUUID`, as the bolt's network id (0: none).
-    pub last_lightning_bolt: i32,
-}
-
 pub fn golem(m: &MobData) -> CopperGolem {
     match super::state(m) {
         State::CopperGolem(g) => g.clone(),
@@ -121,7 +93,7 @@ pub fn golem_mut(m: &mut MobData) -> &mut CopperGolem {
 /// `CopperGolem.thunderHit` after the plain hit: the first strike of the bolt with the
 /// network id `bolt` takes one oxidation stage off and restarts the weathering timer.
 pub fn thunder_hit(
-    ents: &mut crate::entities::Entities,
+    ents: &mut crate::state::Entities,
     id: soulshale_world::entity::EntityId,
     bolt: i32,
 ) {
@@ -235,13 +207,13 @@ fn turn_to_statue(t: &mut Tick<'_, '_>) {
         return;
     };
     let mut state = soulshale_data::block::BlockId(block).default_state();
-    const POSES: [&str; 4] = ["standing", "sitting", "running", "star"];
-    let pose = POSES[usize::try_from(t.mob().random.next_int_bounded(4)).unwrap_or(0)];
-    if let Some(s) = state.with("copper_golem_pose", pose) {
+    let pose =
+        CopperGolemPose::ALL[usize::try_from(t.mob().random.next_int_bounded(4)).unwrap_or(0)];
+    if let Some(s) = state.with(COPPER_GOLEM_POSE, pose) {
         state = s;
     }
     let facing = facing_of(t.core().rot().y_rot);
-    if let Some(s) = state.with("facing", facing) {
+    if let Some(s) = state.with(FACING, facing) {
         state = s;
     }
     t.cx.actions
@@ -265,13 +237,13 @@ fn turn_to_statue(t: &mut Tick<'_, '_>) {
 }
 
 /// `Direction.fromYRot`.
-fn facing_of(y_rot: f32) -> &'static str {
-    let i = ((f64::from(y_rot) / 90.0 + 0.5).floor() as i32).rem_euclid(4);
+fn facing_of(y_rot: f32) -> Direction {
+    let i = jcast::d2i((f64::from(y_rot) / 90.0 + 0.5).floor()).rem_euclid(4);
     match i {
-        0 => "south",
-        1 => "west",
-        2 => "north",
-        _ => "east",
+        0 => Direction::South,
+        1 => Direction::West,
+        2 => Direction::North,
+        _ => Direction::East,
     }
 }
 
@@ -323,18 +295,22 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         return Interaction::Success;
     }
     let name = crate::item::item_id(ix.stack).name();
-    let in_tag = |tag: &str| {
-        crate::player::play::game_data().is_some_and(|d| d.item_in_tag(ix.stack.item, tag))
+    let in_tag = |tag: soulshale_data::tags::ItemTag| {
+        ix.level
+            .game_data()
+            .is_some_and(|d| d.tags.item(ix.stack.item, tag))
     };
     let block = soulshale_base::BlockPos::containing(pos.x, pos.y, pos.z);
-    if name == "minecraft:shears" && ready_for_shearing(m) && crate::gameplay_actions::shear_ok(ix)
+    if name == "minecraft:shears"
+        && ready_for_shearing(ix.level.game_data(), m)
+        && crate::gameplay_actions::shear_ok(ix)
     {
         shear(ix.ents, ix.env, ix.target, SoundSource::Players);
         crate::mob::animal::entity_game_event(
             ix.ents,
             ix.env,
             ix.target,
-            crate::level::game_event::events().shear,
+            crate::game_events::events().shear,
             Some(ix.player),
         );
         animal::hurt_held(ix.ents, ix.env, ix.player, ix.hand, 1);
@@ -349,8 +325,9 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         animal::use_item(ix.ents, ix.player, ix.hand);
         return Interaction::Success;
     }
-    if in_tag("minecraft:axes") && g.next_weathering_tick == WAXED {
+    if in_tag(soulshale_data::tags::item::AXES) && g.next_weathering_tick == WAXED {
         crate::survival::play_entity_sound(
+            &ix.level.seeds,
             ix.env.out,
             ix.ents,
             None,
@@ -367,8 +344,9 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         animal::hurt_held(ix.ents, ix.env, ix.player, ix.hand, 1);
         return Interaction::Success;
     }
-    if in_tag("minecraft:axes") && g.weather != Weather::Unaffected {
+    if in_tag(soulshale_data::tags::item::AXES) && g.weather != Weather::Unaffected {
         crate::survival::play_entity_sound(
+            &ix.level.seeds,
             ix.env.out,
             ix.ents,
             None,
@@ -395,12 +373,13 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
 
 /// `CopperGolem.shear`: the sound, then the antenna item drops 1.5 blocks up.
 pub(crate) fn shear(
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     target: EntityId,
     source: SoundSource,
 ) {
     crate::survival::play_entity_sound(
+        env.seeds,
         env.out,
         ents,
         None,
@@ -426,23 +405,28 @@ pub(crate) fn shear(
 }
 
 /// `readyForShearing`: the antenna slot holds `#shearable_from_copper_golem`.
-pub(crate) fn ready_for_shearing(m: &MobData) -> bool {
+pub(crate) fn ready_for_shearing(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> bool {
     let s = m.equipment.get(EquipmentSlot::Saddle);
     !s.is_empty()
-        && crate::player::play::game_data()
-            .is_some_and(|d| d.item_in_tag(s.item, "minecraft:shearable_from_copper_golem"))
+        && data.is_some_and(|d| {
+            d.tags.item(
+                s.item,
+                soulshale_data::tags::item::SHEARABLE_FROM_COPPER_GOLEM,
+            )
+        })
 }
 
 fn drop_above(
-    env: &mut crate::survival::player::Env<'_>,
+    env: &mut crate::state::context::Env<'_>,
     pos: soulshale_base::Vec3,
     stack: ItemStack,
 ) {
     if stack.is_empty() {
         return;
     }
-    let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
-    env.out.push(crate::survival::Effect::DropItem {
+    let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
+    env.out.push(crate::output::Effect::DropItem {
+        dropper: None,
         random: item_random,
         uuid,
         pos: soulshale_base::Vec3::new(pos.x, pos.y + 1.5, pos.z),
@@ -458,8 +442,8 @@ fn level_event(ix: &mut Interact<'_, '_>, event: i32, pos: BlockPos) {
 }
 
 fn block_sound(ix: &mut Interact<'_, '_>, pos: BlockPos, sound: &str) {
-    let seed = crate::survival::sound_seed();
-    crate::survival::play_sound(
+    let seed = crate::output::sound_seed(&ix.level.seeds);
+    crate::output::play_sound(
         ix.env.out,
         None,
         soulshale_base::Vec3::new(
@@ -532,9 +516,9 @@ mod tests {
 
     #[test]
     fn statue_facing() {
-        assert_eq!(facing_of(0.0), "south");
-        assert_eq!(facing_of(90.0), "west");
-        assert_eq!(facing_of(180.0), "north");
-        assert_eq!(facing_of(-90.0), "east");
+        assert_eq!(facing_of(0.0), Direction::South);
+        assert_eq!(facing_of(90.0), Direction::West);
+        assert_eq!(facing_of(180.0), Direction::North);
+        assert_eq!(facing_of(-90.0), Direction::East);
     }
 }

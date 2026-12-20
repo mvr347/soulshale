@@ -12,16 +12,20 @@
     clippy::as_conversions
 )]
 
-pub mod award;
-pub mod predicate;
+pub(crate) mod award;
+pub use soulshale_gamedata::advancements::predicate;
 mod progress;
-pub mod tracking;
-pub mod trigger;
+pub(crate) mod tracking;
+pub(crate) mod trigger;
 #[cfg(test)]
 mod vanilla_tests;
-pub mod view;
+pub(crate) mod view;
 
-use std::collections::{BTreeMap, HashMap};
+pub use tracking::tick as tracking_tick;
+pub use trigger::{Event, Snapshot, TriggerContext, TriggerKind, WithProgress};
+pub use view::{fire, listens, looked_at, resolve_combat, snapshot};
+
+use std::collections::BTreeMap;
 
 pub use progress::{Grant, GrantFn, GrantGate, PlayerAdvancements};
 use serde_json::Value;
@@ -29,16 +33,13 @@ use soulshale_protocol::packets::play::clientbound::{AdvancementDisplay, Advance
 use soulshale_protocol::text::{Color, Component, HoverEvent, NamedColor};
 use soulshale_protocol::types::Identifier;
 
-use predicate::{Res, object, qualify, string};
-use trigger::{Conditions, TriggerKind};
+use predicate::{Res, object, string};
+use soulshale_data::registry::qualify;
+use trigger::Conditions;
 
-/// `AdvancementType`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Frame {
-    Task,
-    Challenge,
-    Goal,
-}
+pub use crate::state::advancements::{
+    Advancement, Advancements, Criterion, Display, Frame, Rewards,
+};
 
 impl Frame {
     /// The serialized name.
@@ -67,66 +68,15 @@ impl Frame {
     }
 }
 
-/// `DisplayInfo`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Display {
-    pub title: Component,
-    pub description: Component,
-    /// Icon item id and count (component changes of icons are not kept).
-    pub icon: (u16, i32),
-    pub background: Option<String>,
-    pub frame: Frame,
-    pub show_toast: bool,
-    pub announce_to_chat: bool,
-    pub hidden: bool,
-}
-
-/// `AdvancementRewards`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Rewards {
-    pub experience: i32,
-    /// Loot table ids.
-    pub loot: Vec<String>,
-    /// Recipe ids.
-    pub recipes: Vec<String>,
-    /// The function id.
-    pub function: Option<String>,
-}
-
-/// A named criterion.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Criterion {
-    pub name: String,
-    pub trigger: TriggerKind,
-    pub conditions: Conditions,
-}
-
-/// An advancement with its place in the tree.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Advancement {
-    pub id: String,
-    /// The parent's index; `None` for roots and advancements outside the tree.
-    pub parent: Option<u32>,
-    /// Boxed: most advancements (the recipe ones) have none.
-    pub display: Option<Box<Display>>,
-    pub rewards: Rewards,
-    /// The criteria, sorted by name.
-    pub criteria: Vec<Criterion>,
-    /// `AdvancementRequirements`: all lists, any criterion (index) of each list.
-    pub requirements: Vec<Vec<u16>>,
-    pub sends_telemetry_event: bool,
-    /// Whether it is in the tree (its parents exist).
-    pub in_tree: bool,
-    /// Children in insertion order.
-    pub children: Vec<u32>,
-    /// `Advancement.name`: the decorated title, or the id.
-    pub name: Component,
-    parent_id: Option<String>,
-    x: f32,
-    y: f32,
-}
-
 impl Advancement {
+    /// `Advancement.name`: the decorated title, or the id. Built when asked for (messages and
+    /// announcements), not kept for each of the advancements.
+    pub fn name(&self) -> Component {
+        self.display
+            .as_ref()
+            .map_or_else(|| Component::text(&self.id), |d| decorate_name(d))
+    }
+
     /// A criterion's index by name.
     pub fn criterion(&self, name: &str) -> Option<u16> {
         self.criteria
@@ -173,22 +123,13 @@ impl Advancement {
     }
 }
 
-/// The advancements of the data packs (`ServerAdvancementManager` with its tree).
-#[derive(Debug, Default)]
-pub struct Advancements {
-    list: Vec<Advancement>,
-    by_id: HashMap<String, u32>,
-    /// Indices in tree insertion order.
-    tree_order: Vec<u32>,
-}
-
 /// `DisplayInfo.CODEC`.
 fn parse_display(v: &Value) -> Res<Display> {
     let o = object(v)?;
     let icon = object(o.get("icon").ok_or("display without icon")?)?;
-    let item_name = qualify(string(icon.get("id").ok_or("icon without id")?)?);
+    let item_name = string(icon.get("id").ok_or("icon without id")?)?;
     let item = soulshale_data::registry::ITEM
-        .id(&item_name)
+        .id(item_name)
         .ok_or_else(|| format!("unknown item {item_name}"))?;
     let count = icon
         .get("count")
@@ -213,7 +154,11 @@ fn parse_display(v: &Value) -> Res<Display> {
         title: component("title")?,
         description: component("description")?,
         icon: (item, count),
-        background: o.get("background").map(string).transpose()?.map(qualify),
+        background: o
+            .get("background")
+            .map(string)
+            .transpose()?
+            .map(|s| qualify(s).into_owned()),
         frame,
         show_toast: flag("show_toast", true)?,
         announce_to_chat: flag("announce_to_chat", true)?,
@@ -230,8 +175,11 @@ fn parse_rewards(v: Option<&Value>) -> Res<Rewards> {
     let ids = |key: &str| -> Res<Vec<String>> {
         match o.get(key) {
             None => Ok(Vec::new()),
-            Some(Value::String(s)) => Ok(vec![qualify(s)]),
-            Some(Value::Array(list)) => list.iter().map(|e| string(e).map(qualify)).collect(),
+            Some(Value::String(s)) => Ok(vec![qualify(s).into_owned()]),
+            Some(Value::Array(list)) => list
+                .iter()
+                .map(|e| string(e).map(|s| qualify(s).into_owned()))
+                .collect(),
             Some(other) => Err(format!("{key}: not a list {other}")),
         }
     };
@@ -242,7 +190,11 @@ fn parse_rewards(v: Option<&Value>) -> Res<Rewards> {
             .ok_or("bad experience")?,
         loot: ids("loot")?,
         recipes: ids("recipes")?,
-        function: o.get("function").map(string).transpose()?.map(qualify),
+        function: o
+            .get("function")
+            .map(string)
+            .transpose()?
+            .map(|s| qualify(s).into_owned()),
     })
 }
 
@@ -265,7 +217,11 @@ fn decorate_name(d: &Display) -> Component {
 fn parse(id: &str, text: &str) -> Res<Advancement> {
     let root: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let o = object(&root)?;
-    let parent_id = o.get("parent").map(string).transpose()?.map(qualify);
+    let parent_id = o
+        .get("parent")
+        .map(string)
+        .transpose()?
+        .map(|s| qualify(s).into_owned());
     let display = o
         .get("display")
         .map(parse_display)
@@ -330,9 +286,6 @@ fn parse(id: &str, text: &str) -> Res<Advancement> {
     if parent_id.is_some() && has_background {
         return Err("Only advancement roots can have background".into());
     }
-    let name = display
-        .as_ref()
-        .map_or_else(|| Component::text(id), |d| decorate_name(d));
     Ok(Advancement {
         id: id.to_owned(),
         parent: None,
@@ -346,7 +299,6 @@ fn parse(id: &str, text: &str) -> Res<Advancement> {
             .unwrap_or(false),
         in_tree: false,
         children: Vec::new(),
-        name,
         parent_id,
         x: 0.0,
         y: 0.0,
@@ -355,7 +307,7 @@ fn parse(id: &str, text: &str) -> Res<Advancement> {
 
 impl Advancements {
     /// Parses the advancement files (id → JSON) in id order, builds the tree and lays out the
-    /// tabs. Invalid files are logged and left out, like a failed registry entry.
+    /// tabs. Invalid files are left out and listed in [`Advancements::errors`].
     pub fn load(files: &BTreeMap<String, String>) -> Advancements {
         let mut set = Advancements {
             list: Vec::with_capacity(files.len()),
@@ -368,7 +320,13 @@ impl Advancements {
                     set.by_id.insert(id.clone(), index);
                     set.list.push(a);
                 }
-                Err(e) => log::error!("Couldn't parse advancement {id}: {e}"),
+                Err(e) => set
+                    .errors
+                    .push(soulshale_gamedata::registry_errors::ElementError::new(
+                        "minecraft:advancement",
+                        id,
+                        e,
+                    )),
             }
         }
         set.list.shrink_to_fit();
@@ -376,6 +334,11 @@ impl Advancements {
         set.reposition();
         log::debug!("Loaded {} advancements", set.tree_order.len());
         set
+    }
+
+    /// The files [`Advancements::load`] could not parse, with the reason.
+    pub fn errors(&self) -> &[soulshale_gamedata::registry_errors::ElementError] {
+        &self.errors
     }
 
     /// This set with the advancement `id` parsed from `text` (replacing one of that id), the
@@ -855,40 +818,8 @@ mod tests {
     /// `story/root` through `inventory_changed`.
     #[test]
     fn vanilla_advancements() {
-        use crate::advancements::predicate::{EntityView, World};
-        use crate::advancements::trigger::{TriggerContext, TriggerKind};
-        use crate::inventory::PlayerInventory;
-        use crate::item::ItemStack;
-
-        let cache = std::env::var_os("SOULSHALE_CACHE").map_or_else(
-            || {
-                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../target/vanilla-cache")
-            },
-            std::path::PathBuf::from,
-        );
-        let jar = std::env::var_os("SOULSHALE_SERVER_JAR").map(std::path::PathBuf::from);
-        let pack = soulshale_datapack::vanilla::ensure_vanilla_pack(&cache, jar.as_deref())
-            .expect("Vanilla data pack (set SOULSHALE_SERVER_JAR for an offline copy)");
-        let dir = pack.join("data/minecraft/advancement");
-        let mut paths = BTreeMap::new();
-        crate::loot::collect_json(&dir, "minecraft:", &mut paths);
-        let files: BTreeMap<String, String> = paths
-            .into_iter()
-            .map(|(id, path)| (id, std::fs::read_to_string(path).unwrap()))
-            .collect();
-        let set = std::sync::Arc::new(Advancements::load(&files));
-        assert_eq!(set.len(), files.len());
-        assert_eq!(set.tree_order.len(), files.len());
-        let root = set.index("minecraft:story/root").unwrap();
-        let mine = set.index("minecraft:story/mine_stone").unwrap();
-        assert_eq!(set.get(mine).unwrap().parent, Some(root));
-        assert_eq!(set.get(root).unwrap().entry().x, 0.0);
-        assert_eq!(set.get(mine).unwrap().entry().x, 1.0);
-
-        struct Nowhere;
         impl World for Nowhere {
-            fn dimension(&self) -> &str {
+            fn dimension(&self) -> &'static str {
                 "minecraft:overworld"
             }
             fn block(
@@ -904,6 +835,40 @@ mod tests {
                 false
             }
         }
+        struct Nowhere;
+        use crate::advancements::trigger::{TriggerContext, TriggerKind};
+        use crate::inventory::PlayerInventory;
+        use crate::item::ItemStack;
+        use soulshale_gamedata::advancements::predicate::{EntityView, World};
+
+        let game_data: Option<&soulshale_gamedata::GameData> = None;
+        let cache = std::env::var_os("SOULSHALE_CACHE").map_or_else(
+            || {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../target/vanilla-cache")
+            },
+            std::path::PathBuf::from,
+        );
+        let jar = std::env::var_os("SOULSHALE_SERVER_JAR").map(std::path::PathBuf::from);
+        let pack = soulshale_datapack::vanilla::ensure_vanilla_pack(&cache, jar.as_deref())
+            .expect("Vanilla data pack (set SOULSHALE_SERVER_JAR for an offline copy)");
+        let dir = pack.join("data/minecraft/advancement");
+        let mut paths = BTreeMap::new();
+        crate::loot::collect_json(&dir, "minecraft:", &mut paths);
+        let files: BTreeMap<String, String> = paths
+            .into_iter()
+            .map(|(id, path)| (id, soulshale_platform::fs::read_to_string(path).unwrap()))
+            .collect();
+        let set = std::sync::Arc::new(Advancements::load(&files));
+        let missing: Vec<&String> = files.keys().filter(|id| set.index(id).is_none()).collect();
+        assert!(missing.is_empty(), "not loaded: {missing:?}");
+        assert_eq!(set.tree_order.len(), files.len());
+        let root = set.index("minecraft:story/root").unwrap();
+        let mine = set.index("minecraft:story/mine_stone").unwrap();
+        assert_eq!(set.get(mine).unwrap().parent, Some(root));
+        assert_eq!(set.get(root).unwrap().entry().x, 0.0);
+        assert_eq!(set.get(mine).unwrap().entry().x, 1.0);
+
         let mut progress = super::PlayerAdvancements::load(std::sync::Arc::clone(&set), None);
         assert!(progress.listens(TriggerKind::INVENTORY_CHANGED));
         let mut inventory = PlayerInventory::default();
@@ -915,7 +880,11 @@ mod tests {
         );
         progress.check_inventory(&inventory, None);
         let view = EntityView::new("minecraft:player", soulshale_base::Vec3::ZERO);
-        progress.process([], &TriggerContext::new(&Nowhere, &view, &inventory));
+        progress.process(
+            game_data,
+            [],
+            &TriggerContext::new(&Nowhere, &view, &inventory),
+        );
         assert!(progress.is_done(root));
         assert!(progress.take_completed().contains(&root));
         let packet = progress.flush(true).unwrap();

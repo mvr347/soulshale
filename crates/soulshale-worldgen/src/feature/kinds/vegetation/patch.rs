@@ -4,11 +4,10 @@
 use serde_json::Value;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction};
+use soulshale_data::block::property::WATERLOGGED;
 use soulshale_data::block::{BlockState, ids};
 
-use super::util::with_bool;
 use crate::Error;
-use crate::behaviour::{SupportType, is_face_sturdy};
 use crate::blocks::BlockSet;
 use crate::carver::providers::IntProvider;
 use crate::feature::kinds::tree::java_set::JavaHashSet;
@@ -16,6 +15,7 @@ use crate::feature::{
     BlockStateProvider, FeatureContext, FeatureParser, FeatureType, PlacedFeatureId, field,
     float_field, int_field,
 };
+use soulshale_block::{SupportType, is_face_sturdy};
 
 /// The configuration both patch features share (`VegetationPatchFeature.makeCodec`).
 #[derive(Debug)]
@@ -254,9 +254,8 @@ impl WaterloggedVegetationPatchFeature {
             return false;
         }
         let placed: BlockState = ctx.level.block(pos);
-        if placed.value("waterlogged") == Some("false") {
-            ctx.level
-                .set_block(pos, with_bool(placed, "waterlogged", true), 2);
+        if placed.get(WATERLOGGED) == Some(false) {
+            ctx.level.set_block(pos, placed.set(WATERLOGGED, true), 2);
         }
         true
     }

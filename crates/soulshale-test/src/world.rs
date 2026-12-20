@@ -6,10 +6,11 @@
 //! flat chunks on `soulshale-chunk` without any game mechanics, enough for the scenarios of what
 //! exists today (chunk loading, block set and get).
 
+use soulshale_base::jcast;
 use std::collections::HashMap;
 
 use soulshale_base::{BlockPos, ChunkPos};
-use soulshale_chunk::{Chunk, facts};
+use soulshale_chunk::{BlockStates, Chunk, PalettedContainer, facts};
 use soulshale_data::block::{BlockId, BlockState};
 
 use crate::scenario::{EntitySpec, Hurt, WorldSpec};
@@ -22,6 +23,19 @@ pub enum Execution {
     Serial,
     /// Compute pool jobs run on worker threads.
     Parallel,
+}
+
+/// What a section of a scenario world holds ([`ScenarioWorld::section_blocks`]).
+#[derive(Debug)]
+pub enum SectionRead<'a> {
+    /// Not known: read its blocks.
+    Unknown,
+    /// Its chunk is not loaded ([`ScenarioWorld::is_loaded`]): every position reads as
+    /// [`crate::scenario::UNLOADED`].
+    Unloaded,
+    /// Its block container: every position reads as the container's block there, so equal
+    /// containers read the same.
+    Blocks(&'a PalettedContainer<BlockStates>),
 }
 
 /// A world a scenario runs in.
@@ -59,6 +73,13 @@ pub trait ScenarioWorld {
     /// [`crate::scenario::UNLOADED`].
     fn is_loaded(&self, _pos: BlockPos) -> bool {
         true
+    }
+
+    /// What section `section_y` of the chunk at `chunk` holds, so that a frame reads again
+    /// only the sections that changed since the frame before ([`SectionRead`]). The default
+    /// knows nothing: every frame reads every block.
+    fn section_blocks(&self, _chunk: ChunkPos, _section_y: i32) -> SectionRead<'_> {
+        SectionRead::Unknown
     }
 
     /// Adds (`forced`) or removes the forced tickets of chunks, then runs the chunk system
@@ -117,9 +138,20 @@ pub trait ScenarioWorld {
         None
     }
     /// What the players' clients received since the last call, normalized
-    /// (`"client_view"` scenarios, see [`crate::client_view`]).
+    /// (`"client_view"` scenarios, see [`crate::client_view`]; empty in `"client_classes"`
+    /// scenarios without a client view, which take the packets the same way).
     fn client_view(&mut self) -> Result<Vec<String>, String> {
         Err("this world has no clients to observe".to_owned())
+    }
+    /// The class packet lines of the last [`ScenarioWorld::client_view`]
+    /// (`"client_classes"` scenarios, see [`crate::packet_class`]).
+    fn client_classes(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// The packet stream lines of the last [`ScenarioWorld::client_view`]
+    /// (`"client_packets"` scenarios, see [`crate::packet_stream`]).
+    fn client_wire(&mut self) -> Vec<String> {
+        Vec::new()
     }
     /// Runs a `hurt` action.
     fn hurt(&mut self, hurt: &Hurt) -> Result<(), String> {
@@ -148,7 +180,14 @@ pub trait ScenarioWorld {
         Err("this world has no players".to_owned())
     }
 
-    /// Sends a serverbound play packet of a client player (handled before the next tick).
+    /// Handles the client players' queued packets now, before an action that is no packet:
+    /// the actions of a tick run in their order, as the recorder handles each packet at once.
+    fn handle_pending_packets(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Sends a serverbound play packet of a client player (handled before the next action
+    /// that is no packet, or before the next tick).
     fn packet(&mut self, op: &crate::scenario::PacketOp) -> Result<(), String> {
         Err(format!(
             "this world has no client players (`{}`)",
@@ -197,7 +236,7 @@ pub fn parse_state(s: &str) -> Result<BlockState, String> {
             .split_once('=')
             .ok_or_else(|| format!("`{s}`: bad property `{kv}`"))?;
         state = state
-            .with(k.trim(), v.trim())
+            .with_by_name(k.trim(), v.trim())
             .ok_or_else(|| format!("`{s}`: no property {kv}"))?;
     }
     Ok(state)
@@ -264,7 +303,7 @@ impl FlatWorld {
                 for (i, state) in layers.iter().enumerate() {
                     for z in 0..16 {
                         for x in 0..16 {
-                            chunk.set_block(x, MIN_Y + i as i32, z, state.0);
+                            chunk.set_block(x, MIN_Y + jcast::len(i), z, state.0);
                         }
                     }
                 }
@@ -276,7 +315,12 @@ impl FlatWorld {
 impl ScenarioWorld for FlatWorld {
     fn set_block_raw(&mut self, pos: BlockPos, state: BlockState) {
         let chunk = self.chunk(pos);
-        chunk.set_block((pos.x & 15) as u32, pos.y, (pos.z & 15) as u32, state.0);
+        chunk.set_block(
+            (pos.x & 15).cast_unsigned(),
+            pos.y,
+            (pos.z & 15).cast_unsigned(),
+            state.0,
+        );
     }
 
     fn place_block(&mut self, pos: BlockPos, state: BlockState) {
@@ -288,7 +332,11 @@ impl ScenarioWorld for FlatWorld {
         if let Some(chunk) = self.chunks.get(&(pos.x >> 4, pos.z >> 4)) {
             return BlockState(
                 chunk
-                    .block((pos.x & 15) as u32, pos.y, (pos.z & 15) as u32)
+                    .block(
+                        (pos.x & 15).cast_unsigned(),
+                        pos.y,
+                        (pos.z & 15).cast_unsigned(),
+                    )
                     .unwrap_or(BlockState::AIR.0),
             );
         }

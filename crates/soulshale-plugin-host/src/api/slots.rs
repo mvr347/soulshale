@@ -27,7 +27,7 @@ use std::sync::PoisonError;
 use soulshale_abi::status;
 
 use crate::api::{Error, HostCall, Result};
-use crate::{Inner, PermissionProvider, Plugin, SendPtr};
+use crate::{Inner, PermissionCheck, PermissionProvider, Plugin, Shared};
 
 impl Inner {
     /// Refuses a registration of a provider outside `load`; `Ok(false)` during a development
@@ -79,7 +79,39 @@ impl Inner {
             );
             return Err(Error::new(status::ERROR, "the slot is taken"));
         }
-        *slot = Some((plugin.local, *spec));
+        *slot = Some((plugin.local, Shared(*spec)));
+        Ok(())
+    }
+
+    /// Fills the `player-data` slot.
+    pub(crate) fn provide_player_data(&self, plugin: &Plugin, spec: &PlayerDataSpec) -> Result<()> {
+        if !self.may_provide(plugin, "player data store")? {
+            return Ok(());
+        }
+        if !plugin.manifest.provides.iter().any(|p| p == "player-data") {
+            log::error!(
+                "Plugin {} provides a player data store but does not declare it: add \
+                 provides = [\"player-data\"] to its plugin.toml",
+                plugin.id()
+            );
+            return Err(Error::new(status::UNSUPPORTED, "the slot is not declared"));
+        }
+        let mut slot = self
+            .player_data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((other, _)) = slot.as_ref() {
+            let other = self
+                .plugin(*other)
+                .map(|p| p.id().to_owned())
+                .unwrap_or_default();
+            log::error!(
+                "Slot player-data is already filled by plugin {other}; plugin {} cannot replace it",
+                plugin.id()
+            );
+            return Err(Error::new(status::ERROR, "the slot is taken"));
+        }
+        *slot = Some((plugin.local, Shared(*spec)));
         Ok(())
     }
 
@@ -103,7 +135,7 @@ impl Inner {
         if let Some((_, other, kept)) = named.iter_mut().find(|(n, _, _)| n == name) {
             // A restarted plugin registers its generator again: worlds that use it keep it.
             if *other == plugin.local && self.is_restarting(plugin) {
-                *kept = *spec;
+                *kept = Shared(*spec);
                 return Ok(());
             }
             let other = self
@@ -117,7 +149,7 @@ impl Inner {
             );
             return Err(Error::new(status::ERROR, "the name is taken"));
         }
-        named.push((name.to_owned(), plugin.local, *spec));
+        named.push((name.to_owned(), plugin.local, Shared(*spec)));
         Ok(())
     }
 
@@ -135,7 +167,7 @@ impl Inner {
         self.populators
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((plugin.local, *spec));
+            .push((plugin.local, Shared(*spec)));
         Ok(())
     }
 
@@ -143,7 +175,7 @@ impl Inner {
     pub(crate) fn set_permission_provider(
         &self,
         plugin: &Plugin,
-        check: PermissionFn,
+        check: PermissionCheck,
         user: *mut c_void,
     ) -> Result<()> {
         if !self.may_register(plugin) {
@@ -170,7 +202,7 @@ impl Inner {
         *provider = Some(PermissionProvider {
             plugin: plugin.local,
             check,
-            user: SendPtr(user),
+            user: Shared(user),
         });
         Ok(())
     }
@@ -178,9 +210,36 @@ impl Inner {
 
 impl SlotsHost for HostCall<'_> {
     fn generator(&self, spec: &GeneratorSpec) -> Result<()> {
-        if (spec.size as usize) < size_of::<GeneratorSpec>() {
+        // Records of plugins built before `biomes` end before it.
+        let size = spec.size as usize;
+        if size < std::mem::offset_of!(GeneratorSpec, biomes) {
             return Err(Error::invalid("the generator spec is too small"));
         }
+        let spec = &GeneratorSpec {
+            size: soulshale_abi::size_of::<GeneratorSpec>(),
+            name: spec.name,
+            flags: spec.flags,
+            user: spec.user,
+            create: spec.create,
+            destroy: spec.destroy,
+            steps: spec.steps,
+            run_step: spec.run_step,
+            biomes: if size >= std::mem::offset_of!(GeneratorSpec, populate) {
+                spec.biomes
+            } else {
+                None
+            },
+            populate: if size >= std::mem::offset_of!(GeneratorSpec, populate_with_data) {
+                spec.populate
+            } else {
+                None
+            },
+            populate_with_data: if size >= size_of::<GeneratorSpec>() {
+                spec.populate_with_data
+            } else {
+                None
+            },
+        };
         if spec.flags & generator_flag::REPLACE != 0 {
             self.inner.provide_generator(self.plugin, spec)
         } else {
@@ -198,7 +257,29 @@ impl SlotsHost for HostCall<'_> {
     }
 
     fn permissions(&self, provider: PermissionFn, user: Ptr) -> Result<()> {
-        self.inner
-            .set_permission_provider(self.plugin, provider, user.cast_mut())
+        self.inner.set_permission_provider(
+            self.plugin,
+            PermissionCheck::Plain(provider),
+            user.cast_mut(),
+        )
+    }
+
+    fn permissions_with_location(
+        &self,
+        provider: PermissionWithLocationFn,
+        user: Ptr,
+    ) -> Result<()> {
+        self.inner.set_permission_provider(
+            self.plugin,
+            PermissionCheck::Located(provider),
+            user.cast_mut(),
+        )
+    }
+
+    fn player_data(&self, spec: &PlayerDataSpec) -> Result<()> {
+        if (spec.size as usize) < size_of::<PlayerDataSpec>() {
+            return Err(Error::invalid("the player data spec is too small"));
+        }
+        self.inner.provide_player_data(self.plugin, spec)
     }
 }

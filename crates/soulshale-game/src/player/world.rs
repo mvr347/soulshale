@@ -1,6 +1,6 @@
 //! What the player handlers need from a world: block access with Vanilla's update flags, level
 //! events, sounds, crack progress and item drops. The server implements [`PlayLevel`] over the
-//! world's [`crate::level::Level`]; sounds, crack progress and new items are collected and sent
+//! world's [`crate::state::Level`]; sounds, crack progress and new items are collected and sent
 //! after the packets of the tick.
 
 use soulshale_base::{BlockPos, Vec3};
@@ -67,6 +67,10 @@ pub trait PlayLevel {
     /// `Level.isUnobstructed`: whether no entity that blocks building intersects the
     /// collision shape of `state` at `pos`.
     fn is_unobstructed(&self, state: BlockState, pos: BlockPos) -> bool;
+    /// The acting player's packets moved it to `pos` (feet) before its next packet: Vanilla
+    /// handles each packet where the moves before it put the player, so a block placed below a
+    /// jumping player is unobstructed once a move took it above the block.
+    fn actor_moved(&mut self, _pos: Vec3) {}
     /// A uniform random float in `[0, 1)` from the world's random source.
     fn random_float(&mut self) -> f32;
     /// A uniform random double in `[0, 1)` from the world's random source.
@@ -97,15 +101,25 @@ pub trait PlayLevel {
     /// The level itself, for gameplay that works on block entities and block behaviours
     /// (block use, containers); `None` in tests without a level.
     /// The world's dimension.
+    #[allow(
+        clippy::unnecessary_literal_bound,
+        reason = "implementors return their world's own dimension name"
+    )]
     fn dimension(&self) -> &str {
         "minecraft:overworld"
     }
-    fn level_mut(&mut self) -> Option<&mut crate::level::Level> {
+    fn level_mut(&mut self) -> Option<&mut crate::state::Level> {
         None
     }
     /// The level itself, read only ([`PlayLevel::level_mut`]).
-    fn level(&self) -> Option<&crate::level::Level> {
+    fn level(&self) -> Option<&crate::state::Level> {
         None
+    }
+    /// The seeds of new entities and sounds: the level's.
+    fn seeds(&self) -> &crate::seeds::Seeds;
+    /// The server's game data (loot tables, recipes, tags): the level's.
+    fn game_data(&self) -> Option<&soulshale_gamedata::GameData> {
+        self.level().and_then(crate::state::Level::game_data)
     }
     /// `BaseFireBlock.isPortal`: fire at `pos` would light a nether portal (`forward` is the
     /// player's horizontal facing).

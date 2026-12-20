@@ -1,13 +1,13 @@
 //! What a new extra world does before it ticks: its spawn, then the chunks of its saved tickets.
 
-use std::path::PathBuf;
-
 use super::{ServerWorld, StartError, prepare_levels};
 
 /// What a built extra world still does before it ticks: a new world searches its spawn
-/// (`MinecraftServer.setInitialSpawn`) and writes it to `level.dat`, then the chunks of the
+/// (`MinecraftServer.setInitialSpawn`) and writes it to `level.dat` (and Paper's
+/// `level_overrides.dat` in a dimension folder), then the chunks of the
 /// saved tickets load (`prepareLevels`).
 pub(super) struct WorldPrep {
+    pub(super) folder: crate::worlds::WorldFolder,
     pub(super) spawn: Option<NewSpawn>,
 }
 
@@ -15,14 +15,18 @@ pub(super) struct WorldPrep {
 pub(super) struct NewSpawn {
     /// The flat layers' height (`getSpawnHeight`).
     pub(super) flat_height: Option<i32>,
+    /// Whether a plugin generates it (the search starts at chunk 0, 0).
+    pub(super) plugin_generator: bool,
     /// The dimension key the spawn is stored for.
     pub(super) key: String,
     /// Its `level.dat`, written with the spawn into `folder`.
     pub(super) level_data: soulshale_storage::level_dat::LevelData,
-    pub(super) folder: PathBuf,
     /// The spawn its creator gave (position, yaw): taken instead of the search, which
     /// generates chunks (Bukkit's `getFixedSpawnLocation`, #700).
     pub(super) fixed: Option<([f64; 3], f32)>,
+    /// A world in a dimension folder: its spawn also goes into Paper's `level_overrides.dat`,
+    /// with these entries where the file has none.
+    pub(super) paper_defaults: Option<soulshale_nbt::Compound>,
 }
 
 impl WorldPrep {
@@ -35,7 +39,10 @@ impl WorldPrep {
         if let Some(new) = self.spawn {
             let (pos, yaw) = match new.fixed {
                 Some(([x, y, z], yaw)) => (soulshale_base::BlockPos::containing(x, y, z), yaw),
-                None => (world.search_initial_spawn(new.flat_height), 0.0),
+                None => (
+                    world.search_initial_spawn(new.flat_height, new.plugin_generator),
+                    0.0,
+                ),
             };
             world.players.level.spawn = (
                 soulshale_base::Vec3::new(
@@ -46,16 +53,29 @@ impl WorldPrep {
                 yaw,
             );
             let mut data = new.level_data;
-            data.spawn = Some(soulshale_storage::level_dat::Spawn {
+            let spawn = soulshale_storage::level_dat::Spawn {
                 dimension: new.key,
                 pos: [pos.x, pos.y, pos.z],
                 yaw,
                 pitch: 0.0,
-            });
+            };
+            world.level_mut().own_spawn = Some(soulshale_server_state::level::spawn_place(&spawn));
+            if let Some(defaults) = &new.paper_defaults {
+                crate::worlds::write_level_overrides(&self.folder.path, defaults, &spawn)
+                    .map_err(|e| StartError::io(&self.folder.path, &e))?;
+            }
+            data.spawn = Some(spawn);
+            data.initialized = true;
             data.add_brand("soulshale", true);
-            data.write(&new.folder)
-                .map_err(|e| StartError::io(&new.folder, e))?;
+            data.write(&self.folder.path)
+                .map_err(|e| StartError::io(&self.folder.path, &e))?;
         }
+        world.extra_spawn = world.level().own_spawn.map(|submitted| {
+            Box::new(crate::worlds::ExtraSpawn {
+                folder: self.folder,
+                submitted,
+            })
+        });
         prepare_levels(std::slice::from_mut(world));
         Ok(())
     }

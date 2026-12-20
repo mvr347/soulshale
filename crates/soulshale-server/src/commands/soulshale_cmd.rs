@@ -1,19 +1,24 @@
 //! Soulshale's own commands (#250): `soulshale <sub>` (`soul`, also `soulshale:`): `version`,
-//! `status`, `tps`, `mspt`, `profile`, `lag`, `chunks`, `entities`, `memory`, `reload config` and
-//! `debug`, `session [mark [<note>]]`, `tablist`. They cost nothing while nobody runs them: everything is read when asked, and what
-//! needs every world runs on the worlds between their ticks and answers a moment later.
+//! `status`, `profile`, `lag`, `chunks`, `entities`, `memory`, `reload config`, `debug`,
+//! `session [mark [<note>]]`, and Paper's `tps` and `mspt`. They cost nothing while nobody runs
+//! them: everything is read when asked, and what needs every world runs on the worlds between
+//! their ticks and answers a moment later.
 //!
 //! Texts are translatable (`soulshale.command.*`) with their English text as the fallback.
+#![allow(
+    clippy::cast_precision_loss,
+    reason = "statistics, timings and test data: counts and durations stay far below 2^52 and the target ranges"
+)]
 
+use soulshale_base::jcast;
+use std::fmt::Write as _;
 use std::path::Path;
-use std::time::SystemTime;
 
 use soulshale_base::ChunkPos;
 use soulshale_command::error::CommandError;
-use soulshale_command::{Arg as ErrArg, GameValue, Parsed};
+use soulshale_command::{Arg as ErrArg, Parsed};
+use soulshale_command_exec::syntax::{CommandId, SoulshaleOp};
 use soulshale_data::entity::EntityTypeId;
-use soulshale_game::commands::{CommandId, SoulshaleOp};
-use soulshale_protocol::packets::play::clientbound::TabList;
 use soulshale_protocol::text::style::{self, Rating};
 use soulshale_protocol::text::{Arg, ClickEvent, Component, HoverEvent};
 
@@ -22,7 +27,6 @@ use super::plugins_cmd::{LICENSE, THANKS, WEBSITE};
 use super::source::CommandSource;
 use crate::diagnostics::{self, Detail, WorldSnapshot};
 use crate::global::Global;
-use crate::player_list::Uuid;
 use crate::profiler::{Finished, Kind, Report, Row, WorldProfile};
 use crate::server::Server;
 use crate::tick_rate::TickWindow;
@@ -33,21 +37,14 @@ use memory::memory;
 #[cfg(test)]
 use memory::memory_impl;
 
-/// The windows of `tps`, `mspt` and `status`: label and ticks (at 20 ticks per second).
+/// The windows of `tps`, `mspt` and `soulshale status`: label and ticks (at 20 ticks per second).
 const WINDOWS: [(&str, usize); 3] = [("5s", 100), ("1m", 1200), ("5m", 6000)];
 /// Default length of `profile`.
 const PROFILE_SECONDS: i32 = 10;
 /// Entity types `entities` lists.
 const TYPES_SHOWN: usize = 10;
 
-/// A text of these commands: key `soulshale.command.<key>`, English fallback.
-pub(super) fn t(key: &str, fallback: &str, args: Vec<Arg>) -> Component {
-    Component::translatable_args(format!("soulshale.command.{key}"), args).fallback(fallback)
-}
-
-pub(super) fn arg(c: Component) -> Arg {
-    Arg::Component(Box::new(c))
-}
+pub(super) use soulshale_command_exec::soulshale_help::{arg, t};
 
 pub(super) fn plain(text: impl Into<String>) -> Arg {
     Arg::String(text.into())
@@ -88,40 +85,42 @@ pub(crate) fn run(
     parsed: &Parsed<CommandId>,
     source: &CommandSource,
     env: &mut Env<'_>,
+    server: &crate::frame::Frame,
 ) -> Result<i32, CommandError> {
-    let global = env.global;
+    let global = &*server.global;
+    let frame = &server.shared();
     match op {
         SoulshaleOp::Help => {
             let page = parsed.args.int("page").copied().unwrap_or(1);
             let page = usize::try_from(page).unwrap_or(1);
             for line in super::soulshale_help::help_lines(source, page) {
-                source.send_system(global, line);
+                source.send_system(&global.parts(), line);
             }
             Ok(1)
         }
         SoulshaleOp::Version => {
-            for line in version_lines(&global.version) {
-                source.send_system(global, line);
+            for line in version_lines(&global.edge.version) {
+                source.send_system(&global.parts(), line);
             }
             Ok(1)
         }
         SoulshaleOp::Tps => {
             let (windows, rate) = windows(global);
-            source.send_system(global, tps_line(&windows, rate));
-            Ok(windows.first().map_or(0, |w| w.tps.round() as i32))
+            source.send_system(&global.parts(), tps_line(&windows, rate));
+            Ok(windows.first().map_or(0, |w| jcast::d2i(w.tps.round())))
         }
         SoulshaleOp::Mspt => {
             let (windows, rate) = windows(global);
             for line in mspt_lines(&windows, rate) {
-                source.send_system(global, line);
+                source.send_system(&global.parts(), line);
             }
-            Ok(windows.first().map_or(0, |w| w.mean.round() as i32))
+            Ok(windows.first().map_or(0, |w| jcast::d2i(w.mean.round())))
         }
-        SoulshaleOp::Status => on_server(global, source, Detail::Counts, None, status),
-        SoulshaleOp::Memory => on_server(global, source, Detail::Memory, None, memory),
+        SoulshaleOp::Status => on_server(frame, source, Detail::Counts, None, status),
+        SoulshaleOp::Memory => on_server(frame, source, Detail::Memory, None, memory),
         SoulshaleOp::Chunks => {
             let world = world_arg(parsed, global)?;
-            on_server(global, source, Detail::Chunks, world, chunks)
+            on_server(frame, source, Detail::Chunks, world, chunks)
         }
         SoulshaleOp::Entities => {
             let world = world_arg(parsed, global)?;
@@ -137,116 +136,38 @@ pub(crate) fn run(
                 })?),
                 None => None,
             };
-            on_server(global, source, Detail::Entities(only), world, entities)
+            on_server(frame, source, Detail::Entities(only), world, entities)
         }
         SoulshaleOp::Profile => profile(parsed, source, global),
         SoulshaleOp::Lag | SoulshaleOp::LagStop | SoulshaleOp::LagShow => {
             super::lag_cmd::run(op, parsed, source, global)
         }
-        SoulshaleOp::ReloadConfig => reload(source, global),
+        SoulshaleOp::ReloadConfig => reload(source, frame),
         SoulshaleOp::Config
         | SoulshaleOp::ConfigList
         | SoulshaleOp::ConfigGet
         | SoulshaleOp::ConfigSet
         | SoulshaleOp::ConfigReset
-        | SoulshaleOp::ConfigSearch => super::config_cmd::run(op, parsed, source, global),
-        SoulshaleOp::Debug => super::soulshale_debug::debug(parsed, source, env),
-        SoulshaleOp::Schedule(op) => super::schedule_cmd::run(op, parsed, source, global),
-        SoulshaleOp::Session => session(None, source, global),
+        | SoulshaleOp::ConfigSearch => super::config_cmd::run(op, parsed, source, frame),
+        SoulshaleOp::Debug => super::soulshale_debug::debug(parsed, source, env, server),
+        SoulshaleOp::Schedule(op) => super::schedule_cmd::run(op, parsed, source, frame),
+        SoulshaleOp::Session => session(None, source, global, frame),
         SoulshaleOp::SessionMark => {
             let note = parsed.args.string("note").map_or("", String::as_str);
-            session(Some(note.to_owned()), source, global)
+            session(Some(note), source, global, frame)
         }
-        SoulshaleOp::Replay => replay(parsed, source, global),
-        SoulshaleOp::TabListSet | SoulshaleOp::TabListClear => tab_list(op, parsed, source, env),
         SoulshaleOp::Plugins
         | SoulshaleOp::PluginsReload
         | SoulshaleOp::PluginsEnable
         | SoulshaleOp::PluginsDisable
-        | SoulshaleOp::PluginsLoad => super::plugin_manager::run(op, parsed, source, global),
-        SoulshaleOp::Inspect
-        | SoulshaleOp::BlockLogLookup
-        | SoulshaleOp::BlockLogPage
-        | SoulshaleOp::BlockLogConfirm
-        | SoulshaleOp::BlockLogCancel
-        | SoulshaleOp::Rollback
-        | SoulshaleOp::Restore => super::blocklog_cmd::run(op, parsed, source, env),
+        | SoulshaleOp::PluginsLoad => super::plugin_manager::run(op, parsed, source, server),
         SoulshaleOp::Tunnel
         | SoulshaleOp::TunnelOn
         | SoulshaleOp::TunnelOff
-        | SoulshaleOp::TunnelName => super::tunnel_cmd::run(op, parsed, source, global),
-        SoulshaleOp::Fork
-        | SoulshaleOp::ForkCreative
-        | SoulshaleOp::ForkList
-        | SoulshaleOp::ForkTp
-        | SoulshaleOp::ForkReset
-        | SoulshaleOp::ForkResetConfirm
-        | SoulshaleOp::ForkDelete
-        | SoulshaleOp::ForkDeleteConfirm => super::fork_cmd::run(op, parsed, source, global),
-        SoulshaleOp::Voice => Ok(super::voice_cmd::run(source, global)),
+        | SoulshaleOp::TunnelName => super::tunnel_cmd::run(op, parsed, source, frame),
         // The operator subcommands.
-        _ => super::admin_cmd::run(op, parsed, source, env),
+        _ => super::admin_cmd::run(op, parsed, source, env, server),
     }
-}
-
-/// `soulshale tablist <targets> set <header> <footer>` and `... clear`: sets (or empties) the
-/// player list header and footer of the targets. Nothing is kept: a player who joins later or
-/// switches servers behind a proxy sees none until the next command.
-fn tab_list(
-    op: SoulshaleOp,
-    parsed: &Parsed<CommandId>,
-    source: &CommandSource,
-    env: &mut Env<'_>,
-) -> Result<i32, CommandError> {
-    let missing = |name: &str| {
-        CommandError::new(
-            "command.exception",
-            vec![ErrArg::Str(format!("missing argument {name}"))],
-        )
-    };
-    let component = |name: &str| match parsed.args.game(name) {
-        Some(GameValue::Component(c)) => Ok(c),
-        _ => Err(missing(name)),
-    };
-    let selector = parsed
-        .args
-        .selector("targets")
-        .ok_or_else(|| missing("targets"))?;
-    let targets = super::select::many(env, source, selector)?;
-    let texts = match op {
-        SoulshaleOp::TabListSet => Some((component("header")?, component("footer")?)),
-        _ => None,
-    };
-    let mut count = 0i32;
-    for target in &targets {
-        let Some((sink, _)) = env.global.players.connection(Uuid(target.uuid)) else {
-            continue;
-        };
-        let (header, footer) = match texts {
-            Some((header, footer)) => (
-                super::text::resolve(env, source, header, Some(target))?,
-                super::text::resolve(env, source, footer, Some(target))?,
-            ),
-            None => (Component::text(""), Component::text("")),
-        };
-        sink.send(&TabList { header, footer });
-        count = count.saturating_add(1);
-    }
-    let line = if texts.is_some() {
-        t(
-            "tablist.done",
-            "Set the tab list header and footer of %s players",
-            vec![value(count.to_string())],
-        )
-    } else {
-        t(
-            "tablist.cleared",
-            "Cleared the tab list header and footer of %s players",
-            vec![value(count.to_string())],
-        )
-    };
-    source.send_system(env.global, style::success(line));
-    Ok(count)
 }
 
 /// `soulshale version`: the version (a click copies it), a thank-you, website and licence.
@@ -275,6 +196,7 @@ fn version_lines(version: &str) -> Vec<Component> {
 /// The tick windows and the target tick rate.
 fn windows(global: &Global) -> (Vec<TickWindow>, f64) {
     let times = global
+        .ticking
         .tick_times
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -283,7 +205,7 @@ fn windows(global: &Global) -> (Vec<TickWindow>, f64) {
         .map(|(_, ticks)| times.window(*ticks).unwrap_or(EMPTY))
         .collect();
     drop(times);
-    (windows, f64::from(global.tick_rate().tick_rate()))
+    (windows, f64::from(global.ticking.tick_rate().tick_rate()))
 }
 
 const EMPTY: TickWindow = TickWindow {
@@ -364,7 +286,7 @@ pub(super) fn world_arg(
     if parsed.args.identifier("world").is_none() {
         return Ok(None);
     }
-    super::execute::dimension(global, &parsed.args, "world").map(Some)
+    super::execute::dimension(&global.parts(), &parsed.args, "world").map(Some)
 }
 
 /// What the server adds to the worlds' snapshots.
@@ -373,14 +295,13 @@ struct ServerFacts {
     memory_limit: Option<u64>,
     cores: f64,
     plugins: usize,
-    /// Whether the Bukkit layer (a JVM inside the process) is enabled.
+    /// Whether the Open Bukkit Layer (a JVM inside the process) is enabled.
     jvm: bool,
-    /// Bytes of freed memory the allocator keeps for reuse, if it tells.
-    reserve: Option<u64>,
+    /// What the allocator holds, as far as it tells.
+    allocator: crate::budget::AllocatorMemory,
+    /// What the open connections hold; `None` without a network.
+    net: Option<soulshale_net::NetMemory>,
 }
-
-/// The plugin id of the Bukkit layer.
-const BUKKIT_LAYER: &str = "bukkit";
 
 /// A byte figure, or `unknown` where the system did not tell it.
 fn bytes_or_unknown(bytes: Option<u64>) -> String {
@@ -393,36 +314,54 @@ type Answer = fn(&Global, &ServerFacts, &[WorldSnapshot], Detail, Option<&str>) 
 /// Runs on the server: takes a snapshot of every world (or of `only`), then `answer` sends
 /// the lines to `source`.
 fn on_server(
-    global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
     source: &CommandSource,
     detail: Detail,
     only: Option<WorldId>,
     answer: Answer,
 ) -> Result<i32, CommandError> {
-    let handle = global.handle.get().ok_or_else(not_running)?;
+    let handle = frame.handle.get().ok_or_else(not_running)?;
     let source = source.clone();
     handle.run_global(move |server: &mut Server| {
         let limits = *server.limits();
+        // Only `soulshale memory` asks the allocator and walks the connections.
+        let memory = matches!(detail, Detail::Memory);
         let facts = ServerFacts {
             memory_limit: limits.memory,
             cores: limits.cpu,
-            plugins: server.global().plugins.list().len(),
+            plugins: server.global().plugin.plugins.list().len(),
             jvm: server
                 .global()
+                .plugin
                 .plugins
                 .plugins()
                 .iter()
-                .any(|id| id == BUKKIT_LAYER),
-            reserve: server.memory_reserve(),
+                .any(|id| id == crate::plugins::OPENBUKKIT_ID),
+            allocator: if memory {
+                server.allocator_memory()
+            } else {
+                crate::budget::AllocatorMemory::default()
+            },
+            net: memory
+                .then(|| {
+                    server
+                        .global()
+                        .edge
+                        .connections
+                        .get()
+                        .map(soulshale_net::Connections::memory)
+                })
+                .flatten(),
         };
-        let only_name = only.and_then(|w| server.global().dimensions.name(w).map(str::to_owned));
+        let only_name =
+            only.and_then(|w| server.global().world.dimensions.name(w).map(str::to_owned));
+        let global = std::sync::Arc::clone(server.global_arc());
         server.gather_worlds(
             move |w| (only.is_none_or(|o| o == w.id())).then(|| diagnostics::snapshot(w, detail)),
             move |snapshots| {
                 let snapshots: Vec<WorldSnapshot> = snapshots.into_iter().flatten().collect();
-                let global = &source.global;
-                for line in answer(global, &facts, &snapshots, detail, only_name.as_deref()) {
-                    source.send_system(global, line);
+                for line in answer(&global, &facts, &snapshots, detail, only_name.as_deref()) {
+                    source.send_system(&global.parts(), line);
                 }
             },
         );
@@ -453,8 +392,8 @@ fn status(
     _: Option<&str>,
 ) -> Vec<Component> {
     let (windows, rate) = windows(global);
-    let process = diagnostics::process();
-    let version = global.version.as_str();
+    let process = soulshale_platform::limits::process();
+    let version = global.edge.version.as_str();
     let mut lines = vec![
         style::header(t("status", "Soulshale status", vec![])),
         field(
@@ -465,7 +404,9 @@ fn status(
         field(
             "status.uptime",
             "Uptime",
-            style::value(diagnostics::uptime(global.diagnostics.started.elapsed())),
+            style::value(diagnostics::uptime(
+                global.diagnostics.stats.started.elapsed(),
+            )),
         ),
     ];
     let mut tps = style::text(Component::text("TPS: "));
@@ -487,7 +428,7 @@ fn status(
     lines.push(lines_hover(mspt, &details));
     let mut memory = vec![format!("Peak: {}", bytes_or_unknown(process.peak))];
     if facts.jvm {
-        memory.push("Includes the Bukkit layer's JVM".to_owned());
+        memory.push("Includes the Open Bukkit Layer's JVM".to_owned());
     }
     lines.push(lines_hover(
         style::text(t(
@@ -501,7 +442,7 @@ fn status(
         &memory,
     ));
     if let Some(cpu) = process.cpu_seconds {
-        let (percent, over) = global.diagnostics.cpu_percent(cpu);
+        let (percent, over) = global.diagnostics.stats.cpu_percent(cpu);
         let threads = process
             .threads
             .map_or_else(|| "?".to_owned(), |t| t.to_string());
@@ -525,8 +466,8 @@ fn status(
         "Players",
         style::value(format!(
             "{} / {}",
-            global.players.count(),
-            global.players.max_players()
+            global.roster.players.count(),
+            global.roster.players.max_players()
         )),
     ));
     let mut totals = (0, 0, 0);
@@ -559,6 +500,28 @@ fn status(
             style::number(totals.2 as u64)
         )],
     ));
+    let mut waste = soulshale_world::chunks::ChunkWaste::default();
+    for w in worlds {
+        waste.add(w.waste);
+    }
+    if waste.made_full > 0 {
+        lines.push(lines_hover(
+            style::text(t(
+                "status.chunk_waste",
+                "Chunk work since start: %s made full, %s skipped or cancelled, %s finished unneeded, %s unloaded before full, %s full unloaded unsent, %s loaded again within %s s",
+                vec![
+                    count(waste.made_full),
+                    count(waste.steps_skipped + waste.loads_cancelled),
+                    count(waste.done_unneeded),
+                    count(waste.unloaded_unfinished),
+                    count(waste.unloaded_unsent),
+                    count(waste.reloaded),
+                    value((soulshale_world::chunks::RELOAD_WINDOW_TICKS / 20).to_string()),
+                ],
+            )),
+            &["Work done for chunks no player got or needed any more; /soulshale profile shows it for a time window".to_owned()],
+        ));
+    }
     lines.push(style::run(
         field(
             "status.plugins",
@@ -575,6 +538,7 @@ fn status(
 /// The failed plugin world generators of `status` (#714).
 fn generator_failures(global: &Global) -> Vec<Component> {
     global
+        .plugin
         .plugins
         .generator_failures()
         .into_iter()
@@ -616,7 +580,7 @@ pub(super) fn chunk_line(
     if !hover.is_empty() {
         hover.push('\n');
     }
-    hover.push_str(&format!("{short}, blocks {x} {z}\nClick to teleport"));
+    let _ = write!(hover, "{short}, blocks {x} {z}\nClick to teleport");
     style::run(
         style::item(
             style::name(format!("{short} {} {}", pos.x, pos.z))
@@ -767,14 +731,15 @@ fn profile(
     let seconds = u32::try_from(seconds).unwrap_or(1).max(1);
     if !global
         .diagnostics
+        .stats
         .profiler
         .start(source.clone(), Kind::Profile, seconds)
     {
         return Err(err("profile.running", "A profile is already running"));
     }
-    global.plugins.start_timings();
+    global.plugin.plugins.start_timings();
     source.send_system(
-        global,
+        &global.parts(),
         style::text(t(
             "profile.started",
             "Profiling for %s s, the summary follows...",
@@ -792,18 +757,19 @@ pub(crate) fn profile_finished(
     worlds: &[(String, WorldProfile)],
 ) {
     let report = crate::profiler::report(finished, worlds);
-    let text = crate::profiler::report_text(&report, &global.version);
+    let text = crate::profiler::report_text(&report, &global.edge.version);
     let name = format!(
         "profile-{}.txt",
-        crate::session_recording::utc_name(SystemTime::now())
+        crate::session_recording::utc_name(soulshale_platform::time::wall())
     );
     let path = dir.join(&name);
-    let written = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, text));
+    let written = soulshale_platform::fs::create_dir_all(dir)
+        .and_then(|()| soulshale_platform::fs::write(&path, text));
     if let Err(e) = &written {
         log::warn!("Cannot write the profile {}: {e}", path.display());
     }
     for line in profile_lines(&report, written.is_ok().then_some(path.as_path())) {
-        finished.source.send_system(global, line);
+        finished.source.send_system(&global.parts(), line);
     }
 }
 
@@ -922,6 +888,33 @@ fn profile_lines(report: &Report, file: Option<&Path>) -> Vec<Component> {
             ],
         )));
     }
+    if report.relights.computed > 0 {
+        lines.push(style::text(t(
+            "profile.relights",
+            "Light after block changes: %s chunks in %s ms, %s thrown away and computed again",
+            vec![
+                count(report.relights.computed),
+                value(report.relights.time.as_millis().to_string()),
+                count(report.relights.discarded),
+            ],
+        )));
+    }
+    let w = &report.waste;
+    if w.made_full > 0 || w.steps_skipped + w.loads_cancelled + w.unloaded_unfinished > 0 {
+        lines.push(style::text(t(
+            "profile.chunk_waste",
+            "Chunk work for nothing: %s skipped or cancelled, %s finished unneeded, %s unloaded before full, %s full unloaded unsent, %s loaded again within %s s (of %s made full)",
+            vec![
+                count(w.steps_skipped + w.loads_cancelled),
+                count(w.done_unneeded),
+                count(w.unloaded_unfinished),
+                count(w.unloaded_unsent),
+                count(w.reloaded),
+                value((soulshale_world::chunks::RELOAD_WINDOW_TICKS / 20).to_string()),
+                count(w.made_full),
+            ],
+        )));
+    }
     if let Some(path) = file {
         let shown = path.display().to_string();
         let file_name = path
@@ -941,39 +934,16 @@ fn profile_lines(report: &Report, file: Option<&Path>) -> Vec<Component> {
 }
 
 /// `soulshale reload config`.
-/// `soulshale replay [<args>]`: the replay viewer (`server/replay.rs`).
-fn replay(
-    parsed: &Parsed<CommandId>,
+fn reload(
     source: &CommandSource,
-    global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
 ) -> Result<i32, CommandError> {
-    let handle = global.handle.get().ok_or_else(not_running)?;
-    let args = parsed.args.string("args").cloned().unwrap_or_default();
-    let who = match &source.kind {
-        super::source::SourceKind::Player { uuid, .. } => global
-            .players
-            .snapshot()
-            .into_iter()
-            .find(|p| p.uuid == Uuid(*uuid))
-            .map(|p| p.name),
-        _ => None,
-    };
-    let source = source.clone();
-    handle.run_global(move |server: &mut Server| {
-        for line in server.replay_command(&args, who.as_deref()) {
-            source.send_system(&source.global, line);
-        }
-    });
-    Ok(1)
-}
-
-fn reload(source: &CommandSource, global: &Global) -> Result<i32, CommandError> {
-    let handle = global.handle.get().ok_or_else(not_running)?;
+    let handle = frame.handle.get().ok_or_else(not_running)?;
     let source = source.clone();
     handle.run_global(move |server: &mut Server| {
         let lines = reload_lines(&server.reload_config_report());
         for line in lines {
-            source.send_system(&source.global, line);
+            source.send_system(&source.global(), line);
         }
     });
     Ok(1)
@@ -1030,45 +1000,36 @@ fn reload_lines(result: &Result<crate::server::ReloadReport, String>) -> Vec<Com
     lines
 }
 
-/// `soulshale session [mark [<note>]]`: the overworld's session recording, or marks its
-/// running session for checking (`mark` in `meta.json`).
+/// `soulshale session [mark [<note>]]`: the session recording, or marks its running session
+/// for checking (`mark` in `meta.json`).
 fn session(
-    mark: Option<String>,
+    mark: Option<&str>,
     source: &CommandSource,
     global: &Global,
+    frame: &std::sync::Arc<crate::frame::Frame>,
 ) -> Result<i32, CommandError> {
-    global.handle.get().ok_or_else(not_running)?;
-    let overworld = (0..global.dimensions.len())
-        .filter_map(|i| u16::try_from(i).ok().map(WorldId))
-        .find(|w| global.dimensions.name(*w) == Some("minecraft:overworld"))
-        .unwrap_or(WorldId(0));
-    let source = source.clone();
-    let queued = global.run_in_world(overworld, move |w| {
-        use crate::session_recording::Mark;
-        let recording = &mut w.players.recording;
-        let line = match &mark {
-            Some(note) => match recording.mark(note) {
-                Mark::Marked(tick) => style::success(t(
-                    "session.marked",
-                    "Session marked at tick %s",
-                    vec![value(tick.to_string())],
-                )),
-                Mark::NoSession => {
-                    style::error(t("session.none", "No session is being recorded", vec![]))
-                }
-                Mark::Limited => style::error(t(
-                    "session.mark_limited",
-                    "Not marked: one mark per second, at most 100 per session",
-                    vec![],
-                )),
-            },
-            None => session_line(&recording.state()),
-        };
-        source.send_system(&source.global, line);
-    });
-    if !queued {
-        return Err(not_running());
-    }
+    use crate::session_recording::Mark;
+    frame.handle.get().ok_or_else(not_running)?;
+    let recording = &global.diagnostics.session;
+    let line = match mark {
+        Some(note) => match recording.mark(note) {
+            Mark::Marked(tick) => style::success(t(
+                "session.marked",
+                "Session marked at tick %s",
+                vec![value(tick.to_string())],
+            )),
+            Mark::NoSession => {
+                style::error(t("session.none", "No session is being recorded", vec![]))
+            }
+            Mark::Limited => style::error(t(
+                "session.mark_limited",
+                "Not marked: one mark per second, at most 100 per session",
+                vec![],
+            )),
+        },
+        None => session_line(&recording.recording_state()),
+    };
+    source.send_system(&global.parts(), line);
     Ok(1)
 }
 
@@ -1181,10 +1142,16 @@ mod tests {
             block_entities: 2,
             ticking_block_entities: 1,
             players: 1,
+            waste: soulshale_world::chunks::ChunkWaste::default(),
             memory: Some(diagnostics::WorldMemory {
                 chunks: 1 << 20,
                 entities: 1024,
                 block_entities: 512,
+                packets: 4096,
+                chunk_stored: 0,
+                generation_state: 0,
+                generation: 0,
+                generation_jobs: 0,
                 generator: true,
             }),
             top_chunks: vec![diagnostics::ChunkCount {
@@ -1203,7 +1170,8 @@ mod tests {
             cores: 2.0,
             plugins: 3,
             jvm: true,
-            reserve: None,
+            allocator: crate::budget::AllocatorMemory::default(),
+            net: None,
         }
     }
 
@@ -1241,7 +1209,7 @@ mod tests {
         assert_eq!(entity_lines[0], "--- Entities in all worlds: 10 ---");
         assert_eq!(entity_lines[1], " • zombie: 10");
         assert_eq!(entity_lines[2], "Chunks with the most zombie:");
-        let process = diagnostics::ProcessStats {
+        let process = soulshale_platform::limits::ProcessStats {
             rss: Some(64 << 20),
             owned: None,
             peak: Some(80 << 20),
@@ -1254,7 +1222,9 @@ mod tests {
         assert_eq!(memory[2], " • Chunks: 2.0 MiB");
         assert_eq!(memory[3], " • Entities: 2.0 KiB");
         assert_eq!(memory[4], " • Block entities: 1.0 KiB");
-        assert!(memory[6].starts_with(" • Other: "), "{memory:?}");
+        assert_eq!(memory[5], " • Chunk packets: 8.0 KiB");
+        assert_eq!(memory[7], " • Chunk generation: 0 B");
+        assert!(memory[8].starts_with(" • Other: "), "{memory:?}");
         let other = memory_impl(&facts(), &worlds, process, None)
             .pop()
             .map(|c| c.to_json_string());
@@ -1269,11 +1239,35 @@ mod tests {
         let unknown = texts(memory_impl(
             &facts(),
             &worlds,
-            diagnostics::ProcessStats::default(),
+            soulshale_platform::limits::ProcessStats::default(),
             None,
         ));
         assert_eq!(unknown[1], "Process: unknown of 1.0 GiB");
-        assert!(unknown[6].ends_with(": unknown"), "{unknown:?}");
+        assert!(unknown[8].ends_with(": unknown"), "{unknown:?}");
+        // With the allocator's pages known, "Other" is the heap the counted parts leave, and
+        // what lies outside the heap gets its own line.
+        let known = ServerFacts {
+            allocator: crate::budget::AllocatorMemory {
+                active: Some(40 << 20),
+                reserve: Some(4 << 20),
+            },
+            net: Some(soulshale_net::NetMemory {
+                connections: 2,
+                buffers: 1 << 20,
+                queued: 0,
+            }),
+            ..facts()
+        };
+        let owned = soulshale_platform::limits::ProcessStats {
+            owned: Some(56 << 20),
+            ..process
+        };
+        let split = texts(memory_impl(&known, &worlds, owned, None));
+        assert_eq!(split[8], " • Network buffers: 1.0 MiB");
+        assert_eq!(split[9], " • Program: 8.0 MiB");
+        assert_eq!(split[10], " • Allocator reserve: 4.0 MiB");
+        assert_eq!(split[11], " • Outside the heap: 12.0 MiB");
+        assert_eq!(split[12], " • Other: 36.9 MiB");
     }
 
     #[test]
@@ -1343,6 +1337,8 @@ mod tests {
                 chunk: None,
             }],
             sync_loads: (0, Duration::ZERO),
+            relights: soulshale_world::chunks::Relights::default(),
+            waste: soulshale_world::chunks::ChunkWaste::default(),
         };
         let lines: Vec<String> = profile_lines(&report, Some(Path::new("profiles/p.txt")))
             .iter()

@@ -8,17 +8,23 @@
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::block::property::EGGS;
 use soulshale_world::entity::Rotation;
 
 use super::{Goal, block_tags, bright_enough, closer_to_center, rotlerp, st, st_mut};
-use crate::level::Level;
 use crate::mob::common::MoveToBlock;
 use crate::mob::fam::FamGoal;
 use crate::mob::goals::{Goal as MobGoal, TemptItems, distance_sqr, reduced};
 use crate::mob::nav::Operation;
 use crate::mob::{Environment, MobData, Tick, WorldAction, is_water, nav, randompos};
-use crate::survival::damage::tag;
-use crate::survival::rules::Rule;
+use crate::rules::Rule;
+use crate::state::Level;
+use crate::state::damage::tag;
+
+/// `turtle.travelPos != null` (`TurtlePathNavigation.isStableDestination`).
+pub(crate) fn travelling(m: &MobData) -> bool {
+    st(m).travel_pos.is_some()
+}
 
 fn fam(g: Goal) -> MobGoal {
     MobGoal::Fam(FamGoal::Wildlife(g))
@@ -120,7 +126,7 @@ pub(super) fn ai_step(t: &mut Tick<'_, '_>, grown: bool) {
             t.cx.actions
                 .push(WorldAction::LevelEvent(2001, pos, i32::from(below.0)));
             let at = t.pos();
-            let event = crate::level::game_event::events().entity_action;
+            let event = crate::game_events::events().entity_action;
             crate::mob::living::post_game_event(t, event, at, None);
         }
     }
@@ -178,7 +184,7 @@ pub(super) fn move_control(t: &mut Tick<'_, '_>) {
 }
 
 /// `Mob.setSpeed`: the speed is also the forward input.
-fn set_speed(m: &mut crate::mob::MobData, speed: f32) {
+fn set_speed(m: &mut crate::state::MobData, speed: f32) {
     m.speed = speed;
     m.zza = speed;
 }
@@ -377,6 +383,8 @@ pub(super) fn stop(t: &mut Tick<'_, '_>, g: &mut Goal) {
     match g {
         Goal::TurtleGoHome { .. } => st_mut(t.mob()).going_home = false,
         Goal::TurtleTravel { .. } => st_mut(t.mob()).travel_pos = None,
+        // `RandomStrollGoal.stop`.
+        Goal::TurtleStroll { .. } => t.nav().stop(),
         Goal::TurtleBreed {
             partner, love_time, ..
         } => {
@@ -398,7 +406,7 @@ fn set_laying_egg(t: &mut Tick<'_, '_>, on: bool) {
 /// `TurtleBreedGoal.breed`: the turtle carries an egg instead of a baby.
 fn breed(t: &mut Tick<'_, '_>, partner: soulshale_world::entity::EntityId) {
     // The award comes first (`TurtleBreedGoal.breed`).
-    crate::mob::animal::award_breeding(t.ents, t.id, partner, None);
+    crate::mob::animal::award_breeding(t.level.game_data(), t.ents, t.id, partner, None);
     st_mut(t.mob()).has_egg = true;
     for id in [t.id, partner] {
         if let Some(m) = t.ents.mob_mut(id) {
@@ -455,8 +463,8 @@ pub(super) fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
                     f64::from(here.y) + 0.5,
                     f64::from(here.z) + 0.5,
                 );
-                let seed = crate::survival::sound_seed();
-                crate::survival::play_sound(
+                let seed = crate::output::sound_seed(&t.level.seeds);
+                crate::output::play_sound(
                     t.env.out,
                     None,
                     pos,
@@ -469,7 +477,7 @@ pub(super) fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
                 let eggs = t.mob().random.next_int_bounded(4) + 1;
                 let egg_pos = BlockPos::new(b.x, b.y + 1, b.z);
                 let state = soulshale_data::block::ids::TURTLE_EGG.default_state();
-                let state = state.with("eggs", &eggs.to_string()).unwrap_or(state);
+                let state = state.with(EGGS, eggs).unwrap_or(state);
                 if !t.may_change_block(egg_pos, state) {
                     return;
                 }
@@ -479,7 +487,7 @@ pub(super) fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
                     f64::from(egg_pos.y) + 0.5,
                     f64::from(egg_pos.z) + 0.5,
                 );
-                let event = crate::level::game_event::events().block_place;
+                let event = crate::game_events::events().block_place;
                 crate::mob::living::post_game_event(t, event, centre, Some(state));
                 st_mut(t.mob()).has_egg = false;
                 set_laying_egg(t, false);

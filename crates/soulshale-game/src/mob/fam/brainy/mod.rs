@@ -19,79 +19,21 @@ use soulshale_nbt::Compound;
 use soulshale_world::entity::{Dimensions, EntityId};
 
 use super::{FamilyHooks, Hurt, Interact, SpawnContext, SpawnReason};
+use crate::entity_data::DataWriter;
 use crate::item::ItemStack;
-use crate::level::Level;
 use crate::mob::animal::Interaction;
 use crate::mob::brain::behavior::Shape;
 use crate::mob::brain::{self, MemoryStatus, MemoryType};
 use crate::mob::kinds::DefaultSound;
 use crate::mob::{Environment, Kind, MobData, Tick};
-use crate::player::encode::DataWriter;
-use crate::survival::damage::DamageSource;
+use crate::state::Level;
+use crate::state::damage::DamageSource;
 
 /// The family's hooks.
 #[derive(Debug)]
 pub struct Hooks;
 
-/// The kind state of the family's mobs (in [`super::Ext::Brainy`]); each kind uses its
-/// fields.
-#[derive(Clone, Debug, Default)]
-pub struct State {
-    /// `attackAnimationRemainingTicks` (hoglins, zoglins).
-    pub attack_anim: i32,
-    /// `timeInOverworld` (piglins, brutes, hoglins).
-    pub time_in_overworld: i32,
-    /// `DATA_IMMUNE_TO_ZOMBIFICATION`.
-    pub immune_to_zombification: bool,
-    /// `cannotBeHunted` (hoglins), `cannotHunt` (piglins).
-    pub cannot_hunt: bool,
-    /// The piglin inventory (`SimpleContainer(8)`).
-    pub inventory: Vec<ItemStack>,
-    /// `DATA_IS_CHARGING_CROSSBOW`.
-    pub charging_crossbow: bool,
-    /// The loading sounds the crossbow played (piglins).
-    pub crossbow_sounds: crate::crossbow::UseFlags,
-    /// `DATA_IS_DANCING`.
-    pub dancing: bool,
-    /// `DATA_IS_SCREAMING_GOAT`, `DATA_HAS_LEFT_HORN`, `DATA_HAS_RIGHT_HORN`.
-    pub screaming: bool,
-    pub left_horn: bool,
-    pub right_horn: bool,
-    /// `lowerHeadTick` of goats.
-    pub lower_head_tick: i32,
-    /// Variant index (axolotl variant, frog variant registry id).
-    pub variant: i32,
-    /// `DATA_PLAYING_DEAD`.
-    pub playing_dead: bool,
-    /// `FROM_BUCKET`.
-    pub from_bucket: bool,
-    /// The frog's tongue target (`DATA_TONGUE_TARGET`).
-    pub tongue_target: Option<EntityId>,
-    /// The tadpole's own age (`Tadpole.age`).
-    pub tadpole_age: i32,
-    /// Armadillo state (0 idle, 1 rolling, 2 scared, 3 unrolling) and `inStateTicks`.
-    pub armadillo_state: u8,
-    pub in_state_ticks: i64,
-    /// `scuteTime` (armadillos), `dropSeedAtTick` (sniffers).
-    pub scute_time: i32,
-    /// Sniffer state (0 idling, 1 feeling happy, 2 scenting, 3 sniffing, 4 searching, 5 digging,
-    /// 6 rising).
-    pub sniffer_state: u8,
-    pub drop_seed_at_tick: i32,
-    /// `LongJumpToRandomPos.jumpCandidates` and the not preferred ones of frogs.
-    pub jump_candidates: Vec<(BlockPos, i32)>,
-    pub not_preferred: Vec<(BlockPos, i32)>,
-    /// The frog's tongue target as wire value (network id + 1, 0 for none).
-    pub tongue_net_id: i32,
-    /// The air supply before `baseTick` (axolotls drying out).
-    pub pre_air: i32,
-    /// A piglin's own barter currency besides gold ingots (Paper's `allowedBarterItems`,
-    /// saved as `Bukkit.BarterList` with the foreign keys).
-    pub barter_items: Vec<u16>,
-    /// A piglin's own loved items besides `#piglin_loved` (Paper's `interestItems`, saved as
-    /// `Bukkit.InterestList`).
-    pub interest_items: Vec<u16>,
-}
+pub use crate::state::mob::fam::brainy::{Behavior, Goal, Sensor, State};
 
 /// The ticking mob's family state.
 pub fn state(m: &MobData) -> &State {
@@ -113,16 +55,13 @@ pub fn state_mut(m: &mut MobData) -> &mut State {
     }
 }
 
-/// The family's goals (brain mobs have none).
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// Never runs.
-    Idle,
-}
-
 /// Whether an item is in an item tag of the data packs.
-pub fn item_in_tag(item: u16, tag: &str) -> bool {
-    crate::player::play::game_data().is_some_and(|d| d.item_in_tag(item, tag))
+pub fn item_in_tag(
+    data: Option<&soulshale_gamedata::GameData>,
+    item: u16,
+    tag: soulshale_data::tags::ItemTag,
+) -> bool {
+    data.is_some_and(|d| d.tags.item(item, tag))
 }
 
 /// Whether a stack is of the named item.
@@ -148,8 +87,8 @@ pub fn sound_at(
         return;
     }
     let pos = t.pos();
-    let seed = crate::survival::sound_seed();
-    crate::survival::play_sound(t.env.out, None, pos, sound, source, volume, pitch, seed);
+    let seed = crate::output::sound_seed(&t.level.seeds);
+    crate::output::play_sound(t.env.out, None, pos, sound, source, volume, pitch, seed);
 }
 
 /// `level.playSound(null, mob, sound, source, volume, pitch)`: a sound that follows the mob.
@@ -160,19 +99,17 @@ pub fn entity_sound_at(
     volume: f32,
     pitch: f32,
 ) {
-    crate::survival::play_entity_sound(t.env.out, t.ents, None, t.id, sound, source, volume, pitch);
-}
-
-/// `getVoicePitch`.
-pub fn voice_pitch(m: &mut MobData) -> f32 {
-    use soulshale_base::random::RandomSource;
-    let a = m.random.next_float();
-    let b = m.random.next_float();
-    if m.baby {
-        (a - b) * 0.2 + 1.5
-    } else {
-        (a - b) * 0.2 + 1.0
-    }
+    crate::survival::play_entity_sound(
+        &t.level.seeds,
+        t.env.out,
+        t.ents,
+        None,
+        t.id,
+        sound,
+        source,
+        volume,
+        pitch,
+    );
 }
 
 /// `level.broadcastEntityEvent(body, event)`.
@@ -210,7 +147,7 @@ pub fn zombifies(t: &Tick<'_, '_>) -> bool {
 
 /// `Mob.convertTo(type, ConversionParams.single(this, keepEquipment, preserveLoot))`: the new
 /// mob takes the place of this one, which is discarded. `reason` is the plugins'
-/// `soulshale_abi::events::transform_reason`; `None` when a plugin cancelled the conversion.
+/// `crate::hooks::codes::transform_reason`; `None` when a plugin cancelled the conversion.
 pub fn convert_to(
     t: &mut Tick<'_, '_>,
     kind: Kind,
@@ -220,23 +157,25 @@ pub fn convert_to(
 ) -> Option<EntityId> {
     let seed = t.mob().random.next_long_seed();
     let mut new = MobData::new(kind, seed);
-    crate::mob::conversion::copy_data(t.mob_ref(), &mut new, keep_equipment, preserve_loot);
+    crate::mob::conversion::copy_data(
+        t.level.game_data(),
+        t.mob_ref(),
+        &mut new,
+        keep_equipment,
+        preserve_loot,
+    );
     let flags = crate::mob::conversion::copied_flags(t.core().flags(), t.mob_ref());
     let (pos, velocity, rot) = {
         let c = t.core();
         (c.pos(), c.velocity(), c.rot())
     };
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(&t.level.seeds);
     if !t.ents.transforming(t.id, kind.type_id(), uuid, reason) {
         return None;
     }
     let id = crate::mob::spawn(t.ents, t.level.network_ids(), uuid, pos, rot, new);
     let old_uuid = t.core().uuid();
-    if !t.spawned(
-        id,
-        soulshale_abi::events::spawn_reason::CONVERSION,
-        old_uuid,
-    ) {
+    if !t.spawned(id, crate::hooks::codes::spawn_reason::CONVERSION, old_uuid) {
         return None;
     }
     if let Some(mut e) = t.ents.store.get_mut(id) {
@@ -265,7 +204,7 @@ impl NextSeed for LegacyRandom {
 /// ends and experience drops.
 pub fn finalize_child_from_breeding(t: &mut Tick<'_, '_>, partner: EntityId) {
     use soulshale_base::random::RandomSource;
-    crate::mob::animal::award_breeding(t.ents, t.id, partner, None);
+    crate::mob::animal::award_breeding(t.level.game_data(), t.ents, t.id, partner, None);
     for id in [t.id, partner] {
         if let Some(m) = t.ents.mob_mut(id) {
             m.age = 6000;
@@ -274,7 +213,7 @@ pub fn finalize_child_from_breeding(t: &mut Tick<'_, '_>, partner: EntityId) {
         }
     }
     entity_event(t, 18);
-    if t.env.rules.bool(crate::survival::rules::Rule::MOB_DROPS) {
+    if t.env.rules.bool(crate::rules::Rule::MOB_DROPS) {
         let xp = t.mob().random.next_int_bounded(7) + 1;
         let pos = t.pos();
         crate::mob::combat::award_experience(t.env, pos, xp);
@@ -332,21 +271,21 @@ pub enum InteractionParams<'a> {
 /// the table's random sequence, else `random` (the level random).
 pub fn interaction_loot(
     level: &Level,
-    ents: &crate::entities::Entities,
-    types: &crate::survival::damage::DamageTypes,
+    ents: &crate::state::Entities,
+    types: &crate::state::damage::DamageTypes,
     random: &mut LegacyRandom,
     id: EntityId,
     table: &str,
     params: &InteractionParams<'_>,
 ) -> Vec<ItemStack> {
     let mut out = Vec::new();
-    let Some(data) = crate::player::play::game_data() else {
+    let Some(data) = level.game_data() else {
         return out;
     };
     if !data.loot.has_table(table) {
         return out;
     }
-    let Some(this) = crate::mob::attack::facts(ents, id) else {
+    let Some(this) = crate::mob::attack::facts(level.game_data(), ents, id) else {
         return out;
     };
     let none_level = |_: &str| 0;
@@ -357,7 +296,7 @@ pub fn interaction_loot(
         last_damage_player: None,
         source: None,
         types,
-        tags: &*data,
+        tags: data,
         attacker_enchantment_level: &none_level,
         ids: crate::loot::LootEntities::default(),
     };
@@ -395,8 +334,12 @@ pub fn interaction_loot(
         },
     };
     match data.loot.random_sequence(table) {
-        Some(key) => level.with_random_sequence(key, |r| data.loot.roll(table, &ctx, r, &mut out)),
-        None => data.loot.roll(table, &ctx, random, &mut out),
+        Some(key) => level.with_random_sequence(key, |r| {
+            data.loot.roll(level.game_data(), table, &ctx, r, &mut out);
+        }),
+        None => data
+            .loot
+            .roll(level.game_data(), table, &ctx, random, &mut out),
     }
     out
 }
@@ -499,7 +442,10 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
+    fn ambient_sound(
+        _data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+    ) -> Option<&'static str> {
         match m.kind {
             Kind::Piglin => piglin::ambient_sound(m),
             Kind::PiglinBrute => piglin::brute_ambient_sound(m),
@@ -515,7 +461,7 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn hurt_sound(m: &MobData) -> &'static str {
+    fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         match m.kind {
             Kind::Goat => goat::sound(m, "hurt"),
             Kind::Tadpole => "minecraft:entity.tadpole.hurt",
@@ -524,7 +470,7 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn death_sound(m: &MobData) -> &'static str {
+    fn death_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         match m.kind {
             Kind::Goat => goat::sound(m, "death"),
             _ => m.kind.default_sound(DefaultSound::Death),
@@ -641,17 +587,17 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn is_food(kind: Kind, item: u16) -> bool {
+    fn is_food(game_data: Option<&soulshale_gamedata::GameData>, kind: Kind, item: u16) -> bool {
         let tag = match kind {
-            Kind::Hoglin => "minecraft:hoglin_food",
-            Kind::Goat => "minecraft:goat_food",
-            Kind::Axolotl => "minecraft:axolotl_food",
-            Kind::Frog => "minecraft:frog_food",
-            Kind::Armadillo => "minecraft:armadillo_food",
-            Kind::Sniffer => "minecraft:sniffer_food",
+            Kind::Hoglin => soulshale_data::tags::item::HOGLIN_FOOD,
+            Kind::Goat => soulshale_data::tags::item::GOAT_FOOD,
+            Kind::Axolotl => soulshale_data::tags::item::AXOLOTL_FOOD,
+            Kind::Frog => soulshale_data::tags::item::FROG_FOOD,
+            Kind::Armadillo => soulshale_data::tags::item::ARMADILLO_FOOD,
+            Kind::Sniffer => soulshale_data::tags::item::SNIFFER_FOOD,
             _ => return false,
         };
-        item_in_tag(item, tag)
+        item_in_tag(game_data, item, tag)
     }
 
     fn init(m: &mut MobData) {
@@ -668,15 +614,25 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+    fn finalize_spawn(
+        game_data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+        ctx: &mut SpawnContext<'_>,
+    ) {
         match m.kind {
-            Kind::Piglin | Kind::PiglinBrute => piglin::finalize_spawn(m, ctx),
+            Kind::Piglin | Kind::PiglinBrute => piglin::finalize_spawn(game_data, m, ctx),
             Kind::Hoglin | Kind::Zoglin => hoglin::finalize_spawn(m, ctx),
             Kind::Goat => goat::finalize_spawn(m, ctx),
             Kind::Axolotl => axolotl::finalize_spawn(m, ctx),
-            Kind::Frog => frog::finalize_spawn(m, ctx),
+            Kind::Frog => frog::finalize_spawn(game_data, m, ctx),
             Kind::Armadillo | Kind::Sniffer => animal_group_baby(m, ctx),
             _ => {}
+        }
+    }
+
+    fn ai_step_start(t: &mut Tick<'_, '_>) {
+        if t.mob_ref().kind == Kind::Tadpole {
+            frog::tadpole_flop(t);
         }
     }
 
@@ -847,6 +803,7 @@ impl FamilyHooks for Hooks {
     }
 
     fn breed_offspring(
+        _data: Option<&soulshale_gamedata::GameData>,
         parent: &MobData,
         partner: &MobData,
         child: &mut MobData,
@@ -890,7 +847,7 @@ impl FamilyHooks for Hooks {
             // `PiglinBrute.wantsToPickUp`: golden axes only.
             Kind::PiglinBrute => {
                 let rules = crate::mob::equipment::PickupRules {
-                    wants: |_, s| is_item(s, "minecraft:golden_axe"),
+                    wants: |_, _, s| is_item(s, "minecraft:golden_axe"),
                     preferred_weapon: None,
                 };
                 crate::mob::equipment::pick_up_items(t, &rules, None, (1.0, 0.0, 1.0));
@@ -900,7 +857,7 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn save(m: &MobData, out: &mut Compound) {
+    fn save(_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
         if let Some(b) = m.brain.as_deref() {
             brain::save(b, out);
         }
@@ -969,7 +926,7 @@ fn animal_bright(level: &Level, pos: BlockPos, reason: SpawnReason) -> bool {
 fn animal_group_baby(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
     use soulshale_base::random::RandomSource;
     if ctx.group_index > 0 && m.random.next_float() <= 0.05 {
-        m.age = -24000;
+        m.age = crate::mob::age_lock::baby_start_age(m.kind);
         m.baby = true;
     }
 }
@@ -991,13 +948,8 @@ pub fn load_ageable(m: &mut MobData, tag: &Compound) {
     m.age = int("Age").unwrap_or(0);
     m.baby = m.age < 0;
     m.forced_age = int("ForcedAge").unwrap_or(0);
-    m.age_locked = crate::mob::entity_nbt::get_bool(tag, "AgeLocked").unwrap_or(false);
+    m.age_locked = tag.get_bool_or("AgeLocked", false);
     m.in_love = int("InLove").unwrap_or(0);
-}
-
-/// A boolean NBT key.
-pub fn nbt_bool(tag: &Compound, key: &str, default: bool) -> bool {
-    crate::mob::entity_nbt::get_bool(tag, key).unwrap_or(default)
 }
 
 /// An int NBT key.
@@ -1008,34 +960,6 @@ pub fn nbt_int(tag: &Compound, key: &str, default: i32) -> i32 {
 /// The bottom centre of a block.
 pub fn bottom_center(p: BlockPos) -> Vec3 {
     crate::mob::randompos::bottom_center(p)
-}
-
-// --- Brain plug-ins (`brain::behavior::FamBehavior`, `brain::sensor::FamSensor`) ---------
-
-/// The family's brain behaviours.
-#[derive(Clone, Copy, Debug)]
-pub enum Behavior {
-    Piglin(piglin::Behavior),
-    Goat(goat::Behavior),
-    Axolotl(axolotl::Behavior),
-    Frog(frog::Behavior),
-    Armadillo(armadillo::Behavior),
-    Sniffer(sniffer::Behavior),
-}
-
-/// The family's brain sensors.
-#[derive(Clone, Copy, Debug)]
-pub enum Sensor {
-    /// `PIGLIN_SPECIFIC_SENSOR`.
-    PiglinSpecific,
-    /// `PIGLIN_BRUTE_SPECIFIC_SENSOR`.
-    PiglinBruteSpecific,
-    /// `HOGLIN_SPECIFIC_SENSOR`.
-    HoglinSpecific,
-    /// `AXOLOTL_ATTACKABLES`.
-    AxolotlAttackables,
-    /// `FROG_ATTACKABLES`.
-    FrogAttackables,
 }
 
 /// A brain behaviour spec of the family.
@@ -1075,12 +999,12 @@ pub fn sensor_tick(t: &mut Tick<'_, '_>, s: Sensor) {
 macro_rules! by_behavior {
     ($b:expr, $f:ident($($arg:expr),*)) => {
         match $b {
-            Behavior::Piglin(b) => piglin::$f(b $(, $arg)*),
-            Behavior::Goat(b) => goat::$f(b $(, $arg)*),
-            Behavior::Axolotl(b) => axolotl::$f(b $(, $arg)*),
-            Behavior::Frog(b) => frog::$f(b $(, $arg)*),
-            Behavior::Armadillo(b) => armadillo::$f(b $(, $arg)*),
-            Behavior::Sniffer(b) => sniffer::$f(b $(, $arg)*),
+            Behavior::Piglin(b) => piglin::$f(b $($arg)*),
+            Behavior::Goat(b) => goat::$f(b $($arg)*),
+            Behavior::Axolotl(b) => axolotl::$f(b $($arg)*),
+            Behavior::Frog(b) => frog::$f(b $($arg)*),
+            Behavior::Armadillo(b) => armadillo::$f(b $($arg)*),
+            Behavior::Sniffer(b) => sniffer::$f(b $($arg)*),
         }
     };
 }

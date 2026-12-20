@@ -6,17 +6,25 @@
 //! up; a shrieker that can summon then answers: at level 4 a warden emerges nearby, below
 //! that the warden's distant sounds play, and the players around get darkness.
 
+use crate::actions::{Game, MobBoss, RidingActions};
+
+use soulshale_base::jcast;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::block::property::{CAN_SUMMON, SHRIEKING};
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::sculk_vibration::{self, Listenable, Vibration, VibrationData};
 use super::{BlockBehaviour, sound_id};
-use crate::level::game_event::{GameEventContext, center, containing, events};
-use crate::level::{BlockEntity, Level, update};
+use crate::game_events::center;
+use crate::game_events::containing;
+use crate::game_events::events;
+use crate::output::GameEventContext;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
+use crate::update;
 
 /// `VibrationUser.LISTENER_RADIUS`.
 pub const LISTENER_RADIUS: i32 = 8;
@@ -27,16 +35,7 @@ const DARKNESS_RADIUS: f64 = 40.0;
 /// `LevelEvent.PARTICLES_SCULK_SHRIEK`.
 const SHRIEK_EVENT: i32 = 3007;
 
-/// The data of a `SculkShriekerBlockEntity`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Shrieker {
-    /// `warningLevel` of the last shriek.
-    pub warning_level: i32,
-    /// `VibrationSystem.Data`.
-    pub vibration: VibrationData,
-    /// The entity UUIDs its `listener` data was loaded with.
-    pub loaded: Option<Box<sculk_vibration::LoadedUuids>>,
-}
+pub use crate::state::block::sculk_shrieker::{Shrieker, WardenSpawnTracker};
 
 impl Shrieker {
     /// `loadAdditional`.
@@ -68,14 +67,6 @@ impl Shrieker {
             )),
         );
     }
-}
-
-/// `WardenSpawnTracker` of a player.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WardenSpawnTracker {
-    pub ticks_since_last_warning: i32,
-    pub warning_level: i32,
-    pub cooldown_ticks: i32,
 }
 
 impl WardenSpawnTracker {
@@ -156,13 +147,13 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
 }
 
 fn is_shrieking(state: BlockState) -> bool {
-    state.value("shrieking") == Some("true")
+    state.get(SHRIEKING) == Some(true)
 }
 
 /// `SculkShriekerBlock.tick`: the shriek ends and the shrieker answers.
 fn tick(level: &mut Level, state: BlockState, pos: BlockPos) {
     if is_shrieking(state) {
-        level.set_block_and_update(pos, state.set("shrieking", "false"));
+        level.set_block_and_update(pos, state.set(SHRIEKING, false));
         let now = level.block(pos);
         try_respond(level, pos, now);
     }
@@ -196,7 +187,7 @@ pub fn try_get_player(level: &Level, entity: Option<EntityId>) -> Option<EntityI
     // `getControllingPassenger() instanceof ServerPlayer`.
     if let Some(&rider) = level.entities.passengers_of(entity).first()
         && level.entities.player(rider).is_some()
-        && crate::riding::controls(&level.entities, rider, entity)
+        && Game::riding_controls(&level.entities, rider, entity)
     {
         return Some(rider);
     }
@@ -310,7 +301,7 @@ pub fn try_warn(level: &mut Level, pos: BlockPos, trigger: EntityId) -> Option<i
 /// `shriek(level, sourceEntity)`.
 fn shriek(level: &mut Level, pos: BlockPos, source: Option<EntityId>) {
     let state = level.block(pos);
-    level.set_block(pos, state.set("shrieking", "true"), update::CLIENTS);
+    level.set_block(pos, state.set(SHRIEKING, true), update::CLIENTS);
     level.schedule_block_tick(pos, state.block(), SHRIEKING_TICKS);
     level.level_event(None, SHRIEK_EVENT, pos, 0);
     level.game_event_block(events().shriek, pos, GameEventContext::of(source));
@@ -318,14 +309,13 @@ fn shriek(level: &mut Level, pos: BlockPos, source: Option<EntityId>) {
 
 /// `canRespond`: a shrieker that can summon, not in peaceful, with `spawnWardens`.
 fn can_respond(level: &Level, state: BlockState) -> bool {
-    state.value("can_summon") == Some("true")
-        && !level.settings.peaceful
-        && level.settings.spawn_wardens
+    state.get(CAN_SUMMON) == Some(true) && !level.settings.peaceful && level.settings.spawn_wardens
 }
 
 /// `tryRespond`: a summoning shrieker that warned answers with a warden (level 4) or the
 /// warden's distant sounds, and darkness around.
 pub fn try_respond(level: &mut Level, pos: BlockPos, state: BlockState) {
+    let level_data = level.game_data_arc().cloned();
     let warning = match level.block_entity(pos) {
         Some(BlockEntity::SculkShrieker(s)) => s.warning_level,
         _ => return,
@@ -336,7 +326,8 @@ pub fn try_respond(level: &mut Level, pos: BlockPos, state: BlockState) {
     if !try_summon_warden(level, pos, warning) {
         play_warden_reply_sound(level, pos, warning);
     }
-    crate::mob::boss::warden::apply_darkness_around(
+    Game::apply_darkness_around(
+        level_data.as_deref(),
         &mut level.entities,
         None,
         center(pos),
@@ -363,7 +354,7 @@ fn play_warden_reply_sound(level: &mut Level, pos: BlockPos, warning: i32) {
         f64::from(y),
         f64::from(z),
         sound_id(sound),
-        crate::level::SOUND_HOSTILE,
+        crate::output::SOUND_HOSTILE,
         5.0,
         1.0,
     );
@@ -373,7 +364,7 @@ fn play_warden_reply_sound(level: &mut Level, pos: BlockPos, warning: i32) {
 /// ON_TOP_OF_COLLIDER, false)` at warning level 4.
 fn try_summon_warden(level: &mut Level, pos: BlockPos, warning: i32) -> bool {
     warning >= WardenSpawnTracker::MAX_WARNING_LEVEL
-        && crate::mob::boss::warden::try_spawn_triggered(level, pos, 20, 5, 6)
+        && Game::try_spawn_triggered(level, pos, 20, 5, 6)
 }
 
 /// `VibrationSystem.Listener.handleGameEvent` of the shrieker at `pos`.
@@ -408,7 +399,7 @@ pub(crate) fn handle_game_event(
     let time = level.game_time();
     let projectile_owner = sculk_vibration::event_projectile_owner(level, context);
     if let Some(BlockEntity::SculkShrieker(s)) = level.block_entity_mut(pos) {
-        let distance = source.distance_to_sqr(destination).sqrt() as f32;
+        let distance = jcast::d2f(source.distance_to_sqr(destination).sqrt());
         s.vibration.add_candidate(
             Vibration {
                 event,
@@ -436,7 +427,7 @@ pub fn tick_block_entity(level: &mut Level, pos: BlockPos, _: BlockState) {
         // `trySelectAndScheduleVibration`: the particle from the origin to the listener.
         let ticks = s.vibration.travel_time;
         level.send_particles(
-            crate::level::particles::vibration_to_block(pos, ticks),
+            crate::particles::vibration_to_block(pos, ticks),
             vibration.pos,
             1,
             soulshale_base::Vec3::ZERO,
@@ -454,13 +445,13 @@ pub fn tick_block_entity(level: &mut Level, pos: BlockPos, _: BlockState) {
     );
     if let Some((at, ticks)) = s.vibration.reload_particle(Some(centre)) {
         level.send_particles(
-            crate::level::particles::vibration_to_block(pos, ticks),
+            crate::particles::vibration_to_block(pos, ticks),
             at,
             1,
             soulshale_base::Vec3::ZERO,
             0.0,
         );
-        if crate::level::particles::reaches_a_player(&level.entities, at)
+        if crate::particles::reaches_a_player(&level.entities, at)
             && let Some(BlockEntity::SculkShrieker(s)) = level.block_entity_mut(pos)
         {
             s.vibration.reload = false;
@@ -493,7 +484,7 @@ pub fn tick_block_entity(level: &mut Level, pos: BlockPos, _: BlockState) {
 /// `ServerPlayer.tick`: `wardenSpawnTracker.tick()`, in the entity tick before the block
 /// entities (whose shriekers warn). Players removed from the world while the credits roll are
 /// not ticked.
-pub fn tick_player_tracker(player: &mut crate::player::PlayerData) {
+pub fn tick_player_tracker(player: &mut crate::state::PlayerData) {
     if !player.survival.portal.won_game {
         player.survival.warden_spawn_tracker.tick();
     }

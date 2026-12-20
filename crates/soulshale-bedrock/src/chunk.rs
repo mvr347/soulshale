@@ -94,10 +94,11 @@ impl Container {
         let (bits, palette) = if wire == 0 {
             (0, vec![java_varint(r)?])
         } else {
+            // Block states: 4 bits at least; biomes per block (26.4): the bits as sent.
             let indirect = if blocks {
                 (1..=8).contains(&wire).then(|| wire.max(4))
             } else {
-                (1..=3).contains(&wire).then_some(wire)
+                (1..=8).contains(&wire).then_some(wire)
             };
             match indirect {
                 Some(bits) => {
@@ -188,12 +189,11 @@ fn write_storage(out: &mut Vec<u8>, value: impl Fn(usize) -> u32) {
     for (i, slot) in indices.iter_mut().enumerate() {
         let v = value(i);
         if v != last.0 {
-            let p = match palette.iter().position(|&e| e == v) {
-                Some(p) => p,
-                None => {
-                    palette.push(v);
-                    palette.len().saturating_sub(1)
-                }
+            let p = if let Some(p) = palette.iter().position(|&e| e == v) {
+                p
+            } else {
+                palette.push(v);
+                palette.len().saturating_sub(1)
             };
             last = (v, u16::try_from(p).unwrap_or(0));
         }
@@ -240,15 +240,6 @@ fn java_index(i: usize) -> usize {
     let z = i.wrapping_shr(4) & 15;
     let y = i & 15;
     y.wrapping_shl(8) | z.wrapping_shl(4) | x
-}
-
-/// Java biome index (4x4x4 cells) of a Bedrock block index.
-#[inline]
-fn biome_index(i: usize) -> usize {
-    let x = i.wrapping_shr(10) & 3;
-    let z = i.wrapping_shr(6) & 3;
-    let y = i.wrapping_shr(2) & 3;
-    y.wrapping_shl(4) | z.wrapping_shl(2) | x
 }
 
 /// One translated section: the sub-chunk and the biome storage.
@@ -301,7 +292,7 @@ fn translate_section(
     let mut biome_out = Vec::new();
     match biomes.single() {
         Some(b) => write_storage(&mut biome_out, |_| table.get(b)),
-        None => write_storage(&mut biome_out, |i| table.get(biomes.get(biome_index(i)))),
+        None => write_storage(&mut biome_out, |i| table.get(biomes.get(java_index(i)))),
     }
     Translated {
         sub_chunk,
@@ -412,7 +403,7 @@ pub fn translate(
         let start = sections.clone();
         sections.take(4)?;
         let blocks = Container::read(&mut sections, ENTRIES, true, 16)?;
-        let biome_container = Container::read(&mut sections, 64, false, biomes.global_bits)?;
+        let biome_container = Container::read(&mut sections, ENTRIES, false, biomes.global_bits)?;
         let consumed = start.remaining().saturating_sub(sections.remaining());
         let y = layout
             .java_min_section
@@ -450,19 +441,14 @@ pub fn translate(
         .map_or(0, |p| p.saturating_add(1));
     let mut payload = Vec::with_capacity(16 * 1024);
     for (i, t) in translated.iter().take(count).enumerate() {
-        match t {
-            Some(t) => payload.extend_from_slice(&t.sub_chunk),
-            None => {
-                let y = layout
-                    .bedrock_min_section
-                    .saturating_add(i32::try_from(i).unwrap_or(0));
-                payload.extend_from_slice(&[
-                    9,
-                    1,
-                    i8::try_from(y).map_or(0, |v| v.to_le_bytes()[0]),
-                ]);
-                write_storage(&mut payload, |_| map.air);
-            }
+        if let Some(t) = t {
+            payload.extend_from_slice(&t.sub_chunk);
+        } else {
+            let y = layout
+                .bedrock_min_section
+                .saturating_add(i32::try_from(i).unwrap_or(0));
+            payload.extend_from_slice(&[9, 1, i8::try_from(y).map_or(0, |v| v.to_le_bytes()[0])]);
+            write_storage(&mut payload, |_| map.air);
         }
     }
     let mut previous: Option<&[u8]> = None;
@@ -782,7 +768,9 @@ mod tests {
         let stone = u32::from(map.entry(1));
         let air = map.air;
         // Bedrock index x << 8 | z << 4 | y: y = 0 is stone for every column.
-        assert!((0..ENTRIES).all(|i| blocks[i] == if i & 15 == 0 { stone } else { air }));
+        assert!(
+            (0..ENTRIES).all(|i| blocks[i] == if i.trailing_zeros() >= 4 { stone } else { air })
+        );
         // 24 biome storages: one plains storage, then "same as before".
         assert_eq!(read_storage(&mut p)[0], 1);
         assert_eq!(p.rest(), [[0xffu8; 23].as_slice(), &[0]].concat());

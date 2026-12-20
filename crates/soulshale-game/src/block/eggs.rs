@@ -6,16 +6,23 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, MobActions, MobMount, MobWildlife, Spawn};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_block::{PosExt, StateExt};
+use soulshale_data::block::property::{EGGS, FACING, HATCH, HYDRATION, WATERLOGGED};
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_world::entity::{EntityId, Rotation};
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
 
 use super::{BlockBehaviour, block_tags, sound_id};
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{Level, SOUND_BLOCKS, update};
-use crate::mob::{Kind, MobData};
+use crate::game_events::events;
+use crate::mob_kind::Kind;
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::state::mob::MobData;
+use crate::update;
 
 /// `levelEvent` of breaking a block (particles and sound).
 const BREAK_PARTICLES: i32 = 2001;
@@ -54,7 +61,7 @@ fn frogspawn_entity_inside(
 /// `DriedGhastBlock.randomTick`: a wet or still hydrated block schedules its next hydration
 /// step in 5000 ticks.
 fn dried_ghast_random_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
-    if (state.flag("waterlogged") || state.int("hydration").unwrap_or(0) > 0)
+    if (state.flag(WATERLOGGED) || state.get(HYDRATION).unwrap_or(0) > 0)
         && !level.chunks.has_block_tick(pos, ids::DRIED_GHAST.0)
     {
         level.schedule_block_tick(pos, ids::DRIED_GHAST, 5000);
@@ -64,15 +71,11 @@ fn dried_ghast_random_tick(level: &mut Level, state: BlockState, pos: BlockPos) 
 /// `DriedGhastBlock.tick`: in water the block hydrates up to level 3, then hatches into a
 /// ghastling; out of water it dries out a level.
 fn dried_ghast_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
-    let hydration = state.int("hydration").unwrap_or(0);
+    let hydration = state.get(HYDRATION).unwrap_or(0);
     let context = GameEventContext::with_state(None, state);
-    if !state.flag("waterlogged") {
+    if !state.flag(WATERLOGGED) {
         if hydration > 0 {
-            level.set_block(
-                pos,
-                state.set_int("hydration", hydration - 1),
-                update::CLIENTS,
-            );
+            level.set_block(pos, state.set(HYDRATION, hydration - 1), update::CLIENTS);
             level.game_event_block(events().block_change, pos, context);
         }
         return;
@@ -80,19 +83,15 @@ fn dried_ghast_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
     if hydration < 3 {
         let sound = sound_id("block.dried_ghast.transition");
         level.play_block_sound(None, pos, sound, SOUND_BLOCKS, 1.0, 1.0);
-        level.set_block(
-            pos,
-            state.set_int("hydration", hydration + 1),
-            update::CLIENTS,
-        );
+        level.set_block(pos, state.set(HYDRATION, hydration + 1), update::CLIENTS);
         level.game_event_block(events().block_change, pos, context);
         return;
     }
     // `spawnGhastling`.
     level.remove_block(pos, false);
-    let ghastling = crate::mob::fam::mount::ghast::new_ghastling(crate::mob::new_entity_seed());
+    let ghastling = Game::new_ghastling(crate::seeds::new_entity_seed(&level.seeds));
     let facing = state
-        .direction("facing")
+        .get(FACING)
         .unwrap_or(soulshale_base::Direction::North);
     let y_rot = facing_y_rot(facing);
     let at = Vec3::new(
@@ -106,9 +105,9 @@ fn dried_ghast_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
         y_head_rot: y_rot,
     };
     let network_ids = std::sync::Arc::clone(level.network_ids_arc());
-    let uuid = crate::mob::new_uuid();
-    let id = crate::mob::spawn(&mut level.entities, &network_ids, uuid, at, rot, ghastling);
-    if !level.spawned(id, soulshale_abi::events::spawn_reason::BREEDING, 0) {
+    let uuid = crate::seeds::new_uuid(&level.seeds);
+    let id = Game::spawn_mob(&mut level.entities, &network_ids, uuid, at, rot, ghastling);
+    if !level.spawned(id, crate::hooks::codes::spawn_reason::BREEDING, 0) {
         return;
     }
     level.play_entity_sound(
@@ -138,17 +137,18 @@ fn egg_pitch(level: &mut Level) -> f32 {
 }
 
 /// Adds a hatched mob like `EntityType.create(level, BREEDING)`, `snapTo(x, y, z, yRot, 0)`
-/// and `addFreshEntity`: no `finalizeSpawn`, head and body keep their zero rotation.
+/// and `addFreshEntity`: no `finalizeSpawn`, the head keeps the constructor's yaw and the
+/// body its zero rotation.
 fn add_hatchling(level: &mut Level, mob: MobData, pos: Vec3, y_rot: f32) -> EntityId {
     let rot = Rotation {
         y_rot,
         x_rot: 0.0,
-        y_head_rot: 0.0,
+        y_head_rot: mob.constructor_y_rot,
     };
     let network_ids = std::sync::Arc::clone(level.network_ids_arc());
-    let uuid = crate::mob::new_uuid();
-    let id = crate::mob::spawn(&mut level.entities, &network_ids, uuid, pos, rot, mob);
-    level.spawned(id, soulshale_abi::events::spawn_reason::BREEDING, 0);
+    let uuid = crate::seeds::new_uuid(&level.seeds);
+    let id = Game::spawn_mob(&mut level.entities, &network_ids, uuid, pos, rot, mob);
+    level.spawned(id, crate::hooks::codes::spawn_reason::BREEDING, 0);
     id
 }
 
@@ -176,20 +176,20 @@ fn turtle_on_place(
 fn turtle_random_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
     // `shouldUpdateHatchLevel`: the environment's hatch chance (all night long near dawn).
     let chance = level.float_attribute_at(
-        crate::environment::attr::TURTLE_EGG_HATCH_CHANCE,
-        crate::level::attributes::center(pos),
+        soulshale_gamedata::environment::attr::TURTLE_EGG_HATCH_CHANCE,
+        crate::game_events::center(pos),
         level.spawner_env.env.turtle_egg_hatch_chance,
     );
     if !(chance > 0.0 && level.random().next_float() < chance) || !on_sand(level, pos) {
         return;
     }
-    let hatch = state.int("hatch").unwrap_or(0);
+    let hatch = state.get(HATCH).unwrap_or(0);
     let context = GameEventContext::with_state(None, state);
     if hatch < 2 {
         let pitch = egg_pitch(level);
         let sound = sound_id("block.turtle_egg.crack");
         level.play_block_sound(None, pos, sound, SOUND_BLOCKS, 0.7, pitch);
-        level.set_block(pos, state.set_int("hatch", hatch + 1), update::CLIENTS);
+        level.set_block(pos, state.set(HATCH, hatch + 1), update::CLIENTS);
         level.game_event_block(events().block_change, pos, context);
         return;
     }
@@ -198,13 +198,13 @@ fn turtle_random_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
     level.play_block_sound(None, pos, sound, SOUND_BLOCKS, 0.7, pitch);
     level.remove_block(pos, false);
     level.game_event_block(events().block_destroy, pos, context);
-    let eggs = state.int("eggs").unwrap_or(1);
+    let eggs = state.get(EGGS).unwrap_or(1);
     for i in 0..eggs {
         level.level_event(None, BREAK_PARTICLES, pos, i32::from(state.0));
-        let mut turtle = MobData::new(Kind::Turtle, crate::mob::new_entity_seed());
-        turtle.age = -24000;
+        let mut turtle = MobData::new(Kind::Turtle, crate::seeds::new_entity_seed(&level.seeds));
+        turtle.age = Game::baby_start_age(turtle.kind);
         turtle.baby = true;
-        crate::mob::fam::wildlife::st_mut(&mut turtle).home_pos = pos;
+        Game::wildlife_st_mut(&mut turtle).home_pos = pos;
         let at = Vec3::new(
             f64::from(pos.x) + 0.3 + f64::from(i) * 0.2,
             f64::from(pos.y),
@@ -232,11 +232,11 @@ pub fn decrease_eggs(level: &mut Level, pos: BlockPos, state: BlockState) {
     let pitch = egg_pitch(level);
     let sound = sound_id("block.turtle_egg.break");
     level.play_block_sound(None, pos, sound, SOUND_BLOCKS, 0.7, pitch);
-    let eggs = state.int("eggs").unwrap_or(1);
+    let eggs = state.get(EGGS).unwrap_or(1);
     if eggs <= 1 {
         level.destroy_block(pos, false, None);
     } else {
-        level.set_block(pos, state.set_int("eggs", eggs - 1), update::CLIENTS);
+        level.set_block(pos, state.set(EGGS, eggs - 1), update::CLIENTS);
         level.game_event_block(
             events().block_destroy,
             pos,
@@ -275,20 +275,20 @@ fn sniffer_on_place(
 
 /// `SnifferEggBlock.tick`: cracks, then hatches into a baby sniffer.
 fn sniffer_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
-    let hatch = state.int("hatch").unwrap_or(0);
+    let hatch = state.get(HATCH).unwrap_or(0);
     if hatch != 2 {
         let pitch = egg_pitch(level);
         let sound = sound_id("block.sniffer_egg.crack");
         level.play_block_sound(None, pos, sound, SOUND_BLOCKS, 0.7, pitch);
-        level.set_block(pos, state.set_int("hatch", hatch + 1), update::CLIENTS);
+        level.set_block(pos, state.set(HATCH, hatch + 1), update::CLIENTS);
         return;
     }
     let pitch = egg_pitch(level);
     let sound = sound_id("block.sniffer_egg.hatch");
     level.play_block_sound(None, pos, sound, SOUND_BLOCKS, 0.7, pitch);
     level.destroy_block(pos, false, None);
-    let mut sniffer = MobData::new(Kind::Sniffer, crate::mob::new_entity_seed());
-    sniffer.age = -24000;
+    let mut sniffer = MobData::new(Kind::Sniffer, crate::seeds::new_entity_seed(&level.seeds));
+    sniffer.age = Game::baby_start_age(sniffer.kind);
     sniffer.baby = true;
     let at = Vec3::new(
         f64::from(pos.x) + 0.5,
@@ -324,7 +324,7 @@ fn frogspawn_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
     level.play_block_sound(None, pos, sound, SOUND_BLOCKS, 1.0, 1.0);
     let count = level.random().next_int_between(2, 6);
     for _ in 0..count {
-        let mut tadpole = MobData::new(Kind::Tadpole, crate::mob::new_entity_seed());
+        let mut tadpole = MobData::new(Kind::Tadpole, crate::seeds::new_entity_seed(&level.seeds));
         let x = f64::from(pos.x) + tadpole_offset(level);
         let z = f64::from(pos.z) + tadpole_offset(level);
         let y_rot = level.random().next_int_between(1, 361) as f32;
@@ -344,4 +344,27 @@ fn tadpole_offset(level: &mut Level) -> f64 {
         .random()
         .next_double()
         .clamp(f64::from(0.2_f32), 0.799_999_997_019_767_8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `SnifferEggBlock.hatchSniffer` calls `setBaby(true)`: a hatched sniffer starts at the
+    /// sniffer's own baby age (`Sniffer.getBabyStartAge`, -48000), not -24000.
+    #[test]
+    fn a_hatched_sniffer_starts_at_the_sniffer_baby_age() {
+        let mut level = crate::level::tests::flat_level();
+        let pos = BlockPos::new(0, -60, 0);
+        let egg = ids::SNIFFER_EGG.default_state().set(HATCH, 2);
+        assert!(level.set_block(pos, egg, update::ALL));
+        sniffer_tick(&mut level, egg, pos);
+        let ages: Vec<i32> = level
+            .entities
+            .all_mobs()
+            .filter(|(_, m)| m.kind == Kind::Sniffer)
+            .map(|(_, m)| m.age)
+            .collect();
+        assert_eq!(ages, [-48_000]);
+    }
 }

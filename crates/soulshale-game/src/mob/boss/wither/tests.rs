@@ -146,6 +146,8 @@ fn with_tick<R>(
         hooks: &crate::hooks::NoHooks,
         hook_world: crate::hooks::HookWorld::NONE,
         types: &types,
+        data: None,
+        seeds: &crate::seeds::Seeds::default(),
         facts: &facts,
         blocks: &NoBlocks,
         rules: &rules,
@@ -162,7 +164,7 @@ fn with_tick<R>(
         entity_team: &|_| None,
         random: &mut random,
         out: &mut out,
-        inside_ahead: &[],
+        ahead: &[],
         lend: None,
     };
     let mut ents = std::mem::take(&mut level.entities);
@@ -250,6 +252,8 @@ fn skull_hit_withers_by_difficulty() {
             hooks: &crate::hooks::NoHooks,
             hook_world: crate::hooks::HookWorld::NONE,
             types: &types,
+            data: None,
+            seeds: &crate::seeds::Seeds::default(),
             facts: &facts,
             blocks: &NoBlocks,
             rules: &rules,
@@ -266,7 +270,7 @@ fn skull_hit_withers_by_difficulty() {
             entity_team: &|_| None,
             random: &mut random,
             out: &mut out,
-            inside_ahead: &[],
+            ahead: &[],
             lend: None,
         };
         let mut ents = std::mem::take(&mut level.entities);
@@ -323,6 +327,7 @@ fn powered_wither_ignores_arrows() {
             knockback: 0.0,
             fire: 0,
             touching_water: false,
+            fluid_tracked: false,
             item: crate::item::ItemStack::default(),
             in_ground_time: 0,
             spectral_duration: 200,
@@ -359,6 +364,8 @@ fn powered_wither_ignores_arrows() {
             hooks: &crate::hooks::NoHooks,
             hook_world: crate::hooks::HookWorld::NONE,
             types: &types,
+            data: None,
+            seeds: &crate::seeds::Seeds::default(),
             facts: &facts,
             blocks: &NoBlocks,
             rules: &rules,
@@ -375,7 +382,7 @@ fn powered_wither_ignores_arrows() {
             entity_team: &|_| None,
             random: &mut random,
             out: &mut out,
-            inside_ahead: &[],
+            ahead: &[],
             lend: None,
         };
         let mut ents = std::mem::take(&mut level.entities);

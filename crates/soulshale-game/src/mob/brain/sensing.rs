@@ -45,19 +45,16 @@ pub fn visibility_percent(t: &Tick<'_, '_>, id: EntityId) -> f64 {
         .store
         .get(id)
         .is_some_and(|e| e.flags().contains(EntityFlags::INVISIBLE));
+    // The effect counts once `updateDirtyEffects` set the flag (after the entity tick).
     let worn = if let Some(m) = t.ents.mob(id) {
-        (flagged || m.effects.has(crate::effect::MobEffect::INVISIBILITY)).then(|| {
+        flagged.then(|| {
             armor
                 .iter()
                 .filter(|s| !m.equipment.get(**s).is_empty())
                 .count()
         })
     } else if let Some(p) = t.ents.player(id) {
-        (flagged
-            || p.survival
-                .effects
-                .has(crate::effect::MobEffect::INVISIBILITY))
-        .then(|| {
+        flagged.then(|| {
             armor
                 .iter()
                 .filter(|s| !p.inventory.equipment(**s).is_empty())
@@ -83,7 +80,7 @@ pub fn visibility_percent(t: &Tick<'_, '_>, id: EntityId) -> f64 {
         if stack.is_empty() {
             continue;
         }
-        if let Some(factor) = mob_visibility(stack, viewer)
+        if let Some(factor) = mob_visibility(t.level.game_data(), stack, viewer)
             && crate::item::equippable_slot(stack) == Some(slot)
         {
             v *= f64::from(factor);
@@ -236,6 +233,7 @@ pub fn entity_is_visible(t: &mut Tick<'_, '_>, id: EntityId) -> bool {
 /// The factor of a stack's `mob_visibility` for a targeting entity type (`None` when it does
 /// not apply): the patched component, or the mob heads' own (their mob at 0.5).
 fn mob_visibility(
+    data: Option<&soulshale_gamedata::GameData>,
     stack: &crate::item::ItemStack,
     viewer: soulshale_data::entity::EntityTypeId,
 ) -> Option<f32> {
@@ -247,7 +245,7 @@ fn mob_visibility(
             let n = r.varint().ok()?;
             let targets = if n == 0 {
                 let tag = r.string(32767).ok()?.to_owned();
-                crate::effect::entity_in_tag(viewer, &tag)
+                crate::status::entity_in_named_tag(data, viewer, &tag)
             } else {
                 let mut found = false;
                 for _ in 1..n {

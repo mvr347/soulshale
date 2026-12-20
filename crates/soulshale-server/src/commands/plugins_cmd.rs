@@ -1,5 +1,5 @@
 //! Paper's `plugins` (`pl`) and Bukkit's `version` (`ver`, `about`): the plugins of the server,
-//! native ones and those the Paper/Spigot layer hosts, and the version of the server or of a
+//! native ones and those the Open Bukkit Layer hosts, and the version of the server or of a
 //! plugin. Also the `plugins` field of Query.
 
 use soulshale_plugin_host::PluginEntry;
@@ -30,9 +30,9 @@ fn named(text: impl Into<String>, color: NamedColor) -> Component {
 /// when enabled and red when not or when a part of it failed (its world generator); a name shows its version and description on hover and runs
 /// `/version <name>` on click.
 pub(crate) fn plugins(source: &CommandSource, global: &Global) -> i32 {
-    let list = global.plugins.list();
+    let list = global.plugin.plugins.list();
     for line in plugins_lines(&list) {
-        source.send_system(global, line);
+        source.send_system(&global.parts(), line);
     }
     i32::try_from(list.len()).unwrap_or(i32::MAX)
 }
@@ -113,10 +113,10 @@ fn name(entry: &PluginEntry) -> Component {
 
 /// `/version [<plugin>]`.
 pub(crate) fn version(plugin: Option<&str>, source: &CommandSource, global: &Global) -> i32 {
-    let list = global.plugins.list();
-    let lines = version_lines(&global.version, &list, plugin);
+    let list = global.plugin.plugins.list();
+    let lines = version_lines(&global.edge.version, &list, plugin);
     for line in lines {
-        source.send_system(global, line);
+        source.send_system(&global.parts(), line);
     }
     1
 }
@@ -137,14 +137,13 @@ fn version_lines(server: &str, list: &[PluginEntry], plugin: Option<&str>) -> Ve
         ];
     };
     // `VersionCommand`: the plugin of that exact name, else every one whose name contains it.
-    let matches: Vec<&PluginEntry> = match list.iter().find(|e| e.name == query) {
-        Some(exact) => vec![exact],
-        None => {
-            let lower = query.to_lowercase();
-            list.iter()
-                .filter(|e| e.name.to_lowercase().contains(&lower))
-                .collect()
-        }
+    let matches: Vec<&PluginEntry> = if let Some(exact) = list.iter().find(|e| e.name == query) {
+        vec![exact]
+    } else {
+        let lower = query.to_lowercase();
+        list.iter()
+            .filter(|e| e.name.to_lowercase().contains(&lower))
+            .collect()
     };
     if matches.is_empty() {
         return vec![
@@ -192,7 +191,13 @@ fn describe(entry: &PluginEntry) -> Vec<Component> {
 
 /// Names for the tab completion of `/version <plugin>`.
 pub(crate) fn names(global: &Global) -> Vec<String> {
-    global.plugins.list().into_iter().map(|e| e.name).collect()
+    global
+        .plugin
+        .plugins
+        .list()
+        .into_iter()
+        .map(|e| e.name)
+        .collect()
 }
 
 /// The `plugins` field of Query (`DedicatedServer.getPluginNames` on Bukkit):

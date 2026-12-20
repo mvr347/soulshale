@@ -7,7 +7,7 @@
 //! experience, levels, sounds) is in `crate::mob::fam::village::merchant`; a plugin's merchant
 //! only counts the offer's uses (Paper's custom merchant).
 
-use soulshale_abi::events::event;
+use crate::hooks::EventKind;
 use soulshale_world::entity::EntityId;
 
 use super::container::{ContainerMenu, ContainerView, Storage};
@@ -15,31 +15,11 @@ use super::{ClickContext, MenuSlots};
 use crate::inventory::Drop;
 use crate::inventory_events;
 use crate::item::{self, ItemStack};
-use crate::level::Level;
 use crate::mob::fam::village::{self as village, merchant};
-use crate::trading::MerchantOffers;
+use crate::state::Level;
+use soulshale_gamedata::trading::MerchantOffers;
 
-/// The merchant part of a merchant menu (`MerchantContainer` and the menu's flags).
-#[derive(Clone, Debug, Default)]
-pub struct MerchantMenu {
-    /// `selectionHint`: the offer the player picked.
-    pub selection_hint: i32,
-    /// `activeOffer`: the index of the matching offer.
-    pub active_offer: Option<usize>,
-    /// `futureXp`.
-    pub future_xp: i32,
-    /// `MerchantResultSlot.removeCount`.
-    pub remove_count: i32,
-    /// The offers changed: send them again (`sendMerchantOffers`).
-    pub send_offers: bool,
-    /// The merchant changed its offers: `updateSellItem` before the next sync.
-    pub update_sell: bool,
-    /// A plugin's merchant: its offers live here (`None` for a merchant mob's menu).
-    pub own: Option<Box<MerchantOffers>>,
-    /// The outcome of the `PLAYER_TRADE` of a quick move of the result (reward experience,
-    /// increase uses), for its `onTake`.
-    pub trade: Option<(bool, bool)>,
-}
+pub use crate::state::menu::merchant::MerchantMenu;
 
 /// The offers a merchant menu trades: the merchant mob's (made on first use) or a plugin's.
 fn offers_of<'a>(menu: &'a ContainerMenu, level: &'a mut Level) -> Option<&'a MerchantOffers> {
@@ -62,9 +42,28 @@ fn offers_ref<'a>(menu: &'a ContainerMenu, level: &'a Level) -> Option<&'a Merch
     }
 }
 
+/// The merchant menu's offers were replaced (a plugin's `set_offers`): the result of the old
+/// offers goes at once, so no click before the next sync can take it without paying the new
+/// price; the sync makes it again and sends the offers.
+pub(crate) fn offers_replaced(menu: &mut ContainerMenu) {
+    if let Some(result) = menu.local.get_mut(RESULT) {
+        *result = ItemStack::EMPTY;
+    }
+    menu.merchant.update_sell = true;
+    menu.merchant.send_offers = true;
+}
+
+/// The offers the player's open merchant menu trades (a mob's as it holds them, a plugin's
+/// with their uses); `None` without a merchant menu or offers.
+pub fn open_offers(level: &Level, player: EntityId) -> Option<&MerchantOffers> {
+    offers_ref(super::container::open_container(level, player)?, level)
+}
+
 /// `MerchantMenu.removed` of the merchant: a mob stops trading.
-pub(super) fn removed(level: &mut Level, storage: Storage) {
-    if let Storage::Merchant(id) = storage {
+pub(super) fn removed(level: &mut Level, storage: Storage, opener: Option<EntityId>) {
+    if let Storage::Merchant(id) = storage
+        && merchant::still_trading(level, id, opener)
+    {
         merchant::stop_trading_in_level(level, id);
     }
 }
@@ -77,7 +76,7 @@ fn own_offers_packet(
 ) -> soulshale_protocol::packets::play::clientbound::MerchantOffers {
     soulshale_protocol::packets::play::clientbound::MerchantOffers {
         container_id,
-        offers: crate::trading::nbt::to_wire(offers),
+        offers: soulshale_gamedata::trading::nbt::to_wire(offers),
         villager_level: 1,
         villager_xp: 0,
         show_progress: false,
@@ -198,7 +197,9 @@ impl ContainerView<'_> {
             return false;
         };
         let (a, b) = (self.m_local(PAYMENT_A), self.m_local(PAYMENT_B));
-        offer.satisfied_by(&a, &b) || offer.satisfied_by(&b, &a)
+        !offer.is_out_of_stock()
+            && self.m_local(RESULT) == offer.result
+            && (offer.satisfied_by(&a, &b) || offer.satisfied_by(&b, &a))
     }
 
     /// Paper's `PlayerTradeEvent` (`PLAYER_TRADE`): the player is about to take the result of
@@ -208,7 +209,7 @@ impl ContainerView<'_> {
         if self.menu.plugin {
             return Some((true, true));
         }
-        let Some(hooks) = self.level.hooks_for(event::PLAYER_TRADE) else {
+        let Some(hooks) = self.level.hooks_for(EventKind::PlayerTrade) else {
             return Some((true, true));
         };
         let ents = &self.level.entities;
@@ -219,20 +220,38 @@ impl ContainerView<'_> {
         else {
             return Some((true, true));
         };
-        let offer = crate::trading::nbt::offer_snbt(offer);
+        let before = offer.clone();
+        let offer = soulshale_gamedata::trading::nbt::offer_snbt(offer);
         let merchant = ents.store.get(id).map_or(0, |e| e.uuid());
         let index = i32::try_from(active).unwrap_or(i32::MAX);
         let world = crate::hooks::HookWorld::of(self.level);
         let player = self.menu.player;
-        inventory_events::player_trade(&*hooks, world, player, merchant, index, &offer, true, true)
+        let flags = inventory_events::player_trade(
+            &*hooks, world, player, merchant, index, &offer, true, true,
+        )?;
+        let current = offers_ref(self.menu, self.level)?.0.get(active)?;
+        (current == &before
+            && !current.is_out_of_stock()
+            && (merchant::still_trading(self.level, id, self.menu.opener)
+                || super::remote::trading(self.level, id, self.menu.player, self.menu.session)))
+        .then_some(flags)
     }
 
     /// `MerchantResultSlot.onTake`: the price is paid and the merchant notified. A cancelled
     /// `PLAYER_TRADE` takes the result (`taken`) back.
-    pub(super) fn merchant_take_result(&mut self, taken: &mut ItemStack) {
+    pub(super) fn merchant_take_result(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        taken: &mut ItemStack,
+    ) {
+        use crate::advancements::trigger::{Event, TriggerKind};
+        // `notifyTrade`: `TRADE` with the merchant and the offer's result, then
+        // `TRADED_WITH_VILLAGER`.
+        use crate::advancements::award::Award;
         let crafted = std::mem::take(&mut self.menu.merchant.remove_count);
         let decided = self.menu.merchant.trade.take();
         let Some(active) = self.menu.merchant.active_offer else {
+            *taken = ItemStack::EMPTY;
             return;
         };
         let id = self.merchant_id();
@@ -252,9 +271,18 @@ impl ContainerView<'_> {
         let (paid, result) = {
             let Some(offer) = offers_ref(self.menu, self.level).and_then(|o| o.0.get(active))
             else {
+                *taken = ItemStack::EMPTY;
                 return;
             };
+            if offer.is_out_of_stock() {
+                *taken = ItemStack::EMPTY;
+                return;
+            }
             let paid = offer.take(&mut a, &mut b) || offer.take(&mut b, &mut a);
+            if !paid {
+                *taken = ItemStack::EMPTY;
+                return;
+            }
             (paid, offer.result.clone())
         };
         // `checkTakeAchievements`: `onCraftedBy` with the count taken.
@@ -292,11 +320,7 @@ impl ContainerView<'_> {
             if merchant::notify_trade_in_level(self.level, id, active, pos, flags) {
                 self.menu.merchant.send_offers = true;
             }
-            // `notifyTrade`: `TRADE` with the merchant and the offer's result, then
-            // `TRADED_WITH_VILLAGER`.
-            use crate::advancements::award::Award;
-            use crate::advancements::trigger::{Event, TriggerKind};
-            let merchant = crate::advancements::view::snapshot(&self.level.entities, id);
+            let merchant = crate::advancements::view::snapshot(game_data, &self.level.entities, id);
             self.inv.awards.push(Award::Trigger(Event::EntityItem(
                 TriggerKind::VILLAGER_TRADE,
                 merchant,
@@ -313,6 +337,7 @@ impl ContainerView<'_> {
     /// `MerchantMenu.quickMoveStack`.
     pub(super) fn merchant_quick_move(
         &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
         index: usize,
         ctx: ClickContext,
         drops: &mut Vec<Drop>,
@@ -323,6 +348,24 @@ impl ContainerView<'_> {
         }
         let mut stack = original.clone();
         let moved = if index == RESULT {
+            let max = item::max_stack_size(&original).min(super::CONTAINER_MAX);
+            let room = self
+                .inv
+                .items
+                .iter()
+                .map(|s| {
+                    if s.is_empty() {
+                        max
+                    } else if s.same_item_same_components(&original) {
+                        (max - s.count).max(0)
+                    } else {
+                        0
+                    }
+                })
+                .sum::<i32>();
+            if room < original.count || !self.merchant_may_pickup_result() {
+                return ItemStack::EMPTY;
+            }
             // `PLAYER_TRADE` before the result moves: cancelled, it stays.
             if let (Some(id), Some(active)) = (self.merchant_id(), self.menu.merchant.active_offer)
             {
@@ -331,7 +374,10 @@ impl ContainerView<'_> {
                 };
                 self.menu.merchant.trade = Some(flags);
             }
-            let moved = super::move_to(self, &mut stack, 3, 39, true);
+            let moved = super::move_to(game_data, self, &mut stack, 3, 39, true);
+            if !moved {
+                self.menu.merchant.trade = None;
+            }
             if moved {
                 // `slot.onQuickCraft(stack, clicked)`; the trade sound is client side.
                 self.menu.merchant.remove_count += original.count - stack.count;
@@ -339,17 +385,17 @@ impl ContainerView<'_> {
             moved
         } else if index != PAYMENT_A && index != PAYMENT_B {
             if (3..30).contains(&index) {
-                super::move_to(self, &mut stack, 30, 39, false)
+                super::move_to(game_data, self, &mut stack, 30, 39, false)
             } else if (30..39).contains(&index) {
-                super::move_to(self, &mut stack, 3, 30, false)
+                super::move_to(game_data, self, &mut stack, 3, 30, false)
             } else {
                 true
             }
         } else {
-            super::move_to(self, &mut stack, 3, 39, false)
+            super::move_to(game_data, self, &mut stack, 3, 39, false)
         };
         let out = if moved {
-            super::finish_quick_move(self, index, stack, &original, ctx, drops)
+            super::finish_quick_move(game_data, self, index, stack, &original, ctx, drops)
         } else {
             ItemStack::EMPTY
         };
@@ -363,7 +409,7 @@ impl ContainerView<'_> {
         if self.menu.plugin {
             return true;
         }
-        let Some(hooks) = self.level.hooks_for(event::TRADE_SELECT) else {
+        let Some(hooks) = self.level.hooks_for(EventKind::TradeSelect) else {
             return true;
         };
         let ents = &self.level.entities;
@@ -385,7 +431,7 @@ impl ContainerView<'_> {
     }
 
     /// `handleSelectTrade`: `setSelectionHint` and `tryMoveItems`.
-    pub fn merchant_select(&mut self, index: i32) {
+    pub fn merchant_select(&mut self, data: Option<&soulshale_gamedata::GameData>, index: i32) {
         if self.merchant_id().is_none() && self.menu.merchant.own.is_none() {
             return;
         }
@@ -412,7 +458,7 @@ impl ContainerView<'_> {
         for slot in [PAYMENT_A, PAYMENT_B] {
             let mut old = self.m_local(slot);
             if !old.is_empty() {
-                if !super::move_to(self, &mut old, 3, 39, true) {
+                if !super::move_to(data, self, &mut old, 3, 39, true) {
                     return;
                 }
                 self.merchant_set_item(slot, old);
@@ -427,7 +473,7 @@ impl ContainerView<'_> {
     }
 
     /// `moveFromInventoryToPaymentSlot(paymentSlot, cost)`.
-    fn move_to_payment(&mut self, payment: usize, cost: &crate::trading::ItemCost) {
+    fn move_to_payment(&mut self, payment: usize, cost: &soulshale_gamedata::trading::ItemCost) {
         for i in 3..39 {
             let inv = self.item(i).clone();
             if inv.is_empty() || !cost.test(&inv) {
@@ -452,7 +498,7 @@ impl ContainerView<'_> {
     }
 
     /// Runs the merchant updates other code asked for and sends the offers again.
-    pub(super) fn flush_merchant(&mut self, sink: &dyn crate::player::PacketSink) {
+    pub(super) fn flush_merchant(&mut self, sink: &dyn crate::sink::PacketSink) {
         if std::mem::take(&mut self.menu.merchant.update_sell) {
             self.merchant_update_sell();
         }

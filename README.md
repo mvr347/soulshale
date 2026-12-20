@@ -13,7 +13,7 @@
   <a href="https://github.com/hthoene/soulshale/releases"><img src="https://img.shields.io/github/v/release/hthoene/soulshale?include_prereleases&label=release" alt="Release"></a>
   <a href="https://hub.docker.com/r/thoenehannes/soulshale"><img src="https://img.shields.io/docker/v/thoenehannes/soulshale/beta?label=docker" alt="Docker"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache 2.0"></a>
-  <img src="https://img.shields.io/badge/Minecraft-26.3-62b47a" alt="Minecraft 26.3">
+  <img src="https://img.shields.io/badge/Minecraft-26.4-62b47a" alt="Minecraft 26.4">
 </p>
 
 <p align="center">
@@ -23,15 +23,21 @@
   <a href="https://discord.soulshale.org">Discord</a>
 </p>
 
-> **Beta.** Soulshale `0.1.0-beta.25` is a beta. Back up your worlds and report problems in the
+> **Beta.** Soulshale `0.1.0-beta.34` is a beta. Back up your worlds and report problems in the
 > [issues](https://github.com/hthoene/soulshale/issues) or on [Discord](https://discord.soulshale.org).
 
 > **Built with AI.** Soulshale is developed with AI. How we use it and how we keep the quality up:
 > [Transparency regarding the use of AI](https://docs.soulshale.org/use-of-ai).
 
+## Why I'm building this
+
+My goal with Soulshale has been, from the very beginning of development, to create a clean, high-performance, and customizable structure that can be easily expanded upon with AI models. I don’t want the project to end up as AI slop, which is why I place a great deal of importance on its architecture. I want to keep Soulshale up to date, fix bugs, and maintain a strong foundation. Major changes can be made easily in plugins or forks—the code is built for that.
+
+— Hannes
+
 ## Try it
 
-Join the public test server with Minecraft: Java Edition 26.3 (or any version from 1.20):
+Join the public test server with Minecraft: Java Edition 26.4 (or any version from 1.20):
 
 ```
 soulshale.org
@@ -43,15 +49,15 @@ Or get your own free Soulshale test server at [megapanel.cloud](https://megapane
 
 ## What works
 
-- **Minecraft 26.3**, with Vanilla world generation, mobs, redstone, commands and survival.
+- **Minecraft 26.4**, with Vanilla world generation, mobs, redstone, commands and survival.
 - **Older Java clients** from 1.20 to 26.2 can join.
 - **Bedrock players** can join (built in).
 - **Paper and Spigot plugins**: put the jars into `plugins/` (optional, still beta).
-  The [Bukkit layer](https://github.com/hthoene/soulshale-bukkit) can also be used by other
+  The [Open Bukkit Layer](https://github.com/hthoene/open-bukkit-layer) can also be used by other
   servers; its interface is still being reworked for that, so expect changes.
 - **Native plugins** in Rust or C with a stable API.
 - **Vanilla, Paper and Spigot worlds** open as they are.
-- **Profiles**: `paper` (default) or `vanilla` for the most exact Vanilla behaviour.
+- **Profiles**: `balanced` (default: faster than Vanilla without changes players notice) or `vanilla` for the most exact Vanilla behaviour.
 - **Windows, Linux, macOS, Docker and Pterodactyl.** No Java needed.
 
 ## How light is it?
@@ -81,6 +87,9 @@ from outside over the internet.
 
 **Download** the program for your system from the
 [releases](https://github.com/hthoene/soulshale/releases), put it into its own folder and start it.
+On Linux take the `.tar.xz` archive (`tar -xf <file>`): it also holds `soulshale-gnu`, which loads
+the plugins. The single Linux program loads plugins only together with it; it downloads it from its
+own release on the first start with plugins.
 On the first start, accept the [Minecraft EULA](https://aka.ms/MinecraftEULA).
 
 **Linux and Raspberry Pi (64-bit, systemd), with autostart:**
@@ -105,8 +114,11 @@ Installation, Pterodactyl, configuration and everything else:
 
 ## Contributing
 
-Issues and pull requests are welcome; base pull requests on `dev`. See
-[CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, see
+The project owner ([@hthoene](https://github.com/hthoene)) decides what goes into Soulshale and
+how it changes. Bug fixes are always welcome as pull requests. For features and other changes,
+open an issue and agree on them first; pull requests without that may be closed. Base pull
+requests on `dev`. See [CONTRIBUTING.md](CONTRIBUTING.md) and the
+[architecture guide](docs/architecture/README.md). Report security problems privately, see
 [SECURITY.md](SECURITY.md).
 
 ## License

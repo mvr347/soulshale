@@ -3,12 +3,13 @@
 //! The scenario recorder plays every Vanilla-recorded scenario of
 //! `crates/soulshale-test/scenarios/` (fast and bulk tier) on the pinned jar with the JaCoCo
 //! agent (a tool only, downloaded from Maven Central into `target/vanilla/jacoco/`);
-//! `--fuzz-minutes N` adds a `parity fuzz` run under the same agent. JaCoCo's report (HTML per
+//! `--fuzz-minutes N` adds a `parity fuzz` run under the same agent, `--generate <family>` (more
+//! than once) the generated scenarios of that family (`parity fuzz --generate`, compared too,
+//! without shrinking). JaCoCo's report (HTML per
 //! package, class and method, and XML) is summarised per gameplay system into `summary.md` and
 //! `coverage.json` in `target/parity-coverage/` (never committed, #213). `cargo xtask parity
 //! fuzz` reads that `coverage.json` and weights its generated scenarios towards what is
-//! least exercised. `--history <file>` appends the run's per-system figures as one JSON line
-//! (the nightly on soulshale-test2 does, #267); `--trend [<file>]` prints that history.
+//! least exercised. `--history <file>` appends the run's per-system figures as one JSON line; `--trend [<file>]` prints that history.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
@@ -36,9 +37,45 @@ const CLI: (&str, &str) = (
 /// Scenarios per recorder JVM.
 const CHUNK: usize = 8;
 /// A recorder that finishes no scenario for this long is stopped.
-const STALL: Duration = Duration::from_secs(15 * 60);
+const STALL: Duration = Duration::from_mins(15);
 /// Areas listed in the summary.
 const TOP: usize = 30;
+
+/// Runs `parity fuzz` for `minutes` under the JaCoCo option `opt`; the minutes for the run's
+/// figures.
+fn record_fuzz(root: &Path, minutes: &str, opt: String) -> Value {
+    println!("coverage: parity fuzz for {minutes} minutes");
+    if let Err(e) = crate::parity::driver(
+        root,
+        &["--minutes", minutes, "--report-divergences"],
+        Some(("JAVA_TOOL_OPTIONS", opt)),
+    ) {
+        println!("coverage: the fuzz run failed ({e}); its coverage is kept");
+    }
+    json!(minutes.parse::<u64>().unwrap_or(0))
+}
+
+/// Runs `parity fuzz` on the generated families of `generate` (`--generate <family>` pairs)
+/// under the JaCoCo option `opt`, without shrinking; the families for the run's figures.
+fn record_generated(root: &Path, generate: &[&str], jobs: usize, out: &Path, opt: String) -> Value {
+    println!("coverage: generated scenarios ({})", generate.join(" "));
+    let jobs = jobs.to_string();
+    let gen_out = out.join("generated").to_string_lossy().into_owned();
+    let mut pass = generate.to_vec();
+    pass.extend([
+        "--shrink-rounds",
+        "0",
+        "--jobs",
+        &jobs,
+        "--out",
+        &gen_out,
+        "--report-divergences",
+    ]);
+    if let Err(e) = crate::parity::driver(root, &pass, Some(("JAVA_TOOL_OPTIONS", opt))) {
+        println!("coverage: the generated run failed ({e}); its coverage is kept");
+    }
+    json!(generate.iter().skip(1).step_by(2).collect::<Vec<_>>())
+}
 
 /// The output directory; `coverage.json` there steers `parity fuzz`.
 pub fn out_dir(root: &Path) -> PathBuf {
@@ -50,7 +87,8 @@ fn default_history(root: &Path) -> PathBuf {
     out_dir(root).join("history.jsonl")
 }
 
-/// `cargo xtask parity coverage [--jobs N] [--heap SIZE] [--fuzz-minutes N] [--report-only]
+/// `cargo xtask parity coverage [--jobs N] [--heap SIZE] [--fuzz-minutes N] [--generate FAMILY]
+/// [--report-only]
 /// [--history FILE] [<scenario>...]` or `cargo xtask parity coverage --trend [FILE]`.
 pub fn run_coverage(root: &Path, args: &[&str]) -> Result<()> {
     if let Some(i) = args.iter().position(|a| *a == "--trend") {
@@ -63,6 +101,7 @@ pub fn run_coverage(root: &Path, args: &[&str]) -> Result<()> {
     let mut jobs = std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).max(1));
     let mut heap = "4g";
     let mut fuzz_minutes = None;
+    let mut generate: Vec<&str> = Vec::new();
     let mut report_only = false;
     let mut history = None;
     let mut names = Vec::new();
@@ -75,6 +114,7 @@ pub fn run_coverage(root: &Path, args: &[&str]) -> Result<()> {
                 fuzz_minutes = Some(*value()?);
             }
             "--heap" => heap = *value()?,
+            "--generate" => generate.extend(["--generate", *value()?]),
             "--history" => history = Some(PathBuf::from(value()?)),
             "--report-only" => report_only = true,
             other if other.starts_with("--") => return Err(format!("unknown argument {other}")),
@@ -90,8 +130,7 @@ pub fn run_coverage(root: &Path, args: &[&str]) -> Result<()> {
     let work_dir = root.join("target/vanilla").join(&key.minecraft);
     // The last run's figures, for `--report-only`.
     let mut stats = crate::read_json(&out.join("coverage.json"))
-        .map(|j| j["run"].clone())
-        .unwrap_or_else(|_| json!({}));
+        .map_or_else(|_| json!({}), |j| j["run"].clone());
     if !report_only {
         for d in ["exec", "traces", "logs", "html"] {
             remove_dir(&out.join(d))?;
@@ -139,7 +178,7 @@ pub fn run_coverage(root: &Path, args: &[&str]) -> Result<()> {
                 .arg("dev.soulshale.extractor.golden.ScenarioRecorder");
             cmd
         };
-        let failed = record_all(&java, &scenarios, &out, jobs)?;
+        let failed = record_all(&java, &scenarios, &out, jobs);
         println!(
             "coverage: recorded in {:.0} s, {} failed",
             started.elapsed().as_secs_f64(),
@@ -147,16 +186,12 @@ pub fn run_coverage(root: &Path, args: &[&str]) -> Result<()> {
         );
         stats = json!({ "scenarios": scenarios.len(), "failed": failed });
         if let Some(minutes) = fuzz_minutes {
-            println!("coverage: parity fuzz for {minutes} minutes");
             let opt = jacoco_option(&agent, &exec_dir.join("fuzz.exec")) + ",append=true";
-            if let Err(e) = crate::parity::driver(
-                root,
-                &["--minutes", minutes],
-                Some(("JAVA_TOOL_OPTIONS", opt)),
-            ) {
-                println!("coverage: the fuzz run failed ({e}); its coverage is kept");
-            }
-            stats["fuzz_minutes"] = json!(minutes.parse::<u64>().unwrap_or(0));
+            stats["fuzz_minutes"] = record_fuzz(root, minutes, opt);
+        }
+        if !generate.is_empty() {
+            let opt = jacoco_option(&agent, &exec_dir.join("generated.exec")) + ",append=true";
+            stats["generated"] = record_generated(root, &generate, jobs, &out, opt);
         }
         remove_dir(&out.join("traces"))?;
     }
@@ -195,7 +230,7 @@ pub fn run_coverage(root: &Path, args: &[&str]) -> Result<()> {
         .collect();
     let (classes, excluded) = exclude(classes);
     stats["excluded_instructions"] = json!(excluded.im + excluded.ic);
-    let (json, md) = summarise(&key.minecraft, &classes, stats);
+    let (json, md) = summarise(&key.minecraft, &classes, &stats);
     write(&out.join("coverage.json"), &(json.to_string() + "\n"))?;
     write(&out.join("summary.md"), &md)?;
     if let Some(file) = history {
@@ -352,7 +387,7 @@ fn record_all(
     scenarios: &[PathBuf],
     out: &Path,
     jobs: usize,
-) -> Result<Vec<String>> {
+) -> Vec<String> {
     let queue: Mutex<VecDeque<usize>> = Mutex::new((0..scenarios.len()).collect());
     let failed = Mutex::new(Vec::new());
     // Scenarios that failed once: a recorder JVM can also die from outside (the OOM killer of
@@ -365,7 +400,9 @@ fn record_all(
             s.spawn(|| {
                 loop {
                     let chunk: Vec<usize> = {
-                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut q = queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let retry = q
                             .front()
                             .is_some_and(|i| retried.lock().is_ok_and(|r| r.contains(i)));
@@ -396,23 +433,30 @@ fn record_all(
                     if ok < chunk.len() {
                         let first = retried
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner())
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(chunk[ok]);
-                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut q = queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         q.extend(&chunk[ok + 1..]);
                         let name = scenarios[chunk[ok]].display().to_string();
                         if first {
                             q.push_front(chunk[ok]);
                         } else {
                             println!("coverage: {name} failed (log: logs/run-{n:04}.log)");
-                            failed.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+                            failed
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(name);
                         }
                     }
                 }
             });
         }
     });
-    Ok(failed.into_inner().unwrap_or_else(|e| e.into_inner()))
+    failed
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Waits for a recorder; one that makes no progress for [`STALL`] is stopped with SIGTERM (its
@@ -860,7 +904,7 @@ fn is_gameplay(system: &str) -> bool {
 type Area = (Counts, Vec<(String, u64, u64)>);
 
 /// `coverage.json` and `summary.md`.
-fn summarise(minecraft: &str, classes: &[Class], stats: Value) -> (Value, String) {
+fn summarise(minecraft: &str, classes: &[Class], stats: &Value) -> (Value, String) {
     let mut systems: BTreeMap<&str, (Counts, usize, usize)> = BTreeMap::new();
     let mut total = Counts::default();
     let mut gameplay = Counts::default();
@@ -907,15 +951,6 @@ fn summarise(minecraft: &str, classes: &[Class], stats: Value) -> (Value, String
     let mut gaps: Vec<(&str, &Area)> = outer.iter().map(|(k, v)| (*k, v)).collect();
     gaps.sort_by_key(|(_, (c, _))| std::cmp::Reverse(c.im));
     gaps.truncate(TOP);
-    let gap_methods = |methods: &[(String, u64, u64)]| {
-        let mut m: Vec<&(String, u64, u64)> =
-            methods.iter().filter(|m| m.2 == 0 && m.1 > 0).collect();
-        m.sort_by_key(|m| std::cmp::Reverse(m.1));
-        m.into_iter()
-            .take(8)
-            .map(|m| m.0.clone())
-            .collect::<Vec<_>>()
-    };
     let mut package_gaps: Vec<(&str, &Counts)> = packages.iter().map(|(k, v)| (*k, v)).collect();
     package_gaps.sort_by_key(|(_, c)| std::cmp::Reverse(c.im));
     package_gaps.truncate(TOP);
@@ -987,6 +1022,26 @@ fn summarise(minecraft: &str, classes: &[Class], stats: Value) -> (Value, String
             c.im
         );
     }
+    gaps_md(&mut md, &gaps, &package_gaps);
+    md.push_str(
+        "\nPer package, class and method: `html/index.html` next to this file. `cargo xtask \
+         parity fuzz` weights its scenarios by `coverage.json`.\n",
+    );
+    (json, md)
+}
+
+/// The biggest untouched methods of an area (by missed instructions).
+fn gap_methods(methods: &[(String, u64, u64)]) -> Vec<String> {
+    let mut m: Vec<&(String, u64, u64)> = methods.iter().filter(|m| m.2 == 0 && m.1 > 0).collect();
+    m.sort_by_key(|m| std::cmp::Reverse(m.1));
+    m.into_iter()
+        .take(8)
+        .map(|m| m.0.clone())
+        .collect::<Vec<_>>()
+}
+
+/// The tables of the biggest uncovered gameplay areas and packages.
+fn gaps_md(md: &mut String, gaps: &[(&str, &Area)], package_gaps: &[(&str, &Counts)]) {
     let _ = writeln!(
         md,
         "\n## The {TOP} biggest uncovered gameplay areas (classes by missed instructions)\n\n\
@@ -1010,7 +1065,7 @@ fn summarise(minecraft: &str, classes: &[Class], stats: Value) -> (Value, String
         "\n## The {TOP} gameplay packages with the most missed instructions\n\n\
          | Package | Covered | Missed instructions |\n|---|---|---|"
     );
-    for (name, c) in &package_gaps {
+    for (name, c) in package_gaps {
         let _ = writeln!(
             md,
             "| `{}` | {}% | {} |",
@@ -1019,9 +1074,4 @@ fn summarise(minecraft: &str, classes: &[Class], stats: Value) -> (Value, String
             c.im
         );
     }
-    md.push_str(
-        "\nPer package, class and method: `html/index.html` next to this file. `cargo xtask \
-         parity fuzz` weights its scenarios by `coverage.json`.\n",
-    );
-    (json, md)
 }

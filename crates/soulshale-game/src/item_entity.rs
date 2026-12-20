@@ -14,58 +14,19 @@ use soulshale_data::block::{BlockState, flags as block_flags};
 use soulshale_world::entity::EntityId;
 
 use crate::item::{self, ItemStack};
-use crate::survival::damage::{DamageKind, DamageTypes};
+use crate::mob::supporting::on_pos;
+use crate::state::damage::{DamageKind, DamageTypes};
 
 /// `INFINITE_PICKUP_DELAY`.
 pub const NEVER_PICK_UP: i16 = 32767;
 /// `INFINITE_LIFETIME`.
 pub const UNLIMITED_LIFETIME: i16 = -32768;
 
-/// The kind data of an item entity.
-#[derive(Clone, Debug)]
-pub struct ItemData {
-    /// The stack (`DATA_ITEM`).
-    pub stack: ItemStack,
-    /// Ticks lived.
-    pub age: i16,
-    /// Ticks until it can be picked up.
-    pub pickup_delay: i16,
-    /// Who threw it.
-    pub thrower: Option<u128>,
-    /// Only this player may pick it up (`target`).
-    pub target: Option<u128>,
-    /// `tickCount`.
-    pub tick_count: u32,
-    /// `health`: explosions and fire wear it down from 5.
-    pub health: i16,
-    /// `remainingFireTicks`.
-    pub fire_ticks: i32,
-    /// The 48-bit state of the item's own random (`Entity.random`, not saved: a loaded item
-    /// gets a fresh one).
-    pub random: i64,
-    /// `wasTouchingWater`: the item touched water at its last fluid update (not saved).
-    pub in_water: bool,
-    /// `stuckSpeedMultiplier`: a cobweb or powder snow slows the next move (not saved).
-    pub stuck: Vec3,
-    /// `finalMovementsThisTick`: the way of the last move, walked again while the item rests
-    /// (`applyEffectsFromBlocksForLastMovements`; not saved).
-    pub last_movement: Option<crate::survival::inside::Movement>,
-    /// `fallDistance` (not saved).
-    pub fall_distance: f64,
-    /// `noPhysics`: the item was inside a block at its last tick and moves without
-    /// collisions, also when a piston pushes it (not saved).
-    pub no_physics: bool,
-    /// `mainSupportingBlockPos`: the block the item stands on (not saved).
-    pub supporting: Option<BlockPos>,
-    /// `onGroundNoBlocks`: on the ground without a block below (not saved).
-    pub ground_no_blocks: bool,
-    /// `CustomName`, encoded as the network's text component.
-    pub custom_name: Option<Box<[u8]>>,
-}
+pub use crate::state::item_entity::ItemData;
 
 impl ItemData {
     /// A new item entity's data.
-    /// `random` is the state of its own random ([`crate::mob::new_item_entity`],
+    /// `random` is the state of its own random ([`crate::seeds::new_item_entity`],
     /// [`loaded_random`]).
     pub fn new(
         stack: ItemStack,
@@ -87,6 +48,7 @@ impl ItemData {
             stuck: Vec3::ZERO,
             last_movement: None,
             fall_distance: 0.0,
+            fluid_tracked: false,
             no_physics: false,
             supporting: None,
             ground_no_blocks: false,
@@ -104,7 +66,7 @@ impl ItemData {
 
     /// `random.nextFloat()` of the item's own random.
     pub fn next_float(&mut self) -> f32 {
-        self.with_random(|r| r.next_float())
+        self.with_random(soulshale_base::RandomSource::next_float)
     }
 
     /// `isMergable`.
@@ -130,7 +92,7 @@ pub fn loaded_random(seed: i64) -> i64 {
 /// What the fire handling of an item entity reads of the world.
 #[derive(Clone, Copy)]
 pub struct FireWorld<'a> {
-    pub blocks: &'a dyn crate::survival::blocks::BlockAccess,
+    pub blocks: &'a dyn crate::state::survival::blocks::BlockAccess,
     pub facts: &'a crate::survival::blocks::BlockFacts,
     pub types: &'a DamageTypes,
     /// `Level.isRainingAt`.
@@ -160,7 +122,7 @@ pub struct Splash {
 
 /// What fire, lava and water did to an item entity in one tick ([`burn_effects`] tells the
 /// world).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Burn {
     /// The item has the `Invulnerable` tag (set before the tick): nothing here hurts it.
     pub invulnerable: bool,
@@ -168,8 +130,8 @@ pub struct Burn {
     pub splash_before: Option<Splash>,
     /// How often the item was hurt (`ItemEntity.hurtServer`: one `ENTITY_DAMAGE` each).
     pub hurts: u8,
-    /// The pitch of the burn sound of `lavaHurt`.
-    pub lava_sound: Option<f32>,
+    /// The pitches of the burn sounds of `lavaHurt`, one per lava block that hurt it.
+    pub lava_sounds: Vec<f32>,
     /// The pitch of `playEntityOnFireExtinguishedSound`: water or rain put the item out.
     pub extinguished: Option<f32>,
     /// The item fell into water with its move.
@@ -188,8 +150,9 @@ pub struct Burn {
     pub bubble_tops: [Option<BlockPos>; 2],
     /// The item bounced on a block (`bounce` game event).
     pub bounced: bool,
-    /// The moving item is in powder snow at this block: the snowflake draws the level random.
-    pub snowflake: Option<BlockPos>,
+    /// The heights of the powder snow blocks the moving item touched, in the order it met
+    /// them: the snowflake of each draws the level random (`PowderSnowBlock.entityInside`).
+    pub snowflakes: Vec<i32>,
     /// The burning item melts this powder snow (with `mob_griefing`) or lowers this cauldron.
     pub melt_snow: Option<BlockPos>,
     pub cauldron_fire: Option<BlockPos>,
@@ -204,7 +167,7 @@ impl Burn {
             && self.step_on.is_none()
             && self.bubble_tops[0].is_none()
             && !self.bounced
-            && self.snowflake.is_none()
+            && self.snowflakes.is_empty()
             && self.melt_snow.is_none()
             && self.cauldron_fire.is_none()
             && self.splash_before.is_none()
@@ -229,26 +192,19 @@ fn update_fluid_interaction(
     pos: Vec3,
     velocity: &mut Vec3,
 ) -> (bool, Option<Splash>) {
+    // 26.4 no longer ends the fall here: the fluids' fall distance multiplier does.
     let in_water = contact.in_water();
-    if in_water {
-        data.fall_distance = 0.0;
-    }
     let splash =
         (in_water && !data.in_water && !first_tick).then(|| water_splash(data, pos, *velocity));
     data.in_water = in_water;
-    if in_water && let Some(pushed) = currents.water.push(*velocity, 0.014) {
-        *velocity = pushed;
-    }
-    if contact.in_lava() {
-        let scale = if fast_lava {
-            0.007
-        } else {
-            0.002_333_333_333_333_333_5
-        };
-        if let Some(pushed) = currents.lava.push(*velocity, scale) {
-            *velocity = pushed;
-        }
-    }
+    let scale = if fast_lava {
+        0.007
+    } else {
+        0.002_333_333_333_333_333_5
+    };
+    let fluids = (in_water, contact.in_lava());
+    *velocity = currents.apply(*velocity, fluids, data.fluid_tracked, scale);
+    data.fluid_tracked = contact.tracked();
     (in_water || contact.in_lava(), splash)
 }
 
@@ -305,7 +261,7 @@ fn inside_blocks_fire(
     world: &FireWorld<'_>,
     burn: &mut Burn,
     v: &mut Vec3,
-) {
+) -> bool {
     let dims = soulshale_world::entity::Dimensions {
         width: 0.25,
         height: 0.25,
@@ -315,7 +271,7 @@ fn inside_blocks_fire(
     let inside = crate::survival::blocks::inside_walk(
         world.blocks,
         world.facts,
-        (dims, false),
+        (dims, data.fall_distance > 2.5),
         &[movement],
         None,
         world.veto,
@@ -325,6 +281,11 @@ fn inside_blocks_fire(
             } else if cell.state.block() == soulshale_data::block::ids::BUBBLE_COLUMN {
                 if cell.in_block && cell.precise {
                     bubble_column(data, cell, world, burn, v);
+                }
+            } else if cell.state.block() == soulshale_data::block::ids::POWDER_SNOW {
+                // `PowderSnowBlock.entityInside`: the snowflake of an item moving now.
+                if v.x != 0.0 || v.z != 0.0 {
+                    burn.snowflakes.push(cell.pos.y);
                 }
             } else if cell.state.block() == soulshale_data::block::ids::HONEY_BLOCK {
                 // `HoneyBlock.entityInside`: the slide down its side (no slide effects).
@@ -350,23 +311,22 @@ fn inside_blocks_fire(
         data.stuck = Vec3::new(0.25, f64::from(0.05_f32), 0.25);
         data.fall_distance = 0.0;
     }
-    if let Some(snow) = inside.powder_snow {
-        // `PowderSnowBlock.entityInside`, with the snowflake of a moving item.
+    if inside.powder_snow.is_some() {
+        // `PowderSnowBlock.entityInside` (the snowflakes are collected on the way).
         data.stuck = Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32));
         data.fall_distance = 0.0;
-        if v.x != 0.0 || v.z != 0.0 {
-            burn.snowflake = Some(snow);
-        }
     }
+    let water = inside.water_visited;
     if !inside.burns() && data.fire_ticks == 0 {
-        return;
+        return water;
     }
     let immune = fire_immune(data, world.types);
     let previous = data.fire_ticks;
     let was_on_fire = !immune && previous > 0;
     for step in inside.steps() {
         if let Some(damage) = step.fire {
-            // `BaseFireBlock.fireIgnite`, then the block's fire damage.
+            // `BaseFireBlock.fireIgnite`, then the fire damage of every fire block touched
+            // (`runAfter` per block; items have no invulnerability time).
             if !immune {
                 if data.fire_ticks < 0 {
                     data.fire_ticks += 1;
@@ -375,15 +335,20 @@ fn inside_blocks_fire(
                     data.fire_ticks = data.fire_ticks.max(160);
                 }
             }
-            hurt(data, world.types, world.types.in_fire, damage, burn);
+            for _ in 0..step.fire_blocks.max(1) {
+                hurt(data, world.types, world.types.in_fire, damage, burn);
+            }
         }
         if step.lava_blocks > 0 && !immune {
+            // `lavaIgnite` once per step, then `lavaHurt` for every lava block touched.
             data.fire_ticks = data.fire_ticks.max(300);
-            let before = burn.hurts;
-            hurt(data, world.types, world.types.lava, 4.0, burn);
-            // `shouldPlayLavaHurtSound`: every tenth tick, and when the item is destroyed.
-            if burn.hurts > before && (data.health <= 0 || data.tick_count.is_multiple_of(10)) {
-                burn.lava_sound = Some(2.0 + data.next_float() * 0.4);
+            for _ in 0..step.lava_blocks {
+                let before = burn.hurts;
+                hurt(data, world.types, world.types.lava, 4.0, burn);
+                // `shouldPlayLavaHurtSound`: every tenth tick, and when the item is destroyed.
+                if burn.hurts > before && (data.health <= 0 || data.tick_count.is_multiple_of(10)) {
+                    burn.lava_sounds.push(2.0 + data.next_float() * 0.4);
+                }
             }
         }
         if data.fire_ticks > 0 {
@@ -417,6 +382,7 @@ fn inside_blocks_fire(
     if data.fire_ticks <= 0 && data.fire_ticks <= previous {
         data.fire_ticks = 0;
     }
+    water
 }
 
 /// `BubbleColumnBlock.entityInside`: the column pulls the item down or pushes it up, harder at
@@ -446,7 +412,7 @@ fn bubble_column(
 }
 
 /// `Entity.doWaterSplashEffect`: the sound and the `SPLASH` game event.
-fn splash_effects(level: &mut crate::level::Level, id: EntityId, splash: Splash) {
+fn splash_effects(level: &mut crate::state::Level, id: EntityId, splash: Splash) {
     let pos = splash.pos;
     level.play_sound(
         None,
@@ -454,40 +420,42 @@ fn splash_effects(level: &mut crate::level::Level, id: EntityId, splash: Splash)
         pos.y,
         pos.z,
         crate::block::sound_id("minecraft:entity.generic.splash"),
-        crate::level::SOUND_NEUTRAL,
+        crate::output::SOUND_NEUTRAL,
         splash.volume,
         splash.pitch,
     );
     level.game_event(
-        crate::level::game_event::events().splash,
+        crate::game_events::events().splash,
         pos,
         crate::level::game_event::GameEventContext::of(Some(id)),
     );
 }
 
+pub(crate) fn snow_particles(level: &mut crate::state::Level, pos: Vec3, snowflakes: &[i32]) {
+    for &snow_y in snowflakes {
+        use soulshale_base::random::RandomSource;
+        let r = level.random();
+        if r.next_boolean() {
+            let vx = (r.next_float() * 2.0 - 1.0) * 0.083_333_336;
+            let vz = (r.next_float() * 2.0 - 1.0) * 0.083_333_336;
+            level.send_particles_packet(crate::level::particles::snowflake(
+                Vec3::new(pos.x, f64::from(snow_y + 1), pos.z),
+                vx,
+                vz,
+            ));
+        }
+    }
+}
+
 /// Tells the world what fire, lava and water did to the item entity `id` ([`Burn`]): the
 /// splashes, the `ENTITY_DAMAGE` game events, the burn and extinguish sounds, and for a
 /// destroyed item the contents it leaves (`Item.onDestroyed`) and its removal.
-pub fn burn_effects(level: &mut crate::level::Level, id: EntityId, burn: Burn) {
+pub fn burn_effects(level: &mut crate::state::Level, id: EntityId, burn: &Burn) {
     let Some(e) = level.entities.store.get(id) else {
         return;
     };
     let pos = e.pos();
-    if let Some(snow) = burn.snowflake {
-        use soulshale_base::random::RandomSource;
-        let r = level.random();
-        if r.next_boolean() {
-            let vx = f64::from((r.next_float() * 2.0 - 1.0) * 0.083_333_336);
-            let vz = f64::from((r.next_float() * 2.0 - 1.0) * 0.083_333_336);
-            level.send_particles(
-                crate::level::particles::simple("minecraft:snowflake"),
-                Vec3::new(pos.x, f64::from(snow.y + 1), pos.z),
-                0,
-                Vec3::new(vx, f64::from(0.05_f32), vz),
-                1.0,
-            );
-        }
-    }
+    snow_particles(level, pos, &burn.snowflakes);
     if let Some(snow) = burn.melt_snow
         && level.settings.mob_griefing
     {
@@ -511,19 +479,19 @@ pub fn burn_effects(level: &mut crate::level::Level, id: EntityId, burn: Burn) {
     }
     for _ in 0..burn.hurts {
         level.game_event(
-            crate::level::game_event::events().entity_damage,
+            crate::game_events::events().entity_damage,
             pos,
             crate::level::game_event::GameEventContext::of(None),
         );
     }
-    if let Some(pitch) = burn.lava_sound {
+    for &pitch in &burn.lava_sounds {
         level.play_sound(
             None,
             pos.x,
             pos.y,
             pos.z,
             crate::block::sound_id("minecraft:entity.generic.burn"),
-            crate::level::SOUND_NEUTRAL,
+            crate::output::SOUND_NEUTRAL,
             0.4,
             pitch,
         );
@@ -535,10 +503,23 @@ pub fn burn_effects(level: &mut crate::level::Level, id: EntityId, burn: Burn) {
             pos.y,
             pos.z,
             crate::block::sound_id("minecraft:entity.generic.extinguish_fire"),
-            crate::level::SOUND_NEUTRAL,
+            crate::output::SOUND_NEUTRAL,
             0.7,
             pitch,
         );
+    }
+    if burn.bounced {
+        level.game_event(
+            crate::game_events::events().bounce,
+            pos,
+            crate::level::game_event::GameEventContext::of(Some(id)),
+        );
+    }
+    if let Some(on) = burn.step_on
+        && level.entities.store.contains(id)
+        && crate::block::contact::has_step_on(level.block(on).block())
+    {
+        crate::block::contact::step_on(level, on, id);
     }
     // Paper's `EntityLandEvent`: cancelled, the landing does nothing.
     if let Some((at, on, distance)) = burn.landed
@@ -550,26 +531,13 @@ pub fn burn_effects(level: &mut crate::level::Level, id: EntityId, burn: Burn) {
         if on_state.block() == soulshale_data::block::ids::FARMLAND {
             let _ = soulshale_base::random::RandomSource::next_float(level.random());
         } else if on_state.block() == soulshale_data::block::ids::HONEY_BLOCK {
-            crate::block::contact::honey_fall_on(level, id, crate::level::SOUND_AMBIENT);
+            crate::block::contact::honey_fall_on(level, id, crate::output::SOUND_AMBIENT);
         }
         level.game_event(
-            crate::level::game_event::events().hit_ground,
+            crate::game_events::events().hit_ground,
             at,
             crate::level::game_event::GameEventContext::with_state(Some(id), on_state),
         );
-    }
-    if burn.bounced {
-        level.game_event(
-            crate::level::game_event::events().bounce,
-            pos,
-            crate::level::game_event::GameEventContext::of(Some(id)),
-        );
-    }
-    if let Some(on) = burn.step_on
-        && level.entities.store.contains(id)
-        && crate::block::contact::has_step_on(level.block(on).block())
-    {
-        crate::block::contact::step_on(level, on, id);
     }
     if let Some(splash) = burn.splash_after {
         splash_effects(level, id, splash);
@@ -592,8 +560,8 @@ pub fn burn_effects(level: &mut crate::level::Level, id: EntityId, burn: Burn) {
 /// `Item.onDestroyed` of a destroyed item entity's stack: a bundle (`BundleItem`) or a block
 /// item with a `container` (`BlockItem`) is emptied; the stacks to drop.
 pub fn take_destroyed_contents(stack: &mut ItemStack) -> Vec<ItemStack> {
-    if let Some(items) = crate::bundle::items(stack) {
-        crate::bundle::set_items(stack, &[]);
+    if let Some(items) = soulshale_item::bundle::items(stack) {
+        soulshale_item::bundle::set_items(stack, &[]);
         return items;
     }
     if item::item_id(stack).block().is_none() {
@@ -727,6 +695,18 @@ pub fn move_with_collisions(
     block: &dyn crate::mob::physics::Blocks,
     solid: &[Aabb],
 ) -> Moved {
+    move_falling(pos, half_width, height, movement, block, solid, false)
+}
+
+fn move_falling(
+    pos: Vec3,
+    half_width: f64,
+    height: f64,
+    movement: Vec3,
+    block: &dyn crate::mob::physics::Blocks,
+    solid: &[Aabb],
+    fast_fall: bool,
+) -> Moved {
     let b = Aabb::new(
         pos.x - half_width,
         pos.y,
@@ -748,7 +728,11 @@ pub fn move_with_collisions(
             false,
             colliders,
             false,
-            crate::mob::physics::SnowCollision::None,
+            if fast_fall {
+                crate::mob::physics::SnowCollision::Falling
+            } else {
+                crate::mob::physics::SnowCollision::None
+            },
             true,
             solid,
         )
@@ -807,6 +791,9 @@ pub struct Ticked {
     pub on_ground: bool,
     /// The velocity changed noticeably (`needsSync`).
     pub needs_sync: bool,
+    /// `horizontalCollision` and `verticalCollision` of the move, `None` without one (they
+    /// stay as they were).
+    pub collision: Option<(bool, bool)>,
     /// The entity crossed a block boundary (merges every 2 ticks instead of 40).
     pub moved_block: bool,
     /// The entity is gone (empty stack, lifetime over or below the world).
@@ -828,7 +815,7 @@ pub struct TickInput {
     pub fast_lava: bool,
     /// `NoGravity`: `getGravity()` is 0.
     pub no_gravity: bool,
-    /// Paper's `frictionState` ([`crate::entities::Entities::friction`]).
+    /// Paper's `frictionState` ([`crate::state::Entities::friction`]).
     pub friction: Option<bool>,
 }
 
@@ -850,31 +837,6 @@ pub(crate) fn block_speed_factor(
     block.state(below).block().info().speed_factor
 }
 
-/// `Entity.getOnPos(offset)`: with a supporting block its column at `offset` below the feet
-/// (the supporting block itself under fences, walls and fence gates), else the block at
-/// `offset` below the position.
-fn on_pos(
-    block: &dyn crate::mob::physics::Blocks,
-    pos: Vec3,
-    supporting: Option<BlockPos>,
-    offset: f32,
-) -> BlockPos {
-    let y = floor(pos.y - f64::from(offset));
-    let Some(s) = supporting else {
-        return BlockPos::new(floor(pos.x), y, floor(pos.z));
-    };
-    if offset <= 1.0e-5 {
-        return s;
-    }
-    let state = block.state(s);
-    let tags = crate::block::block_tags();
-    let keeps = (f64::from(offset) <= 0.5 && tags.fences.contains(state))
-        || tags.walls.contains(state)
-        || soulshale_worldgen::behaviour::class_of_block(state.block())
-            == soulshale_worldgen::behaviour::Class::FenceGate;
-    if keeps { s } else { BlockPos::new(s.x, y, s.z) }
-}
-
 /// `checkSupportingBlock(onGround, movement)` after a move of the item to `pos`.
 fn check_supporting_block(
     data: &mut ItemData,
@@ -883,34 +845,18 @@ fn check_supporting_block(
     pos: Vec3,
     movement: Vec3,
 ) {
-    if !on_ground {
-        data.ground_no_blocks = false;
-        data.supporting = None;
-        return;
-    }
-    let b = body_at(pos);
-    let test = Aabb::new(
-        b.min_x,
-        b.min_y - 1.0e-6,
-        b.min_z,
-        b.max_x,
-        b.min_y,
-        b.max_z,
-    );
-    let mut found = crate::mob::physics::supporting_block(block, &test, pos, b.min_y);
-    if found.is_some() || data.ground_no_blocks {
-        data.supporting = found;
-    } else {
-        let moved = test.offset(-movement.x, 0.0, -movement.z);
-        found = crate::mob::physics::supporting_block(block, &moved, pos, b.min_y);
-        data.supporting = found;
-    }
-    data.ground_no_blocks = found.is_none();
+    let mut s = crate::mob::supporting::SupportingBlock {
+        pos: data.supporting,
+        no_blocks: data.ground_no_blocks,
+    };
+    s.check(block, on_ground, &body_at(pos), pos, Some(movement));
+    data.supporting = s.pos;
+    data.ground_no_blocks = s.no_blocks;
 }
 
 /// The boxes of the entities the item entity `id` may collide with in its next move, into
 /// `out` (empty in a world without boats, shulkers or happy ghasts).
-pub fn solid_boxes(ents: &crate::entities::Entities, id: EntityId, out: &mut Vec<Aabb>) {
+pub fn solid_boxes(ents: &crate::state::Entities, id: EntityId, out: &mut Vec<Aabb>) {
     out.clear();
     if let Some(e) = ents.store.get(id) {
         let area = solid_area(e.pos(), e.velocity());
@@ -938,6 +884,145 @@ fn body_at(pos: Vec3) -> Aabb {
         pos.y + 0.25,
         pos.z + 0.125,
     )
+}
+
+/// The fluid movement or gravity of [`tick`].
+#[inline]
+fn fluid_movement(
+    contact: &crate::survival::blocks::FluidContact,
+    no_gravity: bool,
+    mut v: Vec3,
+) -> Vec3 {
+    let deep = f64::from(0.1_f32);
+    if contact.water_height > deep {
+        // `setUnderwaterMovement`: float constants widened to double.
+        let m = f64::from(0.99_f32);
+        let rise = if v.y < f64::from(0.06_f32) {
+            f64::from(5.0e-4_f32)
+        } else {
+            0.0
+        };
+        v = Vec3::new(v.x * m, v.y + rise, v.z * m);
+    } else if contact.lava_height > deep {
+        // `setUnderLavaMovement`.
+        let m = f64::from(0.95_f32);
+        let rise = if v.y < f64::from(0.06_f32) {
+            f64::from(5.0e-4_f32)
+        } else {
+            0.0
+        };
+        v = Vec3::new(v.x * m, v.y + rise, v.z * m);
+    } else if !no_gravity {
+        // `applyGravity`: `add(0, -0.04, 0)`, which turns Java's -0.0 into 0.0.
+        v = Vec3::new(v.x + 0.0, v.y - 0.04, v.z + 0.0);
+    }
+    v
+}
+
+/// The colliding move of [`tick`] (not in `noPhysics`), recording its way.
+#[inline]
+fn move_item(
+    data: &mut ItemData,
+    old: Vec3,
+    (v, delta): (&mut Vec3, &mut Vec3),
+    block: &dyn crate::mob::physics::Blocks,
+    solid: &[Aabb],
+) -> Moved {
+    let half = 0.125;
+    let height = 0.25;
+    if data.stuck.length_sqr() > 1.0e-7 {
+        // `stuckSpeedMultiplier`: the slowed move, then the item stands still.
+        *delta = v.multiply(data.stuck.x, data.stuck.y, data.stuck.z);
+        data.stuck = Vec3::ZERO;
+        *v = Vec3::ZERO;
+    }
+    let moved = move_falling(
+        old,
+        half,
+        height,
+        *delta,
+        block,
+        solid,
+        data.fall_distance > 2.5,
+    );
+    // `Entity.move` records its way; without one the item is walked where it is.
+    data.last_movement = Some(if moved.applied {
+        crate::survival::inside::Movement {
+            from: old,
+            to: moved.pos,
+            original: Some(*delta),
+        }
+    } else {
+        crate::survival::inside::Movement::still(old)
+    });
+    moved
+}
+
+/// The vertical speed after `moved` hit a block below or above (`restituteMovementAfterCollisions`
+/// of [`tick`]).
+#[inline]
+fn bounce_y(
+    moved: &Moved,
+    delta: Vec3,
+    vy: f64,
+    block: &dyn crate::mob::physics::Blocks,
+    burn: &mut Burn,
+) -> f64 {
+    let gravity = 0.04;
+    let effect = block.state(BlockPos::containing(
+        moved.pos.x,
+        moved.pos.y - f64::from(0.2_f32),
+        moved.pos.z,
+    ));
+    let restitution = if delta.y < 0.0
+        && -vy > gravity
+        && !crate::block::block_tags()
+            .suppresses_bounce
+            .contains(effect)
+    {
+        crate::block::tnt::block_bounciness(effect.block())
+    } else {
+        0.0
+    };
+    if restitution > 0.0 {
+        let portion = moved.movement.y / vy;
+        let drag = 1.0 + portion * (f64::from(0.98_f32) - 1.0);
+        burn.bounced = true;
+        (portion * gravity - vy) * drag * restitution
+    } else {
+        // `(0 - y) * 1 * 0`: a resting 0.0 stays positive.
+        (0.0 - vy) * 0.0
+    }
+}
+
+/// The air drag and ground friction of [`tick`] after the move.
+#[inline]
+fn friction(
+    mut v: Vec3,
+    out: &Ticked,
+    friction: Option<bool>,
+    block: &dyn crate::mob::physics::Blocks,
+    supporting: Option<BlockPos>,
+) -> Vec3 {
+    // `getAirDrag()` and the ground friction are floats, widened to double.
+    let air_drag = 0.98_f32;
+    let mut ground = air_drag;
+    // Paper's `frictionState`: true takes the ground's friction also in the air, false
+    // keeps the horizontal speed.
+    if out.on_ground || friction == Some(true) {
+        // `getBlockPosBelowThatAffectsMyMovement`.
+        let below = block.state(on_pos(block, out.pos, supporting, 0.999_999));
+        ground = air_drag * below.block().info().friction;
+    }
+    if friction == Some(false) {
+        ground = 1.0;
+    }
+    let (ground, air_drag) = (f64::from(ground), f64::from(air_drag));
+    v = Vec3::new(v.x * ground, v.y * air_drag, v.z * ground);
+    if out.on_ground && v.y < 0.0 {
+        v.y *= -0.5;
+    }
+    v
 }
 
 /// `ItemEntity.tick` without merging (the caller merges with the returned rate): the fluids
@@ -972,8 +1057,6 @@ pub fn tick(
     data.tick_count = data.tick_count.wrapping_add(1);
     let old = input.pos;
     let mut v = input.velocity;
-    let half = 0.125;
-    let height = 0.25;
     let body = body_at(old);
     // `Entity.baseTick`: the fluids, then the fire.
     let touched = fluids(body);
@@ -989,37 +1072,10 @@ pub fn tick(
         data.pickup_delay -= 1;
     }
     let old_velocity = v;
+    let (mut fall_y, mut water_visited, mut fall_check) = (0.0, false, false);
     // `getFluidHeight(tag) > 0.1F`.
-    let deep = f64::from(0.1_f32);
-    if contact.water_height > deep {
-        // `setUnderwaterMovement`: float constants widened to double.
-        let m = f64::from(0.99_f32);
-        let rise = if v.y < f64::from(0.06_f32) {
-            f64::from(5.0e-4_f32)
-        } else {
-            0.0
-        };
-        v = Vec3::new(v.x * m, v.y + rise, v.z * m);
-    } else if contact.lava_height > deep {
-        // `setUnderLavaMovement`.
-        let m = f64::from(0.95_f32);
-        let rise = if v.y < f64::from(0.06_f32) {
-            f64::from(5.0e-4_f32)
-        } else {
-            0.0
-        };
-        v = Vec3::new(v.x * m, v.y + rise, v.z * m);
-    } else if !input.no_gravity {
-        // `applyGravity`: `add(0, -0.04, 0)`, which turns Java's -0.0 into 0.0.
-        v = Vec3::new(v.x + 0.0, v.y - 0.04, v.z + 0.0);
-    }
-    // `!noCollision(this, box.deflate(1.0E-7))`: blocks, then the entities it collides with
-    // (`getEntityCollisions` tests the box inflated by 1.0E-7 again).
-    let inner = body.inflate(-1.0e-7, -1.0e-7, -1.0e-7);
-    let no_physics = collides(&inner, block, scratch) || {
-        let test = inner.inflate(1.0e-7, 1.0e-7, 1.0e-7);
-        solid.iter().any(|s| s.intersects(&test))
-    };
+    v = fluid_movement(&contact, input.no_gravity, v);
+    let no_physics = stuck_inside(&body, block, solid, scratch);
     if no_physics {
         v = move_towards_closest_space(old, (body.min_y + body.max_y) / 2.0, v, block, &mut || {
             data.next_float()
@@ -1045,92 +1101,35 @@ pub fn tick(
                 applied: true,
             }
         } else {
-            if data.stuck.length_sqr() > 1.0e-7 {
-                // `stuckSpeedMultiplier`: the slowed move, then the item stands still.
-                delta = v.multiply(data.stuck.x, data.stuck.y, data.stuck.z);
-                data.stuck = Vec3::ZERO;
-                v = Vec3::ZERO;
-            }
-            let moved = move_with_collisions(old, half, height, delta, block, solid);
-            // `Entity.move` records its way; without one the item is walked where it is.
-            data.last_movement = Some(if moved.applied {
-                crate::survival::inside::Movement {
-                    from: old,
-                    to: moved.pos,
-                    original: Some(delta),
-                }
-            } else {
-                crate::survival::inside::Movement::still(old)
-            });
-            moved
+            move_item(data, old, (&mut v, &mut delta), block, solid)
         };
+        if no_physics {
+            // `applyEffectsFromBlocks` keeps the straight way of a `noPhysics` move for the
+            // next resting tick (`applyEffectsFromBlocksForLastMovements`).
+            data.last_movement = Some(crate::survival::inside::Movement::plain(old, moved.pos));
+        }
         out.pos = moved.pos;
+        out.collision = Some((moved.hit_x || moved.hit_z, moved.hit_y));
         // `Entity.move` with `noPhysics` leaves the ground flag as it was.
         if !no_physics {
             out.on_ground = moved.hit_y && delta.y < 0.0;
             check_supporting_block(data, block, out.on_ground, out.pos, moved.movement);
         }
-        // `checkFallDamage` (not in `noPhysics` moves).
-        if !no_physics {
-            if !data.in_water && moved.movement.y < 0.0 {
-                data.fall_distance -= moved.movement.y;
-            }
-            if out.on_ground {
-                if data.fall_distance > 0.0 {
-                    let on = on_pos(block, out.pos, data.supporting, 0.2);
-                    burn.landed = Some((out.pos, on, data.fall_distance));
-                }
-                data.fall_distance = 0.0;
-            }
-        }
-        // `restituteMovementAfterCollisions` without bounciness of its own: `-v * 0.0` keeps
-        // Java's signed zeros; landing fast on a bouncy block (slime, beds, shelf mushrooms)
-        // bounces it with 0.8 of the block's restitution.
-        if moved.hit_x {
-            v.x = -v.x * 0.0;
-        }
-        if moved.hit_z {
-            v.z = -v.z * 0.0;
-        }
-        if moved.hit_y {
-            let gravity = 0.04;
-            let effect = block.state(BlockPos::containing(
-                moved.pos.x,
-                moved.pos.y - f64::from(0.2_f32),
-                moved.pos.z,
-            ));
-            let restitution = if delta.y < 0.0
-                && -v.y > gravity
-                && !crate::block::block_tags()
-                    .suppresses_bounce
-                    .contains(effect)
-            {
-                crate::block::tnt::block_bounciness(effect.block())
-            } else {
-                0.0
-            };
-            v.y = if restitution > 0.0 {
-                let portion = moved.movement.y / v.y;
-                let drag = 1.0 + portion * (f64::from(0.98_f32) - 1.0);
-                burn.bounced = true;
-                (portion * gravity - v.y) * drag * restitution
-            } else {
-                // `(0 - y) * 1 * 0`: a resting 0.0 stays positive.
-                (0.0 - v.y) * 0.0
-            };
-        }
+        // The height the recorded move went (`applyEffectsFromBlocks` sums it, 26.4).
+        fall_y = if moved.applied {
+            moved.pos.y - old.y
+        } else {
+            0.0
+        };
+        v = restitute(&moved, delta, v, block, burn);
         // `applyEffectsFromBlocks`: `SlimeBlock.stepOn` slows a resting item.
-        if !no_physics
-            && out.on_ground
-            && block
-                .state(on_pos(block, out.pos, data.supporting, 0.2))
-                .block()
-                == soulshale_data::block::ids::SLIME_BLOCK
-        {
-            v = crate::block::contact::slime_step_on(v);
+        if !no_physics {
+            v = slime_step(block, &out, data.supporting, v);
         }
         if !no_physics && let Some(movement) = data.last_movement {
-            inside_blocks_fire(data, movement, (out.pos, out.on_ground), fire, burn, &mut v);
+            water_visited =
+                inside_blocks_fire(data, movement, (out.pos, out.on_ground), fire, burn, &mut v);
+            fall_check = true;
         }
         // `Entity.move`: `getBlockSpeedFactor` (soul sand, honey) slows the horizontal motion.
         if !no_physics {
@@ -1138,42 +1137,33 @@ pub fn tick(
                 block,
                 out.pos,
                 data.supporting,
-                0.500_001,
+                0.999_999,
             ));
             v = Vec3::new(v.x * factor, v.y, v.z * factor);
         }
-        // `getAirDrag()` and the ground friction are floats, widened to double.
-        let air_drag = 0.98_f32;
-        let mut ground = air_drag;
-        // Paper's `frictionState`: true takes the ground's friction also in the air, false
-        // keeps the horizontal speed.
-        if out.on_ground || input.friction == Some(true) {
-            // `getBlockPosBelowThatAffectsMyMovement`.
-            let below = block.state(on_pos(block, out.pos, data.supporting, 0.500_001));
-            ground = air_drag * below.block().info().friction;
-        }
-        if input.friction == Some(false) {
-            ground = 1.0;
-        }
-        let (ground, air_drag) = (f64::from(ground), f64::from(air_drag));
-        v = Vec3::new(v.x * ground, v.y * air_drag, v.z * ground);
-        if out.on_ground && v.y < 0.0 {
-            v.y *= -0.5;
-        }
+        v = friction(v, &out, input.friction, block, data.supporting);
     } else if !no_physics {
         // `applyEffectsFromBlocksForLastMovements`: `SlimeBlock.stepOn` of a resting item, then
         // the blocks on the way of its last move.
-        if out.on_ground
-            && block
-                .state(on_pos(block, out.pos, data.supporting, 0.2))
-                .block()
-                == soulshale_data::block::ids::SLIME_BLOCK
-        {
-            v = crate::block::contact::slime_step_on(v);
-        }
+        v = slime_step(block, &out, data.supporting, v);
         if let Some(movement) = data.last_movement {
-            inside_blocks_fire(data, movement, (out.pos, out.on_ground), fire, burn, &mut v);
+            water_visited =
+                inside_blocks_fire(data, movement, (out.pos, out.on_ground), fire, burn, &mut v);
+            // The last move's fall counts again (`applyEffectsFromBlocksForLastMovements`).
+            fall_y = movement.to.y - movement.from.y;
+            fall_check = true;
         }
+    }
+    if fall_check {
+        let in_water = water_visited || contact.in_water();
+        update_fall(
+            data,
+            fall_y,
+            (in_water, contact.in_lava()),
+            &out,
+            block,
+            burn,
+        );
     }
     // `applyEffectsFromBlocks` on the way of the move, for a resting item on the way of its
     // last one (`isAffectedByBlocks`): `stepOn` of the block below, then `entityInside`.
@@ -1305,5 +1295,87 @@ pub(crate) fn move_towards_closest_space(
         0 => Vec3::new(step * speed, v.y, v.z),
         1 => Vec3::new(v.x, step * speed, v.z),
         _ => Vec3::new(v.x, v.y, step * speed),
+    }
+}
+
+/// `!noCollision(this, box.deflate(1.0E-7))`: blocks, then the entities it collides with
+/// (`getEntityCollisions` tests the box inflated by 1.0E-7 again).
+fn stuck_inside(
+    body: &Aabb,
+    block: &dyn crate::mob::physics::Blocks,
+    solid: &[Aabb],
+    scratch: &mut Vec<Aabb>,
+) -> bool {
+    let inner = body.inflate(-1.0e-7, -1.0e-7, -1.0e-7);
+    collides(&inner, block, scratch) || {
+        let test = inner.inflate(1.0e-7, 1.0e-7, 1.0e-7);
+        solid.iter().any(|s| s.intersects(&test))
+    }
+}
+
+/// `restituteMovementAfterCollisions` without bounciness of its own: `-v * 0.0` keeps Java's
+/// signed zeros; landing fast on a bouncy block (slime, beds, shelf mushrooms) bounces it with
+/// 0.8 of the block's restitution.
+fn restitute(
+    moved: &Moved,
+    delta: Vec3,
+    mut v: Vec3,
+    block: &dyn crate::mob::physics::Blocks,
+    burn: &mut Burn,
+) -> Vec3 {
+    if moved.hit_x {
+        v.x = -v.x * 0.0;
+    }
+    if moved.hit_z {
+        v.z = -v.z * 0.0;
+    }
+    if moved.hit_y {
+        v.y = bounce_y(moved, delta, v.y, block, burn);
+    }
+    v
+}
+
+/// `applyEffectsFromBlocks`: `SlimeBlock.stepOn` slows an item resting on slime.
+fn slime_step(
+    block: &dyn crate::mob::physics::Blocks,
+    out: &Ticked,
+    supporting: Option<BlockPos>,
+    v: Vec3,
+) -> Vec3 {
+    if out.on_ground
+        && block.state(on_pos(block, out.pos, supporting, 0.2)).block()
+            == soulshale_data::block::ids::SLIME_BLOCK
+    {
+        crate::block::contact::slime_step_on(v)
+    } else {
+        v
+    }
+}
+
+/// 26.4 `updateFallDistanceAndCheckFallDamage` after the blocks acted: the fall of the move
+/// (`fall_y`) times the fluids' multiplier (`fluids`: water touched or visited ends it, lava
+/// halves it), and the landing.
+fn update_fall(
+    data: &mut ItemData,
+    fall_y: f64,
+    (in_water, in_lava): (bool, bool),
+    out: &Ticked,
+    block: &dyn crate::mob::physics::Blocks,
+    burn: &mut Burn,
+) {
+    if fall_y < 0.0 {
+        data.fall_distance -= fall_y;
+    }
+    if in_water {
+        data.fall_distance = 0.0;
+    } else if in_lava {
+        data.fall_distance *= 0.5;
+    }
+    if out.on_ground {
+        if data.fall_distance > 0.0 {
+            let on = on_pos(block, out.pos, data.supporting, 0.2);
+            burn.landed = Some((out.pos, on, data.fall_distance));
+        }
+        data.fall_distance = 0.0;
     }
 }

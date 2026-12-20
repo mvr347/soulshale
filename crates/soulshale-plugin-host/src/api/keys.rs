@@ -3,8 +3,11 @@
 //! the server and compared as numbers. A key never changes its name during a run; the names
 //! are kept for the whole run (their number is bounded by [`MAX_KEYS`]).
 
+use crate::lockcheck::CheckedRwLock;
+use rustc_hash::FxHashMap;
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{PoisonError, RwLock};
+use std::sync::PoisonError;
 
 use soulshale_abi::{Key, key, status};
 
@@ -22,11 +25,38 @@ struct Keys {
     names: Vec<&'static str>,
 }
 
-static KEYS: RwLock<Option<Keys>> = RwLock::new(None);
+static KEYS: CheckedRwLock<Option<Keys>> = CheckedRwLock::new("keys.keys", None);
+
+/// The most names a thread keeps in its [`CACHE`]; it starts over when full.
+const THREAD_CACHE: usize = 256;
+
+thread_local! {
+    /// The keys of the names this thread interned last, by the name as it was given: event
+    /// records name the same few types again and again, and a hit takes neither the lock nor
+    /// the check of the name. Keys never change during a run, so the cache cannot go stale.
+    static CACHE: RefCell<FxHashMap<Box<str>, Key>> = RefCell::new(FxHashMap::default());
+}
 
 /// The key of a name; `stone` is `minecraft:stone`. Refuses names that are no resource
 /// location.
 pub fn intern(name: &str) -> Result<Key> {
+    if let Ok(Some(key)) = CACHE.try_with(|c| c.borrow().get(name).copied()) {
+        return Ok(key);
+    }
+    let key = intern_shared(name)?;
+    // Without the cache (thread teardown) the next call asks the shared table again.
+    let _ = CACHE.try_with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= THREAD_CACHE {
+            c.clear();
+        }
+        c.insert(name.into(), key);
+    });
+    Ok(key)
+}
+
+/// [`intern`] through the table shared by all threads.
+fn intern_shared(name: &str) -> Result<Key> {
     let full = qualified(name)?;
     if let Some(keys) = KEYS.read().unwrap_or_else(PoisonError::into_inner).as_ref()
         && let Some(&key) = keys.by_name.get(full.as_ref())
@@ -67,9 +97,15 @@ pub fn require(key: Key) -> Result<&'static str> {
     name(key).ok_or_else(|| Error::not_found("unknown key"))
 }
 
-/// `name` with the `minecraft` namespace when it has none, checked as a resource location.
+/// `name` with the `minecraft` namespace when it has none or an empty one (`Identifier.parse`,
+/// the rule of `soulshale_data::ident`, which this published crate cannot depend on), checked
+/// as a resource location.
 fn qualified(name: &str) -> Result<std::borrow::Cow<'_, str>> {
-    let (namespace, path) = name.split_once(':').unwrap_or(("minecraft", name));
+    let (namespace, path) = match name.split_once(':') {
+        Some((namespace, path)) if !namespace.is_empty() => (namespace, path),
+        Some((_, path)) => ("minecraft", path),
+        None => ("minecraft", name),
+    };
     let valid = |s: &str, extra: &[u8]| {
         !s.is_empty()
             && s.bytes().all(|b| {
@@ -82,9 +118,22 @@ fn qualified(name: &str) -> Result<std::borrow::Cow<'_, str>> {
     if name.len() > MAX_NAME || !valid(namespace, b"") || !valid(path, b"/") {
         return Err(Error::invalid(format!("{name:?} is no resource location")));
     }
-    Ok(if name.contains(':') {
+    Ok(if namespace.len() + 1 + path.len() == name.len() {
         name.into()
     } else {
-        format!("minecraft:{name}").into()
+        format!("{namespace}:{path}").into()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qualified;
+
+    #[test]
+    fn names_take_the_minecraft_namespace_like_identifier_parse() {
+        assert_eq!(qualified("stone").ok().as_deref(), Some("minecraft:stone"));
+        assert_eq!(qualified(":stone").ok().as_deref(), Some("minecraft:stone"));
+        assert_eq!(qualified("pack:a/b").ok().as_deref(), Some("pack:a/b"));
+        assert!(qualified("Pack:a").is_err());
+    }
 }

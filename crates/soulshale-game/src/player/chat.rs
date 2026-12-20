@@ -30,8 +30,8 @@ const MESSAGE_EXPIRES_AFTER_SERVER_MS: i64 = 5 * 60 * 1000;
 
 /// The current time in epoch milliseconds.
 pub fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    soulshale_platform::time::wall()
+        .duration_since(soulshale_platform::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
@@ -63,7 +63,7 @@ impl ServicesKeys {
         self.keys.is_empty()
     }
 
-    /// `SignatureValidator.from(keySet, PROFILE_KEY)`: SHA1withRSA by any of the keys.
+    /// `SignatureValidator.from(keySet, PROFILE_KEY)`: `SHA1withRSA` by any of the keys.
     fn validate(&self, payload: &[u8], signature: &[u8]) -> bool {
         let digest = Sha1::digest(payload);
         self.keys.iter().any(|key| {
@@ -118,13 +118,10 @@ impl Default for ChatSettings {
     }
 }
 
-/// A chat session with a validated profile key (`RemoteChatSession`).
-#[derive(Clone)]
-pub struct ChatSession {
-    /// The data the client sent, forwarded to other players in the tab list.
-    pub data: ChatSessionData,
-    key: PublicKey,
-}
+use crate::state::player::chat::Tracked;
+pub use crate::state::player::chat::{
+    ChatInbox, ChatSession, LastSeenValidator, MessageChain, SignatureCache, TickThrottler,
+};
 
 impl std::fmt::Debug for ChatSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -165,7 +162,7 @@ impl ChatSession {
         self.data.expires_at < now
     }
 
-    /// SHA256withRSA by the player's key.
+    /// `SHA256withRSA` by the player's key.
     fn verify(&self, payload: &[u8], signature: &MessageSignature) -> bool {
         let digest = Sha256::digest(payload);
         self.key
@@ -319,16 +316,6 @@ impl ChainError {
     }
 }
 
-/// The sender side of a player's chat: its session and message chain
-/// (`SignedMessageChain.Decoder`).
-#[derive(Debug, Default)]
-pub struct MessageChain {
-    session: Option<ChatSession>,
-    /// Index of the next message; `None` once the chain broke.
-    next_index: Option<i32>,
-    last_timestamp: i64,
-}
-
 impl MessageChain {
     /// The validated session, if any.
     pub fn session(&self) -> Option<&ChatSession> {
@@ -403,21 +390,6 @@ impl MessageChain {
         self.next_index = index.checked_add(1);
         Ok(message)
     }
-}
-
-/// One tracked message of the last-seen window.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Tracked {
-    signature: MessageSignature,
-    pending: bool,
-}
-
-/// `LastSeenMessagesValidator`: the signed messages sent to a player that its client may
-/// acknowledge.
-#[derive(Debug)]
-pub struct LastSeenValidator {
-    tracked: VecDeque<Option<Tracked>>,
-    last_pending: Option<MessageSignature>,
 }
 
 impl Default for LastSeenValidator {
@@ -511,12 +483,6 @@ pub fn checksum(signatures: &[MessageSignature]) -> i8 {
     if byte == 0 { 1 } else { byte }
 }
 
-/// `MessageSignatureCache`: signatures the client knows, so they can be sent as ids.
-#[derive(Debug)]
-pub struct SignatureCache {
-    entries: Vec<Option<MessageSignature>>,
-}
-
 impl Default for SignatureCache {
     fn default() -> Self {
         SignatureCache {
@@ -544,7 +510,7 @@ impl SignatureCache {
         let mut queue: VecDeque<MessageSignature> = last_seen.iter().cloned().collect();
         queue.push_back(signature.clone());
         let new: Vec<MessageSignature> = queue.iter().cloned().collect();
-        for slot in self.entries.iter_mut() {
+        for slot in &mut self.entries {
             let Some(next) = queue.pop_back() else {
                 break;
             };
@@ -555,17 +521,6 @@ impl SignatureCache {
             }
         }
     }
-}
-
-/// The receiver side of a player's chat, shared by all threads that send chat to it.
-#[derive(Debug)]
-pub struct ChatInbox {
-    /// Chat visibility from the client settings.
-    pub visibility: ChatVisibility,
-    /// Messages the client may acknowledge.
-    pub last_seen: LastSeenValidator,
-    cache: SignatureCache,
-    next_index: i32,
 }
 
 impl Default for ChatInbox {
@@ -601,17 +556,24 @@ impl ChatInbox {
     /// `OutgoingChatMessage.sendToPlayer`: a system message as `disguised_chat`, a player's
     /// message as `player_chat`. Returns `false` when the player has too many unacknowledged
     /// messages and must be kicked (`multiplayer.disconnect.too_many_pending_chats`).
+    ///
+    /// `sender_listed`: the sender is on this player's tab list. A client validates a
+    /// `player_chat` against the sender's tab list entry (its chat session) and shows "Chat
+    /// validation error" for a sender it does not know, so the message of a player hidden from
+    /// this one goes as `disguised_chat` instead (as on Spigot and Paper), outside the signed
+    /// chain of this client.
     pub fn send(
         &mut self,
         message: &ChatMessage,
         chat_type: &ChatTypeBound,
         sink: &dyn PacketSink,
         max_pending: usize,
+        sender_listed: bool,
     ) -> bool {
         if !self.accepts_chat() {
             return true;
         }
-        if message.is_system() {
+        if message.is_system() || !sender_listed {
             sink.send(&DisguisedChat {
                 message: message.decorated_content(),
                 chat_type: chat_type.clone(),
@@ -663,14 +625,6 @@ impl ChatInbox {
             chat_type: chat_type.clone(),
         });
     }
-}
-
-/// `TickThrottler`: counts up by `step` per action and down by one per tick.
-#[derive(Debug, Clone, Copy)]
-pub struct TickThrottler {
-    step: i32,
-    threshold: i32,
-    count: i32,
 }
 
 impl TickThrottler {
@@ -771,6 +725,57 @@ mod tests {
         assert_eq!(cache.pack(&sig(1)), PackedSignature::Id(2));
     }
 
+    /// A client shows "Chat validation error" for a `player_chat` whose sender is not on its
+    /// tab list: such a player gets the message as `disguised_chat`, outside its signed chain.
+    #[test]
+    fn hidden_sender_goes_disguised_outside_the_chain() {
+        use soulshale_protocol::Packet;
+        use soulshale_protocol::codec::{Decode, Reader};
+        #[derive(Default)]
+        struct Sink(std::sync::Mutex<Vec<Vec<u8>>>);
+        impl PacketSink for Sink {
+            fn send_body(&self, body: Vec<u8>) -> bool {
+                self.0.lock().unwrap().push(body);
+                true
+            }
+            fn send_shared(&self, _: &Arc<soulshale_protocol::SharedPacket>) -> bool {
+                true
+            }
+            fn close(&self) {}
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn latency_ms(&self) -> u32 {
+                0
+            }
+        }
+        let message = ChatMessage {
+            signature: Some(sig(1)),
+            ..ChatMessage::unsigned(7, "hi".to_owned())
+        };
+        let chat_type = ChatTypeBound {
+            chat_type: 0,
+            name: Component::text("sender"),
+            target_name: None,
+        };
+        let sink = Sink::default();
+        let mut inbox = ChatInbox::default();
+        let window = inbox.last_seen.tracked_count();
+        assert!(inbox.send(&message, &chat_type, &sink, 4096, false));
+        assert_eq!(inbox.last_seen.tracked_count(), window);
+        assert!(inbox.send(&message, &chat_type, &sink, 4096, true));
+        assert_eq!(inbox.last_seen.tracked_count(), window + 1);
+        let bodies = sink.0.into_inner().unwrap();
+        let [disguised, player] = bodies.as_slice() else {
+            panic!("two packets expected, got {}", bodies.len());
+        };
+        let mut disguised = Reader::new(disguised);
+        assert_eq!(disguised.varint().unwrap(), DisguisedChat::ID);
+        let mut player = Reader::new(player);
+        assert_eq!(player.varint().unwrap(), PlayerChat::ID);
+        assert_eq!(PlayerChat::decode(&mut player).unwrap().global_index, 0);
+    }
+
     #[test]
     fn throttler_trips_and_recovers() {
         let mut t = TickThrottler::new(20, 200);
@@ -802,8 +807,10 @@ mod tests {
     fn signed_chain_verifies_and_breaks() {
         use rsa::PrivateKey;
         use rsa::pkcs8::EncodePublicKey;
-        let mojang = PrivateKey::new(&mut getrandom::SysRng, 1024).unwrap();
-        let player = PrivateKey::new(&mut getrandom::SysRng, 2048).unwrap();
+        let mojang =
+            PrivateKey::new(&mut soulshale_platform::random::SystemRng::default(), 1024).unwrap();
+        let player =
+            PrivateKey::new(&mut soulshale_platform::random::SystemRng::default(), 2048).unwrap();
         let mojang_der = mojang.to_public_key().to_public_key_der().unwrap();
         let keys = ServicesKeys::from_der([mojang_der.as_bytes()]);
         let profile: u128 = 0x1234;

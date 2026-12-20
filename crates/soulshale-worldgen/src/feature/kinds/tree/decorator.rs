@@ -3,19 +3,20 @@
 
 use rustc_hash::FxHashSet;
 use serde_json::Value;
+use soulshale_base::jcast;
 use soulshale_base::random::{DecorationRandom, RandomSource};
 use soulshale_base::{BlockPos, Direction};
 use soulshale_chunk::HeightmapKind;
+use soulshale_data::block::property::{AGE, CREAKING_HEART_STATE, FACING, NATURAL, TIP};
+use soulshale_data::block::values::CreakingHeartState;
 use soulshale_data::block::{BlockState, ids};
 use soulshale_nbt::{Compound, List, Tag};
 
 use super::{
-    HORIZONTAL, JavaHashSet, TREE_UPDATE_FLAGS, TreeBlocks, clockwise, direction_name,
-    parse_direction, random_horizontal, relative, shuffle, try_set, try_set_bool, try_set_int,
+    HORIZONTAL, JavaHashSet, TREE_UPDATE_FLAGS, TreeBlocks, clockwise, parse_direction,
+    random_horizontal, relative, shuffle,
 };
 use crate::Error;
-use crate::behaviour;
-use crate::blocks::qualify;
 use crate::feature::{
     BlockStateProvider, FeatureContext, FeatureId, FeatureParser, field, float_field, int_or,
 };
@@ -73,7 +74,9 @@ impl<'d, 'r, 'a> DecoratorContext<'d, 'r, 'a> {
 
     /// `placeVine(pos, direction)`.
     fn place_vine(&mut self, pos: BlockPos, side: Direction) {
-        let vine = try_set_bool(ids::VINE.default_state(), direction_name(side), true);
+        let vine = ids::VINE
+            .default_state()
+            .set(soulshale_block::direction_property(side), true);
         self.set_block(pos, vine);
     }
 
@@ -85,7 +88,7 @@ impl<'d, 'r, 'a> DecoratorContext<'d, 'r, 'a> {
 
     /// `isReplaceable(pos)`.
     fn is_replaceable(&self, pos: BlockPos) -> bool {
-        behaviour::can_be_replaced(self.block(pos))
+        soulshale_block::can_be_replaced(self.block(pos))
     }
 
     /// `isWaterOrWaterNearby(pos)`.
@@ -222,18 +225,18 @@ impl TreeDecorator {
                 probability: probability(json, "probability")?,
             },
             "pale_moss" => {
-                let name = qualify("pale_moss_patch");
+                let name = "minecraft:pale_moss_patch";
                 let registered = parser
                     .packs()
                     .registry("minecraft:worldgen/feature")
-                    .and_then(|r| r.get(&name))
+                    .and_then(|r| r.get(name))
                     .is_some();
                 Self::PaleMoss {
                     leaves_probability: probability(json, "leaves_probability")?,
                     trunk_probability: probability(json, "trunk_probability")?,
                     ground_probability: probability(json, "ground_probability")?,
                     feature: if registered {
-                        Some(parser.feature(&Value::String(name))?)
+                        Some(parser.feature(&Value::String(name.to_owned()))?)
                     } else {
                         None
                     },
@@ -430,10 +433,10 @@ fn add_moss_hanger(c: &mut DecoratorContext<'_, '_, '_>, pos: BlockPos) {
     let moss = ids::PALE_HANGING_MOSS.default_state();
     let mut pos = pos;
     while c.is_air(pos.offset(0, -1, 0)) && f64::from(c.random().next_float()) >= 0.5 {
-        c.set_block(pos, try_set_bool(moss, "tip", false));
+        c.set_block(pos, moss.set(TIP, false));
         pos = pos.offset(0, -1, 0);
     }
-    c.set_block(pos, try_set_bool(moss, "tip", true));
+    c.set_block(pos, moss.set(TIP, true));
 }
 
 /// `CreakingHeartDecorator.place`.
@@ -450,15 +453,10 @@ fn creaking_heart(c: &mut DecoratorContext<'_, '_, '_>, probability: f32) {
             .all(|&dir| logs.contains(c.ctx.level.block(pos.relative(dir))))
     });
     if let Some(target) = target {
-        let heart = try_set_bool(
-            try_set(
-                ids::CREAKING_HEART.default_state(),
-                "creaking_heart_state",
-                "dormant",
-            ),
-            "natural",
-            true,
-        );
+        let heart = ids::CREAKING_HEART
+            .default_state()
+            .set(CREAKING_HEART_STATE, CreakingHeartState::Dormant)
+            .set(NATURAL, true);
         c.set_block(target, heart);
     }
 }
@@ -480,11 +478,10 @@ fn cocoa(c: &mut DecoratorContext<'_, '_, '_>, probability: f32) {
                 let cocoa_pos = pos.offset(ox, 0, oz);
                 if c.is_air(cocoa_pos) {
                     let age = c.random().next_int_bounded(3);
-                    let state = try_set(
-                        try_set_int(ids::COCOA.default_state(), "age", age),
-                        "facing",
-                        direction_name(direction),
-                    );
+                    let state = ids::COCOA
+                        .default_state()
+                        .set(AGE, age)
+                        .set(FACING, direction);
                     c.set_block(cocoa_pos, state);
                 }
             }
@@ -501,10 +498,10 @@ fn shelf_mushroom(c: &mut DecoratorContext<'_, '_, '_>, probability: f32) {
     let last = c.logs[c.logs.len() - 1];
     if first.y == last.y {
         // `placeOnFallenLog`.
-        let directions = if first.x != last.x {
-            [Direction::North, Direction::South]
-        } else {
+        let directions = if first.x == last.x {
             [Direction::East, Direction::West]
+        } else {
+            [Direction::North, Direction::South]
         };
         for i in 0..c.logs.len() {
             let log = c.logs[i];
@@ -567,11 +564,10 @@ fn has_adjacent_shelf_mushroom(c: &DecoratorContext<'_, '_, '_>, pos: BlockPos) 
 /// `ShelfMushroomDecorator.placeMushroom`.
 fn place_shelf_mushroom(c: &mut DecoratorContext<'_, '_, '_>, pos: BlockPos, facing: Direction) {
     let age = c.random().next_int_bounded(2);
-    let state = try_set(
-        try_set_int(ids::SHELF_MUSHROOM.default_state(), "age", age),
-        "facing",
-        direction_name(facing),
-    );
+    let state = ids::SHELF_MUSHROOM
+        .default_state()
+        .set(AGE, age)
+        .set(FACING, facing);
     c.set_block(pos, state);
 }
 
@@ -612,7 +608,7 @@ fn beehive(c: &mut DecoratorContext<'_, '_, '_>, probability: f32) {
     else {
         return;
     };
-    let nest = try_set(ids::BEE_NEST.default_state(), "facing", "south");
+    let nest = ids::BEE_NEST.default_state().set(FACING, Direction::South);
     c.set_block(hive_pos, nest);
     // `getBlockEntity(hivePos, BEEHIVE).ifPresent(...)`.
     let (level, random) = (&mut *c.ctx.level, &mut *c.ctx.random);
@@ -710,7 +706,8 @@ fn attached_to_leaves(
     let mut leaves = c.leaves.clone();
     shuffle(&mut leaves, c.random());
     for leaf in leaves {
-        let direction = directions[c.random().next_int_bounded(directions.len() as i32) as usize];
+        let direction =
+            directions[jcast::index(c.random().next_int_bounded(jcast::len(directions.len())))];
         let placement = leaf.relative(direction);
         if !blacklist.contains(&placement)
             && c.random().next_float() < probability
@@ -762,7 +759,7 @@ fn place_on_ground(
         let above = pos.offset(0, 1, 0);
         let above_state = c.block(above);
         if (above_state.is_air() || above_state.block() == ids::VINE)
-            && behaviour::is_solid_render(c.block(pos))
+            && soulshale_block::is_solid_render(c.block(pos))
             && c.ctx
                 .level
                 .heightmap_pos(HeightmapKind::MotionBlockingNoLeaves, pos)
@@ -785,7 +782,8 @@ fn attached_to_logs(
     let mut logs = c.logs.clone();
     shuffle(&mut logs, c.random());
     for log in logs {
-        let direction = directions[c.random().next_int_bounded(directions.len() as i32) as usize];
+        let direction =
+            directions[jcast::index(c.random().next_int_bounded(jcast::len(directions.len())))];
         let placement = log.relative(direction);
         if c.random().next_float() <= probability && c.is_air(placement) {
             let state = block_provider.get_state(c.ctx.level, c.ctx.random, placement);

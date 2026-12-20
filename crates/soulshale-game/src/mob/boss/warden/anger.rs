@@ -58,28 +58,7 @@ impl AngerLevel {
     }
 }
 
-/// One suspect: the entity, its UUID (for saving) and whether it is a player.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Suspect {
-    pub id: EntityId,
-    pub uuid: u128,
-    pub player: bool,
-    pub anger: i32,
-}
-
-/// `AngerManagement`: anger per suspect, sorted with the angriest (angry players first) on top,
-/// plus the anger of suspects that are not loaded (by UUID).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AngerManagement {
-    /// `conversionDelay`.
-    pub conversion_delay: i32,
-    /// `highestAnger`.
-    pub highest_anger: i32,
-    /// `suspects` with `angerBySuspect`, sorted.
-    pub suspects: Vec<Suspect>,
-    /// `angerByUuid`.
-    pub by_uuid: Vec<(u128, i32)>,
-}
+pub use crate::state::mob::boss::warden::anger::{AngerManagement, Suspect};
 
 /// What [`AngerManagement::tick`] needs to know about a suspect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,24 +163,21 @@ impl AngerManagement {
         player: bool,
         increment: i32,
     ) -> i32 {
-        let current = match self.suspects.iter_mut().find(|s| s.id == id) {
-            Some(s) => {
-                s.anger = (s.anger + increment).min(MAX_ANGER);
-                s.anger
+        let current = if let Some(s) = self.suspects.iter_mut().find(|s| s.id == id) {
+            s.anger = (s.anger + increment).min(MAX_ANGER);
+            s.anger
+        } else {
+            let mut anger = increment.min(MAX_ANGER);
+            if let Some(i) = self.by_uuid.iter().position(|(u, _)| *u == uuid) {
+                anger += self.by_uuid.remove(i).1;
             }
-            None => {
-                let mut anger = increment.min(MAX_ANGER);
-                if let Some(i) = self.by_uuid.iter().position(|(u, _)| *u == uuid) {
-                    anger += self.by_uuid.remove(i).1;
-                }
-                self.suspects.push(Suspect {
-                    id,
-                    uuid,
-                    player,
-                    anger,
-                });
-                anger
-            }
+            self.suspects.push(Suspect {
+                id,
+                uuid,
+                player,
+                anger,
+            });
+            anger
         };
         self.sort_and_update_highest_anger();
         current
@@ -243,7 +219,7 @@ impl AngerManagement {
             .chain(self.by_uuid.iter().copied())
             .map(|(uuid, anger)| {
                 let mut c = Compound::new();
-                c.insert("uuid", Tag::IntArray(uuid_ints(uuid)));
+                c.insert("uuid", Tag::uuid(uuid));
                 c.insert("anger", Tag::Int(anger.max(0)));
                 Tag::Compound(c)
             })
@@ -265,24 +241,14 @@ impl AngerManagement {
         };
         for t in &list.0 {
             let Tag::Compound(c) = t else { continue };
-            let (Some(Tag::IntArray(u)), Some(Tag::Int(a))) = (c.get("uuid"), c.get("anger"))
-            else {
+            let (Some(uuid), Some(Tag::Int(a))) = (c.get_uuid("uuid"), c.get("anger")) else {
                 continue;
             };
-            if u.len() == 4 && *a >= 0 {
-                let uuid = u
-                    .iter()
-                    .fold(0u128, |acc, &w| acc << 32 | u128::from(w as u32));
+            if *a >= 0 {
                 self.by_uuid.push((uuid, *a));
             }
         }
     }
-}
-
-fn uuid_ints(uuid: u128) -> Vec<i32> {
-    (0..4)
-        .map(|i| (uuid >> (96 - 32 * i)) as u32 as i32)
-        .collect()
 }
 
 #[cfg(test)]
@@ -335,11 +301,11 @@ mod tests {
         assert_eq!(a.anger_at(id(2)), 1);
         // A suspect at 1 goes on the next tick.
         a.tick(|_| None, |_| SuspectState::Valid);
-        assert!(a.suspects.is_empty());
+        assert!(a.suspects.is_empty(), "{:?}", a.suspects);
         assert_eq!(a.by_uuid, vec![(11, 1)]);
         // Coming back adds the kept anger.
         a.by_uuid = vec![(11, 30)];
         assert_eq!(a.increase_anger(id(7), 11, true, 35), 65);
-        assert!(a.by_uuid.is_empty());
+        assert!(a.by_uuid.is_empty(), "{:?}", a.by_uuid);
     }
 }

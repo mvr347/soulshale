@@ -1,10 +1,21 @@
 //! Deterministic simulation tests on a classic superflat world (grass at Y -61).
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "test data: golden counts, indices and hashes fit the target types"
+)]
 
+use soulshale_data::block::property::{
+    ATTACHED, ENABLED, FACING, LEVEL, POWER, POWERED, RAIL_SHAPE, SCULK_SENSOR_PHASE, TRIGGERED,
+};
+use soulshale_data::block::values::{RailShape, SculkSensorPhase};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use soulshale_base::{BlockPos, ChunkPos};
+use soulshale_base::{BlockPos, ChunkPos, Direction};
+use soulshale_block::StateExt;
 use soulshale_chunk::ProtoChunk;
 use soulshale_chunk::light::ChunkLight;
 use soulshale_chunk::slots::{
@@ -16,7 +27,6 @@ use soulshale_world::chunks::{
     ChunkSettings, ChunkSlots, Chunks, Executor, InlineExecutor, Visibility,
 };
 use soulshale_world::entity::NetworkIds;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{Level, LevelSettings, update};
 use crate::block::Behaviours;
@@ -44,7 +54,7 @@ fn install_tags() {
         let pack = soulshale_datapack::vanilla::ensure_vanilla_pack(&cache, jar.as_deref())
             .expect("Vanilla data pack (set SOULSHALE_SERVER_JAR for an offline copy)");
         let packs = soulshale_datapack::load(&[pack.as_path()]).expect("load Vanilla data pack");
-        soulshale_worldgen::behaviour::init(&packs);
+        soulshale_block::init(&packs);
     });
 }
 
@@ -289,8 +299,8 @@ fn chunks_going_live_between_ticks_end_as_in_the_next_tick() {
     }
 }
 
-fn level_of(state: BlockState) -> Option<&'static str> {
-    state.value("level")
+fn level_of(state: BlockState) -> Option<i32> {
+    state.get(LEVEL)
 }
 
 #[test]
@@ -304,11 +314,11 @@ fn water_spreads_seven_blocks_and_lava_source_turns_to_obsidian() {
     for distance in 1..=7 {
         let state = level.block(BlockPos::new(distance, -60, 0));
         assert!(state.is(ids::WATER), "distance {distance}: {state:?}");
-        assert_eq!(level_of(state), Some(distance.to_string().as_str()));
+        assert_eq!(level_of(state), Some(distance));
     }
     assert!(level.block(BlockPos::new(8, -60, 0)).is_air());
     // Diagonal neighbours are reached around the corner.
-    assert_eq!(level_of(level.block(BlockPos::new(3, -60, 3))), Some("6"));
+    assert_eq!(level_of(level.block(BlockPos::new(3, -60, 3))), Some(6));
 
     // `LiquidBlock.shouldSpreadLiquid`: a lava source next to water becomes obsidian, flowing
     // lava becomes cobblestone.
@@ -316,7 +326,7 @@ fn water_spreads_seven_blocks_and_lava_source_turns_to_obsidian() {
     level.set_block(lava, ids::LAVA.default_state(), update::ALL);
     assert!(level.block(lava).is(ids::OBSIDIAN));
     let flowing = BlockPos::new(-2, -60, 0);
-    let flowing_lava = ids::LAVA.default_state().with("level", "2").unwrap();
+    let flowing_lava = ids::LAVA.default_state().with(LEVEL, 2).unwrap();
     level.set_block(flowing, flowing_lava, update::ALL);
     assert!(level.block(flowing).is(ids::COBBLESTONE));
 }
@@ -341,8 +351,9 @@ fn sand_falls_as_entity_and_lands_on_the_ground() {
 
 mod pistons {
     use soulshale_base::{BlockPos, Direction};
+    use soulshale_block::StateExt;
+    use soulshale_data::block::property::{EXTENDED, FACING};
     use soulshale_data::block::{BlockState, ids};
-    use soulshale_worldgen::behaviour::StateExt;
 
     use super::{flat_level_with, tick};
     use crate::block::{Behaviours, BlockBehaviour};
@@ -369,7 +380,7 @@ mod pistons {
     }
 
     fn piston(block: soulshale_data::block::BlockId, facing: Direction) -> BlockState {
-        block.default_state().set_direction("facing", facing)
+        block.default_state().set(FACING, facing)
     }
 
     const Y: i32 = -60;
@@ -387,7 +398,7 @@ mod pistons {
         level.set_block_and_update(at(1), ids::STONE.default_state());
         level.set_block_and_update(BlockPos::new(0, Y, 1), ids::REDSTONE_BLOCK.default_state());
         run(&mut level, 4);
-        let seen = hooks.seen(soulshale_abi::events::event::BLOCK_PISTON);
+        let seen = hooks.seen(crate::hooks::EventKind::BlockPiston);
         let (state, text) = seen.first().expect("piston event");
         assert!(state.is_some_and(|s| s.is(ids::PISTON)), "{state:?}");
         assert_eq!(text, &format!("1,{Y},0"));
@@ -401,7 +412,7 @@ mod pistons {
         let power = BlockPos::new(0, Y, 1);
         level.set_block_and_update(power, ids::REDSTONE_BLOCK.default_state());
         run(&mut level, 4);
-        assert!(level.block(at(0)).flag("extended"));
+        assert!(level.block(at(0)).flag(EXTENDED));
         assert!(level.block(at(1)).is(ids::PISTON_HEAD));
         assert!(level.block(at(2)).is(ids::STONE));
         assert!(level.block_entities.is_empty());
@@ -409,7 +420,7 @@ mod pistons {
         level.set_block_and_update(power, BlockState::AIR);
         run(&mut level, 4);
         assert!(level.block(at(0)).is(ids::PISTON));
-        assert!(!level.block(at(0)).flag("extended"));
+        assert!(!level.block(at(0)).flag(EXTENDED));
         assert!(level.block(at(1)).is_air());
         assert!(level.block(at(2)).is(ids::STONE));
     }
@@ -440,7 +451,7 @@ mod pistons {
             }
             level.set_block_and_update(BlockPos::new(0, Y, 1), ids::REDSTONE_BLOCK.default_state());
             run(&mut level, 4);
-            assert_eq!(level.block(at(0)).flag("extended"), moves, "{count} blocks");
+            assert_eq!(level.block(at(0)).flag(EXTENDED), moves, "{count} blocks");
             assert_eq!(
                 level.block(at(count + 1)).is(ids::STONE),
                 moves,
@@ -483,7 +494,7 @@ mod pistons {
         level.set_block_and_update(at(1), ids::OBSIDIAN.default_state());
         level.set_block_and_update(BlockPos::new(0, Y, 1), ids::REDSTONE_BLOCK.default_state());
         run(&mut level, 4);
-        assert!(!level.block(at(0)).flag("extended"));
+        assert!(!level.block(at(0)).flag(EXTENDED));
         assert!(level.block(at(1)).is(ids::OBSIDIAN));
         let _ = update::ALL;
     }
@@ -558,22 +569,22 @@ fn powered_rails_carry_power_eight_rails_from_the_source() {
         level.set_block_and_update(BlockPos::new(x, y, 0), ids::POWERED_RAIL.default_state());
     }
     assert_eq!(
-        level.block(BlockPos::new(5, y, 0)).value("shape"),
-        Some("east_west")
+        level.block(BlockPos::new(5, y, 0)).get(RAIL_SHAPE),
+        Some(RailShape::EastWest)
     );
     // A powered target block as the source (it emits its `power` to every side).
     let source = BlockPos::new(-1, y, 0);
-    let target = |power: &str| ids::TARGET.default_state().with("power", power).unwrap();
-    level.set_block(source, target("15"), update::ALL | update::SKIP_ON_PLACE);
+    let target = |power: i32| ids::TARGET.default_state().with(POWER, power).unwrap();
+    level.set_block(source, target(15), update::ALL | update::SKIP_ON_PLACE);
     for x in 0..12 {
         let state = level.block(BlockPos::new(x, y, 0));
-        assert_eq!(state.flag("powered"), x <= 8, "rail {x}: {state:?}");
+        assert_eq!(state.flag(POWERED), x <= 8, "rail {x}: {state:?}");
     }
     // Removing the source turns the whole line off.
-    level.set_block(source, target("0"), update::ALL | update::SKIP_ON_PLACE);
+    level.set_block(source, target(0), update::ALL | update::SKIP_ON_PLACE);
     for x in 0..12 {
         assert!(
-            !level.block(BlockPos::new(x, y, 0)).flag("powered"),
+            !level.block(BlockPos::new(x, y, 0)).flag(POWERED),
             "rail {x}"
         );
     }
@@ -586,9 +597,15 @@ fn rail_curves_towards_two_neighbours() {
     let center = BlockPos::new(0, y, 0);
     level.set_block_and_update(center, ids::RAIL.default_state());
     level.set_block_and_update(BlockPos::new(1, y, 0), ids::RAIL.default_state());
-    assert_eq!(level.block(center).value("shape"), Some("east_west"));
+    assert_eq!(
+        level.block(center).get(RAIL_SHAPE),
+        Some(RailShape::EastWest)
+    );
     level.set_block_and_update(BlockPos::new(0, y, 1), ids::RAIL.default_state());
-    assert_eq!(level.block(center).value("shape"), Some("south_east"));
+    assert_eq!(
+        level.block(center).get(RAIL_SHAPE),
+        Some(RailShape::SouthEast)
+    );
 }
 
 #[test]
@@ -597,32 +614,32 @@ fn tripwire_hooks_attach_over_string() {
     let y = -60;
     level.set_block_and_update(BlockPos::new(-1, y, 0), ids::STONE.default_state());
     level.set_block_and_update(BlockPos::new(5, y, 0), ids::STONE.default_state());
-    let hook = |facing: &str| {
+    let hook = |facing: Direction| {
         ids::TRIPWIRE_HOOK
             .default_state()
-            .with("facing", facing)
+            .with(FACING, facing)
             .unwrap()
     };
     let a = BlockPos::new(0, y, 0);
     let b = BlockPos::new(4, y, 0);
-    level.set_block_and_update(a, hook("east"));
+    level.set_block_and_update(a, hook(Direction::East));
     let state = level.block(a);
     crate::block::tripwire::hook_set_placed_by(&mut level, a, state);
     for x in 1..4 {
         level.set_block_and_update(BlockPos::new(x, y, 0), ids::TRIPWIRE.default_state());
     }
-    level.set_block_and_update(b, hook("west"));
+    level.set_block_and_update(b, hook(Direction::West));
     let state = level.block(b);
     crate::block::tripwire::hook_set_placed_by(&mut level, b, state);
-    assert!(level.block(a).flag("attached"), "{:?}", level.block(a));
-    assert!(level.block(b).flag("attached"), "{:?}", level.block(b));
+    assert!(level.block(a).flag(ATTACHED), "{:?}", level.block(a));
+    assert!(level.block(b).flag(ATTACHED), "{:?}", level.block(b));
     for x in 1..4 {
         assert!(
-            level.block(BlockPos::new(x, y, 0)).flag("attached"),
+            level.block(BlockPos::new(x, y, 0)).flag(ATTACHED),
             "string {x}"
         );
     }
-    assert!(!level.block(a).flag("powered"));
+    assert!(!level.block(a).flag(POWERED));
 }
 
 #[test]
@@ -632,9 +649,9 @@ fn note_block_plays_on_rising_signal() {
     level.set_block(note, ids::NOTE_BLOCK.default_state(), update::ALL);
     level.output().block_events.clear();
     // A powered lectern next to it gives a signal of 15.
-    let lectern = ids::LECTERN.default_state().set_flag("powered", true);
+    let lectern = ids::LECTERN.default_state().set(POWERED, true);
     level.set_block(BlockPos::new(3, -60, 2), lectern, update::ALL);
-    assert!(level.block(note).flag("powered"));
+    assert!(level.block(note).flag(POWERED));
     tick(&mut level);
     let events = &level.output().block_events;
     assert_eq!(events.len(), 1);
@@ -644,7 +661,8 @@ fn note_block_plays_on_rising_signal() {
     // A steady signal does not play again.
     level.output().block_events.clear();
     tick(&mut level);
-    assert!(level.output().block_events.is_empty());
+    let got = &level.output().block_events;
+    assert!(got.is_empty(), "{got:?}");
 }
 
 #[test]
@@ -661,16 +679,19 @@ fn sculk_sensor_activates_after_the_vibration_travelled() {
     for i in 0..7 {
         tick(&mut level);
         assert_eq!(
-            level.block(sensor).value("sculk_sensor_phase"),
-            Some("inactive"),
+            level.block(sensor).get(SCULK_SENSOR_PHASE),
+            Some(SculkSensorPhase::Inactive),
             "tick {i}"
         );
     }
     tick(&mut level);
     let state = level.block(sensor);
-    assert_eq!(state.value("sculk_sensor_phase"), Some("active"));
+    assert_eq!(
+        state.get(SCULK_SENSOR_PHASE),
+        Some(SculkSensorPhase::Active)
+    );
     // `getRedstoneStrengthForDistance(8, 8)`: 15 - floor(15 / 8 * 8), at least 1.
-    assert_eq!(state.int("power"), Some(1));
+    assert_eq!(state.get(POWER), Some(1));
     assert_eq!(level.signal(sensor, soulshale_base::Direction::West), 1);
     // `block_place` has frequency 13.
     assert_eq!(
@@ -682,16 +703,16 @@ fn sculk_sensor_activates_after_the_vibration_travelled() {
         tick(&mut level);
     }
     assert_eq!(
-        level.block(sensor).value("sculk_sensor_phase"),
-        Some("cooldown")
+        level.block(sensor).get(SCULK_SENSOR_PHASE),
+        Some(SculkSensorPhase::Cooldown)
     );
-    assert_eq!(level.block(sensor).int("power"), Some(0));
+    assert_eq!(level.block(sensor).get(POWER), Some(0));
     for _ in 0..10 {
         tick(&mut level);
     }
     assert_eq!(
-        level.block(sensor).value("sculk_sensor_phase"),
-        Some("inactive")
+        level.block(sensor).get(SCULK_SENSOR_PHASE),
+        Some(SculkSensorPhase::Inactive)
     );
 }
 
@@ -716,8 +737,8 @@ fn wool_occludes_vibrations() {
         tick(&mut level);
     }
     assert_eq!(
-        level.block(sensor).value("sculk_sensor_phase"),
-        Some("inactive")
+        level.block(sensor).get(SCULK_SENSOR_PHASE),
+        Some(SculkSensorPhase::Inactive)
     );
 }
 
@@ -776,8 +797,8 @@ fn dispenser_triggers_and_fails_empty_and_hopper_locks() {
         ids::REDSTONE_BLOCK.default_state(),
         update::ALL,
     );
-    assert_eq!(level.block(dispenser).value("triggered"), Some("true"));
-    assert_eq!(level.block(hopper).value("enabled"), Some("false"));
+    assert_eq!(level.block(dispenser).get(TRIGGERED), Some(true));
+    assert_eq!(level.block(hopper).get(ENABLED), Some(false));
     level.output().level_events.clear();
     for _ in 0..4 {
         tick(&mut level);
@@ -992,7 +1013,7 @@ mod hook_reads {
     use soulshale_base::{BlockPos, Vec3};
     use soulshale_data::block::{BlockState, ids};
 
-    use soulshale_worldgen::behaviour::StateExt;
+    use soulshale_block::StateExt;
 
     use super::{flat_level, tick, update};
     use crate::hooks::{Event, GameHooks, HookWorld, NewText};
@@ -1002,12 +1023,15 @@ mod hook_reads {
     /// and the event text; empties the block list of explosions when `keep_blocks`.
     #[derive(Default)]
     pub(super) struct Reads {
-        seen: Mutex<Vec<(u32, Option<BlockState>, String)>>,
+        seen: Mutex<Vec<(crate::hooks::EventKind, Option<BlockState>, String)>>,
         pub(super) keep_blocks: bool,
     }
 
     impl Reads {
-        pub(super) fn seen(&self, kind: u32) -> Vec<(Option<BlockState>, String)> {
+        pub(super) fn seen(
+            &self,
+            kind: crate::hooks::EventKind,
+        ) -> Vec<(Option<BlockState>, String)> {
             let seen = self.seen.lock().unwrap();
             seen.iter()
                 .filter(|s| s.0 == kind)
@@ -1017,11 +1041,11 @@ mod hook_reads {
     }
 
     impl GameHooks for Reads {
-        fn wants(&self, kind: u32) -> bool {
-            use soulshale_abi::events::event;
+        fn wants(&self, kind: crate::hooks::EventKind) -> bool {
+            use crate::hooks::EventKind;
             matches!(
                 kind,
-                event::ENTITY_EXPLODE | event::BLOCK_FLUID_FLOW | event::BLOCK_PISTON
+                EventKind::EntityExplode | EventKind::BlockFluidFlow | EventKind::BlockPiston
             )
         }
 
@@ -1031,7 +1055,7 @@ mod hook_reads {
                 .lock()
                 .unwrap()
                 .push((event.kind, state, event.text.clone()));
-            if event.kind == soulshale_abi::events::event::ENTITY_EXPLODE && self.keep_blocks {
+            if event.kind == crate::hooks::EventKind::EntityExplode && self.keep_blocks {
                 event.text_out = Some(NewText::Plain(String::new()));
             }
         }
@@ -1054,7 +1078,7 @@ mod hook_reads {
             3.0,
             BlockInteraction::Destroy,
         );
-        let seen = hooks.seen(soulshale_abi::events::event::ENTITY_EXPLODE);
+        let seen = hooks.seen(crate::hooks::EventKind::EntityExplode);
         let (state, text) = seen.first().expect("explosion event");
         assert!(
             state.is_some_and(|s| s.is(ids::STONE)),
@@ -1081,7 +1105,7 @@ mod hook_reads {
         for _ in 0..10 {
             tick(&mut level);
         }
-        let seen = hooks.seen(soulshale_abi::events::event::BLOCK_FLUID_FLOW);
+        let seen = hooks.seen(crate::hooks::EventKind::BlockFluidFlow);
         assert!(!seen.is_empty(), "no flow event");
         assert!(
             seen.iter().all(|(state, _)| state.is_some()),
@@ -1095,8 +1119,8 @@ mod hook_reads {
     struct Spawns(Mutex<Vec<(bool, bool)>>);
 
     impl GameHooks for Spawns {
-        fn wants(&self, kind: u32) -> bool {
-            kind == soulshale_abi::events::event::ENTITY_SPAWN
+        fn wants(&self, kind: crate::hooks::EventKind) -> bool {
+            kind == crate::hooks::EventKind::EntitySpawn
         }
 
         fn event(&self, world: HookWorld<'_>, event: &mut Event) {
@@ -1111,6 +1135,7 @@ mod hook_reads {
 
     #[test]
     fn spawn_events_lend_the_level() {
+        let seeds = &crate::seeds::Seeds::default();
         let mut level = flat_level();
         let hooks = std::sync::Arc::new(Spawns::default());
         level.set_hooks(hooks.clone());
@@ -1120,7 +1145,15 @@ mod hook_reads {
         crate::block::tnt::spawn_primed(&mut level, at, None, Some(|_| 80));
         crate::experience_orb::award(&mut level, at, 3);
         crate::level::mob_env::with_mob_env(&mut level, |level, ents, _, _| {
-            crate::experience_orb::spawn(ents, Some(level), level.network_ids(), at, Vec3::ZERO, 1);
+            crate::experience_orb::spawn(
+                seeds,
+                ents,
+                Some(level),
+                level.network_ids(),
+                at,
+                Vec3::ZERO,
+                1,
+            );
         });
         assert_eq!(*hooks.0.lock().unwrap(), vec![(true, true); 3]);
     }
@@ -1128,26 +1161,11 @@ mod hook_reads {
 
 /// Microbenchmark of a TNT chain like `cargo xtask bench`'s `tnt` scenario: a 16 × 10 × 16
 /// block of TNT ignited once; prints the tick times. Run with
-/// `cargo test --release -p soulshale-game tnt_chain_bench -- --ignored --nocapture`
-/// (`SOULSHALE_BLOCKLOG=1` records the placing player and the explosions in the block log).
+/// `cargo test --release -p soulshale-game tnt_chain_bench -- --ignored --nocapture`.
 #[test]
 #[ignore = "benchmark"]
 fn tnt_chain_bench() {
     let mut level = flat_level();
-    let logged = std::env::var_os("SOULSHALE_BLOCKLOG").is_some_and(|v| !v.is_empty());
-    if logged {
-        level.set_block_log(Some(super::block_log::Kinds {
-            players: true,
-            containers: true,
-            signs: true,
-            explosions: true,
-            fire: true,
-            fluids: true,
-            pistons: true,
-            entities: true,
-        }));
-    }
-    let scope = level.log_cause_begin(|_| super::block_log::Cause::Player(1));
     for x in 0..16 {
         for y in -40..-30 {
             for z in 0..16 {
@@ -1159,7 +1177,6 @@ fn tnt_chain_bench() {
             }
         }
     }
-    level.log_cause_end(scope);
     crate::block::tnt::spawn_primed(
         &mut level,
         soulshale_base::Vec3::new(8.0, -35.0, 8.0),
@@ -1167,7 +1184,6 @@ fn tnt_chain_bench() {
         Some(|_| 0),
     );
     let mut times = Vec::new();
-    let mut logged_changes = level.take_logged_changes().len();
     let mut explosions = 0;
     let mut print_hash = 0u64;
     let mut quiet = 0;
@@ -1182,7 +1198,6 @@ fn tnt_chain_bench() {
             }
         }
         explosions += n;
-        logged_changes += level.take_logged_changes().len();
         *level.output() = super::LevelOutput::default();
         quiet = if n == 0 { quiet + 1 } else { 0 };
     }
@@ -1191,7 +1206,7 @@ fn tnt_chain_bench() {
     let p = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
     println!(
         "tnt chain: {explosions} explosions (centres {print_hash:x}), {} ticks, total \
-         {total:.1} ms, p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms, {logged_changes} logged",
+         {total:.1} ms, p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms",
         times.len(),
         p(0.5),
         p(0.99),
@@ -1224,13 +1239,7 @@ fn tnt_cannon_bench() {
         tick(&mut level);
         times.push(started.elapsed().as_secs_f64() * 1000.0);
     }
-    for v in level
-        .entities
-        .store
-        .parts()
-        .iter()
-        .flat_map(|p| &p.columns().velocity)
-    {
+    for v in &level.entities.store.columns().velocity {
         moved += v.length_sqr();
     }
     println!("tnt cannon: tick times {times:.2?} ms, velocity² sum {moved:.3}");
@@ -1323,4 +1332,17 @@ fn spawn_protection_denies_non_operators() {
     assert!(!level.may_interact(player, inside));
     assert!(level.may_interact(player, outside));
     assert!(level.may_interact(op, inside));
+}
+
+/// `ClientboundBlockDestructionPacket` writes the progress with `writeByte`: a dig that goes on
+/// long past its end (361 tenths) sends its low byte, not 255 (which removes the overlay).
+#[test]
+fn destroy_progress_sends_the_low_byte() {
+    let mut level = flat_level();
+    let pos = BlockPos::new(0, -61, 0);
+    for (progress, byte) in [(361, 0x69), (5, 5), (-1, 0xff)] {
+        level.destroy_block_progress(1, None, pos, progress);
+        let (_, _, packet, _) = level.output.nearby_packets.last().expect("a packet");
+        assert_eq!(packet.body().last(), Some(&byte), "progress {progress}");
+    }
 }

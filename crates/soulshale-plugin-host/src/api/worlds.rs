@@ -25,6 +25,16 @@ use crate::api::{Error, HostCall, Result, world_handle};
 use crate::context::CallCtx;
 
 impl WorldsHost for HostCall<'_> {
+    fn save_now(&self, ctx: &mut CallCtx<'_, '_>, world: WorldHandle, flush: bool) -> Result<()> {
+        ctx.exclusive()?.save_now(world, flush).map_err(Error::from)
+    }
+
+    fn unload_now(&self, ctx: &mut CallCtx<'_, '_>, world: WorldHandle, save: bool) -> Result<()> {
+        ctx.exclusive()?
+            .unload_now(world, save)
+            .map_err(Error::from)
+    }
+
     fn open(&self, ctx: &mut CallCtx<'_, '_>, spec: &WorldCreate) -> Result<WorldHandle> {
         if (spec.size as usize) < std::mem::offset_of!(WorldCreate, dimension_type)
             || spec.environment > environment::THE_END
@@ -46,6 +56,7 @@ impl WorldsHost for HostCall<'_> {
             structures: spec.flags & world_create_flag::NO_STRUCTURES == 0,
             dimension_type: "",
             spawn: None,
+            base: crate::WorldCreator::base_of(spec.flags),
         };
         if spec.size as usize >= std::mem::offset_of!(WorldCreate, spawn) {
             // SAFETY: the plugin's string is valid for the call.
@@ -64,11 +75,22 @@ impl WorldsHost for HostCall<'_> {
                 .map(|index| world_handle(server.api(), index))
                 .map_err(Error::from);
         }
-        // Without the worlds lent: created or loaded by the server in its next phase.
-        <dyn crate::api::Server as WorldsGlobal>::create(
-            server.api(),
-            &crate::api::Caller::new(self.plugin),
-            spec,
-        )
+        Err(Error::wrong_owner())
+    }
+}
+
+impl crate::WorldCreator<'_> {
+    /// The [`WorldCreator::base`] of a record's flags.
+    pub fn base_of(flags: u32) -> &'static str {
+        use soulshale_abi::worlds::world_create_flag as f;
+        if flags & f::FLAT_BASE != 0 {
+            "flat"
+        } else if flags & f::AMPLIFIED_BASE != 0 {
+            "amplified"
+        } else if flags & f::LARGE_BIOMES_BASE != 0 {
+            "large_biomes"
+        } else {
+            ""
+        }
     }
 }

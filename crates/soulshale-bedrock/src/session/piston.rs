@@ -10,6 +10,7 @@
 //! jump to their place when the server sends the end of the move.
 
 use rustc_hash::FxHashMap;
+use soulshale_data::block::property::EXTENDED;
 use soulshale_data::block::{BlockState, PushReaction, flags};
 
 use super::Session;
@@ -136,7 +137,7 @@ fn movable(state: u32, pull: bool) -> bool {
         return false;
     }
     if crate::blockentity::piston_facing(state).is_some() {
-        return s.value("extended") != Some("true");
+        return !s.flag(EXTENDED);
     }
     match s.misc().push_reaction {
         PushReaction::PushPull => true,
@@ -326,8 +327,10 @@ mod tests {
             p.resolve([0, 0, 0], east, false, true),
             vec![([2, 0, 0], stone)]
         );
-        assert!(p.resolve([0, 0, 0], east, false, false).is_empty());
+        let got = &p.resolve([0, 0, 0], east, false, false);
+        assert!(got.is_empty(), "{got:?}");
         // Obsidian does not move.
-        assert!(p.resolve([0, 0, 4], [0, 0, 1], true, false).is_empty());
+        let got = &p.resolve([0, 0, 4], [0, 0, 1], true, false);
+        assert!(got.is_empty(), "{got:?}");
     }
 }

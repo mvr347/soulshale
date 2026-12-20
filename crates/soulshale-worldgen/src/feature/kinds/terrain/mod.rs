@@ -7,6 +7,7 @@
 
 mod blob;
 mod column;
+mod crevasse;
 mod fluid;
 mod geode;
 mod ice;
@@ -19,6 +20,7 @@ mod simple;
 mod speleothem;
 
 pub use blob::{BlockBlobFeature, DiskFeature, ReplaceBlobsFeature};
+pub use crevasse::CrevasseFeature;
 pub use fluid::{LakeFeature, SpringFeature, UnderwaterMagmaFeature};
 pub use geode::GeodeFeature;
 pub use ice::{BlueIceFeature, IcebergFeature, SnowAndFreezeFeature, SpikeFeature};
@@ -28,6 +30,7 @@ pub use root_system::RootSystemFeature;
 pub use rule_test::{BlockReplacement, RuleTest};
 pub use sculk::SculkPatchFeature;
 pub use simple::{FillLayerFeature, OverlayFeature, ReplaceBlockFeature};
+use soulshale_base::jcast;
 pub use speleothem::{LargeDripstoneFeature, SpeleothemClusterFeature, SpeleothemFeature};
 
 use serde_json::Value;
@@ -39,9 +42,10 @@ use soulshale_data::registry::Registry;
 
 use crate::Error;
 use crate::biome::BiomeData;
-use crate::blocks::{parse_block_state, qualify};
+use crate::blocks::parse_block_state;
 use crate::feature::FeatureParser;
 use crate::feature::region::{WorldGenRegion, flags};
+use soulshale_data::registry::qualify;
 
 /// `Direction.Plane.HORIZONTAL` in Vanilla's iteration order.
 pub(crate) const HORIZONTAL: [Direction; 4] = [
@@ -85,47 +89,48 @@ pub(crate) fn parse_fluid_state(json: &Value) -> Result<FluidState, Error> {
         Some("true") => true,
         Some(other) => return Err(Error::new(format!("{name}: invalid falling={other}"))),
     };
-    let source = matches!(fluid, FLUID_WATER | FLUID_LAVA);
-    let amount = if source {
-        8
-    } else {
-        property("level")
-            .and_then(|l| l.parse::<u8>().ok())
+    // 26.4: `level` (1..=8) and `source`; the default state is a source of level 8. The
+    // pre-26.4 `falling` flag of a source has no state of its own any more.
+    let _ = falling;
+    let source = match property("source") {
+        None | Some("true") => true,
+        Some("false") => false,
+        Some(other) => return Err(Error::new(format!("{name}: invalid source={other}"))),
+    };
+    let amount = match property("level") {
+        None => 8,
+        Some(level) => level
+            .parse::<u8>()
+            .ok()
             .filter(|l| (1..=8).contains(l))
-            .ok_or_else(|| Error::new(format!("{name}: missing or invalid level")))?
+            .ok_or_else(|| Error::new(format!("{name}: invalid level={level}")))?,
     };
     FLUID_STATES
         .iter()
-        .position(|f| {
-            f.fluid == fluid && f.source == source && f.falling == falling && f.amount == amount
-        })
+        .position(|f| f.fluid == fluid && f.source == source && f.amount == amount)
         .and_then(|i| u8::try_from(i).ok())
         .map(FluidState)
         .ok_or_else(|| Error::new(format!("no fluid state for {json}")))
 }
 
-/// Registry ids of `minecraft:fluid`.
-const FLUID_FLOWING_WATER: u16 = 1;
-pub(crate) const FLUID_WATER: u16 = 2;
-const FLUID_FLOWING_LAVA: u16 = 3;
-pub(crate) const FLUID_LAVA: u16 = 4;
+pub(crate) use soulshale_block::{fluid_lava, fluid_water};
 
 /// `fluidState.is(FluidTags.WATER)`.
 #[inline]
 pub(crate) fn is_water(fluid: FluidState) -> bool {
-    matches!(fluid.info().fluid, FLUID_FLOWING_WATER | FLUID_WATER)
+    !fluid.is_empty() && fluid.info().fluid == fluid_water()
 }
 
 /// `fluidState.is(FluidTags.LAVA)`.
 #[inline]
 pub(crate) fn is_lava(fluid: FluidState) -> bool {
-    matches!(fluid.info().fluid, FLUID_FLOWING_LAVA | FLUID_LAVA)
+    !fluid.is_empty() && fluid.info().fluid == fluid_lava()
 }
 
-/// `fluidState.is(Fluids.WATER)`: still (source) water only.
+/// `fluidState.isSourceOfType(Fluids.WATER)`: source water only.
 #[inline]
 pub(crate) fn is_still_water(fluid: FluidState) -> bool {
-    fluid.info().fluid == FLUID_WATER
+    is_water(fluid) && fluid.info().source
 }
 
 /// `fluidState.isSource()`.
@@ -185,13 +190,13 @@ pub(crate) fn mark_above_for_post_processing(level: &mut WorldGenRegion<'_>, pos
 /// `Direction.getRandom(random)`.
 #[inline]
 pub(crate) fn random_direction<R: RandomSource>(random: &mut R) -> Direction {
-    Direction::ALL[random.next_int_bounded(6) as usize]
+    Direction::ALL[jcast::index(random.next_int_bounded(6))]
 }
 
 /// `Util.shuffle(list, random)`: Vanilla's Fisher–Yates order.
 pub(crate) fn shuffle<T, R: RandomSource>(items: &mut [T], random: &mut R) {
     for i in (2..=items.len()).rev() {
-        let swap_to = random.next_int_bounded(i as i32) as usize;
+        let swap_to = jcast::index(random.next_int_bounded(jcast::len(i)));
         items.swap(i - 1, swap_to);
     }
 }
@@ -201,19 +206,6 @@ pub(crate) fn shuffled_directions<R: RandomSource>(random: &mut R) -> [Direction
     let mut directions = Direction::ALL;
     shuffle(&mut directions, random);
     directions
-}
-
-/// The serialized name of a direction (`Direction.getSerializedName`).
-#[inline]
-pub(crate) const fn direction_name(direction: Direction) -> &'static str {
-    match direction {
-        Direction::Down => "down",
-        Direction::Up => "up",
-        Direction::North => "north",
-        Direction::South => "south",
-        Direction::West => "west",
-        Direction::East => "east",
-    }
 }
 
 /// Axis index of a direction (x = 0, y = 1, z = 2).
@@ -343,7 +335,6 @@ impl Climates {
                     has_precipitation: b.has_precipitation,
                     frozen_temperature_modifier: b.frozen_temperature_modifier,
                     carvers: Vec::new(),
-                    features: Vec::new(),
                 })
                 .collect(),
         )
@@ -393,7 +384,7 @@ impl Climates {
         }
         let state = level.block(pos);
         (state.is_air() || is(state, ids::SNOW))
-            && crate::behaviour::can_survive(level, ids::SNOW.default_state(), pos)
+            && soulshale_block::can_survive(level, ids::SNOW.default_state(), pos)
     }
 }
 
@@ -426,10 +417,10 @@ mod tests {
     fn fluid_states() {
         let lava = parse_fluid_state(&serde_json::json!({
             "id": "minecraft:lava",
-            "properties": {"falling": "true"}
+            "properties": {"level": "8", "source": "true"}
         }))
         .expect("lava");
-        assert!(is_lava(lava) && is_source(lava) && lava.info().falling);
+        assert!(is_lava(lava) && is_source(lava) && lava.info().amount == 8);
         assert_eq!(lava.block_state(), ids::LAVA.default_state());
         let water =
             parse_fluid_state(&serde_json::json!({"Name": "minecraft:water"})).expect("water");

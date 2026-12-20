@@ -2,6 +2,7 @@
 //! weather, game rules, spawn, border, explosions, ray traces and the physics queries of the
 //! server's own movement checks.
 
+pub use super::players::{ParticleSpec, SoundSpec};
 use super::prelude::*;
 
 decl! {
@@ -145,6 +146,15 @@ decl! {
             /// instead of searching one (Bukkit's `ChunkGenerator.getFixedSpawnLocation`), so
             /// creating it generates no chunks. A world created before keeps its spawn.
             SPAWN = 8,
+            /// Since 1.14. With a plugin `generator`: its built-in parts (terrain, structures)
+            /// are those of the flat world type, as Bukkit's `WorldCreator.type(FLAT)` makes
+            /// them on Paper (the flat layers, only villages and strongholds). Without a plugin
+            /// generator `generator` names the type.
+            FLAT_BASE = 16,
+            /// Since 1.14. [`FLAT_BASE`] for the amplified world type.
+            AMPLIFIED_BASE = 32,
+            /// Since 1.14. [`FLAT_BASE`] for the large biomes world type.
+            LARGE_BIOMES_BASE = 64,
         }
         /// Flags of [`WorldInfo`].
         pub mod world_flag: u32 {
@@ -294,6 +304,11 @@ decl! {
             pub height: u32,
             /// Since 1.7. Its dimension type key, e.g. `minecraft:overworld`.
             pub dimension_type: Str,
+            /// Since 1.16. The folder of its chunks (`region/`, `entities/`, `poi/`, `data/`),
+            /// relative to the server folder: `world/dimensions/minecraft/overworld` for the
+            /// default world's overworld (Paper's `World.getWorldPath`). Empty before the world
+            /// was first loaded.
+            pub dimension_dir: Str,
         }
         /// A world's weather as `level.dat` keeps it: times in ticks, 0 when not set (Vanilla
         /// then rolls a new one).
@@ -498,6 +513,19 @@ decl! {
             /// Non-zero while the clock is paused.
             pub paused: Bool,
         }
+        /// Since 1.17. Which players of a world see particles or hear a sound (`particles`,
+        /// `play_sound`).
+        pub struct Broadcast {
+            /// Size of this record in bytes.
+            pub size: u32,
+            /// The players within this many blocks of the position; 0 or less for Vanilla's
+            /// range: 32 blocks for particles (512 with `force`), for a sound 16 blocks times
+            /// its volume when above 1.
+            pub range: f64,
+            /// A player who gets nothing (Vanilla's `except` of a sound its player made
+            /// itself), [`Uuid::NIL`] for none.
+            pub except: Uuid,
+        }
     }
 }
 
@@ -514,7 +542,7 @@ output_by_pointer!(
 
 interface! {
     /// The worlds.
-    pub interface Worlds = "soulshale.worlds" (1, 13), export soulshale_worlds {
+    pub interface Worlds = "soulshale.worlds" (1, 19), export soulshale_worlds {
         /// The worlds, loaded or not, in index order.
         fn list(plugin: PluginId) -> Each<WorldHandle> [global];
         /// What a world is (one element).
@@ -636,7 +664,8 @@ interface! {
         /// `radius` chunks of `from`, as `/locate structure` finds it; `skip_known` skips
         /// structures found before and marks the one found (an explorer map's search).
         /// [`status::NOT_FOUND`] when there is none, the world generates no structures or the
-        /// structure is unknown.
+        /// structure is unknown. Since 1.15 `structure` may name several, separated by spaces:
+        /// one search for all of them (one `STRUCTURES_LOCATE` event).
         fn locate_structure(ctx: Ctx, world: WorldHandle, from: BlockPos, structure: Str, radius: i32, skip_known: Bool) -> StructureHit [write(world)];
         /// Since 1.5. The state of the world's dragon fight; [`status::NOT_FOUND`] in a world
         /// without one.
@@ -663,7 +692,9 @@ interface! {
         /// [`status::NOT_FOUND`] for a chunk that is not loaded.
         fn plugin_data(ctx: Ctx, world: WorldHandle, scope: u32, x: i32, z: i32) -> Bytes [read(world)];
         /// Since 1.8. Replaces that plugin data (an empty compound removes it); saved with the
-        /// world or the chunk.
+        /// world or the chunk. A chunk's also inside the in-tick events whose world lends its
+        /// level (block change and fluid flow events included, see the crate docs); the
+        /// world's there answers [`status::WRONG_OWNER`].
         fn set_plugin_data(ctx: Ctx, world: WorldHandle, scope: u32, x: i32, z: i32, nbt: Bytes) [write(world)];
         /// Since 1.8. Where a player with the respawn point `at` (its block position, yaw and
         /// pitch; `forced` as `/spawnpoint` sets it) respawns in this world
@@ -689,6 +720,25 @@ interface! {
         /// generated); [`status::NOT_LOADED`] when the chunk at `pos` is not loaded,
         /// [`status::NOT_FOUND`] for an unknown structure.
         fn structure_at(ctx: Ctx, world: WorldHandle, pos: BlockPos, structure: Str) -> Bool [write(world)];
+        /// Since 1.17. Shows particles to the players of the world `to` selects, in one call
+        /// from any thread (Bukkit's `World.spawnParticle`); where players are comes from what
+        /// the world published at the end of its last tick (`players.positions`).
+        fn particles(plugin: PluginId, world: WorldHandle, particles: In<ParticleSpec>, to: In<Broadcast>) [global];
+        /// Since 1.17. Plays a sound to the players of the world `to` selects, in one call from
+        /// any thread (Bukkit's `World.playSound`), placed as `players.positions` publishes
+        /// them.
+        fn play_sound(plugin: PluginId, world: WorldHandle, sound: In<SoundSpec>, to: In<Broadcast>) [global];
+        /// Since 1.18. Plans a seeded feature on a generator's 3 by 3 chunk area, without
+        /// touching the live world. `min` is the lowest block corner. `states` contains the
+        /// numeric block states in generator order (X fastest, then Z, then Y). Returns
+        /// each position once with its final state, or no blocks if placement failed.
+        fn plan_feature(plugin: PluginId, spec: In<FeatureSpec>, min: BlockPos, states: Items<u32>) -> Each<FeatureBlock> [global];
+        /// Since 1.19. Exclusive global callbacks only. Saves this generation without players.
+        /// Without flush, success confirms acceptance. With flush, it confirms the writes.
+        fn save_now(ctx: Ctx, world: WorldHandle, flush: Bool) [host];
+        /// Since 1.19. Removes this extra world during an exclusive global callback.
+        /// With save, all writes must succeed first. Failure leaves the world loaded.
+        fn unload_now(ctx: Ctx, world: WorldHandle, save: Bool) [host];
     }
 }
 

@@ -3,17 +3,19 @@
 
 use serde_json::Value;
 use soulshale_base::BlockPos;
+use soulshale_base::jcast;
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_datapack::LoadedPacks;
-use soulshale_nbt::{Compound, List, Tag};
+use soulshale_nbt::{Compound, Tag};
 
 use super::qualified_str;
 use super::settings::TemplateRandom;
 use crate::Error;
+use crate::blocks::BlockSet;
 use crate::blocks::parse_block_state;
-use crate::blocks::{BlockSet, qualify};
 use crate::feature::region::WorldGenRegion;
 use crate::feature::{field, float_field, int_or};
+use soulshale_data::registry::qualify;
 
 /// `RuleTest` (registry `rule_test`, dispatched on `predicate_type`).
 #[derive(Clone, Debug)]
@@ -170,8 +172,8 @@ impl LinearChance {
     /// `rnd <= Mth.clampedLerp(Mth.inverseLerp(dist, minDist, maxDist), minChance, maxChance)`.
     fn test(&self, dist: i32, random: &mut dyn TemplateRandom) -> bool {
         let rnd = random.next_float();
-        let factor =
-            (dist as f32 - self.min_dist as f32) / (self.max_dist as f32 - self.min_dist as f32);
+        let factor = (jcast::i2f(dist) - jcast::i2f(self.min_dist))
+            / (jcast::i2f(self.max_dist) - jcast::i2f(self.min_dist));
         let chance = if factor < 0.0 {
             self.min_chance
         } else if factor > 1.0 {
@@ -221,10 +223,10 @@ impl PosRuleTest {
             }
             Self::AxisAlignedLinearPos { chance, axis } => {
                 let step = |a: usize| i32::from(*axis == a);
-                let xd = ((world.x - reference.x) * step(0)).abs() as f32;
-                let yd = ((world.y - reference.y) * step(1)).abs() as f32;
-                let zd = ((world.z - reference.z) * step(2)).abs() as f32;
-                chance.test((xd + yd + zd) as i32, random)
+                let xd = jcast::i2f(((world.x - reference.x) * step(0)).abs());
+                let yd = jcast::i2f(((world.y - reference.y) * step(1)).abs());
+                let zd = jcast::i2f(((world.z - reference.z) * step(2)).abs());
+                chance.test(jcast::f2i(xd + yd + zd), random)
             }
         }
     }
@@ -250,7 +252,7 @@ impl BlockEntityModifier {
         Ok(match kind.as_str() {
             "minecraft:clear" => Self::Clear,
             "minecraft:passthrough" => Self::Passthrough,
-            "minecraft:append_static" => match json_to_nbt(field(json, "data")?) {
+            "minecraft:append_static" => match soulshale_nbt::json::convert(field(json, "data")?) {
                 Tag::Compound(tag) => Self::AppendStatic(tag),
                 _ => return Err(Error::new("append_static data is not a compound")),
             },
@@ -296,25 +298,6 @@ pub fn merge(target: &mut Compound, other: &Compound) {
             continue;
         }
         target.insert(name, value.clone());
-    }
-}
-
-/// `JsonOps` → `NbtOps` conversion of `CompoundTag.CODEC`: numbers become doubles, booleans
-/// bytes.
-fn json_to_nbt(json: &Value) -> Tag {
-    match json {
-        Value::Null => Tag::Compound(Compound::new()),
-        Value::Bool(b) => Tag::Byte(i8::from(*b)),
-        Value::Number(n) => Tag::Double(n.as_f64().unwrap_or_default()),
-        Value::String(s) => Tag::String(s.clone()),
-        Value::Array(items) => Tag::List(List(items.iter().map(json_to_nbt).collect())),
-        Value::Object(map) => {
-            let mut compound = Compound::with_capacity(map.len());
-            for (key, value) in map {
-                compound.insert(key.as_str(), json_to_nbt(value));
-            }
-            Tag::Compound(compound)
-        }
     }
 }
 

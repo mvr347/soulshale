@@ -65,28 +65,39 @@ fn clip_outline(
     let hit = |pos: BlockPos| -> Option<(BlockPos, Direction, Vec3)> {
         let state = level.block(pos);
         let (ox, oy, oz) = (f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
+        // Flowers, bamboo and the speleothems: the outline moved by the random offset.
+        let (dx, dz) = crate::mob::physics::shape_offset(
+            state,
+            soulshale_data::block::flags::OUTLINE_OFFSET,
+            pos.x,
+            pos.z,
+        );
         let boxes: Vec<Aabb> = state
             .outline_shape()
             .iter()
             .map(|b| {
                 Aabb::new(
-                    ox + b[0],
+                    ox + (b[0] + dx),
                     oy + b[1],
-                    oz + b[2],
-                    ox + b[3],
+                    oz + (b[2] + dz),
+                    ox + (b[3] + dx),
                     oy + b[4],
-                    oz + b[5],
+                    oz + (b[5] + dz),
                 )
             })
             .collect();
         let block_hit = clip_boxes(&boxes, from, to);
         let fluid = state.fluid_state();
         let fluid_hit = if source_fluids && !fluid.is_empty() && fluid.info().source {
-            let above = level.block(pos.relative(Direction::Up)).fluid_state();
-            let height = if !above.is_empty() && above.info().fluid == fluid.info().fluid {
-                1.0
-            } else {
-                f64::from(fluid.info().own_height)
+            // `FluidState.getShape`: the server's shape of the state once one is kept.
+            let full_here = || {
+                let above = level.block(pos.relative(Direction::Up)).fluid_state();
+                !above.is_empty() && above.info().fluid == fluid.info().fluid
+            };
+            let height = match level.level() {
+                Some(l) => crate::mob::physics::fluid_shape_height(l, fluid, pos),
+                None if full_here() => 1.0,
+                None => f64::from(fluid.info().own_height),
             };
             clip_boxes(
                 &[Aabb::new(ox, oy, oz, ox + 1.0, oy + height, oz + 1.0)],

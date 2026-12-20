@@ -9,6 +9,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{ExperienceOrbActions, Game};
+
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::entity::{EntityTypeId, ids as entity_ids};
 use soulshale_nbt::{Compound, Tag};
@@ -20,27 +22,14 @@ use super::fight::DragonEvent;
 use crate::effect::cloud::CloudData;
 use crate::effect::potion::PotionContents;
 use crate::effect::{EffectInstance, MobEffect};
-use crate::entities::Entities;
-use crate::level::Level;
 use crate::mob::physics::{self, Blocks};
 use crate::mob::{MobContext, WorldAction};
-use crate::survival::damage::{DamageSource, tag};
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::{DamageSource, tag};
 
-/// The kind data of an `end_crystal`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Crystal {
-    /// `DATA_BEAM_TARGET`.
-    pub beam_target: Option<BlockPos>,
-    /// `DATA_SHOW_BOTTOM`.
-    pub show_bottom: bool,
-    /// `time` (client animation; counted like Vanilla).
-    pub time: i32,
-    /// `invulnerable` (`setPermanentlyInvulnerable`).
-    pub invulnerable: bool,
-    /// Removed during this tick (`isRemoved`).
-    pub removed: bool,
-}
+pub use crate::state::mob::boss::dragon::crystal::{Crystal, Fireball};
 
 impl Default for Crystal {
     fn default() -> Self {
@@ -52,20 +41,6 @@ impl Default for Crystal {
             removed: false,
         }
     }
-}
-
-/// The kind data of a `dragon_fireball`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Fireball {
-    pub owner: Option<EntityId>,
-    pub owner_uuid: Option<u128>,
-    /// `accelerationPower`.
-    pub acceleration_power: f64,
-    /// `leftOwner`.
-    pub left_owner: bool,
-    /// `hasBeenShot`.
-    pub has_been_shot: bool,
-    pub tick_count: i32,
 }
 
 /// The cloud of the sitting flame phase: dragon's breath, instant damage, radius 5 for 200
@@ -103,8 +78,8 @@ fn breath_cloud(
 }
 
 /// The UUID of a new non-living entity (its seed from the entity seed stream).
-fn new_uuid(_env: &mut Env<'_>) -> u128 {
-    crate::mob::new_entity_uuid()
+fn new_uuid(env: &mut Env<'_>) -> u128 {
+    crate::seeds::new_entity_uuid(env.seeds)
 }
 
 /// Adds an end crystal at `pos` (`new EndCrystal(level, x, y, z)`; its yaw is random).
@@ -131,7 +106,7 @@ pub fn spawn_crystal(
     ents.spawned(
         Some(level),
         id,
-        soulshale_abi::events::spawn_reason::DEFAULT,
+        crate::hooks::codes::spawn_reason::DEFAULT,
         0,
     );
     id
@@ -173,7 +148,14 @@ pub fn spawn_fireball(
 
 /// Adds an area effect cloud at `pos`.
 pub fn spawn_cloud(level: &Level, ents: &mut Entities, pos: Vec3, cloud: CloudData) -> EntityId {
-    crate::effect::cloud::spawn_cloud(ents, Some(level), level.network_ids(), pos, cloud)
+    crate::effect::cloud::spawn_cloud(
+        &level.seeds,
+        ents,
+        Some(level),
+        level.network_ids(),
+        pos,
+        cloud,
+    )
 }
 
 fn crystal_mut(ents: &mut Entities, id: EntityId) -> Option<&mut Crystal> {
@@ -201,7 +183,7 @@ pub fn tick_crystal(t: &mut SpecialTick<'_, '_>) {
     if t.level.block(pos).is_air() {
         // `BaseFireBlock.getState`: soul fire on soul fire bases, else fire facing its
         // flammable neighbours.
-        let fire = crate::block::place::base_fire_state(t.level, pos);
+        let fire = crate::block::place::base_fire_state(t.level.game_data(), t.level, pos);
         t.cx.actions
             .push(WorldAction::SetBlock(pos, fire, crate::level::update::ALL));
     }
@@ -305,7 +287,7 @@ pub fn kill_crystal(ents: &mut Entities, env: &Env<'_>, cx: &mut MobContext, id:
     cx.discarded.push(id);
     cx.actions.push(WorldAction::Level(
         crate::mob::boss::warden::LevelAction::GameEvent {
-            event: crate::level::game_event::events().entity_die,
+            event: crate::game_events::events().entity_die,
             pos,
             context: crate::level::game_event::GameEventContext::of(Some(id)),
         },
@@ -351,8 +333,9 @@ pub fn tick_fireball(t: &mut SpecialTick<'_, '_>) {
     };
     f.owner = owner;
     let (power, tick_count) = (f.acceleration_power, f.tick_count);
-    // `applyInertia`.
-    let in_water = crate::mob::is_water(t.level.block(BlockPos::containing(pos.x, pos.y, pos.z)));
+    // `applyInertia`; `isInWater()`: water reaches into the box (where the last tick's
+    // `baseTick` saw it).
+    let in_water = Game::touching_water(t.level, &aabb);
     let inertia = if in_water { 0.8_f32 } else { 0.95_f32 };
     v = (v + v.normalize() * power) * f64::from(inertia);
     if !t.level.is_loaded(BlockPos::containing(pos.x, pos.y, pos.z)) {
@@ -479,7 +462,7 @@ fn fireball_hit(t: &mut SpecialTick<'_, '_>, pos: Vec3) {
         if found.is_some() {
             return;
         }
-        let living = ents.mob(other).is_some_and(crate::mob::MobData::is_alive)
+        let living = ents.mob(other).is_some_and(crate::state::MobData::is_alive)
             || ents.player(other).is_some();
         if !living {
             return;
@@ -515,25 +498,6 @@ pub fn entity_data(out: &mut Vec<u8>, d: &SpecialData, all: bool) {
     }
 }
 
-fn uuid_tag(uuid: u128) -> Tag {
-    Tag::IntArray(vec![
-        (uuid >> 96) as i32,
-        (uuid >> 64) as i32,
-        (uuid >> 32) as i32,
-        uuid as i32,
-    ])
-}
-
-fn uuid_of(tag: Option<&Tag>) -> Option<u128> {
-    match tag {
-        Some(Tag::IntArray(a)) if a.len() == 4 => Some(
-            a.iter()
-                .fold(0_u128, |acc, &v| (acc << 32) | u128::from(v as u32)),
-        ),
-        _ => None,
-    }
-}
-
 /// The entity NBT of the specials' kind data.
 pub fn save(d: &SpecialData, out: &mut Compound) -> Option<()> {
     match d {
@@ -549,7 +513,7 @@ pub fn save(d: &SpecialData, out: &mut Compound) -> Option<()> {
         }
         SpecialData::DragonFireball(f) => {
             if let Some(u) = f.owner_uuid {
-                out.insert("Owner", uuid_tag(u));
+                out.insert("Owner", Tag::uuid(u));
             }
             // `Projectile.addAdditionalSaveData`: `LeftOwner` only when set.
             if f.left_owner {
@@ -572,12 +536,11 @@ pub fn load(kind: EntityTypeId, tag: &Compound) -> Option<SpecialData> {
             Some(Tag::IntArray(a)) if a.len() == 3 => Some(BlockPos::new(a[0], a[1], a[2])),
             _ => None,
         };
-        let flag = |k: &str, d: bool| tag.get(k).and_then(Tag::as_i64).map_or(d, |v| v != 0);
         Some(SpecialData::EndCrystal(Box::new(Crystal {
             beam_target,
-            show_bottom: flag("ShowBottom", true),
+            show_bottom: tag.get_bool_or("ShowBottom", true),
             time: 0,
-            invulnerable: flag("Invulnerable", false),
+            invulnerable: tag.get_bool_or("Invulnerable", false),
             removed: false,
         })))
     } else if kind == entity_ids::DRAGON_FIREBALL {
@@ -587,16 +550,10 @@ pub fn load(kind: EntityTypeId, tag: &Compound) -> Option<SpecialData> {
         };
         Some(SpecialData::DragonFireball(Box::new(Fireball {
             owner: None,
-            owner_uuid: uuid_of(tag.get("Owner")),
+            owner_uuid: tag.get_uuid("Owner"),
             acceleration_power: power,
-            left_owner: tag
-                .get("LeftOwner")
-                .and_then(Tag::as_i64)
-                .is_some_and(|v| v != 0),
-            has_been_shot: tag
-                .get("HasBeenShot")
-                .and_then(Tag::as_i64)
-                .is_some_and(|v| v != 0),
+            left_owner: tag.get_bool_or("LeftOwner", false),
+            has_been_shot: tag.get_bool_or("HasBeenShot", false),
             tick_count: 0,
         })))
     } else {

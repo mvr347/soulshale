@@ -13,22 +13,27 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, MobActions, MobKinds, MobNbt, MobWildlife, Spawn};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
+use soulshale_block::StateExt;
+use soulshale_data::block::property::{FACING, HONEY_LEVEL, LIT};
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_data::entity::{EntityTypeId, ids as entity_ids};
 use soulshale_data::item::ids as items;
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_protocol::components::ids as components;
 use soulshale_world::entity::{EntityFlags, EntityId};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, UseContext, block_tags, sound_id};
+use crate::game_events::events;
 use crate::item::ItemStack;
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{BlockEntity, Level, SOUND_BLOCKS};
-use crate::mob::Kind;
-use crate::mob::fam::wildlife::bee;
+use crate::mob_kind::Kind;
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
 /// `MAX_OCCUPANTS`.
 pub const MAX_OCCUPANTS: usize = 3;
@@ -68,19 +73,12 @@ const IGNORED_BEE_TAGS: [&str; 25] = [
     "UUID",
 ];
 
-/// `BeehiveBlockEntity.Occupant` with its live `ticksInHive` (`BeeData`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Occupant {
-    /// `entity_data`: the saved entity, with its `id`.
-    pub entity_data: Compound,
-    pub ticks_in_hive: i32,
-    pub min_ticks_in_hive: i32,
-}
+pub use crate::state::block::beehive::{Beehive, Occupant};
 
 impl Occupant {
     /// `BeeData.hasNectar`.
     fn has_nectar(&self) -> bool {
-        matches!(self.entity_data.get("HasNectar"), Some(Tag::Byte(b)) if *b != 0)
+        self.entity_data.get_bool_or("HasNectar", false)
     }
 
     fn load(c: &Compound) -> Option<Occupant> {
@@ -104,17 +102,6 @@ impl Occupant {
         c.insert("min_ticks_in_hive", Tag::Int(self.min_ticks_in_hive));
         c
     }
-}
-
-/// The data of a `BeehiveBlockEntity`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Beehive {
-    /// `stored`, in the order the bees came in.
-    pub stored: Vec<Occupant>,
-    /// `savedFlowerPos`.
-    pub flower_pos: Option<BlockPos>,
-    /// Paper's `maxBees` (`Bukkit.MaxEntities`, a plugin's), `None`: [`MAX_OCCUPANTS`].
-    pub max: Option<usize>,
 }
 
 impl Beehive {
@@ -248,7 +235,7 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
 
 /// `CampfireBlock.isLitCampfire`.
 fn is_lit_campfire(state: BlockState) -> bool {
-    block_tags().campfires.contains(state) && state.flag("lit")
+    block_tags().campfires.contains(state) && state.flag(LIT)
 }
 
 /// `CampfireBlock.isSmokeyPos`: a lit campfire up to five blocks below, smoke stopped by the
@@ -366,14 +353,14 @@ fn release_occupant(
 ) -> Option<EntityId> {
     let emergency = force || status == ReleaseStatus::Emergency;
     let stay = level.bool_attribute_at(
-        crate::environment::attr::BEES_STAY_IN_HIVE,
-        crate::level::attributes::center(pos),
+        soulshale_gamedata::environment::attr::BEES_STAY_IN_HIVE,
+        crate::game_events::center(pos),
         level.spawner_env.env.bees_stay_in_hive,
     );
     if stay && !emergency {
         return None;
     }
-    let facing = state.direction("facing").unwrap_or(Direction::North);
+    let facing = state.get(FACING).unwrap_or(Direction::North);
     let front = pos.relative(facing);
     let front_blocked = !level.block(front).collision_shape().is_empty();
     if front_blocked && !emergency {
@@ -385,10 +372,10 @@ fn release_occupant(
         .get("id")
         .and_then(Tag::as_str)
         .and_then(EntityTypeId::by_name)?;
-    let inhabitor = match crate::player::play::game_data() {
-        Some(d) => {
-            crate::predicate::EntityTags::entity_in_tag(&*d, kind, "minecraft:beehive_inhabitors")
-        }
+    let inhabitor = match level.game_data() {
+        Some(d) => d
+            .tags
+            .entity(kind, soulshale_data::tags::entity_type::BEEHIVE_INHABITORS),
         None => kind == entity_ids::BEE,
     };
     if !inhabitor {
@@ -406,11 +393,11 @@ fn release_occupant(
             Tag::Double(0.0),
         ])),
     );
-    let mut mob = crate::mob::nbt::load_mob(&tag, crate::mob::new_entity_seed())?.data;
+    let mut mob = Game::load_mob(&tag, crate::seeds::new_entity_seed(&level.seeds))?.data;
     if mob.kind != Kind::Bee {
         return None;
     }
-    bee::set_hive_pos(&mut mob, Some(pos));
+    Game::set_hive_pos(&mut mob, Some(pos));
     // `setBeeReleaseData`: the time inside counts towards growing up (not for an age locked
     // bee, `updateBeeAge`) and the love time.
     let ticks = occupant.ticks_in_hive;
@@ -424,15 +411,15 @@ fn release_occupant(
     }
     mob.in_love = (mob.in_love - ticks).max(0);
     if let Some(f) = flower
-        && !bee::has_saved_flower_pos(&mob)
+        && !Game::has_saved_flower_pos(&mob)
         && level.random().next_float() < 0.9
     {
-        bee::set_saved_flower_pos(&mut mob, f);
+        Game::set_saved_flower_pos(&mut mob, f);
     }
     if status == ReleaseStatus::HoneyDelivered {
-        bee::drop_off_nectar(&mut mob);
+        Game::drop_off_nectar(&mut mob);
         if block_tags().beehives.contains(state)
-            && let Some(honey) = state.int("honey_level")
+            && let Some(honey) = state.get(HONEY_LEVEL)
             && honey < MAX_HONEY_LEVELS
         {
             let mut increase = if level.random().next_int_bounded(100) == 0 {
@@ -443,10 +430,10 @@ fn release_occupant(
             if honey + increase > MAX_HONEY_LEVELS {
                 increase -= 1;
             }
-            level.set_block_and_update(pos, state.set_int("honey_level", honey + increase));
+            level.set_block_and_update(pos, state.set(HONEY_LEVEL, honey + increase));
         }
     }
-    let dims = crate::mob::kinds::mob_dimensions(&mob);
+    let dims = Game::mob_dimensions(&mob);
     let delta = if front_blocked {
         0.0
     } else {
@@ -467,7 +454,7 @@ fn release_occupant(
         1.0,
     );
     // `EntityType.loadEntityRecursive(..., LOAD)`, then `addFreshEntity`.
-    let id = crate::mob::spawn::add_mob(level, mob, at, 0.0, crate::mob::fam::SpawnReason::Load);
+    let id = Game::add_mob(level, mob, at, 0.0, crate::spawn_data::SpawnReason::Load);
     if let Some(mut e) = level.entities.store.get_mut(id) {
         e.set_flags(EntityFlags::NO_GRAVITY, true);
     }
@@ -526,7 +513,7 @@ fn empty_hive(
         return;
     };
     // `bee.setTarget(player)`: `asValidTarget` drops a creative or spectator player.
-    let valid = crate::mob::goals::valid_for_others(&level.entities, player);
+    let valid = Game::valid_for_others(&level.entities, player);
     for id in released {
         let Some(bee_pos) = level.entities.store.get(id).map(|e| e.pos()) else {
             continue;
@@ -538,7 +525,7 @@ fn empty_hive(
         let sedated = is_smokey_pos(level, pos);
         if let Some(m) = level.entities.mob_mut(id) {
             if sedated {
-                bee::set_stay_out_of_hive(m, 400);
+                Game::set_stay_out_of_hive(m, 400);
             } else if valid {
                 m.target = Some(player);
             }
@@ -605,7 +592,7 @@ pub fn add_occupant(
     for key in IGNORED_BEE_TAGS {
         entity_data.remove(key);
     }
-    let has_nectar = matches!(entity_data.get("HasNectar"), Some(Tag::Byte(b)) if *b != 0);
+    let has_nectar = entity_data.get_bool_or("HasNectar", false);
     let occupant = Occupant {
         entity_data,
         ticks_in_hive: 0,
@@ -679,7 +666,7 @@ pub fn anger_nearby_bees(level: &mut Level, pos: BlockPos) {
             let i = level.random().next_int_bounded(players.len() as i32);
             let target = players[usize::try_from(i).unwrap_or(0)];
             // `bee.setTarget`: `asValidTarget` drops a creative player.
-            if !crate::mob::goals::valid_for_others(&level.entities, target) {
+            if !Game::valid_for_others(&level.entities, target) {
                 continue;
             }
             if let Some(m) = level.entities.mob_mut(id) {
@@ -691,7 +678,7 @@ pub fn anger_nearby_bees(level: &mut Level, pos: BlockPos) {
 
 /// `resetHoneyLevel`.
 fn reset_honey_level(level: &mut Level, state: BlockState, pos: BlockPos) {
-    level.set_block_and_update(pos, state.set_int("honey_level", 0));
+    level.set_block_and_update(pos, state.set(HONEY_LEVEL, 0));
 }
 
 /// `releaseBeesAndResetHoneyLevel`.
@@ -709,7 +696,7 @@ pub fn release_bees_and_reset_honey_level(
 /// The honeycomb a full hive drops (`minecraft:harvest/beehive`).
 fn honeycomb_drops(level: &mut Level, state: BlockState) -> Vec<ItemStack> {
     const TABLE: &str = "minecraft:harvest/beehive";
-    if !crate::player::play::game_data().is_some_and(|d| d.loot.has_table(TABLE)) {
+    if !level.game_data().is_some_and(|d| d.loot.has_table(TABLE)) {
         return vec![ItemStack::new(items::HONEYCOMB.0, 3)];
     }
     super::interact::interact_loot(level, TABLE, state)
@@ -719,7 +706,7 @@ fn honeycomb_drops(level: &mut Level, state: BlockState) -> Vec<ItemStack> {
 /// table, unit tests, those three).
 pub fn drop_honeycomb(level: &mut Level, pos: BlockPos, state: BlockState) {
     const TABLE: &str = "minecraft:harvest/beehive";
-    if !crate::player::play::game_data().is_some_and(|d| d.loot.has_table(TABLE)) {
+    if !level.game_data().is_some_and(|d| d.loot.has_table(TABLE)) {
         super::drops::pop_resource(level, pos, ItemStack::new(items::HONEYCOMB.0, 3));
         return;
     }
@@ -737,7 +724,7 @@ fn use_item_on(
     ctx: &UseContext,
     stack: &mut ItemStack,
 ) -> ItemInteraction {
-    let honey = state.int("honey_level").unwrap_or(0);
+    let honey = state.get(HONEY_LEVEL).unwrap_or(0);
     let mut emptied = false;
     if honey >= MAX_HONEY_LEVELS {
         let player_pos = level
@@ -748,7 +735,7 @@ fn use_item_on(
         let item = crate::item::item_id(stack);
         if item == items::SHEARS {
             if level
-                .hooks_for(soulshale_abi::events::event::PLAYER_SHEAR_BLOCK)
+                .hooks_for(crate::hooks::EventKind::PlayerShearBlock)
                 .is_some()
             {
                 // `PLAYER_SHEAR_BLOCK` (Paper's `PlayerShearBlockEvent`) with the hive's drops.
@@ -840,7 +827,7 @@ pub fn player_destroy(
     let Some(BlockEntity::Beehive(h)) = entity else {
         return;
     };
-    let prevents = crate::player::play::game_data().is_some_and(|d| {
+    let prevents = level.game_data().is_some_and(|d| {
         let set = d.holder_set(
             "minecraft:enchantment",
             "#minecraft:prevents_bee_spawns_when_mining",
@@ -867,20 +854,25 @@ pub fn player_destroy(
     let bees = i32::try_from(hive.stored.len()).unwrap_or(i32::MAX);
     level.trigger(
         player,
-        crate::advancements::trigger::Event::BeeNestDestroyed(state, tool.clone(), bees),
+        crate::state::advancements::trigger::Event::BeeNestDestroyed(state, tool.clone(), bees),
     );
 }
 
 /// `BeehiveBlock.playerWillDestroy` of a player who gets no drops (creative): a hive with bees
 /// or honey drops as an item that keeps both.
-pub fn creative_drop(level: &mut Level, pos: BlockPos, state: BlockState) {
+pub(crate) fn creative_drop(
+    drops: &mut super::drops::BreakDrops,
+    level: &mut Level,
+    pos: BlockPos,
+    state: BlockState,
+) {
     if !level.settings.block_drops {
         return;
     }
     let Some(h) = hive(level, pos) else {
         return;
     };
-    let honey = state.int("honey_level").unwrap_or(0);
+    let honey = state.get(HONEY_LEVEL).unwrap_or(0);
     if h.stored.is_empty() && honey <= 0 {
         return;
     }
@@ -892,7 +884,7 @@ pub fn creative_drop(level: &mut Level, pos: BlockPos, state: BlockState) {
     let bees = encode_bees(&h.stored);
     // `applyComponents(collectComponents())`: the kept components, then the bees.
     if let Some(kept) = level.block_entities.kept_components(pos) {
-        for (id, v) in crate::item_nbt::patch_from_nbt(kept).added {
+        for (id, v) in soulshale_item::item_nbt::patch_from_nbt(kept).added {
             stack.set_component(id, v);
         }
     }
@@ -903,7 +895,7 @@ pub fn creative_drop(level: &mut Level, pos: BlockPos, state: BlockState) {
     soulshale_protocol::codec::write_str(&mut block_state, &honey.to_string());
     stack.set_component(components::BLOCK_STATE, block_state.into_boxed_slice());
     let at = Vec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
-    super::drops::spawn_item_moving(level, at, stack, None, 10, None);
+    drops.spawn(level, at, stack, None, 10);
 }
 
 /// `BeehiveBlock.getDrops` in an explosion: TNT, creepers, wither skulls, the wither and TNT

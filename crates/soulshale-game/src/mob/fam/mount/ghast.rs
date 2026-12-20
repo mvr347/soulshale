@@ -9,6 +9,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, RidingActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_nbt::Compound;
@@ -16,43 +18,19 @@ use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::EntityId;
 
 use super::{Goal, State, encode_ageable, load_ageable, save_ageable};
+use crate::entity_data::DataWriter;
 use crate::item::EquipmentSlot;
-use crate::level::Level;
 use crate::mob::animal::{self, Interaction};
 use crate::mob::fam::{FamGoal, Interact};
 use crate::mob::goals;
 use crate::mob::nav::{LookKind, MoveKind, NavKind, NavVariant, Operation};
 use crate::mob::{MobData, Tick};
-use crate::player::encode::DataWriter;
+use crate::state::Level;
 
 /// `BABY_SCALE`.
 pub const BABY_SCALE: f32 = 0.2375;
 
-/// The happy ghast part of a mob.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct HappyGhast {
-    pub leash_holder_time: i32,
-    /// `serverStillTimeout`.
-    pub still_timeout: i32,
-    /// `IS_LEASH_HOLDER`.
-    pub leash_holder: bool,
-    /// `GhastMoveControl.floatDuration`.
-    pub float_duration: i32,
-}
-
-/// A goal of the adult.
-#[derive(Clone, Copy, Debug)]
-pub enum GhastGoal {
-    /// `HappyGhastFloatGoal`.
-    Float,
-    /// `TemptGoal.ForNonPathfinders(this, 1.0, ..., false, 7.0)`.
-    Tempt {
-        player: Option<EntityId>,
-        calm_down: i32,
-    },
-    /// `Ghast.RandomFloatAroundGoal(this, 16)`.
-    RandomFloat,
-}
+pub use crate::state::mob::fam::mount::ghast::{GhastGoal, HappyGhast};
 
 fn ghast(m: &MobData) -> HappyGhast {
     match super::state(m) {
@@ -93,7 +71,7 @@ pub fn new_ghastling(seed: i64) -> MobData {
     super::ai::happy_ghast_brain(&mut m);
     m.random = now;
     m.baby = true;
-    m.age = -24000;
+    m.age = crate::mob::age_lock::baby_start_age(m.kind);
     setup_for_age(&mut m);
     register_goals(&mut m);
     m
@@ -135,6 +113,9 @@ pub fn register_goals(m: &mut MobData) {
     }
     let g = |goal| goals::Goal::Fam(FamGoal::Mount(Goal::Ghast(goal)));
     m.goals.add(3, g(GhastGoal::Float));
+    // The `FloatGoal` constructor: `getNavigation().setCanFloat(true)` (the jump in water is
+    // `jumpInLiquid`'s small one).
+    m.nav.can_float = true;
     m.goals.add(
         4,
         g(GhastGoal::Tempt {
@@ -198,33 +179,13 @@ pub fn rider_controls(m: &MobData) -> bool {
     !m.baby && harnessed(m) && !on_still_timeout(m)
 }
 
-/// `HappyGhast.travel`: flying with the flying speed (`travelFlying`).
+/// `HappyGhast.travel`: flying with the flying speed in fluids too (`travelFlying(input,
+/// speed, speed)`).
 pub fn travel(t: &mut Tick<'_, '_>, input: Vec3) -> bool {
     // `FLYING_SPEED` 0.05 × 5 / 3.
     let speed = 0.05_f32 * 5.0 / 3.0;
-    fly(t, input, speed);
+    crate::mob::living::travel_flying(t, input, speed, speed);
     true
-}
-
-/// `LivingEntity.travelFlying(input, speed)`: water and lava slow down, air keeps 91 %.
-pub fn fly(t: &mut Tick<'_, '_>, input: Vec3, speed: f32) {
-    let fluids = t.mob_ref().fluids;
-    // `scale(0.8F)`, `scale(0.5)`, `scale(0.91F)`: the floats widened.
-    let drag = if fluids.in_water() {
-        f64::from(0.8_f32)
-    } else if fluids.in_lava() {
-        0.5
-    } else {
-        f64::from(0.91_f32)
-    };
-    crate::mob::living::move_relative(t, speed, input);
-    let v = t.velocity();
-    crate::mob::living::move_self(t, v);
-    if !t.exists() {
-        return;
-    }
-    let v = t.velocity();
-    t.set_velocity(Vec3::new(v.x * drag, v.y * drag, v.z * drag));
 }
 
 /// `HappyGhast.notifyLeashHolder` of a four-point leash: shows the leash holder flag.
@@ -269,7 +230,7 @@ fn player_above(t: &Tick<'_, '_>) -> bool {
 }
 
 /// [`player_above`] of the happy ghast `id`.
-fn player_above_of(ents: &crate::entities::Entities, id: EntityId) -> bool {
+fn player_above_of(ents: &crate::state::Entities, id: EntityId) -> bool {
     let (Some(m), Some(e)) = (ents.mob(id), ents.store.get(id)) else {
         return false;
     };
@@ -319,8 +280,8 @@ fn player_above_of(ents: &crate::entities::Entities, id: EntityId) -> bool {
 /// `HappyGhast.addPassenger`, before the passenger is added (`first`: it had none): the
 /// goggles come down and the still timeout ends (or is capped at 10 with a player on top).
 pub fn add_passenger(
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     id: EntityId,
     first: bool,
 ) {
@@ -337,16 +298,16 @@ pub fn add_passenger(
 }
 
 /// `HappyGhast.addPassenger` after `super.addPassenger`: the still timeout.
-pub fn passenger_added(ents: &mut crate::entities::Entities, id: EntityId) {
+pub fn passenger_added(ents: &mut crate::state::Entities, id: EntityId) {
     let above = player_above_of(ents, id);
-    set_still_timeout(ents, id, |s| if !above { 0 } else { s.min(10) });
+    set_still_timeout(ents, id, |s| if above { s.min(10) } else { 0 });
 }
 
 /// `HappyGhast.removePassenger`: a still timeout of 10; once empty the home is cleared and
 /// the goggles go up.
 pub fn passenger_removed(
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     id: EntityId,
 ) {
     set_still_timeout(ents, id, |_| 10);
@@ -367,11 +328,7 @@ pub fn passenger_removed(
     }
 }
 
-fn set_still_timeout(
-    ents: &mut crate::entities::Entities,
-    id: EntityId,
-    f: impl FnOnce(i32) -> i32,
-) {
+fn set_still_timeout(ents: &mut crate::state::Entities, id: EntityId, f: impl FnOnce(i32) -> i32) {
     let Some(m) = ents.mob_mut(id) else {
         return;
     };
@@ -475,7 +432,7 @@ pub fn move_control(t: &mut Tick<'_, '_>) -> bool {
     let wanted = t.mob_ref().move_ctl.wanted;
     let p = t.pos();
     let travel = Vec3::new(wanted.x - p.x, wanted.y - p.y, wanted.z - p.z);
-    if can_reach(t, travel) {
+    if can_reach(t, travel, true) {
         // `FLYING_SPEED` 0.05 × 5 / 3.
         let v = t.velocity() + travel.normalize() * (0.05 * 5.0 / 3.0);
         t.set_velocity(v);
@@ -485,50 +442,25 @@ pub fn move_control(t: &mut Tick<'_, '_>) -> bool {
     true
 }
 
-/// `GhastMoveControl.canReach` (careful): no avoided, colliding or fluid blocks around the
-/// destination and along the way. The way is checked block by block over the swept box.
-fn can_reach(t: &Tick<'_, '_>, travel: Vec3) -> bool {
+/// `GhastMoveControl.canReach`: with `careful` (happy ghasts) no block around the
+/// destination may be in the way or avoided, then no block the box passes on its way to the
+/// destination may stop it (`BlockGetter.forEachBlockIntersectedBetween`; blocks the box
+/// already touches do not count). Wild ghasts (`careful` off) only check the way.
+pub(crate) fn can_reach(t: &Tick<'_, '_>, travel: Vec3, careful: bool) -> bool {
     let aabb = t.aabb();
-    let dest = Aabb::new(
-        aabb.min_x + travel.x,
-        aabb.min_y + travel.y,
-        aabb.min_z + travel.z,
-        aabb.max_x + travel.x,
-        aabb.max_y + travel.y,
-        aabb.max_z + travel.z,
-    );
-    let in_water = t.mob_ref().fluids.in_water();
-    let in_lava = t.mob_ref().fluids.in_lava();
-    let check = |pos: BlockPos, water: bool, lava: bool| -> bool {
-        let state = t.level.block(pos);
-        if state.is_air() {
-            return true;
-        }
-        if crate::mob::spawn::in_block_tag(state, "minecraft:happy_ghast_avoids") {
-            return false;
-        }
-        if crate::mob::is_water(state) {
-            return water;
-        }
-        if crate::mob::is_lava(state) {
-            return lava;
-        }
-        state.collision_shape().is_empty()
-    };
-    let around = dest.inflate(1.0, 1.0, 1.0);
-    if !for_each_block(around, |pos| check(pos, false, false)) {
+    let dest = aabb.offset(travel.x, travel.y, travel.z);
+    if careful
+        && !for_each_block(dest.inflate(1.0, 1.0, 1.0), |pos| {
+            block_traversal_possible(t, careful, None, pos, false, false)
+        })
+    {
         return false;
     }
-    let swept = Aabb::new(
-        aabb.min_x.min(dest.min_x),
-        aabb.min_y.min(dest.min_y),
-        aabb.min_z.min(dest.min_z),
-        aabb.max_x.max(dest.max_x),
-        aabb.max_y.max(dest.max_y),
-        aabb.max_z.max(dest.max_z),
-    );
-    for_each_block(swept, |pos| {
-        let block_box = Aabb::new(
+    let fluids = t.mob_ref().fluids;
+    let start = t.pos();
+    let end = start + travel;
+    crate::survival::inside::for_each_block_intersected_between(start, end, dest, |pos, _| {
+        let block = Aabb::new(
             f64::from(pos.x),
             f64::from(pos.y),
             f64::from(pos.z),
@@ -536,8 +468,90 @@ fn can_reach(t: &Tick<'_, '_>, travel: Vec3) -> bool {
             f64::from(pos.y) + 1.0,
             f64::from(pos.z) + 1.0,
         );
-        aabb.intersects(&block_box) || check(pos, in_water, in_lava)
+        aabb.intersects(&block)
+            || block_traversal_possible(
+                t,
+                careful,
+                Some(travel),
+                pos,
+                fluids.in_water(),
+                fluids.in_lava(),
+            )
     })
+}
+
+/// `GhastMoveControl.blockTraversalPossible`: with the way (`travel` from where the ghast
+/// is), the block's collision boxes and its fluid count only where the moving box hits them.
+fn block_traversal_possible(
+    t: &Tick<'_, '_>,
+    careful: bool,
+    travel: Option<Vec3>,
+    pos: BlockPos,
+    through_water: bool,
+    through_lava: bool,
+) -> bool {
+    let state = t.level.block(pos);
+    if state.is_air() {
+        return true;
+    }
+    let origin = Vec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
+    let part = |b: &[f64; 6]| {
+        Aabb::new(
+            origin.x + b[0],
+            origin.y + b[1],
+            origin.z + b[2],
+            origin.x + b[3],
+            origin.y + b[4],
+            origin.z + b[5],
+        )
+    };
+    let aabb = t.aabb();
+    let hits = |b: Aabb| {
+        travel.is_some_and(|v| crate::survival::inside::collided_along_vector(aabb, v, b))
+    };
+    let no_collisions = match travel {
+        Some(_) => !state.collision_shape().iter().any(|b| hits(part(b))),
+        None => state.collision_shape().is_empty(),
+    };
+    if !careful {
+        return no_collisions;
+    }
+    if crate::mob::spawn::in_block_tag(
+        t.level.game_data(),
+        state,
+        soulshale_data::tags::block::HAPPY_GHAST_AVOIDS,
+    ) {
+        return false;
+    }
+    let fluid = state.fluid_state();
+    if !fluid.is_empty() {
+        // `collidedWithFluid`: the fluid's box (`FluidState.getAABB`) on the way.
+        let touched = travel.is_none() || {
+            let height = f64::from(crate::mob::living::fluids::fluid_height(
+                t.level,
+                t.env.facts,
+                pos,
+                fluid,
+            ));
+            hits(Aabb::new(
+                origin.x,
+                origin.y,
+                origin.z,
+                origin.x + 1.0,
+                origin.y + height,
+                origin.z + 1.0,
+            ))
+        };
+        if touched {
+            if t.env.facts.is_water(fluid) {
+                return through_water;
+            }
+            if t.env.facts.is_lava(fluid) {
+                return through_lava;
+            }
+        }
+    }
+    no_collisions
 }
 
 /// Calls `f` for every block of a box (`BlockPos.betweenClosed`); stops at the first `false`.
@@ -638,7 +652,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
     };
     if harnessed(m) && !ix.sneaking {
         // `doPlayerRide`; `addPassenger` plays the goggles sound.
-        crate::riding::start_riding(ix.ents, ix.env, ix.player, ix.target, false);
+        Game::start_riding(ix.ents, ix.env, ix.player, ix.target, false);
         return Interaction::Success;
     }
     animal::animal_interact(ix.ents, ix.env, ix.player, ix.target, ix.hand, ix.stack)
@@ -681,13 +695,13 @@ pub fn goal_every_tick(g: &GhastGoal) -> bool {
 
 /// The items that tempt a happy ghast: `#happy_ghast_tempt_items` for adults without a
 /// harness, else the food.
-fn tempts(m: &MobData, item: u16) -> bool {
+fn tempts(data: Option<&soulshale_gamedata::GameData>, m: &MobData, item: u16) -> bool {
     let tag = if !harnessed(m) && !m.baby {
-        "minecraft:happy_ghast_tempt_items"
+        soulshale_data::tags::item::HAPPY_GHAST_TEMPT_ITEMS
     } else {
-        "minecraft:happy_ghast_food"
+        soulshale_data::tags::item::HAPPY_GHAST_FOOD
     };
-    crate::player::play::game_data().is_some_and(|d| d.item_in_tag(item, tag))
+    data.is_some_and(|d| d.tags.item(item, tag))
 }
 
 /// The nearest player within the tempt range (16) holding a tempting item.
@@ -708,7 +722,7 @@ fn tempting_player(t: &Tick<'_, '_>) -> Option<EntityId> {
             .iter()
             .any(|&s| {
                 let st = pd.inventory.equipment(s);
-                !st.is_empty() && tempts(t.mob_ref(), st.item)
+                !st.is_empty() && tempts(t.level.game_data(), t.mob_ref(), st.item)
             });
         if !holds {
             return;
@@ -782,8 +796,9 @@ pub fn goal_stop(t: &mut Tick<'_, '_>, g: &mut GhastGoal) {
 pub fn goal_tick(t: &mut Tick<'_, '_>, g: &mut GhastGoal) {
     match g {
         GhastGoal::Float => {
+            // `getJumpControl().jump()`: `jumping` follows at the end of `serverAiStep`.
             if t.mob().random.next_float() < 0.8 {
-                t.mob().jumping = true;
+                t.mob().jump = true;
             }
         }
         GhastGoal::Tempt { player, .. } => {
@@ -812,10 +827,7 @@ fn suitable_fly_to_position(t: &mut Tick<'_, '_>, distance_to_blocks: i32) -> Ve
     let mut result = None;
     for _ in 0..64 {
         let r = random_position(t, center);
-        let within = t
-            .mob_ref()
-            .is_within_restriction(BlockPos::containing(r.x, r.y, r.z));
-        let candidate = (!t.mob_ref().has_restriction() || within).then_some(r);
+        let candidate = t.mob_ref().is_within_restriction_at(r).then_some(r);
         result = candidate;
         if let Some(r) = candidate
             && good_target(t.level, r, distance_to_blocks)
@@ -862,13 +874,6 @@ fn random_position(t: &mut Tick<'_, '_>, center: Vec3) -> Vec3 {
 
 /// `isGoodTarget`: an air block with a block within `distance_to_blocks` in some direction.
 fn good_target(level: &Level, target: Vec3, distance_to_blocks: i32) -> bool {
-    if distance_to_blocks <= 0 {
-        return true;
-    }
-    let pos = BlockPos::containing(target.x, target.y, target.z);
-    if !level.block(pos).is_air() {
-        return false;
-    }
     const DIRS: [(i32, i32, i32); 6] = [
         (0, -1, 0),
         (0, 1, 0),
@@ -877,6 +882,13 @@ fn good_target(level: &Level, target: Vec3, distance_to_blocks: i32) -> bool {
         (-1, 0, 0),
         (1, 0, 0),
     ];
+    if distance_to_blocks <= 0 {
+        return true;
+    }
+    let pos = BlockPos::containing(target.x, target.y, target.z);
+    if !level.block(pos).is_air() {
+        return false;
+    }
     for (dx, dy, dz) in DIRS {
         for i in 1..distance_to_blocks {
             let p = BlockPos::new(pos.x + dx * i, pos.y + dy * i, pos.z + dz * i);
@@ -900,7 +912,7 @@ mod tests {
         assert_eq!(m.move_ctl.kind, MoveKind::Custom);
         let mut b = MobData::new(Kind::HappyGhast, 1);
         b.baby = true;
-        b.age = -24000;
+        b.age = crate::mob::age_lock::baby_start_age(b.kind);
         setup_for_age(&mut b);
         register_goals(&mut b);
         assert!(b.goals.slots.is_empty());

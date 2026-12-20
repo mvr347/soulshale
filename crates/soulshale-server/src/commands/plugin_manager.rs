@@ -1,5 +1,5 @@
 //! `soulshale plugins` (#568): the plugins with their state and version, and the manager of
-//! the plugins a plugin hosts (the Paper/Spigot layer's Java plugins): `reload` loads all of
+//! the plugins a plugin hosts (the Open Bukkit Layer's Java plugins): `reload` loads all of
 //! them anew while players stay online, `reload <plugin>`, `enable`, `disable` and `load
 //! <file>` act on one. The hosting plugin does the single operations and answers the sender
 //! itself; reloading all restarts it (`PluginHost::restart`).
@@ -7,7 +7,7 @@
 use soulshale_command::Arg as ErrArg;
 use soulshale_command::Parsed;
 use soulshale_command::error::CommandError;
-use soulshale_game::commands::{CommandId, SoulshaleOp};
+use soulshale_command_exec::syntax::{CommandId, SoulshaleOp};
 use soulshale_plugin_host::{PluginEntry, RestartDone, manager_op};
 use soulshale_protocol::text::style;
 use soulshale_protocol::text::{Arg, ClickEvent, Component, HoverEvent};
@@ -41,8 +41,9 @@ pub(crate) fn run(
     op: SoulshaleOp,
     parsed: &Parsed<CommandId>,
     source: &CommandSource,
-    global: &Global,
+    frame: &crate::frame::Frame,
 ) -> Result<i32, CommandError> {
+    let global = &*frame.global;
     let name = |arg: &str| {
         parsed
             .args
@@ -54,7 +55,7 @@ pub(crate) fn run(
         SoulshaleOp::Plugins => return Ok(list(source, global, super::admin_cmd::page(parsed))),
         SoulshaleOp::PluginsReload => match name("plugin") {
             Some(plugin) => (manager_op::RELOAD, plugin),
-            None => return reload_all(source, global),
+            None => return reload_all(source, frame),
         },
         SoulshaleOp::PluginsEnable => (manager_op::ENABLE, name("plugin").unwrap_or_default()),
         SoulshaleOp::PluginsDisable => (manager_op::DISABLE, name("plugin").unwrap_or_default()),
@@ -70,36 +71,38 @@ pub(crate) fn run(
             vec![value(target)],
         ));
     }
-    if global.plugins.plugin_manager().is_none() {
+    if global.plugin.plugins.plugin_manager().is_none() {
         return Err(CommandError::new(
             "%s",
             vec![ErrArg::Component(Box::new(no_manager()))],
         ));
     }
-    source.send_system(global, started(code, &target));
+    source.send_system(&global.parts(), started(code, &target));
     if code == manager_op::DISABLE {
         global
+            .plugin
             .plugins
             .manage(code, &target, &source.plugin_sender())
             .map_err(|e| err("unavailable", UNAVAILABLE, vec![Arg::String(e)]))?;
         return Ok(1);
     }
-    // What loads jars from disk checks `plugins.bukkit.pins` first, with the server's settings.
-    let handle = global
+    // What loads jars from disk checks `plugins.openbukkit.pins` first, with the server's settings.
+    let handle = frame
         .handle
         .get()
         .ok_or_else(|| err("not_running", "The server is not running", vec![]))?;
     let source = source.clone();
     handle.run_global(move |server: &mut Server| {
         let managed = server.hosted_jars_pinned().and_then(|()| {
-            source
-                .global
+            server
+                .global()
+                .plugin
                 .plugins
                 .manage(code, &target, &source.plugin_sender())
         });
         if let Err(e) = managed {
             source.send_failure(
-                &source.global,
+                &source.global(),
                 t("unavailable", UNAVAILABLE, vec![Arg::String(e)]),
             );
         }
@@ -123,7 +126,7 @@ fn native_library(file: &str) -> bool {
 fn no_manager() -> Component {
     t(
         "no_manager",
-        "No installed plugin manages plugins while the server runs; Java plugins need the Bukkit layer. Other plugins load when the server starts",
+        "No installed plugin manages plugins while the server runs; Java plugins need the Open Bukkit Layer. Other plugins load when the server starts",
         vec![],
     )
 }
@@ -144,8 +147,8 @@ fn started(code: u32, target: &str) -> Component {
 /// each loads on click.
 fn load_choices(source: &CommandSource, global: &Global) -> i32 {
     let files = files(global);
-    for line in load_choices_lines(&files, global.plugins.plugin_manager().is_some()) {
-        source.send_system(global, line);
+    for line in load_choices_lines(&files, global.plugin.plugins.plugin_manager().is_some()) {
+        source.send_system(&global.parts(), line);
     }
     i32::try_from(files.len()).unwrap_or(i32::MAX)
 }
@@ -184,9 +187,13 @@ const PER_PAGE: usize = 10;
 /// `soulshale plugins [list [<page>]]`: a line per plugin, native ones first, then the hosted
 /// ones by group, each with version and state.
 fn list(source: &CommandSource, global: &Global, page: usize) -> i32 {
-    let entries = global.plugins.list();
-    for line in list_lines(&entries, global.plugins.plugin_manager().is_some(), page) {
-        source.send_system(global, line);
+    let entries = global.plugin.plugins.list();
+    for line in list_lines(
+        &entries,
+        global.plugin.plugins.plugin_manager().is_some(),
+        page,
+    ) {
+        source.send_system(&global.parts(), line);
     }
     i32::try_from(entries.len()).unwrap_or(i32::MAX)
 }
@@ -292,33 +299,34 @@ fn list_lines(entries: &[PluginEntry], managed: bool, page: usize) -> Vec<Compon
 
 /// `soulshale plugins reload`: restarts the hosting plugin on the server thread; the summary
 /// follows when it is enabled again.
-fn reload_all(source: &CommandSource, global: &Global) -> Result<i32, CommandError> {
-    if global.plugins.plugin_manager().is_none() {
+fn reload_all(source: &CommandSource, frame: &crate::frame::Frame) -> Result<i32, CommandError> {
+    let global = &*frame.global;
+    if global.plugin.plugins.plugin_manager().is_none() {
         return Err(err(
             "none",
             "No installed plugin hosts plugins that can be reloaded",
             vec![],
         ));
     }
-    let handle = global
+    let handle = frame
         .handle
         .get()
         .ok_or_else(|| err("not_running", "The server is not running", vec![]))?;
     let source = source.clone();
     handle.run_global(move |server: &mut Server| {
         source.send_system(
-            &source.global,
+            &source.global(),
             style::text(t("reloading", "Reloading all Java plugins...", vec![])),
         );
         let to = source.clone();
         let reply: Reply = Box::new(move |global, lines| {
             for line in lines {
-                to.send_system(global, line);
+                to.send_system(&global.parts(), line);
             }
         });
         if let Err(e) = server.reload_hosted_plugins(reply, source.uuid().is_some()) {
             source.send_failure(
-                &source.global,
+                &source.global(),
                 t(
                     "reload_failed",
                     "Reloading the plugins failed: %s",
@@ -387,7 +395,7 @@ pub(crate) fn reload_summary(done: &RestartDone, entries: &[PluginEntry]) -> Vec
 
 /// Jar files in the plugins folder, for the tab completion of `soulshale plugins load`.
 pub(crate) fn files(global: &Global) -> Vec<String> {
-    let Ok(dir) = std::fs::read_dir(global.plugins.dir()) else {
+    let Ok(dir) = soulshale_platform::fs::read_dir(global.plugin.plugins.dir()) else {
         return Vec::new();
     };
     let mut names: Vec<String> = dir
@@ -429,12 +437,12 @@ mod tests {
     #[test]
     fn reload_summary_counts_the_hosted_plugins_and_names_the_ones_off() {
         let entries = [
-            entry("soulshale-jvm", None, true),
+            entry("openbukkit-jvm", None, true),
             entry("LuckPerms", Some("Bukkit"), true),
             entry("Broken", Some("Paper"), false),
         ];
         let done = RestartDone {
-            plugin: "soulshale-jvm".into(),
+            plugin: "openbukkit-jvm".into(),
             result: Ok(()),
             elapsed: Duration::from_millis(2340),
         };
@@ -483,7 +491,7 @@ mod tests {
         assert_eq!(
             lines(&["Chunky.jar"], false),
             [
-                "No installed plugin manages plugins while the server runs; Java plugins need the Bukkit layer. Other plugins load when the server starts"
+                "No installed plugin manages plugins while the server runs; Java plugins need the Open Bukkit Layer. Other plugins load when the server starts"
             ]
         );
         assert_eq!(

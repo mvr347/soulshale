@@ -7,9 +7,9 @@
 //! A client that keeps its player in the air too long is kicked ([`super::floating`]). Not yet
 //! ported: collisions with entities (boats, shulkers) in these checks.
 
-use std::time::{Duration, Instant};
+use soulshale_platform::time::{Duration, Instant};
 
-use soulshale_base::{Aabb, Vec3};
+use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_config::MovementRules;
 use soulshale_protocol::packets::play::clientbound::{PlayerPosition, PositionMoveRotation};
 use soulshale_protocol::packets::play::serverbound::AcceptTeleportation;
@@ -17,6 +17,7 @@ use soulshale_protocol::text::Component;
 use soulshale_protocol::types;
 
 use super::sink::PacketSink;
+use crate::survival::player::MoveCollision;
 
 /// The player's `step_height` attribute default.
 const PLAYER_STEP_HEIGHT: f32 = 0.6;
@@ -25,29 +26,9 @@ const TELEPORT_RESEND_TICKS: i32 = 20;
 /// Ticks the server waits for `player_loaded` after joining before treating the client as loaded.
 const CLIENT_LOADED_TIMEOUT: i32 = 60;
 
-/// The movement-related state of the player's entity as the handlers see it. The caller copies
-/// it from the entity store before handling packets and writes changed values back.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Body {
-    /// Position.
-    pub pos: Vec3,
-    /// Velocity (`getDeltaMovement`).
-    pub velocity: Vec3,
-    /// Yaw in degrees.
-    pub y_rot: f32,
-    /// Pitch in degrees, -90..=90.
-    pub x_rot: f32,
-    /// On ground as reported by the client.
-    pub on_ground: bool,
-    /// Horizontal collision as reported by the client.
-    pub horizontal_collision: bool,
-    /// Gliding with an elytra.
-    pub fall_flying: bool,
-}
+pub use crate::state::player::movement::Body;
 
-/// The connection must be closed with this reason.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Kick(pub Box<Component>);
+pub use crate::state::player::movement::{Kick, Movement};
 
 impl Kick {
     /// Vanilla's `multiplayer.disconnect.invalid_player_movement`.
@@ -105,6 +86,14 @@ pub struct MoveContext<'a> {
     pub blocks: Option<&'a dyn crate::mob::physics::Blocks>,
     /// The `player_movement_check` game rule.
     pub movement_check: bool,
+    /// The player is in `movement.too-fast-exempt`: no "moved too quickly" check, like
+    /// Vanilla's `isSingleplayerOwner`.
+    pub too_fast_exempt: bool,
+    /// The player's `fallDistance` before this tick's moves.
+    pub fall_distance: f64,
+    /// `isStayingOnGroundSurface` and not `abilities.flying`: the player's moves back off
+    /// from edges ([`super::edge::back_off`]).
+    pub staying_on_surface: bool,
     /// The `elytra_movement_check` game rule.
     pub elytra_movement_check: bool,
     /// Collision answers of this batch's moves worked out ahead ([`Movement::collide_ahead`]).
@@ -124,6 +113,9 @@ pub struct MoveContext<'a> {
     /// The boxes of the entities the player collides with (boats, shulkers, happy ghasts:
     /// `getEntityCollisions`) around an area, into the list (`None`: none).
     pub solids: Option<&'a SolidsFn<'a>>,
+    /// Sends the block at a position to the client again: `ClientboundBlockUpdatePacket(level,
+    /// pos)` and the block entity's update packet (`None`: nothing is sent).
+    pub resend_block: Option<&'a ResendBlockFn<'a>>,
 }
 
 impl std::fmt::Debug for MoveContext<'_> {
@@ -140,50 +132,8 @@ impl std::fmt::Debug for MoveContext<'_> {
 /// Finds the boxes of the entities a player collides with around an area, into the list.
 pub type SolidsFn<'a> = dyn Fn(&Aabb, &mut Vec<Aabb>) + Sync + 'a;
 
-/// Per-connection movement state.
-#[derive(Clone, Debug)]
-pub struct Movement {
-    first_good: Vec3,
-    last_good: Vec3,
-    received_move_packets: i32,
-    known_move_packets: i32,
-    received_position_this_tick: bool,
-    tick_count: i32,
-    awaiting_teleport: i32,
-    awaiting_position: Option<Vec3>,
-    awaiting_teleport_time: i32,
-    client_loaded_timeout: i32,
-    waiting_for_respawn: bool,
-    /// The client loaded its world (`false`) or the wait for it ended (`true`) since the
-    /// plugins heard of it last (Paper's `PlayerClientLoadedWorldEvent`).
-    loaded_event: Option<bool>,
-    /// Moves accepted since the caller took them last (for fall damage and exhaustion).
-    pub moves: Vec<crate::survival::player::MoveRecord>,
-    /// The player rides a vehicle (`isPassenger`): moves only turn it, the vehicle places it.
-    pub passenger: bool,
-    /// `lastKnownClientMovement`: the last move of this client tick, zero after a client tick
-    /// without one (`getKnownMovement`).
-    pub known_movement: Vec3,
-    received_movement_this_tick: bool,
-    /// `ServerChunkCache.move(player)` is due: the server took a move of the client (or a
-    /// vehicle move, or a spectator's camera moved it). The player's chunk tickets follow it
-    /// then, and every entity is checked against it again (`TrackedEntity.updatePlayer`);
-    /// the world clears it after its entity tracking.
-    pub chunk_move: bool,
-    /// `movementThisTick`: the moves `Entity.move` made since the player's last tick, for
-    /// the blocks on their way (`applyEffectsFromBlocks`).
-    pub path: Vec<crate::survival::inside::Movement>,
-    /// The tick of the last "moved wrongly" warning and the warnings held back since: the
-    /// log shows one per second and player, with a count of the rest.
-    wrongly_logged: Option<i32>,
-    wrongly_held: u32,
-    /// Move packets the client may still send in real time (`movement.too-fast-lag-compensation`):
-    /// one per 50 ms since `lag_clock`, at most [`LAG_BURST_PACKETS`].
-    lag_allowance: u32,
-    lag_clock: Option<Instant>,
-    /// The floating state for the kick for floating too long.
-    pub floating: super::floating::Floating,
-}
+/// Sends the block at a position to the client, see [`MoveContext::resend_block`].
+pub type ResendBlockFn<'a> = dyn Fn(BlockPos, &dyn PacketSink) + Sync + 'a;
 
 /// The most move packets of one batch the lag compensation counts, and its burst allowance.
 const LAG_BURST_PACKETS: u32 = 20;
@@ -192,6 +142,10 @@ const LAG_BURST_PACKETS: u32 = 20;
 const AHEAD_MAX_MOVE_SQR: f64 = 64.0 * 64.0;
 /// Real time per client tick.
 const CLIENT_TICK: Duration = Duration::from_millis(50);
+
+/// Ticks between two sends of the blocks below a player that stands on nothing
+/// (`forceSendPlayerSupportBlocks`).
+const SUPPORT_BLOCKS_INTERVAL: i32 = 200;
 
 /// Ticks between two "moved wrongly" warnings of one player.
 const WRONGLY_LOG_INTERVAL: i32 = 20;
@@ -209,6 +163,28 @@ pub fn wrap_degrees(angle: f32) -> f32 {
 }
 
 /// `Entity.absSnapRotationTo` (with `setXRot`'s clamp).
+/// `PositionMoveRotation.calculateAbsolute` with `ROTATE_DELTA`: the motion turned by the
+/// rotation change (`xRot`, then `yRot` of the differences in degrees).
+pub fn rotate_delta(v: Vec3, diff_y_rot: f32, diff_x_rot: f32) -> Vec3 {
+    let turn = |degrees: f32| {
+        // `(float) Math.toRadians(degrees)`.
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "Java's primitive cast"
+        )]
+        let radians = f64::from(f64::from(degrees).to_radians() as f32);
+        (
+            f64::from(soulshale_base::math::cos(radians)),
+            f64::from(soulshale_base::math::sin(radians)),
+        )
+    };
+    let (cos, sin) = turn(diff_x_rot);
+    let v = Vec3::new(v.x, v.y * cos + v.z * sin, v.z * cos - v.y * sin);
+    let (cos, sin) = turn(diff_y_rot);
+    Vec3::new(v.x * cos + v.z * sin, v.y, v.z * cos - v.x * sin)
+}
+
 pub(crate) fn snap_rotation(body: &mut Body, y_rot: f32, x_rot: f32) {
     if y_rot.is_finite() {
         body.y_rot = y_rot % 360.0;
@@ -242,7 +218,7 @@ impl Movement {
         if contains_invalid_values(pos, y_rot, x_rot) {
             return Err(Kick::invalid_vehicle_movement());
         }
-        self.floating.flight_allowed = ctx.allow_flight || !ctx.rules.flying_kick;
+        self.floating.flight_allowed = ctx.allow_flight;
         let pos = Vec3::new(
             clamp_horizontal(pos.x),
             clamp_vertical(pos.y),
@@ -259,10 +235,13 @@ impl Movement {
             received_move_packets: 0,
             known_move_packets: 0,
             received_position_this_tick: false,
+            dropped_position_ticks: 0,
             tick_count: 0,
+            last_supported_blocks_send: 0,
             awaiting_teleport: 0,
             awaiting_position: None,
             awaiting_teleport_time: 0,
+            changing_dimension: false,
             client_loaded_timeout: CLIENT_LOADED_TIMEOUT,
             waiting_for_respawn: false,
             loaded_event: None,
@@ -272,6 +251,7 @@ impl Movement {
             received_movement_this_tick: false,
             chunk_move: false,
             path: Vec::new(),
+            stuck: Vec3::ZERO,
             lag_allowance: LAG_BURST_PACKETS,
             lag_clock: None,
             wrongly_logged: None,
@@ -305,6 +285,23 @@ impl Movement {
     /// (`awaitingTeleport`, `awaitingPositionFromClient`).
     pub fn pending_teleport(&self) -> Option<(i32, Vec3)> {
         self.awaiting_position.map(|p| (self.awaiting_teleport, p))
+    }
+
+    /// `ServerPlayer.isChangingDimension`.
+    pub fn is_changing_dimension(&self) -> bool {
+        self.changing_dimension
+    }
+
+    /// `teleport(TeleportTransition)` into another dimension: the player is changing
+    /// dimension until the client accepts a teleport.
+    pub fn start_changing_dimension(&mut self) {
+        self.dropped_position_ticks = 0;
+        self.changing_dimension = true;
+    }
+
+    /// The player is a new one (`PlayerList.respawn`): not changing dimension.
+    pub fn clear_changing_dimension(&mut self) {
+        self.changing_dimension = false;
     }
 
     /// `markClientUnloadedAfterDeath`: the client loads the world again after respawning.
@@ -353,6 +350,27 @@ impl Movement {
         self.last_good = pos;
     }
 
+    /// `Entity.move` takes the stuck multiplier ([`Self::stuck`]): the move it slows by it
+    /// (a piston's move goes in full), and the caller stops the player's motion.
+    pub fn take_stuck(&mut self) -> Option<Vec3> {
+        (self.stuck.length_sqr() > 1.0e-7).then(|| std::mem::replace(&mut self.stuck, Vec3::ZERO))
+    }
+
+    /// `player.move(MoverType.PLAYER, delta)` in a cobweb (not with `noPhysics`): the move is
+    /// slowed and the motion stops, so the server's own travel after it has none to fall with.
+    fn stuck_move(&mut self, body: &mut Body, delta: Vec3, no_physics: bool) -> Vec3 {
+        if no_physics {
+            return delta;
+        }
+        match self.take_stuck() {
+            Some(s) => {
+                body.velocity = Vec3::ZERO;
+                delta.multiply(s.x, s.y, s.z)
+            }
+            None => delta,
+        }
+    }
+
     /// The movement part of `tickPlayer`, once per tick before the player's packets of the
     /// next tick are handled.
     pub fn tick(&mut self, body: &Body) {
@@ -366,8 +384,8 @@ impl Movement {
             log::warn!("Player moved wrongly {held} more times in the last second");
             self.wrongly_logged = Some(self.tick_count);
         }
-        // TODO(milestone 3): the "floating too long" kick (`movement.flying-kick`) needs
-        // `noBlocksAround`, i.e. block collision.
+        // TODO(milestone 3): the "floating too long" kick needs `noBlocksAround`, i.e. block
+        // collision.
     }
 
     /// `client_tick_end`.
@@ -377,6 +395,26 @@ impl Movement {
         }
         self.received_movement_this_tick = false;
         self.received_position_this_tick = false;
+    }
+
+    /// A packet listener can keep rejecting positions beyond the sent terrain without
+    /// correcting a spectator. Bring the client back into its view before it flies on.
+    pub(super) fn sync_filtered_flight(
+        &mut self,
+        free_flight: bool,
+        body: &mut Body,
+        sink: &dyn PacketSink,
+    ) {
+        if !free_flight
+            || self.passenger
+            || self.changing_dimension
+            || self.awaiting_teleport()
+            || !self.has_client_loaded()
+        {
+            self.dropped_position_ticks = 0;
+        } else if self.dropped_position_ticks >= 3 {
+            self.teleport(body, body.pos, body.y_rot, body.x_rot, sink);
+        }
     }
 
     /// `ServerGamePacketListenerImpl.teleport` to an absolute position and rotation.
@@ -395,7 +433,8 @@ impl Movement {
     /// coordinate or angle of `pos`, `y_rot` and `x_rot` is an offset from the current value.
     /// The client gets the values as they are; the server applies them
     /// (`PositionMoveRotation.calculateAbsolute`). The velocity is cleared except for the
-    /// relative delta components.
+    /// relative delta components, which keep the client's last movement (`getKnownMovement`,
+    /// not the server's own motion of the player).
     ///
     /// [`relative`]: soulshale_protocol::packets::play::clientbound::relative
     pub fn teleport_relative(
@@ -408,19 +447,12 @@ impl Movement {
         sink: &dyn PacketSink,
     ) {
         use soulshale_protocol::packets::play::clientbound::relative;
+        // An absolute value is added to an offset of 0 as well, which turns -0.0 into 0.0.
         let rel = |flag: i32, current: f64, value: f64| {
-            if relatives & flag != 0 {
-                current + value
-            } else {
-                value
-            }
+            (if relatives & flag != 0 { current } else { 0.0 }) + value
         };
         let rel_f = |flag: i32, current: f32, value: f32| {
-            if relatives & flag != 0 {
-                current + value
-            } else {
-                value
-            }
+            (if relatives & flag != 0 { current } else { 0.0 }) + value
         };
         // `teleportSetPosition`: `clearMovementThisTick`.
         self.path.clear();
@@ -435,16 +467,28 @@ impl Movement {
             rel(relative::Y, current.y, pos.y),
             rel(relative::Z, current.z, pos.z),
         );
-        body.velocity = Vec3::new(
-            rel(relative::DELTA_X, body.velocity.x, 0.0),
-            rel(relative::DELTA_Y, body.velocity.y, 0.0),
-            rel(relative::DELTA_Z, body.velocity.z, 0.0),
-        );
         let (abs_y, abs_x) = (
             rel_f(relative::Y_ROT, body.y_rot, y_rot),
             rel_f(relative::X_ROT, body.x_rot, x_rot),
         );
+        // `PositionMoveRotation.of(player)`: the current motion is the known movement.
+        let known = self.known_movement;
+        let velocity = if relatives & relative::ROTATE_DELTA != 0 {
+            rotate_delta(
+                known,
+                body.y_rot - abs_y,
+                body.x_rot - abs_x.clamp(-90.0, 90.0),
+            )
+        } else {
+            known
+        };
+        body.velocity = Vec3::new(
+            rel(relative::DELTA_X, velocity.x, 0.0),
+            rel(relative::DELTA_Y, velocity.y, 0.0),
+            rel(relative::DELTA_Z, velocity.z, 0.0),
+        );
         snap_rotation(body, abs_y, abs_x);
+        self.dropped_position_ticks = 0;
         self.awaiting_position = Some(body.pos);
         sink.send(&PlayerPosition {
             teleport_id: self.awaiting_teleport,
@@ -465,20 +509,16 @@ impl Movement {
     /// `updateAwaitingTeleport`: `true` while a teleport is unconfirmed (it is sent again
     /// after 20 ticks).
     fn update_awaiting_teleport(&mut self, body: &mut Body, sink: &dyn PacketSink) -> bool {
-        match self.awaiting_position {
-            Some(pos) => {
-                if self.tick_count.wrapping_sub(self.awaiting_teleport_time) > TELEPORT_RESEND_TICKS
-                {
-                    self.awaiting_teleport_time = self.tick_count;
-                    let (y_rot, x_rot) = (body.y_rot, body.x_rot);
-                    self.teleport(body, pos, y_rot, x_rot, sink);
-                }
-                true
-            }
-            None => {
+        if let Some(pos) = self.awaiting_position {
+            if self.tick_count.wrapping_sub(self.awaiting_teleport_time) > TELEPORT_RESEND_TICKS {
                 self.awaiting_teleport_time = self.tick_count;
-                false
+                let (y_rot, x_rot) = (body.y_rot, body.x_rot);
+                self.teleport(body, pos, y_rot, x_rot, sink);
             }
+            true
+        } else {
+            self.awaiting_teleport_time = self.tick_count;
+            false
         }
     }
 
@@ -506,6 +546,9 @@ impl Movement {
             clamp_horizontal(target.z),
         );
         self.last_good = target;
+        // `hasChangedDimension`.
+        self.changing_dimension = false;
+        self.dropped_position_ticks = 0;
         self.awaiting_position = None;
         self.position_change(
             reached,
@@ -537,6 +580,7 @@ impl Movement {
             if self.received_position_this_tick {
                 return Err(Kick::invalid_movement());
             }
+            self.dropped_position_ticks = 0;
             self.received_position_this_tick = true;
         }
         if self.tick_count == 0 {
@@ -610,11 +654,47 @@ impl Movement {
             })
     }
 
-    /// `shouldCheckPlayerMovement`: the game rules, and the server's own switches on top.
-    fn should_check_movement(ctx: MoveContext<'_>, fall_flying: bool) -> bool {
-        ctx.movement_check
-            && ctx.rules.too_fast_check
-            && (!fall_flying || (ctx.elytra_movement_check && ctx.rules.elytra_too_fast_check))
+    /// `shouldCheckPlayerMovement`: not for an exempt player (`isSingleplayerOwner`), not
+    /// while changing dimension, then the `player_movement_check` and `elytra_movement_check`
+    /// game rules.
+    fn should_check_movement(&self, ctx: MoveContext<'_>, fall_flying: bool) -> bool {
+        !ctx.too_fast_exempt
+            && !self.changing_dimension
+            && ctx.movement_check
+            && (!fall_flying || ctx.elytra_movement_check)
+    }
+
+    /// The speed check subtracts the current velocity. When a batch crosses its distance
+    /// limit, earlier jumps and collisions must have run before checking the next move.
+    pub(super) fn needs_move_effects(
+        &self,
+        packet: &soulshale_protocol::sets::ServerboundPlay,
+        ctx: MoveContext<'_>,
+        fall_flying: bool,
+    ) -> bool {
+        use soulshale_protocol::sets::ServerboundPlay;
+        if self.moves.is_empty()
+            || !ctx.runs_normally
+            || !self.should_check_movement(ctx, fall_flying)
+        {
+            return false;
+        }
+        let target = match packet {
+            ServerboundPlay::MovePlayerPos(p) => Vec3::new(p.x, p.y, p.z),
+            ServerboundPlay::MovePlayerPosRot(p) => Vec3::new(p.x, p.y, p.z),
+            _ => return false,
+        };
+        let limit = if fall_flying { 300.0 } else { 100.0 };
+        target.distance_to_sqr(self.first_good) > limit
+            && self.last_good.distance_to_sqr(self.first_good) <= limit
+    }
+
+    /// `ctx` with no "moved wrongly" check while changing dimension (`isChangingDimension`).
+    fn while_changing_dimension<'c>(&self, ctx: MoveContext<'c>) -> MoveContext<'c> {
+        MoveContext {
+            no_wrong_move_check: ctx.no_wrong_move_check || self.changing_dimension,
+            ..ctx
+        }
     }
 
     /// `handlePlayerPositionChange` without vehicles.
@@ -630,6 +710,7 @@ impl Movement {
         ctx: MoveContext<'_>,
         sink: &dyn PacketSink,
     ) {
+        let ctx = self.while_changing_dimension(ctx);
         let target = Vec3::new(
             clamp_horizontal(requested.x),
             clamp_vertical(requested.y),
@@ -652,8 +733,8 @@ impl Movement {
             let mut delta_packets = self
                 .received_move_packets
                 .wrapping_sub(self.known_move_packets);
-            let real_time =
-                ctx.rules.too_fast_lag_compensation && self.spend_lag_allowance(Instant::now());
+            let real_time = ctx.rules.too_fast_lag_compensation
+                && self.spend_lag_allowance(soulshale_platform::time::now());
             if delta_packets > 5 && !(real_time && delta_packets <= LAG_BURST_PACKETS.cast_signed())
             {
                 log::debug!(
@@ -661,7 +742,7 @@ impl Movement {
                 );
                 delta_packets = 1;
             }
-            if Self::should_check_movement(ctx, body.fall_flying) {
+            if self.should_check_movement(ctx, body.fall_flying) {
                 let meters_per_tick: f32 = if body.fall_flying { 300.0 } else { 100.0 };
                 let limit = f64::from(
                     meters_per_tick * f32::from(i16::try_from(delta_packets).unwrap_or(1)),
@@ -700,8 +781,17 @@ impl Movement {
             target.z - self.last_good.z,
         );
         let moved_upwards = delta.y > 0.0;
+        // `oyDist`: the reported height change, before a stuck block slows the move.
+        let reported_dy = delta.y;
         let stands_on_something = self.floating.player_below;
-        let (mut allowed, moved_to) = self.collision_allows(body, target, delta, ctx);
+        let stuck = !ctx.no_physics && self.stuck.length_sqr() > 1.0e-7;
+        let delta = self.stuck_move(body, delta, ctx.no_physics);
+        let (mut allowed, moved_to, hit, delta) = self.collision_allows(body, target, delta, ctx);
+        if on_ground && !stands_on_something {
+            // After `player.move`: the box where it took the player (`noPhysics`: all of it).
+            let at = moved_to.unwrap_or(if ctx.no_physics { target } else { from });
+            self.force_send_support_blocks(at, ctx, sink);
+        }
         let mut warn = true;
         if !allowed && let Some(f) = ctx.fail_move {
             (allowed, warn) = f(1, from, target);
@@ -732,22 +822,20 @@ impl Movement {
                 accepted: false,
                 sprinting: false,
                 y_rot: jump_y_rot,
+                known_movement: self.known_movement,
+                stuck,
+                collision: hit,
             });
             return;
         }
         let jump_y_rot = body.y_rot;
-        body.pos = Vec3::new(
-            clamp_horizontal(target.x),
-            target.y,
-            clamp_horizontal(target.z),
-        );
+        body.pos = target;
         snap_rotation(body, y_rot, x_rot);
-        // `clientIsFloating`: its `yDist` is the reported move, kept before the move zeroes
-        // it, so a falling player never floats (#621).
-        self.floating.player = delta.y >= -0.03125
+        // `clientIsFloating`: its `oyDist` is the reported move, kept before the move (and
+        // the stuck speed) changes it, so a falling player never floats.
+        self.floating.player = reported_dy >= -0.03125
             && !stands_on_something
             && !ctx.allow_flight
-            && ctx.rules.flying_kick
             && !ctx.may_fly
             && !body.fall_flying
             && ctx.blocks.is_some_and(|blocks| {
@@ -756,6 +844,7 @@ impl Movement {
         body.on_ground = on_ground;
         body.horizontal_collision = horizontal_collision;
         self.last_good = body.pos;
+        let known_movement = self.known_movement;
         // `handlePlayerKnownMovement`.
         self.known_movement = Vec3::new(
             body.pos.x - from.x,
@@ -773,7 +862,48 @@ impl Movement {
             accepted: true,
             sprinting: false,
             y_rot: jump_y_rot,
+            stuck,
+            collision: hit,
+            known_movement,
         });
+    }
+
+    /// `forceSendPlayerSupportBlocks`: a client on the ground where the server's last move of
+    /// the player collided with nothing below gets the blocks under the corners of its box
+    /// again, at most once per [`SUPPORT_BLOCKS_INTERVAL`] ticks.
+    fn force_send_support_blocks(&mut self, at: Vec3, ctx: MoveContext<'_>, sink: &dyn PacketSink) {
+        use soulshale_base::math::floor;
+        if self.tick_count
+            < self
+                .last_supported_blocks_send
+                .wrapping_add(SUPPORT_BLOCKS_INTERVAL)
+        {
+            return;
+        }
+        self.last_supported_blocks_send = self.tick_count;
+        log::debug!("Player standing on air - force-sending blocks below");
+        let Some(resend) = ctx.resend_block else {
+            return;
+        };
+        let bb = ctx.dims.bounding_box(at);
+        let y = floor(bb.min_y - f64::from(1.0e-5_f32));
+        let mut sent: [Option<BlockPos>; 4] = [None; 4];
+        let corners = [
+            (bb.min_x, bb.min_z),
+            (bb.max_x, bb.min_z),
+            (bb.min_x, bb.max_z),
+            (bb.max_x, bb.max_z),
+        ];
+        for (slot, (x, z)) in corners.into_iter().enumerate() {
+            let pos = BlockPos::new(floor(x), y, floor(z));
+            if sent.contains(&Some(pos)) {
+                continue;
+            }
+            if let Some(s) = sent.get_mut(slot) {
+                *s = Some(pos);
+            }
+            resend(pos, sink);
+        }
     }
 
     /// The collision part of `handlePlayerPositionChange`: `player.move` by `delta` from the
@@ -788,16 +918,21 @@ impl Movement {
         target: Vec3,
         delta: Vec3,
         ctx: MoveContext<'_>,
-    ) -> (bool, Option<Vec3>) {
-        self.floating.player_below = false;
+    ) -> (bool, Option<Vec3>, Option<MoveCollision>, Vec3) {
+        // `movedVertically`: only then does `Entity.move` set `verticalCollisionBelow`
+        // (`noPhysics` always clears it); a move nothing collides collides with nothing.
+        let moved_vertically = delta.y.abs() > 0.0;
         if ctx.no_physics {
-            return (true, None);
+            self.floating.player_below = false;
+            return (true, None, None, delta);
         }
         let Some(blocks) = ctx.blocks else {
-            return (true, Some(target));
+            self.floating.player_below &= !moved_vertically;
+            return (true, Some(target), None, delta);
         };
         if !ctx.rules.wrong_movement_check {
-            return (true, Some(target));
+            self.floating.player_below &= !moved_vertically;
+            return (true, Some(target), None, delta);
         }
         let input = CollideInput {
             pos: body.pos,
@@ -806,6 +941,7 @@ impl Movement {
             delta,
             dims: ctx.dims,
             no_wrong_move_check: ctx.no_wrong_move_check,
+            edge_fall: ctx.staying_on_surface.then_some(ctx.fall_distance),
         };
         // `getEntityCollisions` of the move, `noCollision` and `isEntityCollidingWithAnythingNew`:
         // with entities to collide with, the move collides anew (the answers worked out ahead
@@ -836,8 +972,23 @@ impl Movement {
         if let Some(on_ground) = answer.on_ground {
             body.on_ground = on_ground;
         }
-        self.floating.player_below = answer.below;
-        (answer.allowed, answer.moved_to)
+        if moved_vertically {
+            self.floating.player_below = answer.below;
+        }
+        // `movedVertically`: only then does `Entity.move` set the ground state either.
+        let collision = MoveCollision {
+            to: answer.moved_to.unwrap_or(body.pos),
+            movement: answer.movement,
+            vertical: moved_vertically,
+            below: answer.below,
+            delta: answer.delta,
+        };
+        (
+            answer.allowed,
+            answer.moved_to,
+            Some(collision),
+            answer.delta,
+        )
     }
 
     /// Works out the collisions of the moves in `packets` ahead, read-only and on any
@@ -855,6 +1006,7 @@ impl Movement {
         out: &mut MovesAhead,
     ) {
         use soulshale_protocol::sets::ServerboundPlay;
+        let ctx = self.while_changing_dimension(ctx);
         out.stamp = None;
         out.len = 0;
         let Some(blocks) = ctx.blocks else {
@@ -914,6 +1066,7 @@ impl Movement {
                 delta,
                 dims: ctx.dims,
                 no_wrong_move_check: ctx.no_wrong_move_check,
+                edge_fall: ctx.staying_on_surface.then_some(ctx.fall_distance),
             };
             let answer = input.collide(blocks, &[]);
             *slot = (input, answer);
@@ -965,6 +1118,8 @@ struct CollideInput {
     delta: Vec3,
     dims: soulshale_world::entity::Dimensions,
     no_wrong_move_check: bool,
+    /// The fall distance of a player whose moves back off from edges; `None`: they do not.
+    edge_fall: Option<f64>,
 }
 
 impl Default for CollideInput {
@@ -979,6 +1134,7 @@ impl Default for CollideInput {
                 height: 0.0,
             },
             no_wrong_move_check: false,
+            edge_fall: None,
         }
     }
 }
@@ -993,6 +1149,10 @@ struct Collided {
     on_ground: Option<bool>,
     /// `verticalCollisionBelow` of the move.
     below: bool,
+    /// The collided movement.
+    movement: Vec3,
+    /// The motion `Entity.move` collided ([`super::edge::back_off`] may have cut it).
+    delta: Vec3,
 }
 
 impl CollideInput {
@@ -1006,6 +1166,7 @@ impl CollideInput {
             && self.dims.width.to_bits() == other.dims.width.to_bits()
             && self.dims.height.to_bits() == other.dims.height.to_bits()
             && self.no_wrong_move_check == other.no_wrong_move_check
+            && self.edge_fall.map(f64::to_bits) == other.edge_fall.map(f64::to_bits)
     }
 
     /// `player.move` by `delta` from `pos`, then the "moved wrongly" and
@@ -1013,19 +1174,36 @@ impl CollideInput {
     /// `solids`: the boxes of the entities the player collides with around the move.
     fn collide(&self, blocks: &dyn crate::mob::physics::Blocks, solids: &[Aabb]) -> Collided {
         use crate::mob::physics;
-        let (pos, delta, target) = (self.pos, self.delta, self.target);
+        let (pos, target) = (self.pos, self.target);
         let old_box = self.dims.bounding_box(pos);
+        // `maybeBackOffFromEdge` before the collision; the move goes on with its motion.
+        let delta = match self.edge_fall {
+            Some(fall_distance) => {
+                let edge = super::edge::Edge {
+                    on_ground: self.on_ground,
+                    fall_distance,
+                    max_step: PLAYER_STEP_HEIGHT,
+                };
+                super::edge::back_off(blocks, solids, old_box, self.delta, edge)
+            }
+            None => self.delta,
+        };
         let mut scratch = Vec::new();
         // `Entity.move(MoverType.PLAYER, delta)`: the entities around
         // `box.expandTowards(movement)`.
+        // The player's own collision context (`CollisionContext.of(player)`): scaffolding
+        // beside it lets it through.
         let movement = if solids.is_empty() {
-            physics::collide(
+            physics::collide_in_context(
                 blocks,
                 old_box,
                 delta,
                 PLAYER_STEP_HEIGHT,
                 self.on_ground,
                 &mut scratch,
+                false,
+                physics::SnowCollision::None,
+                true,
             )
         } else {
             let area = old_box
@@ -1045,7 +1223,7 @@ impl CollideInput {
                 &mut scratch,
                 false,
                 physics::SnowCollision::None,
-                false,
+                true,
                 &near,
             )
         };
@@ -1087,6 +1265,8 @@ impl CollideInput {
                 .then_some(delta.y != movement.y && delta.y < 0.0),
             // The same; the collision only shortens a move.
             below: delta.y < 0.0 && movement.y > delta.y,
+            movement,
+            delta,
         }
     }
 }
@@ -1110,8 +1290,8 @@ pub fn checked_place(place: &crate::hooks::Place) -> Option<(Vec3, f32, f32)> {
     ))
 }
 
-/// Bukkit's `PlayerTeleportEvent` (`soulshale_abi::events::event::PLAYER_TELEPORT`) of the player
-/// `id` going to `to`, `cause` from `soulshale_abi::events::teleport_cause`: `None` when a plugin
+/// Bukkit's `PlayerTeleportEvent` (`crate::hooks::EventKind::PlayerTeleport`) of the player
+/// `id` going to `to`, `cause` from `crate::hooks::codes::teleport_cause`: `None` when a plugin
 /// cancelled it, else the destination: a handler's checked and clamped ([`checked_place`];
 /// `world` set for another world, which only callers that can move players between worlds
 /// honour). Without hooks or a listener `to` comes back at once. Handlers read `world` (the
@@ -1123,7 +1303,7 @@ pub fn teleport_event(
     cause: u32,
     to: crate::hooks::Place,
 ) -> Option<crate::hooks::Place> {
-    let kind = soulshale_abi::events::event::PLAYER_TELEPORT;
+    let kind = crate::hooks::EventKind::PlayerTeleport;
     let Some(hooks) = hooks.filter(|h| h.wants(kind)) else {
         return Some(to);
     };
@@ -1167,7 +1347,7 @@ pub fn teleport_event(
 ///
 /// [`relative`]: soulshale_protocol::packets::play::clientbound::relative
 pub fn teleport_within_world(
-    ents: &mut crate::entities::Entities,
+    ents: &mut crate::state::Entities,
     id: soulshale_world::entity::EntityId,
     pos: Vec3,
     y_rot: f32,
@@ -1203,6 +1383,13 @@ pub fn teleport_within_world(
         entity.set_pos(body.pos);
         entity.set_velocity(body.velocity);
         entity.set_old_pos();
+        // `teleportSetPosition`: `setYRot`, `setYHeadRot` and `setXRot` of the absolute
+        // rotation (a relative 0 turns -0.0 into 0.0, a plugin's turn applies).
+        entity.set_rot(soulshale_world::entity::Rotation {
+            y_rot: body.y_rot,
+            x_rot: body.x_rot,
+            y_head_rot: body.y_rot,
+        });
     }
     Some(body.pos)
 }

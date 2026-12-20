@@ -8,11 +8,11 @@ use soulshale_data::entity::ids;
 use soulshale_nbt::{Compound, Tag};
 
 use super::super::state_mut;
-use crate::level::Level;
 use crate::mob::fam::SpawnReason;
 use crate::mob::spawn::{self, SpawnTable};
 use crate::mob::{Environment, Kind, MobData};
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Level;
 
 /// `WanderingTraderData` (saved as `minecraft:wandering_trader`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,7 +167,10 @@ fn spawn(level: &mut Level, s: &mut TraderSpawner, input: &TraderInput<'_>) -> b
     if biome.is_some_and(|b| b.is("minecraft:without_wandering_trader_spawns")) {
         return false;
     }
-    let mut trader = MobData::new(Kind::WanderingTrader, crate::mob::new_entity_seed());
+    let mut trader = MobData::new(
+        Kind::WanderingTrader,
+        crate::seeds::new_entity_seed(&level.seeds),
+    );
     let trader_id = spawn_event(level, input, &mut trader, pos);
     for _ in 0..2 {
         let at = level.entities.store.get(trader_id).map_or(pos, |e| {
@@ -175,7 +178,10 @@ fn spawn(level: &mut Level, s: &mut TraderSpawner, input: &TraderInput<'_>) -> b
             BlockPos::containing(p.x, p.y, p.z)
         });
         if let Some(lpos) = find_spawn_position(level, s, at, 4) {
-            let mut llama = MobData::new(Kind::TraderLlama, crate::mob::new_entity_seed());
+            let mut llama = MobData::new(
+                Kind::TraderLlama,
+                crate::seeds::new_entity_seed(&level.seeds),
+            );
             let llama_id = spawn_event(level, input, &mut llama, lpos);
             // `setLeashedTo(trader, true)`.
             level.entities.set_leash(llama_id, trader_id);

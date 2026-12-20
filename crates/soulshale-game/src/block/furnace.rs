@@ -14,41 +14,16 @@
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::LIT;
 use soulshale_data::item::ids as items;
 use soulshale_nbt::{Compound, Tag};
-use soulshale_protocol::text::Component;
-use soulshale_worldgen::behaviour::StateExt;
 
 use crate::item::{self, ItemStack};
-use crate::level::{BlockEntity, Level};
 use crate::recipe::{CookingKind, Recipes};
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
-/// The data of a furnace block entity.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Furnace {
-    /// Input, fuel, result.
-    pub items: [ItemStack; 3],
-    /// Which recipes it cooks.
-    pub kind: CookingKind,
-    /// `litTimeRemaining`.
-    pub lit_time_remaining: i32,
-    /// `litTotalTime`.
-    pub lit_total_time: i32,
-    /// `cookingTimer`.
-    pub cooking_timer: i32,
-    /// `cookingTotalTime`.
-    pub cooking_total_time: i32,
-    /// `speedMultiplier` of the burning fuel.
-    pub speed: f32,
-    /// `recipesUsed`: recipe id → items cooked since the experience was last collected.
-    pub recipes_used: Vec<(String, i32)>,
-    /// `CustomName`.
-    pub custom_name: Option<Component>,
-    /// `lock` (`LockCode`).
-    pub lock: Option<soulshale_nbt::Tag>,
-    /// Paper's `cookSpeedMultiplier` (a plugin's, saved as [`COOK_SPEED_KEY`]), 1 by default.
-    pub cook_speed: f64,
-}
+pub use crate::state::block::furnace::Furnace;
 
 /// Paper's saved key of [`Furnace::cook_speed`].
 pub const COOK_SPEED_KEY: &str = "Paper.CookSpeedMultiplier";
@@ -104,12 +79,16 @@ impl Furnace {
     }
 
     /// Sets Paper's cook speed multiplier; a running cooking keeps its progress ratio.
-    pub fn set_cook_speed(&mut self, multiplier: f64) {
+    pub fn set_cook_speed(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        multiplier: f64,
+    ) {
         self.cook_speed = multiplier;
         if self.items[0].is_empty() {
             return;
         }
-        if let Some(data) = crate::player::play::game_data() {
+        if let Some(data) = game_data {
             let total = self.total_cook_time_for_input(&data.recipes);
             if self.cooking_total_time > 0 {
                 let ratio = f64::from(self.cooking_timer) / f64::from(self.cooking_total_time);
@@ -128,7 +107,12 @@ impl Furnace {
     }
 
     /// `setItem(slot, stack)`: a new kind of input restarts the cooking.
-    pub fn set_item(&mut self, slot: usize, mut stack: ItemStack) {
+    pub fn set_item(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        slot: usize,
+        mut stack: ItemStack,
+    ) {
         let Some(old) = self.items.get(slot) else {
             return;
         };
@@ -143,7 +127,7 @@ impl Furnace {
         }
         if slot == 0
             && !same
-            && let Some(data) = crate::player::play::game_data()
+            && let Some(data) = game_data
         {
             self.cooking_total_time = self.total_cook_time_for_input(&data.recipes);
             self.cooking_timer = 0;
@@ -245,7 +229,8 @@ fn can_burn(items: &[ItemStack; 3], result: &ItemStack) -> bool {
 
 /// `AbstractFurnaceBlockEntity.serverTick`.
 pub fn server_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
-    let Some(data) = crate::player::play::game_data() else {
+    let level_data = level.game_data_arc().cloned();
+    let Some(data) = level_data.as_deref() else {
         return;
     };
     // Unlit, not cooking and missing input or fuel: the tick changes nothing. Read only, so
@@ -258,10 +243,12 @@ pub fn server_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
         return;
     }
     let recipes = &data.recipes;
-    let burn_hooks = level.hooks_for(soulshale_abi::events::event::FURNACE_BURN);
-    let smelt_hooks = level.hooks_for(soulshale_abi::events::event::FURNACE_SMELT);
-    let start_hooks = level.hooks_for(soulshale_abi::events::event::FURNACE_START_SMELT);
-    let Some(BlockEntity::Furnace(furnace)) = level.block_entity_mut(pos) else {
+    let burn_hooks = level.hooks_for(crate::hooks::EventKind::FurnaceBurn);
+    let smelt_hooks = level.hooks_for(crate::hooks::EventKind::FurnaceSmelt);
+    let start_hooks = level.hooks_for(crate::hooks::EventKind::FurnaceStartSmelt);
+    // The timers are no slots: only a tick that changes the stacks (`changed`) counts as a
+    // change for the hoppers at the furnace.
+    let Some(BlockEntity::Furnace(furnace)) = level.block_entities.get_mut_unchanged(pos) else {
         return;
     };
     let mut changed = false;
@@ -336,7 +323,7 @@ pub fn server_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
                             furnace.cooking_total_time = crate::inventory_events::cook_start(
                                 &**hooks,
                                 crate::hooks::HookWorld::NONE,
-                                soulshale_abi::events::event::FURNACE_START_SMELT,
+                                crate::hooks::EventKind::FurnaceStartSmelt,
                                 pos,
                                 state,
                                 &furnace.items[0],
@@ -382,10 +369,11 @@ pub fn server_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
     let mut state = state;
     if was_lit != is_lit {
         changed = true;
-        state = state.set_flag("lit", is_lit);
+        state = state.set(LIT, is_lit);
         level.set_block_and_update(pos, state);
     }
     if changed {
+        level.block_entities.mark_changed(pos);
         super::container::set_changed(level, pos);
     }
 }
@@ -430,7 +418,7 @@ fn burn_event(
         state: Some(state),
         item: crate::hooks::item_snbt(fuel),
         value: i64::from(burn_time),
-        ..crate::hooks::Event::new(soulshale_abi::events::event::FURNACE_BURN)
+        ..crate::hooks::Event::new(crate::hooks::EventKind::FurnaceBurn)
     };
     hooks.event(crate::hooks::HookWorld::NONE, &mut ev);
     if ev.cancelled {
@@ -453,7 +441,7 @@ fn smelt_event(
         state: Some(state),
         other_item: crate::hooks::item_snbt(&items[0]),
         item: crate::hooks::item_snbt(result),
-        ..crate::hooks::Event::new(soulshale_abi::events::event::FURNACE_SMELT)
+        ..crate::hooks::Event::new(crate::hooks::EventKind::FurnaceSmelt)
     };
     hooks.event(crate::hooks::HookWorld::NONE, &mut ev);
     if ev.cancelled {
@@ -469,8 +457,9 @@ fn smelt_event(
 /// The experience the furnace at `pos` gives when its result is taken or it is removed: one
 /// reward per used recipe, each awarded on its own.
 pub fn pop_experience(level: &mut Level, pos: BlockPos) -> Vec<i32> {
+    let level_data = level.game_data_arc().cloned();
     let mut out = Vec::new();
-    let Some(data) = crate::player::play::game_data() else {
+    let Some(data) = level_data.as_deref() else {
         return out;
     };
     let mut furnace = match level.block_entity_mut(pos) {
@@ -498,7 +487,8 @@ fn experience_reward(count: i32, experience: f32, random: &mut dyn FnMut() -> f3
 /// `getRecipesToAwardAndPopExperience(level, at)`: per used recipe its reward (the level's
 /// random) and then its orbs (`ExperienceOrb.award`), in turn.
 pub fn award_experience(level: &mut Level, pos: BlockPos, at: Vec3) {
-    let Some(data) = crate::player::play::game_data() else {
+    let level_data = level.game_data_arc().cloned();
+    let Some(data) = level_data.as_deref() else {
         return;
     };
     let used = match level.block_entity_mut(pos) {

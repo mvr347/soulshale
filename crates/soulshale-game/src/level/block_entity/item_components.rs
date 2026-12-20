@@ -4,10 +4,11 @@ use super::super::Level;
 use super::{BlockEntity, update_tag};
 use crate::item::ItemStack;
 use soulshale_base::BlockPos;
+use soulshale_block::StateExt;
+use soulshale_data::block::property::{COPPER_GOLEM_POSE, HONEY_LEVEL, LEVEL, TEST_BLOCK_MODE};
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::components::ids as components;
 use soulshale_protocol::text::Component;
-use soulshale_worldgen::behaviour::StateExt;
 
 /// `BlockEntity.collectComponents`: the value of component `id` the block entity puts on the
 /// item it drops (loot `copy_components`), as a wire value: its own (implicit) value, else the
@@ -21,8 +22,8 @@ pub fn collect_component_with(
         return Some(v);
     }
     let kept = kept?;
-    let name = crate::item_nbt::component_type_name(id)?;
-    crate::item_nbt::component_from_nbt(id, kept.get(name)?)
+    let name = soulshale_item::item_nbt::component_type_name(id)?;
+    soulshale_item::item_nbt::component_from_nbt(id, kept.get(name)?)
 }
 
 /// The `"components"` of saved block entity data.
@@ -68,7 +69,7 @@ fn kept_of(stack: &ItemStack, sign: bool) -> Option<Compound> {
             kept.removed.remove(i);
         }
     }
-    let (nbt, _) = crate::item_nbt::patch_to_nbt(&kept);
+    let (nbt, _) = soulshale_item::item_nbt::patch_to_nbt(&kept);
     (!nbt.is_empty()).then_some(nbt)
 }
 
@@ -101,8 +102,8 @@ pub fn collect_component(entity: &BlockEntity, id: u16) -> Option<Box<[u8]>> {
         BlockEntity::Beehive(hive) => hive.component(id),
         // `components()` of a statue: what it kept from the placed item or the golem's name.
         BlockEntity::CopperGolemStatue(kept) => {
-            let name = crate::item_nbt::component_type_name(id)?;
-            crate::item_nbt::component_from_nbt(id, kept.as_deref()?.get(name)?)
+            let name = soulshale_item::item_nbt::component_type_name(id)?;
+            soulshale_item::item_nbt::component_from_nbt(id, kept.as_deref()?.get(name)?)
         }
         BlockEntity::Sign(sign) => match id {
             components::SIGN_TEXT_FRONT => sign.front.component(id),
@@ -280,7 +281,7 @@ fn apply_item_components(level: &mut Level, pos: BlockPos, stack: &ItemStack) {
                 for id in [components::BLOCK_ENTITY_DATA, components::BLOCK_STATE] {
                     patch.unset(id);
                 }
-                let (nbt, _) = crate::item_nbt::patch_to_nbt(&patch);
+                let (nbt, _) = soulshale_item::item_nbt::patch_to_nbt(&patch);
                 (!nbt.is_empty()).then(|| Box::new(nbt))
             });
         }
@@ -361,19 +362,18 @@ const LEGACY_WIRE_PREFIX: &str = "vanillite:";
 
 /// Stores a component value under `key` in its persistent form (or its wire bytes).
 pub fn save_component(out: &mut Compound, key: &str, type_id: u16, wire: &[u8]) {
-    match crate::item_nbt::component_to_nbt(type_id, wire) {
-        Some(tag) => out.insert(key, tag),
-        None => {
-            let bytes: Vec<i8> = wire.iter().map(|b| i8::from_ne_bytes([*b])).collect();
-            out.insert(format!("{WIRE_PREFIX}{key}"), Tag::ByteArray(bytes));
-        }
+    if let Some(tag) = soulshale_item::item_nbt::component_to_nbt(type_id, wire) {
+        out.insert(key, tag);
+    } else {
+        let bytes: Vec<i8> = wire.iter().map(|b| i8::from_ne_bytes([*b])).collect();
+        out.insert(format!("{WIRE_PREFIX}{key}"), Tag::ByteArray(bytes));
     }
 }
 
 /// Reads what [`save_component`] stored; invalid values read as none.
 pub fn load_component(nbt: &Compound, key: &str, type_id: u16) -> Option<Box<[u8]>> {
     if let Some(tag) = nbt.get(key) {
-        return crate::item_nbt::component_from_nbt(type_id, tag);
+        return soulshale_item::item_nbt::component_from_nbt(type_id, tag);
     }
     let Some(Tag::ByteArray(bytes)) = nbt
         .get(&format!("{WIRE_PREFIX}{key}"))
@@ -402,8 +402,8 @@ pub(crate) fn fastutil_map_order(keys: &[BlockPos]) -> Vec<usize> {
             .wrapping_add(pos.z.wrapping_mul(31))
             .wrapping_mul(31)
             .wrapping_add(pos.x)
-            .wrapping_mul(0x9E37_79B9_u32 as i32);
-        (h ^ ((h as u32) >> 16) as i32) as u32 as usize
+            .wrapping_mul((0x9E37_79B9_u32).cast_signed());
+        (h ^ (h.cast_unsigned() >> 16).cast_signed()).cast_unsigned() as usize
     };
     // `HashCommon.arraySize(expected, 0.75)` and `maxFill(n, 0.75)`.
     let array_size = |expected: usize| (expected * 4).div_ceil(3).next_power_of_two().max(2);
@@ -442,6 +442,37 @@ pub(crate) fn fastutil_map_order(keys: &[BlockPos]) -> Vec<usize> {
         }
     }
     slots.into_iter().rev().flatten().collect()
+}
+
+/// The indices of `keys` in the order Vanilla creates pending block entities: put one after
+/// the other into the `ProtoChunk`'s `java.util.HashMap<BlockPos, _>` (a key already present
+/// keeps its place; 16 buckets, doubled beyond three quarters full), copied by `putAll` into
+/// the `LevelChunk`'s new map (`tableSizeFor(ceil(n / 0.75))` buckets) and iterated by bucket
+/// (`Vec3i.hashCode` spread by `HashMap.hash`), insertion order within a bucket. Buckets of
+/// eight or more, which Java turns into trees, do not occur for the block entities of a chunk.
+pub(crate) fn pending_map_order(keys: &[BlockPos]) -> Vec<usize> {
+    let hash = |pos: BlockPos| {
+        let h = pos
+            .y
+            .wrapping_add(pos.z.wrapping_mul(31))
+            .wrapping_mul(31)
+            .wrapping_add(pos.x)
+            .cast_unsigned();
+        (h ^ (h >> 16)) as usize
+    };
+    let mut seen = soulshale_base::hash::FxHashSet::default();
+    let mut order: Vec<usize> = (0..keys.len()).filter(|&i| seen.insert(keys[i])).collect();
+    let n = order.len();
+    let mut proto = 16;
+    while n * 4 > proto * 3 {
+        proto *= 2;
+    }
+    let level = (n * 4).div_ceil(3).next_power_of_two();
+    // Stable sorts: the proto map's order breaks the ties of the level chunk's buckets.
+    for buckets in [proto, level] {
+        order.sort_by_key(|&i| hash(keys[i]) & (buckets - 1));
+    }
+    order
 }
 
 // --- Pick block ------------------------------------------------------------------------------
@@ -487,7 +518,7 @@ pub fn pick_stack(level: &Level, pos: BlockPos, item: u16, include_data: bool) -
             }
         }
         if let Some(kept) = kept {
-            let patch = crate::item_nbt::patch_from_nbt(kept);
+            let patch = soulshale_item::item_nbt::patch_from_nbt(kept);
             for (id, v) in patch.added {
                 stack.set_component(id, v);
             }
@@ -503,10 +534,10 @@ pub fn pick_stack(level: &Level, pos: BlockPos, item: u16, include_data: bool) -
         Some(BlockEntity::Banner(_)) => collect_all(&mut stack),
         Some(BlockEntity::CopperGolemStatue(_)) => {
             collect_all(&mut stack);
-            if let Some(pose) = state.value("copper_golem_pose") {
+            if let Some(pose) = state.get(COPPER_GOLEM_POSE) {
                 stack.set_component(
                     components::BLOCK_STATE,
-                    block_state_property("copper_golem_pose", pose),
+                    block_state_property("copper_golem_pose", pose.name()),
                 );
             }
         }
@@ -520,20 +551,26 @@ pub fn pick_stack(level: &Level, pos: BlockPos, item: u16, include_data: bool) -
     }
     if name == "minecraft:test_block" {
         // `TestBlock.getCloneItemStack`: `setModeOnStack`.
-        if let Some(mode) = state.value("mode") {
-            stack.set_component(components::BLOCK_STATE, block_state_property("mode", mode));
+        if let Some(mode) = state.get(TEST_BLOCK_MODE) {
+            stack.set_component(
+                components::BLOCK_STATE,
+                block_state_property("mode", mode.name()),
+            );
         }
     } else if name == "minecraft:light" {
-        if let Some(l) = state.value("level") {
-            stack.set_component(components::BLOCK_STATE, block_state_property("level", l));
+        if let Some(l) = state.get(LEVEL) {
+            stack.set_component(
+                components::BLOCK_STATE,
+                block_state_property("level", &l.to_string()),
+            );
         }
     } else if include_data
         && matches!(name, "minecraft:beehive" | "minecraft:bee_nest")
-        && let Some(h) = state.value("honey_level")
+        && let Some(h) = state.get(HONEY_LEVEL)
     {
         stack.set_component(
             components::BLOCK_STATE,
-            block_state_property("honey_level", h),
+            block_state_property("honey_level", &h.to_string()),
         );
     }
     if include_data && let Some(entity) = entity {

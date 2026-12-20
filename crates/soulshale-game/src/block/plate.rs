@@ -6,15 +6,22 @@
 //! armor stands (Vanilla's `LivingEntity`). Spectators ignore plates
 //! (`isIgnoringBlockTriggers`).
 
+use crate::actions::{ArmorStand, Game};
+
+use soulshale_base::jcast;
 use soulshale_base::{Aabb, BlockPos, Direction};
+use soulshale_block::PosExt;
+use soulshale_data::block::property::POWERED;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_data::entity::{EntityTypeId, ids as entity_ids};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
 
 use super::{BlockBehaviour, sound_id};
-use crate::level::signal::{power, powered, with_power};
-use crate::level::{Level, SOUND_BLOCKS};
+use crate::output::SOUND_BLOCKS;
+use crate::signal::power;
+use crate::signal::powered;
+use crate::signal::with_power;
+use crate::state::level::Level;
 
 /// What a plate reacts to and how it sounds (`BlockSetType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +81,7 @@ fn signal_for_state(state: BlockState) -> i32 {
 fn set_signal_for_state(state: BlockState, signal: i32) -> BlockState {
     match kind_of(state.block()) {
         Some(Kind::Weighted(_)) => with_power(state, signal),
-        _ => state.set_flag("powered", signal > 0),
+        _ => state.set(POWERED, signal > 0),
     }
 }
 
@@ -92,10 +99,9 @@ fn touch_box(pos: BlockPos) -> Aabb {
     Aabb::new(x + 0.0625, y, z + 0.0625, x + 0.9375, y + 0.25, z + 0.9375)
 }
 
-/// `entity instanceof LivingEntity` by type: exactly the types with attributes (players,
-/// armor stands, mannequins, every mob, also the `misc` ones like villagers and golems).
+/// `entity instanceof LivingEntity` by type ([`EntityTypeId::is_living`]).
 pub fn is_living(kind: EntityTypeId) -> bool {
-    !kind.info().attributes.is_empty()
+    kind.is_living()
 }
 
 /// `entity.isIgnoringBlockTriggers()` together with `EntitySelector.NO_SPECTATORS`: spectators,
@@ -113,12 +119,10 @@ pub fn ignores_block_triggers(level: &Level, id: EntityId) -> bool {
         | entity_ids::TEXT_DISPLAY
         | entity_ids::INTERACTION
         | entity_ids::OMINOUS_ITEM_SPAWNER => true,
-        entity_ids::ARMOR_STAND => ents
-            .mob(id)
-            .is_some_and(crate::decoration::stand::is_marker),
+        entity_ids::ARMOR_STAND => ents.mob(id).is_some_and(Game::is_marker),
         _ => ents
             .player(id)
-            .is_some_and(crate::player::PlayerData::unseen),
+            .is_some_and(crate::state::PlayerData::unseen),
     }
 }
 
@@ -147,8 +151,8 @@ fn signal_strength(level: &Level, state: BlockState, pos: BlockPos) -> i32 {
         Some(Kind::Weighted(max)) => {
             let count = count_entities(level, &aabb, false).min(max);
             if count > 0 {
-                let percent = count.min(max) as f32 / max as f32;
-                (percent * 15.0).ceil() as i32
+                let percent = jcast::i2f(count.min(max)) / jcast::i2f(max);
+                jcast::f2i((percent * 15.0).ceil())
             } else {
                 0
             }
@@ -230,23 +234,15 @@ fn check_pressed(
     let is_pressed = signal > 0;
     if old_signal != signal {
         let new_state = set_signal_for_state(state, signal);
-        level.set_block(pos, new_state, crate::level::update::CLIENTS);
+        level.set_block(pos, new_state, crate::update::CLIENTS);
         update_neighbours(level, pos, state.block());
     }
     if !is_pressed && was_pressed {
         level.play_block_sound(None, pos, click_sound(state, false), SOUND_BLOCKS, 1.0, 1.0);
-        level.game_event_at(
-            source,
-            crate::level::game_event::events().block_deactivate,
-            pos,
-        );
+        level.game_event_at(source, crate::game_events::events().block_deactivate, pos);
     } else if is_pressed && !was_pressed {
         level.play_block_sound(None, pos, click_sound(state, true), SOUND_BLOCKS, 1.0, 1.0);
-        level.game_event_at(
-            source,
-            crate::level::game_event::events().block_activate,
-            pos,
-        );
+        level.game_event_at(source, crate::game_events::events().block_activate, pos);
     }
     if is_pressed {
         level.schedule_block_tick(pos, state.block(), pressed_time(state));
@@ -291,11 +287,11 @@ fn direct_signal(_level: &Level, state: BlockState, _pos: BlockPos, direction: D
 pub fn for_each_inside(
     level: &Level,
     dims: soulshale_world::entity::Dimensions,
-    movements: &[crate::survival::inside::Movement],
+    movements: &[crate::contact_inside::Movement],
     mut each: impl FnMut(BlockPos),
 ) {
     let view = level.view();
-    let walker = crate::survival::inside::Walker {
+    let walker = crate::contact_inside::Walker {
         blocks: &view,
         facts: None,
         dims,
@@ -310,7 +306,7 @@ pub fn for_each_inside(
 }
 
 /// The blocks of [`for_each_inside`] on a way, worked out ahead ([`plates_ahead`]).
-pub type PlatesAhead = crate::survival::inside::WalkAhead<Vec<BlockPos>>;
+pub type PlatesAhead = crate::contact_inside::WalkAhead<Vec<BlockPos>>;
 
 /// The blocks [`check_inside_blocks`] of the player `entity` would walk now, into `out`;
 /// read-only and on any thread.
@@ -339,7 +335,7 @@ pub fn entity_inside_along(
     level: &mut Level,
     entity: EntityId,
     dims: soulshale_world::entity::Dimensions,
-    movements: &[crate::survival::inside::Movement],
+    movements: &[crate::contact_inside::Movement],
     ahead: Option<&PlatesAhead>,
 ) {
     if let Some(cells) = ahead.and_then(|a| a.get(&level.view(), dims, false, movements)) {
@@ -377,6 +373,8 @@ pub fn entity_inside_along(
 /// tripwires and detector rails react through it. `ahead` may have the walk worked out
 /// already ([`plates_ahead`]).
 pub fn check_inside_blocks(level: &mut Level, entity: EntityId, ahead: Option<&PlatesAhead>) {
+    // `stepOn` of the block below.
+    use soulshale_world::entity::EntityFlags;
     // `isAffectedByBlocks`: not spectators.
     if level
         .entities
@@ -393,13 +391,7 @@ pub fn check_inside_blocks(level: &mut Level, entity: EntityId, ahead: Option<&P
     else {
         return;
     };
-    // `stepOn` of the block below; a vanished player's steps trigger nothing.
-    use soulshale_world::entity::EntityFlags;
-    let vanished = level
-        .entities
-        .player(entity)
-        .is_some_and(crate::player::PlayerData::vanished);
-    if flags.contains(EntityFlags::ON_GROUND) && !vanished {
+    if flags.contains(EntityFlags::ON_GROUND) {
         let on = BlockPos::containing(pos.x, pos.y - f64::from(0.2_f32), pos.z);
         // `TurtleEggBlock.stepOn`: careful (sneaking) entities spare the eggs.
         if !flags.contains(EntityFlags::CROUCHING) {
@@ -412,17 +404,14 @@ pub fn check_inside_blocks(level: &mut Level, entity: EntityId, ahead: Option<&P
         .entities
         .player_mut(entity)
         .map(|p| std::mem::take(&mut p.connection.movement.path));
-    match path {
-        Some(mut path) => {
-            crate::survival::inside::finish(&mut path, pos, pos);
-            entity_inside_along(level, entity, dims, &path, ahead);
-            if let Some(p) = level.entities.player_mut(entity) {
-                p.connection.movement.path = path;
-            }
+    if let Some(mut path) = path {
+        crate::contact_inside::finish(&mut path, pos, pos);
+        entity_inside_along(level, entity, dims, &path, ahead);
+        if let Some(p) = level.entities.player_mut(entity) {
+            p.connection.movement.path = path;
         }
-        None => {
-            let still = [crate::survival::inside::Movement::still(pos)];
-            entity_inside_along(level, entity, dims, &still, None);
-        }
+    } else {
+        let still = [crate::contact_inside::Movement::still(pos)];
+        entity_inside_along(level, entity, dims, &still, None);
     }
 }

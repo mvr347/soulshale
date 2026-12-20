@@ -9,12 +9,14 @@
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_block::StateExt;
 use soulshale_data::block::{BlockId, BlockState, ids};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{BlockBehaviour, sound_id};
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{Level, SOUND_BLOCKS};
+use crate::game_events::events;
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
 
 pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
     if block == ids::OPEN_EYEBLOSSOM || block == ids::CLOSED_EYEBLOSSOM {
@@ -28,8 +30,8 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
 /// `EnvironmentAttributes.EYEBLOSSOM_OPEN` at `pos` (`None`: keep the state).
 fn eyeblossom_open(level: &Level, pos: BlockPos) -> Option<bool> {
     level.tri_state_attribute_at(
-        crate::environment::attr::EYEBLOSSOM_OPEN,
-        crate::level::attributes::center(pos),
+        soulshale_gamedata::environment::attr::EYEBLOSSOM_OPEN,
+        crate::game_events::center(pos),
         level.spawner_env.env.eyeblossom_open,
     )
 }
@@ -120,6 +122,6 @@ fn spawn_transform_particle(level: &mut Level, pos: BlockPos, open: bool) {
     );
     let color = if open { 16_545_810 } else { 6_250_335 };
     let duration = (20.0 * lifetime) as i32;
-    let particle = crate::level::particles::trail(target, color, duration);
+    let particle = crate::particles::trail(target, color, duration);
     level.send_particles(particle, start, 1, Vec3::ZERO, 0.0);
 }

@@ -29,8 +29,6 @@ pub struct LevelInfo {
     pub dimension: Identifier,
     /// Network id of the world's dimension type.
     pub dimension_type: i32,
-    /// First 8 bytes of the SHA-256 of the seed (`BiomeManager.obfuscateSeed`).
-    pub hashed_seed: i64,
     /// Superflat world.
     pub is_flat: bool,
     /// Sea level.
@@ -92,6 +90,7 @@ pub fn set_game_mode(
     }
     player.previous_game_mode = Some(player.game_mode);
     player.game_mode = mode;
+    player.connection.movement.dropped_position_ticks = 0;
     // `updatePlayerAbilities`: creative keeps the flying state, unless the player is close
     // above the ground (`changeGameModeForPlayer`).
     player.survival.update_abilities(mode);
@@ -121,7 +120,7 @@ pub fn set_game_mode(
 /// than a block above one (`getAvailableSpaceBelow(1.0) < 1.0`). Entity colliders (boats,
 /// shulkers) and the world border are not counted.
 pub fn in_range_of_ground(
-    level: &crate::level::Level,
+    level: &crate::state::Level,
     id: soulshale_world::entity::EntityId,
 ) -> bool {
     use crate::mob::physics;
@@ -167,9 +166,9 @@ pub fn send_login(
     entity_id: i32,
     player: &PlayerData,
     enforces_secure_chat: bool,
-    rules: &crate::survival::rules::GameRules,
+    rules: &crate::rules::GameRules,
 ) {
-    use crate::survival::rules::Rule;
+    use crate::rules::Rule;
     sink.send_login(soulshale_protocol::frame::encode_body(&Login {
         entity_id,
         hardcore: level.hardcore,
@@ -191,19 +190,13 @@ pub fn spawn_info(level: &LevelInfo, player: &PlayerData) -> SpawnInfo {
     SpawnInfo {
         dimension_type: level.dimension_type,
         dimension: level.dimension.clone(),
-        hashed_seed: level.hashed_seed,
         game_mode: game_mode(player.game_mode),
         previous_game_mode: player.previous_game_mode.map(game_mode),
-        is_debug: false,
         is_flat: level.is_flat,
         last_death_location: player.survival.last_death.as_ref().and_then(|(dim, pos)| {
             Some(GlobalPos {
                 dimension: Identifier::new(dim).ok()?,
-                pos: BlockPos {
-                    x: pos.x,
-                    y: pos.y,
-                    z: pos.z,
-                },
+                pos: *pos,
             })
         }),
         portal_cooldown: player.survival.portal.cooldown,
@@ -291,6 +284,10 @@ pub struct InfoEntry {
 
 /// `ClientboundPlayerInfoUpdatePacket.createPlayerInitializing`.
 pub fn player_info_add<'a>(players: impl IntoIterator<Item = &'a InfoEntry>) -> PlayerInfoUpdate {
+    #[allow(
+        clippy::wildcard_imports,
+        reason = "the flag constants of this module, named like in Vanilla"
+    )]
     use info_action::*;
     PlayerInfoUpdate {
         actions: ADD_PLAYER
@@ -387,7 +384,7 @@ pub fn left_message(display: Component) -> Component {
 mod tests {
     use soulshale_protocol::packets::play::clientbound::SystemChat;
 
-    /// The join and leave messages encode byte-exact like Vanilla 26.3 (captured when Bob
+    /// The join and leave messages encode byte-exact like Vanilla (captured when Bob
     /// joined and was kicked).
     #[test]
     fn join_and_leave_messages_match_vanilla() {
@@ -406,7 +403,7 @@ mod tests {
                 super::left_message(super::display_name("Bob", bob)),
             ),
         ] {
-            let vanilla = std::fs::read(format!("{dir}{file}")).unwrap();
+            let vanilla = soulshale_platform::fs::read(format!("{dir}{file}")).unwrap();
             let body = soulshale_protocol::frame::encode_body(&SystemChat {
                 content: message,
                 overlay: false,

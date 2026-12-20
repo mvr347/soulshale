@@ -10,6 +10,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, RaidActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::ids;
@@ -24,7 +26,7 @@ use crate::mob::goals::{Goal as MobGoal, MeleeKind};
 use crate::mob::kinds::{self, Kind};
 use crate::mob::missile::{MissileData, MissileKind};
 use crate::mob::{MobData, Tick, WorldAction, combat, living, nav, randompos};
-use crate::survival::rules::Rule;
+use crate::rules::Rule;
 
 /// `IronGolem` targets: an `Enemy` that is no creeper.
 fn enemy_not_creeper(t: &Tick<'_, '_>, id: EntityId) -> bool {
@@ -109,7 +111,7 @@ pub(super) fn register_goals(m: &mut MobData) {
 }
 
 /// `EnvironmentAttributes.SNOW_GOLEM_MELTS` at `pos`: the biome's value, else the dimension's.
-fn snow_golem_melts(level: &crate::level::Level, pos: BlockPos) -> bool {
+fn snow_golem_melts(level: &crate::state::Level, pos: BlockPos) -> bool {
     crate::mob::spawn::biome_at(level, pos)
         .and_then(|b| b.snow_golem_melts)
         .unwrap_or(level.settings.snow_golem_melts)
@@ -117,18 +119,16 @@ fn snow_golem_melts(level: &crate::level::Level, pos: BlockPos) -> bool {
 
 /// `ENTITY_BLOCK_FORM` (Bukkit's `EntityBlockFormEvent`) for a snow golem's snow at `pos`.
 fn snow_form_allowed(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
-    let level: &crate::level::Level = t.level;
-    crate::block::hook_events::passes(
-        level,
-        soulshale_abi::events::event::ENTITY_BLOCK_FORM,
-        || crate::hooks::Event {
+    let level: &crate::state::Level = t.level;
+    crate::block::hook_events::passes(level, crate::hooks::EventKind::EntityBlockForm, |base| {
+        crate::hooks::Event {
             pos,
             key: crate::block::hook_events::state_text(level.block(pos)),
             state: Some(ids::SNOW.default_state()),
             entity: t.ents.store.get(t.id).map_or(0, |e| e.uuid()),
-            ..crate::hooks::Event::default()
-        },
-    )
+            ..base
+        }
+    })
 }
 
 /// `SnowGolem.aiStep`: one fire damage per tick where snow golems melt (hot biomes, the
@@ -136,7 +136,7 @@ fn snow_form_allowed(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
 pub(super) fn snow_ai_step(t: &mut Tick<'_, '_>) {
     let at = t.pos();
     if snow_golem_melts(t.level, BlockPos::containing(at.x, at.y, at.z)) {
-        let source = crate::survival::damage::DamageSource::of(t.env.types.on_fire);
+        let source = crate::state::damage::DamageSource::of(t.env.types.on_fire);
         let id = t.id;
         crate::mob::combat::hurt(t.level, t.ents, t.env, t.cx, id, source, 1.0);
         if !t.exists() {
@@ -161,7 +161,7 @@ pub(super) fn snow_ai_step(t: &mut Tick<'_, '_>) {
                 f64::from(pos.y) + 0.5,
                 f64::from(pos.z) + 0.5,
             );
-            let place = crate::level::game_event::events().block_place;
+            let place = crate::game_events::events().block_place;
             crate::mob::living::post_game_event(t, place, at, Some(snow));
         }
     }
@@ -178,7 +178,7 @@ pub(super) fn snow_ranged_attack(t: &mut Tick<'_, '_>, target: EntityId) {
     let yd = o.eye_y - f64::from(1.1_f32);
     let zd = o.pos.z - p.z;
     let yo = (xd * xd + zd * zd).sqrt() * f64::from(0.2_f32);
-    let mut own = crate::mob::missile::new_projectile_random();
+    let mut own = crate::mob::missile::new_projectile_random(&t.level.seeds);
     let (velocity, rot) =
         super::snowball::shoot(&mut own, Vec3::new(xd, yd + yo - start.y, zd), 1.6, 12.0);
     let mut data = MissileData::new(MissileKind::Snowball);
@@ -215,7 +215,7 @@ pub(super) fn snow_interact(ix: &mut Interact<'_, '_>) -> Interaction {
         ix.ents,
         ix.env,
         ix.target,
-        crate::level::game_event::events().shear,
+        crate::game_events::events().shear,
         Some(ix.player),
     );
     hurt_held(ix.ents, ix.env, ix.player, ix.hand, 1);
@@ -225,14 +225,15 @@ pub(super) fn snow_interact(ix: &mut Interact<'_, '_>) -> Interaction {
 /// `SnowGolem.shear`: the sound, no pumpkin any more, and `shearing/snow_golem` (the carved
 /// pumpkin) dropped at the eyes.
 pub(crate) fn snow_shear(
-    level: &crate::level::Level,
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    level: &crate::state::Level,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     target: EntityId,
     source: SoundSource,
     tool: &crate::item::ItemStack,
 ) {
     crate::survival::play_entity_sound(
+        env.seeds,
         env.out,
         ents,
         None,
@@ -255,8 +256,9 @@ pub(crate) fn snow_shear(
         level, ents, env.types, env.random, target, table, &params,
     );
     if let Some(pos) = ents.store.get(target).map(|e| e.pos()) {
+        let dropper = ents.dropper(target);
         for stack in drops {
-            crate::mob::fam::undead::drop_item(env, pos + Vec3::new(0.0, eye, 0.0), stack);
+            crate::mob::fam::undead::drop_item(env, pos + Vec3::new(0.0, eye, 0.0), stack, dropper);
         }
     }
 }
@@ -322,10 +324,8 @@ pub(crate) fn crackiness(fraction: f32) -> u8 {
         3
     } else if fraction < 0.5 {
         2
-    } else if fraction < 0.75 {
-        1
     } else {
-        0
+        u8::from(fraction < 0.75)
     }
 }
 
@@ -451,7 +451,7 @@ pub(super) fn start(t: &mut Tick<'_, '_>, g: &mut Goal) {
             crate::mob::goals::set_target_why(
                 t,
                 *candidate,
-                soulshale_abi::events::target_reason::DEFEND_VILLAGE,
+                crate::hooks::codes::target_reason::DEFEND_VILLAGE,
             );
             state.target_mob = *candidate;
             state.unseen_ticks = 0;
@@ -495,7 +495,7 @@ pub(super) fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
 
 /// `hasControllingPassenger`.
 fn has_controlling_passenger(t: &Tick<'_, '_>) -> bool {
-    crate::mob::has_controlling_passenger(t.ents, t.id)
+    crate::mob::has_controlling_passenger(t.level.game_data(), t.ents, t.id)
 }
 
 /// `Villager.wantsToSpawnGolem(gameTime)`: slept within a day and saw no golem recently.
@@ -544,7 +544,7 @@ fn back_to_village_pos(t: &mut Tick<'_, '_>) -> Option<Vec3> {
     if best == section {
         return None;
     }
-    let center = crate::raid::section_center(best);
+    let center = Game::section_center(best);
     randompos::default_pos_towards(
         t,
         10,
@@ -562,7 +562,7 @@ pub fn find_section_closest_to_village(
 ) -> soulshale_base::SectionPos {
     let here = poi.sections_to_village(center);
     let mut best: Option<(i32, soulshale_base::SectionPos)> = None;
-    crate::raid::for_each_section_in_cube(center, radius, |s| {
+    Game::for_each_section_in_cube(center, radius, |s| {
         let d = poi.sections_to_village(s);
         if d < here && best.is_none_or(|(b, _)| d < b) {
             best = Some((d, s));
@@ -612,7 +612,7 @@ fn towards_villager_who_wants_golem(t: &mut Tick<'_, '_>) -> Option<Vec3> {
 fn towards_poi(t: &mut Tick<'_, '_>) -> Option<Vec3> {
     // `getRandomVillageSection`.
     let mut sections = Vec::new();
-    crate::raid::for_each_section_in_cube(t.block_pos().section(), 2, |s| {
+    Game::for_each_section_in_cube(t.block_pos().section(), 2, |s| {
         if t.ents.poi.sections_to_village(s) == 0 {
             sections.push(s);
         }
@@ -625,7 +625,7 @@ fn towards_poi(t: &mut Tick<'_, '_>) -> Option<Vec3> {
     // `getRandomPoiWithinSection`.
     let pois = t.ents.poi.in_range(
         |_| true,
-        crate::raid::section_center(section),
+        Game::section_center(section),
         8,
         crate::poi::Occupancy::IsOccupied,
     );
@@ -656,9 +656,10 @@ fn offer_flower_can_use(t: &mut Tick<'_, '_>, target: &mut Option<EntityId>) -> 
         if id == t.id
             || !t.ents.mob(id).is_some_and(|m| {
                 m.is_alive()
-                    && crate::entity_tags::has(
+                    && crate::tags::entity_known(
+                        t.level.game_data(),
                         m.kind.type_id(),
-                        crate::entity_tags::bit::CANDIDATE_FOR_IRON_GOLEM_GIFT,
+                        soulshale_data::tags::entity_type::CANDIDATE_FOR_IRON_GOLEM_GIFT,
                     )
                     .unwrap_or(matches!(m.kind, Kind::Villager | Kind::CopperGolem))
             })
@@ -697,9 +698,10 @@ fn give_flower(t: &mut Tick<'_, '_>, id: EntityId) {
     let Some(m) = t.ents.mob_mut(id) else {
         return;
     };
-    let accepts = crate::entity_tags::has(
+    let accepts = crate::tags::entity_known(
+        t.level.game_data(),
         m.kind.type_id(),
-        crate::entity_tags::bit::ACCEPTS_IRON_GOLEM_GIFT,
+        soulshale_data::tags::entity_type::ACCEPTS_IRON_GOLEM_GIFT,
     )
     .unwrap_or(m.kind == Kind::CopperGolem);
     if !accepts
@@ -775,5 +777,5 @@ fn defend_can_use(t: &mut Tick<'_, '_>, candidate: &mut Option<EntityId>) -> boo
     };
     !t.ents
         .player(c)
-        .is_some_and(crate::player::PlayerData::unseen_or_creative)
+        .is_some_and(crate::state::PlayerData::unseen_or_creative)
 }

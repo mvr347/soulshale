@@ -33,11 +33,11 @@ use std::sync::Arc;
 
 use soulshale_abi::events as ev;
 use soulshale_abi::status;
-use soulshale_chunk::slots::{StructureDecision, StructureHook, StructurePart, StructureTransform};
 
 use crate::api::events::convert::Conv;
 use crate::api::{Error, HostCall, Result};
 use crate::events::bus::{self, record};
+use crate::user::UserData;
 use crate::{Inner, Plugin};
 
 thread_local! {
@@ -48,21 +48,10 @@ thread_local! {
 
 /// Transformers one plugin added.
 struct Added {
+    /// First, so it is freed while `plugin` is still held.
+    user: UserData,
     plugin: Arc<Plugin>,
     spec: StructureTransformer,
-}
-
-impl Drop for Added {
-    fn drop(&mut self) {
-        if let Some(drop) = self.spec.drop {
-            let user = self.spec.user;
-            self.plugin.call_provider(|| {
-                // SAFETY: the plugin's function and data, released once as its record says.
-                unsafe { drop(user) };
-                status::OK
-            });
-        }
-    }
 }
 
 impl WorldgenHost for HostCall<'_> {
@@ -73,6 +62,7 @@ impl WorldgenHost for HostCall<'_> {
         ADDED.with(|added| match added.borrow_mut().as_mut() {
             Some(list) => {
                 list.push(Added {
+                    user: UserData::contained(self.plugin, spec.user, spec.drop),
                     plugin: Arc::clone(self.plugin),
                     spec: *spec,
                 });
@@ -86,21 +76,47 @@ impl WorldgenHost for HostCall<'_> {
     }
 }
 
-/// The plugins' structure hook of the world with index `world`.
-#[derive(Debug)]
-pub(crate) struct Hook {
-    pub(crate) inner: Arc<Inner>,
-    pub(crate) world: u32,
+/// A structure's part about to be placed in a generating chunk.
+#[derive(Clone, Copy, Debug)]
+pub struct StructurePart<'a> {
+    /// The structure's key, e.g. `minecraft:village_plains`.
+    pub structure: &'a str,
+    /// The chunk being generated (x, z).
+    pub chunk: [i32; 2],
+    /// The box of the whole structure: its lowest and highest block.
+    pub bounds: (BlockPos, BlockPos),
 }
 
-impl StructureHook for Hook {
-    fn wants(&self) -> bool {
+/// What plugins decided about a structure's part ([`StructureHook::placing`]).
+#[derive(Debug)]
+pub enum StructureDecision {
+    /// Placed as always.
+    Place,
+    /// Left out of the chunk.
+    Skip,
+    /// Placed through these transformers.
+    Transform(StructureTransformers),
+}
+
+/// The plugins' structure hook of one world (`STRUCTURE_GENERATE`, Paper's
+/// `AsyncStructureSpawnEvent`): the server's generator asks it before a structure places a
+/// part.
+#[derive(Debug)]
+pub struct StructureHook {
+    inner: Arc<Inner>,
+    world: u32,
+}
+
+impl StructureHook {
+    /// Whether a plugin listens now; without one every part is placed as always.
+    pub fn wants(&self) -> bool {
         self.inner
             .events
             .wants(soulshale_abi::events::event::STRUCTURE_GENERATE)
     }
 
-    fn placing(&self, part: &StructurePart<'_>) -> StructureDecision {
+    /// Before a structure places its part in a chunk: what to do with it.
+    pub fn placing(&self, part: &StructurePart<'_>) -> StructureDecision {
         let outer = ADDED.with(|added| added.borrow_mut().replace(Vec::new()));
         let (min, max) = part.bounds;
         let world = self.world;
@@ -116,20 +132,9 @@ impl StructureHook for Hook {
                     ev::StructureGenerateEvent {
                         world: conv.world(world),
                         structure: Conv::key(part.structure),
-                        chunk_x: part.chunk.x,
-                        chunk_z: part.chunk.z,
-                        bounds: BlockBox {
-                            min: BlockPos {
-                                x: min.x,
-                                y: min.y,
-                                z: min.z,
-                            },
-                            max: BlockPos {
-                                x: max.x,
-                                y: max.y,
-                                z: max.z,
-                            },
-                        }
+                        chunk_x: part.chunk[0],
+                        chunk_z: part.chunk[1],
+                        bounds: BlockBox { min, max }
                     }
                 );
             },
@@ -144,54 +149,52 @@ impl StructureHook for Hook {
         } else if added.is_empty() {
             StructureDecision::Place
         } else {
-            StructureDecision::Transform(Box::new(Transformers(added)))
+            StructureDecision::Transform(StructureTransformers(added))
         }
     }
 }
 
 /// The transformers of one structure part, in the order they were added.
-struct Transformers(Vec<Added>);
+pub struct StructureTransformers(Vec<Added>);
 
-impl StructureTransform for Transformers {
-    fn block(
-        &mut self,
-        pos: soulshale_base::BlockPos,
-        state: soulshale_data::block::BlockState,
-        world: soulshale_data::block::BlockState,
-    ) -> soulshale_data::block::BlockState {
-        let at = BlockPos {
-            x: pos.x,
-            y: pos.y,
-            z: pos.z,
-        };
-        let mut current = u32::from(state.0);
+impl std::fmt::Debug for StructureTransformers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StructureTransformers")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+
+impl StructureTransformers {
+    /// The block state id to place at `at` instead of `state`; `world` is the block there now.
+    /// The server checks the id and keeps `state` for one it does not know.
+    pub fn block(&mut self, at: BlockPos, state: u32, world: u32) -> u32 {
+        let mut current = state;
         for added in &self.0 {
             let Some(f) = added.spec.block else {
                 continue;
             };
-            let (user, mut out) = (added.spec.user, current);
+            let (user, mut out) = (added.user.ptr(), current);
             let s = added.plugin.call_provider(|| {
                 // SAFETY: the plugin's transformer and its data, valid until `drop`; `out`
                 // lives through the call.
-                unsafe { f(user, at, current, u32::from(world.0), &raw mut out) }
+                unsafe { f(user, at, current, world, &raw mut out) }
             });
             if s == status::OK {
                 current = out;
             }
         }
-        u16::try_from(current)
-            .ok()
-            .map(soulshale_data::block::BlockState)
-            .filter(|s| s.is_valid())
-            .unwrap_or(state)
+        current
     }
 
-    fn entity(&mut self, data: &mut String) -> bool {
+    /// Whether the entity the part is about to add (`data`: its SNBT with `id` and `Pos`) is
+    /// added; may change `data`.
+    pub fn entity(&mut self, data: &mut String) -> bool {
         for added in &self.0 {
             let Some(f) = added.spec.entity else {
                 continue;
             };
-            let user = added.spec.user;
+            let user = added.user.ptr();
             let mut keep: Bool = 1;
             let slot = crate::events::TextSlot::new();
             let s = added.plugin.call_provider(|| {
@@ -220,10 +223,10 @@ impl StructureTransform for Transformers {
 impl crate::PluginHost {
     /// The plugins' structure hook of the world with index `world` (`STRUCTURE_GENERATE`), to
     /// give its generator when it starts.
-    pub fn structure_hook(&self, world: u32) -> Arc<dyn StructureHook> {
-        Arc::new(Hook {
+    pub fn structure_hook(&self, world: u32) -> StructureHook {
+        StructureHook {
             inner: Arc::clone(&self.inner),
             world,
-        })
+        }
     }
 }

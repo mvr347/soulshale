@@ -5,8 +5,8 @@
 //! 1. discovers and validates the packages in `plugins/` and calls their `load` before the
 //!    worlds exist ([`PluginHost::load`]), so plugins can register commands, events and slot
 //!    providers;
-//! 2. adds the plugins' commands to the command tree ([`PluginHost::register_commands`]) and
-//!    hands their providers to the slots ([`PluginHost::take_chunk_generator`]);
+//! 2. hands the plugins' command trees to the server ([`PluginHost::command_trees`]) and
+//!    hands their generators to the server ([`PluginHost::take_chunk_generator`]);
 //! 3. enables them once the server runs ([`PluginHost::enable_all`]), fires events at the
 //!    server's hook points, runs scheduled tasks on their owners, and disables them at
 //!    shutdown.
@@ -21,44 +21,64 @@
 pub mod api;
 mod children;
 mod commands;
+mod console;
 mod context;
+pub use context::{PlayerWorlds, with_player_worlds};
 pub mod crash;
 mod entry;
 mod events;
 mod generator;
 mod goals;
+pub mod hang_report;
 pub mod loader;
+pub mod lockcheck;
 mod packets;
 mod permissions;
+mod pins;
+mod player_data;
 mod registry;
 mod restart;
 mod scheduler;
 mod serial_lock;
 mod server;
+mod settings;
+mod sink;
+pub mod snapshot;
 mod timing;
+mod user;
 
 pub use timing::PluginTime;
 
+use crate::lockcheck::{CheckedMutex, CheckedRwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, OnceLock, PoisonError, Weak};
 
 use soulshale_abi::{self as abi, Status, status};
-use soulshale_protocol::text::style;
 
-pub use commands::{Arg, ArgValue, SUGGEST_PREFIX, Sender};
+pub use commands::{Arg, ArgValue, CommandNode, CommandTree, SUGGEST_PREFIX, Sender};
 pub use events::{
-    GameEvent, InteractTarget, LoginOutcome, NewText, PlaceFacts, PlayerDeath, TextDecision,
+    GameEvent, InteractTarget, LoginOutcome, NewText, PingStatus, PlaceFacts, PlayerDeath,
+    TextDecision,
 };
-pub use generator::PluginPopulator;
-pub use generator::{GeneratorFailure, NamedGenerator, PluginGeneratorProvider};
+pub use generator::{
+    GeneratorFailure, GeneratorInstance, GeneratorProvider, GeneratorWorld, MissingGeneratorGuard,
+    PluginPopulator,
+};
 pub use goals::PluginGoal;
 pub use loader::{Manifest, Threading};
+pub use packets::{
+    Around, PacketInterest, PacketProtocol, PacketStage, Peer, Protocol, Verdict, packet_id,
+};
+pub use permissions::EndedGrant;
+pub use player_data::{PlayerDataProvider, PlayerRecord};
 pub use restart::{MANAGER_SERVICE, ManagerRequest, ManagerTable, RestartDone, manager_op};
 pub use scheduler::{ChunkRequest, ChunkRequestDone};
 use serial_lock::SerialLock;
 pub use server::ServerHost;
+pub use settings::{Game, ServerJar, Settings};
+pub use snapshot::{GlobalSnapshot, GlobalWrite, Snapshot, SnapshotPlayer, SnapshotWorld, TextBuf};
 
 /// A message for players.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +115,9 @@ pub struct WorldCreator<'a> {
     pub dimension_type: &'a str,
     /// The spawn of a new world instead of the search (position, yaw).
     pub spawn: Option<([f64; 3], f32)>,
+    /// The world type a plugin generator's built-in parts are (`flat`, `amplified`,
+    /// `large_biomes`); empty for `normal`.
+    pub base: &'a str,
 }
 
 /// Where an entity is.
@@ -121,6 +144,21 @@ pub trait GlobalWorlds {
     /// that may use them and outside of every plugin call, so an owner that is in a plugin call
     /// finishes it first. The server gets the worlds back when it drops this value.
     fn lend(&mut self);
+    /// End exactly one cross-world session and release its owner.
+    fn close_remote(&mut self, _player: u128, _session: u64) -> bool {
+        false
+    }
+
+    /// Open a menu with a viewer and slot owner in distinct lent worlds.
+    fn open_remote(
+        &mut self,
+        _player: u128,
+        _target: &soulshale_abi::menu_targets::MenuTarget,
+        _name: &str,
+        _title: Text<'_>,
+    ) -> Result<u32, Status> {
+        Err(soulshale_abi::status::UNSUPPORTED)
+    }
 
     /// Runs `f` with a loaded world (after [`GlobalWorlds::lend`]);
     /// [`soulshale_abi::status::NOT_FOUND`] when there is none with that index.
@@ -129,6 +167,43 @@ pub trait GlobalWorlds {
         world: u32,
         f: &mut dyn FnMut(&mut dyn crate::api::World) -> Status,
     ) -> Status;
+
+    /// Save a loaded generation, optionally waiting for its writes.
+    fn save_now(&mut self, _world: soulshale_abi::WorldHandle, _flush: bool) -> Result<(), Status> {
+        Err(soulshale_abi::status::UNSUPPORTED)
+    }
+
+    /// Remove an idle extra generation, optionally after a confirmed save.
+    fn unload_now(
+        &mut self,
+        _world: soulshale_abi::WorldHandle,
+        _save: bool,
+    ) -> Result<(), Status> {
+        Err(soulshale_abi::status::UNSUPPORTED)
+    }
+
+    /// Fire a mode change before borrowing the player's world for the write.
+    fn change_mode(
+        &mut self,
+        _player: u128,
+        _value: &soulshale_abi::Value,
+    ) -> Option<Result<(), Status>> {
+        None
+    }
+
+    /// Transfer a player between two lent worlds before returning.
+    fn move_player_now(
+        &mut self,
+        _player: u128,
+        _to: &soulshale_abi::Location,
+    ) -> Result<(), Status> {
+        Err(soulshale_abi::status::UNSUPPORTED)
+    }
+
+    /// Confirm the records of all online sessions.
+    fn save_players_now(&mut self) -> Result<(), Status> {
+        Err(soulshale_abi::status::UNSUPPORTED)
+    }
 
     /// Opens an extra world now, created from `creator` when its folder holds none and
     /// `create`, and lends it as well; its world index (`world_open`). Its
@@ -168,7 +243,8 @@ impl GlobalWorlds for NoWorlds {
 pub enum SetMode {
     /// Vanilla's `setBlock` with neighbour and shape updates.
     Update,
-    /// No neighbour and shape updates; clients still see the change.
+    /// No neighbour and shape updates and no `onPlace` of the new block; clients still see
+    /// the change.
     NoPhysics,
 }
 
@@ -225,47 +301,31 @@ pub struct PluginEntry {
     pub reason: String,
 }
 
-/// Settings of the host (`plugins.*` in `soulshale.toml`).
-#[derive(Clone, Debug, Default)]
-pub struct Settings {
-    /// Load plugins at all.
-    pub enabled: bool,
-    /// Start without a plugin that crashed the server at the last run (same build) until its
-    /// library changes, instead of loading it again.
-    pub skip_crashed: bool,
-    /// Development mode: `soulshale plugin reload <id>` loads a new build at runtime.
-    pub development: bool,
-    /// Pinned SHA-256 hashes: `id=hex,id=hex`.
-    pub pins: String,
-    /// Ids of packages that are not loaded (the caller logs why).
-    pub skip: Vec<String>,
-    /// The server's data version (providers and plugins built for another one are refused).
-    pub data_version: i32,
-    /// Provides Mojang's server jar (`vanilla_server_jar`); `None` when the server has none.
-    pub server_jar: Option<ServerJar>,
-}
-
-/// Returns the path of Mojang's server jar, downloading it first when needed.
-#[derive(Clone)]
-pub struct ServerJar(pub Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>);
-
-impl std::fmt::Debug for ServerJar {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ServerJar")
-    }
-}
-
 const LOADING: u8 = 0;
 const RUNNING: u8 = 1;
 
-/// A pointer that may cross threads (plugin user data; the plugin guarantees its use).
+/// A plugin's value that may cross threads: its user data, or a spec holding its functions and
+/// user data. The plugin declares how they may be used (its threading mode; providers are
+/// thread-safe by contract), and the host calls them only that way.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SendPtr(pub(crate) *mut std::ffi::c_void);
+pub(crate) struct Shared<T>(pub(crate) T);
 
-// SAFETY: user data belongs to the plugin, which declares how it may be used (threading mode).
-unsafe impl Send for SendPtr {}
+// SAFETY: see the type: the plugin's contract makes its values usable from the threads the host
+// calls them on.
+unsafe impl<T> Send for Shared<T> {}
 // SAFETY: as above.
-unsafe impl Sync for SendPtr {}
+unsafe impl<T> Sync for Shared<T> {}
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// Plugin user data that may cross threads.
+pub(crate) type SendPtr = Shared<*mut std::ffi::c_void>;
 
 /// A loaded plugin. Never unloaded: its library stays mapped until the process ends.
 pub(crate) struct Plugin {
@@ -278,9 +338,9 @@ pub(crate) struct Plugin {
     pub(crate) tag: &'static crash::Tag,
     serialized: Option<SerialLock>,
     pub(crate) enabled: AtomicBool,
-    pub(crate) config: Mutex<Option<toml::Table>>,
+    pub(crate) config: CheckedMutex<Option<toml::Table>>,
     /// Refused calls already logged: (why, event kind or `u32::MAX`).
-    refused: Mutex<std::collections::HashSet<(crash::Refused, u32)>>,
+    refused: CheckedMutex<std::collections::HashSet<(crash::Refused, u32)>>,
     /// The time of its calls while the server measures.
     timing: timing::Timing,
     /// The plugin that runs this one inside itself, for a child plugin (`hosting.add_child`).
@@ -291,13 +351,11 @@ pub(crate) struct Plugin {
     pub(crate) child_loading: AtomicBool,
     /// A removed child plugin: its id is refused, `/plugins` no longer lists it.
     pub(crate) removed: AtomicBool,
+    /// Its calls that may change what a session replay compares ([`PluginHost::interventions`]).
+    pub(crate) writes: AtomicU64,
+    /// It holds an empty server awake (`lifecycle.keep_awake`), counted while it is enabled.
+    pub(crate) keeps_awake: AtomicBool,
 }
-
-// SAFETY: `info` points to static data and functions of the plugin's library, which is never
-// unloaded.
-unsafe impl Send for Plugin {}
-// SAFETY: as above; mutable state is behind atomics and locks.
-unsafe impl Sync for Plugin {}
 
 impl std::fmt::Debug for Plugin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -381,6 +439,12 @@ impl Plugin {
         self.enter(what, None, true, f)
     }
 
+    /// [`Plugin::call_always`] of the plugin's `drop` for its user data, also nested into a call
+    /// of the plugin on this thread that removed what held the data (a refused drop would leak).
+    pub(crate) fn call_drop(&self, what: &str, f: impl FnOnce() -> Status) -> Status {
+        self.enter(what, Some((u32::MAX, true)), true, f)
+    }
+
     fn enter(
         &self,
         what: &str,
@@ -388,6 +452,7 @@ impl Plugin {
         locked: bool,
         f: impl FnOnce() -> Status,
     ) -> Status {
+        lockcheck::assert_free(self.id(), what);
         let nested = event.is_some_and(|(_, n)| n);
         let _entered = match crash::enter(self.tag, nested) {
             Ok(entered) => entered,
@@ -448,6 +513,7 @@ impl Plugin {
     /// Calls a provider of the plugin: attributed like any call, but without the plugin lock
     /// (providers are thread-safe by contract) and regardless of the enabled flag.
     pub(crate) fn call_provider(&self, f: impl FnOnce() -> Status) -> Status {
+        lockcheck::assert_free(self.id(), "a provider");
         let _entered = crash::enter(self.tag, true);
         f()
     }
@@ -462,11 +528,17 @@ pub(crate) struct Service {
     pub(crate) table: SendPtr,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PermissionCheck {
+    Plain(abi::slots::PermissionFn),
+    Located(abi::slots::PermissionWithLocationFn),
+}
+
 /// The permission provider.
 #[derive(Debug)]
 pub(crate) struct PermissionProvider {
     pub(crate) plugin: u32,
-    pub(crate) check: abi::slots::PermissionFn,
+    pub(crate) check: PermissionCheck,
     pub(crate) user: SendPtr,
 }
 
@@ -478,7 +550,7 @@ pub(crate) struct Inner {
     /// Changes of registry entries (`modify_registry`); before `plugins`, so they are freed
     /// while their plugins are still there.
     pub(crate) registry_modifiers: registry::Modifiers,
-    pub(crate) plugins: RwLock<Vec<Arc<Plugin>>>,
+    pub(crate) plugins: CheckedRwLock<Vec<Arc<Plugin>>>,
     phase: AtomicU8,
     /// Local index + 1 of the plugin being reloaded (its registrations replace the old ones).
     reloading: AtomicU32,
@@ -489,36 +561,41 @@ pub(crate) struct Inner {
     pub(crate) events: events::Events,
     pub(crate) packets: packets::Packets,
     pub(crate) commands: commands::Commands,
-    pub(crate) permission: RwLock<Option<PermissionProvider>>,
+    pub(crate) permission: CheckedRwLock<Option<PermissionProvider>>,
     /// Registered permission nodes with their [`abi::commands::permission_default`].
-    pub(crate) permission_defaults: RwLock<HashMap<String, u32>>,
+    pub(crate) permission_defaults: CheckedRwLock<HashMap<String, u32>>,
+    /// The plugins' grants (`commands.grant`), answered before the provider.
+    pub(crate) grants: permissions::Grants,
+    /// The loaded packages with a data pack ([`PluginHost::data_packs`]).
+    pub(crate) data_packs: CheckedMutex<Vec<(String, PathBuf)>>,
+    /// Cookie requests (`client.request_cookie`) the clients have not answered yet.
+    pub(crate) cookie_requests: CheckedMutex<Vec<(u128, String)>>,
     /// Services by registration order.
-    pub(crate) services: RwLock<Vec<Service>>,
+    pub(crate) services: CheckedRwLock<Vec<Service>>,
     /// Plugins that plugins host (`set_hosted_plugins`), by the hosting plugin.
-    pub(crate) hosted: RwLock<Vec<(u32, Vec<PluginEntry>)>>,
+    pub(crate) hosted: CheckedRwLock<Vec<(u32, Vec<PluginEntry>)>>,
     /// Packages that did not load (shown disabled, with the reason).
-    failed: RwLock<Vec<PluginEntry>>,
+    failed: CheckedRwLock<Vec<PluginEntry>>,
     /// Plugin message channels: (plugin, channel).
-    pub(crate) channels: RwLock<Vec<(u32, String)>>,
-    pub(crate) generator: Mutex<Option<(u32, abi::slots::GeneratorSpec)>>,
+    pub(crate) channels: CheckedRwLock<Vec<(u32, String)>>,
+    pub(crate) generator: CheckedMutex<Option<(u32, Shared<abi::slots::GeneratorSpec>)>>,
     /// Named generators (`register_generator`): name, plugin, provider.
-    pub(crate) named_generators: Mutex<Vec<(String, u32, abi::slots::GeneratorSpec)>>,
+    pub(crate) named_generators:
+        CheckedMutex<Vec<(String, u32, Shared<abi::slots::GeneratorSpec>)>>,
     /// Generators that failed while their worlds are loaded (#714).
-    pub(crate) generator_failures: Mutex<Vec<generator::GeneratorFailure>>,
+    pub(crate) generator_failures: CheckedMutex<Vec<generator::GeneratorFailure>>,
     /// Chunk populators in registration order.
-    pub(crate) populators: Mutex<Vec<(u32, abi::slots::PopulatorSpec)>>,
+    pub(crate) populators: CheckedMutex<Vec<(u32, Shared<abi::slots::PopulatorSpec>)>>,
+    /// The `player-data` slot's provider: plugin, spec.
+    pub(crate) player_data: CheckedMutex<Option<(u32, Shared<abi::slots::PlayerDataSpec>)>>,
     pub(crate) tasks: scheduler::Tasks,
     pub(crate) server: OnceLock<Arc<dyn ServerHost>>,
     pub(crate) tick: AtomicU64,
+    /// Events and packets plugins changed ([`PluginHost::interventions`]).
+    pub(crate) event_changes: AtomicU64,
     /// Number of the next development copy of a library.
     dev_copies: AtomicU32,
 }
-
-// SAFETY: the provider table holds the plugin's function pointers and user data, which the
-// plugin declares thread-safe (providers are called from many threads by contract).
-unsafe impl Send for Inner {}
-// SAFETY: as above.
-unsafe impl Sync for Inner {}
 
 impl std::fmt::Debug for Inner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -530,11 +607,11 @@ impl std::fmt::Debug for Inner {
 
 /// All hosts of the process (normally one; tests may run several servers). A plugin id holds
 /// the host's index in its upper 16 bits.
-static HOSTS: RwLock<Vec<Weak<Inner>>> = RwLock::new(Vec::new());
+static HOSTS: CheckedRwLock<Vec<Weak<Inner>>> = CheckedRwLock::new("host.hosts", Vec::new());
 
 /// Libraries loaded in this process: a library's statics are shared, so it can only serve one
 /// host.
-static LOADED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static LOADED: CheckedMutex<Vec<PathBuf>> = CheckedMutex::new("host.loaded", Vec::new());
 
 impl Inner {
     /// The host and plugin of a plugin id from a C call.
@@ -561,6 +638,16 @@ impl Inner {
     }
 
     /// Whether `plugin` may register now: during `load`, or its own development reload.
+    pub(crate) fn fires(&self, kind: u32) -> bool {
+        // A batch record reaches `BLOCK_PHYSICS` handlers; it is no kind of its own.
+        kind != abi::events::event::BLOCK_PHYSICS_BATCH
+            && self
+                .settings
+                .fired_events
+                .as_ref()
+                .is_none_or(|kinds| kinds.contains(&kind))
+    }
+
     pub(crate) fn may_register(&self, plugin: &Plugin) -> bool {
         self.phase.load(Ordering::Acquire) == LOADING
             || plugin.child_loading.load(Ordering::Acquire)
@@ -594,7 +681,24 @@ pub struct PluginHost {
     inner: Arc<Inner>,
 }
 
+/// A [`PluginHost`] that does not keep it alive (for the server's network layer, which the
+/// host's server keeps alive in turn).
+#[derive(Clone, Debug)]
+pub struct WeakPluginHost(Weak<Inner>);
+
+impl WeakPluginHost {
+    /// The host, unless it is gone.
+    pub fn upgrade(&self) -> Option<PluginHost> {
+        self.0.upgrade().map(|inner| PluginHost { inner })
+    }
+}
+
 impl PluginHost {
+    /// A handle that does not keep the host alive.
+    pub fn downgrade(&self) -> WeakPluginHost {
+        WeakPluginHost(Arc::downgrade(&self.inner))
+    }
+
     /// A host without plugins.
     pub fn empty() -> PluginHost {
         Self::new(PathBuf::new(), Settings::default())
@@ -606,38 +710,40 @@ impl PluginHost {
             .iter()
             .position(|w| w.strong_count() == 0)
             .unwrap_or(hosts.len());
+        let packets = packets::Packets::new(settings.packet_protocol.clone().map(|p| p.0));
         let inner = Arc::new(Inner {
             index: u16::try_from(index).unwrap_or(u16::MAX),
             dir,
             settings,
             registry_modifiers: registry::Modifiers::default(),
-            plugins: RwLock::new(Vec::new()),
+            plugins: CheckedRwLock::new("host.plugins", Vec::new()),
             phase: AtomicU8::new(LOADING),
             reloading: AtomicU32::new(0),
             restarting: AtomicU32::new(0),
             restart: restart::Restart::default(),
             events: events::Events::default(),
-            packets: packets::Packets::default(),
+            packets,
             commands: commands::Commands::default(),
-            permission: RwLock::new(None),
-            permission_defaults: RwLock::new(HashMap::new()),
-            services: RwLock::new(Vec::new()),
-            hosted: RwLock::new(Vec::new()),
-            failed: RwLock::new(Vec::new()),
-            channels: RwLock::new(Vec::new()),
-            generator: Mutex::new(None),
-            named_generators: Mutex::new(Vec::new()),
-            generator_failures: Mutex::new(Vec::new()),
-            populators: Mutex::new(Vec::new()),
+            permission: CheckedRwLock::new("host.permission", None),
+            permission_defaults: CheckedRwLock::new("host.permission_defaults", HashMap::new()),
+            grants: permissions::Grants::default(),
+            cookie_requests: CheckedMutex::new("host.cookie_requests", Vec::new()),
+            data_packs: CheckedMutex::new("host.data_packs", Vec::new()),
+            services: CheckedRwLock::new("host.services", Vec::new()),
+            hosted: CheckedRwLock::new("host.hosted", Vec::new()),
+            failed: CheckedRwLock::new("host.failed", Vec::new()),
+            channels: CheckedRwLock::new("host.channels", Vec::new()),
+            generator: CheckedMutex::new("host.generator", None),
+            named_generators: CheckedMutex::new("host.named_generators", Vec::new()),
+            generator_failures: CheckedMutex::new("host.generator_failures", Vec::new()),
+            populators: CheckedMutex::new("host.populators", Vec::new()),
+            player_data: CheckedMutex::new("host.player_data", None),
             tasks: scheduler::Tasks::default(),
             server: OnceLock::new(),
             tick: AtomicU64::new(0),
+            event_changes: AtomicU64::new(0),
             dev_copies: AtomicU32::new(0),
         });
-        inner
-            .packets
-            .tap
-            .install(Arc::new(packets::Bridge(Arc::downgrade(&inner))));
         if index == hosts.len() {
             hosts.push(Arc::downgrade(&inner));
         } else if let Some(slot) = hosts.get_mut(index) {
@@ -656,7 +762,7 @@ impl PluginHost {
         if !enabled {
             return host;
         }
-        if let Err(e) = std::fs::create_dir_all(dir) {
+        if let Err(e) = soulshale_platform::fs::create_dir_all(dir) {
             log::error!("Cannot create {}: {e}", dir.display());
             return host;
         }
@@ -664,17 +770,26 @@ impl PluginHost {
         if packages.is_empty() {
             return host;
         }
+        if !soulshale_platform::dylib::DYNAMIC {
+            log::warn!(
+                "{} plugins in {} are not loaded: native plugins are not available on this \
+                 platform",
+                packages.len(),
+                dir.display()
+            );
+            return host;
+        }
         crash::install(dir);
         let installed: Vec<(&str, &str)> = packages
             .iter()
             .map(|p| (p.manifest.id.as_str(), p.sha256.as_str()))
             .collect();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now = soulshale_platform::time::wall()
+            .duration_since(soulshale_platform::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let crashed = crash::review(dir, &installed, now, host.inner.settings.skip_crashed);
         let file = dir.join(crash::CRASH_FILE);
-        let pins = parse_pins(&host.inner.settings.pins);
+        let pins = pins::parse(&host.inner.settings.pins);
         for package in packages {
             let id = package.manifest.id.clone();
             if host.inner.settings.skip.contains(&id) {
@@ -714,7 +829,7 @@ impl PluginHost {
                 ),
                 None => {}
             }
-            if let Some(refused) = pin_refusal(&pins, &id, &package.sha256) {
+            if let Some(refused) = pins::refusal(&pins, &id, &package.sha256) {
                 log::error!("Skipping plugin {id}: {refused}");
                 host.failed(&package, &refused);
                 continue;
@@ -722,9 +837,23 @@ impl PluginHost {
             if let Err(e) = host.load_package(&package) {
                 log::error!("Skipping plugin {id}: {e}");
                 host.failed(&package, &e);
+            } else if loader::has_data_pack(&package.path)
+                && let Ok(mut packs) = host.inner.data_packs.lock()
+            {
+                packs.push((id, package.path.clone()));
             }
         }
         host
+    }
+
+    /// The loaded packages that are data packs too (`pack.mcmeta` at their root): plugin id
+    /// and package (directory or `.soul` file). The server enables them as `plugin/<id>`.
+    pub fn data_packs(&self) -> Vec<(String, PathBuf)> {
+        self.inner
+            .data_packs
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
     }
 
     /// Lists a package that did not load as disabled, unless it is listed already (its `load`
@@ -776,11 +905,11 @@ impl PluginHost {
             loaded.push(library.clone());
         }
         log::info!(
-            "Loading plugin {} {} (SHA-256 {})",
-            style::console(style::NAME, &manifest.id),
-            manifest.version,
-            package.sha256
+            "Loading plugin {} {}",
+            crate::console::name(&manifest.id),
+            manifest.version
         );
+        log::debug!("Plugin {} has the SHA-256 {}", manifest.id, package.sha256);
         if !manifest.uses.is_empty() {
             log::info!(
                 "Plugin {} declares that it uses: {}",
@@ -797,7 +926,7 @@ impl PluginHost {
                 .unwrap_or_else(PoisonError::into_inner);
             let local = u32::try_from(plugins.len()).map_err(|_| "too many plugins")?;
             let data_dir = self.inner.dir.join(&manifest.id);
-            std::fs::create_dir_all(&data_dir)
+            soulshale_platform::fs::create_dir_all(&data_dir)
                 .map_err(|e| format!("{}: {e}", data_dir.display()))?;
             plugins.push(Arc::new(Plugin {
                 manifest: manifest.clone(),
@@ -807,15 +936,17 @@ impl PluginHost {
                 sha256: package.sha256.clone(),
                 info,
                 tag: crash::Tag::new(&manifest.id, &package.sha256),
-                serialized: (manifest.threading == Threading::Serialized).then(SerialLock::default),
+                serialized: info.serialized(manifest).then(SerialLock::default),
                 enabled: AtomicBool::new(true),
-                refused: Mutex::default(),
+                refused: CheckedMutex::new("host.refused", std::collections::HashSet::new()),
                 timing: timing::Timing::default(),
-                config: Mutex::new(None),
+                config: CheckedMutex::new("host.config", None),
                 parent: None,
                 group: None,
                 child_loading: AtomicBool::new(false),
                 removed: AtomicBool::new(false),
+                writes: AtomicU64::new(0),
+                keeps_awake: AtomicBool::new(false),
             }));
             local
         };
@@ -849,6 +980,31 @@ impl PluginHost {
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|p| p.enabled.load(Ordering::Acquire))
+            .map(|p| p.id().to_owned())
+            .collect()
+    }
+
+    /// Whether an enabled plugin holds an empty server awake right now
+    /// (`lifecycle.keep_awake`, work in progress that a sleep would interrupt).
+    pub fn holds_awake(&self) -> bool {
+        self.inner
+            .plugins
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|p| p.enabled.load(Ordering::Acquire) && p.keeps_awake.load(Ordering::Relaxed))
+    }
+
+    /// Ids of the enabled plugins that keep a server awake (`performance.sleep`): all but the
+    /// ones whose `plugin.toml` says `sleep-safe = true`. Plugins a native plugin hosts (the
+    /// Paper/Spigot layer's) never say so: their schedulers expect ticks.
+    pub fn plugins_keeping_awake(&self) -> Vec<String> {
+        self.inner
+            .plugins
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|p| p.enabled.load(Ordering::Acquire) && !p.manifest.sleep_safe)
             .map(|p| p.id().to_owned())
             .collect()
     }
@@ -937,7 +1093,9 @@ impl PluginHost {
         }
         // Child plugins: their hosting plugin runs their lifecycle.
         for plugin in plugins.into_iter().filter(|p| p.parent.is_none()) {
-            let mut ctx = context::CallCtx::lifecycle(worlds, &plugin);
+            // On the heap: a plugin that keeps the pointer past `enable` never finds a later
+            // callback's context (on the stack) at its address.
+            let mut ctx = Box::new(context::CallCtx::lifecycle(worlds, &plugin));
             let result = plugin.call("enable", || {
                 // SAFETY: validated entry; the context lives for the call.
                 unsafe { (plugin.info.enable)(ctx.as_raw()) }
@@ -945,10 +1103,12 @@ impl PluginHost {
             if result == status::OK {
                 log::info!(
                     "{} plugin {} {}",
-                    style::console(style::SUCCESS, "Enabled"),
-                    style::console(style::NAME, plugin.id()),
+                    crate::console::success("Enabled"),
+                    crate::console::name(plugin.id()),
                     plugin.manifest.version
                 );
+                drop(ctx);
+                self.inner.plugin_state(&plugin, true);
             } else if result != status::DISABLED {
                 log::error!(
                     "Enabling plugin {} failed (status {result}); it is disabled",
@@ -960,7 +1120,9 @@ impl PluginHost {
         }
     }
 
-    /// Disables every plugin in reverse load order (shutdown) and drops their tasks.
+    /// Disables every plugin in reverse load order (shutdown) and drops their tasks. As in
+    /// `enable`, a plugin that asks for an exclusive lifecycle gets every world: Bukkit plugins
+    /// read chunks and blocks in their `onDisable` from the main thread.
     pub fn disable_all(&self, worlds: &mut dyn GlobalWorlds) {
         let plugins = self
             .inner
@@ -968,16 +1130,18 @@ impl PluginHost {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        let enabled = |p: &Plugin| p.enabled.load(Ordering::Acquire) && p.parent.is_none();
         if plugins
             .iter()
-            .any(|p| p.enabled.load(Ordering::Acquire) && p.parent.is_none())
+            .any(|p| enabled(p) && p.info.exclusive_lifecycle())
         {
             worlds.lend();
         }
         for plugin in plugins.iter().rev() {
-            if !plugin.enabled.load(Ordering::Acquire) || plugin.parent.is_some() {
+            if !enabled(plugin) {
                 continue;
             }
+            self.inner.plugin_state(plugin, false);
             let mut ctx = context::CallCtx::lifecycle(worlds, plugin);
             log::info!("Disabling plugin {}", plugin.id());
             plugin.call("disable", || {
@@ -985,6 +1149,7 @@ impl PluginHost {
                 unsafe { (plugin.info.disable)(ctx.as_raw()) }
             });
             plugin.enabled.store(false, Ordering::Release);
+            hang_report::remove_plugin(plugin.abi_id);
         }
         self.inner.tasks.report_slow(true);
         self.inner.tasks.clear(&self.inner);
@@ -1015,11 +1180,11 @@ impl PluginHost {
             .find(|p| p.manifest.id == id)
             .ok_or_else(|| format!("the package of {id} is gone"))?;
         if let Some(refused) =
-            pin_refusal(&parse_pins(&self.inner.settings.pins), id, &package.sha256)
+            pins::refusal(&pins::parse(&self.inner.settings.pins), id, &package.sha256)
         {
             return Err(refused);
         }
-        let bytes = std::fs::read(&package.library)
+        let bytes = soulshale_platform::fs::read(&package.library)
             .map_err(|e| format!("{}: {e}", package.library.display()))?;
         if loader::sha256_bytes(&bytes) != package.sha256 {
             return Err(format!(
@@ -1031,22 +1196,23 @@ impl PluginHost {
         let n = self.inner.dev_copies.fetch_add(1, Ordering::Relaxed);
         let copy = copies.join(format!(
             "{id}-{}-{n}-{}",
-            std::process::id(),
+            soulshale_platform::process::id(),
             loader::library_file(&package.manifest.library)
         ));
-        std::fs::write(&copy, &bytes).map_err(|e| format!("{}: {e}", copy.display()))?;
+        soulshale_platform::fs::write(&copy, &bytes)
+            .map_err(|e| format!("{}: {e}", copy.display()))?;
         let info = entry::open(&copy, &package.manifest, self.inner.settings.data_version)?;
 
         // Save the state and stop the old build.
         let mut state = Vec::new();
         if let Some(save) = old.info.save_state {
-            let sink = abi::ByteSink {
-                size: abi::size_of::<abi::ByteSink>(),
-                state: std::ptr::from_mut(&mut state).cast(),
-                write: collect_bytes,
-            };
-            // SAFETY: validated entry; the sink lives for the call.
-            old.call("save_state", || unsafe { save(&sink) });
+            sink::with_byte_sink(
+                |bytes| state.extend_from_slice(bytes),
+                |sink| {
+                    // SAFETY: validated entry; the sink lives for the call.
+                    old.call("save_state", || unsafe { save(sink) })
+                },
+            );
         }
         if old.enabled.load(Ordering::Acquire) {
             let mut ctx = context::CallCtx::new(None, &old);
@@ -1065,16 +1231,17 @@ impl PluginHost {
             sha256: package.sha256.clone(),
             info,
             tag: crash::Tag::new(id, &package.sha256),
-            serialized: (package.manifest.threading == Threading::Serialized)
-                .then(SerialLock::default),
+            serialized: info.serialized(&package.manifest).then(SerialLock::default),
             enabled: AtomicBool::new(true),
-            refused: Mutex::default(),
+            refused: CheckedMutex::new("host.refused", std::collections::HashSet::new()),
             timing: timing::Timing::default(),
-            config: Mutex::new(None),
+            config: CheckedMutex::new("host.config", None),
             parent: None,
             group: None,
             child_loading: AtomicBool::new(false),
             removed: AtomicBool::new(false),
+            writes: AtomicU64::new(0),
+            keeps_awake: AtomicBool::new(false),
         });
         if let Some(slot) = self
             .inner
@@ -1085,6 +1252,7 @@ impl PluginHost {
         {
             *slot = Arc::clone(&new);
         }
+        hang_report::remove_plugin(old.abi_id);
         self.inner.events.remove_plugin(&self.inner, old.local);
         self.inner.registry_modifiers.remove_plugin(old.local);
         self.inner.packets.remove(old.local, None);
@@ -1135,22 +1303,6 @@ impl PluginHost {
         Ok(())
     }
 
-    /// Whether a world's entity phase may run tiled (`performance.region-threading.entities`):
-    /// every plugin with an event handler is region-safe
-    /// ([`abi::plugin_flag::REGION_SAFE`]); otherwise it runs serially. Read once per tick.
-    pub fn region_safe(&self) -> bool {
-        let plugins = self
-            .inner
-            .plugins
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.inner.events.all_subscribers(|plugin| {
-            plugins
-                .iter()
-                .any(|p| p.local == plugin && p.info.region_safe())
-        })
-    }
-
     /// Whether any plugin listens to an event kind ([`abi::events::event`]); hook points check
     /// this before they build an event.
     #[inline]
@@ -1191,13 +1343,80 @@ impl PluginHost {
     /// Whether a player has a permission node: the permission provider decides; without one
     /// or when it does not decide, operators have every node.
     pub fn has_permission(&self, player: u128, node: &str, operator: bool) -> bool {
-        permissions::has_permission(&self.inner, player, node, operator)
+        self.has_permission_at(player, node, operator, None)
+    }
+
+    /// Checks a node with the player's original command location when available.
+    pub fn has_permission_at(
+        &self,
+        player: u128,
+        node: &str,
+        operator: bool,
+        at: Option<Location>,
+    ) -> bool {
+        permissions::has_permission(&self.inner, player, node, operator, at)
     }
 
     /// The permission provider's explicit answer for a node, else the default a plugin
     /// registered for it; `None` when nobody decides it (the caller's own default applies).
     pub fn permission_answer(&self, player: u128, node: &str, operator: bool) -> Option<bool> {
-        permissions::permission_answer(&self.inner, player, node, operator)
+        self.permission_answer_at(player, node, operator, None)
+    }
+
+    /// The explicit answer with the player's original command location when available.
+    pub fn permission_answer_at(
+        &self,
+        player: u128,
+        node: &str,
+        operator: bool,
+        at: Option<Location>,
+    ) -> Option<bool> {
+        permissions::permission_answer(&self.inner, player, node, operator, at)
+    }
+
+    /// A plugin grants (`value`) or denies a node to a player until the server tick `until`
+    /// (`None`: until revoked), answered before the permission provider; the grant's handle.
+    pub fn grant_permission(
+        &self,
+        plugin: &str,
+        player: u128,
+        node: &str,
+        value: bool,
+        until: Option<u64>,
+    ) -> u64 {
+        self.inner.grants.add(plugin, player, node, value, until)
+    }
+
+    /// Ends a plugin's grant; what it granted, `None` when it ended already.
+    pub fn revoke_permission(&self, plugin: &str, grant: u64) -> Option<EndedGrant> {
+        self.inner.grants.revoke(plugin, grant)
+    }
+
+    /// Ends the grants that run out at or before the server tick `tick`; one atomic load
+    /// while there are none.
+    pub fn expire_permissions(&self, tick: u64) -> Vec<EndedGrant> {
+        self.inner.grants.expire(tick)
+    }
+
+    /// Ends a disabled plugin's grants; what they granted.
+    pub fn drop_plugin_grants(&self, plugin: &str) -> Vec<EndedGrant> {
+        self.inner.grants.drop_plugin(plugin)
+    }
+
+    /// Runs `job` on a plugin thread (it runs plugin code that may wait); dropped when the
+    /// server is not connected or stops.
+    pub fn run_in_background(&self, job: Box<dyn FnOnce() + Send>) {
+        if let Some(server) = self.inner.server() {
+            server.spawn_background(job);
+        }
+    }
+
+    /// Ends the grants and the open cookie requests of a player who left.
+    pub fn drop_player_grants(&self, player: u128) {
+        self.inner.grants.drop_player(player);
+        if let Ok(mut open) = self.inner.cookie_requests.lock() {
+            open.retain(|(p, _)| *p != player);
+        }
     }
 }
 
@@ -1214,8 +1433,11 @@ impl Inner {
     /// Removes everything a plugin registered (after a failed load or enable).
     pub(crate) fn forget(&self, local: u32) {
         self.remove_children(local);
-        if let (Some(server), Some(plugin)) = (self.server(), self.plugin(local)) {
-            server.plugin_disabled(plugin.id());
+        if let Some(plugin) = self.plugin(local) {
+            hang_report::remove_plugin(plugin.abi_id);
+            if let Some(server) = self.server() {
+                server.plugin_disabled(plugin.id());
+            }
         }
         self.populators
             .lock()
@@ -1247,242 +1469,12 @@ impl Inner {
 
 /// The warning when a start goes without a crashed plugin.
 const WITHOUT: &str = "WARNING: what it provides is off while players can join: with the \
-                       Bukkit layer every Paper/Spigot plugin, including protection, permission \
+                       Open Bukkit Layer every Paper/Spigot plugin, including protection, permission \
                        and login plugins. Stop the server if it must not run without them";
 
 fn canonical(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
-}
-
-/// Why `plugins.pins` refuses package `id` with the library hash `sha256`: once pins are set,
-/// only listed packages with their pinned hash load.
-fn pin_refusal(pins: &HashMap<&str, &str>, id: &str, sha256: &str) -> Option<String> {
-    if pins.is_empty() {
-        return None;
-    }
-    match pins.get(id) {
-        Some(pin) if pin.eq_ignore_ascii_case(sha256) => None,
-        Some(pin) => Some(format!(
-            "its SHA-256 {sha256} does not match the pin {pin} (plugins.pins)"
-        )),
-        None => Some(format!(
-            "it is not listed in plugins.pins (SHA-256 {sha256}); only pinned plugins load"
-        )),
-    }
-}
-
-/// Collects bytes into the `Vec<u8>` behind `state` (a plugin's saved state).
-unsafe extern "C" fn collect_bytes(state: *mut std::ffi::c_void, data: abi::Bytes) {
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the host passes its own `Vec<u8>` as state for the call.
-        let Some(out) = (unsafe { state.cast::<Vec<u8>>().as_mut() }) else {
-            return;
-        };
-        if data.len > 0 && !data.ptr.is_null() {
-            // SAFETY: the plugin passes bytes valid for the call.
-            out.extend_from_slice(unsafe { std::slice::from_raw_parts(data.ptr, data.len) });
-        }
-    });
-}
-
-fn parse_pins(pins: &str) -> HashMap<&str, &str> {
-    pins.split(',')
-        .filter_map(|p| p.split_once('='))
-        .map(|(id, sha)| (id.trim(), sha.trim()))
-        .collect()
+    soulshale_platform::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn record(name: &'static str, authors: &'static str) -> abi::hosting::HostedPlugin {
-        abi::hosting::HostedPlugin {
-            size: abi::size_of::<abi::hosting::HostedPlugin>(),
-            enabled: 1,
-            group: abi::Str::new("Bukkit"),
-            name: abi::Str::new(name),
-            version: abi::Str::new("1.2"),
-            description: abi::Str::new("Does things"),
-            authors: abi::Str::new(authors),
-            website: abi::Str::EMPTY,
-        }
-    }
-
-    fn copy(records: &[abi::hosting::HostedPlugin]) -> Option<Vec<PluginEntry>> {
-        // SAFETY: the records and their strings live for the call.
-        unsafe { api::hosting::copy_hosted(records) }
-    }
-
-    fn names(host: &PluginHost) -> Vec<String> {
-        host.list().into_iter().map(|e| e.name).collect()
-    }
-
-    #[test]
-    fn hosted_plugins_are_copied_and_checked() {
-        let entries = copy(&[record("Essentials", "kenzie, snowleo")]).unwrap_or_default();
-        assert_eq!(
-            entries,
-            vec![PluginEntry {
-                group: Some("Bukkit".into()),
-                name: "Essentials".into(),
-                version: "1.2".into(),
-                description: "Does things".into(),
-                authors: vec!["kenzie".into(), "snowleo".into()],
-                website: String::new(),
-                enabled: true,
-                reason: String::new(),
-            }]
-        );
-        assert_eq!(copy(&[]), Some(Vec::new()));
-        assert_eq!(copy(&[record("", "")]), None);
-        let long = "x".repeat(257);
-        let mut too_long = record("A", "");
-        too_long.name = abi::Str::new(&long);
-        assert_eq!(copy(&[too_long]), None);
-        let bad = [0xff_u8, 0xfe];
-        let mut not_utf8 = record("A", "");
-        not_utf8.version = abi::Str {
-            ptr: bad.as_ptr(),
-            len: bad.len(),
-        };
-        assert_eq!(copy(&[not_utf8]), None);
-        let mut small = record("A", "");
-        small.size = 8;
-        assert_eq!(copy(&[small]), None);
-    }
-
-    #[test]
-    fn hosted_plugins_are_replaced_cleared_and_forgotten() {
-        let host = PluginHost::empty();
-        let inner = &host.inner;
-        inner.set_hosted(
-            0,
-            copy(&[record("A", ""), record("B", "")]).unwrap_or_default(),
-        );
-        inner.set_hosted(1, copy(&[record("C", "")]).unwrap_or_default());
-        assert_eq!(names(&host), ["A", "B", "C"]);
-        // Without an enabled host plugin they count as disabled.
-        assert!(host.list().iter().all(|e| !e.enabled));
-        inner.set_hosted(0, copy(&[record("D", "")]).unwrap_or_default());
-        assert_eq!(names(&host), ["C", "D"]);
-        inner.set_hosted(0, Vec::new());
-        assert_eq!(names(&host), ["C"]);
-        inner.forget(1);
-        assert!(host.list().is_empty());
-    }
-
-    #[test]
-    fn nested_calls_need_the_flag_and_stop_at_the_depth_limit() {
-        let a = crash::Tag::new("a", "0");
-        let b = crash::Tag::new("b", "0");
-        let outer = crash::enter(a, false).ok();
-        assert!(outer.is_some());
-        // Directly inside `a`: only a nesting handler may run.
-        assert_eq!(
-            crash::enter(a, false).err(),
-            Some(crash::Refused::Reentered)
-        );
-        let mut held = vec![crash::enter(b, false).ok()];
-        // Inside `a` through `b`: still a re-entry of `a`.
-        assert_eq!(
-            crash::enter(a, false).err(),
-            Some(crash::Refused::Reentered)
-        );
-        held.push(crash::enter(a, true).ok());
-        assert_eq!(crash::current_plugin().as_deref(), Some("a"));
-        assert!(held.iter().all(Option::is_some));
-        while held.len() + 2 < usize::try_from(abi::limits::MAX_CALL_DEPTH).unwrap_or(0) {
-            held.push(crash::enter(a, true).ok());
-        }
-        held.push(crash::enter(b, true).ok());
-        assert!(held.iter().all(Option::is_some));
-        assert_eq!(crash::enter(b, true).err(), Some(crash::Refused::TooDeep));
-        held.clear();
-        assert_eq!(crash::current_plugin().as_deref(), Some("a"));
-        drop(outer);
-        assert_eq!(crash::current_plugin(), None);
-        assert!(crash::enter(a, false).is_ok());
-    }
-
-    #[test]
-    fn the_serial_lock_reenters_only_on_its_thread() {
-        let lock = Arc::new(SerialLock::default());
-        let outer = lock.lock();
-        // A nested call of the holding thread does not deadlock.
-        assert!(lock.lock().is_some());
-        let other = Arc::clone(&lock);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            let held = other.lock();
-            let _ = tx.send(held.is_some());
-        });
-        assert!(
-            rx.recv_timeout(std::time::Duration::from_millis(100))
-                .is_err()
-        );
-        drop(outer);
-        // Contention without a cycle waits; it is never refused.
-        assert_eq!(
-            rx.recv_timeout(std::time::Duration::from_secs(10)).ok(),
-            Some(true)
-        );
-        assert!(thread.join().is_ok());
-    }
-
-    /// #413: serialized plugin A on the overworld thread calls into B while B on the nether
-    /// thread calls into A. One of the two calls is refused instead of both threads hanging.
-    #[test]
-    fn two_serialized_plugins_calling_each_other_on_two_threads_do_not_deadlock() {
-        use std::sync::Barrier;
-        use std::sync::mpsc::RecvTimeoutError;
-
-        let (a, b) = (
-            Arc::new(SerialLock::default()),
-            Arc::new(SerialLock::default()),
-        );
-        let both_in = Arc::new(Barrier::new(2));
-        let (tx, rx) = std::sync::mpsc::channel();
-        let world = |name: &str, own: &Arc<SerialLock>, other: &Arc<SerialLock>| {
-            let (own, other) = (Arc::clone(own), Arc::clone(other));
-            let (both_in, tx) = (Arc::clone(&both_in), tx.clone());
-            std::thread::Builder::new()
-                .name(name.into())
-                .spawn(move || {
-                    let outer = own.lock();
-                    both_in.wait();
-                    let inner = other.lock().is_some();
-                    let _ = tx.send((outer.is_some(), inner));
-                })
-                .ok()
-        };
-        let threads = [world("overworld", &a, &b), world("nether", &b, &a)];
-        let mut results = Vec::new();
-        for _ in 0..2 {
-            match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-                Ok(result) => results.push(result),
-                Err(RecvTimeoutError::Timeout) => panic!("the two plugins deadlocked"),
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        assert!(
-            threads
-                .into_iter()
-                .all(|t| t.is_some_and(|t| t.join().is_ok()))
-        );
-        // Both outer calls ran; at least one inner call was refused (both only if both threads
-        // closed the cycle at once, which the shared registry rules out), the other ran.
-        assert_eq!(results.len(), 2);
-        assert!(results.iter().all(|&(outer, _)| outer));
-        assert_eq!(results.iter().filter(|&&(_, inner)| inner).count(), 1);
-    }
-
-    #[test]
-    fn bukkit_command_permissions_default_to_everyone() {
-        let host = PluginHost::empty();
-        assert!(host.has_permission(1, "bukkit.command.plugins", false));
-        assert!(host.has_permission(1, "bukkit.command.version", false));
-        assert!(!host.has_permission(1, "bukkit.command.reload", false));
-        assert!(host.has_permission(1, "bukkit.command.reload", true));
-    }
-}
+mod tests;

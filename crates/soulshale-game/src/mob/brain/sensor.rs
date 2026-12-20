@@ -12,56 +12,7 @@ use soulshale_world::entity::EntityId;
 use super::{MemValue, MemoryType, Tick, Visible, brain, brain_ref, sensing};
 use crate::item::EquipmentSlot;
 
-/// Which entities a [`SensorKind::Mob`] sensor looks for, and when it is ready.
-pub type MobTest = fn(&Tick<'_, '_>, EntityId) -> bool;
-
-/// The sensor types.
-#[derive(Clone, Copy, Debug)]
-pub enum SensorKind {
-    /// `NEAREST_ITEMS`.
-    NearestItems,
-    /// `NEAREST_LIVING_ENTITIES`.
-    NearestLivingEntities,
-    /// `NEAREST_PLAYERS`.
-    NearestPlayers,
-    /// `HURT_BY`.
-    HurtBy,
-    /// `NEAREST_ADULT`: the nearest visible adult of the own type.
-    NearestAdult,
-    /// `NEAREST_ADULT_ANY_TYPE`: of `#followable_friendly_mobs`.
-    NearestAdultAnyType,
-    /// `IS_IN_WATER`.
-    IsInWater,
-    /// `TemptingSensor`: an item tag, or the animal's food (`None`).
-    Tempting(Option<&'static str>),
-    /// `MobSensor(scanRate, mobTest, readyTest, memory, ttl)`.
-    Mob {
-        scan_rate: i32,
-        test: MobTest,
-        ready: fn(&Tick<'_, '_>) -> bool,
-        memory: MemoryType,
-        ttl: i32,
-    },
-    /// A family sensor.
-    Fam(FamSensor),
-}
-
-/// A family sensor.
-#[derive(Clone, Copy, Debug)]
-pub enum FamSensor {
-    Brainy(crate::mob::fam::brainy::Sensor),
-    Mount(crate::mob::fam::mount::Sensor),
-    Village(crate::mob::fam::village::Sensor),
-    Warden(crate::mob::boss::warden::ai::Sensor),
-}
-
-/// A sensor with its countdown.
-#[derive(Clone, Copy, Debug)]
-pub struct SensorState {
-    pub kind: SensorKind,
-    pub scan_rate: i32,
-    pub time_to_tick: i64,
-}
+pub use crate::state::mob::brain::sensor::{FamSensor, SensorKind, SensorState};
 
 impl SensorState {
     pub fn new(kind: SensorKind) -> SensorState {
@@ -342,17 +293,17 @@ fn hurt_by(t: &mut Tick<'_, '_>) {
 }
 
 /// Whether an entity's type is in an entity type tag of the data packs.
-pub fn in_entity_tag(t: &Tick<'_, '_>, id: EntityId, tag: &str) -> bool {
-    use crate::predicate::EntityTags;
+pub fn in_entity_tag(
+    t: &Tick<'_, '_>,
+    id: EntityId,
+    tag: soulshale_data::tags::EntityTypeTag,
+) -> bool {
     let Some(kind) = t.ents.store.get(id).map(|e| e.kind()) else {
         return false;
     };
-    crate::player::play::game_data().is_some_and(|d| d.entity_in_tag(kind, tag))
-}
-
-/// Whether an entity is a baby (players never are).
-pub fn is_baby(t: &Tick<'_, '_>, id: EntityId) -> bool {
-    t.ents.mob(id).is_some_and(|m| m.baby)
+    t.level
+        .game_data()
+        .is_some_and(|d| d.tags.entity(kind, tag))
 }
 
 /// `AdultSensor` / `AdultSensorAnyType`.
@@ -366,7 +317,11 @@ fn nearest_adult(t: &mut Tick<'_, '_>, any_type: bool) {
             return false;
         };
         let matches = if any_type {
-            in_entity_tag(t, id, "minecraft:followable_friendly_mobs")
+            in_entity_tag(
+                t,
+                id,
+                soulshale_data::tags::entity_type::FOLLOWABLE_FRIENDLY_MOBS,
+            )
         } else {
             m.kind == own
         };
@@ -376,7 +331,7 @@ fn nearest_adult(t: &mut Tick<'_, '_>, any_type: bool) {
 }
 
 /// `TemptingSensor`: the nearest player in the tempt range holding a temptation in a hand.
-fn tempting(t: &mut Tick<'_, '_>, tag: Option<&'static str>) {
+fn tempting(t: &mut Tick<'_, '_>, tag: Option<soulshale_data::tags::ItemTag>) {
     // `range((float) getAttributeValue(TEMPT_RANGE))`, at least 2 blocks.
     let range = f64::from(crate::mob::mob_tempt_range(t.mob_ref()) as f32);
     let reach = range.max(2.0);
@@ -400,9 +355,11 @@ fn tempting(t: &mut Tick<'_, '_>, tag: Option<&'static str>) {
                 let stack = pd.inventory.equipment(s);
                 !stack.is_empty()
                     && match tag {
-                        Some(tag) => crate::player::play::game_data()
-                            .is_some_and(|d| d.item_in_tag(stack.item, tag)),
-                        None => crate::mob::animal::is_food(kind, stack.item),
+                        Some(tag) => t
+                            .level
+                            .game_data()
+                            .is_some_and(|d| d.tags.item(stack.item, tag)),
+                        None => crate::mob::animal::is_food(t.level.game_data(), kind, stack.item),
                     }
             });
         if !holds || t.ents.passengers_of(t.id).contains(&id) {

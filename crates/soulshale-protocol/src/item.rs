@@ -12,8 +12,12 @@
 //!   `set_creative_mode_slot`: every value is length-prefixed. [`ItemStack::decode_untrusted`]
 //!   bounds the patch and validates every value with [`crate::components::validate`].
 
+#[cfg(feature = "embedding")]
+use soulshale_base::session;
+#[cfg(not(feature = "embedding"))]
+use soulshale_base::session::fixed as session;
+
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
 use crate::codec::{Encode, Error, Reader, Result, write_len, write_varint};
 use crate::components::Registries;
@@ -221,6 +225,7 @@ impl ItemStack {
     }
 
     /// A copy with another count (`copyWithCount`).
+    #[must_use]
     pub fn with_count(&self, count: i32) -> ItemStack {
         if count <= 0 {
             return ItemStack::EMPTY;
@@ -232,6 +237,7 @@ impl ItemStack {
     }
 
     /// Takes up to `n` items into a new stack (`split`).
+    #[must_use]
     pub fn split(&mut self, n: i32) -> ItemStack {
         let n = n.min(self.count).max(0);
         let taken = self.with_count(n);
@@ -461,11 +467,7 @@ fn touched(p: Option<&ComponentPatch>) -> impl Iterator<Item = u16> + '_ {
 }
 
 /// `get(type)` of an item with patch `p`.
-fn effective<'a>(
-    item: u16,
-    p: Option<&'a ComponentPatch>,
-    t: u16,
-) -> Option<std::borrow::Cow<'a, [u8]>> {
+fn effective(item: u16, p: Option<&ComponentPatch>, t: u16) -> Option<std::borrow::Cow<'_, [u8]>> {
     if let Some(p) = p {
         if let Some(v) = p.get(t) {
             return Some(std::borrow::Cow::Borrowed(v));
@@ -506,20 +508,27 @@ struct Installed {
     ids: HashMap<String, HashMap<String, usize>>,
 }
 
-static INSTALLED: OnceLock<Installed> = OnceLock::new();
+static INSTALLED: session::Table<Installed> = session::Table::new();
 
 /// The name of entry `id` of a static or installed dynamic registry.
-pub fn registry_entry_name(registry: &str, id: usize) -> Option<&'static str> {
+pub fn registry_entry_name(registry: &str, id: usize) -> Option<std::borrow::Cow<'static, str>> {
     if let Some(r) = soulshale_data::registry::Registry::by_name(registry) {
-        return r.name(u16::try_from(id).ok()?);
+        return r.name(u16::try_from(id).ok()?).map(Into::into);
     }
-    INSTALLED
-        .get()?
-        .info
-        .names
-        .get(registry)?
-        .get(id)
-        .map(String::as_str)
+    dynamic_name(registry, id)
+}
+
+fn dynamic_name(registry: &str, id: usize) -> Option<std::borrow::Cow<'static, str>> {
+    let table = INSTALLED.get()?;
+    let name = table.info.names.get(registry)?.get(id)?;
+    #[cfg(feature = "embedding")]
+    {
+        Some(std::borrow::Cow::Owned(name.clone()))
+    }
+    #[cfg(not(feature = "embedding"))]
+    {
+        Some(name.as_str().into())
+    }
 }
 
 /// Whether [`install_registries`] ran.
@@ -552,37 +561,37 @@ pub struct InstalledRegistries;
 impl Registries for InstalledRegistries {
     fn size(&self, registry: &str) -> Option<usize> {
         soulshale_data::registry::Registry::by_name(registry)
-            .map(|r| r.len())
+            .map(soulshale_data::registry::Registry::len)
             .or_else(|| INSTALLED.get()?.info.sizes.get(registry).copied())
     }
 
     fn has_tag(&self, registry: &str, tag: &str) -> bool {
         INSTALLED
             .get()
-            .and_then(|i| i.info.tags.get(registry))
-            .is_some_and(|t| t.contains(tag))
+            .is_some_and(|i| i.info.tags.get(registry).is_some_and(|t| t.contains(tag)))
     }
 
     fn has_entry(&self, registry: &str, name: &str) -> bool {
-        INSTALLED
-            .get()
-            .and_then(|i| i.ids.get(registry))
-            .is_some_and(|ids| ids.contains_key(name))
+        INSTALLED.get().is_some_and(|i| {
+            i.ids
+                .get(registry)
+                .is_some_and(|ids| ids.contains_key(name))
+        })
     }
 }
 
 impl crate::components_nbt::RegistryNames for InstalledRegistries {
-    fn entry_name(&self, registry: &str, id: usize) -> Option<&str> {
-        INSTALLED
-            .get()?
-            .info
-            .names
-            .get(registry)?
-            .get(id)
-            .map(String::as_str)
+    fn entry_name(&self, registry: &str, id: usize) -> Option<std::borrow::Cow<'_, str>> {
+        dynamic_name(registry, id)
     }
 
     fn entry_id(&self, registry: &str, name: &str) -> Option<usize> {
         INSTALLED.get()?.ids.get(registry)?.get(name).copied()
     }
+}
+
+/// Retire the loaded packs after the server and its workers have stopped.
+#[cfg(feature = "embedding")]
+pub fn retire() {
+    INSTALLED.clear();
 }

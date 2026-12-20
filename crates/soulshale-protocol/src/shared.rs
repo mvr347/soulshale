@@ -89,6 +89,34 @@ impl SharedPacket {
         self.len
     }
 
+    /// Heap bytes the packet holds: its body, frames and translations (`/soulshale memory`).
+    pub fn heap_bytes(&self) -> usize {
+        let frame =
+            |f: &OnceLock<(Option<usize>, Vec<u8>)>| f.get().map_or(0, |(_, f)| f.capacity());
+        let translated = self.translated.get().map_or(0, |t| {
+            t.iter()
+                .filter_map(|t| t.get().and_then(|(_, b)| b.as_ref()))
+                .map(|b| b.len())
+                .fold(
+                    size_of::<[Translation; TRANSLATIONS]>(),
+                    usize::saturating_add,
+                )
+        });
+        let tapped = self
+            .tapped
+            .get()
+            .map_or(0, |_| size_of::<crate::tap::Tapped>());
+        [
+            self.body.get().map_or(0, Vec::capacity),
+            frame(&self.frame),
+            frame(&self.small),
+            translated,
+            tapped,
+        ]
+        .into_iter()
+        .fold(size_of::<Self>(), usize::saturating_add)
+    }
+
     /// Whether the body is empty.
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -140,16 +168,15 @@ impl SharedPacket {
             return None;
         }
         let mut inflated = Vec::new();
-        let body = match self.body.get() {
-            Some(body) => body.as_slice(),
-            None => {
-                crate::frame::for_each_body(frame, Some(*threshold), |b| {
-                    inflated.extend_from_slice(b);
-                    Ok(false)
-                })
-                .ok()?;
-                inflated.as_slice()
-            }
+        let body = if let Some(body) = self.body.get() {
+            body.as_slice()
+        } else {
+            crate::frame::for_each_body(frame, Some(*threshold), |b| {
+                inflated.extend_from_slice(b);
+                Ok(false)
+            })
+            .ok()?;
+            inflated.as_slice()
         };
         if body.len() != self.len {
             return None;
@@ -233,7 +260,7 @@ impl SharedPacket {
             .translated
             .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
         let mut build = Some(build);
-        for slot in slots.iter() {
+        for slot in slots {
             // Only the caller that fills an empty slot builds, so a slot of another version
             // leaves `build` for the next one.
             let (v, body) = slot.get_or_init(|| {
@@ -274,6 +301,7 @@ pub fn inbound_queue(max: usize) -> (InboundSender, InboundReceiver) {
 #[derive(Debug, Default)]
 struct InboundState {
     packets: VecDeque<Inbound>,
+    position_dropped: bool,
     sender_gone: bool,
     receiver_gone: bool,
 }
@@ -293,16 +321,50 @@ pub struct InboundSender {
 }
 
 impl InboundSender {
+    /// Coalesce position packets cancelled by listeners behind the packets already queued.
+    pub fn position_dropped(&self) {
+        lock(&self.queue).position_dropped = true;
+    }
+
     /// Queues a packet. Returns false (and drops it) if `max` packets wait or the receiver is
     /// gone.
     pub fn try_send(&self, inbound: Inbound) -> bool {
-        let mut queue = lock(&self.queue);
-        if queue.receiver_gone || queue.packets.len() >= self.max {
-            return false;
-        }
-        queue.packets.push_back(inbound);
-        true
+        matches!(self.offer(inbound), Offer::Queued)
     }
+
+    /// Queues a packet like [`Self::try_send`], but gives it back while `max` packets wait, so
+    /// the network side can wait for the world instead.
+    pub fn offer(&self, inbound: Inbound) -> Offer {
+        let mut queue = lock(&self.queue);
+        if queue.receiver_gone {
+            Offer::Closed
+        } else if queue.packets.len() >= self.max {
+            Offer::Full(inbound)
+        } else {
+            if queue.position_dropped
+                && matches!(
+                    inbound.packet,
+                    ServerboundPlay::MovePlayerPos(_)
+                        | ServerboundPlay::MovePlayerPosRot(_)
+                        | ServerboundPlay::AcceptTeleportation(_)
+                )
+            {
+                queue.position_dropped = false;
+            }
+            queue.packets.push_back(inbound);
+            Offer::Queued
+        }
+    }
+}
+
+/// What became of a packet offered to an [`InboundSender`].
+#[derive(Debug)]
+pub enum Offer {
+    Queued,
+    /// `max` packets wait: the packet back.
+    Full(Inbound),
+    /// The receiver is gone.
+    Closed,
 }
 
 impl Drop for InboundSender {
@@ -341,6 +403,15 @@ impl InboundReceiver {
     /// calls of [`Self::try_recv`]: fails with [`TryRecvError::Disconnected`] (after filling
     /// `out`) if fewer than `max` waited and the sender is gone.
     pub fn take(&self, max: usize, out: &mut Vec<Inbound>) -> Result<(), TryRecvError> {
+        self.take_with_drops(max, out).map(|_| ())
+    }
+
+    /// Like [`Self::take`], also reporting a filtered position once the queue has drained.
+    pub fn take_with_drops(
+        &self,
+        max: usize,
+        out: &mut Vec<Inbound>,
+    ) -> Result<bool, TryRecvError> {
         let mut queue = lock(&self.queue);
         let n = queue.packets.len().min(max);
         out.extend(queue.packets.drain(..n));
@@ -350,7 +421,7 @@ impl InboundReceiver {
         if n < max && queue.sender_gone {
             return Err(TryRecvError::Disconnected);
         }
-        Ok(())
+        Ok(queue.packets.is_empty() && std::mem::take(&mut queue.position_dropped))
     }
 }
 

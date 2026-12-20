@@ -69,8 +69,9 @@ mod world;
 pub use command::{ArgType, Command, Invocation, Sender, SuggestRequest, run_console, update};
 pub use ctx::{Ctx, Owner};
 pub use data::{
-    Config, block_type, data_dir, find_service, in_tag, item_type, plugins, provide_service,
-    registry_entries, registry_entry, registry_tags, server_rule, tag_entries, withdraw_service,
+    Config, block_type, data_dir, find_service, in_tag, item_type, keep_awake, plugins,
+    provide_service, registry_entries, registry_entry, registry_tags, server_rule, tag_entries,
+    withdraw_service,
 };
 pub use entity::{EntityMut, Goal};
 pub use entry::{Concurrent, Mode, Serialized};
@@ -85,10 +86,6 @@ pub use soulshale_abi as abi;
 pub use soulshale_abi::entities::prop;
 pub use soulshale_abi::size_of as record_size;
 pub use soulshale_abi::{Aabb, BlockBox, BlockPos, Location, Uuid, Vec3, WorldHandle};
-/// The protocol library behind typed packets (feature `packets`): packet types, codecs and
-/// text components of the Minecraft version this plugin is built for.
-#[cfg(feature = "packets")]
-pub use soulshale_protocol as protocol;
 pub use text::Text;
 pub use value::Value;
 pub use world::{BlockState, ChunkCapture, World, WorldMut};
@@ -109,10 +106,9 @@ pub trait Plugin: Send + Sized + 'static {
     /// instead of the global owner. Only for what needs it.
     const EXCLUSIVE_LIFECYCLE: bool = false;
 
-    /// Whether every handler may run on several threads at once, each for one zone of a
-    /// world's tiled entity phase (`performance.region-threading.entities`): it reads and
-    /// changes only what its event names and changes anything else through tasks. A world's
-    /// entity phase runs tiled only while every plugin with a handler says so.
+    /// Whether every handler may run on several threads at once, each for one region of a
+    /// world: it reads and changes only what its event names and changes anything else
+    /// through tasks ([`soulshale_abi::plugin_flag::REGION_SAFE`]).
     const REGION_SAFE: bool = false;
 
     /// Creates the plugin and registers its handlers, commands and providers. Called once per

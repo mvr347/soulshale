@@ -70,6 +70,8 @@ pub static V26_40: Palette = palette!("26_40");
 pub static V26_50: Palette = palette!("26_50");
 /// Bedrock 1.26.60-1.26.66.
 pub static V26_60: Palette = palette!("26_60");
+/// Bedrock 1.26.70.
+pub static V26_70: Palette = palette!("26_70");
 
 impl Palette {
     /// The block state table.
@@ -271,22 +273,258 @@ pub fn biome_id(java: &str) -> u32 {
     .unwrap_or(1)
 }
 
-/// Bedrock sound name of a Java sound event.
-pub fn sound_name(java: &str) -> Option<&'static str> {
-    static MAP: OnceLock<FxHashMap<&'static str, &'static str>> = OnceLock::new();
-    MAP.get_or_init(|| SOUNDS.lines().filter_map(|l| l.split_once(' ')).collect())
-        .get(java)
-        .copied()
+/// Blocks with Java sounds of their own that Bedrock plays as another block's (ice as glass,
+/// as Java did before ice got its own sounds).
+const SOUND_LIKE_BLOCK: &[(&str, &str)] = &[
+    ("ice", "glass"),
+    ("packed_ice", "glass"),
+    ("blue_ice", "glass"),
+    ("frosted_ice", "glass"),
+    ("brittle_ice", "glass"),
+    ("ice_crystal", "glass"),
+    ("icicle", "glass"),
+    ("chiseled_soulshale", "stone"),
+];
+
+/// Block sound actions: Java's and the one of the other block played for it.
+const BLOCK_SOUND_ACTIONS: &[(&str, &str)] = &[
+    ("break", "break"),
+    ("fall", "fall"),
+    ("hit", "hit"),
+    ("place", "place"),
+    ("step", "step"),
+    ("land", "fall"),
+    ("crack", "hit"),
+];
+
+/// Java sound events without a Bedrock sound, by the Java sound event whose Bedrock sound is the
+/// closest.
+const CLOSEST_SOUNDS: &[(&str, &str)] = &[
+    ("minecraft:block.bell.resonate", "minecraft:block.bell.use"),
+    ("minecraft:block.fungus.fall", "minecraft:block.fungus.step"),
+    ("minecraft:block.fungus.hit", "minecraft:block.fungus.step"),
+    (
+        "minecraft:block.lily_pad.place",
+        "minecraft:block.grass.place",
+    ),
+    (
+        "minecraft:entity.boat.paddle_water",
+        "minecraft:entity.generic.swim",
+    ),
+    (
+        "minecraft:entity.chicken_picky.step",
+        "minecraft:entity.chicken.step",
+    ),
+    ("minecraft:entity.cod.ambient", "minecraft:entity.fish.swim"),
+    (
+        "minecraft:entity.salmon.ambient",
+        "minecraft:entity.fish.swim",
+    ),
+    (
+        "minecraft:entity.tropical_fish.ambient",
+        "minecraft:entity.fish.swim",
+    ),
+    (
+        "minecraft:entity.drowned.converted_to_zombie",
+        "minecraft:entity.zombie.converted_to_drowned",
+    ),
+    (
+        "minecraft:entity.zombie.converted_to_frostbite",
+        "minecraft:entity.zombie.converted_to_drowned",
+    ),
+    (
+        "minecraft:entity.frostbite.converted_to_zombie",
+        "minecraft:entity.zombie.converted_to_drowned",
+    ),
+    (
+        "minecraft:entity.frostbite.ambient",
+        "minecraft:entity.stray.ambient",
+    ),
+    (
+        "minecraft:entity.frostbite.death",
+        "minecraft:entity.stray.death",
+    ),
+    (
+        "minecraft:entity.frostbite.hurt",
+        "minecraft:entity.stray.hurt",
+    ),
+    (
+        "minecraft:entity.frostbite.step",
+        "minecraft:entity.stray.step",
+    ),
+    (
+        "minecraft:entity.frostbite.throw",
+        "minecraft:entity.snowball.throw",
+    ),
+    (
+        "minecraft:entity.parrot.imitate.frostbite",
+        "minecraft:entity.parrot.imitate.stray",
+    ),
+    (
+        "minecraft:entity.ice_ball.break",
+        "minecraft:block.glass.break",
+    ),
+    (
+        "minecraft:entity.ice_ball.throw",
+        "minecraft:entity.snowball.throw",
+    ),
+    (
+        "minecraft:entity.illusioner.mirror_move",
+        "minecraft:entity.illusioner.cast_spell",
+    ),
+    (
+        "minecraft:entity.illusioner.prepare_blindness",
+        "minecraft:entity.illusioner.cast_spell",
+    ),
+    (
+        "minecraft:entity.illusioner.prepare_mirror",
+        "minecraft:entity.illusioner.cast_spell",
+    ),
+    (
+        "minecraft:entity.player.attack.knockback",
+        "minecraft:entity.player.attack.strong",
+    ),
+    (
+        "minecraft:entity.player.attack.sweep",
+        "minecraft:entity.player.attack.strong",
+    ),
+    (
+        "minecraft:entity.player.splash.high_speed",
+        "minecraft:entity.player.splash",
+    ),
+    // `game_event` `PUFFER_FISH_STING`: a sting.
+    (
+        "minecraft:entity.puffer_fish.sting",
+        "minecraft:entity.bee.sting",
+    ),
+    (
+        "minecraft:entity.skeleton_horse.ambient_water",
+        "minecraft:entity.skeleton_horse.ambient",
+    ),
+    (
+        "minecraft:entity.skeleton_horse.gallop_water",
+        "minecraft:entity.horse.gallop",
+    ),
+    (
+        "minecraft:entity.skeleton_horse.jump_water",
+        "minecraft:entity.horse.jump",
+    ),
+    (
+        "minecraft:entity.skeleton_horse.step_water",
+        "minecraft:entity.horse.step",
+    ),
+    (
+        "minecraft:entity.small_sulfur_cube.eat",
+        "minecraft:entity.generic.eat",
+    ),
+    (
+        "minecraft:entity.zombie.attack_iron_door",
+        "minecraft:entity.zombie.attack_wooden_door",
+    ),
+    (
+        "minecraft:entity.zombie.infect",
+        "minecraft:entity.zombie_villager.converted",
+    ),
+    (
+        "minecraft:event.mob_effect.freezing",
+        "minecraft:entity.player.hurt_freeze",
+    ),
+    (
+        "minecraft:item.armor.equip_turtle",
+        "minecraft:item.armor.equip_generic",
+    ),
+    ("minecraft:item.crop.plant", "minecraft:block.grass.place"),
+    (
+        "minecraft:music.nether.warped_forest",
+        "minecraft:music.nether.crimson_forest",
+    ),
+    (
+        "minecraft:ui.toast.challenge_complete",
+        "minecraft:entity.player.levelup",
+    ),
+];
+
+/// Java particle types without a Bedrock particle effect, by the Java particle type whose
+/// effect is the closest. Particles that need their options (block, item, dust colour, potion
+/// colour, a moving target) have none.
+const CLOSEST_PARTICLES: &[(&str, &str)] = &[
+    ("minecraft:ash", "minecraft:mycelium"),
+    ("minecraft:white_ash", "minecraft:mycelium"),
+    ("minecraft:crimson_spore", "minecraft:mycelium"),
+    ("minecraft:warped_spore", "minecraft:mycelium"),
+    ("minecraft:enchanted_hit", "minecraft:crit"),
+    ("minecraft:damage_indicator", "minecraft:crit"),
+    ("minecraft:sweep_attack", "minecraft:crit"),
+    ("minecraft:freezing", "minecraft:snowflake"),
+    ("minecraft:landing_honey", "minecraft:falling_honey"),
+    ("minecraft:landing_lava", "minecraft:falling_lava"),
+    (
+        "minecraft:landing_obsidian_tear",
+        "minecraft:falling_obsidian_tear",
+    ),
+    ("minecraft:underwater", "minecraft:bubble"),
+    ("minecraft:nautilus", "minecraft:enchant"),
+    ("minecraft:sculk_charge", "minecraft:sculk_soul"),
+    ("minecraft:sculk_charge_pop", "minecraft:sculk_soul"),
+    ("minecraft:tinted_leaves", "minecraft:pale_oak_leaves"),
+    ("minecraft:geyser", "minecraft:cloud"),
+    ("minecraft:geyser_base", "minecraft:cloud"),
+    ("minecraft:geyser_plume", "minecraft:cloud"),
+    ("minecraft:geyser_poof", "minecraft:poof"),
+    ("minecraft:noxious_gas_cloud", "minecraft:noxious_gas"),
+];
+
+/// A generated `<java> <bedrock>` table with the closest counterparts of `closest` added for
+/// Java names it lacks.
+fn table_with_closest(
+    table: &'static str,
+    closest: impl Iterator<Item = (String, String)>,
+) -> FxHashMap<Box<str>, &'static str> {
+    let mut map: FxHashMap<Box<str>, &'static str> = table
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(java, bedrock)| (java.into(), bedrock))
+        .collect();
+    for (java, like) in closest {
+        if let Some(&bedrock) = map.get(like.as_str()) {
+            map.entry(java.into_boxed_str()).or_insert(bedrock);
+        }
+    }
+    map
 }
 
-/// The Bedrock particle effect of a Java particle type, if Bedrock has a vanilla one.
-pub fn particle_name(java: &str) -> Option<&'static str> {
-    static MAP: OnceLock<FxHashMap<&'static str, &'static str>> = OnceLock::new();
+/// Bedrock sound name of a Java sound event (the closest one where Bedrock lacks it).
+pub fn sound_name(java: &str) -> Option<&'static str> {
+    static MAP: OnceLock<FxHashMap<Box<str>, &'static str>> = OnceLock::new();
     MAP.get_or_init(|| {
-        PARTICLES
-            .lines()
-            .filter_map(|l| l.split_once(' '))
-            .collect()
+        let blocks = SOUND_LIKE_BLOCK.iter().flat_map(|(block, like)| {
+            BLOCK_SOUND_ACTIONS.iter().map(move |(action, as_action)| {
+                (
+                    format!("minecraft:block.{block}.{action}"),
+                    format!("minecraft:block.{like}.{as_action}"),
+                )
+            })
+        });
+        let named = CLOSEST_SOUNDS
+            .iter()
+            .map(|(java, like)| ((*java).to_owned(), (*like).to_owned()));
+        table_with_closest(SOUNDS, blocks.chain(named))
+    })
+    .get(java)
+    .copied()
+}
+
+/// The Bedrock particle effect of a Java particle type, if Bedrock has a vanilla one (or a
+/// close one).
+pub fn particle_name(java: &str) -> Option<&'static str> {
+    static MAP: OnceLock<FxHashMap<Box<str>, &'static str>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        table_with_closest(
+            PARTICLES,
+            CLOSEST_PARTICLES
+                .iter()
+                .map(|(java, like)| ((*java).to_owned(), (*like).to_owned())),
+        )
     })
     .get(java)
     .copied()
@@ -297,21 +535,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_covers_java_26_3() {
-        for p in [&V26_40, &V26_50, &V26_60] {
-            assert_eq!(p.blocks().len(), 35_723, "{}", p.name);
+    fn sounds_and_particles_without_counterpart_take_the_closest() {
+        for (java, like) in CLOSEST_SOUNDS {
+            assert!(
+                sound_name(like).is_some(),
+                "{java}: {like} has no Bedrock sound"
+            );
+            assert_eq!(sound_name(java), sound_name(like), "{java}");
+        }
+        for (java, like) in CLOSEST_PARTICLES {
+            assert!(
+                particle_name(like).is_some(),
+                "{java}: {like} has no Bedrock effect"
+            );
+            assert_eq!(particle_name(java), particle_name(like), "{java}");
+        }
+        assert_eq!(
+            sound_name("minecraft:entity.puffer_fish.sting"),
+            Some("mob.bee.sting")
+        );
+        assert_eq!(
+            sound_name("minecraft:block.packed_ice.break"),
+            Some("random.glass")
+        );
+        assert_eq!(
+            sound_name("minecraft:block.icicle.land"),
+            sound_name("minecraft:block.glass.fall")
+        );
+        assert_eq!(sound_name("minecraft:block.ice.ambient"), None);
+        // The generated table wins.
+        assert_eq!(sound_name("minecraft:block.stone.break"), Some("dig.stone"));
+    }
+
+    /// The tables are generated per Java version (`tools/bedrock-data/generate.py`): after a
+    /// switch to a new Java version this fails until they are generated again.
+    #[test]
+    fn tables_cover_every_java_block_state_and_item() {
+        use soulshale_data::block::{BlockId, STATE_COUNT};
+        for p in [&V26_40, &V26_50, &V26_60, &V26_70] {
+            assert_eq!(
+                p.blocks().len(),
+                STATE_COUNT,
+                "{}: Bedrock block table of another Java version",
+                p.name
+            );
             assert_eq!(
                 p.items().len(),
                 soulshale_data::item::ITEMS.len(),
-                "{}",
+                "{}: Bedrock item table of another Java version",
                 p.name
             );
         }
-        let b = V26_60.blocks();
-        // Java water (state 89) maps to Bedrock water, oak stairs waterlogged carry the flag.
-        assert_eq!(u32::from(b.entry(89) & !WATERLOGGED), b.water);
-        assert_ne!(b.entry(5463) & WATERLOGGED, 0);
-        assert_eq!(b.entry(5464) & WATERLOGGED, 0);
+        let b = V26_70.blocks();
+        let state = |block: &str| BlockId::by_name(block).expect(block).default_state();
+        // Java water maps to Bedrock water, oak stairs waterlogged carry the flag.
+        assert_eq!(
+            u32::from(b.entry(u32::from(state("minecraft:water").0)) & !WATERLOGGED),
+            b.water
+        );
+        let stairs = state("minecraft:oak_stairs");
+        let wet = stairs
+            .with(soulshale_data::block::property::WATERLOGGED, true)
+            .expect("waterlogged");
+        let dry = stairs
+            .with(soulshale_data::block::property::WATERLOGGED, false)
+            .expect("waterlogged");
+        assert_ne!(b.entry(u32::from(wet.0)) & WATERLOGGED, 0);
+        assert_eq!(b.entry(u32::from(dry.0)) & WATERLOGGED, 0);
         assert_eq!(biome_id("minecraft:plains"), 1);
         assert!(sound_name("minecraft:block.stone.break").is_some());
         assert_eq!(
@@ -328,7 +618,7 @@ mod tests {
         let shield_java = soulshale_data::registry::ITEM
             .id("minecraft:shield")
             .unwrap();
-        for p in [&V26_40, &V26_50, &V26_60] {
+        for p in [&V26_40, &V26_50, &V26_60, &V26_70] {
             let shield = p.items().bedrock(shield_java).0;
             let mut r = Reader::new(p.creative);
             let mut shields = 0;

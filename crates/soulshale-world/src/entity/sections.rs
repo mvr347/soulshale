@@ -58,30 +58,7 @@ struct Boxes {
     max_z: Vec<f64>,
 }
 
-impl Section {
-    /// Appends the entities of `other` (the same section in another index).
-    fn append(&mut self, other: Section) {
-        for &kind in &other.kinds {
-            self.present.insert(kind);
-        }
-        self.all.extend(other.all);
-        self.boxes.append(other.boxes);
-        self.kinds.extend(other.kinds);
-        self.players.extend(other.players);
-        self.others.extend(other.others);
-    }
-}
-
 impl Boxes {
-    fn append(&mut self, other: Boxes) {
-        self.min_x.extend(other.min_x);
-        self.min_y.extend(other.min_y);
-        self.min_z.extend(other.min_z);
-        self.max_x.extend(other.max_x);
-        self.max_y.extend(other.max_y);
-        self.max_z.extend(other.max_z);
-    }
-
     fn push(&mut self, b: Aabb) {
         self.min_x.push(b.min_x);
         self.min_y.push(b.min_y);
@@ -113,11 +90,11 @@ impl Boxes {
     #[inline]
     fn intersects(&self, i: usize, q: &Aabb) -> bool {
         (self.min_x[i] < q.max_x)
-            & (self.max_x[i] > q.min_x)
-            & (self.min_y[i] < q.max_y)
-            & (self.max_y[i] > q.min_y)
-            & (self.min_z[i] < q.max_z)
-            & (self.max_z[i] > q.min_z)
+            && (self.max_x[i] > q.min_x)
+            && (self.min_y[i] < q.max_y)
+            && (self.max_y[i] > q.min_y)
+            && (self.min_z[i] < q.max_z)
+            && (self.max_z[i] > q.min_z)
     }
 
     /// Calls `f` with the index of every box that intersects `q` ([`Aabb::intersects`]), in
@@ -144,11 +121,11 @@ impl Boxes {
             let mut mask = 0u32;
             for j in 0..LANES {
                 let h = (ax[j] < q.max_x)
-                    & (bx[j] > q.min_x)
-                    & (ay[j] < q.max_y)
-                    & (by[j] > q.min_y)
-                    & (az[j] < q.max_z)
-                    & (bz[j] > q.min_z);
+                    && (bx[j] > q.min_x)
+                    && (ay[j] < q.max_y)
+                    && (by[j] > q.min_y)
+                    && (az[j] < q.max_z)
+                    && (bz[j] > q.min_z);
                 mask |= u32::from(h) << j;
             }
             while mask != 0 {
@@ -284,7 +261,7 @@ impl SectionIndex {
         kind: EntityTypeId,
         id: EntityId,
         aabb: Aabb,
-    ) {
+    ) -> u32 {
         let entry = self.sections.entry(section.as_long()).or_insert_with(|| {
             let ys = self.columns.entry((section.x, section.z)).or_default();
             if let Err(index) = ys.binary_search(&section.y) {
@@ -292,6 +269,7 @@ impl SectionIndex {
             }
             Section::default()
         });
+        let slot = u32::try_from(entry.all.len()).unwrap_or(u32::MAX);
         entry.all.push(id);
         entry.boxes.push(aabb);
         entry.kinds.push(kind);
@@ -307,6 +285,7 @@ impl SectionIndex {
             EntityClass::Other => entry.others.push(id),
         }
         self.count(kind, true);
+        slot
     }
 
     pub(super) fn remove(&mut self, section: SectionPos, class: EntityClass, id: EntityId) {
@@ -356,83 +335,28 @@ impl SectionIndex {
         }
     }
 
-    /// Moves the sections of chunk (`x`, `z`) into `zone`, a zone's index from
-    /// [`Self::zone_index`].
-    pub(super) fn drain_chunk(&mut self, x: i32, z: i32, zone: &mut SectionIndex) {
-        let Some(ys) = self.columns.remove(&(x, z)) else {
+    /// Records the new bounding box of `id` in `section`. `slot` is where `id` was last seen in
+    /// the section's list: used when it still holds `id`, else the list is searched (an
+    /// entity before it left) and `slot` learns the new place.
+    #[inline]
+    pub(super) fn set_box(
+        &mut self,
+        section: SectionPos,
+        id: EntityId,
+        aabb: Aabb,
+        slot: &mut u32,
+    ) {
+        let Some(entry) = self.sections.get_mut(&section.as_long()) else {
             return;
         };
-        for &y in &ys {
-            let key = SectionPos::new(x, y, z).as_long();
-            if let Some(section) = self.sections.remove(&key) {
-                zone.sections.insert(key, section);
-            }
-        }
-        zone.columns.insert((x, z), ys);
-    }
-
-    /// An empty index for a zone, with this one's counts per type (typed queries in the zone
-    /// skip what the world has none of). The players stay in this one's regions.
-    pub(super) fn zone_index(&self) -> SectionIndex {
-        SectionIndex {
-            totals: self.totals.clone(),
-            present: self.present,
-            ..SectionIndex::default()
-        }
-    }
-
-    /// Takes a zone's index back: its sections return, after the entities that other zones
-    /// moved into the same section, and the counts follow what changed since `start` (the
-    /// zone's counts when it was split off).
-    pub(super) fn absorb(&mut self, zone: SectionIndex, start: &[u32]) {
-        for (key, section) in zone.sections {
-            match self.sections.entry(key) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    let pos = SectionPos::from_long(key);
-                    let ys = self.columns.entry((pos.x, pos.z)).or_default();
-                    if let Err(index) = ys.binary_search(&pos.y) {
-                        ys.insert(index, pos.y);
-                    }
-                    e.insert(section);
-                }
-                std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().append(section),
-            }
-        }
-        for (region, list) in zone.player_regions {
-            self.player_regions.entry(region).or_default().extend(list);
-        }
-        for (k, &now) in zone.totals.iter().enumerate() {
-            let before = start.get(k).copied().unwrap_or(0);
-            if now == before {
-                continue;
-            }
-            if self.totals.len() <= k {
-                self.totals.resize(k + 1, 0);
-            }
-            let n = (self.totals[k] + now).saturating_sub(before);
-            self.totals[k] = n;
-            if k < 256 {
-                let bit = 1 << (k & 63);
-                if n == 0 {
-                    self.present.bits[k >> 6] &= !bit;
-                } else {
-                    self.present.bits[k >> 6] |= bit;
-                }
-            }
-        }
-    }
-
-    /// The counts per type, for [`Self::absorb`].
-    pub(super) fn totals(&self) -> &[u32] {
-        &self.totals
-    }
-
-    /// Records the new bounding box of `id` in `section`.
-    #[inline]
-    pub(super) fn set_box(&mut self, section: SectionPos, id: EntityId, aabb: Aabb) {
-        if let Some(entry) = self.sections.get_mut(&section.as_long())
-            && let Some(index) = entry.all.iter().position(|&e| e == id)
-        {
+        let hint = usize::try_from(*slot).unwrap_or(usize::MAX);
+        let index = if entry.all.get(hint) == Some(&id) {
+            Some(hint)
+        } else {
+            entry.all.iter().position(|&e| e == id)
+        };
+        if let Some(index) = index {
+            *slot = u32::try_from(index).unwrap_or(u32::MAX);
             entry.boxes.set(index, aabb);
         }
     }
@@ -663,7 +587,7 @@ mod tests {
                 .map(|(i, (s, _))| (s.as_long(), i))
                 .collect();
             // Entities of one section keep their insertion order.
-            expected.sort();
+            expected.sort_unstable();
             let expected: Vec<EntityId> = expected.iter().map(|&(_, i)| placed[i].1).collect();
             let mut visited = Vec::new();
             index.for_each_near(&aabb, Subset::All, |id| visited.push(id));

@@ -13,10 +13,7 @@ impl Chunks {
         let next = self.tick + 1;
         out.extend(self.unload_candidates.iter().copied().filter(|pos| {
             self.holders.get(pos).is_some_and(|holder| {
-                holder.level > MAX_LEVEL
-                    && holder.unload_at.is_some_and(|at| at <= next)
-                    && !holder.busy
-                    && holder.is_full()
+                holder.level > MAX_LEVEL && holder.unload_at.is_some_and(|at| at <= next)
             })
         }));
     }
@@ -28,14 +25,26 @@ impl Chunks {
         pos: ChunkPos,
     ) -> Option<&mut Vec<soulshale_chunk::slots::BlockEntityData>> {
         let holder = self.holders.map_mut().get_mut(&pos)?;
-        if holder.busy {
-            return None;
-        }
-        if holder.status() != Some(ChunkStatus::Full) {
-            return None;
-        }
         holder.touch(pos, &mut self.changed);
         Some(&mut holder.chunk.meta_mut()?.block_entities)
+    }
+
+    /// Whether the stored block entities of a full chunk are pending
+    /// ([`ProtoChunk::block_entities_pending`]); they are not from now on (the game creates
+    /// them as the chunk goes live, Vanilla's `postProcessGeneration`).
+    pub fn take_block_entities_pending(&mut self, pos: ChunkPos) -> bool {
+        if !self.meta(pos).is_some_and(|c| c.block_entities_pending) {
+            return false;
+        }
+        if let Some(c) = self
+            .holders
+            .map_mut()
+            .get_mut(&pos)
+            .and_then(|h| h.chunk.meta_mut())
+        {
+            c.block_entities_pending = false;
+        }
+        true
     }
 
     /// The stored entities of a full chunk ([`ProtoChunk::entities`]): what it was loaded
@@ -62,18 +71,27 @@ impl Chunks {
         self.meta(pos)
     }
 
+    /// A loaded chunk at `StructureStarts` or later, full or not, for reading its stored
+    /// structure data ([`ProtoChunk::extra`]) without unpacking: Vanilla reads starts with
+    /// `getChunk(x, z, STRUCTURE_STARTS)`, which the chunks around full ones (up to 11 away)
+    /// already are.
+    pub fn structure_chunk(&self, pos: ChunkPos) -> Option<&ProtoChunk> {
+        match self.holders.get(&pos) {
+            Some(holder) => holder.chunk.meta(),
+            None => self.system.as_ref()?.structure_chunk(pos),
+        }
+    }
+
     /// Whether a loaded full chunk went live ([`Chunks::take_promoted`]): a stored full chunk
     /// whose level asks for less waits for its level ([`Holder::unpromoted`]).
     pub fn is_promoted(&self, pos: ChunkPos) -> bool {
-        self.holders
-            .get(&pos)
-            .is_some_and(|h| h.is_full() && !h.unpromoted)
+        self.holders.get(&pos).is_some_and(|h| !h.unpromoted)
     }
 
     /// Whether the chunk is loaded and full, whatever its level ([`Chunks::chunk`] is
     /// `Some`), without unpacking a cold chunk.
     pub fn is_loaded_full(&self, pos: ChunkPos) -> bool {
-        self.holders.get(&pos).is_some_and(Holder::is_full)
+        self.holders.contains_key(&pos)
     }
 
     /// Whether a full chunk can go to clients. Vanilla sends a chunk once it ticks
@@ -86,13 +104,24 @@ impl Chunks {
             && neighbours_full(&self.holders, pos)
     }
 
+    /// Whether no light step of a neighbour of `pos` is still to come: each neighbour is
+    /// full, lit, or its level asks for no light step. Until then a neighbour's light step
+    /// may still change the chunk's light.
+    pub fn neighbours_lit(&self, pos: ChunkPos) -> bool {
+        (-1..=1).all(|dz| {
+            (-1..=1).all(|dx| {
+                let at = ChunkPos::new(pos.x + dx, pos.z + dz);
+                (dx == 0 && dz == 0)
+                    || self.holders.contains_key(&at)
+                    || self.system.as_ref().is_none_or(|s| s.light_settled(at))
+            })
+        })
+    }
+
     /// A full chunk for reading anything but its blocks, light and heightmaps (`chunk`): a
     /// cold chunk stays packed.
     pub(super) fn meta(&self, pos: ChunkPos) -> Option<&ProtoChunk> {
-        self.holders
-            .get(&pos)
-            .filter(|h| h.is_full())
-            .and_then(|h| h.chunk.meta())
+        self.holders.get(&pos).and_then(|h| h.chunk.meta())
     }
 
     /// The stored POI of a full chunk ([`ProtoChunk::poi`]).
@@ -106,9 +135,6 @@ impl Chunks {
         let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
             return;
         };
-        if holder.busy || holder.status() != Some(ChunkStatus::Full) {
-            return;
-        }
         if holder.chunk.meta().is_none_or(|c| c.poi == poi) {
             return;
         }
@@ -120,15 +146,15 @@ impl Chunks {
     }
 
     /// Replaces the stored entities of a full chunk (the game writes its live entities back
-    /// before saving and unloading); the chunk's entities count as changed if they differ.
+    /// before saving and unloading); the chunk's entities count as changed if they differ or
+    /// were upgraded when the chunk loaded (Vanilla's `storeChunkSections` writes the record
+    /// of every chunk whose entities it loaded).
     pub fn set_stored_entities(&mut self, pos: ChunkPos, entities: Vec<Arc<[u8]>>) {
         let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
             return;
         };
-        if holder.busy || holder.status() != Some(ChunkStatus::Full) {
-            return;
-        }
-        if holder.chunk.meta().is_none_or(|c| c.entities == entities) {
+        let upgraded = std::mem::take(&mut holder.entities_upgraded);
+        if !upgraded && holder.chunk.meta().is_none_or(|c| c.entities == entities) {
             return;
         }
         let Some(chunk) = holder.chunk.meta_mut() else {
@@ -144,9 +170,6 @@ impl Chunks {
         let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
             return;
         };
-        if holder.busy || holder.status() != Some(ChunkStatus::Full) {
-            return;
-        }
         let Some(chunk) = holder.chunk.meta_mut() else {
             return;
         };
@@ -160,7 +183,9 @@ impl Chunks {
         self.no_save = no_save;
     }
 
-    pub(super) fn unload(&mut self) {
+    /// Unloads the unneeded chunks whose time came, full ones here and those below full in the
+    /// chunk system; what is unsaved is saved.
+    pub(super) fn unload(&mut self, system: &mut system::ChunkSystem) {
         if self.no_save {
             return;
         }
@@ -172,8 +197,8 @@ impl Chunks {
             if let Some(holder) = self.holders.get(&pos)
                 && holder.level > MAX_LEVEL
                 && holder.unload_at.is_some_and(|at| at <= now)
-                && !holder.busy
                 && (save_allowed || !holder.unsaved())
+                && !system.relight_reaches(pos, &self.relight)
             {
                 ready.push(pos);
             }
@@ -181,35 +206,34 @@ impl Chunks {
         let mut save = Vec::new();
         for pos in ready {
             self.unload_candidates.remove(&pos);
-            let Some(mut holder) = self.holders.map_mut().remove(&pos) else {
+            let Some(mut holder) = self.holders.remove(pos) else {
                 continue;
             };
+            self.ticking_epoch += 1;
             self.idle.unloaded += 1;
-            if let Some(chunk) = holder.chunk.as_ref() {
-                self.forget_unkept_light(chunk);
+            system.note_unloaded(now, pos);
+            if !holder.sent {
+                self.waste.unloaded_unsent += 1;
             }
-            if let Some(chunk) = holder
-                .chunk
-                .as_mut()
-                .filter(|c| c.status == ChunkStatus::Full)
-            {
+            if let Some(chunk) = holder.chunk.as_ref().cloned() {
+                system.forget_unkept_light(&chunk, self);
+            }
+            if let Some(chunk) = holder.chunk.as_mut() {
                 let blocks = self.block_ticks.remove_container(pos, self.game_time);
                 let fluids = self.fluid_ticks.remove_container(pos, self.game_time);
                 if holder.dirty {
                     let chunk = Arc::make_mut(chunk);
                     chunk.inhabited_time = chunk.inhabited_time.saturating_add(holder.inhabited);
-                    chunk.block_ticks = blocks;
-                    chunk.fluid_ticks = fluids;
+                    if !holder.unpromoted {
+                        chunk.block_ticks = blocks;
+                        chunk.fluid_ticks = fluids;
+                    }
                     chunk.last_update = self.game_time;
                 }
-                self.post_process.retain(|&p| p != pos);
+                self.post_process.retain(|&(p, _)| p != pos);
                 self.visibility_check.push(pos);
             }
-            if let Some(waiters) = self.waiters.remove(&pos) {
-                for waiter in waiters {
-                    self.enqueue(waiter);
-                }
-            }
+            system.wake_waiters(pos, self);
             if holder.unsaved()
                 && let Some(mut chunk) = holder.chunk.take()
             {
@@ -217,7 +241,6 @@ impl Chunks {
                 if chunk.chunk.is_dense() {
                     Arc::make_mut(&mut chunk).chunk.pack_blocks();
                 }
-                save::keep_stored_status(&mut chunk, holder.relit_from);
                 save.push(Snapshot {
                     entities: holder.entities_dirty
                         && (holder.entities_stored || !chunk.entities.is_empty()),
@@ -230,127 +253,7 @@ impl Chunks {
                 self.dead.chunk(chunk);
             }
         }
-        self.save_chunks(&save, false);
-    }
-
-    /// Light the neighbours of an unloaded chunk only kept because of it is gone, as in
-    /// Vanilla's light engine ([`soulshale_chunk::light::forget_unkept_light`]). Like Vanilla,
-    /// clients are not told; they see it when the chunk is sent again.
-    pub(super) fn forget_unkept_light(&mut self, unloaded: &Arc<ProtoChunk>) {
-        if unloaded.status < ChunkStatus::InitializeLight {
-            return;
-        }
-        let pos = unloaded.pos;
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                let center = ChunkPos::new(pos.x + dx, pos.z + dz);
-                if center == pos {
-                    continue;
-                }
-                let lit = |holder: &Holder| {
-                    holder
-                        .chunk
-                        .as_ref()
-                        .filter(|c| c.status >= ChunkStatus::InitializeLight)
-                        .cloned()
-                };
-                if !self
-                    .holders
-                    .get(&center)
-                    .is_some_and(|h| !h.busy && lit(h).is_some())
-                {
-                    continue;
-                }
-                let around: [Option<Arc<ProtoChunk>>; 9] = std::array::from_fn(|i| {
-                    let at =
-                        ChunkPos::new(center.x + i as i32 % 3 - 1, center.z + i as i32 / 3 - 1);
-                    if at == pos {
-                        Some(Arc::clone(unloaded))
-                    } else {
-                        self.holders.get(&at).and_then(lit)
-                    }
-                });
-                let unloaded_index = ((pos.z - center.z + 1) * 3 + (pos.x - center.x + 1)) as usize;
-                let area: [Option<&soulshale_chunk::Chunk>; 9] =
-                    std::array::from_fn(|i| around[i].as_ref().map(|c| &c.chunk));
-                let Some(mut light) = around[4].as_ref().map(|c| c.chunk.light().clone()) else {
-                    continue;
-                };
-                if !soulshale_chunk::light::forget_unkept_light(&mut light, &area, unloaded_index) {
-                    continue;
-                }
-                drop(around);
-                if let Some(holder) = self.holders.map_mut().get_mut(&center)
-                    && let Some(chunk) = holder.chunk.as_mut()
-                {
-                    *Arc::make_mut(chunk).chunk.light_mut() = light;
-                    holder.touch(center, &mut self.changed);
-                }
-            }
-        }
-    }
-
-    /// The light the neighbours of a loaded chunk keep again because of it, as in Vanilla's
-    /// light engine ([`soulshale_chunk::light::restore_kept_light`]): like Vanilla, clients get
-    /// the created sections.
-    pub(super) fn restore_kept_light(&mut self, pos: ChunkPos) {
-        let lit = |holder: &Holder| {
-            holder
-                .chunk
-                .as_ref()
-                .filter(|c| c.status >= ChunkStatus::InitializeLight)
-                .cloned()
-        };
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                let center = ChunkPos::new(pos.x + dx, pos.z + dz);
-                if center == pos
-                    || !self
-                        .holders
-                        .get(&center)
-                        .is_some_and(|h| !h.busy && lit(h).is_some())
-                {
-                    continue;
-                }
-                let around: [Option<Arc<ProtoChunk>>; 9] = std::array::from_fn(|i| {
-                    let at =
-                        ChunkPos::new(center.x + i as i32 % 3 - 1, center.z + i as i32 / 3 - 1);
-                    self.holders.get(&at).and_then(lit)
-                });
-                let loaded_index = ((pos.z - center.z + 1) * 3 + (pos.x - center.x + 1)) as usize;
-                let area: [Option<&soulshale_chunk::Chunk>; 9] =
-                    std::array::from_fn(|i| around[i].as_ref().map(|c| &c.chunk));
-                let Some(mut light) = around[4].as_ref().map(|c| c.chunk.light().clone()) else {
-                    continue;
-                };
-                let restored =
-                    soulshale_chunk::light::restore_kept_light(&mut light, &area, loaded_index);
-                drop(around);
-                if restored.is_empty() {
-                    continue;
-                }
-                if let Some(holder) = self.holders.map_mut().get_mut(&center)
-                    && let Some(chunk) = holder.chunk.as_mut()
-                {
-                    let chunk = Arc::make_mut(chunk);
-                    *chunk.chunk.light_mut() = light;
-                    let full = chunk.status == ChunkStatus::Full;
-                    holder.touch(center, &mut self.changed);
-                    if full {
-                        let change = LightChange {
-                            sky: restored,
-                            block: restored,
-                            stamp: 0,
-                        };
-                        note_light(
-                            &mut self.light_changes,
-                            &mut self.light_stamp,
-                            center,
-                            &change,
-                        );
-                    }
-                }
-            }
-        }
+        self.idle.unloaded += system.unload(save_allowed, &mut save, self);
+        self.save.submit(&save, false);
     }
 }

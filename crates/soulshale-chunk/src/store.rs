@@ -146,8 +146,10 @@ impl StoreOp {
     /// The key the op works on.
     pub fn key(&self) -> RecordKey {
         match self {
-            StoreOp::Get(key) | StoreOp::Meta(key) | StoreOp::Delete(key) => *key,
-            StoreOp::Put { key, .. } => *key,
+            StoreOp::Get(key)
+            | StoreOp::Meta(key)
+            | StoreOp::Delete(key)
+            | StoreOp::Put { key, .. } => *key,
         }
     }
 }
@@ -289,7 +291,7 @@ pub trait ChunkStore: Send + Sync {
 
     /// Gives the space of removed records back to the disk: rewrites the file of one region
     /// (32 × 32 chunks) of `stream` with the records it holds, atomically, so a crash leaves
-    /// the old or the new file (`/soulshale trim`). Blocks the calling thread; returns the
+    /// the old or the new file (trims). Blocks the calling thread; returns the
     /// file's bytes before and after (0 after: the file is gone, it held no record). Default:
     /// `Ok(None)`, the store manages its space itself.
     fn compact(&self, _stream: Stream, _region: (i32, i32)) -> io::Result<Option<(u64, u64)>> {
@@ -311,11 +313,83 @@ pub trait ChunkStoreProvider: Send + Sync {
     fn create(&self, world: &WorldInfo, dimension: DimensionId) -> io::Result<Arc<dyn ChunkStore>>;
 }
 
+/// What a [`ChunkCodec`] decoded from a record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Decoded<T> {
+    /// The decoded data, in the current version.
+    pub value: T,
+    /// The record was stored in an older version and upgraded while it was decoded: its owner
+    /// saves it again in the current version, once (Vanilla writes every record it upgraded).
+    pub upgraded: bool,
+}
+
+impl<T> Decoded<T> {
+    /// Data decoded from a record of the current version.
+    pub const fn current(value: T) -> Self {
+        Decoded {
+            value,
+            upgraded: false,
+        }
+    }
+
+    /// The same record with its data mapped.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Decoded<U> {
+        Decoded {
+            value: f(self.value),
+            upgraded: self.upgraded,
+        }
+    }
+}
+
+/// The error of a chunk record that a codec refuses because it is too old to upgrade (written
+/// by a Minecraft version before the oldest one the codec upgrades). Unlike an unreadable
+/// record, its chunk is never generated again and never saved over it: the world keeps it
+/// unloaded until the world is upgraded by a Minecraft version that can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooOldRecord {
+    /// The record's chunk.
+    pub pos: ChunkPos,
+    /// The record's `DataVersion` (0 if missing).
+    pub data_version: i64,
+    /// The oldest data version the codec upgrades.
+    pub oldest: i32,
+}
+
+impl TooOldRecord {
+    /// The record's error, found again by [`TooOldRecord::of`].
+    pub fn into_error(self) -> io::Error {
+        io::Error::new(io::ErrorKind::Unsupported, self)
+    }
+
+    /// The refused record behind `error`, if it is one.
+    pub fn of(error: &io::Error) -> Option<&TooOldRecord> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for TooOldRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "chunk {}, {} has data version {}, older than {} (the oldest this server upgrades)",
+            self.pos.x, self.pos.z, self.data_version, self.oldest
+        )
+    }
+}
+
+impl std::error::Error for TooOldRecord {}
+
 /// Turns chunk records into chunks and back (one per world format). Runs on the compute pool;
-/// version upgrades live here.
+/// version upgrades live here: a decoded record says whether it was upgraded ([`Decoded`]).
+/// Records too old to upgrade fail with a [`TooOldRecord`] error.
 pub trait ChunkCodec: Send + Sync {
     /// Decodes a chunk record.
-    fn decode(&self, pos: ChunkPos, meta: &RecordMeta, bytes: &[u8]) -> io::Result<ProtoChunk>;
+    fn decode(
+        &self,
+        pos: ChunkPos,
+        meta: &RecordMeta,
+        bytes: &[u8],
+    ) -> io::Result<Decoded<ProtoChunk>>;
 
     /// Encodes a chunk into a record.
     fn encode(&self, chunk: &ProtoChunk) -> io::Result<(RecordMeta, Arc<[u8]>)>;
@@ -327,8 +401,8 @@ pub trait ChunkCodec: Send + Sync {
         _pos: ChunkPos,
         _meta: &RecordMeta,
         _bytes: &[u8],
-    ) -> io::Result<Vec<Arc<[u8]>>> {
-        Ok(Vec::new())
+    ) -> io::Result<Decoded<Vec<Arc<[u8]>>>> {
+        Ok(Decoded::current(Vec::new()))
     }
 
     /// Encodes the entities of a chunk ([`ProtoChunk::entities`]) into a record. Default: the
@@ -347,8 +421,8 @@ pub trait ChunkCodec: Send + Sync {
         _pos: ChunkPos,
         _meta: &RecordMeta,
         _bytes: &[u8],
-    ) -> io::Result<Option<Arc<[u8]>>> {
-        Ok(None)
+    ) -> io::Result<Decoded<Option<Arc<[u8]>>>> {
+        Ok(Decoded::current(None))
     }
 
     /// Encodes the POI of a chunk ([`ProtoChunk::poi`], which is `Some`) into a record.
@@ -432,7 +506,7 @@ impl ChunkStore for MemoryStore {
 pub struct NullCodec;
 
 impl ChunkCodec for NullCodec {
-    fn decode(&self, pos: ChunkPos, _: &RecordMeta, _: &[u8]) -> io::Result<ProtoChunk> {
+    fn decode(&self, pos: ChunkPos, _: &RecordMeta, _: &[u8]) -> io::Result<Decoded<ProtoChunk>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!("chunk {pos:?}: no codec"),

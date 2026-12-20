@@ -6,6 +6,7 @@
 //! placement package's helpers that feature configurations use too.
 
 use serde_json::Value;
+use soulshale_base::jcast;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction};
 use soulshale_chunk::HeightmapKind;
@@ -146,12 +147,12 @@ impl CuboidPlacement {
         let width = self.xz_size.sample(random);
         let length = self.xz_size.sample(random);
         let (edges, interior) = (self.include_edges, self.include_interior);
-        for x in 0..=width {
-            let x_edge = x == 0 || x == width;
-            for y in 0..=height {
-                let y_edge = y == 0 || y == height;
-                for z in 0..=length {
-                    let z_edge = z == 0 || z == length;
+        for x in 0..width {
+            let x_edge = x == 0 || x == width - 1;
+            for y in 0..height {
+                let y_edge = y == 0 || y == height - 1;
+                for z in 0..length {
+                    let z_edge = z == 0 || z == length - 1;
                     if (edges || !x_edge || !y_edge)
                         && (edges || !z_edge || !y_edge)
                         && (edges || !x_edge || !z_edge)
@@ -364,7 +365,7 @@ impl PlacementModifier {
                 }
             }
             Self::RarityFilter { chance } => {
-                if random.next_float() < 1.0 / *chance as f32 {
+                if random.next_float() < 1.0 / jcast::i2f(*chance) {
                     out.push(origin);
                 }
             }
@@ -409,7 +410,7 @@ impl PlacementModifier {
                     f64::from(origin.z) / noise_factor,
                 ));
                 let count = ((noise + noise_offset) * f64::from(*noise_to_count_ratio)).ceil();
-                repeat(out, origin, count as i32);
+                repeat(out, origin, jcast::d2i(count));
             }
             Self::NoiseThresholdCount {
                 noise_level,
@@ -481,7 +482,7 @@ impl PlacementModifier {
             }
             Self::RandomlySelected(placements) => {
                 // `Util.getRandom(list, random)`.
-                let index = random.next_int_bounded(placements.len() as i32) as usize;
+                let index = jcast::index(random.next_int_bounded(jcast::len(placements.len())));
                 placements[index].modify(ctx, random, origin, out);
             }
             Self::FixedPlacement(positions) => {
@@ -610,7 +611,7 @@ fn double(json: &Value, name: &str) -> Result<f64, Error> {
 
 /// `Codec.FLOAT.fieldOf(name)`.
 fn float(json: &Value, name: &str) -> Result<f32, Error> {
-    double(json, name).map(|v| v as f32)
+    double(json, name).map(jcast::d2f)
 }
 
 /// `Codec.BOOL.optionalFieldOf(name, default)`.
@@ -632,8 +633,8 @@ mod tests {
 
     fn cuboid_count(edges: bool, interior: bool) -> usize {
         let cuboid = CuboidPlacement::parse(&json!({
-            "xz_size": 2,
-            "y_size": 2,
+            "xz_size": 3,
+            "y_size": 3,
             "include_edges": edges,
             "include_interior": interior,
         }))

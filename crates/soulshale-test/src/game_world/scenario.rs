@@ -5,18 +5,16 @@ use super::{
 };
 use crate::scenario::{EntitySpec, Hurt};
 use crate::trace::{EntityObs, TickObs};
-use crate::world::ScenarioWorld;
+use crate::world::{ScenarioWorld, SectionRead};
 use light::{storing_sections, visible_light};
 use soulshale_base::random::LegacyRandom;
 use soulshale_base::{BlockPos, ChunkPos, Vec3};
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_data::entity::ids;
-use soulshale_game::level::forced::SavedTickets;
-use soulshale_game::level::{Level, LevelOutput, update};
+use soulshale_game::level::{Level, LevelOutput, SavedTickets, update};
 use soulshale_game::lightning;
-use soulshale_game::mob::{self, MobContext, combat};
-use soulshale_game::survival::damage::DamageSource;
-use soulshale_game::survival::rules::Rule;
+use soulshale_game::mob::{self, MobContext};
+use soulshale_game::survival::{DamageSource, Rule};
 use soulshale_world::entity::EntityId;
 use soulshale_world::ticks::LevelTicks;
 use std::sync::Arc;
@@ -25,6 +23,17 @@ impl ScenarioWorld for GameWorld {
     /// Like the recorder's `getChunkNow`, which puts the chunk into the chunk cache.
     fn is_loaded(&self, pos: BlockPos) -> bool {
         self.level.is_loaded(pos) && self.level.chunks.chunk_now(pos.chunk())
+    }
+
+    fn section_blocks(&self, chunk: ChunkPos, section_y: i32) -> SectionRead<'_> {
+        if !self.is_loaded(BlockPos::new(chunk.x << 4, 0, chunk.z << 4)) {
+            return SectionRead::Unloaded;
+        }
+        // `block` reads through the same view: `None` outside the build height.
+        match self.level.view().chunks().section_blocks(chunk, section_y) {
+            Some(blocks) => SectionRead::Blocks(blocks),
+            None => SectionRead::Unknown,
+        }
     }
 
     fn set_forced(&mut self, chunks: &[ChunkPos], forced: bool) -> Result<(), String> {
@@ -70,6 +79,8 @@ impl ScenarioWorld for GameWorld {
         let game_time = self.level.game_time();
         let (mut level, network_ids) = open_level(&self.spec, Arc::clone(&self.store))?;
         level.spawner_env.env = self.env;
+        // The recorder's seed streams belong to the process and go on across the restart.
+        level.seeds = self.level.seeds.clone();
         level.set_random_sequences(Arc::new(std::sync::Mutex::new(
             soulshale_game::random_sequences::RandomSequences::load(self.spec.seed, &saved),
         )));
@@ -95,7 +106,7 @@ impl ScenarioWorld for GameWorld {
         let bone_meal = soulshale_data::item::ItemId::by_name("minecraft:bone_meal")
             .ok_or("no bone meal item")?;
         let mut stack = soulshale_game::item::ItemStack::new(bone_meal.0, 1);
-        soulshale_game::block::bonemeal::grow_crop(&mut self.level, pos, &mut stack);
+        soulshale_game::block::grow_crop(&mut self.level, pos, &mut stack);
         Ok(())
     }
 
@@ -136,10 +147,8 @@ impl ScenarioWorld for GameWorld {
         );
         self.level.set_weather(weather);
         // The night skip; rain stops with `advance_weather` (`resetWeatherCycle`).
-        if soulshale_game::survival::sleep::skip_night(
-            &mut self.level,
-            &soulshale_game::hooks::NoHooks,
-        ) && advance_weather
+        if soulshale_game::survival::skip_night(&mut self.level, &soulshale_game::hooks::NoHooks)
+            && advance_weather
             && weather.is_raining()
         {
             self.weather.reset_cycle();
@@ -157,7 +166,7 @@ impl ScenarioWorld for GameWorld {
         level.tick_chunk_runtime();
         level.post_process();
         let mut scratch = Vec::new();
-        level.tick_chunks(&mut scratch, &soulshale_game::level::tiles::Phases::INLINE);
+        level.tick_chunks(&mut scratch, &soulshale_game::level::Phases::INLINE);
         level.run_block_events();
         self.tick_entities();
         let level = &mut self.level;
@@ -177,6 +186,8 @@ impl ScenarioWorld for GameWorld {
         // `BrushItem.onUseTick` in the players' `updateUsingItem` (as the server's world tick).
         soulshale_game::player::using::tick_brushes(&mut self.level);
         self.tick_client_connections();
+        // The world tick ends (`Chunks::end_tick` of the server's).
+        self.level.chunks.set_sync_loads_in_tick(true);
     }
 
     fn settle_light(&mut self) {
@@ -250,6 +261,15 @@ impl ScenarioWorld for GameWorld {
             if !inside(block, min, max) {
                 continue;
             }
+            // `tickDeath` removed a dead player from the level (its connection still ticks it).
+            if self
+                .level
+                .entities
+                .player(id)
+                .is_some_and(|p| p.survival.removed)
+            {
+                continue;
+            }
             // A player moves by its client: its server-side motion is not part of the trace.
             let v = if e.kind() == ids::PLAYER {
                 Vec3::ZERO
@@ -267,12 +287,16 @@ impl ScenarioWorld for GameWorld {
 
     /// Players, the level random reseeded with the world seed, then the other entities.
     fn add_entities(&mut self, entities: &[EntitySpec], entity_seed: i64) -> Result<(), String> {
+        self.level.seeds.parity_mut().set_entity_stream(None);
         for (i, spec) in entities.iter().enumerate() {
             if spec.is_player() && spec.join.is_none() {
                 self.add_player(spec, i)?;
             }
         }
-        *self.level.random() = LegacyRandom::new(self.seed);
+        *self.level.random() = self
+            .spec
+            .overworld_random_state
+            .map_or_else(|| LegacyRandom::new(self.seed), LegacyRandom::from_state);
         self.level.set_rand_value(self.seed as i32);
         for (i, spec) in entities.iter().enumerate() {
             if !spec.is_player() {
@@ -288,7 +312,10 @@ impl ScenarioWorld for GameWorld {
                 self.network_names.push((name.clone(), e.network_id().0));
             }
         }
-        soulshale_game::experience_orb::seed_entity_random(entity_seed);
+        self.level
+            .seeds
+            .parity_mut()
+            .seed_entity_random(entity_seed);
         Ok(())
     }
 
@@ -321,11 +348,11 @@ impl ScenarioWorld for GameWorld {
         let is_player = by.is_some_and(|b| self.level.entities.player(b).is_some());
         self.with_env(|level, ents, env, cx| {
             let source = match by {
-                Some(b) if is_player => combat::entity_source(ents, env.types.player_attack, b, b),
-                Some(b) => combat::entity_source(ents, env.types.mob_attack, b, b),
+                Some(b) if is_player => mob::entity_source(ents, env.types.player_attack, b, b),
+                Some(b) => mob::entity_source(ents, env.types.mob_attack, b, b),
                 None => DamageSource::of(env.types.generic),
             };
-            combat::hurt(level, ents, env, cx, target, source, hurt.amount);
+            mob::combat_hurt(level, ents, env, cx, target, source, hurt.amount);
         });
         // What the hurt queued (the death's game event reaches a sculk catalyst at once, like
         // Vanilla's `gameEvent`).
@@ -335,14 +362,24 @@ impl ScenarioWorld for GameWorld {
         Ok(())
     }
 
+    fn handle_pending_packets(&mut self) -> Result<(), String> {
+        if self.queued {
+            self.handle_clients()?;
+        }
+        Ok(())
+    }
+
     fn command(&mut self, line: &str) -> Result<Vec<String>, String> {
         // Command blocks run on the same server's dispatcher.
         if self.level.command_runner().is_none() {
-            soulshale_server::install_command_runner(command_server(), &mut self.level);
+            let (global, frame) = command_server();
+            soulshale_server::install_command_runner(&global.parts(), &**frame, &mut self.level);
         }
         let feedback = self.with_board(|w| {
+            let (global, frame) = command_server();
             soulshale_server::run_command_on_level(
-                command_server(),
+                &global.parts(),
+                &**frame,
                 &mut w.level,
                 Vec3::ZERO,
                 line,
@@ -367,7 +404,7 @@ impl ScenarioWorld for GameWorld {
                     soulshale_nbt::snbt::parse_compound(snbt).map_err(|e| e.to_string())?;
                 c.insert("components", soulshale_nbt::Tag::Compound(components));
             }
-            let stack = soulshale_game::item_nbt::stack_from_nbt(&c);
+            let stack = soulshale_item::item_nbt::stack_from_nbt(&c);
             if stack.is_empty() {
                 return Err(format!("unknown item {item}"));
             }
@@ -395,16 +432,7 @@ impl ScenarioWorld for GameWorld {
             // `Player.interactOn` with the stack in the main hand.
             let target = self.named(target)?;
             self.with_env(|level, ents, env, cx| {
-                mob::animal::interact_on(
-                    level,
-                    ents,
-                    env,
-                    cx,
-                    player,
-                    target,
-                    Hand::MainHand,
-                    false,
-                );
+                mob::interact_on(level, ents, env, cx, player, target, Hand::MainHand, false);
             });
             self.spawn_drops();
             return Ok(());
@@ -441,7 +469,7 @@ impl ScenarioWorld for GameWorld {
         };
         let network_ids = Arc::clone(&self.network_ids);
         self.with_env(|level, ents, env, cx| match (&op.mode, target) {
-            (UseMode::Use, _) => soulshale_game::player::item_use::use_item(
+            (UseMode::Use, _) => soulshale_game::player::use_item(
                 level,
                 ents,
                 env,
@@ -454,9 +482,7 @@ impl ScenarioWorld for GameWorld {
                 soulshale_game::player::using::release(ents, env, &network_ids, player);
             }
             (UseMode::Attack(_), Some(target)) => {
-                soulshale_game::player::item_use::attack_entity(
-                    level, ents, env, cx, player, target,
-                );
+                soulshale_game::player::attack_entity(level, ents, env, cx, player, target);
             }
             (UseMode::Attack(_), None) => {}
             (UseMode::Stab, _) => {
@@ -550,8 +576,7 @@ impl ScenarioWorld for GameWorld {
     }
 
     fn throw_potion(&mut self, op: &crate::scenario::ThrowPotionOp) -> Result<(), String> {
-        use soulshale_game::effect::potion::PotionContents;
-        use soulshale_game::effect::thrown::{self, ThrownPotion};
+        use soulshale_game::effect::{self, ThrownPotion, potion::PotionContents};
         let by = op.by.as_deref().map(|b| self.named(b)).transpose()?;
         let item = soulshale_data::registry::ITEM
             .id(&op.item)
@@ -564,7 +589,7 @@ impl ScenarioWorld for GameWorld {
             soulshale_protocol::components::ids::POTION_CONTENTS,
             PotionContents::of(potion).encode(),
         );
-        let kind = thrown::kind_of(&stack).ok_or("throw_potion needs a throwable potion")?;
+        let kind = effect::thrown_kind_of(&stack).ok_or("throw_potion needs a throwable potion")?;
         let ents = &mut self.level.entities;
         let owner_uuid = by.and_then(|b| ents.store.get(b)).map(|e| e.uuid());
         let uuid = 0x7072_6f6a_0000_0000_0000_0000_0000_0000_u128 | u128::from(potion);
@@ -579,7 +604,7 @@ impl ScenarioWorld for GameWorld {
         new.velocity = Vec3::new(dx, dy, dz);
         self.level.entities.spawn_special(
             new,
-            soulshale_game::mob::boss::special::SpecialData::ThrownPotion(Box::new(ThrownPotion {
+            soulshale_game::mob::SpecialData::ThrownPotion(Box::new(ThrownPotion {
                 owner: by,
                 owner_uuid,
                 stack,
@@ -598,7 +623,7 @@ impl ScenarioWorld for GameWorld {
         let instance =
             soulshale_game::effect::EffectInstance::new(kind, effect.duration, effect.amplifier);
         self.with_env(|level, ents, env, cx| {
-            soulshale_game::effect::living::add_to_entity(level, ents, env, cx, target, instance);
+            soulshale_game::effect::add_to_entity(level, ents, env, cx, target, instance);
         });
         self.finish_removals();
         self.spawn_drops();
@@ -720,16 +745,13 @@ fn without_entity_uuids(s: String) -> String {
                 .then_some(37)
         };
         out.push_str(&rest[..i]);
-        match end {
-            Some(end) => {
-                out.push_str(&key[..key.len() - if key == UUID { 3 } else { 1 }]);
-                out.push_str("\"<uuid>\"");
-                rest = &after[end..];
-            }
-            None => {
-                out.push_str(key);
-                rest = after;
-            }
+        if let Some(end) = end {
+            out.push_str(&key[..key.len() - if key == UUID { 3 } else { 1 }]);
+            out.push_str("\"<uuid>\"");
+            rest = &after[end..];
+        } else {
+            out.push_str(key);
+            rest = after;
         }
     }
     out.push_str(rest);
@@ -784,6 +806,11 @@ impl GameWorld {
         for ticket in expire {
             self.level.chunks.remove_ticket(ticket);
         }
+        // In a snapshot the recorder starts the chunks ticking once everything is loaded, by
+        // x, then z (`ScenarioRecorder.settle`).
+        let ordered = self.spec.snapshot.is_some();
+        self.level.set_defer_ticking(ordered);
+        let mut settled = false;
         for round in 0..SETTLE_LIMIT {
             // The chunk system and the entity manager only: no game tick. The recorder's
             // `drainEveryTask` runs `prepareTickingChunk` too: chunks that became ticking
@@ -793,12 +820,21 @@ impl GameWorld {
             // of the reads before are gone afterwards (#432).
             self.level.chunks.purge_stale_tickets();
             self.level.tick_chunk_runtime();
-            self.level.tick_entity_manager();
+            self.level.load_pending_entities();
             self.level.post_process();
             if round > 0 && self.settled() {
-                return Ok(());
+                settled = true;
+                break;
             }
         }
-        Err("the chunk system does not settle".to_owned())
+        if ordered {
+            self.level.chunks.set_defer_ticking(false);
+            self.level.start_ticking_in_order();
+        }
+        if settled {
+            Ok(())
+        } else {
+            Err("the chunk system does not settle".to_owned())
+        }
     }
 }

@@ -1,6 +1,7 @@
-//! Text components against Vanilla 26.3: captured `system_chat` bodies (join message, command
-//! feedback with click and hover events, parse errors, death message) decode and re-encode
-//! byte for byte; JSON round trips; nesting limits.
+//! Text components against the pinned Vanilla version (`cargo xtask vectors`): captured
+//! `system_chat` bodies (join message, command feedback with click and hover events, parse
+//! errors, death message) decode and re-encode byte for byte; JSON round trips; nesting
+//! limits.
 
 #![allow(
     clippy::unwrap_used,
@@ -283,7 +284,7 @@ fn nested_limit_allows_moderate_depth() {
     assert_eq!(Component::try_from_nbt(&c.to_nbt()).unwrap(), c);
 }
 
-/// JSON the Bukkit layer sends for plugin messages (Adventure 5's serializer output of legacy
+/// JSON the Open Bukkit Layer sends for plugin messages (Adventure 5's serializer output of legacy
 /// `§` codes, `&` codes with hex, `MiniMessage` with click/hover, Bungee components) decodes
 /// with every style kept: colours, hex, bold/italic, click and hover events.
 #[test]

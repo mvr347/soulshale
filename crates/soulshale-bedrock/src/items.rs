@@ -2,6 +2,7 @@
 //! the Bedrock item stack formats.
 
 use soulshale_data::item::ItemId;
+use soulshale_data::registry::qualify;
 use soulshale_protocol::item::ItemStack;
 
 use soulshale_protocol::components::ids;
@@ -254,6 +255,8 @@ const MAX_TAG_ENTRIES: usize = 4096;
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Tags {
     blocks: rustc_hash::FxHashMap<Box<str>, Box<[u16]>>,
+    /// Item tags (recipes name them).
+    items: rustc_hash::FxHashMap<Box<str>, Box<[u16]>>,
     bundles: Box<[u16]>,
 }
 
@@ -283,6 +286,15 @@ impl Tags {
                         .collect()
                 })
                 .unwrap_or_default(),
+            items: items
+                .map(|r| {
+                    r.tags
+                        .iter()
+                        .take(MAX_TAGS)
+                        .map(|t| (Box::from(t.name.as_str()), ids(&t.entries.0)))
+                        .collect()
+                })
+                .unwrap_or_default(),
             bundles: items
                 .and_then(|r| {
                     r.tags
@@ -292,6 +304,11 @@ impl Tags {
                 .map(|t| ids(&t.entries.0))
                 .unwrap_or_default(),
         })
+    }
+
+    /// The Java items of an item tag (none if unknown).
+    pub fn item_tag(&self, name: &str) -> &[u16] {
+        self.items.get(name).map_or(&[], |items| items)
     }
 
     /// Whether a Java item is a bundle.
@@ -327,7 +344,7 @@ fn creative_components(
     let component = match kind {
         1 => {
             let name = BEDROCK_POTIONS.get(usize::try_from(first).ok()?)?;
-            let id = soulshale_data::registry::POTION.id(&format!("minecraft:{name}"))?;
+            let id = soulshale_data::registry::POTION.id(name)?;
             v.push(1);
             write_varint(&mut v, i32::from(id));
             v.extend_from_slice(&[0, 0, 0]);
@@ -373,7 +390,7 @@ fn creative_components(
         7 => {
             let (effect, duration) = *STEW_EFFECTS.get(usize::try_from(first).ok()?)?;
             let entry = Compound::new()
-                .with("id", format!("minecraft:{effect}"))
+                .with("id", qualify(effect).into_owned())
                 .with("duration", duration);
             let tag = Tag::List(soulshale_nbt::List(vec![Tag::Compound(entry)]));
             return set_java(stack, ids::SUSPICIOUS_STEW_EFFECTS, &tag);
@@ -385,7 +402,7 @@ fn creative_components(
                 .map(|(pattern, colour)| {
                     Tag::Compound(
                         Compound::new()
-                            .with("pattern", format!("minecraft:{pattern}"))
+                            .with("pattern", qualify(pattern).into_owned())
                             .with("color", *colour),
                     )
                 })
@@ -935,7 +952,7 @@ pub struct Items {
     shield: i16,
     /// Java tipped arrow, potion, splash potion and lingering potion: their metadata is the
     /// Bedrock potion id (plus one for arrows).
-    potion_items: [u16; 4],
+    potions: [u16; 4],
     /// Bedrock id of `minecraft:lodestone_compass` (a Java compass with a lodestone target).
     lodestone_compass: i16,
 }
@@ -1029,7 +1046,7 @@ impl Items {
             .and_then(|j| to_bedrock.get(usize::from(j)))
             .map_or(0, |b| b.0);
         let item = |n: &str| soulshale_data::registry::ITEM.id(n).unwrap_or(u16::MAX);
-        let potion_items = [
+        let potions = [
             item("minecraft:tipped_arrow"),
             item("minecraft:potion"),
             item("minecraft:splash_potion"),
@@ -1041,7 +1058,6 @@ impl Items {
             .find(|(_, n)| &***n == "minecraft:lodestone_compass")
             .map_or(0, |(&id, _)| id);
         Items {
-            potion_items,
             to_bedrock,
             creative,
             block,
@@ -1049,6 +1065,7 @@ impl Items {
             lore_component,
             names,
             shield,
+            potions,
             lodestone_compass,
         }
     }
@@ -1272,9 +1289,9 @@ impl Items {
             return None;
         }
         if let Some(p) = potion(stack) {
-            if stack.item == self.potion_items[0] {
+            if stack.item == self.potions[0] {
                 meta = p.saturating_add(1);
-            } else if self.potion_items[1..].contains(&stack.item) {
+            } else if self.potions[1..].contains(&stack.item) {
                 meta = p;
             }
         } else if stack.item == soulshale_data::item::ids::GOAT_HORN.0 {
@@ -1416,11 +1433,8 @@ pub fn lodestone_target(stack: &ItemStack) -> Option<(i32, [i32; 3])> {
         "minecraft:the_end" => 2,
         _ => 0,
     };
-    let v = r.i64().ok()?;
-    let x = i32::try_from(v >> 38).ok()?;
-    let y = i32::try_from(v.wrapping_shl(52) >> 52).ok()?;
-    let z = i32::try_from(v.wrapping_shl(26) >> 38).ok()?;
-    Some((dim, [x, y, z]))
+    let pos = soulshale_protocol::types::BlockPos::from_long(r.i64().ok()?);
+    Some((dim, [pos.x, pos.y, pos.z]))
 }
 
 /// The Bedrock tracking handle of a lodestone target (the client asks for its position by it).

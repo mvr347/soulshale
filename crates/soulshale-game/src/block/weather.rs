@@ -2,30 +2,24 @@
 //! biomes (`ServerLevel.tickPrecipitation`), lit redstone ore going dark and copper weathering
 //! (`ChangeOverTimeBlock`).
 
-use std::sync::{Arc, OnceLock};
+use soulshale_base::jcast;
+use soulshale_data::block::property::{AGE, CHEST_TYPE, DOUBLE_BLOCK_HALF, LAYERS, LEVEL, LIT};
+use soulshale_data::block::values::{ChestType, DoubleBlockHalf};
+use std::sync::OnceLock;
 
-use soulshale_abi::events::event::{BLOCK_FADE, BLOCK_FORM};
+use crate::hooks::EventKind;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction};
+use soulshale_block::{PosExt, StateExt, with_properties_of};
 use soulshale_chunk::HeightmapKind;
 use soulshale_data::block::{BLOCK_COUNT, BlockId, BlockState, ids};
-use soulshale_worldgen::behaviour::{PosExt, StateExt, with_properties_of};
-use soulshale_worldgen::biome::{BiomeManager, BiomeRegistry};
 
 use super::hook_events as he;
 use super::{drops, fluid, is_liquid};
-use crate::level::{Level, update};
+use crate::state::level::Level;
+use crate::update;
 
-/// The biomes of a world as far as the simulation needs them: temperatures for freezing.
-#[derive(Debug)]
-pub struct Climate {
-    /// The world's biomes by protocol id (the ids its chunks store).
-    pub biomes: Arc<BiomeRegistry>,
-    /// `BiomeManager` of the world seed.
-    pub manager: BiomeManager,
-    /// The dimension's sea level.
-    pub sea_level: i32,
-}
+pub use crate::state::block::weather::Climate;
 
 /// `Biome.Precipitation`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +55,7 @@ pub fn tick_precipitation(level: &mut Level, pos: BlockPos) {
     );
     let below = top.below();
     if should_freeze(level, top, below) {
-        he::set_block_and_update(level, BLOCK_FORM, below, ids::ICE.default_state());
+        he::set_block_and_update(level, EventKind::BlockForm, below, ids::ICE.default_state());
     }
     if !level.is_raining() {
         return;
@@ -70,22 +64,17 @@ pub fn tick_precipitation(level: &mut Level, pos: BlockPos) {
     if max_height > 0 && should_snow(level, top) {
         let state = level.block(top);
         if state.is(ids::SNOW) {
-            let layers: i32 = state
-                .value("layers")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1);
+            let layers: i32 = state.get(LAYERS).unwrap_or(1);
             if layers < max_height.min(8) {
-                let grown = state
-                    .with("layers", &(layers + 1).to_string())
-                    .unwrap_or(state);
-                if he::allows(level, BLOCK_FORM, top, grown) {
+                let grown = state.with(LAYERS, layers + 1).unwrap_or(state);
+                if he::allows(level, EventKind::BlockForm, top, grown) {
                     // `Block.pushEntitiesUp`: the collision grows by one layer.
                     super::contact::push_entities_up_states(level, top, state, grown);
                     level.set_block_and_update(top, grown);
                 }
             }
         } else {
-            he::set_block_and_update(level, BLOCK_FORM, top, ids::SNOW.default_state());
+            he::set_block_and_update(level, EventKind::BlockForm, top, ids::SNOW.default_state());
         }
     }
     let precipitation = biome_precipitation(level, top, below);
@@ -123,7 +112,7 @@ fn handle_precipitation(
     pos: BlockPos,
     precipitation: Precipitation,
 ) {
-    let block_change = crate::level::game_event::events().block_change;
+    let block_change = crate::game_events::events().block_change;
     if state.is(ids::CAULDRON) {
         if cauldron_fills(level, precipitation) {
             let filled = if precipitation == Precipitation::Rain {
@@ -136,7 +125,7 @@ fn handle_precipitation(
                 pos,
                 filled.default_state(),
                 0,
-                soulshale_abi::events::cauldron_reason::NATURAL_FILL,
+                crate::hooks::codes::cauldron_reason::NATURAL_FILL,
             ) {
                 return;
             }
@@ -149,20 +138,15 @@ fn handle_precipitation(
         } else {
             Precipitation::Snow
         };
-        let fill: i32 = state
-            .value("level")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3);
+        let fill: i32 = state.get(LEVEL).unwrap_or(3);
         if cauldron_fills(level, precipitation) && fill != 3 && precipitation == kind {
-            let new = state
-                .with("level", &(fill + 1).to_string())
-                .unwrap_or(state);
+            let new = state.with(LEVEL, fill + 1).unwrap_or(state);
             if !super::cauldron::may_change(
                 level,
                 pos,
                 new,
                 0,
-                soulshale_abi::events::cauldron_reason::NATURAL_FILL,
+                crate::hooks::codes::cauldron_reason::NATURAL_FILL,
             ) {
                 return;
             }
@@ -170,7 +154,7 @@ fn handle_precipitation(
             level.game_event_block(
                 block_change,
                 pos,
-                crate::level::game_event::GameEventContext::with_state(None, new),
+                crate::output::GameEventContext::with_state(None, new),
             );
         }
     }
@@ -190,7 +174,7 @@ fn should_freeze(level: &Level, biome_pos: BlockPos, pos: BlockPos) -> bool {
         return false;
     }
     let state = level.block(pos);
-    if state.fluid_state().info().fluid != fluid::WATER || !is_liquid(state) {
+    if !state.fluid_state().is_source_of(fluid::WATER) || !is_liquid(state) {
         return false;
     }
     let water = |p: BlockPos| fluid::is_water(level.fluid(p));
@@ -208,38 +192,35 @@ pub(super) fn ice_random_tick(level: &mut Level, state: BlockState, pos: BlockPo
     }
 }
 
-/// `IceBlock.melt`: water, or nothing where water evaporates. Plugins may cancel it
-/// (`BLOCK_FADE`); `false` then.
+/// `IceBlock.melt` (26.4): the `block_destroy` game event, then water, or nothing where water
+/// evaporates; brittle ice is destroyed (`BrittleIceBlock.melt`). Plugins may cancel it
+/// (`EventKind::BlockFade`); `false` then.
 fn melt(level: &mut Level, state: BlockState, pos: BlockPos) -> bool {
-    let melted = if level.settings.water_evaporates {
+    let brittle = state.is(ids::BRITTLE_ICE);
+    let melted = if level.settings.water_evaporates || brittle {
         BlockState::AIR
     } else {
         ids::WATER.default_state()
     };
-    if !he::allows(level, BLOCK_FADE, pos, melted) {
+    if !he::allows(level, EventKind::BlockFade, pos, melted) {
         return false;
     }
+    if brittle {
+        level.destroy_block(pos, false, None);
+        return true;
+    }
+    level.game_event_block(
+        crate::game_events::events().block_destroy,
+        pos,
+        crate::output::GameEventContext::with_state(None, state),
+    );
     if level.settings.water_evaporates {
         level.remove_block(pos, false);
     } else {
         level.set_block_and_update(pos, ids::WATER.default_state());
         level.neighbor_changed(pos, ids::WATER);
-        level.game_event_block(
-            crate::level::game_event::events().block_destroy,
-            pos,
-            crate::level::game_event::GameEventContext::with_state(None, state),
-        );
     }
     true
-}
-
-/// `Mth.nextInt(random, min, max)` on the level random.
-fn next_int_between(level: &mut Level, min: i32, max: i32) -> i32 {
-    if min >= max {
-        min
-    } else {
-        level.random().next_int_bounded(max - min + 1) + min
-    }
 }
 
 /// `FrostedIceBlock.onPlace`.
@@ -250,7 +231,7 @@ pub(super) fn frosted_ice_on_place(
     _old: BlockState,
     _moved: bool,
 ) {
-    let delay = next_int_between(level, 60, 120);
+    let delay = soulshale_base::random::mth_next_int(level.random(), 60, 120);
     level.schedule_block_tick(pos, state.block(), delay);
 }
 
@@ -264,34 +245,111 @@ pub(super) fn frosted_ice_tick(level: &mut Level, state: BlockState, pos: BlockP
         } else {
             level.max_local_raw_brightness(pos)
         };
-        let age = state.int("age").unwrap_or(0);
+        let age = state.get(AGE).unwrap_or(0);
         if brightness > 11 - age - i32::from(state.light_dampening())
             && slightly_melt(level, state, pos)
         {
-            for direction in Direction::ALL {
-                let neighbour_pos = pos.relative(direction);
-                let neighbour = level.block(neighbour_pos);
-                if neighbour.is(block) && !slightly_melt(level, neighbour, neighbour_pos) {
-                    let delay = next_int_between(level, 20, 40);
-                    level.schedule_block_tick(neighbour_pos, block, delay);
-                }
-            }
+            propagate_melting(level, pos, block);
             return;
         }
     }
-    let delay = next_int_between(level, 20, 40);
+    let delay = soulshale_base::random::mth_next_int(level.random(), 20, 40);
     level.schedule_block_tick(pos, block, delay);
 }
 
-/// `FrostedIceBlock.slightlyMelt`: one age older, or melted at age 3.
+/// `CrackingIceBlock.getTickDelay`: 20 to 40 ticks for frosted ice, 24 for brittle ice.
+fn cracking_tick_delay(level: &mut Level, block: BlockId) -> i32 {
+    if block == ids::BRITTLE_ICE {
+        24
+    } else {
+        soulshale_base::random::mth_next_int(level.random(), 20, 40)
+    }
+}
+
+/// `CrackingIceBlock.propagateMelting`: every neighbour of the same ice cracks one age, or is
+/// scheduled to tick when it melted.
+fn propagate_melting(level: &mut Level, pos: BlockPos, block: BlockId) {
+    for direction in Direction::ALL {
+        let neighbour_pos = pos.relative(direction);
+        let neighbour = level.block(neighbour_pos);
+        if neighbour.is(block) && !slightly_melt(level, neighbour, neighbour_pos) {
+            let delay = cracking_tick_delay(level, block);
+            level.schedule_block_tick(neighbour_pos, block, delay);
+        }
+    }
+}
+
+/// `CrackingIceBlock.slightlyMelt`: one age older (brittle ice cracks audibly, with particles
+/// at age 0; a `block_change` game event), or melted at age 3.
 fn slightly_melt(level: &mut Level, state: BlockState, pos: BlockPos) -> bool {
-    let age = state.int("age").unwrap_or(0);
+    let age = state.get(AGE).unwrap_or(0);
     if age < 3 {
-        level.set_block(pos, state.set_int("age", age + 1), update::CLIENTS);
+        level.set_block(pos, state.set(AGE, age + 1), update::CLIENTS);
+        if state.is(ids::BRITTLE_ICE) {
+            level.play_block_sound(
+                None,
+                pos,
+                super::sound_id("block.brittle_ice.crack"),
+                crate::output::SOUND_BLOCKS,
+                1.0,
+                1.0,
+            );
+            if age == 0 {
+                level.level_event(None, 2014, pos, i32::from(state.0));
+            }
+        }
+        level.game_event_block(
+            crate::game_events::events().block_change,
+            pos,
+            crate::output::GameEventContext::with_state(None, state),
+        );
         false
     } else {
         melt(level, state, pos)
     }
+}
+
+/// `BrittleIceBlock.stepOn`: a living entity (not of `#does_not_break_brittle_ice`; a player
+/// outside the spawn protection, a mob with `mobGriefing`) cracks it unless a tick is already
+/// scheduled.
+pub fn brittle_ice_step_on(
+    level: &mut Level,
+    pos: BlockPos,
+    entity: soulshale_world::entity::EntityId,
+) {
+    let Some(e) = level.entities.store.get(entity) else {
+        return;
+    };
+    let kind = e.kind();
+    if kind.info().attributes.is_empty() {
+        return;
+    }
+    let immune = crate::tags::entity_known(
+        level.game_data(),
+        kind,
+        soulshale_data::tags::entity_type::DOES_NOT_BREAK_BRITTLE_ICE,
+    )
+    .unwrap_or(
+        kind == soulshale_data::entity::ids::STRAY
+            || kind == soulshale_data::entity::ids::FROSTBITE,
+    );
+    if immune {
+        return;
+    }
+    let allowed = if level.entities.player(entity).is_some() {
+        !level.settings.spawn_protection.protects(entity, pos)
+    } else {
+        level.settings.mob_griefing
+    };
+    let block = ids::BRITTLE_ICE;
+    if !allowed || level.chunks.has_block_tick(pos, block.0) {
+        return;
+    }
+    let state = level.block(pos);
+    if slightly_melt(level, state, pos) {
+        propagate_melting(level, pos, block);
+    }
+    level.schedule_block_tick(pos, block, 24);
 }
 
 /// `FrostedIceBlock.neighborChanged`: melts once fewer than two frosted neighbours are left.
@@ -323,13 +381,13 @@ fn fewer_frosted_neighbours(level: &Level, pos: BlockPos, block: BlockId, limit:
 
 /// `SnowLayerBlock.randomTick`: melts next to bright block light.
 pub(super) fn snow_random_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
-    if level.light(pos).1 > 11 && he::allows(level, BLOCK_FADE, pos, BlockState::AIR) {
+    if level.light(pos).1 > 11 && he::allows(level, EventKind::BlockFade, pos, BlockState::AIR) {
         drops::drop_resources(level, pos, state, None);
         level.remove_block(pos, false);
         level.game_event_block(
-            crate::level::game_event::events().block_destroy,
+            crate::game_events::events().block_destroy,
             pos,
-            crate::level::game_event::GameEventContext::with_state(None, state),
+            crate::output::GameEventContext::with_state(None, state),
         );
     }
 }
@@ -349,8 +407,8 @@ pub fn redstone_ore_interact(level: &mut Level, state: BlockState, pos: BlockPos
             level.random().next_float();
         }
     }
-    if !state.flag("lit") {
-        level.set_block_and_update(pos, state.set_flag("lit", true));
+    if !state.flag(LIT) {
+        level.set_block_and_update(pos, state.set(LIT, true));
     }
 }
 
@@ -392,8 +450,8 @@ pub(super) fn redstone_ore_use_item_on(
 
 /// `RedStoneOreBlock.randomTick`: lit ore goes dark again.
 pub(super) fn redstone_ore_random_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
-    if state.flag("lit") {
-        level.set_block_and_update(pos, state.set_flag("lit", false));
+    if state.flag(LIT) {
+        level.set_block_and_update(pos, state.set(LIT, false));
     }
 }
 
@@ -409,6 +467,10 @@ struct Weathering {
     previous: Option<BlockId>,
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "registry, table and node indices stay far below the id type's range"
+)]
 fn weathering(block: BlockId) -> Option<Weathering> {
     static TABLE: OnceLock<Box<[Option<Weathering>]>> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -421,6 +483,10 @@ fn weathering(block: BlockId) -> Option<Weathering> {
 /// The weathering of a block by its name: copper blocks exist as `X`, `exposed_X`,
 /// `weathered_X` and `oxidized_X` (the copper block itself is `copper_block`, `exposed_copper`,
 /// …); waxed blocks do not weather.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "registry, table and node indices stay far below the id type's range"
+)]
 fn weathering_of(name: &str) -> Option<Weathering> {
     const PREFIXES: [&str; 4] = ["", "exposed_", "weathered_", "oxidized_"];
     let name = name.strip_prefix("minecraft:")?;
@@ -443,7 +509,7 @@ fn weathering_of(name: &str) -> Option<Weathering> {
             (0, "copper") => "copper_block".to_owned(),
             _ => format!("{}{base}", PREFIXES[age]),
         };
-        BlockId::by_name(&format!("minecraft:{name}"))
+        BlockId::by_name(&name)
     };
     if !(0..4).all(|age| named(age).is_some()) {
         return None;
@@ -456,17 +522,16 @@ fn weathering_of(name: &str) -> Option<Weathering> {
     })
 }
 
-/// `WeatheringCopper.getPrevious`: the block one weathering age younger.
-pub fn previous_weathering(block: BlockId) -> Option<BlockId> {
-    weathering(block)?.previous
-}
-
 /// Whether a block is weathering copper of any age (`instanceof WeatheringCopper`).
 pub fn is_weathering_copper(block: BlockId) -> bool {
     weathering(block).is_some()
 }
 
 /// Whether a block is waxed copper (`HoneycombItem.WAX_OFF_BY_BLOCK` has it).
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "registry, table and node indices stay far below the id type's range"
+)]
 pub fn is_waxed_copper(block: BlockId) -> bool {
     static TABLE: OnceLock<Box<[bool]>> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -475,7 +540,7 @@ pub fn is_waxed_copper(block: BlockId) -> bool {
                 BlockId(id as u16)
                     .name()
                     .strip_prefix("minecraft:waxed_")
-                    .and_then(|base| BlockId::by_name(&format!("minecraft:{base}")))
+                    .and_then(BlockId::by_name)
                     .is_some_and(is_weathering_copper)
             })
             .collect()
@@ -502,16 +567,16 @@ pub(super) fn weathers(block: BlockId) -> bool {
 /// `ChangeOverTimeBlock.changeOverTime` of weathering copper.
 pub(super) fn copper_random_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
     // Doors weather from their lower half only.
-    if state.value("half") == Some("upper") {
+    if state.get(DOUBLE_BLOCK_HALF) == Some(DoubleBlockHalf::Upper) {
         return;
     }
     // `WeatheringCopperChestBlock.randomTick`: not the right half of a double chest, and only
     // while nobody has the chest open.
     if state.block().info().kind == soulshale_data::block::BlockKind::WeatheringCopperChestBlock
-        && (state.value("type") == Some("right")
+        && (state.get(CHEST_TYPE) == Some(ChestType::Right)
             || !matches!(
                 level.block_entity(pos),
-                Some(crate::level::block_entity::BlockEntity::Container(c)) if c.openers == 0
+                Some(crate::state::level::block_entity::BlockEntity::Container(c)) if c.openers == 0
             ))
     {
         return;
@@ -547,11 +612,11 @@ pub(super) fn copper_random_tick(level: &mut Level, state: BlockState, pos: Bloc
             }
         }
     }
-    let chance = (older + 1) as f32 / (older + same + 1) as f32;
+    let chance = jcast::i2f(older + 1) / jcast::i2f(older + same + 1);
     let modifier = if own.age == 0 { 0.75 } else { 1.0 };
     if level.random().next_float() < chance * chance * modifier {
         let weathered = with_properties_of(next, state);
-        he::set_block_and_update(level, BLOCK_FORM, pos, weathered);
+        he::set_block_and_update(level, EventKind::BlockForm, pos, weathered);
     }
 }
 
@@ -561,7 +626,11 @@ mod tests {
 
     #[test]
     fn copper_weathers_in_four_ages() {
-        let next = |name: &str| weathering_of(name).and_then(|w| w.next).map(|b| b.name());
+        let next = |name: &str| {
+            weathering_of(name)
+                .and_then(|w| w.next)
+                .map(soulshale_data::block::BlockId::name)
+        };
         assert_eq!(
             next("minecraft:copper_block"),
             Some("minecraft:exposed_copper")

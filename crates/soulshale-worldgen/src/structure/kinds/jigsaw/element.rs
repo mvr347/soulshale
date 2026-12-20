@@ -2,6 +2,8 @@
 //! `LegacySinglePoolElement`, `ListPoolElement`, `FeaturePoolElement`, `EmptyPoolElement`) and
 //! the jigsaw blocks they expose to `JigsawPlacement`.
 
+use soulshale_base::jcast;
+use soulshale_data::block::property::ORIENTATION;
 use std::cmp::Reverse;
 use std::sync::Arc;
 
@@ -14,17 +16,17 @@ use soulshale_nbt::{Compound, List, Tag};
 
 use super::pools::{PoolId, PoolsBuilder, Symbol};
 use crate::Error;
-use crate::blocks::qualify;
 use crate::feature::{FeatureContext, PlacedFeatureId, field, place_placed};
 use crate::structure::StructureParser;
 use crate::structure::piece::PieceContext;
 use crate::structure::pool::Projection;
 use crate::template::structure::JointType;
-use crate::template::transform::{direction_by_name, transform};
+use crate::template::transform::transform;
 use crate::template::{
     BoundingBox, LiquidSettings, Mirror, Rotation, StructurePlaceSettings, StructureProcessor,
     StructureTemplate, StructureTemplateManager,
 };
+use soulshale_data::registry::qualify;
 
 /// A jigsaw block of a pool element as `getShuffledJigsawBlocks` returns it
 /// (`StructureTemplate.JigsawBlockInfo`): placed and rotated, with its names resolved.
@@ -74,7 +76,7 @@ impl Jigsaw {
 /// `Util.shuffle(list, random)`.
 pub fn shuffle<T, R: RandomSource + ?Sized>(list: &mut [T], random: &mut R) {
     for i in (2..=list.len()).rev() {
-        let swap_to = random.next_int_bounded(i as i32) as usize;
+        let swap_to = jcast::index(random.next_int_bounded(jcast::len(i)));
         list.swap(i - 1, swap_to);
     }
 }
@@ -113,7 +115,7 @@ impl PoolElement {
                 .and_then(Projection::from_name)?;
             Ok(projection_override.unwrap_or(own))
         };
-        Ok(match kind.as_str() {
+        Ok(match kind.as_ref() {
             "minecraft:empty_pool_element" => Self::Empty,
             "minecraft:single_pool_element" => Self::Single(SinglePoolElement::parse(
                 json,
@@ -138,13 +140,13 @@ impl PoolElement {
                         registry
                             .placed_id(name)
                             .ok_or_else(|| Error::new(format!("unknown placed feature {name}")))?,
-                        Tag::String(qualify(name)),
+                        Tag::String(qualify(name).into_owned()),
                     ),
                     None => (
                         registry.pool_placed_id(feature).ok_or_else(|| {
                             Error::new("inline placed feature outside a registered template pool")
                         })?,
-                        json_to_tag(feature),
+                        soulshale_nbt::json::to_nbt(feature),
                     ),
                 };
                 Self::Feature(FeaturePoolElement {
@@ -448,7 +450,7 @@ impl SinglePoolElement {
     ) -> Result<Self, Error> {
         let location = field(json, "location")?
             .as_str()
-            .map(qualify)
+            .map(|location| qualify(location).into_owned())
             .ok_or_else(|| Error::new("pool element location is not a string"))?;
         let (size, jigsaws) = pools.template_jigsaws(&location, parser)?;
         let processors_json = field(json, "processors")?;
@@ -467,8 +469,8 @@ impl SinglePoolElement {
             legacy,
             location,
             saved_processors: match processors_json.as_str() {
-                Some(id) => Tag::String(qualify(id)),
-                None => json_to_tag(processors_json),
+                Some(id) => Tag::String(qualify(id).into_owned()),
+                None => soulshale_nbt::json::to_nbt(processors_json),
             },
             projection,
             override_liquid_settings,
@@ -495,7 +497,7 @@ impl SinglePoolElement {
             n => {
                 let mut palette_random =
                     LegacyRandom::new(get_seed(position.x, position.y, position.z));
-                &self.jigsaws[palette_random.next_int_bounded(n as i32) as usize]
+                &self.jigsaws[jcast::index(palette_random.next_int_bounded(jcast::len(n)))]
             }
         };
         let start = out.len();
@@ -550,34 +552,10 @@ impl SinglePoolElement {
     }
 }
 
-/// A JSON value as NBT the way `JsonOps` → `NbtOps` converts it (whole numbers as ints or
-/// longs, others as doubles, booleans as bytes). Only used to write inline processor lists and
-/// placed features (a non-empty one keeps its JSON field order and number forms rather than the
-/// codecs' encoding).
-fn json_to_tag(json: &Value) -> Tag {
-    match json {
-        Value::Null => Tag::Compound(Compound::new()),
-        Value::Bool(b) => Tag::Byte(i8::from(*b)),
-        Value::Number(n) => match n.as_i64() {
-            Some(v) => i32::try_from(v).map_or(Tag::Long(v), Tag::Int),
-            None => Tag::Double(n.as_f64().unwrap_or_default()),
-        },
-        Value::String(s) => Tag::String(s.clone()),
-        Value::Array(items) => Tag::List(List(items.iter().map(json_to_tag).collect())),
-        Value::Object(map) => {
-            let mut compound = Compound::with_capacity(map.len());
-            for (key, value) in map {
-                compound.insert(key.as_str(), json_to_tag(value));
-            }
-            Tag::Compound(compound)
-        }
-    }
-}
-
 /// The front and top of a jigsaw block state (`orientation`, e.g. `down_south`).
 fn orientation(state: BlockState) -> Option<(Direction, Direction)> {
-    let (front, top) = state.value("orientation")?.split_once('_')?;
-    Some((direction_by_name(front)?, direction_by_name(top)?))
+    let orientation = state.get(ORIENTATION)?;
+    Some((orientation.front(), orientation.top()))
 }
 
 /// `ListPoolElement`: several elements placed at the same position.

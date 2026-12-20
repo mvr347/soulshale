@@ -70,7 +70,7 @@ Shortly after the start and then once a day the server looks whether a newer Sou
 is out and says so once in the console (not in game), for example:
 
 ```
-A new Soulshale version is available: 0.1.0-beta.15 (Minecraft 26.3). You are running 0.1.0-beta.14. Download: https://github.com/hthoene/soulshale/releases/tag/v0.1.0-beta.15+mc26.3
+A new Soulshale version is available: 0.1.0-beta.15 (Minecraft 26.4). You are running 0.1.0-beta.14. Download: https://github.com/hthoene/soulshale/releases/tag/v0.1.0-beta.15+mc26.4
 ```
 
 Only releases for the same or a newer Minecraft version are named; one for a newer Minecraft
@@ -91,7 +91,8 @@ another Minecraft version: that is only named) and verifies it against the SHA-2
 the release publishes (`SHA256SUMS`). It puts it next to the server program as `<name>.new`
 and says so in the console: when the download starts, when it is ready ("used on the next
 restart, or now with /soulshale restart update") and when it fails. A single program gets the
-release's program for its system; a Linux install from the release archive (`soulshale-gnu`
+release's program for its system (on Linux with the release's `soulshale-gnu` when it downloaded
+one for plugins); a Linux install from the release archive (`soulshale-gnu`
 and `soulshale-x86-64-v3` next to `soulshale`) gets all of them from the archive. A program you
 built yourself is not replaced (the console says so).
 

@@ -39,9 +39,9 @@ pub(super) fn die_start(
 ) -> DeathStart {
     let uuid = entity.as_ref().uuid();
     let id = entity.as_ref().id();
-    crate::survival::game_event(
+    crate::output::game_event(
         env.out,
-        crate::level::game_event::events().entity_die,
+        crate::game_events::events().entity_die,
         entity.as_ref().pos(),
         Some(id),
     );
@@ -61,11 +61,10 @@ pub(super) fn die_start(
         player
             .survival
             .world_actions
-            .push(crate::mob::WorldAction::Level(
-                crate::mob::boss::warden::LevelAction::SculkDeath {
+            .push(crate::state::mob::world_action::WorldAction::Level(
+                crate::state::mob::boss::warden::LevelAction::SculkDeath {
                     pos: entity.as_ref().pos(),
                     experience: reward,
-                    player: None,
                 },
             ));
     }
@@ -131,7 +130,13 @@ pub(super) fn die_drops(
     };
     // `dropAllDeathLoot` → `dropEquipment` and `dropExperience`.
     if !death.keep_inventory && player.game_mode != GameMode::Spectator {
-        let pos = entity.as_ref().pos();
+        // A player that dies after its travel in `aiStep` drops where the travel took it.
+        let pos = entity.as_ref().pos()
+            + if player.survival.at_server_step {
+                player.survival.server_step
+            } else {
+                Vec3::ZERO
+            };
         // `getEyeY()` with the pose's float eye height.
         let eye = match entity.as_ref().pose() {
             Pose::Crouching => 1.27f32,
@@ -140,11 +145,11 @@ pub(super) fn die_drops(
             _ => 1.62,
         };
         let eye_y = pos.y + f64::from(eye);
-        let drops = kept::take_drops(&mut player.inventory);
+        let drops = kept::take_drops(env.data, &mut player.inventory);
         // `getBaseExperienceReward`.
         let amount = player.survival.xp.level.saturating_mul(7).min(100);
         let from = Vec3::new(pos.x, eye_y - f64::from(0.3_f32), pos.z);
-        if env.hooks.wants(soulshale_abi::events::event::ENTITY_DROPS) {
+        if env.hooks.wants(crate::hooks::EventKind::EntityDrops) {
             rest.event = Some(crate::hooks::Event {
                 entity: uuid,
                 entity_type: soulshale_data::entity::ids::PLAYER.name().to_owned(),
@@ -152,7 +157,7 @@ pub(super) fn die_drops(
                 item: crate::hooks::items_snbt(&drops),
                 value: i64::from(amount),
                 to: crate::hooks::Place::at(pos),
-                ..crate::hooks::Event::new(soulshale_abi::events::event::ENTITY_DROPS)
+                ..crate::hooks::Event::new(crate::hooks::EventKind::EntityDrops)
             });
             rest.loot = Some((drops, amount, from));
             return Some(Box::new(rest));
@@ -195,7 +200,7 @@ pub(super) fn die_end(
         let (pos, dead) = (entity.as_ref().pos(), entity.as_ref().uuid());
         throw_drops(drops, &mut player.survival.random, from, env);
         if amount > 0 && !consumed {
-            crate::paper_more::player_death_orbs(env, pos, amount, dead, source.cause);
+            crate::gameplay_events::player_death_orbs(env, pos, amount, dead, source.cause);
         }
     }
     // `getKillCredit`: `ENTITY_KILLED_BY`, `awardKillScore` (`entity_killed_player`).
@@ -208,6 +213,7 @@ pub(super) fn die_end(
     }
     env.out.push(Effect::Died {
         victim: id,
+        removed_victim: None,
         killer: credit,
         killer_kind: None,
         message: broadcast,
@@ -259,7 +265,7 @@ fn throw_drops(
     for stack in drops {
         // `new ItemEntity(level, x, y, z, stack)`; the throw replaces its motion and draws
         // from the player's own random.
-        let (uuid, y_rot, _, item_random) = crate::mob::new_item_entity();
+        let (uuid, y_rot, _, item_random) = crate::seeds::new_item_entity(env.seeds);
         let pow = random.next_float() * 0.5;
         let dir = random.next_float() * std::f32::consts::TAU;
         let velocity = Vec3::new(
@@ -268,6 +274,7 @@ fn throw_drops(
             f64::from(soulshale_base::math::cos(f64::from(dir)) * pow),
         );
         env.out.push(Effect::DropItem {
+            dropper: None,
             random: item_random,
             uuid,
             pos: from,

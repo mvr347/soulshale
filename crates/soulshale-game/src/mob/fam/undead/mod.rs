@@ -19,16 +19,15 @@ use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{Dimensions, EntityId, Rotation};
 
 use super::{FamilyHooks, Hurt, Interact, SpawnContext, SpawnReason};
-use crate::level::Level;
+use crate::entity_data::DataWriter;
 use crate::mob::animal::Interaction;
-use crate::mob::common::CommonGoal;
 use crate::mob::goals::{self, TargetState};
 use crate::mob::missile::{MissileData, MissileTick};
 use crate::mob::path::{MalusTable, PathType};
 use crate::mob::{Environment, Kind, MobData, Tick};
-use crate::player::encode::DataWriter;
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 
 pub use skeletons::skeleton_arrow;
 
@@ -36,30 +35,9 @@ pub use skeletons::skeleton_arrow;
 #[derive(Debug)]
 pub struct Hooks;
 
-/// The kind state of the family's mobs (in [`super::Ext::Undead`]).
-#[derive(Clone, Debug, Default)]
-pub enum State {
-    #[default]
-    None,
-    Zombie(zombies::ZombieState),
-    Skeleton(skeletons::SkeletonState),
-    Arthropod(arthropods::ArthropodState),
-    Cube(cubes::CubeState),
-    Phantom(phantom::PhantomState),
-}
+pub use crate::state::mob::fam::undead::{Goal, HurtBy, Melee, State};
 
-/// The state of a family mob, created on first use (the classic zombie and skeleton get theirs
-/// when they first need it).
-pub fn state_mut(m: &mut MobData) -> &mut State {
-    if !matches!(m.ext, super::Ext::Undead(_)) {
-        m.ext = super::Ext::Undead(State::None);
-    }
-    match &mut m.ext {
-        super::Ext::Undead(s) => s,
-        _ => unreachable!("the undead state was just set"),
-    }
-}
-
+pub use crate::state::mob::fam::undead::state_mut;
 /// The state of a family mob, read only.
 pub fn state(m: &MobData) -> &State {
     static NONE: State = State::None;
@@ -69,26 +47,13 @@ pub fn state(m: &MobData) -> &State {
     }
 }
 
-/// The fields of a `MeleeAttackGoal` a family goal carries (a family goal can not hold a
-/// [`goals::Goal`] itself).
-#[derive(Clone, Copy, Debug)]
-pub struct Melee {
-    pub kind: goals::MeleeKind,
-    pub speed: f64,
-    pub follow_unseen: bool,
-    pathed: Vec3,
-    recalc: i32,
-    attack_in: i32,
-    last_can_use: i64,
-    raise_arm: i32,
-}
-
 impl Melee {
     pub fn new(kind: goals::MeleeKind, speed: f64, follow_unseen: bool) -> Melee {
         Melee {
             kind,
             speed,
             follow_unseen,
+            interval: 20,
             pathed: Vec3::ZERO,
             recalc: 0,
             attack_in: 0,
@@ -108,6 +73,7 @@ impl Melee {
             kind: self.kind,
             speed: self.speed,
             follow_unseen: self.follow_unseen,
+            interval: self.interval,
             pathed: self.pathed,
             recalc: self.recalc,
             attack_in: self.attack_in,
@@ -132,14 +98,6 @@ impl Melee {
         }
         r
     }
-}
-
-/// The fields of a `HurtByTargetGoal`.
-#[derive(Clone, Copy, Debug)]
-pub struct HurtBy {
-    state: TargetState,
-    timestamp: i32,
-    alert: bool,
 }
 
 impl HurtBy {
@@ -174,72 +132,6 @@ impl HurtBy {
     }
 }
 
-/// The family's goals.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// Never runs.
-    Idle,
-    /// `Drowned.DrownedAttackGoal`: the zombie attack while the target is fine to attack.
-    DrownedMelee(Melee),
-    /// `Drowned.DrownedTridentAttackGoal`.
-    DrownedTrident(CommonGoal),
-    /// `Drowned.DrownedGoToWaterGoal`.
-    DrownedGoToWater { speed: f64, wanted: Vec3 },
-    /// `Drowned.DrownedGoToBeachGoal`.
-    DrownedGoToBeach(crate::mob::common::MoveToBlock),
-    /// `Drowned.DrownedSwimUpGoal`.
-    DrownedSwimUp { speed: f64, stuck: bool },
-    /// `HurtByTargetGoal(this, Drowned.class)`: damage by drowned does not count.
-    HurtByIgnoringDrowned(HurtBy),
-    /// `SpearUseGoal(mob, 1.0, 1.0, 10.0F, 2.0F)` of the zombies.
-    SpearUse(zombies::SpearUse),
-    /// `MoveThroughVillageGoal(mob, 1.0, true, 4, canBreakDoors)` of the zombies.
-    MoveThroughVillage { poi: BlockPos },
-    /// The melee goal of a skeleton without a bow (`AbstractSkeleton.meleeGoal`).
-    SkeletonMelee(Melee),
-    /// `Spider.SpiderTargetGoal` for other targets than players.
-    SpiderTarget(CommonGoal),
-    /// `Silverfish.SilverfishWakeUpFriendsGoal`.
-    SilverfishWakeUpFriends,
-    /// `Silverfish.SilverfishMergeWithStoneGoal`.
-    SilverfishMergeWithStone {
-        wanted: Vec3,
-        direction: u8,
-        do_merge: bool,
-    },
-    /// `CubeMobFloatGoal`.
-    CubeFloat,
-    /// `CubeMobAttackGoal`.
-    CubeAttack { grow_tired: i32 },
-    /// `CubeMobRandomDirectionGoal`.
-    CubeRandomDirection { chosen: f32, next: i32 },
-    /// `CubeMobKeepOnJumpingGoal`.
-    CubeKeepOnJumping,
-    /// `SulfurCube.SulfurCubeTemptGoal`.
-    SulfurTempt {
-        player: Option<EntityId>,
-        calm_down: i32,
-    },
-    /// `SulfurCube.SulfurCubeSearchForItemsGoal`.
-    SulfurCubeSearchForItems { item: Option<EntityId> },
-    /// `Phantom.PhantomAttackStrategyGoal`.
-    PhantomAttackStrategy { next_sweep: i32 },
-    /// `Phantom.PhantomSweepAttackGoal`.
-    PhantomSweep {
-        scared_of_cat: bool,
-        cat_search: i32,
-    },
-    /// `Phantom.PhantomCircleAroundAnchorGoal`.
-    PhantomCircle {
-        angle: f32,
-        distance: f32,
-        height: f32,
-        clockwise: f32,
-    },
-    /// `Phantom.PhantomAttackPlayerTargetGoal`.
-    PhantomTargetPlayer { next_scan: i32 },
-}
-
 /// The goal as a common goal of the selector.
 pub fn goal(g: Goal) -> goals::Goal {
     goals::Goal::Fam(super::FamGoal::Undead(g))
@@ -257,9 +149,12 @@ enum Group {
 
 fn group(kind: Kind) -> Group {
     match kind {
-        Kind::Husk | Kind::Drowned | Kind::ZombieVillager | Kind::ZombifiedPiglin | Kind::Giant => {
-            Group::Zombie
-        }
+        Kind::Husk
+        | Kind::Frostbite
+        | Kind::Drowned
+        | Kind::ZombieVillager
+        | Kind::ZombifiedPiglin
+        | Kind::Giant => Group::Zombie,
         Kind::Stray | Kind::Bogged | Kind::Parched | Kind::WitherSkeleton => Group::Skeleton,
         Kind::CaveSpider | Kind::Silverfish | Kind::Endermite => Group::Arthropod,
         Kind::Slime | Kind::MagmaCube | Kind::SulfurCube => Group::Cube,
@@ -271,6 +166,7 @@ fn goal_group(g: &Goal) -> Group {
     match g {
         Goal::DrownedMelee(_)
         | Goal::DrownedTrident(_)
+        | Goal::FrostbiteRanged(_)
         | Goal::DrownedGoToWater { .. }
         | Goal::DrownedGoToBeach(_)
         | Goal::DrownedSwimUp { .. }
@@ -300,6 +196,7 @@ pub fn is_undead(kind: Kind) -> bool {
     matches!(
         kind,
         Kind::Husk
+            | Kind::Frostbite
             | Kind::Drowned
             | Kind::ZombieVillager
             | Kind::ZombifiedPiglin
@@ -325,7 +222,7 @@ pub fn level_event(cx: &mut crate::mob::MobContext, event: i32, pos: BlockPos, d
 /// `Mob.convertTo(type, ConversionParams.single(mob, keepEquipment, preserveCanPickUpLoot))`:
 /// replaces the ticking mob by a new mob of `kind` at the same place with its equipment,
 /// effects, age, name and flags. The old mob is removed; returns the new one. `reason` is the
-/// plugins' `soulshale_abi::events::transform_reason`; `None` when a plugin cancelled the conversion
+/// plugins' `crate::hooks::codes::transform_reason`; `None` when a plugin cancelled the conversion
 /// (the old mob stays).
 pub fn convert_to(
     t: &mut Tick<'_, '_>,
@@ -338,10 +235,16 @@ pub fn convert_to(
     if t.mob_ref().removed {
         return None;
     }
-    let seed = crate::mob::new_entity_seed();
+    let seed = crate::seeds::new_entity_seed(&t.level.seeds);
     let mut new = MobData::new(kind, seed);
     let old = t.mob_ref();
-    crate::mob::conversion::copy_data(old, &mut new, keep_equipment, preserve_loot);
+    crate::mob::conversion::copy_data(
+        t.level.game_data(),
+        old,
+        &mut new,
+        keep_equipment,
+        preserve_loot,
+    );
     let flags = crate::mob::conversion::copied_flags(t.core().flags(), t.mob_ref());
     after(&mut new);
     let (pos, velocity, rot) = {
@@ -354,17 +257,13 @@ pub fn convert_to(
         y_head_rot: crate::mob::constructor_y_rot(seed),
         ..rot
     };
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(&t.level.seeds);
     if !t.ents.transforming(t.id, kind.type_id(), uuid, reason) {
         return None;
     }
     let id = crate::mob::spawn(t.ents, t.level.network_ids(), uuid, pos, rot, new);
     let old_uuid = t.core().uuid();
-    if !t.spawned(
-        id,
-        soulshale_abi::events::spawn_reason::CONVERSION,
-        old_uuid,
-    ) {
+    if !t.spawned(id, crate::hooks::codes::spawn_reason::CONVERSION, old_uuid) {
         return None;
     }
     if let Some(mut e) = t.ents.store.get_mut(id) {
@@ -378,7 +277,7 @@ pub fn convert_to(
 
 /// Adds the mobs spawned with `id` (`addFreshEntityWithPassengers` from a tick).
 pub fn spawn_extras(
-    ents: &mut crate::entities::Entities,
+    ents: &mut crate::state::Entities,
     level: &Level,
     id: EntityId,
     pos: Vec3,
@@ -398,7 +297,7 @@ pub fn spawn_extras(
             continue;
         }
         let mob = e.mob;
-        let uuid = crate::mob::new_uuid();
+        let uuid = crate::seeds::new_uuid(&level.seeds);
         let rot = rotation(mob.y_body_rot);
         let other = crate::mob::spawn(ents, level.network_ids(), uuid, pos + e.offset, rot, mob);
         spawned.push(other);
@@ -417,17 +316,23 @@ pub fn spawn_extras(
         } else {
             super::SpawnReason::Jockey
         };
-        ents.spawned(Some(level), other, reason.abi(), parent);
+        ents.spawned(Some(level), other, reason.code(), parent);
     }
 }
 
 /// `spawnAtLocation`: an item entity at `pos` with the default random motion.
-pub fn drop_item(env: &mut Env<'_>, pos: Vec3, stack: crate::item::ItemStack) {
-    if stack.is_empty() {
+pub fn drop_item(
+    env: &mut Env<'_>,
+    pos: Vec3,
+    stack: crate::item::ItemStack,
+    dropper: Option<(u128, soulshale_data::entity::EntityTypeId)>,
+) {
+    if stack.is_empty() || crate::item::is_broken(&stack) {
         return;
     }
-    let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
-    env.out.push(crate::survival::Effect::DropItem {
+    let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
+    env.out.push(crate::output::Effect::DropItem {
+        dropper,
         random: item_random,
         uuid,
         pos,
@@ -489,6 +394,7 @@ impl FamilyHooks for Hooks {
                 | Kind::Bogged
                 | Kind::ZombieVillager
                 | Kind::Drowned
+                | Kind::Frostbite
                 | Kind::Phantom
         )
     }
@@ -522,9 +428,14 @@ impl FamilyHooks for Hooks {
     fn malus(kind: Kind) -> &'static MalusTable {
         const LAVA: &MalusTable = &[(PathType::Lava, 8.0)];
         const WATER: &MalusTable = &[(PathType::Water, 0.0)];
+        const POWDER_SNOW: &MalusTable = &[
+            (PathType::PowderSnow, 0.0),
+            (PathType::OnTopOfPowderSnow, 0.0),
+        ];
         match kind {
             Kind::ZombifiedPiglin | Kind::WitherSkeleton => LAVA,
             Kind::Drowned => WATER,
+            Kind::Frostbite => POWDER_SNOW,
             _ => &[],
         }
     }
@@ -544,16 +455,19 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
+    fn ambient_sound(
+        _data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+    ) -> Option<&'static str> {
         by_group!(m.kind, ambient_sound(m), None)
     }
 
-    fn hurt_sound(m: &MobData) -> &'static str {
-        by_group!(m.kind, hurt_sound(m), "")
+    fn hurt_sound(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
+        by_group!(m.kind, hurt_sound(data, m), "")
     }
 
-    fn death_sound(m: &MobData) -> &'static str {
-        by_group!(m.kind, death_sound(m), "")
+    fn death_sound(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
+        by_group!(m.kind, death_sound(data, m), "")
     }
 
     fn experience_reward(m: &mut MobData) -> i32 {
@@ -600,8 +514,8 @@ impl FamilyHooks for Hooks {
         )
     }
 
-    fn is_food(kind: Kind, item: u16) -> bool {
-        kind == Kind::SulfurCube && cubes::sulfur_is_food(item)
+    fn is_food(game_data: Option<&soulshale_gamedata::GameData>, kind: Kind, item: u16) -> bool {
+        kind == Kind::SulfurCube && cubes::sulfur_is_food(game_data, item)
     }
 
     fn init(m: &mut MobData) {
@@ -614,9 +528,13 @@ impl FamilyHooks for Hooks {
         by_group!(kind, register_goals(m), ());
     }
 
-    fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+    fn finalize_spawn(
+        data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+        ctx: &mut SpawnContext<'_>,
+    ) {
         let kind = m.kind;
-        by_group!(kind, finalize_spawn(m, ctx), ());
+        by_group!(kind, finalize_spawn(data, m, ctx), ());
     }
 
     fn before_tick(t: &mut Tick<'_, '_>) {
@@ -672,6 +590,8 @@ impl FamilyHooks for Hooks {
     fn perform_ranged_attack(t: &mut Tick<'_, '_>, target: EntityId, power: f32) {
         if t.mob_ref().kind == Kind::Drowned {
             zombies::drowned_throw_trident(t, target, power);
+        } else if t.mob_ref().kind == Kind::Frostbite {
+            zombies::frostbite_throw(t, target);
         } else if skeletons::is_skeleton(t.mob_ref().kind) {
             crate::mob::projectile::skeleton_shoot(t, target, power);
         }
@@ -713,8 +633,8 @@ impl FamilyHooks for Hooks {
         u8::from(m.using_item >= 0)
     }
 
-    fn save(m: &MobData, out: &mut Compound) {
-        by_group!(m.kind, save(m, out), ());
+    fn save(data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
+        by_group!(m.kind, save(data, m, out), ());
     }
 
     fn load(m: &mut MobData, tag: &Compound) {
@@ -734,8 +654,13 @@ impl FamilyHooks for Hooks {
         trident::save(d, out);
     }
 
-    fn missile_load(d: &mut MissileData, tag: &Compound) {
-        trident::load(d, tag);
+    fn missile_load(
+        seeds: &crate::seeds::Seeds,
+        data: Option<&soulshale_gamedata::GameData>,
+        d: &mut MissileData,
+        tag: &Compound,
+    ) {
+        trident::load(seeds, data, d, tag);
     }
 
     fn missile_encode(w: &mut DataWriter<'_>, d: &MissileData) {
@@ -796,12 +721,14 @@ pub fn living_cause(h: &Hurt<'_, '_>, source: &DamageSource) -> Option<EntityId>
 
 /// Adds an effect to a living target (mob or player) from `source`.
 pub fn add_effect(
-    ents: &mut crate::entities::Entities,
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut crate::state::Entities,
     target: EntityId,
-    effect: crate::effect::EffectInstance,
+    effect: soulshale_item::effect::EffectInstance,
     source: Option<EntityId>,
 ) {
     crate::effect::living::add_detached_by(
+        data,
         ents,
         target,
         effect,

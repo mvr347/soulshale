@@ -17,13 +17,15 @@
     clippy::as_conversions
 )]
 
+use soulshale_platform::fs::File;
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fmt::Write as _;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
+use soulshale_data::registry::qualify;
 
 use crate::{Error, OpenedPack, io_err};
 
@@ -74,6 +76,8 @@ pub enum PackSource {
     Feature,
     /// A pack of the world's `datapacks` folder (`WORLD`).
     World,
+    /// A plugin package that is a data pack too (`plugin/<id>`).
+    Plugin,
 }
 
 impl PackSource {
@@ -88,6 +92,7 @@ impl PackSource {
             PackSource::BuiltIn => "pack.source.builtin",
             PackSource::Feature => "pack.source.feature",
             PackSource::World => "pack.source.world",
+            PackSource::Plugin => "pack.source.server",
         }
     }
 }
@@ -196,6 +201,13 @@ impl Pack {
         }
     }
 
+    /// The pack's folder or zip file.
+    pub fn path(&self) -> &Path {
+        match &self.location {
+            Location::Dir(path) | Location::Zip(path) => path,
+        }
+    }
+
     /// `Pack.open`: the pack's directory (a zip pack is extracted below `cache` first) and its
     /// overlay directories.
     pub fn open(&self, cache: &Path) -> Result<OpenedPack, Error> {
@@ -234,6 +246,7 @@ impl DataPackConfig {
 pub struct PackRepository {
     vanilla: Option<PathBuf>,
     folder: PathBuf,
+    plugins: Vec<(String, PathBuf)>,
     available: BTreeMap<String, Pack>,
     selected: Vec<String>,
 }
@@ -245,9 +258,16 @@ impl PackRepository {
         PackRepository {
             vanilla,
             folder,
+            plugins: Vec::new(),
             available: BTreeMap::new(),
             selected: Vec::new(),
         }
+    }
+
+    /// The plugin packages that are data packs too (plugin id, directory or zip file), found
+    /// from the next [`PackRepository::reload`] on as `plugin/<id>`.
+    pub fn set_plugin_packs(&mut self, packs: Vec<(String, PathBuf)>) {
+        self.plugins = packs;
     }
 
     /// `reload`: discovers the packs again; selected packs that are gone are dropped.
@@ -273,7 +293,7 @@ impl PackRepository {
             });
         }
         // `FolderRepositorySource.loadPacks`.
-        if let Err(e) = std::fs::create_dir_all(&self.folder) {
+        if let Err(e) = soulshale_platform::fs::create_dir_all(&self.folder) {
             log::warn!("Failed to list packs in {}: {e}", self.folder.display());
         }
         discover(&self.folder, true, |name, location| {
@@ -289,6 +309,18 @@ impl PackRepository {
                 found.insert(pack.id.clone(), pack);
             }
         });
+        for (plugin, path) in &self.plugins {
+            let id = format!("plugin/{plugin}");
+            let location = if path.is_dir() {
+                Location::Dir(path.clone())
+            } else {
+                Location::Zip(path.clone())
+            };
+            let title = Value::String(id.clone());
+            if let Some(pack) = Pack::read(id, title, PackSource::Plugin, None, location) {
+                found.insert(pack.id.clone(), pack);
+            }
+        }
         found
     }
 
@@ -456,6 +488,22 @@ pub fn configure(
     (repository.config(true), features)
 }
 
+/// [`configure`] in safe mode (`--safeMode`): the Vanilla pack only, with the feature packs
+/// the world's features need; nothing is disabled.
+pub fn configure_safe_mode(
+    repository: &mut PackRepository,
+    features: &[String],
+    init: bool,
+) -> (DataPackConfig, Vec<String>) {
+    let forced: Vec<String> = if init { Vec::new() } else { features.to_vec() };
+    repository.reload();
+    repository.set_selected(&[VANILLA.to_owned()]);
+    enable_forced_feature_packs(repository, &forced);
+    let provided = repository.requested_features();
+    let features = features_in_order(|f| provided.iter().chain(&forced).any(|g| g == f));
+    (repository.config(false), features)
+}
+
 /// `MinecraftServer.enableForcedFeaturePacks`: feature packs for features the world has but
 /// no selected pack provides.
 fn enable_forced_feature_packs(repository: &mut PackRepository, forced: &[String]) {
@@ -494,7 +542,7 @@ fn enable_forced_feature_packs(repository: &mut PackRepository, forced: &[String
 /// `folder`, by file name. With `validate`, symbolic links are refused like Vanilla's default
 /// `DirectoryValidator`, inside pack folders too.
 fn discover(folder: &Path, validate: bool, mut found: impl FnMut(&str, Location)) {
-    let Ok(read) = std::fs::read_dir(folder) else {
+    let Ok(read) = soulshale_platform::fs::read_dir(folder) else {
         return;
     };
     for entry in read.filter_map(Result::ok).take(MAX_PACKS) {
@@ -502,7 +550,7 @@ fn discover(folder: &Path, validate: bool, mut found: impl FnMut(&str, Location)
         let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
             continue;
         };
-        let Ok(mut meta) = std::fs::symlink_metadata(&path) else {
+        let Ok(mut meta) = soulshale_platform::fs::symlink_metadata(&path) else {
             continue;
         };
         if meta.file_type().is_symlink() {
@@ -513,7 +561,7 @@ fn discover(folder: &Path, validate: bool, mut found: impl FnMut(&str, Location)
                 );
                 continue;
             }
-            let Ok(target) = std::fs::metadata(&path) else {
+            let Ok(target) = soulshale_platform::fs::metadata(&path) else {
                 continue;
             };
             meta = target;
@@ -526,7 +574,7 @@ fn discover(folder: &Path, validate: bool, mut found: impl FnMut(&str, Location)
             } else {
                 log::info!("Found non-pack entry '{}', ignoring", path.display());
             }
-        } else if meta.is_file() && name.ends_with(".zip") {
+        } else if meta.is_file() && is_zip_name(&name) {
             found(&name, Location::Zip(path));
         } else {
             log::info!("Found non-pack entry '{}', ignoring", path.display());
@@ -539,7 +587,7 @@ fn check_tree(dir: &Path) -> Result<(), String> {
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     let mut seen = 0usize;
     while let Some((dir, depth)) = stack.pop() {
-        let read = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
+        let read = soulshale_platform::fs::read_dir(&dir).map_err(|e| e.to_string())?;
         for entry in read {
             let entry = entry.map_err(|e| e.to_string())?;
             seen = seen.saturating_add(1);
@@ -566,15 +614,12 @@ fn check_tree(dir: &Path) -> Result<(), String> {
 
 /// The text of `pack.mcmeta`, at most [`MAX_METADATA`] bytes; `None` if there is none.
 fn read_metadata(location: &Location) -> Result<Option<String>, String> {
-    let mut text = String::new();
-    match location {
+    let text = match location {
         Location::Dir(dir) => {
             let Ok(file) = File::open(dir.join("pack.mcmeta")) else {
                 return Ok(None);
             };
-            file.take(MAX_METADATA)
-                .read_to_string(&mut text)
-                .map_err(|e| e.to_string())?;
+            crate::resource::read_text_from(file, MAX_METADATA).map_err(|e| e.to_string())?
         }
         Location::Zip(file) => {
             let mut zip = crate::vanilla::open_zip(file).map_err(|e| e.to_string())?;
@@ -584,12 +629,9 @@ fn read_metadata(location: &Location) -> Result<Option<String>, String> {
             let Ok(entry) = zip.by_name("pack.mcmeta") else {
                 return Ok(None);
             };
-            entry
-                .take(MAX_METADATA)
-                .read_to_string(&mut text)
-                .map_err(|e| e.to_string())?;
+            crate::resource::read_text_from(entry, MAX_METADATA).map_err(|e| e.to_string())?
         }
-    }
+    };
     Ok(Some(text))
 }
 
@@ -632,7 +674,7 @@ fn parse_metadata(text: &str) -> Result<Option<Metadata>, String> {
                 .iter()
                 .map(|v| {
                     v.as_str()
-                        .map(normalize)
+                        .map(|id| qualify(id).into_owned())
                         .ok_or("features: not an identifier")
                 })
                 .collect::<Result<_, _>>()?;
@@ -653,14 +695,6 @@ fn parse_metadata(text: &str) -> Result<Option<Metadata>, String> {
         features,
         overlays,
     }))
-}
-
-fn normalize(id: &str) -> String {
-    if id.contains(':') {
-        id.to_owned()
-    } else {
-        format!("minecraft:{id}")
-    }
 }
 
 /// `PackCompatibility.forVersion`.
@@ -869,7 +903,7 @@ fn overlays(section: &Value) -> Result<Vec<String>, String> {
 /// older extractions of the same file are removed. Bounded by [`MAX_FILES`] and
 /// [`MAX_EXTRACTED`].
 fn extract(file: &Path, cache: &Path) -> Result<PathBuf, Error> {
-    let meta = std::fs::metadata(file).map_err(io_err(file))?;
+    let meta = soulshale_platform::fs::metadata(file).map_err(io_err(file))?;
     let name: String = file
         .file_name()
         .and_then(|n| n.to_str())
@@ -897,33 +931,38 @@ fn extract(file: &Path, cache: &Path) -> Result<PathBuf, Error> {
         .finalize()
         .iter()
         .take(8)
-        .map(|b| format!("{b:02x}"))
-        .collect();
+        .fold(String::new(), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        });
     let prefix = format!("{name}-");
     let dir = cache.join(format!("{prefix}{key}"));
     if dir.join(COMPLETE).exists() {
         return Ok(dir);
     }
-    std::fs::create_dir_all(cache).map_err(io_err(cache))?;
-    if let Ok(read) = std::fs::read_dir(cache) {
+    soulshale_platform::fs::create_dir_all(cache).map_err(io_err(cache))?;
+    if let Ok(read) = soulshale_platform::fs::read_dir(cache) {
         for old in read.filter_map(Result::ok) {
             let old_name = old.file_name();
             let old_name = old_name.to_string_lossy();
             if old_name.starts_with(&prefix) && old_name.len() == dir_name_len(&prefix) {
-                let _ = std::fs::remove_dir_all(old.path());
+                let _ = soulshale_platform::fs::remove_dir_all(old.path());
             }
         }
     }
-    let tmp = cache.join(format!("{prefix}{key}.{}.tmp", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let tmp = cache.join(format!(
+        "{prefix}{key}.{}.tmp",
+        soulshale_platform::process::id()
+    ));
+    let _ = soulshale_platform::fs::remove_dir_all(&tmp);
     let result = extract_into(file, &tmp);
     if let Err(e) = result {
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = soulshale_platform::fs::remove_dir_all(&tmp);
         return Err(e);
     }
     File::create(tmp.join(COMPLETE)).map_err(io_err(&tmp))?;
-    if let Err(e) = std::fs::rename(&tmp, &dir) {
-        let _ = std::fs::remove_dir_all(&tmp);
+    if let Err(e) = soulshale_platform::fs::rename(&tmp, &dir) {
+        let _ = soulshale_platform::fs::remove_dir_all(&tmp);
         if !dir.join(COMPLETE).exists() {
             return Err(io_err(&dir)(e));
         }
@@ -944,7 +983,7 @@ fn extract_into(file: &Path, dir: &Path) -> Result<(), Error> {
             format!("more than {MAX_FILES} files"),
         ));
     }
-    std::fs::create_dir_all(dir).map_err(io_err(dir))?;
+    soulshale_platform::fs::create_dir_all(dir).map_err(io_err(dir))?;
     let mut left = MAX_EXTRACTED;
     for i in 0..zip.len() {
         let entry = zip
@@ -959,7 +998,7 @@ fn extract_into(file: &Path, dir: &Path) -> Result<(), Error> {
         };
         let to = dir.join(rel);
         if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent).map_err(io_err(parent))?;
+            soulshale_platform::fs::create_dir_all(parent).map_err(io_err(parent))?;
         }
         let mut out = BufWriter::new(File::create(&to).map_err(io_err(&to))?);
         let written = std::io::copy(&mut entry.take(left.saturating_add(1)), &mut out)
@@ -975,28 +1014,40 @@ fn extract_into(file: &Path, dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Vanilla takes a file as a zipped pack only by a lower-case `.zip` (`String.endsWith`).
+#[allow(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "Vanilla compares case-sensitively"
+)]
+fn is_zip_name(name: &str) -> bool {
+    name.ends_with(".zip")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn temp(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("soulshale-packs-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = soulshale_platform::env::temp_dir().join(format!(
+            "soulshale-packs-{name}-{}",
+            soulshale_platform::process::id()
+        ));
+        let _ = soulshale_platform::fs::remove_dir_all(&dir);
+        soulshale_platform::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     fn mcmeta(extra: &str) -> String {
+        let f = current_format().0;
         format!(
-            r#"{{"pack": {{"description": "test", "min_format": 121, "max_format": 121}}{extra}}}"#
+            r#"{{"pack": {{"description": "test", "min_format": {f}, "max_format": {f}}}{extra}}}"#
         )
     }
 
     fn folder_pack(folder: &Path, name: &str, meta: &str) {
         let dir = folder.join(name);
-        std::fs::create_dir_all(dir.join("data")).unwrap();
-        std::fs::write(dir.join("pack.mcmeta"), meta).unwrap();
+        soulshale_platform::fs::create_dir_all(dir.join("data")).unwrap();
+        soulshale_platform::fs::write(dir.join("pack.mcmeta"), meta).unwrap();
     }
 
     fn zip_pack(folder: &Path, name: &str, files: &[(&str, &str)]) {
@@ -1015,7 +1066,7 @@ mod tests {
     fn vanilla(root: &Path) -> PathBuf {
         let vanilla = root.join("vanilla");
         let bundled = vanilla.join("data/minecraft/datapacks");
-        std::fs::create_dir_all(&bundled).unwrap();
+        soulshale_platform::fs::create_dir_all(&bundled).unwrap();
         folder_pack(
             &bundled,
             "trade_rebalance",
@@ -1028,10 +1079,10 @@ mod tests {
     fn discovers_and_configures_like_vanilla() {
         let root = temp("configure");
         let folder = root.join("datapacks");
-        std::fs::create_dir_all(&folder).unwrap();
+        soulshale_platform::fs::create_dir_all(&folder).unwrap();
         folder_pack(&folder, "b", &mcmeta(""));
         folder_pack(&folder, "not_a_pack", "{}");
-        std::fs::create_dir_all(folder.join("empty")).unwrap();
+        soulshale_platform::fs::create_dir_all(folder.join("empty")).unwrap();
         zip_pack(
             &folder,
             "a.zip",
@@ -1083,7 +1134,7 @@ mod tests {
             ["vanilla", "file/a.zip", "file/b", "trade_rebalance"]
         );
         assert_eq!(features, ["minecraft:vanilla", "minecraft:trade_rebalance"]);
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = soulshale_platform::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1107,13 +1158,16 @@ mod tests {
         assert!(parse_metadata(r#"{"pack": {"min_format": 121, "max_format": 121}}"#).is_err());
         assert!(parse_metadata(r#"{"other": 1}"#).unwrap().is_none());
         assert!(parse_metadata(&mcmeta(r#", "features": {"enabled": ["nope"]}"#)).is_err());
-        let overlays = meta(&mcmeta(
-            r#", "overlays": {"entries": [
-                {"directory": "new", "min_format": 121, "max_format": [121, 5]},
-                {"directory": "later", "min_format": 122, "max_format": 130},
-                {"directory": "any", "min_format": 100, "max_format": 200}
-            ]}"#,
-        ))
+        let f = current_format().0;
+        let overlays = meta(&mcmeta(&format!(
+            r#", "overlays": {{"entries": [
+                {{"directory": "new", "min_format": {f}, "max_format": [{f}, 5]}},
+                {{"directory": "later", "min_format": {}, "max_format": {}}},
+                {{"directory": "any", "min_format": 100, "max_format": 200}}
+            ]}}"#,
+            f + 1,
+            f + 10
+        )))
         .overlays;
         assert_eq!(overlays, ["new", "any"]);
         assert!(

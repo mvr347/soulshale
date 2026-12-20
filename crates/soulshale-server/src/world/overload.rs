@@ -1,10 +1,13 @@
-//! The overload regulator of a world (`performance.overload`): while the smoothed world tick
-//! is slower than `tick-millis`, the world sheds load one level at a time (a slower chunk load
-//! rate of the players, rarer natural spawn rounds, no wake-ups of inactive mobs, a smaller path finding budget, a shorter simulation
-//! distance) and gives the levels back in reverse order once ticks are fast again.
+//! The overload regulator of a world (`performance.overload`): while the world ticks are
+//! slower than `tick-millis` on average over a whole `step-seconds`, the world sheds load one
+//! level at a time (a slower chunk load rate of the players, rarer natural spawn rounds, no
+//! wake-ups of inactive mobs, a smaller path finding budget, a shorter simulation distance)
+//! and gives the levels back in reverse order once ticks are fast again. A tick counts at most
+//! twice `tick-millis` towards the average: single slow ticks (a collection of a plugin's JVM,
+//! a burst of chunks) never shed load, only load that lasts.
 //!
-//! Each world has its own regulator (no shared state, tile-ready); without overload it costs
-//! one comparison per tick.
+//! Each world has its own regulator (no shared state, tile-ready); it costs one addition per
+//! tick.
 
 use soulshale_config::OverloadRules;
 
@@ -77,6 +80,32 @@ pub(crate) struct Regulator {
     level: usize,
     /// Ticks since the level last changed.
     since_change: u32,
+    /// The tick times of the current `step-seconds`.
+    window: CappedMean,
+}
+
+/// The mean of a window of tick times with each tick counted at most `cap` milliseconds: one
+/// slow tick moves the mean by at most `cap` / ticks, so only lasting load raises it above the
+/// limit. Shared by the tracker's overload protection.
+#[derive(Debug, Default)]
+pub(crate) struct CappedMean {
+    millis: f64,
+    ticks: u32,
+}
+
+impl CappedMean {
+    /// Takes one tick of `millis` (counted at most `cap`); after `len` ticks returns their mean
+    /// and starts a new window.
+    pub(crate) fn push(&mut self, millis: f64, cap: f64, len: u32) -> Option<f64> {
+        self.millis += millis.min(cap);
+        self.ticks += 1;
+        if self.ticks < len.max(1) {
+            return None;
+        }
+        let mean = self.millis / f64::from(self.ticks);
+        *self = CappedMean::default();
+        Some(mean)
+    }
 }
 
 impl Regulator {
@@ -106,25 +135,24 @@ impl Regulator {
         steps
     }
 
-    /// Takes this tick's smoothed world tick time: `Some` when the level changed. Cheap while
-    /// `millis` stays between the recovery and the overload threshold.
+    /// Takes this tick's world tick time: `Some` when the level changed. Decides once per
+    /// `step-seconds` on the mean of that window (each tick counted at most twice the limit).
     pub(crate) fn update(
         &mut self,
-        millis: f64,
+        tick_millis: f64,
         rules: &OverloadRules,
         simulation_distance: u8,
         limited: Limited,
     ) -> Option<LevelChange> {
         self.since_change = self.since_change.saturating_add(1);
         let Some(limit) = rules.tick_millis.get() else {
-            return self.set(0, millis, rules, simulation_distance, limited);
+            self.window = CappedMean::default();
+            return self.set(0, tick_millis, rules, simulation_distance, limited);
         };
         let limit = f64::from(limit);
         let step_ticks = u32::from(rules.step_seconds.max(1)) * 20;
+        let millis = self.window.push(tick_millis, limit * 2.0, step_ticks)?;
         if millis > limit {
-            if self.since_change < step_ticks {
-                return None;
-            }
             let max = Self::steps(rules, simulation_distance, limited).len();
             return self.set(
                 (self.level + 1).min(max),
@@ -211,12 +239,13 @@ impl Regulator {
 }
 
 /// The view distance under memory pressure (`performance.overload.memory-percent`): while
-/// the memory the server holds (resident memory without file pages) stays above that share
+/// the memory the server holds ([`crate::budget::held_memory`]: with a cgroup limit the cgroup's
+/// memory without file pages, else the process's) stays above that share
 /// of the memory limit for [`PRESSURE_SAMPLES`] seconds, the view distance goes down one chunk,
 /// at most one chunk per [`DOWN_GAP_SECS`] (per `step-seconds` while the memory is above the
 /// middle between the share and the limit), to `min-view-distance`. A chunk comes back only
-/// after the memory stayed below the share minus 10 for a whole calm period without
-/// interruption: [`FIRST_CALM_SECS`] until the first lowering, then [`CALM_SECS`], doubled up to
+/// after the memory stayed below the share minus [`CALM_MARGIN`] (the tiny memory tier: 5) for
+/// a whole calm period without interruption: [`FIRST_CALM_SECS`] until the first lowering, then [`CALM_SECS`], doubled up to
 /// [`MAX_CALM_SECS`] each time a raise brings the pressure back within [`RAISE_HOLD_SECS`].
 /// Every change of the view distance resets the client's render edge, so the dip after
 /// lowering (chunks freed) never raises at once and a raise that does not fit is not tried
@@ -234,11 +263,13 @@ pub(crate) struct MemoryRelief {
     since_change: u32,
     /// Starts lowered and holds while the world is empty.
     starts_low: bool,
+    /// Percentage points below the share for a raise ([`CALM_MARGIN`] if not configured).
+    calm_margin: Option<u8>,
     /// The first step ran.
     started: bool,
     /// Samples in a row above the share since the last change.
     above: u32,
-    /// Samples in a row below the share minus 10 since the last change.
+    /// Samples in a row below the share minus the calm margin since the last change.
     calm: u32,
     /// Seconds of calm the next raise needs; 0 until the first lowering.
     calm_needed: u32,
@@ -246,6 +277,9 @@ pub(crate) struct MemoryRelief {
     raised: bool,
 }
 
+/// Percentage points below the share the memory has to stay under for a raise, unless the
+/// memory tier sets its own ([`crate::budget::MemoryPlan::relief_calm_margin`]).
+const CALM_MARGIN: u8 = 10;
 /// Seconds in a row above the share before the view distance goes down.
 const PRESSURE_SAMPLES: u32 = 3;
 /// Least seconds between a change and the next lowering (unless memory is critical).
@@ -261,9 +295,11 @@ const MAX_CALM_SECS: u32 = 3600;
 const RAISE_HOLD_SECS: u32 = 600;
 
 impl MemoryRelief {
-    /// Starts lowered and holds while the world is empty (the tiny memory tier).
-    pub(crate) fn start_low(&mut self, starts_low: bool) {
+    /// Starts lowered and holds while the world is empty (the tiny memory tier), and gives a
+    /// chunk back below the share minus `calm_margin` percentage points.
+    pub(crate) fn configure(&mut self, starts_low: bool, calm_margin: u8) {
         self.starts_low = starts_low;
+        self.calm_margin = Some(calm_margin);
     }
 
     /// Whether the next update is the first one of a relief that starts low.
@@ -298,7 +334,8 @@ impl MemoryRelief {
         }
         let rss = rss()?;
         let high = limit / 100 * u64::from(percent);
-        let low = limit / 100 * u64::from(percent.saturating_sub(10));
+        let margin = self.calm_margin.unwrap_or(CALM_MARGIN);
+        let low = limit / 100 * u64::from(percent.saturating_sub(margin));
         self.above = if rss > high { self.above + 1 } else { 0 };
         self.calm = if rss < low { self.calm + 1 } else { 0 };
         let since = self.since_change / 20;
@@ -377,9 +414,9 @@ impl super::ServerWorld {
             extra: i64::try_from(change.from).unwrap_or(i64::MAX),
             amount: change.millis,
             text: what,
-            ..soulshale_game::hooks::Event::new(soulshale_abi::events::event::WORLD_OVERLOAD)
+            ..soulshale_game::hooks::Event::new(soulshale_game::hooks::EventKind::WorldOverload)
         };
-        crate::plugins::Hooks::of_world(global, self.id).event(&mut ev);
+        crate::plugins::hooks_of_world(global, self.id).event(&mut ev);
     }
 
     /// The view and simulation distance of the world's settings (or the last a plugin set),
@@ -426,13 +463,13 @@ mod tests {
     /// players are in the world; otherwise the relief starts at the whole view distance.
     #[test]
     fn memory_relief_starts_low_and_holds_while_empty() {
-        let rules = WorldRules::for_profile(Profile::Paper).overload;
+        let rules = WorldRules::for_profile(Profile::Balanced).overload;
         let min = rules.min_view_distance;
         let limit = Some(128 << 20);
         let free = || Some(16 << 20);
         let mut normal = MemoryRelief::default();
         let mut low = MemoryRelief::default();
-        low.start_low(true);
+        low.configure(true, CALM_MARGIN);
         assert_eq!(normal.update(1, &rules, limit, 10, false, free), None);
         assert_eq!(low.update(1, &rules, limit, 10, false, free), Some(min));
         let step = u64::from(rules.step_seconds) * 20;
@@ -455,12 +492,12 @@ mod tests {
     /// longer next time.
     #[test]
     fn memory_relief_settles_without_flapping() {
-        let mut rules = WorldRules::for_profile(Profile::Paper).overload;
+        let mut rules = WorldRules::for_profile(Profile::Balanced).overload;
         rules.min_view_distance = 4;
         let mib = 1u64 << 20;
         let limit = 128 * mib;
         let mut relief = MemoryRelief::default();
-        relief.start_low(true);
+        relief.configure(true, CALM_MARGIN);
         let mut distance = 10u8;
         let mut changes: Vec<(u64, u8)> = Vec::new();
         let mut since_change = 0u64;
@@ -497,7 +534,8 @@ mod tests {
         assert!(changes.iter().all(|c| c.1 <= 8), "{changes:?}");
     }
 
-    /// Steps up one level per `step-seconds` under overload, back down with hysteresis.
+    /// Steps up one level per `step-seconds` under lasting overload, never on single slow
+    /// ticks, and back down with hysteresis.
     #[test]
     fn steps_up_under_overload_and_back_with_hysteresis() {
         let rules = WorldRules::for_profile(Profile::Performance).overload;
@@ -532,6 +570,12 @@ mod tests {
             }
         }
         assert_eq!(level, 0);
+        // A slow tick every 30 seconds sheds nothing, however slow.
+        let mut r = Regulator::default();
+        for tick in 0..20 * 600 {
+            let millis = if tick % 600 == 0 { 2000.0 } else { 4.0 };
+            assert_eq!(r.update(millis, &rules, 8, paths), None);
+        }
         // Off in the vanilla profile.
         let vanilla = WorldRules::for_profile(Profile::Vanilla).overload;
         assert!(vanilla.tick_millis.get().is_none());

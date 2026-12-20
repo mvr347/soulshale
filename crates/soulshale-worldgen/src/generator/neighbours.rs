@@ -8,6 +8,7 @@
 )]
 
 use soulshale_base::ChunkPos;
+use soulshale_chunk::biome_zoom::ChunkBiomeZoom;
 use soulshale_chunk::{BiomeId, Biomes, PalettedContainer};
 
 use crate::biome::BiomeManager;
@@ -30,10 +31,7 @@ impl NeighbourBiomes {
             let (dx, dz) = (i as i32 % 3 - 1, i as i32 / 3 - 1);
             let c = chunk(dx, dz);
             min_section = c.min_y() >> 4;
-            c.biome_sections()
-                .iter()
-                .map(|s| s.biomes().clone())
-                .collect()
+            c.noise_biomes_or_blocks()
         });
         Self {
             min_section,
@@ -82,6 +80,58 @@ impl NeighbourBiomes {
         }
         out.sort_unstable();
         out
+    }
+
+    /// The zoom of chunk `center` over these noise biomes (`CachedChunkBiomeResolver`), built
+    /// into `zoom` (its buffers are reused).
+    pub(super) fn zoom(&self, biome_zoom_seed: i64, center: ChunkPos, zoom: &mut ChunkBiomeZoom) {
+        let sections = self.chunks[4].len();
+        zoom.refill_columns(
+            (center.x, center.z),
+            self.min_section,
+            sections,
+            biome_zoom_seed,
+            |(qx, qz), min_qy, out| self.noise_column(center, (qx, qz), min_qy, out),
+        );
+    }
+
+    /// The noise biomes of the quart column `(qx, qz)` from `min_qy` up into `out`, each as
+    /// [`Self::noise_biome`] gives it, a section at a time.
+    fn noise_column(
+        &self,
+        center: ChunkPos,
+        (qx, qz): (i32, i32),
+        min_qy: i32,
+        out: &mut [BiomeId],
+    ) {
+        let dx = (qx >> 2) - center.x;
+        let dz = (qz >> 2) - center.z;
+        debug_assert!((-1..=1).contains(&dx) && (-1..=1).contains(&dz));
+        let sections = &self.chunks[((dz + 1) * 3 + dx + 1) as usize];
+        // The sections' quarts with one clamped quart below and above (the zoom's area).
+        if sections.is_empty()
+            || min_qy != (self.min_section << 2) - 1
+            || out.len() != sections.len() * 4 + 2
+        {
+            for (qy, biome) in (min_qy..).zip(out) {
+                *biome = self.noise_biome(center, qx, qy, qz);
+            }
+            return;
+        }
+        let (x, z) = ((qx & 3) as u32, (qz & 3) as u32);
+        for (section, quarts) in sections.iter().zip(out[1..].as_chunks_mut::<4>().0) {
+            match section.single() {
+                Some(biome) => quarts.fill(biome),
+                None => {
+                    for (y, biome) in quarts.iter_mut().enumerate() {
+                        *biome = section.get_at(x, y as u32, z);
+                    }
+                }
+            }
+        }
+        let last = out.len() - 1;
+        out[0] = out[1];
+        out[last] = out[last - 1];
     }
 
     /// `biomeManager.getBiome(x, y, z)` of a block of chunk `center` over these biomes; `only`

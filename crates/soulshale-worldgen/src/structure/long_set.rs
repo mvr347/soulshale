@@ -6,6 +6,8 @@
 //! open-addressing layout (default capacity, load factor 0.75, linear probing, `HashCommon.mix`)
 //! and its iteration from the last slot down.
 
+use soulshale_base::jcast;
+
 /// fastutil's `LongOpenHashSet` with Vanilla's default construction (`new LongOpenHashSet()`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LongOpenHashSet {
@@ -24,18 +26,30 @@ const INITIAL_SIZE: usize = 16;
 /// `HashCommon.mix(long)`.
 #[inline]
 fn mix(x: i64) -> i64 {
-    let h = x.wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as i64);
-    let h = h ^ ((h as u64) >> 32) as i64;
-    h ^ ((h as u64) >> 16) as i64
+    let h = x.wrapping_mul((0x9E37_79B9_7F4A_7C15_u64).cast_signed());
+    let h = h ^ (h.cast_unsigned() >> 32).cast_signed();
+    h ^ (h.cast_unsigned() >> 16).cast_signed()
 }
 
 /// `HashCommon.arraySize(expected, f)`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "Java's HashCommon.mix and fastutil table sizing, ported cast for cast"
+)]
 fn array_size(expected: usize, f: f32) -> usize {
     let needed = (expected as f64 / f64::from(f)).ceil() as usize;
     needed.next_power_of_two().max(2)
 }
 
 /// `HashCommon.maxFill(n, f)`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "Java's HashCommon.mix and fastutil table sizing, ported cast for cast"
+)]
 fn max_fill(n: usize, f: f32) -> usize {
     ((n as f64 * f64::from(f)).ceil() as usize).min(n - 1)
 }
@@ -74,6 +88,11 @@ impl LongOpenHashSet {
         set
     }
 
+    /// Heap bytes of the slots.
+    pub fn heap_bytes(&self) -> usize {
+        self.keys.capacity() * size_of::<i64>()
+    }
+
     /// Number of elements.
     pub fn len(&self) -> usize {
         self.size
@@ -94,7 +113,7 @@ impl LongOpenHashSet {
             return self.contains_zero;
         }
         let mask = self.mask();
-        let mut pos = mix(key) as i32 as usize & mask;
+        let mut pos = jcast::index(jcast::l2i(mix(key))) & mask;
         loop {
             let current = self.keys[pos];
             if current == 0 {
@@ -116,7 +135,7 @@ impl LongOpenHashSet {
             self.contains_zero = true;
         } else {
             let mask = self.mask();
-            let mut pos = mix(key) as i32 as usize & mask;
+            let mut pos = jcast::index(jcast::l2i(mix(key))) & mask;
             loop {
                 let current = self.keys[pos];
                 if current == 0 {
@@ -142,7 +161,7 @@ impl LongOpenHashSet {
         let mask = new_n - 1;
         let mut new_keys = vec![0_i64; new_n];
         for &key in self.keys.iter().rev().filter(|&&k| k != 0) {
-            let mut pos = mix(key) as i32 as usize & mask;
+            let mut pos = jcast::index(jcast::l2i(mix(key))) & mask;
             while new_keys[pos] != 0 {
                 pos = (pos + 1) & mask;
             }
@@ -164,6 +183,7 @@ impl LongOpenHashSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soulshale_base::ChunkPos;
 
     #[test]
     fn keeps_every_key_once() {
@@ -190,10 +210,16 @@ mod tests {
         let mut set = LongOpenHashSet::new();
         for x in -2..=2_i32 {
             for z in -2..=2_i32 {
-                set.insert(i64::from(x as u32) | (i64::from(z as u32) << 32));
+                set.insert(ChunkPos::new(x, z).as_long());
             }
         }
-        let order: Vec<(i32, i32)> = set.iter().map(|k| (k as i32, (k >> 32) as i32)).collect();
+        let order: Vec<(i32, i32)> = set
+            .iter()
+            .map(|k| {
+                let pos = ChunkPos::from_long(k);
+                (pos.x, pos.z)
+            })
+            .collect();
         assert_eq!(order, FASTUTIL_ORDER);
     }
 
@@ -203,7 +229,7 @@ mod tests {
         let mut set = LongOpenHashSet::new();
         for x in -20..=20_i32 {
             for z in -3..=3_i32 {
-                set.insert(i64::from(x as u32) | (i64::from(z as u32) << 32));
+                set.insert(ChunkPos::new(x, z).as_long());
             }
         }
         let hash = set

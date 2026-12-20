@@ -8,13 +8,15 @@ use soulshale_base::BlockPos;
 use soulshale_data::block::BlockState;
 
 use super::Level;
-use crate::entities::Entities;
-use crate::mob::{MobContext, WorldAction};
-use crate::survival::Effect;
-use crate::survival::blocks::{BlockAccess, BlockFacts};
-use crate::survival::damage::DamageTypes;
-use crate::survival::player::Env;
-use crate::survival::rules::GameRules;
+use crate::contact_blocks::BlockAccess;
+use crate::contact_blocks::BlockFacts;
+use crate::output::Effect;
+use crate::rules::GameRules;
+use crate::state::Entities;
+use crate::state::context::Env;
+use crate::state::context::MobContext;
+use crate::state::damage::DamageTypes;
+use crate::state::mob::world_action::WorldAction;
 
 struct Blocks<'a>(&'a Level);
 
@@ -53,6 +55,8 @@ pub fn with_mob_env<R>(
         };
         let mut env = Env {
             types,
+            data: level_ref.game_data(),
+            seeds: &level_ref.seeds,
             facts,
             blocks: &blocks,
             rules,
@@ -77,7 +81,7 @@ pub fn with_mob_env<R>(
             },
             display_name: &names,
             entity_team: &|_| None,
-            inside_ahead: &[],
+            ahead: &[],
             lend: None,
         };
         f(level_ref, &mut ents, &mut env, &mut cx)
@@ -94,16 +98,17 @@ fn apply(level: &mut Level, out: Vec<Effect>, mut cx: MobContext) {
         match effect {
             Effect::Tracking { entity, packet, .. } => {
                 if let Some(pos) = level.entities.store.get(entity).map(|e| e.pos()) {
-                    level.output().nearby_packets.push((pos, 160.0, packet));
+                    level.output().push_nearby((pos, 160.0, packet));
                 }
             }
             Effect::TrackingAt { pos, packet, .. } => {
-                level.output().nearby_packets.push((pos, 160.0, packet));
+                level.output().push_nearby((pos, 160.0, packet));
             }
             Effect::Nearby {
                 pos, range, packet, ..
-            } => level.output().nearby_packets.push((pos, range, packet)),
+            } => level.output().push_nearby((pos, range, packet)),
             Effect::DropItem {
+                dropper,
                 uuid,
                 random,
                 pos,
@@ -112,6 +117,7 @@ fn apply(level: &mut Level, out: Vec<Effect>, mut cx: MobContext) {
                 pickup_delay,
                 stack,
             } => {
+                let item = crate::item::item_id(&stack);
                 let network_id = level.network_ids().next();
                 let id = level.entities.spawn_item(
                     network_id,
@@ -119,9 +125,24 @@ fn apply(level: &mut Level, out: Vec<Effect>, mut cx: MobContext) {
                     pos,
                     velocity,
                     y_rot,
-                    crate::item_entity::ItemData::new(stack, pickup_delay, None, random),
+                    crate::state::item_entity::ItemData::new(stack, pickup_delay, None, random),
                 );
-                level.spawned(id, soulshale_abi::events::spawn_reason::DEFAULT, 0);
+                if let Some(dropper) = dropper
+                    && let Some(hooks) = level
+                        .entities
+                        .hooks_for(crate::hooks::EventKind::EntityDropItem)
+                    && !crate::hook_events::entity_drop_item(
+                        &*hooks,
+                        crate::hooks::HookWorld::of(level),
+                        dropper,
+                        uuid,
+                        item,
+                    )
+                {
+                    level.entities.despawn_unspawned(id);
+                    continue;
+                }
+                level.spawned(id, crate::hooks::codes::spawn_reason::DEFAULT, 0);
             }
             Effect::Experience { pos, amount, .. } => level.output().experience.push((pos, amount)),
             Effect::GameEvent {

@@ -13,13 +13,14 @@ use crate::event::Event;
 #[derive(Debug)]
 pub struct MenuEvent<'a> {
     raw: &'a mut abi::events::MenuEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for MenuEvent<'a> {
     type Raw = abi::events::MenuEvent;
 
-    fn wrap(raw: &'a mut abi::events::MenuEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::MenuEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -44,8 +45,7 @@ impl<'a> MenuEvent<'a> {
 
     ///  The menu type, e.g. `minecraft:generic_9x3`.
     pub fn menu_type(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.menu_type) }
+        self.lent.str(self.raw.menu_type)
     }
 
     ///  The container id.
@@ -55,8 +55,7 @@ impl<'a> MenuEvent<'a> {
 
     ///  The title as a JSON text component.
     pub fn title(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.title) }
+        self.lent.str(self.raw.title)
     }
 
     ///  The block that opened it.
@@ -81,13 +80,14 @@ impl<'a> MenuEvent<'a> {
 #[derive(Debug)]
 pub struct ClickEvent<'a> {
     raw: &'a mut abi::events::ClickEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for ClickEvent<'a> {
     type Raw = abi::events::ClickEvent;
 
-    fn wrap(raw: &'a mut abi::events::ClickEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::ClickEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -112,8 +112,7 @@ impl<'a> ClickEvent<'a> {
 
     ///  The menu type (`minecraft:inventory` for its own).
     pub fn menu_type(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.menu_type) }
+        self.lent.str(self.raw.menu_type)
     }
 
     ///  The slot (`slot::OUTSIDE` outside).
@@ -153,13 +152,14 @@ impl<'a> ClickEvent<'a> {
 #[derive(Debug)]
 pub struct DragEvent<'a> {
     raw: &'a mut abi::events::DragEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for DragEvent<'a> {
     type Raw = abi::events::DragEvent;
 
-    fn wrap(raw: &'a mut abi::events::DragEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::DragEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -184,14 +184,12 @@ impl<'a> DragEvent<'a> {
 
     ///  The menu type.
     pub fn menu_type(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.menu_type) }
+        self.lent.str(self.raw.menu_type)
     }
 
     ///  The slots.
     pub fn slots(&self) -> &'a [i32] {
-        // SAFETY: the host's list is valid during the handler.
-        unsafe { crate::event::slice(self.raw.slots) }
+        self.lent.items(self.raw.slots)
     }
 
     ///  One of `drag_type`.
@@ -216,13 +214,14 @@ impl<'a> DragEvent<'a> {
 #[derive(Debug)]
 pub struct CraftPrepareEvent<'a> {
     raw: &'a mut abi::events::CraftPrepareEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for CraftPrepareEvent<'a> {
     type Raw = abi::events::CraftPrepareEvent;
 
-    fn wrap(raw: &'a mut abi::events::CraftPrepareEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::CraftPrepareEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -247,8 +246,7 @@ impl<'a> CraftPrepareEvent<'a> {
 
     ///  The recipe, empty for none.
     pub fn recipe(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.recipe) }
+        self.lent.str(self.raw.recipe)
     }
 
     ///  The result; changeable (write another stack, which the host copies, or change
@@ -264,13 +262,14 @@ impl<'a> CraftPrepareEvent<'a> {
 #[derive(Debug)]
 pub struct CraftEvent<'a> {
     raw: &'a mut abi::events::CraftEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for CraftEvent<'a> {
     type Raw = abi::events::CraftEvent;
 
-    fn wrap(raw: &'a mut abi::events::CraftEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::CraftEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -295,8 +294,7 @@ impl<'a> CraftEvent<'a> {
 
     ///  The recipe.
     pub fn recipe(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.recipe) }
+        self.lent.str(self.raw.recipe)
     }
 
     ///  The result.
@@ -321,13 +319,14 @@ impl<'a> CraftEvent<'a> {
 #[derive(Debug)]
 pub struct AnvilPrepareEvent<'a> {
     raw: &'a mut abi::events::AnvilPrepareEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for AnvilPrepareEvent<'a> {
     type Raw = abi::events::AnvilPrepareEvent;
 
-    fn wrap(raw: &'a mut abi::events::AnvilPrepareEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::AnvilPrepareEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -367,8 +366,7 @@ impl<'a> AnvilPrepareEvent<'a> {
 
     ///  The new name.
     pub fn name(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.name) }
+        self.lent.str(self.raw.name)
     }
 }
 
@@ -383,7 +381,7 @@ pub struct SmeltEvent<'a> {
 impl<'a> Event<'a> for SmeltEvent<'a> {
     type Raw = abi::events::SmeltEvent;
 
-    fn wrap(raw: &'a mut abi::events::SmeltEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::SmeltEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -439,7 +437,7 @@ pub struct FuelBurnEvent<'a> {
 impl<'a> Event<'a> for FuelBurnEvent<'a> {
     type Raw = abi::events::FuelBurnEvent;
 
-    fn wrap(raw: &'a mut abi::events::FuelBurnEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::FuelBurnEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -500,7 +498,7 @@ pub struct FurnaceExtractEvent<'a> {
 impl<'a> Event<'a> for FurnaceExtractEvent<'a> {
     type Raw = abi::events::FurnaceExtractEvent;
 
-    fn wrap(raw: &'a mut abi::events::FurnaceExtractEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::FurnaceExtractEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -556,7 +554,7 @@ pub struct ItemMoveEvent<'a> {
 impl<'a> Event<'a> for ItemMoveEvent<'a> {
     type Raw = abi::events::ItemMoveEvent;
 
-    fn wrap(raw: &'a mut abi::events::ItemMoveEvent) -> Self {
+    fn wrap(raw: &'a mut abi::events::ItemMoveEvent, _lent: crate::event::Lent) -> Self {
         Self { raw }
     }
 
@@ -607,13 +605,14 @@ impl<'a> ItemMoveEvent<'a> {
 #[derive(Debug)]
 pub struct EnchantEvent<'a> {
     raw: &'a mut abi::events::EnchantEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for EnchantEvent<'a> {
     type Raw = abi::events::EnchantEvent;
 
-    fn wrap(raw: &'a mut abi::events::EnchantEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::EnchantEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -653,8 +652,7 @@ impl<'a> EnchantEvent<'a> {
 
     ///  The enchantments as SNBT.
     pub fn enchantments(&self) -> &'a str {
-        // SAFETY: the host's strings are valid during the handler.
-        unsafe { crate::text::str(self.raw.enchantments) }
+        self.lent.str(self.raw.enchantments)
     }
 }
 
@@ -664,13 +662,14 @@ impl<'a> EnchantEvent<'a> {
 #[derive(Debug)]
 pub struct BrewEvent<'a> {
     raw: &'a mut abi::events::BrewEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for BrewEvent<'a> {
     type Raw = abi::events::BrewEvent;
 
-    fn wrap(raw: &'a mut abi::events::BrewEvent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::BrewEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -700,12 +699,11 @@ impl<'a> BrewEvent<'a> {
 
     ///  The results.
     pub fn results(&self) -> Vec<crate::event::ItemRef<'a>> {
-        // SAFETY: the host's list is valid during the handler.
-        unsafe { crate::event::slice(self.raw.results) }.iter().map(|&h| crate::event::ItemRef::new(h)).collect()
+        self.lent.items(self.raw.results).iter().map(|&h| crate::event::ItemRef::new(h)).collect()
     }
 
     ///  Replaces the results.
     pub fn set_results(&mut self, items: &[abi::ItemStack]) {
-        crate::event::set_items(self.raw.results_out, items);
+        self.lent.set_items(self.raw.results_out, items);
     }
 }

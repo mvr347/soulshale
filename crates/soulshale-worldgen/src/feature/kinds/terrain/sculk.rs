@@ -6,19 +6,19 @@
 //! `updateCursors` reduces to dropping discharged and far away cursors.
 
 use serde_json::Value;
+use soulshale_base::jcast;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction};
+use soulshale_data::block::property::{CAN_SUMMON, WATERLOGGED};
 use soulshale_data::block::{BlockState, flags as state_flags, ids};
 
-use super::{
-    axis, direction_name, is, is_face_full, is_source, is_still_water, shuffle, shuffled_directions,
-};
+use super::{axis, is, is_face_full, is_source, is_still_water, shuffle, shuffled_directions};
 use crate::Error;
-use crate::behaviour::{SupportType, can_be_replaced, is_face_sturdy};
 use crate::blocks::BlockSet;
 use crate::feature::region::{WorldGenRegion, flags};
 use crate::feature::{FeatureContext, FeatureParser, FeatureType, int_field};
 use crate::mth::{floor_f, min_f, square_f};
+use soulshale_block::{SupportType, can_be_replaced, direction_property, is_face_sturdy};
 
 /// `SculkSpreader.createWorldGenSpreader()`: growth spawn cost.
 const GROWTH_SPAWN_COST: i32 = 50;
@@ -292,17 +292,14 @@ impl Spreader<'_> {
             self.on_discharged(behaviour, level, current, cursor.pos);
             return;
         }
-        match self.valid_movement_pos(level, cursor.pos, random, origin) {
-            Some(transfer) => {
-                self.on_discharged(behaviour, level, current, cursor.pos);
-                cursor.pos = transfer;
-                current = level.block(transfer);
-            }
-            None => {
-                self.on_discharged(behaviour, level, current, cursor.pos);
-                cursor.charge = 0;
-                return;
-            }
+        if let Some(transfer) = self.valid_movement_pos(level, cursor.pos, random, origin) {
+            self.on_discharged(behaviour, level, current, cursor.pos);
+            cursor.pos = transfer;
+            current = level.block(transfer);
+        } else {
+            self.on_discharged(behaviour, level, current, cursor.pos);
+            cursor.charge = 0;
+            return;
         }
         if Behaviour::of(current).is_sculk() {
             cursor.facings = Some(available_faces(current));
@@ -362,7 +359,7 @@ impl Spreader<'_> {
                 if spread_veins && self.attempt_place_sculk(level, cursor.pos, random) {
                     cursor.charge - 1
                 } else if random.next_int_bounded(CHARGE_DECAY_RATE) == 0 {
-                    floor_f(cursor.charge as f32 * 0.5)
+                    floor_f(jcast::i2f(cursor.charge) * 0.5)
                 } else {
                     cursor.charge
                 }
@@ -472,6 +469,10 @@ impl Spreader<'_> {
     }
 
     /// `SculkBehaviour.onDischarged`: only veins react.
+    #[allow(
+        clippy::unused_self,
+        reason = "Vanilla instance method, kept as a method of its type like in Java"
+    )]
     fn on_discharged(
         &self,
         behaviour: Behaviour,
@@ -661,10 +662,10 @@ fn is_pos_unreasonable(pos: BlockPos, origin: BlockPos) -> bool {
 /// `SculkBlock.getDecayPenalty`.
 fn decay_penalty(pos: BlockPos, origin: BlockPos, charge: i32) -> i32 {
     let outer_distance_squared =
-        square_f(pos.dist_sqr(origin).sqrt() as f32 - NO_GROWTH_RADIUS as f32);
+        square_f(jcast::d2f(pos.dist_sqr(origin).sqrt()) - jcast::i2f(NO_GROWTH_RADIUS));
     let max_reach_squared = (24 - NO_GROWTH_RADIUS) * (24 - NO_GROWTH_RADIUS);
-    let distance_factor = min_f(1.0, outer_distance_squared / max_reach_squared as f32);
-    1.max((charge as f32 * distance_factor * 0.5) as i32)
+    let distance_factor = min_f(1.0, outer_distance_squared / jcast::i2f(max_reach_squared));
+    1.max(jcast::f2i(jcast::i2f(charge) * distance_factor * 0.5))
 }
 
 /// `SculkBlock.getRandomGrowthState` for world generation.
@@ -675,12 +676,12 @@ fn random_growth_state<R: RandomSource>(
 ) -> BlockState {
     let state = if random.next_int_bounded(11) == 0 {
         let shrieker = ids::SCULK_SHRIEKER.default_state();
-        shrieker.with("can_summon", "true").unwrap_or(shrieker)
+        shrieker.with(CAN_SUMMON, true).unwrap_or(shrieker)
     } else {
         ids::SCULK_SENSOR.default_state()
     };
     if !level.fluid(pos).is_empty()
-        && let Some(waterlogged) = state.with("waterlogged", "true")
+        && let Some(waterlogged) = state.with(WATERLOGGED, true)
     {
         return waterlogged;
     }
@@ -724,7 +725,7 @@ fn is_movement_unobstructed(level: &WorldGenRegion<'_>, from: BlockPos, to: Bloc
 /// `MultifaceBlock.hasFace(state, face)`: the boolean face property (`PipeBlock` properties) is
 /// `true`.
 fn has_face(state: BlockState, face: Direction) -> bool {
-    state.value(direction_name(face)) == Some("true")
+    state.flag(direction_property(face))
 }
 
 /// `MultifaceBlock.hasAnyFace`.
@@ -794,11 +795,11 @@ fn vein_state_for_placement(
         old
     } else if is_source(fluid) && is_still_water(fluid) {
         let vein = ids::SCULK_VEIN.default_state();
-        vein.with("waterlogged", "true").unwrap_or(vein)
+        vein.with(WATERLOGGED, true).unwrap_or(vein)
     } else {
         ids::SCULK_VEIN.default_state()
     };
-    state.with(direction_name(direction), "true")
+    state.with(direction_property(direction), true)
 }
 
 /// `MultifaceSpreader.spreadToFace` with `SpreadConfig.placeBlock`.
@@ -821,7 +822,7 @@ fn regrow(level: &mut WorldGenRegion<'_>, pos: BlockPos, existing: BlockState, f
         if faces & (1 << face as u8) == 0 || !can_attach_to_at(level, pos, face) {
             continue;
         }
-        if let Some(s) = state.with(direction_name(face), "true") {
+        if let Some(s) = state.with(direction_property(face), true) {
             state = s;
             has_at_least_one_face = true;
         }
@@ -830,7 +831,7 @@ fn regrow(level: &mut WorldGenRegion<'_>, pos: BlockPos, existing: BlockState, f
         return false;
     }
     if !existing.fluid_state().is_empty() {
-        state = state.with("waterlogged", "true").unwrap_or(state);
+        state = state.with(WATERLOGGED, true).unwrap_or(state);
     }
     level.set_block_and_update(pos, state);
     true
@@ -846,7 +847,7 @@ fn vein_on_discharged(level: &mut WorldGenRegion<'_>, state: BlockState, pos: Bl
     for direction in Direction::ALL {
         if has_face(state, direction) && is(level.block(pos.relative(direction)), ids::SCULK) {
             state = state
-                .with(direction_name(direction), "false")
+                .with(direction_property(direction), false)
                 .unwrap_or(state);
         }
     }

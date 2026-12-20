@@ -8,6 +8,7 @@ import java.lang.classfile.CodeTransform;
 import java.lang.classfile.MethodModel;
 import java.lang.classfile.MethodTransform;
 import java.lang.classfile.Opcode;
+import java.lang.classfile.instruction.FieldInstruction;
 import java.lang.classfile.instruction.InvokeInstruction;
 import java.lang.classfile.instruction.ReturnInstruction;
 import java.lang.constant.ClassDesc;
@@ -56,6 +57,23 @@ import java.security.ProtectionDomain;
  *       so {@code getRecords} (and {@code PoiManager.find}) visited the types in an order that
  *       depends on the JVM's identity hashes; the hook's map visits them in registry order, as
  *       Soulshale does.
+ *   <li>{@code ServerChunkCache.chunkHoldersToBroadcast} becomes {@link
+ *       ParityHooks#holderSet}: a {@code ReferenceOpenHashSet} of chunk holders, hashed by
+ *       identity, so the chunks' light and block change packets went out in an order that
+ *       changed from JVM run to JVM run (the client view compares them without order, but the
+ *       recorded goldens changed with every recording); the hook's set visits the chunks by x,
+ *       then z.
+ *   <li>{@code DistanceManager.chunksToUpdateFutures} becomes {@link ParityHooks#holderSet}
+ *       too: the chunks whose ticket level changed demote and promote their full status
+ *       ({@code ChunkHolder.updateFutures}) in the set's order, so the chunks that became entity
+ *       ticking together started their entities ticking ({@code
+ *       PersistentEntitySectionManager.updateChunkStatus}) in an order that changed from JVM
+ *       run to JVM run, and with it which of two entities ticks first; the hook's set visits
+ *       them by x, then z, as Soulshale does.
+ *   <li>the map {@code LivingEntity.activeEffects} (a {@code HashMap} keyed by {@code
+ *       Holder<MobEffect>}, hashed by identity) is wrapped by {@link ParityHooks#effectMap}: the
+ *       effects tick, send their packets and are saved in registry order, as in Soulshale, not
+ *       in an order that changes from JVM run to JVM run.
  * </ul>
  *
  * <p>Only Vanilla's randomness changes; no game logic does.
@@ -83,6 +101,8 @@ public final class ParityAgent {
                 case "net/minecraft/world/level/chunk/storage/EntityStorage" -> deferLoad(bytes);
                 case "net/minecraft/world/entity/ai/behavior/ShufflingList" ->
                     constructorRandom(bytes, "shuffleRandom");
+                case "net/minecraft/server/level/PlayerSpawnFinder" ->
+                    constructorRandom(bytes, "createThreadLocalInstance", "spawnRandom");
                 case "net/minecraft/world/entity/raid/Raid" -> constructorRandom(bytes, "raidRandom");
                 case "net/minecraft/world/entity/npc/wanderingtrader/WanderingTraderSpawner" ->
                     constructorRandom(bytes, "shuffleRandom");
@@ -94,6 +114,12 @@ public final class ParityAgent {
                     "net/minecraft/world/entity/ai/sensing/NearestBedSensor" ->
                     orderedSet(bytes);
                 case "net/minecraft/world/entity/ai/village/poi/PoiSection" -> poiTypeMap(bytes);
+                case "net/minecraft/server/level/ServerChunkCache" ->
+                    holderSet(bytes, "chunkHoldersToBroadcast");
+                case "net/minecraft/server/level/DistanceManager" ->
+                    holderSet(bytes, "chunksToUpdateFutures");
+                case "net/minecraft/world/entity/LivingEntity" -> effectMap(bytes);
+                case "net/minecraft/server/level/ChunkMap" -> tickingExecutor(bytes);
                 default -> null;
               };
             } catch (RuntimeException e) {
@@ -178,6 +204,24 @@ public final class ParityAgent {
     return cf.transformClass(model, t);
   }
 
+  /** {@code this.<field> = set} → {@code this.<field> = ParityHooks.holderSet(set)}. */
+  private static byte[] holderSet(byte[] bytes, String field) {
+    ClassFile cf = ClassFile.of();
+    ClassModel model = cf.parse(bytes);
+    ClassDesc set = ClassDesc.of("java.util.Set");
+    ClassTransform t =
+        ClassTransform.transformingMethodBodies(
+            (b, e) -> {
+              if (e instanceof java.lang.classfile.instruction.FieldInstruction f
+                  && f.opcode() == Opcode.PUTFIELD
+                  && f.name().equalsString(field)) {
+                b.invokestatic(HOOKS, "holderSet", MethodTypeDesc.of(set, set));
+              }
+              b.with(e);
+            });
+    return cf.transformClass(model, t);
+  }
+
   /** Every {@code Maps.newHashMap()} of the class → {@code ParityHooks.poiTypeMap()}. */
   private static byte[] poiTypeMap(byte[] bytes) {
     ClassFile cf = ClassFile.of();
@@ -201,11 +245,33 @@ public final class ParityAgent {
     return cf.transformClass(model, t);
   }
 
+  /** {@code putfield activeEffects}: the map goes through {@code ParityHooks.effectMap} first. */
+  private static byte[] effectMap(byte[] bytes) {
+    ClassFile cf = ClassFile.of();
+    ClassModel model = cf.parse(bytes);
+    ClassDesc map = ClassDesc.of("java.util.Map");
+    ClassTransform t =
+        ClassTransform.transformingMethodBodies(
+            (b, e) -> {
+              if (e instanceof FieldInstruction f
+                  && f.opcode() == Opcode.PUTFIELD
+                  && f.name().equalsString("activeEffects")) {
+                b.invokestatic(HOOKS, "effectMap", MethodTypeDesc.of(map, map));
+              }
+              b.with(e);
+            });
+    return cf.transformClass(model, t);
+  }
+
   /**
    * The constructors' {@code RandomSource.create()} → {@code ParityHooks.<hook>()} ({@code
    * ShufflingList}: {@code shuffleRandom}, {@code Raid}: {@code raidRandom}).
    */
   private static byte[] constructorRandom(byte[] bytes, String hook) {
+    return constructorRandom(bytes, "create", hook);
+  }
+
+  private static byte[] constructorRandom(byte[] bytes, String factory, String hook) {
     ClassFile cf = ClassFile.of();
     ClassModel model = cf.parse(bytes);
     ClassDesc random = ClassDesc.of("net.minecraft.util.RandomSource");
@@ -217,7 +283,7 @@ public final class ParityAgent {
                   if (e instanceof InvokeInstruction i
                       && i.opcode() == Opcode.INVOKESTATIC
                       && i.owner().asSymbol().equals(random)
-                      && i.name().equalsString("create")
+                      && i.name().equalsString(factory)
                       && i.typeSymbol().parameterCount() == 0) {
                     b.invokestatic(HOOKS, hook, MethodTypeDesc.of(random));
                   } else {
@@ -335,6 +401,32 @@ public final class ParityAgent {
                         HOOKS,
                         "entityCreated",
                         MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object));
+                  }
+                  b.with(e);
+                }));
+    return cf.transformClass(model, t);
+  }
+
+  /**
+   * {@code ChunkMap.prepareTickingChunk}: the executor of its {@code thenApplyAsync} becomes
+   * {@link ParityHooks#tickingExecutor} of the chunk holder.
+   */
+  private static byte[] tickingExecutor(byte[] bytes) {
+    ClassFile cf = ClassFile.of();
+    ClassModel model = cf.parse(bytes);
+    ClassDesc executor = ClassDesc.of("java.util.concurrent.Executor");
+    ClassTransform t =
+        ClassTransform.transformingMethods(
+            (MethodModel m) -> m.methodName().equalsString("prepareTickingChunk"),
+            MethodTransform.transformingCode(
+                (b, e) -> {
+                  if (e instanceof InvokeInstruction i
+                      && i.name().equalsString("thenApplyAsync")) {
+                    b.aload(1);
+                    b.invokestatic(
+                        HOOKS,
+                        "tickingExecutor",
+                        MethodTypeDesc.of(executor, executor, ConstantDescs.CD_Object));
                   }
                   b.with(e);
                 }));

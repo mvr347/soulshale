@@ -16,8 +16,12 @@ use super::{Tick, can_see_sky, is_water};
 
 mod look;
 mod move_control;
+mod recompute;
+
 pub use look::*;
 pub use move_control::*;
+pub use recompute::block_shape_changed;
+use recompute::recompute_path;
 
 /// `Mth.degreesDifference`.
 pub fn degrees_difference(from: f32, to: f32) -> f32 {
@@ -35,121 +39,10 @@ fn rotate_towards(from: f32, to: f32, max: f32) -> f32 {
     from + degrees_difference(from, to).clamp(-max, max)
 }
 
-/// Which `PathNavigation` a mob uses.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NavKind {
-    /// `GroundPathNavigation`.
-    #[default]
-    Ground,
-    /// `WallClimberNavigation` (spiders).
-    WallClimber,
-    /// `WaterBoundPathNavigation` (fish, squids, dolphins, guardians); `breaching` lets
-    /// dolphins path through the surface.
-    Water { breaching: bool },
-    /// `AmphibiousPathNavigation` (turtles, axolotls, frogs, drowned).
-    Amphibious,
-    /// `FlyingPathNavigation` (bees, parrots, allays, vexes).
-    Flying,
-    /// No path navigation: the mob steers itself (ghasts, phantoms, slimes).
-    None,
-}
-
-/// Which `MoveControl` a mob uses.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum MoveKind {
-    /// `MoveControl`.
-    #[default]
-    Default,
-    /// `FlyingMoveControl(mob, maxTurn, hoversInPlace)`.
-    Flying { max_turn: i32, hovers: bool },
-    /// `SmoothSwimmingMoveControl(mob, maxTurnX, maxTurnY, inWaterSpeedModifier,
-    /// outsideWaterSpeedModifier, applyGravity)`.
-    SmoothSwimming {
-        max_turn_x: i32,
-        max_turn_y: i32,
-        in_water_speed: f32,
-        outside_water_speed: f32,
-        apply_gravity: bool,
-    },
-    /// The family's own control (`FamilyHooks::move_control`).
-    Custom,
-}
-
-/// Which `LookControl` a mob uses.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LookKind {
-    /// `LookControl`.
-    #[default]
-    Default,
-    /// `SmoothSwimmingLookControl(mob, maxYRotFromCenter)`.
-    SmoothSwimming { max_y_rot: i32 },
-    /// The family's own control (`FamilyHooks::look_control`).
-    Custom,
-}
-
-/// Kind specific differences of a navigation (the `PathNavigation` subclasses of single
-/// mobs).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NavVariant {
-    #[default]
-    Default,
-    /// `TurtlePathNavigation`: while travelling to water (`travelPos`), only water is a
-    /// stable destination.
-    Turtle { to_water: bool },
-    /// `FrogPathNavigation` with `FrogNodeEvaluator(true)`.
-    Frog,
-    /// `StriderPathNavigation`: lava is a stable destination.
-    Strider,
-    /// The bee's flying navigation: a block below is a stable destination.
-    Bee,
-    /// The baby happy ghast's `BabyFlyingPathNavigation`: fluids do not block a direct move.
-    BabyHappyGhast,
-}
-
-/// The state of a mob's `PathNavigation` (ground by default, see [`NavKind`]).
-#[derive(Clone, Debug)]
-pub struct Navigation {
-    /// The navigation type.
-    pub kind: NavKind,
-    /// Kind specific differences.
-    pub variant: NavVariant,
-    pub path: Option<Path>,
-    pub speed_modifier: f64,
-    tick: i32,
-    last_stuck_check: i32,
-    last_stuck_check_pos: Vec3,
-    timeout_cached_node: BlockPos,
-    timeout_timer: i64,
-    last_timeout_check: i64,
-    timeout_limit: f64,
-    max_distance_to_waypoint: f32,
-    has_delayed_recomputation: bool,
-    time_last_recompute: i64,
-    target_pos: Option<BlockPos>,
-    reach_range: i32,
-    max_visited_nodes: i32,
-    required_path_length: f32,
-    /// `maxVisitedNodesMultiplier` (bees search further for their hive).
-    pub max_visited_nodes_multiplier: f32,
-    /// `WallClimberNavigation.pathToPosition`.
-    path_to_position: Option<BlockPos>,
-    pub is_stuck: bool,
-    pub avoid_sun: bool,
-    pub can_float: bool,
-    pub can_open_doors: bool,
-    pub can_pass_doors: bool,
-    /// `canWalkOverFences` (camels).
-    pub can_walk_over_fences: bool,
-    /// `canStandOnFluid(lava)` (striders).
-    pub stands_on_lava: bool,
-    /// `canPathToTargetsBelowSurface` (copper golems moving items).
-    pub can_path_below_surface: bool,
-    /// The navigation does not tick (a bee pollinating).
-    pub paused: bool,
-    /// A `moveTo` waits for the parallel path phase (`performance.mobs.parallel-pathfinding`,
-    /// [`PathQueue`]); `stop` and a newer path cancel it.
-    move_queued: bool,
-}
+pub use crate::state::mob::nav::{
+    LookKind, MoveKind, NavKind, NavVariant, Navigation, PathLane, PathQueue, PathRequest,
+};
+use crate::state::mob::nav::{PendingAnswer, PendingMove};
 
 impl Navigation {
     /// The navigation of a mob with the base follow range `follow_range`.
@@ -194,6 +87,13 @@ impl Navigation {
         self.required_path_length = length;
         let max = (follow_range as f32).max(length);
         self.max_visited_nodes = soulshale_base::math::floor(f64::from(max * 16.0));
+    }
+
+    /// `updatePathfinderMaxVisitedNodes`: Vanilla's `onAttributeUpdated` runs it after every
+    /// change of the follow range (the random spawn bonus included), so the node limit follows
+    /// the modified range, never smaller than the required path length.
+    pub fn update_max_visited_nodes(&mut self, follow_range: f64) {
+        self.set_required_path_length(self.required_path_length, follow_range);
     }
 
     /// `isDone`.
@@ -264,7 +164,9 @@ pub fn is_stable_destination(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
             .level
             .block(pos)
             .has(soulshale_data::block::flags::SOLID_RENDER),
-        (NavKind::Amphibious, NavVariant::Turtle { to_water: true }) => {
+        (NavKind::Amphibious, NavVariant::Turtle)
+            if super::fam::wildlife::turtle::travelling(t.mob_ref()) =>
+        {
             t.level.block(pos).block() == soulshale_data::block::ids::WATER
         }
         (NavKind::Amphibious, _) | (NavKind::Flying, NavVariant::Bee) => {
@@ -471,6 +373,7 @@ fn create_path_limited(
         return Found::Path(None);
     }
     let mob = path_mob(t);
+    crate::mob::fam::brainy::frog::path_search_started(t.mob(), &mob.evaluator);
     let m = t.mob_ref();
     let max_len = max_path_length
         .unwrap_or_else(|| (m.attrs.follow_range as f32).max(m.nav.required_path_length));
@@ -480,7 +383,7 @@ fn create_path_limited(
         max_path_length: max_len,
         reach_range,
         max_visited_nodes: max_nodes.min(budget),
-        malus: super::kinds::mob_malus(m),
+        malus: super::kinds::pathfinding_malus(m),
         min_y: t.level.min_y(),
     };
     if defer {
@@ -488,9 +391,14 @@ fn create_path_limited(
         return Found::Queued;
     }
     let mut random = m.random.clone();
-    let path =
-        t.cx.finder
-            .find_path(&t.level.view(), &mob, targets, search, &mut random);
+    let path = t.cx.finder.find_path(
+        t.level.game_data(),
+        &t.level.view(),
+        &mob,
+        targets,
+        search,
+        &mut random,
+    );
     t.mob().random = random;
     let visited = t.cx.finder.take_visited();
     if t.cx.path_budget != u64::MAX {
@@ -637,64 +545,20 @@ pub fn take_moved_path(t: &mut Tick<'_, '_>) {
     set_moved_path(t, path, m.speed);
 }
 
-/// The searches of `performance.mobs.parallel-pathfinding` of one world: queued during the
-/// entities' tick, computed in parallel lanes against the world after it, and delivered to
-/// the mobs in the order they asked. Each search is a pure function of the world and the
-/// request, so the paths do not depend on the number of lanes.
-#[derive(Debug, Default)]
-pub struct PathQueue {
-    /// Searches are queued (the rule is on and the tick phases have more than one thread).
-    pub enabled: bool,
-    requests: Vec<PathRequest>,
-    lanes: Vec<PathLane>,
-    /// The lanes of the running phase.
-    used: usize,
-    ticket: u32,
-    /// Reserved nodes the searches did not use, for the next tick's budget.
-    carry: u64,
-    /// The waiting searches and their results by the mob whose navigation asked.
-    pending: soulshale_base::hash::FxHashMap<soulshale_world::entity::EntityId, Deferred>,
-    /// The game time of the newest request.
-    now: i64,
-    /// Phases run, for the periodic sweep of old entries.
-    phases: u32,
-}
-
-/// One queued search.
-#[derive(Debug)]
-pub struct PathRequest {
-    /// The mob whose navigation asked.
-    owner: soulshale_world::entity::EntityId,
-    ticket: u32,
-    moving: bool,
-    mob: PathMob,
-    targets: Vec<BlockPos>,
-    search: Search<'static>,
-    random: soulshale_base::random::LegacyRandom,
-    /// Nodes charged to the budget (`None`: unlimited).
-    reserved: Option<u64>,
-}
-
-/// A thread's share of the searches: every `stride`th request from `first`, with its own
-/// path finder.
-#[derive(Debug, Default)]
-pub struct PathLane {
-    finder: path::PathFinder,
-    first: usize,
-    stride: usize,
-    /// The path and the visited nodes per request of the lane, in order.
-    results: Vec<(Option<Path>, u64)>,
-}
-
 impl PathLane {
     /// Runs the lane's searches against `blocks` (a pure read view).
-    pub fn run(&mut self, requests: &[PathRequest], blocks: &dyn super::physics::Blocks) {
+    pub fn run(
+        &mut self,
+        data: Option<&soulshale_gamedata::GameData>,
+        requests: &[PathRequest],
+        blocks: &dyn super::physics::Blocks,
+    ) {
         self.results.clear();
         for r in requests.iter().skip(self.first).step_by(self.stride.max(1)) {
             let mut random = r.random.clone();
-            let path = self
-                .finder
-                .find_path(blocks, &r.mob, &r.targets, r.search, &mut random);
+            let path =
+                self.finder
+                    .find_path(data, blocks, &r.mob, &r.targets, r.search, &mut random);
             self.results.push((path, self.finder.take_visited()));
         }
     }
@@ -764,81 +628,10 @@ impl PathQueue {
         }
     }
 
-    /// Splits off one queue per zone of a tiled round: the waiting searches of the mobs
-    /// `zone_of` places in a zone move into its queue.
-    pub fn split_zones(
-        &mut self,
-        count: usize,
-        zone_of: impl Fn(soulshale_world::entity::EntityId) -> Option<usize>,
-    ) -> Vec<PathQueue> {
-        let mut zones: Vec<PathQueue> = (0..count)
-            .map(|_| PathQueue {
-                enabled: self.enabled,
-                ticket: self.ticket,
-                now: self.now,
-                ..PathQueue::default()
-            })
-            .collect();
-        if !self.pending.is_empty() {
-            let pending = std::mem::take(&mut self.pending);
-            for (id, d) in pending {
-                match zone_of(id).and_then(|z| zones.get_mut(z)) {
-                    Some(zone) => {
-                        zone.pending.insert(id, d);
-                    }
-                    None => {
-                        self.pending.insert(id, d);
-                    }
-                }
-            }
-        }
-        zones
-    }
-
-    /// Takes a zone's queue back: its searches run with the world's, after them.
-    pub fn absorb(&mut self, mut zone: PathQueue) {
-        self.requests.append(&mut zone.requests);
-        self.pending.extend(zone.pending);
-        self.ticket = self.ticket.max(zone.ticket);
-        self.now = self.now.max(zone.now);
-        self.carry = self.carry.saturating_add(zone.carry);
-    }
-
     /// The unused reserved nodes of the last phase (taken once).
     pub fn take_carry(&mut self) -> u64 {
         std::mem::take(&mut self.carry)
     }
-}
-
-/// The deferred searches of one navigation.
-#[derive(Debug, Default)]
-struct Deferred {
-    moving: Option<PendingMove>,
-    answer: Option<PendingAnswer>,
-}
-
-/// A `moveTo` whose search waits for the parallel path phase.
-#[derive(Debug)]
-struct PendingMove {
-    ticket: u32,
-    /// Game time of the request.
-    at: i64,
-    speed: f64,
-    reach_range: i32,
-    climb: Option<BlockPos>,
-    /// The search's path once delivered (`Some(None)`: none found).
-    result: Option<Option<Path>>,
-}
-
-/// A `createPath` whose answer waits for the parallel path phase.
-#[derive(Debug)]
-struct PendingAnswer {
-    ticket: u32,
-    at: i64,
-    targets: Vec<BlockPos>,
-    reach_range: i32,
-    max_path_length: Option<f32>,
-    result: Option<Option<Path>>,
 }
 
 /// `GroundPathNavigation.findSurfacePosition`.
@@ -934,16 +727,19 @@ fn set_moved_path(t: &mut Tick<'_, '_>, path: Option<Path>, speed: f64) -> bool 
         t.mob().nav.path = None;
         return false;
     };
-    {
+    let same = {
         let nav = &mut t.mob().nav;
         let same = nav.path.as_ref().is_some_and(|p| new.same_nodes(p));
         if !same {
             nav.path = Some(new);
+            t.ents.note_pathing(t.id);
         }
+        let nav = &mut t.mob().nav;
         if nav.is_done() {
             return false;
         }
-    }
+        same
+    };
     trim_path(t);
     let pos = temp_mob_pos(t);
     let nav = &mut t.mob().nav;
@@ -951,8 +747,11 @@ fn set_moved_path(t: &mut Tick<'_, '_>, path: Option<Path>, speed: f64) -> bool 
         return false;
     }
     nav.speed_modifier = speed;
-    nav.last_stuck_check = nav.tick;
-    nav.last_stuck_check_pos = pos;
+    // 26.4 `resetStuckCheck` only for a changed path.
+    if !same {
+        nav.last_stuck_check = nav.tick;
+        nav.last_stuck_check_pos = pos;
+    }
     true
 }
 
@@ -969,17 +768,19 @@ pub fn move_to_pos(t: &mut Tick<'_, '_>, pos: Vec3, speed: f64) -> bool {
 }
 
 /// `moveTo(entity, reachRange, speedModifier)` (`moveTo(entity, speed)` uses reach range 1); a
-/// wall climber without a path climbs straight towards the entity.
+/// wall climber without a path climbs straight towards the entity in `moveTo(entity, speed)`.
 pub fn move_to_entity(t: &mut Tick<'_, '_>, target: Vec3, reach: i32, speed: f64) -> bool {
     t.as_nav_owner(|t| move_to_entity_here(t, target, reach, speed))
 }
 
 fn move_to_entity_here(t: &mut Tick<'_, '_>, target: Vec3, reach: i32, speed: f64) -> bool {
     let block = BlockPos::containing(target.x, target.y, target.z);
-    let climber = t.mob_ref().nav.kind == NavKind::WallClimber;
     // `WallClimberNavigation.moveTo(entity, speed)` searches with reach range 0 (the plain
-    // `moveTo(entity, speed)` with 1; only `MeleeAttackGoal` passes 0 itself).
-    let reach = if climber && reach == 1 { 0 } else { reach };
+    // `moveTo(entity, speed)` with 1) and without a path climbs straight to the entity. Only
+    // `MeleeAttackGoal` passes 0 itself: its `moveTo(entity, 0, speed)` is the plain one,
+    // which keeps the speed of the last path when it finds none.
+    let climber = t.mob_ref().nav.kind == NavKind::WallClimber && reach == 1;
+    let reach = if climber { 0 } else { reach };
     let want = Want::Move {
         speed,
         climb: climber.then_some(block),
@@ -988,7 +789,7 @@ fn move_to_entity_here(t: &mut Tick<'_, '_>, target: Vec3, reach: i32, speed: f6
         Found::Path(path) => path,
         Found::Queued => return true,
     };
-    if path.is_none() && t.mob_ref().nav.kind == NavKind::WallClimber {
+    if path.is_none() && climber {
         let nav = &mut t.mob().nav;
         nav.path_to_position = Some(block);
         nav.speed_modifier = speed;
@@ -1042,106 +843,6 @@ fn is_cauldron(state: BlockState) -> bool {
             | "minecraft:lava_cauldron"
             | "minecraft:powder_snow_cauldron"
     )
-}
-
-/// `recomputePath`.
-fn recompute_path(t: &mut Tick<'_, '_>) {
-    let time = t.game_time();
-    if time - t.mob_ref().nav.time_last_recompute <= 20 || !can_update_path(t) {
-        t.mob().nav.has_delayed_recomputation = true;
-        return;
-    }
-    let Some(target) = t.mob_ref().nav.target_pos else {
-        return;
-    };
-    let reach = t.mob_ref().nav.reach_range;
-    t.mob().nav.path = None;
-    let path = create_path_to_here(t, target, reach, Want::Inline).path();
-    let nav = &mut t.mob().nav;
-    nav.path = path;
-    nav.time_last_recompute = time;
-    nav.has_delayed_recomputation = false;
-}
-
-/// `ServerLevel.sendBlockUpdated` for the navigating mobs after the collision shape at `pos`
-/// changed: every mob whose remaining path passes near it (`shouldRecomputePath`) recomputes
-/// its path (`recomputePath`): at once if its last computation is more than 20 ticks ago,
-/// else on its next navigation tick.
-pub fn block_shape_changed(level: &mut crate::level::Level, pos: BlockPos) {
-    let mut due: Vec<soulshale_world::entity::EntityId> = Vec::new();
-    {
-        let ents = &level.entities;
-        for (id, m) in ents.all_mobs() {
-            let nav = &m.nav;
-            if nav.has_delayed_recomputation {
-                continue;
-            }
-            let Some(path) = &nav.path else {
-                continue;
-            };
-            let Some(end) = path.nodes.last() else {
-                continue;
-            };
-            if path.is_done() {
-                continue;
-            }
-            let Some(p) = ents.store.get(id).map(|e| e.pos()) else {
-                continue;
-            };
-            let middle = Vec3::new(
-                (f64::from(end.x) + p.x) / 2.0,
-                (f64::from(end.y) + p.y) / 2.0,
-                (f64::from(end.z) + p.z) / 2.0,
-            );
-            let distance = (path.nodes.len() - path.next) as f64;
-            let dx = f64::from(pos.x) + 0.5 - middle.x;
-            let dy = f64::from(pos.y) + 0.5 - middle.y;
-            let dz = f64::from(pos.z) + 0.5 - middle.z;
-            if dx * dx + dy * dy + dz * dz < distance * distance {
-                due.push(id);
-            }
-        }
-    }
-    if due.is_empty() {
-        return;
-    }
-    let time = level.game_time();
-    // `recomputePath` within 20 ticks of the last one only marks it delayed.
-    due.retain(|&id| {
-        let Some(m) = level.entities.mob_mut(id) else {
-            return false;
-        };
-        if time - m.nav.time_last_recompute > 20 {
-            return m.nav.target_pos.is_some();
-        }
-        m.nav.has_delayed_recomputation = true;
-        false
-    });
-    if due.is_empty() {
-        return;
-    }
-    crate::level::mob_env::with_mob_env(level, |level, ents, env, cx| {
-        cx.path_budget = u64::MAX;
-        for id in due {
-            let mut t = Tick {
-                level,
-                ents: &mut *ents,
-                env: &mut *env,
-                cx: &mut *cx,
-                id,
-            };
-            let Some(target) = t.mob_ref().nav.target_pos else {
-                continue;
-            };
-            let reach = t.mob_ref().nav.reach_range;
-            t.mob().nav.path = None;
-            let path = create_path_to_here(&mut t, target, reach, Want::Inline).path();
-            let nav = &mut t.mob().nav;
-            nav.path = path;
-            nav.time_last_recompute = time;
-            nav.has_delayed_recomputation = false;
-        }
-    });
 }
 
 /// `PathNavigation.tick` of the mob's navigation kind.
@@ -1198,7 +899,10 @@ pub fn tick(t: &mut Tick<'_, '_>) {
                 && soulshale_base::math::floor(mob_pos.x) == soulshale_base::math::floor(pos.x)
                 && soulshale_base::math::floor(mob_pos.z) == soulshale_base::math::floor(pos.z)
             {
+                // 26.4 `advancePath`: also `resetStuckCheck`.
                 path.next += 1;
+                nav.last_stuck_check = nav.tick;
+                nav.last_stuck_check_pos = mob_pos;
             }
         }
     }
@@ -1323,8 +1027,14 @@ fn follow_the_path(t: &mut Tick<'_, '_>) {
         )
     };
     let advance = close || cut && should_target_next_node(t, mob_pos, direct_to);
-    if advance && let Some(path) = &mut t.mob().nav.path {
-        path.next += 1;
+    if advance {
+        // 26.4 `advancePath`: also `resetStuckCheck`.
+        let nav = &mut t.mob().nav;
+        if let Some(path) = &mut nav.path {
+            path.next += 1;
+            nav.last_stuck_check = nav.tick;
+            nav.last_stuck_check_pos = mob_pos;
+        }
     }
     do_stuck_detection(t, mob_pos);
 }

@@ -279,7 +279,7 @@ fn state_path(dir: &Path) -> PathBuf {
 
 fn load(dir: &Path) -> BTreeMap<String, i64> {
     let path = state_path(dir);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = soulshale_platform::fs::read_to_string(&path) else {
         return BTreeMap::new();
     };
     match serde_json::from_str::<serde_json::Value>(&text) {
@@ -304,8 +304,8 @@ fn save(dir: &Path, done: &BTreeMap<String, i64>) {
     let text = serde_json::json!({ "done": done }).to_string();
     let written = path
         .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&path, text));
+        .map_or(Ok(()), soulshale_platform::fs::create_dir_all)
+        .and_then(|()| soulshale_platform::fs::write(&path, text));
     if let Err(e) = written {
         log::warn!("Cannot write {}: {e}", path.display());
     }
@@ -317,7 +317,7 @@ pub(crate) fn tick(server: &mut Server) {
         return;
     }
     let now = Timestamp::now();
-    let scheduler = &server.global().operator.schedule;
+    let scheduler = &server.frame().operator.schedule;
     if scheduler
         .last_check
         .swap(now.as_second(), Ordering::Relaxed)
@@ -326,7 +326,7 @@ pub(crate) fn tick(server: &mut Server) {
         return;
     }
     let schedule = Arc::clone(&server.config().schedule);
-    let dir = server.global().operator.dir().to_owned();
+    let dir = server.frame().operator.dir().to_owned();
     for due in scheduler.due(&schedule, now, &dir) {
         if let Some(task) = schedule.task(&due.name) {
             // `run` logs why a task did not run.
@@ -343,17 +343,18 @@ pub(crate) fn run(
     task: &Task,
     restart_in: Option<u64>,
 ) -> Result<(), String> {
+    let frame = std::sync::Arc::clone(server.frame());
     let result = match &task.action {
         Action::Restart { reason } => {
             let global = server.global();
-            if global.operator.restart.plan().is_some() {
+            if frame.operator.restart.plan().is_some() {
                 Err("a restart is scheduled already".to_owned())
             } else {
                 let steps = schedule.countdown_of(task);
                 let seconds =
                     restart_in.unwrap_or_else(|| u64::from(steps.first().copied().unwrap_or(0)));
                 let reason = if reason.is_empty() {
-                    global.console_text(
+                    global.edge.console_text(
                         &Component::translatable_args("soulshale.restart.scheduled", vec![])
                             .fallback("Scheduled restart"),
                     )
@@ -362,6 +363,7 @@ pub(crate) fn run(
                 };
                 if restart::schedule_with(
                     global,
+                    server.frame(),
                     seconds,
                     &reason,
                     Some(steps.into()),
@@ -383,8 +385,11 @@ pub(crate) fn run(
         Action::Announce { text, action_bar } => {
             let line = announcement(text);
             let global = server.global();
-            log::info!("[Announcement] {}", global.console_text(&line));
-            global.players.broadcast_system(line, *action_bar, None);
+            log::info!("[Announcement] {}", global.edge.console_text(&line));
+            global
+                .roster
+                .players
+                .broadcast_system(line, *action_bar, None);
             Ok(())
         }
         Action::Command { command } => {
@@ -405,13 +410,14 @@ pub(crate) fn run(
 
 /// Cancels the restart countdown `name` started; whether one ran.
 pub(crate) fn cancel_countdown(server: &Server, name: &str) -> bool {
+    let frame = std::sync::Arc::clone(server.frame());
     let global = server.global();
-    let ours = global
+    let ours = frame
         .operator
         .restart
         .plan()
         .is_some_and(|plan| plan.task.as_deref() == Some(name));
-    ours && restart::cancel(global).is_some()
+    ours && restart::cancel(global, server.frame()).is_some()
 }
 
 /// The text of an announcement: a JSON text component (`{...}`, `[...]`, `"..."`), else text

@@ -14,6 +14,10 @@ decl! {
             SPRINTING = 2,
             /// It steps while frozen (`/tick step`).
             STEPPING = 4,
+            /// Since 1.7. World ticks are paused because the server is empty.
+            PAUSED = 8,
+            /// Since 1.7. Proxy forwarding is enabled.
+            PROXY_ENABLED = 16,
         }
         /// The server's access lists (`access_set`, `access_get`).
         pub mod access_list: u32 {
@@ -67,7 +71,7 @@ output_by_pointer!(ServerStats);
 
 interface! {
     /// The server as a whole.
-    pub interface Server = "soulshale.server" (1, 5), export soulshale_server {
+    pub interface Server = "soulshale.server" (1, 9), export soulshale_server {
         /// Tick statistics and player counts.
         fn stats(plugin: PluginId) -> ServerStats [global];
         /// Replaces the server list's message of the day.
@@ -104,12 +108,11 @@ interface! {
         /// (`MinecraftServer.findRespawnDimension`: the world of the respawn data when it is
         /// loaded, else the overworld).
         fn respawn_world(plugin: PluginId) -> WorldHandle [global];
-        /// Since 1.2. Whether maintenance mode is on (`/soulshale maintenance`).
+        /// Since 1.2. Always false: the server has no maintenance mode any more (a plugin
+        /// provides one, e.g. with `PLAYER_LOGIN`).
         fn maintenance(plugin: PluginId) -> Bool [global];
-        /// Since 1.2. Turns maintenance mode on (with a plain text reason, may be empty) or
-        /// off, as `/soulshale maintenance on|off`: only players with
-        /// `soulshale.command.maintenance.bypass` may join, players online stay. Applies with
-        /// the next tick (after `SERVER_MAINTENANCE`, which may cancel it).
+        /// Since 1.2. Unsupported: the server has no maintenance mode any more (a plugin
+        /// provides one, e.g. with `PLAYER_LOGIN`).
         fn set_maintenance(plugin: PluginId, on: Bool, reason: Str) [global];
         /// Since 1.2. Schedules a restart in `seconds` with a countdown for the players, as
         /// `/soulshale restart`: the server saves and exits with `restart.exit-code`. Replaces
@@ -127,13 +130,6 @@ interface! {
         fn start_pregen(plugin: PluginId, world: WorldHandle, center_x: i32, center_z: i32, radius: i32) [global];
         /// Since 1.2. Cancels the chunk pregeneration of a world; whether one ran.
         fn cancel_pregen(plugin: PluginId, world: WorldHandle) -> Bool [global];
-        /// Since 1.2. Whether a player is vanished (`/soulshale vanish`), online or not.
-        fn vanished(plugin: PluginId, player: Uuid) -> Bool [global];
-        /// Since 1.2. Vanishes a player or shows it again, as `/soulshale vanish`: hidden
-        /// from players without `soulshale.command.vanish.see` (world, tab list, server list,
-        /// join and quit messages); kept across restarts. Applies with the next tick (after
-        /// `PLAYER_VANISH`).
-        fn set_vanished(plugin: PluginId, player: Uuid, vanished: Bool) [global];
         /// Since 1.3. The durations of the last 100 ticks in nanoseconds
         /// (`MinecraftServer.tickTimesNanos`, Paper's `getTickTimes`): entry `tick % 100` is
         /// that tick's, 0 for a tick that has not run yet.
@@ -157,6 +153,17 @@ interface! {
         /// Since 1.5. The ticks `/tick step` still runs while the game is frozen
         /// (`frozenTicksToRun`).
         fn frozen_ticks_to_run(plugin: PluginId) -> i32 [global];
+        /// Since 1.8. The live `BAN` or `IP_BAN` list, one JSON object per entry in list file format.
+        fn ban_entries(plugin: PluginId, list: u32) -> Each<Str> [global];
+        /// Since 1.8. The current idle timeout in minutes (zero disables it).
+        fn idle_timeout(plugin: PluginId) -> i32 [global];
+        /// Since 1.8. The level's default game mode id.
+        fn default_game_mode(plugin: PluginId) -> i32 [global];
+        /// Since 1.8. Starts a sprint of positive length and reports whether it interrupted one.
+        fn request_sprint(plugin: PluginId, ticks: i32) -> Bool [global];
+        /// Since 1.9. In an exclusive global callback, saves all online players including
+        /// statistics and advancements. Failure can mean a partial save.
+        fn save_players_now(ctx: Ctx) [host];
     }
 }
 

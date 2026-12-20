@@ -98,7 +98,16 @@ impl FrameDecoder {
     /// Turns on decryption. Bytes already buffered but not yet consumed were received after the
     /// switch and are decrypted now.
     pub fn enable_encryption(&mut self, secret: &[u8; 16]) {
-        let mut cipher = Cfb8::new(secret);
+        self.enable_cipher(Cfb8::new(secret));
+    }
+
+    /// Turns on decryption with a key and IV of its own (the 26.4 login); bytes already
+    /// buffered are decrypted too.
+    pub fn enable_encryption_iv(&mut self, key: &[u8; 16], iv: &[u8; 16]) {
+        self.enable_cipher(Cfb8::with_iv(key, iv));
+    }
+
+    fn enable_cipher(&mut self, mut cipher: Cfb8) {
         if let Some(rest) = self.buf.get_mut(self.pos..self.end) {
             cipher.decrypt(rest);
         }
@@ -130,6 +139,18 @@ impl FrameDecoder {
     /// The bytes received (decrypted) but not yet returned as frames.
     pub fn pending(&self) -> &[u8] {
         self.buf.get(self.pos..self.end).unwrap_or_default()
+    }
+
+    /// Heap bytes of the receive and inflate buffers.
+    pub fn heap_bytes(&self) -> usize {
+        self.buf.capacity().saturating_add(self.inflated.capacity())
+    }
+
+    /// Drops the first `n` bytes of [`FrameDecoder::pending`]: whole frames a reader split off
+    /// those bytes itself (a load generator that skips the packets it does not read without
+    /// the checks of [`FrameDecoder::next_raw`]).
+    pub fn consume(&mut self, n: usize) {
+        self.pos = self.pos.saturating_add(n).min(self.end);
     }
 
     /// Bytes received but not yet returned as frames.
@@ -359,6 +380,11 @@ impl FrameEncoder {
         self.cipher = Some(Cfb8::new(secret));
     }
 
+    /// Turns on encryption with a key and IV of its own (the 26.4 login).
+    pub fn enable_encryption_iv(&mut self, key: &[u8; 16], iv: &[u8; 16]) {
+        self.cipher = Some(Cfb8::with_iv(key, iv));
+    }
+
     /// Sets the compression threshold (negative = off).
     pub fn set_compression(&mut self, threshold: i32) {
         self.threshold = usize::try_from(threshold).ok();
@@ -383,6 +409,13 @@ impl FrameEncoder {
     /// The compression threshold in use.
     pub fn threshold(&self) -> Option<usize> {
         self.threshold
+    }
+
+    /// Heap bytes of the scratch buffers.
+    pub fn heap_bytes(&self) -> usize {
+        self.scratch
+            .capacity()
+            .saturating_add(self.compressed.capacity())
     }
 
     /// Releases scratch buffers that grew beyond `max` bytes (after a burst such as the

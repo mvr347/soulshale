@@ -132,6 +132,7 @@ pub fn run(
         &out.join("entity_data.json"),
         &crate::keep::compact_entity_data(&read_json(&extracted.join("entity_data.json"))?)?,
     )?;
+    datafix(&read_json(&extracted.join("datafix.json"))?, out)?;
     write(
         &out.join("dynamic_registries.json"),
         &pretty(&read_json(&extracted.join("registries.json"))?),
@@ -147,6 +148,8 @@ pub fn run(
             &lines(&as_array(&read_json(&src)?["biomes"])?),
         )?;
     }
+    // The multi-version layer compares the newest step's tags with these.
+    write(&out.join("tags.json"), &crate::keep::tags(inner_jar)?)?;
     worldgen_pack(inner_jar, &out.join(WORLDGEN_PACK))
 }
 
@@ -171,7 +174,7 @@ fn worldgen_pack(inner_jar: &Path, out: &Path) -> Result<()> {
         zip::ZipArchive::new(file).map_err(|e| format!("{}: {e}", inner_jar.display()))?;
     let names: Vec<String> = zip
         .file_names()
-        .filter_map(|name| name.ok())
+        .filter_map(std::result::Result::ok)
         .filter(|name| {
             let mut parts = name.split('/');
             parts.next() == Some("data")
@@ -182,7 +185,7 @@ fn worldgen_pack(inner_jar: &Path, out: &Path) -> Result<()> {
                     .is_some_and(|r| WORLDGEN_REGISTRIES.contains(&r))
                 && name.ends_with(".json")
         })
-        .map(|name| name.into_owned())
+        .map(std::borrow::Cow::into_owned)
         .collect();
     for name in names {
         let fail = |e: &dyn std::fmt::Display| format!("{}!{name}: {e}", inner_jar.display());
@@ -358,6 +361,36 @@ fn blocks(report: &Value, extracted: &Value, registries: &Value, out: &Path) -> 
     Ok(())
 }
 
+/// The tables of Vanilla's fixer classes (`DataFixTables` of the extractor) in `datafix/`, one
+/// file per table: arrays indexed by id stay in order, maps become `[key, value]` lines sorted by
+/// key.
+fn datafix(extracted: &Value, out: &Path) -> Result<()> {
+    let dir = out.join("datafix");
+    for key in ["block_states", "block_state_by_id", "block_defaults"] {
+        write(
+            &dir.join(format!("{key}.json")),
+            &lines(&as_array(&extracted[key])?),
+        )?;
+    }
+    let mut old = as_array(&extracted["id_by_old"])?;
+    old.sort_by_cached_key(Value::to_string);
+    write(&dir.join("id_by_old.json"), &lines(&old))?;
+    for key in ["id_by_old_name", "item_flattening", "entity_block_ids"] {
+        let mut pairs: Vec<Value> = obj(&extracted[key])?
+            .iter()
+            .map(|(k, v)| json!([k, v]))
+            .collect();
+        pairs.sort_by_cached_key(|p| p[0].as_str().unwrap_or_default().to_owned());
+        write(&dir.join(format!("{key}.json")), &lines(&pairs))?;
+    }
+    for key in ["item_flattening_ids", "damage_ids"] {
+        let mut names = as_array(&extracted[key])?;
+        names.sort_by_cached_key(|n| n.as_str().unwrap_or_default().to_owned());
+        write(&dir.join(format!("{key}.json")), &lines(&names))?;
+    }
+    Ok(())
+}
+
 fn facts(state: &Value) -> Map<String, Value> {
     let mut m = state.as_object().cloned().unwrap_or_default();
     m.remove("id");
@@ -498,8 +531,9 @@ impl Snapshot {
             states: json("blocks.json").as_array().map_or(0, |a| {
                 a.iter()
                     .filter_map(|b| b["state_count"].as_u64())
-                    .sum::<u64>()
-            }) as usize,
+                    .filter_map(|n| usize::try_from(n).ok())
+                    .sum::<usize>()
+            }),
             shapes: len("shapes.json"),
             items: by_name("items.json"),
             entities: by_name("entities.json"),
@@ -520,6 +554,21 @@ impl Snapshot {
             .lines()
             .find_map(|l| l.strip_prefix("data_version = "))
             .unwrap_or_default()
+    }
+
+    /// Names of the blocks, items and entity types that `new` adds, with what they are.
+    pub fn added_names(&self, new: &Snapshot) -> [(&'static str, Vec<String>); 3] {
+        let added = |old: &BTreeMap<String, Value>, new: &BTreeMap<String, Value>| {
+            new.keys()
+                .filter(|k| !old.contains_key(*k))
+                .cloned()
+                .collect()
+        };
+        [
+            ("blocks", added(&self.blocks, &new.blocks)),
+            ("items", added(&self.items, &new.items)),
+            ("entity types", added(&self.entities, &new.entities)),
+        ]
     }
 
     /// (registry, entry) of every registry entry that `new` no longer has.

@@ -6,14 +6,18 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, MobActions};
+
 use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_block::StateExt;
+use soulshale_data::block::property::DUSTED;
 use soulshale_data::block::{BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 use crate::item::ItemStack;
-use crate::level::{BlockEntity, Level};
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
 /// `BRUSH_COOLDOWN_TICKS`.
 const COOLDOWN: i64 = 10;
@@ -22,24 +26,7 @@ const RESET: i64 = 40;
 /// `REQUIRED_BRUSHES_TO_BREAK`.
 const REQUIRED: i32 = 10;
 
-/// The data of a `BrushableBlockEntity`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Brushable {
-    /// `brushCount`.
-    pub brush_count: i32,
-    /// `brushCountResetsAtTick`.
-    pub resets_at: i64,
-    /// `coolDownEndsAtTick`.
-    pub cooldown_ends_at: i64,
-    /// The uncovered item.
-    pub item: ItemStack,
-    /// `hit_direction`.
-    pub hit_direction: Option<Direction>,
-    /// `LootTable` not rolled yet.
-    pub loot_table: Option<String>,
-    /// `LootTableSeed`.
-    pub loot_seed: i64,
-}
+pub use crate::state::block::brushable::Brushable;
 
 impl Brushable {
     /// `loadAdditional`.
@@ -155,7 +142,7 @@ pub fn brush(
     slot: crate::item::EquipmentSlot,
 ) -> bool {
     // `withLuck(user.getLuck())` and the brush as the archaeology context's tool.
-    let luck = crate::mob::attack::player_attribute(
+    let luck = Game::player_attribute(
         &level.entities,
         player,
         "minecraft:luck",
@@ -215,7 +202,7 @@ pub fn brush_block(
     let state = level.block(pos);
     level.schedule_block_tick(pos, state.block(), 2);
     if previous != completion {
-        level.set_block_and_update(pos, state.set_int("dusted", completion));
+        level.set_block_and_update(pos, state.set(DUSTED, completion));
     }
     level.block_entities.touch(pos.chunk());
     false
@@ -316,7 +303,7 @@ pub fn check_reset(level: &mut Level, pos: BlockPos) {
         b.brush_count = (b.brush_count - 2).max(0);
         let completion = b.completion();
         if previous != completion {
-            new_state = Some(state.set_int("dusted", completion));
+            new_state = Some(state.set(DUSTED, completion));
         }
         b.resets_at = time + 4;
     }

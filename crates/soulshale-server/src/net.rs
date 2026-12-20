@@ -7,8 +7,9 @@ use std::sync::Arc;
 use soulshale_base::Vec3;
 use soulshale_config::{AutoOr, Config};
 use soulshale_datapack::LoadedPacks;
-use soulshale_game::player::join::LevelInfo;
-use soulshale_game::player::{ClientInformation, GameProfile, PacketSink, ProfileProperty};
+use soulshale_game::player::{
+    ClientInformation, GameProfile, LevelInfo, PacketSink, ProfileProperty,
+};
 use soulshale_net::{ConfigurationData, Joined, NetConfig, Network, StatusInfo};
 use soulshale_protocol::chat::RAW_CHAT_TYPE;
 use soulshale_protocol::text::Component;
@@ -30,6 +31,17 @@ pub enum VanillaPack {
     None,
 }
 
+impl VanillaPack {
+    /// Where plugins get Mojang's server jar from ([`crate::plugins::load`]).
+    pub(crate) fn server_jar(&self) -> soulshale_plugin_bridge::VanillaJar<'_> {
+        match self {
+            VanillaPack::Download => soulshale_plugin_bridge::VanillaJar::Download,
+            VanillaPack::Jar(jar) => soulshale_plugin_bridge::VanillaJar::Local(jar),
+            VanillaPack::None => soulshale_plugin_bridge::VanillaJar::None,
+        }
+    }
+}
+
 /// Data packs and what the worlds derive from them.
 pub(crate) struct Prepared {
     pub(crate) configuration: ConfigurationData,
@@ -49,14 +61,13 @@ pub(crate) struct Prepared {
 }
 
 /// What the players of the world `(dimension, dimension type)` are told of it: `levels` all
-/// dimension keys, `seed` its seed, `spawn` its spawn.
+/// dimension keys, `spawn` its spawn.
 pub(crate) fn level_info(
     config: &Config,
     packs: Option<&LoadedPacks>,
     levels: Vec<Identifier>,
     (dimension, kind): (&str, &str),
-    seed: i64,
-    is_flat: bool,
+    (is_flat, sea_level): (bool, i32),
     spawn: (Vec3, f32),
 ) -> LevelInfo {
     let properties = &config.properties;
@@ -74,9 +85,8 @@ pub(crate) fn level_info(
         dimension: Identifier::new(dimension).unwrap_or_else(|_| Identifier::vanilla("overworld")),
         dimension_type: i32::try_from(registry_index(packs, "minecraft:dimension_type", kind))
             .unwrap_or(0),
-        hashed_seed: soulshale_worldgen::biome::obfuscate_seed(seed),
         is_flat,
-        sea_level: 63,
+        sea_level,
         spawn,
         max_players: properties.max_players,
         view_distance: i32::from(view_distance),
@@ -143,13 +153,12 @@ pub(crate) enum VanillaRoot {
 impl VanillaRoot {
     /// Starts preparing the Vanilla data pack of the server folder `dir`.
     pub(crate) fn start(pack: &VanillaPack, dir: &Path) -> VanillaRoot {
-        let (owned, cache) = (pack.clone(), dir.join("cache"));
-        let job = std::thread::Builder::new()
-            .name("Vanilla data".into())
+        let (owned, cache) = (pack.clone(), crate::vanilla_cache(dir));
+        let job = soulshale_platform::thread::named("Vanilla data".into())
             .spawn(move || vanilla_root(&owned, &cache));
         match job {
             Ok(job) => VanillaRoot::Running(job),
-            Err(_) => VanillaRoot::Ready(vanilla_root(pack, &dir.join("cache"))),
+            Err(_) => VanillaRoot::Ready(vanilla_root(pack, &crate::vanilla_cache(dir))),
         }
     }
 
@@ -177,7 +186,7 @@ pub(crate) fn load_world_packs(
     let Some(root) = vanilla_root(pack, &cache)? else {
         return Ok(None);
     };
-    let selected = crate::packs::select(Some(root), level_dir, &cache, initial);
+    let selected = crate::packs::select(Some(root), level_dir, &cache, initial, Vec::new(), false);
     let packs = soulshale_datapack::load_opened(&selected.opened)
         .map_err(|e| StartError::Io(format!("data packs: {e}")))?;
     Ok(Some(packs))
@@ -201,15 +210,17 @@ fn load_packs(
     Ok(packs)
 }
 
-/// Selects and loads the data packs and prepares each world's players' side.
+/// Selects and loads the data packs (only the Vanilla pack in safe mode) and prepares each
+/// world's players' side.
 pub(crate) fn prepare(
     config: &Config,
     dir: &Path,
     level_dir: &Path,
-    (pack, vanilla, plugins): (
+    (pack, vanilla, plugins, safe_mode): (
         &VanillaPack,
         VanillaRoot,
         &soulshale_plugin_host::PluginHost,
+        bool,
     ),
     player_store: &PlayerDataStore,
     phases: &mut crate::startup::StartupPhases,
@@ -232,6 +243,8 @@ pub(crate) fn prepare(
             &properties.initial_enabled_packs,
             &properties.initial_disabled_packs,
         ),
+        plugins.data_packs(),
+        safe_mode,
     );
     phases.lap("select packs");
     let packs = if loads_registries {
@@ -257,9 +270,9 @@ pub(crate) fn prepare(
         None => ConfigurationData::new(
             Vec::new(),
             Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            soulshale_protocol::packets::configuration::clientbound::UpdateTags {
+            &[],
+            &[],
+            &soulshale_protocol::packets::configuration::clientbound::UpdateTags {
                 registries: Vec::new(),
             },
         ),
@@ -296,18 +309,10 @@ pub(crate) fn prepare(
                 packs.as_ref(),
                 levels.clone(),
                 (dimension, kind),
-                world_gen.seed_of(dimension),
-                is_flat,
+                (is_flat, world_gen.sea_level_of(packs.as_ref(), dimension)),
                 spawn,
             );
-            let mut players = WorldPlayers::new(level, player_store.clone());
-            if dimension == "minecraft:overworld" && config.server.debug.session_recording {
-                players.recording = crate::session_recording::SessionRecording::new(
-                    Some(dir.join(&config.server.debug.session_recording_dir)),
-                    config.server.debug.session_checkpoint_minutes,
-                );
-            }
-            players
+            WorldPlayers::new(level, player_store.clone())
         })
         .collect();
     let chat_type = |name: &str| {
@@ -344,7 +349,7 @@ pub(crate) fn prepare(
         let entries = packs
             .as_ref()
             .and_then(|p| p.registry(name))
-            .map(|r| r.entries().iter().map(|e| e.id.to_string()).collect())
+            .map(|r| r.entries().iter().map(|e| e.id.clone()).collect())
             .unwrap_or_default();
         (name.to_owned(), entries)
     })
@@ -372,7 +377,7 @@ fn load_language(root: &Path, pack: &VanillaPack) -> soulshale_protocol::text::L
     };
     let text = soulshale_datapack::vanilla::ensure_language(root, jar)
         .map_err(|e| e.to_string())
-        .and_then(|path| std::fs::read_to_string(&path).map_err(|e| e.to_string()))
+        .and_then(|path| soulshale_platform::fs::read_to_string(&path).map_err(|e| e.to_string()))
         .and_then(|text| {
             soulshale_protocol::text::Language::from_json(&text).map_err(|e| e.to_string())
         });
@@ -405,6 +410,8 @@ pub(crate) struct NetState {
     /// The check for new releases (`updates`); only the server binary turns it on
     /// ([`crate::Server::check_updates`]).
     pub(crate) updates: Option<crate::updates::Updates>,
+    /// The embedder's status events, for the tunnel's states.
+    pub(crate) events: crate::events::Events,
 }
 
 impl NetState {
@@ -420,7 +427,10 @@ impl NetState {
         language: Arc<soulshale_protocol::text::Language>,
         tap: Arc<soulshale_protocol::tap::PacketTap>,
         io_threads: usize,
-        on_idle: Option<soulshale_net::IdleHook>,
+        (on_idle, status_hook): (
+            Option<soulshale_net::IdleHook>,
+            Option<Arc<dyn soulshale_net::StatusHook>>,
+        ),
         tick_gate: Option<Arc<soulshale_net::TickGate>>,
         handed: Option<soulshale_net::handover::Package>,
     ) -> Result<NetState, StartError> {
@@ -483,7 +493,6 @@ impl NetState {
             trusted_proxies: trusted_proxies(&config.server.proxy.trusted_proxies),
             allow_direct_connections: config.server.proxy.allow_direct_connections,
             reasonable_player_names: security.reasonable_player_names,
-            hybrid_auth: security.hybrid_auth,
             multiversion: soulshale_multiversion::Accepted::parse(
                 &config.server.multiversion.versions,
             )
@@ -504,11 +513,6 @@ impl NetState {
             log_ips: p.log_ips,
             resource_pack: crate::admin::resource_pack(p),
             server_links: crate::admin::server_links(p),
-            channels: if config.server.voice.enabled {
-                soulshale_net::voice::wire::channel::SERVERBOUND.to_vec()
-            } else {
-                Vec::new()
-            },
             code_of_conduct: if p.enable_code_of_conduct {
                 crate::admin::codes_of_conduct(dir).map_err(StartError::Io)?
             } else {
@@ -516,6 +520,7 @@ impl NetState {
             },
             tap,
             on_idle,
+            status_hook,
             tick_gate,
             ..NetConfig::default()
         };
@@ -545,7 +550,7 @@ impl NetState {
                 })
         });
         let (network, arrivals) =
-            Network::start_inherited(net, status.clone(), configuration, None, inherited).map_err(
+            Network::start_inherited(net, &status, configuration, None, inherited).map_err(
                 |e| StartError::Io(format!("cannot listen on {ip}:{}: {e}", p.server_port)),
             )?;
         let bedrock_sockets = handed
@@ -558,7 +563,7 @@ impl NetState {
         } else {
             None
         };
-        let mut state = NetState {
+        let state = NetState {
             adoption,
             network,
             arrivals,
@@ -569,8 +574,8 @@ impl NetState {
             bedrock,
             tunnel: None,
             updates: None,
+            events: crate::events::Events::default(),
         };
-        crate::tunnel::apply(&mut state, config, dir);
         Ok(state)
     }
 
@@ -789,7 +794,7 @@ pub(crate) fn arrival(
     };
     let client = ClientInformation::from(&joined.client_info);
     let inbox = Arc::new(std::sync::Mutex::new(
-        soulshale_game::player::chat::ChatInbox::new(client.chat_visibility),
+        soulshale_game::player::ChatInbox::new(client.chat_visibility),
     ));
     let arrival = Arrival {
         uuid: joined.profile.id.0,

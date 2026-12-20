@@ -10,25 +10,22 @@
 )]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use soulshale_chunk::slots::{ChunkGenerator, ChunkGeneratorProvider, FlatGenerator, WorldInfo};
 use soulshale_datapack::LoadedPacks;
-use soulshale_world::chunks::Executor;
 use soulshale_worldgen::settings::NoiseGeneratorSettings;
 use soulshale_worldgen::{DimensionSpec, TerrainGenerator, VanillaChunkGenerator};
 
-use crate::compute::Compute;
-
 mod debug_generator;
+mod executor;
 mod flat_settings;
-mod nbt_json;
 mod spawn_table;
 use crate::server::StartError;
 use debug_generator::DebugGenerator;
-use nbt_json::json_to_nbt;
-pub(crate) use nbt_json::nbt_to_json;
+pub(crate) use executor::ComputeExecutor;
+pub(crate) use soulshale_command_exec::nbt_json::nbt_to_json;
+use soulshale_nbt::json::to_nbt as json_to_nbt;
 pub use spawn_table::spawn_table;
 
 /// Installs the per-state block facts the chunk format needs (once per process). Without data
@@ -73,7 +70,9 @@ pub(crate) fn parse_seed(text: &str) -> Option<i64> {
 pub(crate) fn random_seed() -> i64 {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+    if let Ok(now) =
+        soulshale_platform::time::wall().duration_since(soulshale_platform::time::UNIX_EPOCH)
+    {
         hasher.write_u128(now.as_nanos());
     }
     hasher.finish() as i64
@@ -132,7 +131,7 @@ impl WorldGen {
         let overworld = soulshale_storage::dimension_dir(level_dir, "minecraft:overworld");
         for dir in [level_dir, overworld.as_path()] {
             let data = soulshale_storage::read_saved_data(dir, WORLD_GEN_SETTINGS)
-                .map_err(|e| StartError::io(dir, e))?;
+                .map_err(|e| StartError::io(dir, &e))?;
             if let Some(data) = data {
                 return Ok(Some(Self::from_nbt(&data)));
             }
@@ -217,8 +216,7 @@ impl WorldGen {
         let seed = crate::world_format::new_world_seed(level_dir, &properties.level_seed);
         let preset = match properties.level_type.trim().to_lowercase().as_str() {
             "" | "default" | "minecraft:default" => "minecraft:normal".to_owned(),
-            name if name.contains(':') => name.to_owned(),
-            name => format!("minecraft:{name}"),
+            name => soulshale_data::registry::qualify(name).into_owned(),
         };
         let dimensions = packs
             .and_then(|p| p.registry("minecraft:worldgen/world_preset"))
@@ -257,22 +255,27 @@ impl WorldGen {
             .with("seed", seed)
             .with("dimensions", stems);
         soulshale_storage::write_saved_data(level_dir, WORLD_GEN_SETTINGS, data.clone())
-            .map_err(|e| StartError::io(level_dir, e))?;
+            .map_err(|e| StartError::io(level_dir, &e))?;
         log::info!("New world: preset {preset}, seed {seed}");
         Ok(Self::from_nbt(&data).bake(packs))
     }
 
     /// Takes the seeds of the plugin dimensions (not `minecraft:`) that saved world settings of
     /// their own in their dimension folder of `level_dir`: a world a plugin created there (a
-    /// data pack dimension of the same key loads it at the next start) keeps its seed.
+    /// data pack dimension of the same key loads it at the next start) keeps its seed. A folder
+    /// such a world was saved in before is moved there first
+    /// ([`crate::worlds::adopt_old_plugin_world`]).
     fn with_own_seeds(mut self, level_dir: &Path) -> Result<Self, StartError> {
         for stem in &mut self.stems {
             if crate::worlds::plugin_key_dir(level_dir, &stem.id).is_none() {
                 continue;
             }
+            let server_dir = level_dir.parent().unwrap_or(Path::new(""));
+            crate::worlds::adopt_old_plugin_world(server_dir, level_dir, &stem.id)
+                .map_err(StartError::Io)?;
             let dir = soulshale_storage::dimension_dir(level_dir, &stem.id);
             let data = soulshale_storage::read_saved_data(&dir, WORLD_GEN_SETTINGS)
-                .map_err(|e| StartError::io(&dir, e))?;
+                .map_err(|e| StartError::io(&dir, &e))?;
             stem.seed = data.map(|d| Self::from_nbt(&d).seed);
         }
         Ok(self)
@@ -293,7 +296,7 @@ impl WorldGen {
     pub(crate) fn create_single(
         level_dir: &Path,
         (id, kind): (&str, &str),
-        generator: Option<serde_json::Value>,
+        generator: Option<&serde_json::Value>,
         seed: i64,
         generate_structures: bool,
     ) -> Result<Self, StartError> {
@@ -309,7 +312,7 @@ impl WorldGen {
             .with("seed", seed)
             .with("dimensions", soulshale_nbt::Compound::new().with(id, stem));
         soulshale_storage::write_saved_data(level_dir, WORLD_GEN_SETTINGS, data.clone())
-            .map_err(|e| StartError::io(level_dir, e))?;
+            .map_err(|e| StartError::io(level_dir, &e))?;
         Ok(Self::from_nbt(&data))
     }
 
@@ -326,7 +329,7 @@ impl WorldGen {
     pub(crate) fn renamed(mut self, from: &str, to: &str) -> Self {
         self.stems.retain(|s| s.id == from);
         for stem in &mut self.stems {
-            stem.id = to.to_owned();
+            to.clone_into(&mut stem.id);
         }
         self
     }
@@ -354,15 +357,12 @@ impl WorldGen {
                 stems.push(Stem::from_json(key, &nbt_to_json(stem)));
             }
         }
-        // Vanilla reads a missing or non-byte value as `true`.
-        let generate_structures = !matches!(
-            data.get("generate_structures"),
-            Some(soulshale_nbt::Tag::Byte(0))
-        );
+        // Vanilla reads a missing or non-numeric value as `true`.
+        let generate_structures = data.get_bool_or("generate_structures", true);
         Self {
             seed,
             generate_structures,
-            bonus_chest: matches!(data.get("bonus_chest"), Some(soulshale_nbt::Tag::Byte(b)) if *b != 0),
+            bonus_chest: data.get_bool_or("bonus_chest", false),
             stems,
         }
     }
@@ -398,6 +398,22 @@ impl WorldGen {
         )
     }
 
+    /// The sea level of a dimension's generator (`ChunkGenerator.getSeaLevel`): its noise
+    /// settings', Vanilla's -63 for flat and other generators.
+    pub(crate) fn sea_level_of(&self, packs: Option<&LoadedPacks>, dimension: &str) -> i32 {
+        self.generator(dimension)
+            .and_then(|g| match g.get("settings")? {
+                serde_json::Value::String(id) => packs?
+                    .registry("minecraft:worldgen/noise_settings")?
+                    .get(id)
+                    .and_then(|entry| serde_json::from_str(entry.json.get()).ok()),
+                inline => Some(inline.clone()),
+            })
+            .and_then(|json: serde_json::Value| json.get("sea_level")?.as_i64())
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(-63)
+    }
+
     /// Whether the overworld uses the flat generator (`is_flat` of the login packet).
     pub(crate) fn is_flat(&self) -> bool {
         self.is_flat_of("minecraft:overworld")
@@ -426,6 +442,9 @@ pub(crate) struct BuiltInGenerators {
     pub(crate) config: Arc<soulshale_config::Config>,
     /// Most chunks per world with dense blocks ([`crate::budget::MemoryPlan::dense_chunks`]).
     pub(crate) dense_chunks: usize,
+    /// How much smaller the generators' shared caches are
+    /// ([`crate::budget::MemoryPlan::worldgen_cache_shift`]).
+    pub(crate) worldgen_cache_shift: u32,
     /// Java's own `Math` results for the ulp-sensitive decisions (#300): `vanilla` profile only.
     pub(crate) java_math: Option<Arc<dyn soulshale_base::jmath::MathOracle>>,
 }
@@ -499,17 +518,18 @@ impl ChunkGeneratorProvider for BuiltInGenerators {
         };
         let (min_y, has_sky_light) = (world.min_y, world.has_sky_light);
         let height = i32::try_from(world.height).map_err(|e| e.to_string())?;
-        // Built by the first use (the world's `prepare` job on a worker while the server starts,
-        // #325) and again after an empty server released it (`performance.memory`).
+        // Validate the packs while opening the world can still fail. After a memory release
+        // the generator rebuilds from the same registries.
         let terrain = {
             let (packs, biome_source) = (Arc::clone(packs), biome_source.clone());
             let (seed, dimension) = (world_gen.seed_of(&world.dimension), world.dimension.clone());
             let templates = Arc::clone(&self.templates);
             let feature_seed = self.config.world_rules(&dimension).generation.feature_seed;
             let dense_chunks = self.dense_chunks;
+            let cache_shift = self.worldgen_cache_shift;
             let java_math = self.java_math.clone();
-            soulshale_worldgen::SharedTerrain::deferred(move || {
-                let started = std::time::Instant::now();
+            soulshale_worldgen::SharedTerrain::rebuildable(move || {
+                let started = soulshale_platform::time::now();
                 let spec = DimensionSpec {
                     noise_settings: noise_settings.as_str().unwrap_or_default(),
                     biome_source: &biome_source,
@@ -545,6 +565,7 @@ impl ChunkGeneratorProvider for BuiltInGenerators {
                 );
                 if let Ok(terrain) = &mut terrain {
                     terrain.limit_dense_chunks(dense_chunks);
+                    terrain.shrink_caches(cache_shift);
                     let seed = &terrain.features().feature_seed;
                     seed.store(feature_seed, std::sync::atomic::Ordering::Relaxed);
                     if let Some(oracle) = &java_math {
@@ -553,6 +574,7 @@ impl ChunkGeneratorProvider for BuiltInGenerators {
                 }
                 terrain
             })
+            .map_err(|e| format!("cannot load world generation data: {e}"))?
         };
         let key = soulshale_worldgen::memo_key(
             packs,
@@ -656,9 +678,10 @@ pub(crate) fn world_info(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let biome_registry = packs.and_then(|p| p.registry("minecraft:worldgen/biome"));
-    let biomes: Arc<[String]> = biome_registry
-        .map(|r| r.entries().iter().map(|e| e.id.clone()).collect())
-        .unwrap_or_else(|| Arc::from(["minecraft:plains".to_owned()]));
+    let biomes: Arc<[String]> = biome_registry.map_or_else(
+        || Arc::from(["minecraft:plains".to_owned()]),
+        |r| r.entries().iter().map(|e| e.id.clone()).collect(),
+    );
     let default_biome = biomes
         .iter()
         .position(|b| b == "minecraft:plains")
@@ -675,121 +698,6 @@ pub(crate) fn world_info(
         default_biome,
         air: soulshale_data::block::BlockState::AIR.0,
     })
-}
-
-/// The compute pool as the chunk runtime's executor: background jobs by priority, with the
-/// budget told when a world waits for them. Jobs queued while a world waits can also be run by
-/// the waiting thread ([`Executor::help`]). With `plugin` the jobs run plugin code (a world of a
-/// plugin generator, [`Compute::spawn_plugin`]).
-#[derive(Debug)]
-pub(crate) struct ComputeExecutor {
-    compute: Compute,
-    budget: Arc<crate::budget::Budget>,
-    plugin: bool,
-    waited: WaitedJobs,
-}
-
-impl ComputeExecutor {
-    pub(crate) fn new(compute: Compute, budget: Arc<crate::budget::Budget>, plugin: bool) -> Self {
-        ComputeExecutor {
-            compute,
-            budget,
-            plugin,
-            waited: WaitedJobs::default(),
-        }
-    }
-
-    /// Queues `job` on the pool: on its plugin threads with `plugin`.
-    fn queue(&self, priority: u32, job: impl FnOnce() + Send + 'static) {
-        if self.plugin {
-            self.compute.spawn_plugin(priority, job);
-        } else {
-            self.compute.spawn_background(priority, job);
-        }
-    }
-}
-
-/// A queued job that either a worker or a waiting thread takes, never both.
-type JobSlot = Arc<Mutex<Option<crate::compute::Job>>>;
-
-/// The jobs queued while at least one world waits for jobs (a synchronous chunk load): the
-/// compute workers run at a lower priority and, on a busy machine, may not get a core for a
-/// while, so the waiting thread takes the next one itself instead of idling.
-#[derive(Default)]
-struct WaitedJobs {
-    /// Threads waiting now.
-    waiting: AtomicUsize,
-    /// By priority (lower first), then age.
-    queue: Mutex<Vec<(u32, JobSlot)>>,
-}
-
-impl std::fmt::Debug for WaitedJobs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WaitedJobs")
-            .field("waiting", &self.waiting.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
-    }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Executor for ComputeExecutor {
-    fn spawn(&self, priority: u32, job: Box<dyn FnOnce() + Send>) {
-        if self.waited.waiting.load(Ordering::Acquire) == 0 {
-            self.queue(priority, job);
-            return;
-        }
-        // The spawner's game data, for whichever thread runs it.
-        let game = soulshale_game::player::play::bound_game_data();
-        let job: crate::compute::Job = Box::new(move || {
-            let _game = soulshale_game::player::play::bind_game_data(game);
-            job();
-        });
-        let slot: JobSlot = Arc::new(Mutex::new(Some(job)));
-        lock(&self.waited.queue).push((priority, Arc::clone(&slot)));
-        self.queue(priority, move || {
-            let job = lock(&slot).take();
-            if let Some(job) = job {
-                job();
-            }
-        });
-    }
-
-    fn blocked(&self, blocked: bool) {
-        if blocked {
-            self.waited.waiting.fetch_add(1, Ordering::AcqRel);
-        } else if self.waited.waiting.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // Nobody waits: the workers run what is left.
-            lock(&self.waited.queue).clear();
-        }
-        self.budget.set_blocked(blocked);
-    }
-
-    fn help(&self) -> bool {
-        loop {
-            let slot = {
-                let mut queue = lock(&self.waited.queue);
-                let Some(next) = queue
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, (priority, _))| *priority)
-                    .map(|(i, _)| i)
-                else {
-                    return false;
-                };
-                queue.remove(next).1
-            };
-            let job = lock(&slot).take();
-            if let Some(job) = job {
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-                    log::error!("A chunk job panicked; the job was dropped");
-                }
-                return true;
-            }
-        }
-    }
 }
 
 /// `Entity.isInClouds` of a dimension type: its `visual/cloud_height` (default 192.33) where
@@ -850,7 +758,7 @@ pub(crate) fn level_settings(
         .and_then(|entry| serde_json::from_str::<serde_json::Value>(entry.json.get()).ok())
         .and_then(|json| Some(json.get("infiniburn")?.as_str()?.to_owned()))
         .map_or_else(Default::default, |tag| {
-            soulshale_game::block::fire::Infiniburn::from_tag(&tag)
+            soulshale_game::block::Infiniburn::from_tag(&tag)
         });
     let attribute_value = |name: &str| {
         packs
@@ -859,19 +767,19 @@ pub(crate) fn level_settings(
             .and_then(|entry| serde_json::from_str::<serde_json::Value>(entry.json.get()).ok())
             .and_then(|json| json.get("attributes")?.get(name).cloned())
     };
-    let bed_rule = |name: &str, default: soulshale_game::block::bed::BedRule| {
+    let bed_rule = |name: &str, default: soulshale_game::block::BedRule| {
         attribute_value(name)
-            .and_then(|v| soulshale_game::block::bed::BedRule::from_json(&v))
+            .and_then(|v| soulshale_game::block::BedRule::from_json(&v))
             .unwrap_or(default)
     };
     let mut settings = soulshale_game::level::LevelSettings {
         bed_rule: bed_rule(
             "minecraft:gameplay/bed_rule",
-            soulshale_game::block::bed::BedRule::can_sleep_when_dark(),
+            soulshale_game::block::BedRule::can_sleep_when_dark(),
         ),
         straw_bed_rule: bed_rule(
             "minecraft:gameplay/straw_bed_rule",
-            soulshale_game::block::bed::BedRule::destroy_on_leave(),
+            soulshale_game::block::BedRule::destroy_on_leave(),
         ),
         respawn_anchor_works: attribute("minecraft:gameplay/respawn_anchor_works"),
         dimension: info.dimension.clone(),
@@ -920,20 +828,17 @@ pub(crate) fn exploit_settings(
     }
 }
 
-/// Sets the budgets of `performance.simulation`; `vanilla_max_chained` is
+/// Sets the budgets of `performance.simulation`; `max_chained` is
 /// `max-chained-neighbor-updates` of `server.properties`.
 pub fn apply_simulation_rules(
     settings: &mut soulshale_game::level::LevelSettings,
     rules: &soulshale_config::WorldRules,
-    vanilla_max_chained: i32,
+    max_chained: i32,
 ) {
     let simulation = &rules.simulation;
     settings.max_block_ticks = usize::try_from(simulation.max_block_ticks).unwrap_or(usize::MAX);
     settings.max_fluid_ticks = usize::try_from(simulation.max_fluid_ticks).unwrap_or(usize::MAX);
-    settings.max_chained_neighbor_updates = match simulation.max_chained_neighbor_updates {
-        soulshale_config::VanillaOr::Value(v) => i32::try_from(v).unwrap_or(i32::MAX),
-        soulshale_config::VanillaOr::Vanilla => vanilla_max_chained,
-    };
+    settings.max_chained_neighbor_updates = max_chained;
     settings.exploits = exploit_settings(rules);
     settings.item_obfuscation = (&rules.item_obfuscation).into();
     let writing = &rules.writing;
@@ -947,6 +852,7 @@ pub fn apply_simulation_rules(
     settings.hopper_check_cooldown = i32::from(rules.hoppers.check_cooldown);
     settings.hopper_sleep = rules.hoppers.sleep;
     settings.xp_merge_radius = rules.items.xp_merge_radius;
+    settings.dragon_arena_in_background = rules.chunks.dragon_arena_in_background;
     settings.structure_searches = crate::server::structure_searches(rules);
 }
 
@@ -972,22 +878,11 @@ pub(crate) fn climate(
     biomes: Option<&Arc<soulshale_worldgen::biome::BiomeRegistry>>,
     world_gen: &WorldGen,
     dimension: &str,
-) -> Option<soulshale_game::block::weather::Climate> {
+) -> Option<soulshale_game::block::Climate> {
     let packs = packs?;
     let biomes = Arc::clone(biomes?);
-    let generator = world_gen.generator(dimension);
-    let sea_level = generator
-        .and_then(|g| match g.get("settings")? {
-            serde_json::Value::String(id) => packs
-                .registry("minecraft:worldgen/noise_settings")?
-                .get(id)
-                .and_then(|entry| serde_json::from_str(entry.json.get()).ok()),
-            inline => Some(inline.clone()),
-        })
-        .and_then(|json: serde_json::Value| json.get("sea_level")?.as_i64())
-        .and_then(|v| i32::try_from(v).ok())
-        .unwrap_or(-63);
-    Some(soulshale_game::block::weather::Climate {
+    let sea_level = world_gen.sea_level_of(Some(packs), dimension);
+    Some(soulshale_game::block::Climate {
         biomes,
         manager: soulshale_worldgen::biome::BiomeManager::for_world_seed(
             world_gen.seed_of(dimension),
@@ -1001,8 +896,8 @@ pub(crate) fn tree_features(
     packs: Option<&LoadedPacks>,
     biomes: Option<&soulshale_worldgen::biome::BiomeRegistry>,
     seed: i64,
-) -> Option<Arc<soulshale_game::block::tree::TreeFeatures>> {
-    match soulshale_game::block::tree::TreeFeatures::load(packs?, biomes?, seed, -64, 384, 63) {
+) -> Option<Arc<soulshale_game::block::TreeFeatures>> {
+    match soulshale_game::block::TreeFeatures::load(packs?, biomes?, seed, -64, 384, 63) {
         Ok(trees) => Some(Arc::new(trees)),
         Err(e) => {
             log::warn!("tree features: {e}");

@@ -9,7 +9,7 @@ use super::*;
 pub(super) fn touch_orb(
     level: &mut Level,
     id: EntityId,
-    survival: &mut soulshale_game::survival::player::Survival,
+    survival: &mut soulshale_game::survival::Survival,
     inventory: &mut soulshale_game::inventory::PlayerInventory,
     reach: &soulshale_base::Aabb,
     global: &Global,
@@ -52,7 +52,7 @@ pub(super) fn touch_orb(
     let Some(value) = orbs::take(&mut level.entities, orb) else {
         return;
     };
-    let mend_hooks = level.hooks_for(soulshale_abi::events::event::PLAYER_ITEM_MEND);
+    let mend_hooks = level.hooks_for(soulshale_game::hooks::EventKind::PlayerItemMend);
     let uuids = (
         level.entities.store.get(id).map_or(0, |e| e.uuid()),
         level.entities.store.get(orb).map_or(0, |e| e.uuid()),
@@ -60,7 +60,7 @@ pub(super) fn touch_orb(
     let level_ref = &*level;
     let points = orbs::repair_player_items_with(
         inventory,
-        &global.game().enchanting,
+        &global.world.game().enchanting,
         value,
         &mut |n| random.next_int_bounded(n),
         &mut |stack, slot, repair, used| match &mend_hooks {
@@ -81,7 +81,7 @@ pub(super) fn touch_orb(
     if points > 0 {
         // Bukkit's `PlayerExpChangeEvent`: handlers may change the points.
         let mut points = points;
-        if let Some(hooks) = level.hooks_for(soulshale_abi::events::event::PLAYER_EXP_CHANGE)
+        if let Some(hooks) = level.hooks_for(soulshale_game::hooks::EventKind::PlayerExpChange)
             && let (Some(player), Some(orb)) =
                 (level.entities.store.get(id), level.entities.store.get(orb))
         {
@@ -91,7 +91,9 @@ pub(super) fn touch_orb(
                 other: orb.uuid(),
                 other_type: "minecraft:experience_orb".to_owned(),
                 value: i64::from(points),
-                ..soulshale_game::hooks::Event::new(soulshale_abi::events::event::PLAYER_EXP_CHANGE)
+                ..soulshale_game::hooks::Event::new(
+                    soulshale_game::hooks::EventKind::PlayerExpChange,
+                )
             };
             hooks.event(soulshale_game::hooks::HookWorld::of(level), &mut ev);
             points = i32::try_from(ev.value.clamp(0, i64::from(i32::MAX))).unwrap_or(0);

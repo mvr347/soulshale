@@ -2,25 +2,26 @@
 //! one slot inventory and bring them to the player (or a liked note block), heal over time,
 //! dance and duplicate with amethyst shards. Their brain is in [`super::ai`].
 
-use soulshale_base::{BlockPos, SectionPos, Vec3};
+use soulshale_base::jcast;
+use soulshale_base::{BlockPos, Vec3};
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_world::entity::EntityId;
 
 use super::State;
 use crate::block::sculk_vibration::{self, Listenable, Vibration, VibrationData};
-use crate::entities::Entities;
+use crate::entity_data::DataWriter;
 use crate::item::{EquipmentSlot, ItemStack};
-use crate::level::Level;
 use crate::level::game_event::{EntityListener, GameEventContext, Listener, events};
 use crate::mob::animal::{self, Interaction};
 use crate::mob::boss::warden::LevelAction;
 use crate::mob::fam::{Hurt, Interact};
 use crate::mob::nav::{MoveKind, NavKind};
 use crate::mob::{Kind, MobData, Tick};
-use crate::player::encode::DataWriter;
-use crate::survival::Effect;
-use crate::survival::player::Env;
-use crate::survival::rules::Rule;
+use crate::output::Effect;
+use crate::rules::Rule;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 
 /// `VibrationUser.VIBRATION_EVENT_LISTENER_RANGE`.
 const VIBRATION_RANGE: i32 = 16;
@@ -29,25 +30,7 @@ const DUPLICATION_COOLDOWN_TICKS: i64 = 6000;
 /// `GameEvent.JUKEBOX_PLAY.notificationRadius`.
 const JUKEBOX_RADIUS: f64 = 10.0;
 
-/// The allay part of a mob.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Allay {
-    /// The one slot inventory (`SimpleContainer(1)`).
-    pub inventory: ItemStack,
-    /// `duplicationCooldown`.
-    pub duplication_cooldown: i64,
-    /// `DATA_DANCING`.
-    pub dancing: bool,
-    pub jukebox_pos: Option<BlockPos>,
-    /// Paper's `forceDancing`: dances without a jukebox until a plugin stops it.
-    pub force_dancing: bool,
-    /// `vibrationData`.
-    pub vibration: VibrationData,
-    /// The source and projectile owner UUIDs of its vibrations (`VibrationInfo`).
-    pub vibration_uuids: Option<Box<sculk_vibration::LoadedUuids>>,
-    /// The section its two game event listeners are registered in.
-    pub listener_section: Option<SectionPos>,
-}
+pub use crate::state::mob::fam::mount::allay::Allay;
 
 /// The allay state of a mob.
 pub fn allay(m: &MobData) -> Allay {
@@ -92,10 +75,10 @@ pub fn ambient_sound(m: &MobData) -> &'static str {
     }
 }
 
-/// `Allay.travel`: `travelFlying(input, getSpeed())`.
+/// `Allay.travel`: `travelFlying(input, getSpeed())` (0.02 in fluids).
 pub fn travel(t: &mut Tick<'_, '_>, input: Vec3) -> bool {
     let speed = t.mob_ref().speed;
-    super::ghast::fly(t, input, speed);
+    crate::mob::living::travel_flying(t, input, 0.02, speed);
     true
 }
 
@@ -131,31 +114,46 @@ pub fn after_tick(t: &mut Tick<'_, '_>) {
         set_dancing(t.mob(), false);
         t.core_mut().mark_data_dirty();
     }
-    let p = t.pos();
-    let eye = crate::mob::eye_height(t.mob_ref());
-    let section = BlockPos::containing(p.x, p.y + eye, p.z).section();
-    let id = t.id;
-    let a = allay_mut(t.mob());
-    if a.listener_section == Some(section) {
-        return;
-    }
-    let old = a.listener_section.replace(section);
-    for (kind, radius) in [
-        (EntityListener::Vibration, VIBRATION_RANGE),
-        (EntityListener::Jukebox, JUKEBOX_RADIUS as i32),
-    ] {
-        let listener = |section| Listener::Entity {
-            id,
-            section,
-            radius,
-            kind,
-        };
+    let (id, pos) = (t.id, t.pos());
+    for (remove, add) in move_listeners(t.mob(), id, pos).into_iter().flatten() {
         t.cx.actions
             .push(crate::mob::WorldAction::Level(LevelAction::Listener {
-                remove: old.map(listener),
-                add: Some(listener(section)),
+                remove,
+                add: Some(add),
             }));
     }
+}
+
+/// `updateDynamicGameEventListener` (on a section change, and `onTrackingStart` when the
+/// allay `id` enters the level at `pos`): its vibration and jukebox listeners go to the
+/// section of its eyes. Returns the registrations to drop and to add when they move.
+pub(crate) fn move_listeners(
+    m: &mut MobData,
+    id: EntityId,
+    pos: Vec3,
+) -> Option<[(Option<Listener>, Listener); 2]> {
+    let eye = crate::mob::eye_height(m);
+    let section = BlockPos::containing(pos.x, pos.y + eye, pos.z).section();
+    let a = allay_mut(m);
+    if a.listener_section == Some(section) {
+        return None;
+    }
+    let old = a.listener_section.replace(section);
+    Some(
+        [
+            (EntityListener::Vibration, VIBRATION_RANGE),
+            (EntityListener::Jukebox, jcast::d2i(JUKEBOX_RADIUS)),
+        ]
+        .map(|(kind, radius)| {
+            let listener = |section| Listener::Entity {
+                id,
+                section,
+                radius,
+                kind,
+            };
+            (old.map(listener), listener(section))
+        }),
+    )
 }
 
 /// `VibrationSystem.Ticker.tick` of the allay: a heard note block becomes its liked one.
@@ -250,15 +248,10 @@ pub(crate) fn handle_game_event(
         .as_deref()
         .and_then(|b| b.pos(crate::mob::brain::MemoryType::LikedNoteblockPosition))
     {
-        let here = level
-            .entities
-            .store
-            .get(id)
-            .map(|e| {
-                let p = e.pos();
-                BlockPos::containing(p.x, p.y, p.z)
-            })
-            .unwrap_or(liked);
+        let here = level.entities.store.get(id).map_or(liked, |e| {
+            let p = e.pos();
+            BlockPos::containing(p.x, p.y, p.z)
+        });
         let chessboard = (liked.x - here.x)
             .abs()
             .max((liked.y - here.y).abs())
@@ -272,7 +265,7 @@ pub(crate) fn handle_game_event(
     }
     let time = level.game_time();
     let projectile_owner = sculk_vibration::event_projectile_owner(level, context);
-    let distance = source.distance_to_sqr(destination).sqrt() as f32;
+    let distance = jcast::d2f(source.distance_to_sqr(destination).sqrt());
     let Some(m) = level.entities.mob_mut(id) else {
         return;
     };
@@ -377,7 +370,7 @@ pub fn on_die(h: &mut Hurt<'_, '_>) {
     let inv = std::mem::take(&mut allay_mut(m).inventory);
     let mut held = m.equipment.get(EquipmentSlot::MainHand).clone();
     // The held item is guaranteed (`dropEquipment`), not by chance, unless it vanishes.
-    if crate::mob::equipment::prevents_drop(&held) {
+    if crate::mob::equipment::prevents_drop(h.level.game_data(), &held) {
         held = ItemStack::default();
     } else {
         m.equipment
@@ -393,8 +386,9 @@ fn drop_at(env: &mut Env<'_>, pos: Vec3, stack: ItemStack) {
     if stack.is_empty() {
         return;
     }
-    let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
+    let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
     env.out.push(Effect::DropItem {
+        dropper: None,
         random: item_random,
         uuid,
         pos,
@@ -427,8 +421,9 @@ pub fn throw_item(
     // `new ItemEntity(...)`: its random motion is replaced by the throw.
     let dir = (target - pos).normalize();
     let v = Vec3::new(dir.x * velocity.x, dir.y * velocity.y, dir.z * velocity.z);
-    let (uuid, y_rot, _, item_random) = crate::mob::new_item_entity();
+    let (uuid, y_rot, _, item_random) = crate::seeds::new_item_entity(env.seeds);
     env.out.push(Effect::DropItem {
+        dropper: Some((e.uuid(), e.kind())),
         random: item_random,
         uuid,
         pos: from,
@@ -515,8 +510,10 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
     };
     let a = allay(m);
     let held = m.equipment.get(EquipmentSlot::MainHand).clone();
-    let duplicates = crate::player::play::game_data()
-        .is_some_and(|d| d.item_in_tag(ix.stack.item, "minecraft:duplicates_allays"));
+    let duplicates = ix.level.game_data().is_some_and(|d| {
+        d.tags
+            .item(ix.stack.item, soulshale_data::tags::item::DUPLICATES_ALLAYS)
+    });
     if a.dancing && duplicates && a.duplication_cooldown == 0 {
         duplicate(ix);
         animal::entity_event(ix.ents, ix.env, ix.target, 18);
@@ -585,6 +582,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
 /// `level.playSound(player, this, sound, NEUTRAL, 2, 1)`.
 fn sound_for_player(ix: &mut Interact<'_, '_>, sound: &str) {
     crate::survival::play_entity_sound(
+        &ix.level.seeds,
         ix.env.out,
         ix.ents,
         Some(ix.player),
@@ -625,12 +623,12 @@ fn duplicate(ix: &mut Interact<'_, '_>) {
 /// `duplicateAllay`: a persistent copy at the allay's position; both start their duplication
 /// cooldown. Returns the new allay (Paper's spawn reason `DUPLICATION`, here `BREEDING`).
 pub fn duplicate_allay(
-    level: &crate::level::Level,
-    ents: &mut crate::entities::Entities,
+    level: &crate::state::Level,
+    ents: &mut crate::state::Entities,
     target: EntityId,
 ) -> Option<EntityId> {
     let pos = ents.store.get(target).map(|e| e.pos())?;
-    let seed = crate::mob::new_entity_seed();
+    let seed = crate::seeds::new_entity_seed(&level.seeds);
     let mut child = MobData::new(Kind::Allay, seed);
     child.persistent = true;
     allay_mut(&mut child).duplication_cooldown = DUPLICATION_COOLDOWN_TICKS;
@@ -640,7 +638,7 @@ pub fn duplicate_allay(
     if let Some(mut e) = ents.store.get_mut(target) {
         e.mark_data_dirty();
     }
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(&level.seeds);
     let id = crate::mob::spawn(
         ents,
         level.network_ids(),
@@ -653,7 +651,7 @@ pub fn duplicate_allay(
     ents.spawned(
         Some(level),
         id,
-        soulshale_abi::events::spawn_reason::BREEDING,
+        crate::hooks::codes::spawn_reason::BREEDING,
         parent,
     )
     .then_some(id)

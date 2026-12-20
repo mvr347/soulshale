@@ -11,9 +11,8 @@ impl Connection {
         p: &soulshale_protocol::packets::play::serverbound::PlaceRecipe,
         play: &mut PlayContext<'_>,
     ) {
-        use crate::menu::container::MenuKind;
+        use crate::menu::recipe_place as place;
         use crate::recipe::book::RecipeRef;
-        use crate::recipe::place::{self, Grid};
         let sink = self.sink.as_ref();
         let actor = play.actor;
         if actor.game_mode == soulshale_config::GameMode::Spectator {
@@ -52,8 +51,9 @@ impl Connection {
             };
             let input = crate::recipe::CraftingInput::of(2, 2, &play.inventory.craft);
             let matches = recipes.crafting_matches(index, &input);
-            let grid = grid_of(2, 2, 1);
+            let grid = place::grid_of(2, 2, 1);
             let ghost = place::place(
+                Some(play.data),
                 &mut *play.inventory,
                 &grid,
                 &placement,
@@ -63,17 +63,15 @@ impl Connection {
                 play.drops,
             );
             play.inventory
-                .craft_prepare_event(play.hooks, play.actor.uuid);
+                .craft_prepare_event(Some(play.data), play.hooks, play.actor.uuid);
             play.inventory.flush_result_updates(sink);
             ghost
         } else {
-            let hooks = play.hooks;
             let PlayContext {
                 level,
                 inventory,
                 drops,
-                xp,
-                random,
+                survival,
                 ..
             } = play;
             let Some(level) = level.level_mut() else {
@@ -90,41 +88,19 @@ impl Connection {
                 log::debug!("A player interacted with an invalid menu");
                 return;
             }
-            crate::menu::container::with_view(
-                inventory,
-                level,
-                actor.pos,
-                xp.as_deref_mut(),
-                random.as_deref_mut(),
-                |view| {
-                    let (grid, matches) = match (view.menu.kind, entry.recipe) {
-                        (MenuKind::Crafting, RecipeRef::Crafting(index)) => {
-                            let cells = view.menu.local.get(1..10).unwrap_or_default();
-                            let input = crate::recipe::CraftingInput::of(3, 3, cells);
-                            let mut grid = grid_of(3, 3, 1);
-                            grid.suppress = true;
-                            (grid, recipes.crafting_matches(index, &input))
-                        }
-                        (MenuKind::Furnace(_), RecipeRef::Cooking(index)) => {
-                            let matches = recipes.cooking.get(index).is_some_and(|r| {
-                                r.ingredient.test(crate::menu::MenuSlots::item(view, 0))
-                            });
-                            let grid = Grid {
-                                width: 1,
-                                height: 1,
-                                input: vec![0],
-                                clear: vec![0, 2],
-                                clear_content: vec![0, 2],
-                                account: vec![0, 1, 2],
-                                account_full: true,
-                                suppress: false,
-                                content_direct: false,
-                            };
-                            (grid, matches)
-                        }
-                        _ => return false,
+            let (xp, random) = survival
+                .as_deref_mut()
+                .map(|s| (&mut s.xp, &mut s.random))
+                .unzip();
+            crate::menu::container::with_view(inventory, level, actor.pos, xp, random, |view| {
+                crate::menu::container::plugin::locked(view, true, |view| {
+                    let Some((grid, matches)) =
+                        place::container_grid(view, play.data, entry.recipe)
+                    else {
+                        return false;
                     };
                     let ghost = place::place(
+                        Some(play.data),
                         view,
                         &grid,
                         &placement,
@@ -133,14 +109,13 @@ impl Connection {
                         creative,
                         drops,
                     );
-                    view.craft_prepare_event(hooks, actor.uuid);
                     view.flush_result_updates(sink);
                     ghost
-                },
-            )
+                })
+            })
             .unwrap_or(false)
         };
-        if ghost && let Some(display) = recipes.book.display(p.recipe) {
+        if ghost && let Some(display) = recipes.book.display(Some(play.data), p.recipe) {
             sink.send(
                 &soulshale_protocol::packets::play::clientbound::PlaceGhostRecipe {
                     container_id: p.container_id,
@@ -158,7 +133,7 @@ fn click_event(
     recipe: &impl std::fmt::Display,
     use_max_items: bool,
 ) -> Option<bool> {
-    let kind = soulshale_abi::events::event::PLAYER_RECIPE_BOOK_CLICK;
+    let kind = crate::hooks::EventKind::PlayerRecipeBookClick;
     let hook_world = play.hook_world();
     match crate::player::player_event(play.hooks, hook_world, kind, play.actor.uuid, |e| {
         e.key = recipe.to_string();
@@ -167,23 +142,5 @@ fn click_event(
         Some(e) if e.cancelled => None,
         Some(e) => Some(e.flags != 0),
         None => Some(use_max_items),
-    }
-}
-
-/// A crafting grid of `w` × `h` slots from slot `first` on, the result in slot 0.
-fn grid_of(w: usize, h: usize, first: usize) -> crate::recipe::place::Grid {
-    let input: Vec<usize> = (first..first.saturating_add(w.saturating_mul(h))).collect();
-    let mut content = vec![0];
-    content.extend_from_slice(&input);
-    crate::recipe::place::Grid {
-        width: w,
-        height: h,
-        clear: input.clone(),
-        account: input.clone(),
-        input,
-        clear_content: content,
-        account_full: false,
-        suppress: false,
-        content_direct: true,
     }
 }

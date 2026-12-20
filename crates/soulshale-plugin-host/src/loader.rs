@@ -1,12 +1,13 @@
 //! Discovery, `plugin.toml`, package layout, load validation (architecture 6.6) and the load
 //! order.
 //!
-//! A package is a directory or a zip file (`.vlp`) with `plugin.toml` and the library at
+//! A package is a directory or a zip file (`.soul`) with `plugin.toml` and the library at
 //! `native/<target-triple>/<file>` (a directory may also hold the library next to
 //! `plugin.toml`, which suits development builds).
 
+use soulshale_platform::fs;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -14,11 +15,11 @@ use sha2::{Digest, Sha256};
 use soulshale_abi as abi;
 
 /// The target triple of this server; libraries for other targets are refused.
-pub const TARGET: &str = env!("SOULSHALE_TARGET");
+pub const TARGET: &str = abi::TARGET;
 
 /// Largest `plugin.toml` accepted.
 const MAX_MANIFEST: u64 = 64 * 1024;
-/// Largest library accepted from a `.vlp`.
+/// Largest library accepted from a `.soul`.
 const MAX_LIBRARY: u64 = 512 * 1024 * 1024;
 
 /// How a plugin is called from several threads.
@@ -59,6 +60,9 @@ pub struct Manifest {
     pub authors: Vec<String>,
     /// Its website; may be empty.
     pub website: String,
+    /// `sleep-safe`: it keeps nothing running for nobody, so a server with it loaded may sleep
+    /// (`performance.sleep`); the sleep stops it and the wake starts it again.
+    pub sleep_safe: bool,
 }
 
 fn strings(table: &toml::Table, key: &str) -> Result<Vec<String>, String> {
@@ -144,6 +148,11 @@ impl Manifest {
             description: string("description")?.unwrap_or_default(),
             authors: strings(&table, "authors")?,
             website: string("website")?.unwrap_or_default(),
+            sleep_safe: match table.get("sleep-safe") {
+                None => false,
+                Some(toml::Value::Boolean(b)) => *b,
+                Some(_) => return Err("sleep-safe: expected true or false".to_owned()),
+            },
             id,
         })
     }
@@ -161,7 +170,7 @@ pub fn library_file(name: &str) -> String {
 /// A discovered package, before loading.
 #[derive(Debug)]
 pub struct Package {
-    /// The directory or `.vlp` file.
+    /// The directory or `.soul` file.
     pub path: PathBuf,
     /// Its manifest.
     pub manifest: Manifest,
@@ -184,8 +193,8 @@ pub fn discover(dir: &Path) -> Vec<Package> {
         if !is_package(&path) {
             continue;
         }
-        let result = if is_vlp(&path) {
-            open_vlp(dir, &path)
+        let result = if is_soul(&path) {
+            open_soul(dir, &path)
         } else {
             open_dir(dir, &path)
         };
@@ -216,18 +225,29 @@ fn prune_cache(dir: &Path, packages: &[Package]) {
     }
 }
 
-fn is_vlp(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e == "vlp")
+fn is_soul(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "soul")
 }
 
-/// Whether [`discover`] tries to load `path`: a `.vlp` file or a directory with a
+/// Whether [`discover`] tries to load `path`: a `.soul` file or a directory with a
 /// `plugin.toml`, not hidden.
 fn is_package(path: &Path) -> bool {
     let hidden = path
         .file_name()
         .and_then(|n| n.to_str())
         .is_none_or(|n| n.starts_with('.'));
-    !hidden && (is_vlp(path) || path.join("plugin.toml").is_file())
+    !hidden && (is_soul(path) || path.join("plugin.toml").is_file())
+}
+
+/// Whether a package is also a data pack: `pack.mcmeta` at its root (beside `data/`).
+pub fn has_data_pack(path: &Path) -> bool {
+    if !is_soul(path) {
+        return path.join("pack.mcmeta").is_file();
+    }
+    fs::File::open(path)
+        .ok()
+        .and_then(|file| zip::ZipArchive::new(file).ok())
+        .is_some_and(|mut zip| zip.by_name("pack.mcmeta").is_ok())
 }
 
 /// Whether `dir` holds a package [`discover`] would try to load (without opening it).
@@ -236,7 +256,7 @@ pub fn has_packages(dir: &Path) -> bool {
 }
 
 /// The Paper and Spigot plugins in `dir`: `*.jar` files with a `plugin.yml` or
-/// `paper-plugin.yml`, sorted. The Bukkit layer (a package) loads them.
+/// `paper-plugin.yml`, sorted. The Open Bukkit Layer (a package) loads them.
 pub fn bukkit_jars(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -296,7 +316,7 @@ fn open_dir(dir: &Path, path: &Path) -> Result<Package, String> {
     })
 }
 
-fn open_vlp(dir: &Path, path: &Path) -> Result<Package, String> {
+fn open_soul(dir: &Path, path: &Path) -> Result<Package, String> {
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let mut read = |name: &str, max: u64| -> Result<Vec<u8>, String> {
@@ -333,12 +353,7 @@ fn open_vlp(dir: &Path, path: &Path) -> Result<Package, String> {
 pub(crate) fn private_dir(dir: &Path, name: &str) -> Result<PathBuf, String> {
     let cache = dir.join(name);
     fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("{}: {e}", cache.display()))?;
-    }
+    fs::restrict_dir(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
     Ok(cache)
 }
 
@@ -357,7 +372,7 @@ pub(crate) fn stage(
     let name = format!("{id}-{sha256}-{file}");
     let library = cache.join(&name);
     if sha256_file(&library).ok().as_deref() != Some(sha256) {
-        let temp = cache.join(format!(".{name}.{}.tmp", std::process::id()));
+        let temp = cache.join(format!(".{name}.{}.tmp", soulshale_platform::process::id()));
         let written = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, &library));
         if let Err(e) = written {
             let _ = fs::remove_file(&temp);
@@ -379,7 +394,12 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 /// Orders packages so that dependencies come first; packages with missing dependencies or in
@@ -431,19 +451,16 @@ pub fn order(packages: Vec<Package>) -> Vec<Package> {
                     .all(|d| done.contains(d) || !by_id.contains_key(d) || d == *id)
             })
         });
-        match ready.cloned() {
-            Some(id) => {
-                if let Some(p) = by_id.remove(&id) {
-                    ordered.push(p);
-                }
-                done.push(id);
+        if let Some(id) = ready.cloned() {
+            if let Some(p) = by_id.remove(&id) {
+                ordered.push(p);
             }
-            None => {
-                for id in by_id.keys() {
-                    log::error!("Skipping plugin {id}: its dependencies form a cycle");
-                }
-                break;
+            done.push(id);
+        } else {
+            for id in by_id.keys() {
+                log::error!("Skipping plugin {id}: its dependencies form a cycle");
             }
+            break;
         }
     }
     ordered
@@ -494,7 +511,7 @@ pub(crate) fn validate(info: &Built, manifest: &Manifest, data_version: i32) -> 
         );
     }
     // SAFETY: the plugin's strings are static.
-    let target = unsafe { crate::context::str(info.target) };
+    let target = unsafe { info.target.to_str() }.unwrap_or_default();
     if target != TARGET {
         return Err(format!("built for {target}, this server runs on {TARGET}"));
     }
@@ -512,8 +529,10 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("soulshale-loader-{name}-{}", std::process::id()));
+        let dir = soulshale_platform::env::temp_dir().join(format!(
+            "soulshale-loader-{name}-{}",
+            soulshale_platform::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         assert!(fs::create_dir_all(&dir).is_ok());
         dir

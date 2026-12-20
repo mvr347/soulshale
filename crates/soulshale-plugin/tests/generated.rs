@@ -139,11 +139,11 @@ fn field(out: &mut String, f: &FieldLayout) {
         let (what, body) = match ty.as_str() {
             "*constTextOut" => (
                 "text: &crate::Text",
-                format!("crate::event::set_text(self.raw.{name}, text);"),
+                format!("self.lent.set_text(self.raw.{name}, text);"),
             ),
             "*constItemsOut" => (
                 "items: &[abi::ItemStack]",
-                format!("crate::event::set_items(self.raw.{name}, items);"),
+                format!("self.lent.set_items(self.raw.{name}, items);"),
             ),
             _ => return,
         };
@@ -188,13 +188,13 @@ fn field(out: &mut String, f: &FieldLayout) {
         "Str" => {
             let _ = writeln!(
                 out,
-                "    pub fn {name}(&self) -> &'a str {{\n        // SAFETY: the host's strings are valid during the handler.\n        unsafe {{ crate::text::str(self.raw.{name}) }}\n    }}\n"
+                "    pub fn {name}(&self) -> &'a str {{\n        self.lent.str(self.raw.{name})\n    }}\n"
             );
         }
         "Bytes" => {
             let _ = writeln!(
                 out,
-                "    pub fn {name}(&self) -> &'a [u8] {{\n        let b = self.raw.{name};\n        if b.len == 0 || b.ptr.is_null() {{\n            return &[];\n        }}\n        // SAFETY: the host's bytes are valid during the handler.\n        unsafe {{ std::slice::from_raw_parts(b.ptr, b.len) }}\n    }}\n"
+                "    pub fn {name}(&self) -> &'a [u8] {{\n        self.lent.bytes(self.raw.{name})\n    }}\n"
             );
         }
         "ItemStack" => {
@@ -206,40 +206,57 @@ fn field(out: &mut String, f: &FieldLayout) {
         "Items<ItemStack>" => {
             let _ = writeln!(
                 out,
-                "    pub fn {name}(&self) -> Vec<crate::event::ItemRef<'a>> {{\n        // SAFETY: the host's list is valid during the handler.\n        unsafe {{ crate::event::slice(self.raw.{name}) }}.iter().map(|&h| crate::event::ItemRef::new(h)).collect()\n    }}\n"
+                "    pub fn {name}(&self) -> Vec<crate::event::ItemRef<'a>> {{\n        self.lent.items(self.raw.{name}).iter().map(|&h| crate::event::ItemRef::new(h)).collect()\n    }}\n"
             );
         }
         "Items<Str>" => {
             let _ = writeln!(
                 out,
-                "    pub fn {name}(&self) -> Vec<&'a str> {{\n        // SAFETY: the host's list is valid during the handler.\n        unsafe {{ crate::event::strs(self.raw.{name}) }}\n    }}\n"
+                "    pub fn {name}(&self) -> Vec<&'a str> {{\n        self.lent.strs(self.raw.{name})\n    }}\n"
             );
         }
         t if t.starts_with("Items<") => {
             let inner = element_ty(&t["Items<".len()..t.len() - 1]);
             let _ = writeln!(
                 out,
-                "    pub fn {name}(&self) -> &'a [{inner}] {{\n        // SAFETY: the host's list is valid during the handler.\n        unsafe {{ crate::event::slice(self.raw.{name}) }}\n    }}\n"
+                "    pub fn {name}(&self) -> &'a [{inner}] {{\n        self.lent.items(self.raw.{name})\n    }}\n"
             );
         }
         t if t.starts_with("ItemsMut<") => {
             let inner = element_ty(&t["ItemsMut<".len()..t.len() - 1]);
             let _ = writeln!(
                 out,
-                "    pub fn {name}(&mut self) -> &mut [{inner}] {{\n        // SAFETY: the host's list is valid during the handler and only this view uses it.\n        unsafe {{ crate::event::slice_mut(self.raw.{name}) }}\n    }}\n"
+                "    pub fn {name}(&mut self) -> &mut [{inner}] {{\n        self.lent.items_mut(self.raw.{name})\n    }}\n"
             );
         }
         other => panic!("no view for field {} of type {other}", f.name),
     }
 }
 
+/// Whether a field reads or writes through the record's pointers: its view keeps the
+/// record's `Lent` proof for it.
+fn borrows(f: &FieldLayout) -> bool {
+    let ty = f.ty.replace(' ', "");
+    matches!(
+        ty.as_str(),
+        "Str" | "Bytes" | "*constTextOut" | "*constItemsOut"
+    ) || ty.starts_with("Items<")
+        || ty.starts_with("ItemsMut<")
+}
+
 fn record(out: &mut String, s: &StructLayout, kinds: &[String]) {
+    let lent = s.fields.iter().any(borrows);
     doc(out, "", s.docs);
     let _ = writeln!(out, "///\n/// The record of {}.", kinds.join(", "));
     let _ = writeln!(
         out,
-        "#[derive(Debug)]\npub struct {0}<'a> {{\n    raw: &'a mut abi::events::{0},\n}}\n",
-        s.name
+        "#[derive(Debug)]\npub struct {0}<'a> {{\n    raw: &'a mut abi::events::{0},\n{1}}}\n",
+        s.name,
+        if lent {
+            "    lent: crate::event::Lent,\n"
+        } else {
+            ""
+        }
     );
     let _ = writeln!(
         out,
@@ -248,8 +265,10 @@ fn record(out: &mut String, s: &StructLayout, kinds: &[String]) {
     );
     let _ = writeln!(
         out,
-        "    fn wrap(raw: &'a mut abi::events::{}) -> Self {{\n        Self {{ raw }}\n    }}\n",
-        s.name
+        "    fn wrap(raw: &'a mut abi::events::{}, {}: crate::event::Lent) -> Self {{\n        Self {{ {} }}\n    }}\n",
+        s.name,
+        if lent { "lent" } else { "_lent" },
+        if lent { "raw, lent" } else { "raw" }
     );
     let _ = writeln!(
         out,
@@ -276,8 +295,9 @@ fn record(out: &mut String, s: &StructLayout, kinds: &[String]) {
 
 /// The file of the records of an event area (the kind's high byte). Large areas are split so no
 /// file grows past the line limit: the later player events (from `PLAYER_CUSTOM_CLICK` on), the
-/// block mechanics (from `NOTE_PLAY` on), the containers (from `PREPARE_RESULT` on), the
-/// gameplay events (from `ENTITY_EXHAUSTION` on) and the vehicle events have their own.
+/// block mechanics (from `NOTE_PLAY` on) and reactions (from `BLOCK_PHYSICS` on), the containers (from `PREPARE_RESULT` on), the
+/// gameplay events (from `ENTITY_EXHAUSTION` on), the vehicle events and the areas after the
+/// world's (server, operator tools, voice) have their own.
 fn area_file(kind: i64) -> &'static str {
     match kind >> 8 {
         1 if kind >= 0x122 => "player_actions",
@@ -285,11 +305,13 @@ fn area_file(kind: i64) -> &'static str {
         2 if kind >= 0x214 => "gameplay",
         2 | 3 => "entity",
         4 => "vehicle",
+        5 if kind >= 0x51A => "block_reactions",
         5 if kind >= 0x512 => "block_mechanics",
         5 => "block",
         6 if kind >= 0x60E => "containers",
         6 => "inventory",
-        _ => "world",
+        7 => "world",
+        _ => "server",
     }
 }
 
@@ -337,9 +359,11 @@ fn render() -> Vec<(String, String)> {
         "vehicle",
         "block",
         "block_mechanics",
+        "block_reactions",
         "inventory",
         "containers",
         "world",
+        "server",
     ]
     .iter()
     .map(|f| (*f, Vec::new()))

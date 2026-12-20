@@ -1,70 +1,155 @@
-//! Drowning and curing conversions.
+//! Drowning, freezing and curing conversions.
 
 use super::super::level_event;
-use super::{handle_attributes, villager_type_of_biome, zs, zs_mut};
+use super::{ZombieState, handle_attributes, villager_type_of_biome, zs, zs_mut};
 use crate::item::{EquipmentSlot, ItemStack};
 use crate::mob::equipment;
 use crate::mob::fam::SpawnReason;
-use crate::mob::{Kind, Tick};
+use crate::mob::{Kind, MobData, Tick};
 use soulshale_base::BlockPos;
 use soulshale_base::random::RandomSource;
 
-/// `convertsInWater`: zombies become drowned and husks zombies.
+/// `convertsInWater`: every zombie but drowned, zombie villagers and zombified piglins.
 pub(super) fn converts_in_water(kind: Kind) -> bool {
-    matches!(kind, Kind::Zombie | Kind::Husk)
+    matches!(kind, Kind::Zombie | Kind::Husk | Kind::Frostbite)
 }
 
-/// `ConversionTracker.tick` of the drowning conversion (after `Zombie.tick`).
-pub fn drowning_tick(t: &mut Tick<'_, '_>) {
-    if !t.mob_ref().is_alive() || t.mob_ref().no_ai {
+/// `convertsWhenFreezing`: every zombie but frostbites, zombie villagers and zombified piglins.
+pub(super) fn converts_when_freezing(kind: Kind) -> bool {
+    matches!(kind, Kind::Zombie | Kind::Husk | Kind::Drowned)
+}
+
+/// One of the two `ConversionTracker`s of a zombie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Affliction {
+    /// The eyes in water (`InWaterTime` 600, `DrownedConversionTime` 300).
+    Drowning,
+    /// In powder snow without freeze immune armor (`FreezingTime` 140,
+    /// `FrostbiteConversionTime` 300).
+    Freezing,
+}
+
+impl Affliction {
+    /// `totalAfflictionTime` and `totalConversionTime`.
+    fn times(self) -> (i32, i32) {
+        match self {
+            Affliction::Drowning => (600, 300),
+            Affliction::Freezing => (140, 300),
+        }
+    }
+
+    /// The NBT keys of the affliction time and the conversion time.
+    pub fn tags(self) -> (&'static str, &'static str) {
+        match self {
+            Affliction::Drowning => ("InWaterTime", "DrownedConversionTime"),
+            Affliction::Freezing => ("FreezingTime", "FrostbiteConversionTime"),
+        }
+    }
+
+    /// Whether the kind has this tracker.
+    pub fn applies(self, kind: Kind) -> bool {
+        match self {
+            Affliction::Drowning => converts_in_water(kind),
+            Affliction::Freezing => converts_when_freezing(kind),
+        }
+    }
+
+    /// `isAfflicted`.
+    pub fn afflicted(self, data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> bool {
+        match self {
+            Affliction::Drowning => m.fluids.eye_in_water,
+            Affliction::Freezing => {
+                m.in_powder_snow && !crate::mob::living::wears_freeze_immune(data, m)
+            }
+        }
+    }
+
+    /// The kind it becomes and the level event of the conversion.
+    fn target(self, kind: Kind) -> (Kind, i32) {
+        match (self, kind) {
+            (Affliction::Drowning, Kind::Husk) => (Kind::Zombie, 1041),
+            (Affliction::Drowning, Kind::Frostbite) => (Kind::Zombie, 1057),
+            (Affliction::Drowning, _) => (Kind::Drowned, 1040),
+            (Affliction::Freezing, Kind::Zombie) => (Kind::Frostbite, 1056),
+            (Affliction::Freezing, _) => (Kind::Zombie, 1056),
+        }
+    }
+
+    /// The tracker's state in the zombie state.
+    pub fn state(self, z: &ZombieState) -> &Conversion {
+        match self {
+            Affliction::Drowning => &z.drowning,
+            Affliction::Freezing => &z.freezing,
+        }
+    }
+
+    fn state_mut(self, z: &mut ZombieState) -> &mut Conversion {
+        match self {
+            Affliction::Drowning => &mut z.drowning,
+            Affliction::Freezing => &mut z.freezing,
+        }
+    }
+}
+
+pub use crate::state::mob::fam::undead::zombies::conversion::Conversion;
+
+/// `Zombie.tick`'s trackers after `Monster.tick`: drowning, then freezing.
+pub fn conversion_tick(t: &mut Tick<'_, '_>) {
+    for which in [Affliction::Drowning, Affliction::Freezing] {
+        if which.applies(t.mob_ref().kind) {
+            tracker_tick(t, which);
+        }
+    }
+}
+
+/// `ConversionTracker.tick`.
+fn tracker_tick(t: &mut Tick<'_, '_>, which: Affliction) {
+    if !t.mob_ref().is_alive() || t.mob_ref().removed || t.mob_ref().no_ai {
         return;
     }
-    let afflicted = t.mob_ref().fluids.eye_in_water;
-    let z = zs_mut(t.mob());
+    let afflicted = which.afflicted(t.level.game_data(), t.mob_ref());
+    let (total_affliction, total_conversion) = which.times();
+    let c = which.state_mut(zs_mut(t.mob()));
     if afflicted {
-        if z.converting {
-            z.conversion_time -= 1;
-            if z.conversion_time < 0 {
-                drown_convert(t);
+        if c.converting {
+            c.time -= 1;
+            if c.time < 0 {
+                convert(t, which);
             }
         } else {
-            z.in_water_time += 1;
-            if z.in_water_time >= 600 {
-                z.conversion_time = 300;
-                z.converting = true;
+            c.affliction += 1;
+            if c.affliction >= total_affliction {
+                c.time = total_conversion;
+                c.converting = true;
                 t.core_mut().mark_data_dirty();
             }
         }
     } else {
-        z.in_water_time = -1;
-        if z.converting {
-            z.converting = false;
+        c.affliction = -1;
+        if c.converting {
+            c.converting = false;
             t.core_mut().mark_data_dirty();
         }
     }
 }
 
-/// The drowning conversion: zombie → drowned (event 1040), husk → zombie (1041).
-fn drown_convert(t: &mut Tick<'_, '_>) {
-    let (to, event) = match t.mob_ref().kind {
-        Kind::Husk => (Kind::Zombie, 1041),
-        _ => (Kind::Drowned, 1040),
+/// `ConversionTracker.doConversion`: zombie → drowned (event 1040) or frostbite (1056), husk
+/// → zombie (1041 or 1056), frostbite → zombie (1057), drowned → zombie (1056); the new mob
+/// gets `handleAttributes(CONVERSION)`.
+fn convert(t: &mut Tick<'_, '_>, which: Affliction) {
+    let (to, event) = which.target(t.mob_ref().kind);
+    let reason = match which {
+        Affliction::Drowning => crate::hooks::codes::transform_reason::DROWNED,
+        Affliction::Freezing => crate::hooks::codes::transform_reason::FROZEN,
     };
     // `getCurrentDifficultyAt(converted.blockPosition())`: the converted mob is where this
     // one is.
     let special = crate::level::difficulty::at(t.level, t.block_pos()).special_multiplier();
-    let Some(id) = super::super::convert_to(
-        t,
-        to,
-        true,
-        true,
-        soulshale_abi::events::transform_reason::DROWNED,
-        |n| {
-            let mut own = n.random.clone();
-            handle_attributes(n, special, SpawnReason::Conversion, &mut own);
-            n.random = own;
-        },
-    ) else {
+    let Some(id) = super::super::convert_to(t, to, true, true, reason, |n| {
+        let mut own = n.random.clone();
+        handle_attributes(n, special, SpawnReason::Conversion, &mut own);
+        n.random = own;
+    }) else {
         return;
     };
     let silent = t.ents.mob(id).is_some_and(|m| m.silent);
@@ -102,7 +187,9 @@ fn conversion_progress(t: &mut Tick<'_, '_>) -> i32 {
                         break 'out;
                     }
                     let state = t.level.block(BlockPos::new(xx, yy, zz));
-                    if crate::block::place::tags::SPEEDS_UP_ZOMBIE_VILLAGER_CURING.has(state) {
+                    if crate::block::place::tags::SPEEDS_UP_ZOMBIE_VILLAGER_CURING
+                        .has(t.level.game_data(), state)
+                    {
                         if t.mob().random.next_float() < 0.3 {
                             amount += 1;
                         }
@@ -118,6 +205,7 @@ fn conversion_progress(t: &mut Tick<'_, '_>) -> i32 {
 /// `finishConversion`: the zombie villager becomes a villager with its data, gossip, offers
 /// and experience; the player who cured it gains reputation.
 fn finish_curing(t: &mut Tick<'_, '_>) {
+    let level_data = t.level.game_data();
     let Some(z) = zs(t.mob_ref()).cloned() else {
         return;
     };
@@ -134,8 +222,7 @@ fn finish_curing(t: &mut Tick<'_, '_>) {
             if stack.is_empty() {
                 continue;
             }
-            let bound =
-                crate::player::play::game_data().is_some_and(|d| d.prevents_armor_change(stack));
+            let bound = level_data.is_some_and(|d| d.prevents_armor_change(stack));
             if bound {
                 let index = match slot {
                     EquipmentSlot::OffHand | EquipmentSlot::Legs => 1,
@@ -160,24 +247,25 @@ fn finish_curing(t: &mut Tick<'_, '_>) {
             crate::advancements::view::listens(
                 t.ents,
                 player,
-                crate::advancements::trigger::TriggerKind::CURED_ZOMBIE_VILLAGER,
+                crate::state::advancements::trigger::TriggerKind::CURED_ZOMBIE_VILLAGER,
             )
         })
-        .and_then(|_| crate::advancements::view::snapshot(t.ents, t.id));
+        .and_then(|_| crate::advancements::view::snapshot(t.level.game_data(), t.ents, t.id));
     let Some(id) = super::super::convert_to(
         t,
         Kind::Villager,
         false,
         false,
-        soulshale_abi::events::transform_reason::CURED,
+        crate::hooks::codes::transform_reason::CURED,
         |v| {
             crate::mob::fam::village::villager::cured(
+                t.level.game_data(),
                 v,
                 z.villager_type,
                 z.profession,
                 z.villager_level,
                 z.data_finalized,
-                z.gossips.clone().unwrap_or_default(),
+                &z.gossips.clone().unwrap_or_default(),
                 z.offers.clone(),
                 z.villager_xp,
             );
@@ -193,8 +281,9 @@ fn finish_curing(t: &mut Tick<'_, '_>) {
     };
     // The dropped equipment (`spawnAtLocation`, created after the villager).
     for stack in dropped {
-        let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
-        t.env.out.push(crate::survival::Effect::DropItem {
+        let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(&t.level.seeds);
+        t.env.out.push(crate::output::Effect::DropItem {
+            dropper: None,
             random: item_random,
             uuid,
             pos: drop_at,
@@ -221,19 +310,20 @@ fn finish_curing(t: &mut Tick<'_, '_>) {
     let left_handed = t.env.random.next_float() < 0.05;
     if let Some(m) = t.ents.mob_mut(id) {
         m.attrs.follow_range *= 1.0 + bonus;
+        m.nav.update_max_visited_nodes(m.attrs.follow_range);
         m.left_handed = left_handed;
     }
     if let Some(starter) = z.cure_starter
         && let Some(player) = t.ents.player_by_uuid(starter)
     {
         if let Some(zombie) = zombie
-            && let Some(villager) = crate::advancements::view::snapshot(t.ents, id)
+            && let Some(villager) =
+                crate::advancements::view::snapshot(t.level.game_data(), t.ents, id)
             && let Some(p) = t.ents.player_mut(player)
         {
-            p.advancements
-                .trigger(crate::advancements::trigger::Event::CuredZombieVillager(
-                    zombie, villager,
-                ));
+            p.advancements.trigger(
+                crate::state::advancements::trigger::Event::CuredZombieVillager(zombie, villager),
+            );
         }
         crate::mob::fam::village::villager::reputation_event(
             t.ents,

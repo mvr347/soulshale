@@ -27,6 +27,49 @@ const fn nibble_index(x: u32, y: u32, z: u32) -> usize {
 }
 
 impl LightNibbles {
+    /// A new sky layer under the layers `above` (`SkyLightSectionStorage.createDataLayer`): the
+    /// bottom row of the next data above, full sky light above all data. An absent sky layer
+    /// reads as this.
+    pub fn sky_below(above: &[LightNibbles]) -> LightNibbles {
+        let next = above.iter().find_map(|layer| match layer {
+            LightNibbles::Absent => None,
+            other => Some(other),
+        });
+        match next {
+            None => LightNibbles::Uniform(15),
+            Some(LightNibbles::Data(data)) => {
+                let row = &data[..128];
+                let first = row[0];
+                if first & 15 == first >> 4 && row.iter().all(|&byte| byte == first) {
+                    return LightNibbles::Uniform(first & 15);
+                }
+                let mut bytes = [0; NIBBLE_BYTES];
+                for rows in bytes.as_chunks_mut::<128>().0 {
+                    rows.copy_from_slice(row);
+                }
+                LightNibbles::Data(Arc::new(bytes))
+            }
+            Some(other) => other.clone(),
+        }
+    }
+
+    /// Whether both hold the same levels (an absent layer reads as 0).
+    pub fn same_levels(&self, other: &LightNibbles) -> bool {
+        let uniform = |layer: &LightNibbles| match layer {
+            LightNibbles::Absent => Some(0),
+            LightNibbles::Uniform(level) => Some(*level),
+            LightNibbles::Data(_) => None,
+        };
+        match (self, other) {
+            (LightNibbles::Data(a), LightNibbles::Data(b)) => a == b,
+            (LightNibbles::Data(data), layer) | (layer, LightNibbles::Data(data)) => {
+                let byte = uniform(layer).unwrap_or(0) * 17;
+                data.iter().all(|&b| b == byte)
+            }
+            (a, b) => uniform(a) == uniform(b),
+        }
+    }
+
     /// Level at local coordinates; `Absent` reads as 0.
     #[inline]
     pub fn get(&self, x: u32, y: u32, z: u32) -> u8 {
@@ -78,8 +121,7 @@ impl LightNibbles {
             (_, Self::Absent) => {}
             (Self::Absent, _) => *self = other.clone(),
             (Self::Uniform(a), Self::Uniform(b)) => *self = Self::Uniform((*a).max(*b)),
-            (Self::Uniform(15), _) => {}
-            (_, Self::Uniform(0)) => {}
+            (Self::Uniform(15), _) | (_, Self::Uniform(0)) => {}
             (Self::Data(a), Self::Data(b)) if Arc::ptr_eq(a, b) => {}
             _ => {
                 let theirs = other.to_bytes();
@@ -113,6 +155,11 @@ pub struct ChunkLight {
     /// tests no edge below the bottom block): a change there treats the column as open below
     /// the world if it is open down to its bottom block, whatever the stored light says.
     reset_sources: Option<Box<[u64; 4]>>,
+    /// The light the lit chunks around carry into this chunk is missing: its light was
+    /// initialised again after they were lit (a chunk stored before its light step and loaded
+    /// again), or sky layers were added after they were lit. Its light step gathers that light
+    /// ([`Self::set_gathers_lit_neighbours`]). Not stored.
+    gather: bool,
 }
 
 impl ChunkLight {
@@ -157,7 +204,20 @@ impl ChunkLight {
             sky: vec![LightNibbles::Absent; layers].into_boxed_slice(),
             block: vec![LightNibbles::Absent; layers].into_boxed_slice(),
             reset_sources: None,
+            gather: false,
         }
+    }
+
+    /// Sets whether the next light step of the chunk also propagates the sources of its lit
+    /// neighbours into it, because the light they carry into it is missing.
+    pub fn set_gathers_lit_neighbours(&mut self, gather: bool) {
+        self.gather = gather;
+    }
+
+    /// See [`Self::set_gathers_lit_neighbours`].
+    #[inline]
+    pub fn gathers_lit_neighbours(&self) -> bool {
+        self.gather
     }
 
     /// Marks the sky light sources of every column as taken from the blocks (a chunk loaded
@@ -226,7 +286,8 @@ impl ChunkLight {
 
     /// Raises every level of both light types to at least the level in `other` (same layout).
     /// An absent sky layer counts as full sky light and stays absent; an absent block layer
-    /// below or above the chunk (one it keeps no light in) stays absent as well.
+    /// below or above the chunk (one it keeps no light in) stays absent as well, and so does
+    /// one inside it that gets no light.
     pub fn merge_max(&mut self, other: &ChunkLight) {
         for (mine, theirs) in self.sky.iter_mut().zip(other.sky.iter()) {
             if *mine != LightNibbles::Absent {
@@ -235,10 +296,38 @@ impl ChunkLight {
         }
         let top = self.block.len() - 1;
         for (index, (mine, theirs)) in self.block.iter_mut().zip(other.block.iter()).enumerate() {
-            if (index == 0 || index == top) && *mine == LightNibbles::Absent {
+            if *mine == LightNibbles::Absent
+                && (index == 0 || index == top || *theirs == LightNibbles::Uniform(0))
+            {
                 continue;
             }
             mine.merge_max(theirs);
+        }
+    }
+
+    /// Whether both keep data for the same layers.
+    pub fn same_layers(&self, other: &ChunkLight) -> bool {
+        let kept = |layers: &[LightNibbles]| {
+            layers
+                .iter()
+                .map(|l| !matches!(l, LightNibbles::Absent))
+                .collect::<Vec<_>>()
+        };
+        kept(self.sky()) == kept(other.sky()) && kept(self.block()) == kept(other.block())
+    }
+
+    /// Takes the layers `other` keeps and this light lacks; with `remove`, the layers `other`
+    /// lacks go as well (same layout).
+    pub fn adopt_layers(&mut self, other: &ChunkLight, remove: bool) {
+        let mine = self.sky.iter_mut().chain(self.block.iter_mut());
+        for (mine, theirs) in mine.zip(other.sky.iter().chain(other.block.iter())) {
+            if *theirs == LightNibbles::Absent {
+                if remove {
+                    *mine = LightNibbles::Absent;
+                }
+            } else if *mine == LightNibbles::Absent {
+                *mine = theirs.clone();
+            }
         }
     }
 
@@ -272,7 +361,7 @@ pub fn forget_unkept_light(
     unloaded: usize,
 ) -> bool {
     let filled = |index: usize, section: isize| {
-        usize::try_from(section).ok().is_some_and(|section| {
+        usize::try_from(section).is_ok_and(|section| {
             area[index].is_some_and(|chunk| {
                 section < chunk.section_count() && !chunk.section_blocks(section).is_empty()
             })
@@ -287,7 +376,7 @@ pub fn forget_unkept_light(
     let top = light.len() - 1;
     let mut changed = false;
     for layer in 0..light.len() {
-        let section = layer as isize - 1;
+        let section = layer.cast_signed() - 1;
         if !kept(section, true) || kept(section, false) {
             continue;
         }
@@ -321,7 +410,7 @@ pub fn restore_kept_light(
     loaded: usize,
 ) -> crate::packet::SectionMask {
     let filled = |index: usize, section: isize| {
-        usize::try_from(section).ok().is_some_and(|section| {
+        usize::try_from(section).is_ok_and(|section| {
             area[index].is_some_and(|chunk| {
                 section < chunk.section_count() && !chunk.section_blocks(section).is_empty()
             })
@@ -336,7 +425,7 @@ pub fn restore_kept_light(
     let top = light.len() - 1;
     let mut restored = crate::packet::SectionMask::default();
     for layer in 0..light.len() {
-        let section = layer as isize - 1;
+        let section = layer.cast_signed() - 1;
         if !kept(section, true) || kept(section, false) {
             continue;
         }

@@ -76,6 +76,9 @@ tables! {
     raids: raids::Raids [optional];
     maps: maps::Maps [optional];
     worldgen: worldgen::Worldgen [optional];
+    client: client::Client [optional];
+    structures: structures::Structures [optional];
+    trim: trim::Trim [optional];
 }
 
 /// One interface table from the host, or `None` when it has none of that version.
@@ -220,9 +223,7 @@ pub(crate) fn read_bytes(call: impl FnOnce(*const ByteSink) -> Status) -> Result
         // SAFETY: `state` is the vector below; the bytes are valid for the call.
         unsafe {
             let out = &mut *state.cast::<Vec<u8>>();
-            if bytes.len > 0 && !bytes.ptr.is_null() {
-                out.extend_from_slice(std::slice::from_raw_parts(bytes.ptr, bytes.len));
-            }
+            out.extend_from_slice(bytes.as_slice());
         }
     }
     let mut out = Vec::new();

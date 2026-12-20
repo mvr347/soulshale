@@ -5,19 +5,21 @@
 # in the jar's THIRD-PARTY-LICENSES), the programs of its platforms' release archives (Windows
 # already code-signed) as one xz stream per platform (soulshale/<platform>/programs.xz, stored:
 # xz -9e over all programs of a platform at once finds what the variants share), their sizes and
-# SHA-256 in soulshale/release.txt, the Bukkit layer pin (its `java` line is the Java the layer
+# SHA-256 in soulshale/release.txt, the Open Bukkit Layer pin (its `java` line is the Java the layer
 # needs), LICENSE, NOTICE and each platform's THIRD-PARTY-LICENSES. On Linux x86_64 the jars are
 # started once as a smoke test. Needs a JDK of Java 19 or newer (javac, jar --date), curl, xz,
 # unzip.
 #
-#   scripts/release/server-jar.sh <dist dir>
+#   scripts/release/server-jar.sh [--check] <dist dir>
 #
+# --check only names every platform archive that is missing (and fails if one is).
 # Reads <dist dir>/soulshale-<version>-mc<minecraft>-<os>-<arch>.<tar.xz|zip> and writes
 # <dist dir>/soulshale-<version>-mc<minecraft>.jar and
 # <dist dir>/soulshale-<version>-mc<minecraft>-<os>-<arch>.jar.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-dist="$(cd "$1" && pwd)"
+check=false
+[[ "${1:-}" == --check ]] && { check=true; shift; }
 platforms=(linux-x86_64 linux-aarch64 windows-x86_64 macos-aarch64 macos-x86_64)
 # XZ for Java from Maven Central (or its mirror), checked against this SHA-256.
 xz_jar="org/tukaani/xz/1.12/xz-1.12.jar"
@@ -26,6 +28,20 @@ mirrors=(https://repo1.maven.org/maven2 https://maven-central.storage-download.g
 
 version="" mc="" name=""
 eval "$("$root/scripts/release/meta.sh")"
+
+# Every platform's archive is there, or all that are missing are named.
+missing=()
+for platform in "${platforms[@]}"; do
+    archive="$1/$name-$platform.tar.xz"
+    [[ "$platform" == windows-* ]] && archive="$1/$name-$platform.zip"
+    [[ -f "$archive" ]] || missing+=("$platform ($(basename "$archive"))")
+done
+if ((${#missing[@]})); then
+    printf '::error::missing the release archive of %s\n' "${missing[@]}" >&2
+    exit 1
+fi
+"$check" && exit 0
+dist="$(cd "$1" && pwd)"
 jdk="${JAVA_HOME:+$JAVA_HOME/bin/}"
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
@@ -50,7 +66,6 @@ pids=()
 for platform in "${platforms[@]}"; do
     archive="$dist/$name-$platform.tar.xz"
     [[ "$platform" == windows-* ]] && archive="$dist/$name-$platform.zip"
-    [[ -f "$archive" ]] || { echo "missing $archive" >&2; exit 1; }
     unpack="$stage/unpack/$platform"
     mkdir -p "$unpack" "$packed/soulshale/$platform"
     if [[ "$archive" == *.zip ]]; then
@@ -79,9 +94,9 @@ for pid in "${pids[@]}"; do
     wait "$pid"
 done
 
-cp "$root/crates/soulshale-server/bukkit-layer.txt" "$common/soulshale/"
-grep -qE '^java [0-9]+$' "$common/soulshale/bukkit-layer.txt" \
-    || { echo "bukkit-layer.txt has no line java <release>" >&2; exit 1; }
+cp "$root/crates/soulshale-plugin-bridge/openbukkit.txt" "$common/soulshale/"
+grep -qE '^java [0-9]+$' "$common/soulshale/openbukkit.txt" \
+    || { echo "openbukkit.txt has no line java <release>" >&2; exit 1; }
 cp "$root/LICENSE" "$root/NOTICE" "$common/"
 {
     echo "Third-party software in the starter of this jar. The Soulshale programs in it carry their"

@@ -14,8 +14,14 @@ impl ServerWorld {
             return;
         }
         let loads = self.level.chunks.sync_loads();
+        let relights = self.level.chunks.relights();
+        let waste = self.level.chunks.waste();
         self.profile
-            .get_or_insert_with(|| Box::new(WorldProfile::new((loads.count, loads.waited))))
+            .get_or_insert_with(|| {
+                let mut profile = WorldProfile::new((loads.count, loads.waited), relights);
+                profile.waste_at_start = waste;
+                Box::new(profile)
+            })
             .begin_tick();
         if self.level.timings.is_none() {
             self.level.timings = Some(Box::default());
@@ -44,6 +50,12 @@ impl ServerWorld {
             loads.count.saturating_sub(count),
             loads.waited.saturating_sub(waited),
         );
+        profile.relights = self
+            .level
+            .chunks
+            .relights()
+            .since(profile.relights_at_start);
+        profile.waste = self.level.chunks.waste().since(profile.waste_at_start);
         Some((self.dimension.clone(), profile))
     }
 }

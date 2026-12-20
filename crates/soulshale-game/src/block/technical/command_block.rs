@@ -4,38 +4,25 @@
 //! The commands run on the server's dispatcher through the level's [`CommandRunner`]
 //! (`level.getServer().getCommands()`), synchronously inside the block tick like Vanilla.
 
+use soulshale_data::block::property::{CONDITIONAL, FACING};
 use std::sync::Arc;
 
 use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_block::StateExt;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::packets::play::serverbound::{SetCommandBlock, SetCommandMinecart};
 use soulshale_protocol::text::Component;
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::Editor;
 use crate::block::BlockBehaviour;
-use crate::level::{BlockEntity, Level};
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
-/// `BaseCommandBlock`: the command, its last result and output.
-#[derive(Clone, Debug, PartialEq)]
-pub struct BaseCommandBlock {
-    /// `command`.
-    pub command: String,
-    /// `successCount`.
-    pub success_count: i32,
-    /// `customName`.
-    pub custom_name: Option<Component>,
-    /// `trackOutput`.
-    pub track_output: bool,
-    /// `lastOutput`.
-    pub last_output: Option<Component>,
-    /// `updateLastExecution`.
-    pub update_last_execution: bool,
-    /// `lastExecution` (-1: none).
-    pub last_execution: i64,
-}
+pub use crate::state::block::technical::command_block::{
+    BaseCommandBlock, CommandBlock, CommandOutcome, CommandRun, CommandRunner,
+};
 
 impl Default for BaseCommandBlock {
     fn default() -> Self {
@@ -51,13 +38,6 @@ impl Default for BaseCommandBlock {
     }
 }
 
-fn flag(nbt: &Compound, key: &str, default: bool) -> bool {
-    match nbt.get(key) {
-        Some(Tag::Byte(v)) => *v != 0,
-        _ => default,
-    }
-}
-
 /// `BlockEntity.parseCustomNameSafe`.
 fn component(nbt: &Compound, key: &str) -> Option<Component> {
     nbt.get(key).map(Component::from_nbt)
@@ -66,23 +46,22 @@ fn component(nbt: &Compound, key: &str) -> Option<Component> {
 impl BaseCommandBlock {
     /// `load`.
     pub fn load(&mut self, nbt: &Compound) {
-        self.command = nbt
-            .get("Command")
+        nbt.get("Command")
             .and_then(Tag::as_str)
             .unwrap_or("")
-            .to_owned();
+            .clone_into(&mut self.command);
         self.success_count = match nbt.get("SuccessCount") {
             Some(Tag::Int(v)) => *v,
             _ => 0,
         };
         self.custom_name = component(nbt, "CustomName");
-        self.track_output = flag(nbt, "TrackOutput", true);
+        self.track_output = nbt.get_bool_or("TrackOutput", true);
         self.last_output = if self.track_output {
             component(nbt, "LastOutput")
         } else {
             None
         };
-        self.update_last_execution = flag(nbt, "UpdateLastExecution", true);
+        self.update_last_execution = nbt.get_bool_or("UpdateLastExecution", true);
         self.last_execution = match nbt.get("LastExecution") {
             Some(Tag::Long(v)) if self.update_last_execution => *v,
             _ => -1,
@@ -125,19 +104,6 @@ impl BaseCommandBlock {
     }
 }
 
-/// `CommandBlockEntity`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct CommandBlock {
-    /// The command and its results.
-    pub base: BaseCommandBlock,
-    /// `powered`.
-    pub powered: bool,
-    /// `auto`.
-    pub auto: bool,
-    /// `conditionMet`.
-    pub condition_met: bool,
-}
-
 impl CommandBlock {
     /// `CommandBlock.newBlockEntity`: chain command blocks start automatic.
     pub fn new(block: BlockId) -> Self {
@@ -150,10 +116,10 @@ impl CommandBlock {
     /// `loadAdditional`.
     pub fn load(&mut self, nbt: &Compound) {
         self.base.load(nbt);
-        self.powered = flag(nbt, "powered", false);
-        self.condition_met = flag(nbt, "conditionMet", false);
+        self.powered = nbt.get_bool_or("powered", false);
+        self.condition_met = nbt.get_bool_or("conditionMet", false);
         // `setAutomatic` before the block entity is in a level schedules nothing.
-        self.auto = flag(nbt, "auto", false);
+        self.auto = nbt.get_bool_or("auto", false);
     }
 
     /// `saveAdditional`.
@@ -198,69 +164,6 @@ impl Mode {
     }
 }
 
-/// What a command block or command block minecart runs (`createCommandSourceStack` of
-/// `BaseCommandBlock.performCommand`): permission level 2 (`GAMEMASTER`).
-#[derive(Clone, Debug)]
-pub struct CommandRun<'a> {
-    /// The command, with its optional `/`.
-    pub command: &'a str,
-    /// The position of the source.
-    pub pos: Vec3,
-    /// `y_rot`, `x_rot` of the source.
-    pub rot: (f32, f32),
-    /// The block's name (`getName`); a minecart's source is the minecart itself.
-    pub name: Component,
-    /// The command block minecart the command runs as.
-    pub entity: Option<EntityId>,
-    /// `trackOutput`: the source takes messages; else it is `CommandSource.NULL`.
-    pub track_output: bool,
-}
-
-/// What a command run left (`withCallback` and `CloseableCommandBlockSource`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct CommandOutcome {
-    /// The successful results.
-    pub successes: i32,
-    /// The last message the source took, if any.
-    pub last_message: Option<Component>,
-}
-
-/// The server's command dispatcher, for command blocks and command block minecarts
-/// (`Commands.performPrefixedCommand`).
-pub trait CommandRunner: Send + Sync {
-    /// Runs `run` on `level` (a new execution) and reports its results.
-    fn run(&self, level: &mut Level, run: &CommandRun<'_>) -> CommandOutcome;
-
-    /// `ComponentUtils.resolve` of `component` with a block's command source (a sign's
-    /// `createCommandSourceStack(null, level, pos)`: "Sign" at `pos`, game master
-    /// permissions, no entity); `None` when it fails.
-    fn resolve(
-        &self,
-        level: &mut Level,
-        component: &soulshale_protocol::text::Component,
-        pos: Vec3,
-    ) -> Option<soulshale_protocol::text::Component> {
-        let _ = (level, component, pos);
-        None
-    }
-
-    /// `ServerFunctionManager.execute` of the function `id` as the enchantment effect
-    /// `run_function` runs it: the server at game master level with suppressed output, as
-    /// `entity` at `pos` with the rotation `rot` (yaw, pitch). Returns `false` for an unknown
-    /// function.
-    fn run_function(
-        &self,
-        level: &mut Level,
-        id: &str,
-        entity: soulshale_world::entity::EntityId,
-        pos: Vec3,
-        rot: (f32, f32),
-    ) -> bool {
-        let _ = (level, id, entity, pos, rot);
-        false
-    }
-}
-
 /// The owner of a `BaseCommandBlock`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
@@ -279,7 +182,7 @@ fn base_mut(level: &mut Level, owner: Owner) -> Option<&mut BaseCommandBlock> {
         Owner::Minecart(id) => level
             .entities
             .minecart_mut(id)
-            .filter(|m| m.kind == crate::minecart::MinecartKind::CommandBlock)
+            .filter(|m| m.kind == crate::state::minecart::MinecartKind::CommandBlock)
             .map(|m| &mut m.command),
     }
 }
@@ -308,8 +211,8 @@ pub fn install_local_offset(offset: fn(i64) -> i64) {
 /// `[HH:mm:ss] ` of now in the local time zone before a message
 /// (`CloseableCommandBlockSource`).
 fn timestamped(message: Component) -> Component {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let secs = soulshale_platform::time::wall()
+        .duration_since(soulshale_platform::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
     let local = secs + LOCAL_OFFSET.get().map_or(0, |offset| offset(secs));
     let day = local.rem_euclid(86_400);
@@ -334,10 +237,7 @@ fn y_rot(direction: Direction) -> f32 {
 
 /// The source of a command block: the block's centre, facing its direction.
 fn block_source(level: &Level, pos: BlockPos) -> (Vec3, (f32, f32), Option<EntityId>) {
-    let facing = level
-        .block(pos)
-        .direction("facing")
-        .unwrap_or(Direction::North);
+    let facing = level.block(pos).get(FACING).unwrap_or(Direction::North);
     let center = Vec3::new(
         f64::from(pos.x) + 0.5,
         f64::from(pos.y) + 0.5,
@@ -435,7 +335,7 @@ fn command_block_mut(level: &mut Level, pos: BlockPos) -> Option<&mut CommandBlo
 /// `CommandBlockEntity.isConditional`.
 fn is_conditional(level: &Level, pos: BlockPos) -> bool {
     let state = level.block(pos);
-    is_command_block(state) && state.value("conditional") == Some("true")
+    is_command_block(state) && state.get(CONDITIONAL) == Some(true)
 }
 
 fn is_command_block(state: BlockState) -> bool {
@@ -447,10 +347,7 @@ fn is_command_block(state: BlockState) -> bool {
 fn mark_condition_met(level: &mut Level, pos: BlockPos) -> bool {
     let mut met = true;
     if is_conditional(level, pos) {
-        let facing = level
-            .block(pos)
-            .direction("facing")
-            .unwrap_or(Direction::North);
+        let facing = level.block(pos).get(FACING).unwrap_or(Direction::North);
         let behind = pos.relative(facing.opposite());
         met = is_command_block(level.block(behind))
             && command_block(level, behind).is_some_and(|c| c.base.success_count > 0);
@@ -574,7 +471,7 @@ fn execute(level: &mut Level, state: BlockState, pos: BlockPos, command_set: boo
     } else if let Some(c) = command_block_mut(level, pos) {
         c.base.success_count = 0;
     }
-    let facing = state.direction("facing").unwrap_or(Direction::North);
+    let facing = state.get(FACING).unwrap_or(Direction::North);
     execute_chain(level, pos, facing);
 }
 
@@ -606,7 +503,7 @@ fn execute_chain(level: &mut Level, start: BlockPos, mut direction: Direction) {
                 c.base.success_count = 0;
             }
         }
-        direction = state.direction("facing").unwrap_or(Direction::North);
+        direction = state.get(FACING).unwrap_or(Direction::North);
     }
     if iterations <= 0 {
         log::warn!(
@@ -666,11 +563,7 @@ pub(super) fn open(level: &mut Level, pos: BlockPos, editor: &Editor<'_>) {
     let kind = level.block(pos).block().info().block_entity;
     editor.sink.send(
         &soulshale_protocol::packets::play::clientbound::BlockEntityData {
-            pos: soulshale_protocol::types::BlockPos {
-                x: pos.x,
-                y: pos.y,
-                z: pos.z,
-            },
+            pos,
             kind: i32::from(kind),
             nbt: bytes,
         },
@@ -696,13 +589,13 @@ pub fn handle(level: &mut Level, packet: SetCommandBlock, editor: &Editor<'_>) {
         editor.message(Component::translatable("advMode.notAllowed", vec![]));
         return;
     }
-    let pos = BlockPos::new(packet.pos.x, packet.pos.y, packet.pos.z);
+    let pos = packet.pos;
     if command_block(level, pos).is_none() {
         return;
     }
     let old_mode = Mode::of(level.block(pos));
     let current = level.block(pos);
-    let facing = current.direction("facing").unwrap_or(Direction::North);
+    let facing = current.get(FACING).unwrap_or(Direction::North);
     let mode = Mode::from_id(packet.mode);
     let block = match mode {
         Mode::Sequence => ids::CHAIN_COMMAND_BLOCK,
@@ -711,12 +604,12 @@ pub fn handle(level: &mut Level, packet: SetCommandBlock, editor: &Editor<'_>) {
     };
     let state = block
         .default_state()
-        .set_direction("facing", facing)
-        .set_flag("conditional", packet.conditional);
+        .set(FACING, facing)
+        .set(CONDITIONAL, packet.conditional);
     if state != current {
         // `setBlock(pos, state, UPDATE_CLIENTS)`, then the same block entity again.
         let entity = level.block_entity(pos).cloned();
-        level.set_block(pos, state, crate::level::update::CLIENTS);
+        level.set_block(pos, state, crate::update::CLIENTS);
         if let Some(entity) = entity {
             level.set_block_entity(pos, entity);
         }
@@ -740,7 +633,7 @@ pub fn handle(level: &mut Level, packet: SetCommandBlock, editor: &Editor<'_>) {
 }
 
 /// `handleSetCommandMinecart`.
-pub fn handle_minecart(level: &mut Level, packet: SetCommandMinecart, editor: &Editor<'_>) {
+pub fn handle_minecart(level: &mut Level, packet: &SetCommandMinecart, editor: &Editor<'_>) {
     if !editor.allowed {
         editor.message(Component::translatable("advMode.notAllowed", vec![]));
         return;
@@ -779,6 +672,21 @@ impl Level {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Flags read like `getBooleanOr`: any number, `byteValue() != 0`.
+    #[test]
+    fn flags_read_any_number_like_java() {
+        let mut nbt = Compound::new();
+        nbt.insert("powered", Tag::Int(1));
+        nbt.insert("auto", Tag::Int(256));
+        nbt.insert("TrackOutput", Tag::Short(0));
+        nbt.insert("conditionMet", Tag::String("1".into()));
+        assert!(nbt.get_bool_or("powered", false));
+        assert!(!nbt.get_bool_or("auto", true));
+        assert!(!nbt.get_bool_or("TrackOutput", true));
+        assert!(!nbt.get_bool_or("conditionMet", false));
+        assert!(nbt.get_bool_or("UpdateLastExecution", true));
+    }
 
     #[test]
     fn nbt_round_trips_like_vanilla() {

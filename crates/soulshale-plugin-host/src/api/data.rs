@@ -39,7 +39,7 @@ impl Plugin {
         let path = self.data_dir.join("config.toml");
         if !path.exists()
             && !defaults.is_empty()
-            && let Err(e) = std::fs::write(&path, defaults)
+            && let Err(e) = soulshale_platform::fs::write(&path, defaults)
         {
             log::error!("[{}] Cannot write {}: {e}", self.id(), path.display());
             return Err(Error::new(
@@ -118,7 +118,7 @@ impl Plugin {
             toml::to_string_pretty(table).map_err(|e| Error::new(status::ERROR, e.to_string()))?
         };
         let path = self.data_dir.join("config.toml");
-        std::fs::write(&path, text).map_err(|e| {
+        soulshale_platform::fs::write(&path, text).map_err(|e| {
             log::error!("[{}] Cannot write {}: {e}", self.id(), path.display());
             Error::new(status::ERROR, format!("cannot write the config: {e}"))
         })
@@ -127,7 +127,7 @@ impl Plugin {
 
 fn read_config(path: &Path) -> std::result::Result<toml::Table, String> {
     use std::io::Read as _;
-    let file = match std::fs::File::open(path) {
+    let file = match soulshale_platform::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(toml::Table::new()),
         Err(e) => return Err(e.to_string()),
@@ -219,5 +219,18 @@ impl DataHost for HostCall<'_> {
 
     fn modify_registry(&self, spec: &RegistryModifierSpec) -> Result<()> {
         self.inner.add_registry_modifier(self.plugin, spec)
+    }
+
+    fn game(&self, out: &mut dyn FnMut(&GameInfo)) -> Result<()> {
+        let settings = &self.inner.settings;
+        out(&GameInfo {
+            size: soulshale_abi::size_of::<GameInfo>(),
+            data_version: settings.data_version,
+            protocol: settings.game.protocol,
+            minecraft: Str::new(&settings.game.minecraft),
+            brand: Str::new(&settings.game.brand),
+            version: Str::new(&settings.game.version),
+        });
+        Ok(())
     }
 }

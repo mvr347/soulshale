@@ -3,20 +3,22 @@
 //!
 //! Vanilla computes the overworld list in Java (`OverworldBiomeBuilder`); the data pack's
 //! `worldgen/multi_noise_biome_source_parameter_list` entries only name the preset. The list is
-//! embedded from Vanilla's `biome_parameters` report (`soulshale_data::raw`), which
+//! embedded from Vanilla's `biome_parameters` report (compressed by `build.rs`), which
 //! writes every quantized value `q` as the float `q / 10000`; rounding `value * 10000` recovers
 //! `q` exactly, so the list equals the one Vanilla builds (the goldens check a hash of it). The
 //! nether list is five literal entries, ported as code.
 
-use std::sync::OnceLock;
+use soulshale_base::jcast;
 
 use serde_json::Value;
+use soulshale_data::registry::qualify;
 
 use super::climate::{Parameter, ParameterPoint, parameter_bounds};
 use crate::Error;
 
 /// The overworld report: `[{"biome": id, "parameters": {...}}, ...]`.
-const OVERWORLD_JSON: &str = soulshale_data::raw::OVERWORLD_BIOME_PARAMETERS_JSON;
+const OVERWORLD_ZLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overworld.json.zlib"));
+const OVERWORLD_LEN: usize = soulshale_data::raw::OVERWORLD_BIOME_PARAMETERS_JSON.len();
 
 /// A built-in parameter list preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -45,19 +47,17 @@ impl Preset {
         }
     }
 
-    /// The entries in Vanilla's order with biome ids (`provider.apply(key -> key)`).
-    pub fn entries(self) -> &'static [(ParameterPoint, String)] {
-        static NETHER: OnceLock<Vec<(ParameterPoint, String)>> = OnceLock::new();
-        static OVERWORLD: OnceLock<Vec<(ParameterPoint, String)>> = OnceLock::new();
+    /// The entries in Vanilla's order with biome ids (`provider.apply(key -> key)`). Built on
+    /// each call and not kept: a generator keeps its own list ([`super::source::BiomeSource`]),
+    /// and the overworld's entries with their names hold about 1 MiB.
+    pub fn entries(self) -> Vec<(ParameterPoint, String)> {
         match self {
-            Self::Nether => NETHER.get_or_init(nether),
+            Self::Nether => nether(),
             #[allow(
                 clippy::expect_used,
                 reason = "the embedded Vanilla report, parsed by the unit tests"
             )]
-            Self::Overworld => OVERWORLD.get_or_init(|| {
-                parse_report(OVERWORLD_JSON).expect("embedded overworld biome parameters")
-            }),
+            Self::Overworld => parse_report().expect("embedded overworld biome parameters"),
         }
     }
 }
@@ -73,13 +73,19 @@ fn nether() -> Vec<(ParameterPoint, String)> {
         (p(-0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.175), "basalt_deltas"),
     ]
     .into_iter()
-    .map(|(point, name)| (point, format!("minecraft:{name}")))
+    .map(|(point, name)| (point, qualify(name).into_owned()))
     .collect()
 }
 
 /// Parses a `biome_parameters` report, recovering the exact quantized values.
-fn parse_report(text: &str) -> Result<Vec<(ParameterPoint, String)>, Error> {
-    let json: Value = serde_json::from_str(text).map_err(|e| Error::new(e.to_string()))?;
+fn parse_report() -> Result<Vec<(ParameterPoint, String)>, Error> {
+    let json: Value = {
+        let mut bytes = vec![0; OVERWORLD_LEN];
+        let len = libdeflater::Decompressor::new()
+            .zlib_decompress(OVERWORLD_ZLIB, &mut bytes)
+            .map_err(|e| Error::new(format!("overworld biome parameters: {e:?}")))?;
+        serde_json::from_slice(&bytes[..len]).map_err(|e| Error::new(e.to_string()))?
+    };
     let entries = json
         .as_array()
         .ok_or_else(|| Error::new("biome parameters: not a list"))?;
@@ -108,7 +114,7 @@ fn parse_report(text: &str) -> Result<Vec<(ParameterPoint, String)>, Error> {
                 erosion: param("erosion")?,
                 depth: param("depth")?,
                 weirdness: param("weirdness")?,
-                offset: recover(offset as f32),
+                offset: recover(jcast::d2f(offset)),
             };
             Ok((point, biome.to_owned()))
         })
@@ -117,5 +123,5 @@ fn parse_report(text: &str) -> Result<Vec<(ParameterPoint, String)>, Error> {
 
 /// The quantized value `q` of a reported `unquantizeCoord(q)`.
 fn recover(value: f32) -> i64 {
-    (f64::from(value) * 10000.0).round() as i64
+    jcast::d2l((f64::from(value) * 10000.0).round())
 }

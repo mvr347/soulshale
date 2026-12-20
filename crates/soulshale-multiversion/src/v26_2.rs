@@ -86,6 +86,13 @@ impl Maps for StaticMaps {
             .and_then(|t| u16::try_from(t).ok())
     }
 
+    fn codec_type(&self, t: u16) -> Option<u16> {
+        // 26.3 numbering → the server's (the newer steps' tables).
+        crate::generated::v26_3::DATA_COMPONENT_TYPE
+            .newer(i32::from(t))
+            .and_then(|t| u16::try_from(t).ok())
+    }
+
     fn convert(&self, t: u16, value: &[u8], out: &mut Vec<u8>) -> Option<Result<()>> {
         (i32::from(t) == g::NEW_DATA_COMPONENT_TYPE_POT_DECORATIONS)
             .then(|| pot_decorations(value, out))
@@ -311,7 +318,7 @@ impl Clientbound {
                 common::known_packs(r, out, g::NEXT_PROTOCOL, g::PROTOCOL)?;
             }
             ncc::REGISTRY_DATA => return self.regs.registry_data(&g::TABLES, r, out),
-            ncc::UPDATE_TAGS => self.regs.tags(&g::TABLES, r, out)?,
+            ncc::UPDATE_TAGS => self.regs.update_tags(&g::TABLES, r, out)?,
             _ => out.extend_from_slice(r.take_rest()),
         }
         Ok(true)
@@ -433,6 +440,20 @@ impl Clientbound {
                 io::write_len(out, kept);
                 out.extend_from_slice(&list);
             }
+            _ => return self.play_more(id, r, out, &maps),
+        }
+        Ok(true)
+    }
+
+    /// [`Self::play`] for advancements, trades, recipes, chunk biomes and block updates.
+    fn play_more(
+        &mut self,
+        id: i32,
+        r: &mut Reader<'_>,
+        out: &mut Vec<u8>,
+        maps: &StaticMaps,
+    ) -> Result<bool> {
+        match id {
             npc::UPDATE_ADVANCEMENTS => self.advancements(r, out)?,
             npc::MERCHANT_OFFERS => {
                 let maps = self.maps();
@@ -523,6 +544,20 @@ impl Clientbound {
                 io::bytes(r, out, 10)?;
                 write_varint(out, g::BLOCK.older(r.varint()?).unwrap_or(0));
             }
+            _ => return self.play_entities(id, r, out, maps),
+        }
+        Ok(true)
+    }
+
+    /// [`Self::play`] for level events and entity spawns and moves.
+    fn play_entities(
+        &mut self,
+        id: i32,
+        r: &mut Reader<'_>,
+        out: &mut Vec<u8>,
+        maps: &StaticMaps,
+    ) -> Result<bool> {
+        match id {
             npc::LEVEL_EVENT => {
                 let mut event = r.i32()?;
                 match event {
@@ -629,6 +664,21 @@ impl Clientbound {
                 out.extend_from_slice(&[0; 24]);
                 io::bytes(r, out, 9)?;
             }
+            _ => return self.play_rest(id, r, out, maps),
+        }
+        Ok(true)
+    }
+
+    /// [`Self::play`] for the player position, entity data, items, sounds, particles and the
+    /// packets passed on as they are.
+    fn play_rest(
+        &mut self,
+        id: i32,
+        r: &mut Reader<'_>,
+        out: &mut Vec<u8>,
+        maps: &StaticMaps,
+    ) -> Result<bool> {
+        match id {
             npc::PLAYER_POSITION => {
                 let teleport = io::varint(r, out)?;
                 let mut pos = [0.0f64; 3];
@@ -652,14 +702,14 @@ impl Clientbound {
             }
             npc::SET_ENTITY_DATA => {
                 io::varint(r, out)?;
-                entity_data::entity_data(r, out, &tables(&maps))?;
+                entity_data::entity_data(r, out, &tables(maps))?;
             }
             npc::SET_EQUIPMENT => {
                 io::varint(r, out)?;
                 loop {
                     let slot = r.u8()?;
                     out.push(slot);
-                    items::stack_to_old(r, out, &maps, &mut self.refs)?;
+                    items::stack_to_old(r, out, maps, &mut self.refs)?;
                     if slot & 0x80 == 0 {
                         break;
                     }
@@ -671,27 +721,27 @@ impl Clientbound {
                 let n = io::len(r, 1024, 1)?;
                 io::write_len(out, n);
                 for _ in 0..n {
-                    items::stack_to_old(r, out, &maps, &mut self.refs)?;
+                    items::stack_to_old(r, out, maps, &mut self.refs)?;
                 }
-                items::stack_to_old(r, out, &maps, &mut self.refs)?;
+                items::stack_to_old(r, out, maps, &mut self.refs)?;
             }
             npc::CONTAINER_SET_SLOT => {
                 io::varint(r, out)?;
                 io::varint(r, out)?;
                 io::bytes(r, out, 2)?;
-                items::stack_to_old(r, out, &maps, &mut self.refs)?;
+                items::stack_to_old(r, out, maps, &mut self.refs)?;
             }
-            npc::SET_CURSOR_ITEM => items::stack_to_old(r, out, &maps, &mut self.refs)?,
+            npc::SET_CURSOR_ITEM => items::stack_to_old(r, out, maps, &mut self.refs)?,
             npc::SET_PLAYER_INVENTORY => {
                 io::varint(r, out)?;
-                items::stack_to_old(r, out, &maps, &mut self.refs)?;
+                items::stack_to_old(r, out, maps, &mut self.refs)?;
             }
             npc::SOUND | npc::SOUND_ENTITY => {
                 common::sound(&g::TABLES, r, out)?;
                 out.extend_from_slice(r.take_rest());
             }
             npc::LEVEL_PARTICLES => return self.level_particles(r, out),
-            npc::UPDATE_TAGS => self.regs.tags(&g::TABLES, r, out)?,
+            npc::UPDATE_TAGS => self.regs.update_tags(&g::TABLES, r, out)?,
             npc::AWARD_STATS => common::award_stats(&g::TABLES, r, out)?,
             npc::COMMANDS => common::commands(&g::TABLES, r, out)?,
             _ => out.extend_from_slice(r.take_rest()),

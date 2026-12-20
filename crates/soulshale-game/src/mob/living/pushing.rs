@@ -1,9 +1,13 @@
 //! Entity pushing and the end of the player AI step.
 
+use crate::actions::{ArmorStand, Game, MinecartActions, TridentActions, VehicleActions};
+
 use super::super::Tick;
 use super::{hurt_self, on_climbable, pushable};
-use crate::survival::damage::DamageSource;
-use crate::survival::rules::Rule;
+use crate::rules::Rule;
+use crate::state::damage::DamageSource;
+use crate::state::entities::is_position_entity_ticking;
+use crate::state::{Entities, MobData};
 use soulshale_base::Vec3;
 use soulshale_base::random::RandomSource;
 use soulshale_world::entity::{EntityFlags, EntityId};
@@ -20,13 +24,44 @@ fn golem_push(t: &mut Tick<'_, '_>, other: EntityId) {
     }
 }
 
+// LivingEntity.isPushable checks the feet of the other entity too.
+fn climbing(
+    level: &crate::state::Level,
+    facts: &crate::survival::blocks::BlockFacts,
+    ents: &crate::state::Entities,
+    id: EntityId,
+) -> bool {
+    use super::super::Kind;
+    if ents.mob(id).is_some_and(|m| {
+        matches!(
+            m.kind,
+            Kind::Spider
+                | Kind::CaveSpider
+                | Kind::Parrot
+                | Kind::Phantom
+                | Kind::HappyGhast
+                | Kind::Ghast
+        ) || m.kind.is_abstract_horse()
+    }) {
+        return false;
+    }
+    ents.store.get(id).is_some_and(|e| {
+        let p = e.pos();
+        super::travel::climbable_at(
+            level,
+            facts,
+            soulshale_base::BlockPos::containing(p.x, p.y, p.z),
+        )
+    })
+}
+
 /// `pushEntities`: pushes and is pushed by the entities in its box; too many hurt
 /// (`maxEntityCramming`).
 pub(super) fn push_entities(t: &mut Tick<'_, '_>) {
     let aabb = t.aabb();
     let id = t.id;
     if t.mob_ref().kind == super::super::Kind::ArmorStand {
-        crate::decoration::stand::push_minecarts(t.ents, id);
+        Game::push_minecarts(t.ents, id);
         return;
     }
     // `Bat.pushEntities` does nothing; the dragon (`noPhysics`) pushes nobody.
@@ -49,12 +84,15 @@ pub(super) fn push_entities(t: &mut Tick<'_, '_>) {
         t.ents.mob(o).is_some_and(|m| {
             // `Entity.push` does nothing with the dragon, which has `noPhysics`.
             m.kind != super::super::Kind::EnderDragon
-                && crate::entities::mob_pushable(chunks, t.ents, o, m)
+                && crate::mob::living::mob_pushable(chunks, t.ents, o, m)
+                && !climbing(level, t.env.facts, t.ents, o)
         }) || t.ents.minecart(o).is_some()
             || t.ents.boat(o).is_some()
-            || t.ents
-                .player(o)
-                .is_some_and(|p| !p.survival.is_dead_or_dying() && !p.unseen())
+            || t.ents.player(o).is_some_and(|p| {
+                !p.survival.is_dead_or_dying()
+                    && !p.unseen()
+                    && !climbing(level, t.env.facts, t.ents, o)
+            })
     });
     pushable::retain(t.ents, t.cx.team_push.as_ref(), id, &mut ids);
     if ids.is_empty() {
@@ -89,7 +127,7 @@ pub(super) fn push_entities(t: &mut Tick<'_, '_>) {
     // `!isVehicle() && isPushable()`: climbing counts for the kinds without an override.
     let kind = t.mob_ref().kind;
     let pushable_self = t.ents.passengers_of(id).is_empty()
-        && crate::entities::mob_pushable(&level.chunks, t.ents, id, t.mob_ref())
+        && crate::mob::living::mob_pushable(&level.chunks, t.ents, id, t.mob_ref())
         && (kind == super::super::Kind::Parrot || kind.is_abstract_horse() || !on_climbable(t));
     let root = super::super::root_vehicle(t.ents, id);
     // `max-entity-collisions`: only the first ones push.
@@ -105,8 +143,8 @@ pub(super) fn push_entities(t: &mut Tick<'_, '_>) {
         golem_push(t, other);
         if t.ents.minecart(other).is_some() {
             // `AbstractMinecart.push(this)`.
-            crate::minecart::push_by(t.ents, other, id);
-            sulfur_contact(t, other);
+            Game::push_by(t.ents, other, id);
+            push_contact(t, other);
             continue;
         }
         if t.ents.boat(other).is_some() {
@@ -118,17 +156,17 @@ pub(super) fn push_entities(t: &mut Tick<'_, '_>) {
                 .get(other)
                 .is_some_and(|b| aabb.min_y <= b.aabb().min_y);
             if below && super::super::root_vehicle(t.ents, other) != root {
-                crate::vehicle::push_apart(t.ents, other, id);
+                Game::push_apart(t.ents, other, id);
             }
-            sulfur_contact(t, other);
+            push_contact(t, other);
             continue;
         }
         // `Entity.push`: nothing between passengers of the same vehicle; a sleeper's
         // `LivingEntity.push(this)` does nothing.
         if super::super::root_vehicle(t.ents, other) == root
-            || crate::entities::ignores_pushes(t.ents, other)
+            || crate::mob::living::ignores_pushes(t.ents, other)
         {
-            sulfur_contact(t, other);
+            push_contact(t, other);
             if !t.exists() {
                 break;
             }
@@ -144,7 +182,7 @@ pub(super) fn push_entities(t: &mut Tick<'_, '_>) {
         let mut za = p.z - op.z;
         let mut dd = xa.abs().max(za.abs());
         if dd < f64::from(0.01_f32) {
-            sulfur_contact(t, other);
+            push_contact(t, other);
             if !t.exists() {
                 break;
             }
@@ -183,7 +221,7 @@ pub(super) fn push_entities(t: &mut Tick<'_, '_>) {
             t.set_velocity(Vec3::new(v.x + xa, v.y, v.z + za));
             t.core_mut().set_flags(EntityFlags::HAS_IMPULSE, true);
         }
-        sulfur_contact(t, other);
+        push_contact(t, other);
         if !t.exists() {
             break;
         }
@@ -191,9 +229,11 @@ pub(super) fn push_entities(t: &mut Tick<'_, '_>) {
     t.cx.ids = ids;
 }
 
-/// `SulfurCube.doPush`: after the push, a hot cube burns the pushed entity.
-fn sulfur_contact(t: &mut Tick<'_, '_>, other: EntityId) {
-    if t.mob_ref().kind == super::super::Kind::SulfurCube {
+/// Contact damage after `doPush`, including a cube pushed by a golem.
+fn push_contact(t: &mut Tick<'_, '_>, other: EntityId) {
+    if t.mob_ref().kind == super::super::Kind::IronGolem {
+        super::super::fam::undead::cubes::pushed_by_golem(t, other);
+    } else if t.mob_ref().kind == super::super::Kind::SulfurCube {
         let id = t.id;
         super::super::fam::undead::cubes::contact_damage(t.level, t.ents, t.env, t.cx, id, other);
     }
@@ -205,17 +245,17 @@ fn sulfur_contact(t: &mut Tick<'_, '_>, other: EntityId) {
 /// player goes back where it was (`ServerGamePacketListenerImpl.tickPlayer` puts it back
 /// where its client's validated movement has it).
 pub fn player_ai_step_end(
-    level: &crate::level::Level,
+    level: &crate::state::Level,
     ents: &mut super::super::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    env: &mut crate::state::context::Env<'_>,
     cx: &mut super::super::MobContext,
     player: EntityId,
     touch_more: impl FnOnce(&mut super::super::Entities, &soulshale_base::Aabb),
 ) {
-    let Some(p) = ents.player(player) else {
+    // `LivingEntity.tick` skips the whole `aiStep` of a player `tickDeath` removed.
+    let Some(p) = ents.player(player).filter(|p| !p.survival.removed) else {
         return;
     };
-    // A vanished player pushes and touches nothing either (no pickups).
     let spectator = p.unseen();
     let step = p.survival.server_step;
     let Some(home) = ents.store.get(player).map(|e| e.pos()) else {
@@ -226,27 +266,33 @@ pub fn player_ai_step_end(
     {
         e.set_pos(home + step);
     }
+    // The entity stands at the step itself meanwhile.
+    let at_step = ents
+        .player_mut(player)
+        .map(|p| std::mem::replace(&mut p.survival.at_server_step, false));
     // `autoSpinAttackTicks`: `checkAutoSpinAttack` before `pushEntities`.
-    crate::trident::check_spin_attack(level, ents, env, cx, player);
+    Game::check_spin_attack(level, ents, env, cx, player);
     // `Entity.push` does nothing for a spectator (`noPhysics`).
     if !spectator {
-        player_push_entities(&level.chunks, ents, cx.team_push.as_ref(), player);
+        player_push_entities(level, env.facts, ents, cx.team_push.as_ref(), player);
     }
     let touches = !spectator && ents.player(player).is_some_and(|p| p.survival.health > 0.0);
-    if touches {
-        super::super::fam::undead::cubes::player_touch(level, ents, env, cx, player);
-        if let Some(reach) = ents
+    if touches
+        && let Some(reach) = ents
             .store
             .get(player)
-            .map(|e| e.aabb().inflate(1.0, 0.5, 1.0))
-        {
-            touch_more(ents, &reach);
-        }
+            .map(|e| player_touch_area(ents, player, e.aabb()))
+    {
+        super::super::fam::undead::cubes::player_touch(level, ents, env, cx, player, &reach);
+        touch_more(ents, &reach);
     }
     if step != Vec3::ZERO
         && let Some(mut e) = ents.store.get_mut(player)
     {
         e.set_pos(home);
+    }
+    if let (Some(at), Some(p)) = (at_step, ents.player_mut(player)) {
+        p.survival.at_server_step = at;
     }
     // `Player.aiStep` ends with `handleShoulderEntities`.
     let mut ids = std::mem::take(&mut cx.ids);
@@ -254,10 +300,37 @@ pub fn player_ai_step_end(
     cx.ids = ids;
 }
 
+/// The area `Player.aiStep` touches entities in, for a player whose box is `own`: a
+/// passenger of a vehicle that is not removed touches the box spanning it and its vehicle,
+/// grown by (1, 0, 1); any other player its box grown by (1, 0.5, 1).
+pub fn player_touch_area(
+    ents: &super::super::Entities,
+    player: EntityId,
+    own: soulshale_base::Aabb,
+) -> soulshale_base::Aabb {
+    match ents
+        .vehicle_of(player)
+        .and_then(|v| ents.store.get(v))
+        .map(|v| v.aabb())
+    {
+        Some(b) => soulshale_base::Aabb::new(
+            own.min_x.min(b.min_x),
+            own.min_y.min(b.min_y),
+            own.min_z.min(b.min_z),
+            own.max_x.max(b.max_x),
+            own.max_y.max(b.max_y),
+            own.max_z.max(b.max_z),
+        )
+        .inflate(1.0, 0.0, 1.0),
+        None => own.inflate(1.0, 0.5, 1.0),
+    }
+}
+
 /// `LivingEntity.pushEntities` of a player ([`player_ai_step_end`]): it pushes and is pushed
 /// by the mobs, minecarts and players in its box.
 pub fn player_push_entities(
-    chunks: &soulshale_world::chunks::Chunks,
+    level: &crate::state::Level,
+    facts: &crate::survival::blocks::BlockFacts,
     ents: &mut super::super::Entities,
     teams: Option<&crate::scoreboard::TeamPush>,
     player: EntityId,
@@ -279,20 +352,26 @@ pub fn player_push_entities(
         }
         ents.mob(o).is_some_and(|m| {
             m.kind != super::super::Kind::EnderDragon
-                && crate::entities::mob_pushable(chunks, ents, o, m)
+                && crate::mob::living::mob_pushable(&level.chunks, ents, o, m)
+                && !climbing(level, facts, ents, o)
         }) || ents.minecart(o).is_some()
-            || ents
-                .player(o)
-                .is_some_and(|p| !p.survival.is_dead_or_dying() && !p.unseen())
+            || ents.player(o).is_some_and(|p| {
+                !p.survival.is_dead_or_dying() && !p.unseen() && !climbing(level, facts, ents, o)
+            })
     });
     pushable::retain(ents, teams, player, &mut ids);
+    // `isPushable()` of the player itself: a dead or dying one still pushes the others but
+    // stays where it is (`Entity.push` moves only a pushable side).
+    let pushable_self = ents.player(player).is_some_and(|p| {
+        !p.survival.is_dead_or_dying() && !p.unseen() && !climbing(level, facts, ents, player)
+    });
     for other in ids {
         if ents.minecart(other).is_some() {
-            crate::minecart::push_by(ents, other, player);
+            Game::push_by(ents, other, player);
             continue;
         }
         // A sleeper's `LivingEntity.push(player)` does nothing.
-        if crate::entities::ignores_pushes(ents, other) {
+        if crate::mob::living::ignores_pushes(ents, other) {
             continue;
         }
         let (Some(o), Some(p)) = (ents.store.get(other), ents.store.get(player)) else {
@@ -320,7 +399,8 @@ pub fn player_push_entities(
             .is_none_or(|p| p.survival.simulate_movement);
         // Each side moves only if it carries nobody (`!isVehicle()`).
         for (id, x, z, sync) in [(other, -xa, -za, synced), (player, xa, za, true)] {
-            if ents.passengers_of(id).is_empty()
+            if (id != player || pushable_self)
+                && ents.passengers_of(id).is_empty()
                 && let Some(mut e) = ents.store.get_mut(id)
             {
                 let v = e.as_ref().velocity();
@@ -331,4 +411,45 @@ pub fn player_push_entities(
             }
         }
     }
+}
+
+/// `isPushable` of an entity in the mob store (`LivingEntity.isPushable` and the kinds'
+/// overrides): a living entity outside entity-ticking chunks is not pushed and pushes nobody
+/// in the others' `pushEntities`. A climbing spider (`Spider.onClimbable`) is not pushable
+/// either; a `#climbable` block at the feet is the caller's (only the ticking mob checks it).
+pub fn mob_pushable(
+    chunks: &soulshale_world::chunks::Chunks,
+    ents: &Entities,
+    id: EntityId,
+    m: &MobData,
+) -> bool {
+    use crate::mob::Kind;
+    match m.kind {
+        Kind::ArmorStand | Kind::Bat => false,
+        Kind::Parrot => true,
+        // `AbstractHorse.isPushable`: not while carrying someone.
+        k if k.is_abstract_horse() => ents.passengers_of(id).is_empty(),
+        k => {
+            m.is_alive()
+                && !(matches!(k, Kind::Spider | Kind::CaveSpider) && m.climbing)
+                && ents
+                    .store
+                    .get(id)
+                    .is_some_and(|e| is_position_entity_ticking(chunks, &ents.store, e.pos()))
+                && (k != Kind::Creaking || crate::mob::fam::mount::creaking::can_move(m))
+                && (k != Kind::Warden
+                    || !crate::mob::boss::warden::is_digging_or_emerging(ents, id))
+        }
+    }
+}
+
+/// `LivingEntity.push(Entity)` does nothing while the entity sleeps (`isSleeping`: a villager
+/// in bed, a sleeping fox, a player in bed): another's `doPush` moves neither of them.
+pub fn ignores_pushes(ents: &Entities, id: EntityId) -> bool {
+    if let Some(m) = ents.mob(id) {
+        return crate::mob::fam::village::villager::is_villager_sleeping(m)
+            || crate::mob::fam::companion::fox::is_sleeping(m);
+    }
+    ents.player(id)
+        .is_some_and(|p| p.survival.sleeping_pos.is_some())
 }

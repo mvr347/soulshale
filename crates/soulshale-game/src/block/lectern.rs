@@ -2,36 +2,32 @@
 //! menu ([`crate::menu::container::MenuKind::Lectern`]); a page turn gives a 2 tick pulse,
 //! comparators read the page.
 
-use soulshale_abi::events::event;
+use crate::hooks::EventKind;
+use soulshale_base::jcast;
 use soulshale_base::{BlockPos, Direction};
+use soulshale_block::{PosExt, StateExt};
+use soulshale_data::block::property::{FACING, HAS_BOOK, POWERED};
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, UseContext, sound_id};
+use crate::game_events::events;
 use crate::hooks::HookWorld;
 use crate::inventory_events;
 use crate::item::ItemStack;
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{BlockEntity, Level, SOUND_BLOCKS};
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 use soulshale_nbt::{Compound, Tag};
 
-/// The data of a `LecternBlockEntity`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Lectern {
-    /// The book.
-    pub book: ItemStack,
-    /// `page`.
-    pub page: i32,
-    /// `pageCount`.
-    pub page_count: i32,
-}
+pub use crate::state::block::lectern::Lectern;
 
 impl Lectern {
     /// `getRedstoneSignal()`.
     pub fn redstone_signal(&self) -> i32 {
         let progress = if self.page_count > 1 {
-            self.page as f32 / (self.page_count as f32 - 1.0)
+            jcast::i2f(self.page) / (jcast::i2f(self.page_count) - 1.0)
         } else {
             1.0
         };
@@ -41,7 +37,7 @@ impl Lectern {
                 .book
                 .component(soulshale_protocol::components::ids::WRITTEN_BOOK_CONTENT)
                 .is_some();
-        (progress * 14.0).floor() as i32 + i32::from(has_book)
+        jcast::f2i((progress * 14.0).floor()) + i32::from(has_book)
     }
 
     /// `loadAdditional`.
@@ -112,12 +108,12 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
 
 /// `ownSignal`: 15 while powered.
 fn signal(_: &Level, state: BlockState, _: BlockPos, _: Direction) -> i32 {
-    if state.flag("powered") { 15 } else { 0 }
+    if state.flag(POWERED) { 15 } else { 0 }
 }
 
 /// `getDirectSignal`: upwards only.
 fn direct_signal(_: &Level, state: BlockState, _: BlockPos, direction: Direction) -> i32 {
-    if direction == Direction::Up && state.flag("powered") {
+    if direction == Direction::Up && state.flag(POWERED) {
         15
     } else {
         0
@@ -127,7 +123,7 @@ fn direct_signal(_: &Level, state: BlockState, _: BlockPos, direction: Direction
 /// `getAnalogOutputSignal`: the page progress.
 fn analog_output(level: &Level, state: BlockState, pos: BlockPos, _: Direction) -> i32 {
     match level.block_entity(pos) {
-        Some(BlockEntity::Lectern(lectern)) if state.flag("has_book") => lectern.redstone_signal(),
+        Some(BlockEntity::Lectern(lectern)) if state.flag(HAS_BOOK) => lectern.redstone_signal(),
         _ => 0,
     }
 }
@@ -139,14 +135,14 @@ fn use_without_item(
     pos: BlockPos,
     ctx: &UseContext,
 ) -> Interaction {
-    if !state.flag("has_book") {
+    if !state.flag(HAS_BOOK) {
         return Interaction::Consume;
     }
     if matches!(level.block_entity(pos), Some(BlockEntity::Lectern(_))) {
-        level.request_menu(crate::menu::container::MenuRequest {
+        level.request_menu(crate::state::menu::container::MenuRequest {
             player: Some(ctx.player),
-            menu: crate::menu::container::MenuKind::Lectern,
-            storage: crate::menu::container::Storage::Block(pos),
+            menu: crate::state::menu::container::kind::MenuKind::Lectern,
+            storage: crate::state::menu::container::Storage::Block(pos),
             title: soulshale_protocol::text::Component::translatable("container.lectern", vec![]),
             pos,
             block: ids::LECTERN,
@@ -163,23 +159,25 @@ fn use_item_on(
     ctx: &UseContext,
     stack: &mut ItemStack,
 ) -> ItemInteraction {
-    if state.flag("has_book") {
+    if state.flag(HAS_BOOK) {
         return ItemInteraction::TryWithEmptyHand;
     }
-    let is_book = crate::player::play::game_data()
-        .is_some_and(|d| d.item_in_tag(stack.item, "minecraft:lectern_books"));
+    let is_book = level.game_data().is_some_and(|d| {
+        d.tags
+            .item(stack.item, soulshale_data::tags::item::LECTERN_BOOKS)
+    });
     if is_book {
         // Paper's `PlayerInsertLecternBookEvent`: a cancelled book stays in the hand, plugins
         // may change the book placed.
         let mut placed = None;
-        if let Some(hooks) = level.hooks_for(event::LECTERN_INSERT) {
+        if let Some(hooks) = level.hooks_for(EventKind::LecternInsert) {
             let player = level.entities.store.get(ctx.player).map_or(0, |e| e.uuid());
             let one = stack.with_count(1);
             let world = HookWorld::of(level);
             match inventory_events::lectern(
                 &*hooks,
                 world,
-                event::LECTERN_INSERT,
+                EventKind::LecternInsert,
                 player,
                 pos,
                 &one,
@@ -206,18 +204,24 @@ fn use_item_on(
 }
 
 /// `LecternBlockEntity.preRemoveSideEffects`: the book drops on the lectern's front.
-pub fn drop_book(level: &mut Level, pos: BlockPos, state: BlockState, lectern: &Lectern) {
-    if !state.flag("has_book") || lectern.book.is_empty() {
+pub(crate) fn drop_book(
+    drops: &mut super::drops::BreakDrops,
+    level: &mut Level,
+    pos: BlockPos,
+    state: BlockState,
+    lectern: &Lectern,
+) {
+    if !state.flag(HAS_BOOK) || lectern.book.is_empty() {
         return;
     }
-    let direction = state.direction("facing").unwrap_or(Direction::North);
+    let direction = state.get(FACING).unwrap_or(Direction::North);
     let [dx, _, dz] = direction.normal();
     let at = soulshale_base::Vec3::new(
-        f64::from(pos.x) + 0.5 + f64::from(0.25 * dx as f32),
+        f64::from(pos.x) + 0.5 + f64::from(0.25 * jcast::i2f(dx)),
         f64::from(pos.y) + 1.0,
-        f64::from(pos.z) + 0.5 + f64::from(0.25 * dz as f32),
+        f64::from(pos.z) + 0.5 + f64::from(0.25 * jcast::i2f(dz)),
     );
-    super::drops::spawn_item_moving(level, at, lectern.book.clone(), None, 10, None);
+    drops.spawn(level, at, lectern.book.clone(), None, 10);
 }
 
 /// `LecternBlock.tick`: the page turn pulse ends.
@@ -227,14 +231,14 @@ fn tick(level: &mut Level, state: BlockState, pos: BlockPos) {
 
 /// `affectNeighborsAfterRemoval`.
 fn affect_neighbors_after_removal(level: &mut Level, state: BlockState, pos: BlockPos, _: bool) {
-    if state.flag("powered") {
+    if state.flag(POWERED) {
         update_below(level, pos);
     }
 }
 
 /// `LecternBlock.changePowered`.
 fn change_powered(level: &mut Level, pos: BlockPos, state: BlockState, powered: bool) {
-    level.set_block_and_update(pos, state.set_flag("powered", powered));
+    level.set_block_and_update(pos, state.set(POWERED, powered));
     update_below(level, pos);
 }
 
@@ -246,9 +250,7 @@ fn update_below(level: &mut Level, pos: BlockPos) {
 /// `LecternBlock.resetBookState`.
 fn reset_book_state(level: &mut Level, source: Option<EntityId>, pos: BlockPos, has_book: bool) {
     let state = level.block(pos);
-    let new = state
-        .set_flag("powered", false)
-        .set_flag("has_book", has_book);
+    let new = state.set(POWERED, false).set(HAS_BOOK, has_book);
     level.set_block_and_update(pos, new);
     level.game_event_block(
         events().block_change,
@@ -266,7 +268,7 @@ pub fn place_book(
     pos: BlockPos,
     book: ItemStack,
 ) -> bool {
-    if !level.block(pos).is(ids::LECTERN) || level.block(pos).flag("has_book") {
+    if !level.block(pos).is(ids::LECTERN) || level.block(pos).flag(HAS_BOOK) {
         return false;
     }
     let Some(BlockEntity::Lectern(lectern)) = level.block_entity_mut(pos) else {

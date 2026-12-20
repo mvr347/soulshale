@@ -6,15 +6,15 @@ use super::{
     Behavior, closer_to_center, crop_at_max, crop_growing, global_pos, is_farmland, is_player,
     no_blocks_above, prof, same_dimension, target_is_villager,
 };
-use crate::effect::MobEffect;
 use crate::mob::Tick;
 use crate::mob::brain::behavior::{self as bh};
 use crate::mob::brain::{Activity, MemoryType as M, brain_ref};
 use soulshale_base::BlockPos;
 use soulshale_base::random::RandomSource;
+use soulshale_data::block::property::OCCUPIED;
 use soulshale_data::item::ids as items;
+use soulshale_item::effect::MobEffect;
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 pub fn behavior_check(t: &mut Tick<'_, '_>, b: &mut Behavior) -> bool {
     match b {
@@ -34,7 +34,7 @@ pub fn behavior_check(t: &mut Tick<'_, '_>, b: &mut Behavior) -> bool {
             near_job_site(t)
         }
         Behavior::HarvestFarmland { target, .. } => {
-            if !t.env.rules.bool(crate::survival::rules::Rule::MOB_GRIEFING) {
+            if !t.env.rules.bool(crate::rules::Rule::MOB_GRIEFING) {
                 return false;
             }
             if prof(t) != profession::FARMER {
@@ -92,7 +92,11 @@ pub fn behavior_check(t: &mut Tick<'_, '_>, b: &mut Behavior) -> bool {
         Behavior::MakeLove { .. } => breeding_possible(t),
         Behavior::Celebrate => {
             let pos = t.block_pos();
-            let victory = t.ents.raids.raid_at(pos).is_some_and(|r| r.is_victory());
+            let victory = t
+                .ents
+                .raids
+                .raid_at(pos)
+                .is_some_and(crate::state::raid::Raid::is_victory);
             victory && no_blocks_above(t, pos)
         }
         _ => true,
@@ -177,7 +181,8 @@ pub(super) fn nearest_hero(t: &Tick<'_, '_>) -> Option<EntityId> {
 
 /// `#villager_babies_can_jump_on_bed`.
 pub(super) fn is_jumpable(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
-    crate::block::place::tags::VILLAGER_BABIES_CAN_JUMP_ON_BED.has(t.level.block(pos))
+    crate::block::place::tags::VILLAGER_BABIES_CAN_JUMP_ON_BED
+        .has(t.level.game_data(), t.level.block(pos))
 }
 
 pub(super) fn on_or_over_bed(t: &Tick<'_, '_>) -> bool {
@@ -202,7 +207,9 @@ fn sleep_ok(t: &Tick<'_, '_>) -> bool {
         }
     }
     let state = t.level.block(home.pos);
-    closer_to_center(home.pos, t.pos(), 2.0) && v::is_villager_bed(state) && !state.flag("occupied")
+    closer_to_center(home.pos, t.pos(), 2.0)
+        && v::is_villager_bed(t.level.game_data(), state)
+        && !state.flag(OCCUPIED)
 }
 
 fn breeding_possible(t: &Tick<'_, '_>) -> bool {

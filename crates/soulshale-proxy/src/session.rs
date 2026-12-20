@@ -1,5 +1,5 @@
 //! A player's session after login: relays packet bodies between the client and its backend,
-//! handles the proxy's commands and the BungeeCord plugin channel, switches servers through
+//! handles the proxy's commands and the `BungeeCord` plugin channel, switches servers through
 //! Vanilla's reconfiguration and falls back to the next server when a backend is lost.
 //!
 //! Only the few packets the proxy acts on are decoded; everything else is passed on as the
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use soulshale_protocol::codec::{Decode, Reader, write_varint};
-use soulshale_protocol::commands::{NodeKind, Parser, ParserProps, StringKind};
+use soulshale_protocol::commands::{NodeKind, Parser, StringKind, Suggestions};
 use soulshale_protocol::frame::RawFrame;
 use soulshale_protocol::ids;
 use soulshale_protocol::packets::{configuration as cfg, play};
@@ -395,7 +395,7 @@ impl Session {
                 }
                 result = join_pending(self.pending.as_mut()) => {
                     if let Some(p) = self.pending.take() {
-                        self.connected(p.name, p.kind, result)?;
+                        self.connected(&p.name, p.kind, result)?;
                     }
                 }
                 Some(order) = self.orders.recv() => self.order(order)?,
@@ -496,9 +496,8 @@ impl Session {
                 self.client_rx.set_state(State::Play);
             }
             (Phase::Config, C_CFG_INFO) => self.store_info()?,
-            (Phase::Config, _) => self.store_brand()?,
+            (Phase::Config, _) | (_, C_PLAY_PAYLOAD) => self.store_brand()?,
             (_, C_PLAY_INFO) => self.store_info()?,
-            (_, C_PLAY_PAYLOAD) => self.store_brand()?,
             (Phase::AwaitAck, C_PLAY_ACK) => {
                 self.phase = Phase::Config;
                 self.client_rx.set_state(State::Configuration);
@@ -559,10 +558,7 @@ impl Session {
                 }
             }
             // Answers on these channels come from the proxy only (backends trust them).
-            Ok(c)
-                if c.as_str() == bungee::CHANNEL
-                    || c.as_str() == soulshale_net::PROXY_VANISH_CHANNEL =>
-            {
+            Ok(c) if c.as_str() == bungee::CHANNEL => {
                 return Ok(());
             }
             Ok(c) if c.as_str() == "minecraft:register" => {
@@ -702,11 +698,6 @@ impl Session {
                         let line = String::from_utf8_lossy(pr.take_rest()).into_owned();
                         self.server_command(&line)?;
                     }
-                    Ok(c) if c.as_str() == soulshale_net::PROXY_VANISH_CHANNEL => {
-                        if let [state] = pr.take_rest() {
-                            self.vanished_here(*state != 0)?;
-                        }
-                    }
                     _ => self.client_tx.body(&self.scratch)?,
                 }
             }
@@ -826,13 +817,9 @@ impl Session {
                 tree.nodes.push(soulshale_protocol::commands::Node {
                     kind: NodeKind::Argument {
                         name: name.to_owned(),
-                        parser: Parser {
-                            name: "brigadier:string",
-                            props: ParserProps::String(kind),
-                        },
+                        parser: Parser::string(kind),
                         suggestions: (kind == StringKind::SingleWord)
-                            .then(|| Identifier::new("minecraft:ask_server").ok())
-                            .flatten(),
+                            .then(|| Suggestions::named("minecraft:ask_server")),
                     },
                     executable: true,
                     restricted: false,
@@ -975,19 +962,9 @@ impl Session {
                 self.client_tx.send(&play::clientbound::Transfer {
                     host: host.to_string(),
                     port: i32::from(port),
+                    properties: Vec::new(),
                 })?;
                 Err(End::Transferred)
-            }
-            Control::Vanish(on) => {
-                if self.phase == Phase::Play
-                    && let Some(b) = self.backend.as_mut()
-                {
-                    b.tx.send(&play::serverbound::CustomPayload {
-                        channel: Identifier::new(soulshale_net::PROXY_VANISH_CHANNEL)?,
-                        data: RawBytes(vec![u8::from(on)]),
-                    })?;
-                }
-                self.vanish_note(on)
             }
             Control::Payload(data) => {
                 if self.phase == Phase::Play
@@ -1003,7 +980,7 @@ impl Session {
         }
     }
 
-    /// A request of the backend on the BungeeCord channel.
+    /// A request of the backend on the `BungeeCord` channel.
     fn bungee(&mut self, data: &[u8]) -> Result<(), End> {
         let server = self.backend.as_ref().map(|b| Arc::clone(&b.name));
         let me = bungee::Me {
@@ -1029,7 +1006,7 @@ impl Session {
         let current = self.backend.as_ref().map(|b| Arc::clone(&b.name));
         let mut counts = vec![0usize; config.servers.len()];
         if let Ok(players) = self.shared.players.lock() {
-            for p in players.values().filter(|p| !p.vanished) {
+            for p in players.values() {
                 let Some(server) = p.server.as_deref() else {
                     continue;
                 };
@@ -1220,12 +1197,7 @@ impl Session {
         let mut world = None;
         let (address, on_demand) = match config.servers.get(&*name) {
             Some(address) => (address.clone(), config.on_demand.get(&*name).cloned()),
-            None => match self
-                .shared
-                .worlds
-                .as_ref()
-                .and_then(|w| w.target(&name, !standing.vanished))
-            {
+            None => match self.shared.worlds.as_ref().and_then(|w| w.target(&name)) {
                 Some(Ok(target)) => {
                     world = self.shared.worlds.clone().map(|w| (w, target.owner));
                     (target.address, Some(target.settings))
@@ -1315,7 +1287,7 @@ impl Session {
 
     fn connected(
         &mut self,
-        name: Arc<str>,
+        name: &str,
         kind: Kind,
         result: Result<Backend, Refusal>,
     ) -> Result<(), End> {
@@ -1346,11 +1318,11 @@ impl Session {
                     self.player.profile.name,
                     why.plain()
                 );
-                let line = self.note_refusal("Could not connect to", &name, why);
+                let line = self.note_refusal("Could not connect to", name, why);
                 match kind {
                     Kind::Switch if self.phase != Phase::Limbo => self.chat(line),
                     Kind::Switch | Kind::Join | Kind::Fallback => {
-                        if self.connect_next(kind, Some(&name)) {
+                        if self.connect_next(kind, Some(name)) {
                             Ok(())
                         } else {
                             Err(self.refused())

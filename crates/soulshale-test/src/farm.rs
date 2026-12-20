@@ -1,7 +1,7 @@
 //! Farm-rate and dupe check for non-`vanilla` profiles (#799).
 //!
 //! The parity suite runs everything in the `vanilla` profile, so it does not see what a
-//! deviation of `paper` (or any other profile) does to farms. This check runs the farm and
+//! deviation of `balanced` (or any other profile) does to farms. This check runs the farm and
 //! contraption worlds of the parity corpus (`cargo xtask parity farms`) in Soulshale with a
 //! profile and extra configuration and compares the items in the observed region after the last
 //! tick, per item kind, with Vanilla's run of the same scenario:
@@ -345,6 +345,19 @@ pub fn run(
         }
         Ok((vanilla, runs))
     })();
+    // A region without items in Vanilla's run (misplaced, or the farm does not run) leaves
+    // nothing to compare: every count would be 0 and pass (#1036).
+    let runs = runs.and_then(|(vanilla, runs)| {
+        if vanilla.is_empty() {
+            Err(format!(
+                "no items in the region after Vanilla's run of {} ticks: the region is misplaced \
+                 or the farm does not run, nothing to compare",
+                scenario.ticks
+            ))
+        } else {
+            Ok((vanilla, runs))
+        }
+    });
     let (vanilla, runs) = match runs {
         Ok(r) => r,
         Err(e) => {
@@ -381,11 +394,6 @@ pub fn run(
             let _ = write!(result.text, " {a} | {} |", j.text());
         }
         result.text.push('\n');
-    }
-    if vanilla.is_empty() {
-        result
-            .text
-            .push_str("\nNo items in the region in Vanilla's run.\n");
     }
     result
 }

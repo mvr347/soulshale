@@ -1,10 +1,11 @@
-//! Providers for replaceable systems: chunk generators, populators and the permission
-//! provider. Register them in `load`; at most one plugin provides each slot.
+//! Providers for replaceable systems: chunk generators, populators, the permission provider
+//! and the player data store. Register them in `load`; at most one plugin provides each slot.
 
 use std::ffi::c_void;
 
 use soulshale_abi::slots::{
-    GenChunk, GenStepMask, GenWorld, GeneratorSpec, PopulatorSpec, generator_flag,
+    GenChunk, GenStepMask, GenWorld, GeneratorSpec, PlayerDataSpec, PlayerDataWorld, PopulatorSpec,
+    generator_flag, player_record,
 };
 use soulshale_abi::{self as abi, Status, Uuid, status};
 
@@ -89,13 +90,13 @@ impl GenChunkView<'_> {
     /// The numeric block state ids (index `((y - min_y) * w + z) * w + x`, `w = 16 * (2r + 1)`).
     pub fn blocks(&mut self) -> &mut [u32] {
         // SAFETY: the host's array is valid and exclusive during the call.
-        unsafe { crate::event::slice_mut(self.raw.blocks) }
+        unsafe { self.raw.blocks.as_mut_slice() }
     }
 
     /// The numeric biome ids of the 4×4×4 cells.
     pub fn biomes(&mut self) -> &mut [u32] {
         // SAFETY: as above.
-        unsafe { crate::event::slice_mut(self.raw.biomes) }
+        unsafe { self.raw.biomes.as_mut_slice() }
     }
 
     /// The width of the arrays in blocks.
@@ -191,7 +192,7 @@ pub fn generator(
             let (g, chunks) = unsafe {
                 (
                     &*instance.cast::<Box<dyn ChunkGenerator>>(),
-                    crate::event::slice(chunks),
+                    chunks.as_slice(),
                 )
             };
             let mut views: Vec<GenChunkView<'_>> =
@@ -212,6 +213,9 @@ pub fn generator(
         destroy,
         steps,
         run_step,
+        biomes: None,
+        populate: None,
+        populate_with_data: None,
     };
     raw::slots::generator(&spec)
 }
@@ -235,7 +239,7 @@ pub fn populator(
                 (
                     &*user.cast::<Box<Populate>>(),
                     world.as_ref(),
-                    crate::event::slice(chunks),
+                    chunks.as_slice(),
                 )
             };
             let Some(world) = world else {
@@ -301,4 +305,165 @@ pub fn permission_provider(
     // SAFETY: the provider box is never freed: providers live as long as the process.
     let user = unsafe { raw::RawPtr::new(user.cast_const().cast()) };
     raw::slots::permissions(provide, user)
+}
+
+/// The records of a player in a player data store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerRecord {
+    /// Its data: named NBT (uncompressed) in Vanilla's player file layout.
+    Data,
+    /// Its statistics: UTF-8 JSON.
+    Stats,
+    /// Its advancements: UTF-8 JSON.
+    Advancements,
+}
+
+/// The world whose players a [`PlayerDataStore`] keeps.
+#[derive(Debug)]
+pub struct PlayerDataWorldView<'a> {
+    raw: &'a PlayerDataWorld,
+}
+
+impl<'a> PlayerDataWorldView<'a> {
+    /// `level-name`.
+    pub fn name(&self) -> &'a str {
+        // SAFETY: the host's string is valid during the call.
+        unsafe { str(self.raw.name) }
+    }
+
+    /// The world's folder.
+    pub fn dir(&self) -> &'a str {
+        // SAFETY: as above.
+        unsafe { str(self.raw.dir) }
+    }
+}
+
+/// Where the server keeps its players' records instead of the world's files. Reads come from
+/// any thread, also while a write runs; writes come one after another in the server's order
+/// from one thread that is never a tick's. `Ok(None)` is "no such record"; every failure is an
+/// `Err` (the player's join is then refused and nothing is written over the record). Joins
+/// wait for `read`: answer fast or from a cache.
+pub trait PlayerDataStore: Send + Sync + 'static {
+    /// Opens the store, once at startup before any other call.
+    fn open(&self, world: &PlayerDataWorldView<'_>) -> Result<()>;
+    /// A record of `player`.
+    fn read(&self, player: Uuid, record: PlayerRecord) -> Result<Option<Vec<u8>>>;
+    /// Replaces a record of `player`.
+    fn write(&self, player: Uuid, record: PlayerRecord, data: &[u8]) -> Result<()>;
+    /// The players with a [`PlayerRecord::Data`] record.
+    fn known(&self) -> Result<Vec<Uuid>>;
+    /// The server stops: after the last write (and after the plugin's `disable`).
+    fn close(&self) {}
+}
+
+fn player_record(record: u32) -> Option<PlayerRecord> {
+    match record {
+        player_record::DATA => Some(PlayerRecord::Data),
+        player_record::STATS => Some(PlayerRecord::Stats),
+        player_record::ADVANCEMENTS => Some(PlayerRecord::Advancements),
+        _ => None,
+    }
+}
+
+/// Becomes the server's player data store (declare `provides = ["player-data"]`).
+pub fn player_data(store: impl PlayerDataStore) -> Result<()> {
+    type Store = Box<dyn PlayerDataStore>;
+    unsafe extern "C" fn open(user: *mut c_void, world: *const PlayerDataWorld) -> Status {
+        guard(|| {
+            // SAFETY: `user` is the store; the record is valid for the call.
+            let (store, world) = unsafe { (&*user.cast::<Store>(), world.as_ref()) };
+            let Some(raw) = world else {
+                return status::INVALID_ARGUMENT;
+            };
+            match store.open(&PlayerDataWorldView { raw }) {
+                Ok(()) => status::OK,
+                Err(e) => {
+                    raw::log(
+                        abi::log_level::ERROR,
+                        &format!("opening the player data store failed: {e}"),
+                    );
+                    e.status()
+                }
+            }
+        })
+    }
+    unsafe extern "C" fn read(
+        user: *mut c_void,
+        player: Uuid,
+        record: u32,
+        out: *const abi::ByteSink,
+    ) -> Status {
+        guard(|| {
+            // SAFETY: `user` is the store; the sink is valid for the call.
+            let (store, out) = unsafe { (&*user.cast::<Store>(), out.as_ref()) };
+            let (Some(out), Some(record)) = (out, player_record(record)) else {
+                return status::UNSUPPORTED;
+            };
+            match store.read(player, record) {
+                Ok(Some(bytes)) => {
+                    // SAFETY: the sink's function takes its own state and the bytes for the
+                    // call.
+                    unsafe { (out.write)(out.state, abi::Bytes::new(&bytes)) };
+                    status::OK
+                }
+                Ok(None) => status::OK,
+                Err(e) => e.status(),
+            }
+        })
+    }
+    unsafe extern "C" fn write(
+        user: *mut c_void,
+        player: Uuid,
+        record: u32,
+        data: abi::Bytes,
+    ) -> Status {
+        guard(|| {
+            // SAFETY: `user` is the store; the bytes are valid for the call.
+            let (store, data) = unsafe { (&*user.cast::<Store>(), data.as_slice()) };
+            let Some(record) = player_record(record) else {
+                return status::UNSUPPORTED;
+            };
+            match store.write(player, record, data) {
+                Ok(()) => status::OK,
+                Err(e) => e.status(),
+            }
+        })
+    }
+    unsafe extern "C" fn known(user: *mut c_void, out: *const abi::ListSink<Uuid>) -> Status {
+        guard(|| {
+            // SAFETY: `user` is the store; the sink is valid for the call.
+            let (store, out) = unsafe { (&*user.cast::<Store>(), out.as_ref()) };
+            let Some(out) = out else {
+                return status::INVALID_ARGUMENT;
+            };
+            match store.known() {
+                Ok(players) => {
+                    for player in players {
+                        // SAFETY: the host's sink is valid for the call and copies the record.
+                        unsafe { (out.push)(out.state, &raw const player) };
+                    }
+                    status::OK
+                }
+                Err(e) => e.status(),
+            }
+        })
+    }
+    unsafe extern "C" fn close(user: *mut c_void) {
+        let _ = guard(|| {
+            // SAFETY: `user` is the store.
+            unsafe { &*user.cast::<Store>() }.close();
+            status::OK
+        });
+    }
+    let user: *mut Store = Box::into_raw(Box::new(Box::new(store)));
+    let spec = PlayerDataSpec {
+        size: soulshale_abi::size_of::<PlayerDataSpec>(),
+        user: user.cast(),
+        open,
+        read,
+        write,
+        known,
+        close: Some(close),
+    };
+    raw::slots::player_data(&spec)
 }

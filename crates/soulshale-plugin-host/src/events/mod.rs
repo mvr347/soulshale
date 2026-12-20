@@ -14,10 +14,12 @@ use crate::{Inner, PluginHost};
 
 pub(crate) mod bus;
 mod game;
+mod server_events;
 
 use bus::record;
 pub(crate) use bus::{Events, Slot};
 pub use game::GameEvent;
+pub use server_events::PingStatus;
 
 fn uuid(v: Option<u128>) -> abi::Uuid {
     v.map_or(abi::Uuid::NIL, abi::Uuid::from_u128)
@@ -85,7 +87,7 @@ impl PluginHost {
             return None;
         }
         let index = world.handle().index;
-        let slot = TextSlot::new();
+        let slot = TextSlot::display();
         self.inner.fire_kind(
             kind,
             Some(world),
@@ -187,7 +189,7 @@ impl PluginHost {
             return None;
         }
         let advancement = abi::Str::new(advancement);
-        let slot = TextSlot::new();
+        let slot = TextSlot::display();
         self.inner.fire_kind(
             kind,
             None,
@@ -245,7 +247,12 @@ impl PluginHost {
         if !self.wants(kind) {
             return TextDecision::default();
         }
-        let slot = TextSlot::new();
+        // A replaced command runs instead of the recorded one; chat is only shown.
+        let slot = if kind == event::PLAYER_COMMAND {
+            TextSlot::new()
+        } else {
+            TextSlot::display()
+        };
         let (name, text) = (abi::Str::new(name), abi::Str::new(text));
         let cancelled = self.inner.fire_kind(
             kind,
@@ -447,6 +454,8 @@ impl PluginHost {
                         against: block_pos(placed.map_or(pos, |p| p.against)),
                         hand: placed.map_or(0, |p| p.hand),
                         item: conv.item(placed.map_or("", |p| p.item)),
+                        experience: 0,
+                        drop_items: 1,
                     }
                 );
             },
@@ -482,6 +491,8 @@ pub enum NewText {
 struct SlotText {
     text: Option<NewText>,
     line: bool,
+    /// Only shown (a message), no change of the simulation.
+    display: bool,
 }
 
 /// Collects the last text set through a text out record.
@@ -492,7 +503,20 @@ pub(crate) struct TextSlot {
 
 impl TextSlot {
     pub(crate) fn new() -> TextSlot {
-        let mut text = Box::new(SlotText::default());
+        Self::with(false)
+    }
+
+    /// A slot for a text that is only shown (chat, messages): setting it changes nothing a
+    /// session replay compares.
+    pub(crate) fn display() -> TextSlot {
+        Self::with(true)
+    }
+
+    fn with(display: bool) -> TextSlot {
+        let mut text = Box::new(SlotText {
+            display,
+            ..SlotText::default()
+        });
         let state = std::ptr::from_mut::<SlotText>(&mut *text).cast();
         TextSlot {
             record: abi::TextOut {
@@ -521,10 +545,8 @@ impl TextSlot {
 
     /// Sets the text as a handler would.
     pub(crate) fn set(&mut self, text: NewText) {
-        *self.text = SlotText {
-            text: Some(text),
-            line: false,
-        };
+        self.text.text = Some(text);
+        self.text.line = false;
     }
 }
 
@@ -536,7 +558,7 @@ unsafe extern "C" fn set_text(state: *mut c_void, text: abi::Str, format: u32) {
             return;
         };
         // SAFETY: the plugin's string is valid for the call.
-        let Some(text) = (unsafe { crate::context::str_checked(text) }) else {
+        let Some(text) = (unsafe { text.to_str() }) else {
             return;
         };
         let text = match format {
@@ -544,10 +566,11 @@ unsafe extern "C" fn set_text(state: *mut c_void, text: abi::Str, format: u32) {
             abi::text_format::JSON | ev::chat_format::CHAT_LINE => NewText::Json(text.to_owned()),
             _ => return,
         };
-        *slot = SlotText {
-            text: Some(text),
-            line: format == ev::chat_format::CHAT_LINE,
-        };
+        if !slot.display {
+            bus::note_out_write();
+        }
+        slot.text = Some(text);
+        slot.line = format == ev::chat_format::CHAT_LINE;
     }));
 }
 

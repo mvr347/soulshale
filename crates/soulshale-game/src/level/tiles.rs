@@ -41,7 +41,6 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
 
 use soulshale_base::hash::FxHashMap;
 use soulshale_base::random::{LegacyRandom, RandomSource};
@@ -85,6 +84,10 @@ impl std::fmt::Debug for TileRun<'_> {
     }
 }
 
+/// The most tiles in the box around the chunks for which [`TileRun::group`] indexes the
+/// tiles in a grid instead of a map.
+const GRID_CELLS: i64 = 1 << 16;
+
 /// Jobs per thread the planner aims for: enough that uneven jobs balance out, few enough that
 /// cold tiles share a job.
 const JOBS_PER_THREAD: u64 = 4;
@@ -112,6 +115,7 @@ pub struct TileReply<T> {
     /// The tile.
     pub tile: TilePos,
     /// Who worked it out.
+    #[allow(dead_code, reason = "shown in the reply's debug output")]
     pub owner: OwnerId,
     /// What the tile wants to change.
     pub changes: T,
@@ -200,6 +204,14 @@ impl TilePos {
     /// The tile of a chunk.
     #[inline]
     pub fn of(chunk: ChunkPos, size: i32) -> TilePos {
+        // A power of two (the usual sizes) divides by a shift, which floors like `div_euclid`.
+        if size > 0 && size & (size - 1) == 0 {
+            let shift = size.trailing_zeros();
+            return TilePos {
+                x: chunk.x >> shift,
+                z: chunk.z >> shift,
+            };
+        }
         TilePos {
             x: chunk.x.div_euclid(size),
             z: chunk.z.div_euclid(size),
@@ -245,14 +257,66 @@ impl<'a> TileRun<'a> {
     /// `chunks`; a tile's job sorts them ([`sort_chunks`]) so the result does not depend on it.
     pub(crate) fn group(&self, chunks: &[ChunkPos]) -> Vec<(TilePos, Vec<ChunkPos>)> {
         let size = self.size.max(1);
-        let mut index: FxHashMap<TilePos, usize> = FxHashMap::default();
-        let mut tiles: Vec<(TilePos, Vec<ChunkPos>)> = Vec::new();
-        for &chunk in chunks {
-            let tile = TilePos::of(chunk, size);
-            let i = *index.entry(tile).or_insert_with(|| {
-                tiles.push((tile, Vec::new()));
-                tiles.len() - 1
-            });
+        // Two passes, so each tile's list is allocated once at its size.
+        let mut counts: Vec<(TilePos, usize)> = Vec::new();
+        // `entry` is the tile's index in `counts`, `usize::MAX` before its first chunk.
+        let mut slot = |tile: TilePos, entry: &mut usize| -> usize {
+            if *entry == usize::MAX {
+                counts.push((tile, 0));
+                *entry = counts.len() - 1;
+            }
+            counts[*entry].1 += 1;
+            *entry
+        };
+        // The tiles' indices in a grid over the box of the tiles when it is small (the chunks
+        // around the players usually are), else in a map.
+        let tile_of = |c: &ChunkPos| TilePos::of(*c, size);
+        let (mut lo, mut hi) = (
+            TilePos {
+                x: i32::MAX,
+                z: i32::MAX,
+            },
+            TilePos {
+                x: i32::MIN,
+                z: i32::MIN,
+            },
+        );
+        for tile in chunks.iter().map(tile_of) {
+            (lo.x, lo.z, hi.x, hi.z) = (
+                lo.x.min(tile.x),
+                lo.z.min(tile.z),
+                hi.x.max(tile.x),
+                hi.z.max(tile.z),
+            );
+        }
+        let width = i64::from(hi.x) - i64::from(lo.x) + 1;
+        let cells = width.saturating_mul(i64::from(hi.z) - i64::from(lo.z) + 1);
+        let of: Vec<usize> = if !chunks.is_empty() && cells <= GRID_CELLS {
+            let mut grid = vec![usize::MAX; usize::try_from(cells).unwrap_or(0)];
+            chunks
+                .iter()
+                .map(|c| {
+                    let tile = tile_of(c);
+                    let cell = (i64::from(tile.z) - i64::from(lo.z)) * width + i64::from(tile.x)
+                        - i64::from(lo.x);
+                    slot(tile, &mut grid[usize::try_from(cell).unwrap_or(0)])
+                })
+                .collect()
+        } else {
+            let mut index: FxHashMap<TilePos, usize> = FxHashMap::default();
+            chunks
+                .iter()
+                .map(|c| {
+                    let tile = tile_of(c);
+                    slot(tile, index.entry(tile).or_insert(usize::MAX))
+                })
+                .collect()
+        };
+        let mut tiles: Vec<(TilePos, Vec<ChunkPos>)> = counts
+            .into_iter()
+            .map(|(tile, n)| (tile, Vec::with_capacity(n)))
+            .collect();
+        for (&chunk, &i) in chunks.iter().zip(&of) {
             tiles[i].1.push(chunk);
         }
         tiles.sort_unstable_by_key(|t| t.0);
@@ -305,7 +369,7 @@ impl<'a> TileRun<'a> {
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
                 if let Some(item) = item {
-                    let start = Instant::now();
+                    let start = soulshale_platform::time::now();
                     let changes = job(positions[i], item);
                     let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                     *output[i].lock().unwrap_or_else(PoisonError::into_inner) =
@@ -627,8 +691,8 @@ mod tests {
     use super::*;
     use crate::level::tests::flat_level;
     use crate::level::update;
+    use soulshale_block::StateExt;
     use soulshale_data::block::ids;
-    use soulshale_worldgen::behaviour::StateExt;
 
     /// A fork on real threads: every job on its own thread.
     pub(crate) fn threaded_fork(n: usize, job: &(dyn Fn(usize) + Sync)) {
@@ -826,8 +890,8 @@ mod tests {
         assert!(!run(fork).applies(&one_tile));
         assert!(run(fork).applies(&[ChunkPos::new(0, 0), ChunkPos::new(2, 1)]));
         // The tiled round draws from other streams.
-        assert!(with(run(fork), false) != serial);
+        assert_ne!(with(run(fork), false), serial);
         // A synchronous load at the border of the loaded chunks: still tiled, same result.
-        assert!(with(run(fork), true) == with(run(fork), false));
+        assert_eq!(with(run(fork), true), with(run(fork), false));
     }
 }

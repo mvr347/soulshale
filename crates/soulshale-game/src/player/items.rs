@@ -12,61 +12,27 @@ use soulshale_protocol::packets::play::clientbound::{OpenBook, SoundSource};
 use soulshale_protocol::packets::play::serverbound::Hand;
 use soulshale_world::entity::EntityId;
 
-use crate::entities::Entities;
 use crate::item::{self, ItemStack};
-use crate::level::Level;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 use crate::stats::{Stat, StatType};
-use crate::survival::player::Env;
 use crate::survival::{Effect, play_sound, sound_seed};
-
-/// One `minecraft:instrument` entry (`Instrument`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Instrument {
-    /// `sound_event` id.
-    pub sound: String,
-    /// `use_duration` in seconds.
-    pub use_duration: f32,
-    /// `range` in blocks.
-    pub range: f32,
-    /// `durability_damage`.
-    pub durability_damage: i32,
-}
-
-impl Instrument {
-    /// Reads a registry entry.
-    pub fn from_json(json: &serde_json::Value) -> Option<Instrument> {
-        let sound = match json.get("sound_event")? {
-            serde_json::Value::String(s) => s.clone(),
-            other => other.get("sound_id")?.as_str()?.to_owned(),
-        };
-        #[allow(
-            clippy::as_conversions,
-            clippy::cast_possible_truncation,
-            reason = "Java's primitive cast"
-        )]
-        Some(Instrument {
-            sound,
-            use_duration: json.get("use_duration")?.as_f64()? as f32,
-            range: json.get("range")?.as_f64()? as f32,
-            durability_damage: json
-                .get("durability_damage")
-                .and_then(serde_json::Value::as_i64)
-                .and_then(|v| i32::try_from(v).ok())
-                .unwrap_or(0),
-        })
-    }
-}
+pub use soulshale_gamedata::instrument::Instrument;
 
 /// The `instrument` of a stack: a registry entry or a direct one; a goat horn without a patch
 /// has its default `ponder_goat_horn`.
-pub fn instrument(stack: &ItemStack) -> Option<Instrument> {
+pub fn instrument(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    stack: &ItemStack,
+) -> Option<Instrument> {
     let Some(value) = stack.component(ids::INSTRUMENT) else {
         if stack.item != soulshale_data::item::ids::GOAT_HORN.0
             || stack.patch().is_some_and(|p| p.is_removed(ids::INSTRUMENT))
         {
             return None;
         }
-        let data = super::play::game_data()?;
+        let data = game_data?;
         let id = *data
             .holder_set("minecraft:instrument", "minecraft:ponder_goat_horn")
             .first()?;
@@ -75,7 +41,7 @@ pub fn instrument(stack: &ItemStack) -> Option<Instrument> {
     let mut r = Reader::new(value);
     let id = r.varint().ok()?;
     if id != 0 {
-        let data = super::play::game_data()?;
+        let data = game_data?;
         return data
             .instruments
             .get(usize::try_from(id.checked_sub(1)?).ok()?)
@@ -105,13 +71,13 @@ pub fn instrument(stack: &ItemStack) -> Option<Instrument> {
 }
 
 /// `InstrumentItem.getUseDuration`: `floor(use_duration * 20)`.
-pub fn instrument_use_ticks(stack: &ItemStack) -> i32 {
+pub fn instrument_use_ticks(data: Option<&soulshale_gamedata::GameData>, stack: &ItemStack) -> i32 {
     #[allow(
         clippy::as_conversions,
         clippy::cast_possible_truncation,
         reason = "Java's primitive cast"
     )]
-    instrument(stack).map_or(0, |i| (i.use_duration * 20.0).floor() as i32)
+    instrument(data, stack).map_or(0, |i| (i.use_duration * 20.0).floor() as i32)
 }
 
 fn hand_index(ents: &Entities, player: EntityId, hand: Hand) -> usize {
@@ -179,10 +145,11 @@ pub fn drop_from_player(
         p.stats
             .award(Stat::of(StatType::Dropped, stack.item), stack.count);
         p.stats.award(crate::stats::custom::DROP, 1);
-        crate::gameplay_events::fire_player_stats(ents, player);
+        crate::gameplay_events::fire_player_stats(env.hook_world.level, ents, player);
     }
-    let (uuid, y_rot, _, item_random) = crate::mob::new_item_entity();
+    let (uuid, y_rot, _, item_random) = crate::seeds::new_item_entity(env.seeds);
     env.out.push(Effect::DropItem {
+        dropper: None,
         random: item_random,
         uuid,
         pos: Vec3::new(pos.x, eye_y, pos.z),
@@ -244,7 +211,7 @@ pub fn use_item(
         return true;
     }
     if id == items::KNOWLEDGE_BOOK {
-        use_knowledge_book(ents, player, hand, &stack, creative);
+        use_knowledge_book(env.data, ents, player, hand, &stack, creative);
         return true;
     }
     if id == items::MAP {
@@ -260,17 +227,17 @@ pub fn use_item(
             SoundSource::Players,
             1.0,
             1.0,
-            sound_seed(),
+            sound_seed(env.seeds),
         );
         award_used(ents, player, stack.item);
         super::using::start(ents, env, network_ids, player, hand);
         return true;
     }
-    if instrument(&stack).is_some() {
+    if instrument(env.data, &stack).is_some() {
         use_instrument(ents, env, network_ids, player, hand, &stack, creative, pos);
         return true;
     }
-    if crate::bundle::has_contents(&stack) {
+    if soulshale_item::bundle::has_contents(&stack) {
         super::using::start(ents, env, network_ids, player, hand);
         return true;
     }
@@ -279,6 +246,7 @@ pub fn use_item(
 
 /// `KnowledgeBookItem.use`: consumed; its recipes are unlocked when all exist.
 fn use_knowledge_book(
+    game_data: Option<&soulshale_gamedata::GameData>,
     ents: &mut Entities,
     player: EntityId,
     hand: Hand,
@@ -295,17 +263,13 @@ fn use_knowledge_book(
         if let Some(soulshale_nbt::Tag::List(list)) = tag {
             for t in &list.0 {
                 if let soulshale_nbt::Tag::String(id) = t {
-                    recipes.push(if id.contains(':') {
-                        id.clone()
-                    } else {
-                        format!("minecraft:{id}")
-                    });
+                    recipes.push(soulshale_data::registry::qualify(id).into_owned());
                 }
             }
         }
     }
     let i = hand_index(ents, player, hand);
-    let kinds = [soulshale_abi::events::event::RECIPE_DISCOVER];
+    let kinds = [crate::hooks::EventKind::RecipeDiscover];
     super::with_player_hooks(ents, player, &kinds, |p, events| {
         // `consume(1, player)`.
         if !creative && let Some(s) = p.inventory.get_mut(i) {
@@ -314,7 +278,7 @@ fn use_knowledge_book(
         if recipes.is_empty() {
             return;
         }
-        let Some(data) = super::play::game_data() else {
+        let Some(data) = game_data else {
             return;
         };
         if let Some(missing) = recipes.iter().find(|r| !data.recipes.book.contains(r)) {
@@ -322,7 +286,7 @@ fn use_knowledge_book(
             return;
         }
         let refs: Vec<&str> = recipes.iter().map(String::as_str).collect();
-        p.unlock_recipes(events, &refs);
+        p.unlock_recipes(game_data, events, &refs);
         p.stats.award(Stat::of(StatType::Used, stack.item), 1);
     });
 }
@@ -355,6 +319,7 @@ fn use_empty_map(
         p.inventory.get(i).clone()
     };
     crate::survival::play_entity_sound(
+        env.seeds,
         env.out,
         ents,
         None,
@@ -388,11 +353,12 @@ fn use_instrument(
     creative: bool,
     pos: Vec3,
 ) {
-    let Some(instrument) = instrument(stack) else {
+    let Some(instrument) = instrument(env.data, stack) else {
         return;
     };
     super::using::start(ents, env, network_ids, player, hand);
     crate::survival::play_entity_sound(
+        env.seeds,
         env.out,
         ents,
         Some(player),
@@ -407,14 +373,13 @@ fn use_instrument(
     let Some(p) = ents.player_mut(player) else {
         return;
     };
-    p.survival.game_events.push((
-        crate::level::game_event::events().instrument_play,
-        pos,
-        None,
-    ));
+    p.survival
+        .game_events
+        .push((crate::game_events::events().instrument_play, pos, None));
     // `hurtAndBreak(durabilityDamage, player, hand)`.
     let change = if instrument.durability_damage > 0 {
         crate::durability::change_by(
+            env.data,
             p.inventory.get(i),
             instrument.durability_damage,
             creative,
@@ -476,7 +441,7 @@ pub fn bundle_use_tick(
     let Some(bundle) = p.inventory.get_mut(i) else {
         return;
     };
-    let Some(mut contents) = crate::bundle::Contents::of(bundle, selection) else {
+    let Some(mut contents) = soulshale_item::bundle::Contents::of(bundle, selection) else {
         return;
     };
     let Some(removed) = contents.remove_one() else {
@@ -496,7 +461,7 @@ pub fn bundle_use_tick(
         SoundSource::Players,
         0.8,
         pitch,
-        sound_seed(),
+        sound_seed(env.seeds),
     );
     drop_from_player(ents, env, player, removed, true);
     // `playDropContentsSound` at the block position, for everyone.
@@ -514,7 +479,7 @@ pub fn bundle_use_tick(
         SoundSource::Players,
         0.8,
         pitch,
-        sound_seed(),
+        sound_seed(env.seeds),
     );
     award_used(ents, player, bundle_item);
 }

@@ -1,12 +1,5 @@
 //! Where every entity of a world is ([`Locator`]): a generational slot table, `EntityId` →
 //! [`Loc`].
-//!
-//! A zone of a tiled round gets a copy of its own ([`Locator::zone_lease`],
-//! [`Locator::fill_from`]): its entities keep
-//! their slots with the zone's partition numbers, every other entity is invisible (its slot's
-//! generation is marked foreign, so its id misses like a stale one), and a lease of vacant
-//! slots takes the zone's spawns. The join copies the zone's slots back
-//! ([`Locator::adopt`], [`Locator::take_back`]). The world's lookups stay plain loads.
 
 use soulshale_base::slot_map::{RawKey, SlotKey};
 use soulshale_data::entity::EntityTypeId;
@@ -25,7 +18,6 @@ struct Slot {
 const VACANT: Slot = Slot {
     generation: 0,
     loc: Loc {
-        part: 0,
         row: NO_FREE,
         kind_row: 0,
         kind: EntityTypeId(0),
@@ -34,27 +26,12 @@ const VACANT: Slot = Slot {
 
 const NO_FREE: u32 = u32::MAX;
 
-/// Marks the slot of an entity outside a zone in the zone's copy: its id misses there.
-const FOREIGN: u32 = 1 << 31;
-
 /// The slot table.
 #[derive(Debug, Default)]
 pub(super) struct Locator {
     slots: Vec<Slot>,
     free_head: Option<u32>,
     len: u32,
-    /// A zone's lease of vacant slots ([`Locator::zone_copy`]); `None` for the world's.
-    lease: Option<Box<Lease>>,
-}
-
-/// The vacant slots leased to a zone, and the slots it freed.
-#[derive(Debug, Default)]
-struct Lease {
-    free: Vec<u32>,
-    freed: Vec<u32>,
-    /// Slots whose generation wrapped around when the zone freed them.
-    retired: Vec<u32>,
-    added: u32,
 }
 
 impl Locator {
@@ -77,13 +54,7 @@ impl Locator {
         (slot.generation == raw.generation()).then_some(slot)
     }
 
-    /// Whether `id` is live.
-    #[inline]
-    pub(super) fn contains(&self, id: EntityId) -> bool {
-        self.slot(id).is_some()
-    }
-
-    /// The location of `id`, `None` if it is stale (or outside the zone).
+    /// The location of `id`, `None` if it is stale.
     #[inline]
     pub(super) fn get(&self, id: EntityId) -> Option<Loc> {
         self.slot(id).map(|s| s.loc)
@@ -102,31 +73,17 @@ impl Locator {
         }
     }
 
-    /// Whether `id` is an entity outside this zone's copy (not a stale id).
-    pub(super) fn is_foreign(&self, id: EntityId) -> bool {
-        let raw = id.raw();
-        self.slots
-            .get(raw.index() as usize)
-            .is_some_and(|s| s.generation == raw.generation() ^ FOREIGN)
-    }
-
-    /// Adds an entry and returns its id; `None` when a zone's lease ran out.
+    /// Adds an entry and returns its id.
     ///
     /// # Panics
     /// When more than `u32::MAX - 1` slots would be needed.
-    pub(super) fn insert(&mut self, loc: Loc) -> Option<EntityId> {
-        let index = if let Some(lease) = &mut self.lease {
-            let index = lease.free.pop()?;
-            lease.added += 1;
-            index
-        } else {
-            self.len += 1;
-            self.take_vacant()
-        };
+    pub(super) fn insert(&mut self, loc: Loc) -> EntityId {
+        self.len += 1;
+        let index = self.take_vacant();
         let slot = &mut self.slots[index as usize];
         slot.generation = slot.generation.wrapping_add(1);
         slot.loc = loc;
-        Some(EntityId::from_raw(raw_key(index, slot.generation)))
+        EntityId::from_raw(raw_key(index, slot.generation))
     }
 
     /// A vacant slot of the world's table: the free list's first, else a new one.
@@ -136,14 +93,7 @@ impl Locator {
             self.free_head = (next != NO_FREE).then_some(next);
             return index;
         }
-        #[allow(
-            clippy::expect_used,
-            reason = "u32 rows: four billion live entries exceed any memory first"
-        )]
-        let index = u32::try_from(self.slots.len())
-            .ok()
-            .filter(|&i| i != NO_FREE)
-            .expect("entity table full");
+        let index = next_index(self.slots.len());
         self.slots.push(VACANT);
         index
     }
@@ -157,17 +107,9 @@ impl Locator {
         // is retired instead of reused, so stale ids can never become valid again.
         slot.generation = slot.generation.wrapping_add(1);
         let reuse = slot.generation != 0;
-        if let Some(lease) = &mut self.lease {
-            if reuse {
-                lease.freed.push(index);
-            } else {
-                lease.retired.push(index);
-            }
-        } else {
-            if reuse {
-                self.push_free(index);
-            }
-            self.len -= 1;
+        self.len -= 1;
+        if reuse {
+            self.push_free(index);
         }
         Some(loc)
     }
@@ -179,89 +121,25 @@ impl Locator {
         }
     }
 
-    /// Vacant slots left in a zone's lease (`usize::MAX` for the world's table).
-    #[inline]
-    pub(super) fn lease_left(&self) -> usize {
-        self.lease.as_ref().map_or(usize::MAX, |l| l.free.len())
-    }
-
-    /// A zone's table with `count` vacant slots of this one leased to it; empty until
-    /// [`Self::fill_from`]. This table must not add or remove entries until the zone's is
-    /// back ([`Self::adopt`], [`Self::take_back`]).
-    pub(super) fn zone_lease(&mut self, count: usize) -> Locator {
-        let mut free: Vec<u32> = (0..count).map(|_| self.take_vacant()).collect();
-        // Handed out in ascending order (the lease is popped from the back).
-        free.sort_unstable_by(|a, b| b.cmp(a));
-        Locator {
-            slots: Vec::new(),
-            free_head: None,
-            len: self.len,
-            lease: Some(Box::new(Lease {
-                free,
-                ..Lease::default()
-            })),
-        }
-    }
-
-    /// Fills a zone's table from the world's: `local` gives the zone's partition of a world
-    /// partition, `None` for partitions outside the zone (their entities become invisible).
-    pub(super) fn fill_from(&mut self, world: &Locator, local: impl Fn(u32) -> Option<u32>) {
-        self.slots.clear();
-        self.slots.extend(world.slots.iter().map(|s| {
-            if s.generation & 1 == 0 {
-                return *s;
-            }
-            match local(s.loc.part) {
-                Some(part) => Slot {
-                    generation: s.generation,
-                    loc: Loc { part, ..s.loc },
-                },
-                None => Slot {
-                    generation: s.generation ^ FOREIGN,
-                    loc: s.loc,
-                },
-            }
-        }));
-    }
-
-    /// Takes the slot of `id` from a zone's copy, in world partition `part` (an entity of the
-    /// zone at the join).
-    pub(super) fn adopt(&mut self, zone: &Locator, id: EntityId, part: u32) {
-        let index = id.raw().index() as usize;
-        if let (Some(slot), Some(from)) = (self.slots.get_mut(index), zone.slot(id)) {
-            *slot = Slot {
-                generation: from.generation,
-                loc: Loc { part, ..from.loc },
-            };
-        }
-    }
-
-    /// Takes a zone's copy back after [`Self::adopt`] took its entities: the slots it freed
-    /// become vacant here too, the unused leased ones go back into the free list, and the
-    /// count follows its additions and removals.
-    pub(super) fn take_back(&mut self, zone: &Locator) {
-        let Some(lease) = &zone.lease else {
-            return;
-        };
-        let removed = u32::try_from(lease.freed.len() + lease.retired.len()).unwrap_or(u32::MAX);
-        self.len = (self.len + lease.added).saturating_sub(removed);
-        for &index in lease.freed.iter().chain(&lease.retired) {
-            if let (Some(slot), Some(from)) = (
-                self.slots.get_mut(index as usize),
-                zone.slots.get(index as usize),
-            ) {
-                slot.generation = from.generation;
-            }
-        }
-        for &index in lease.free.iter().rev().chain(&lease.freed) {
-            self.push_free(index);
-        }
-    }
-
     /// Frees spare capacity.
     pub(super) fn shrink_to_fit(&mut self) {
         self.slots.shrink_to_fit();
     }
+}
+
+/// The index of a new slot at the end of a table `len` long.
+///
+/// # Panics
+/// When the table is full.
+fn next_index(len: usize) -> u32 {
+    #[allow(
+        clippy::expect_used,
+        reason = "u32 rows: four billion live entries exceed any memory first"
+    )]
+    u32::try_from(len)
+        .ok()
+        .filter(|&i| i != NO_FREE)
+        .expect("entity table full")
 }
 
 fn raw_key(index: u32, generation: u32) -> RawKey {

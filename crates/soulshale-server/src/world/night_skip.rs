@@ -8,29 +8,31 @@ impl ServerWorld {
     /// the dimension's clock moves to its `wake_up_from_sleep` marker (with `advance_time`)
     /// and rain stops (with `advance_weather`).
     pub(super) fn skip_night(&mut self, global: &Global) {
-        use soulshale_game::survival::rules::Rule;
-        let hooks = crate::plugins::Hooks::of(global, &self.dimension);
-        if !soulshale_game::survival::sleep::skip_night(&mut self.level, &hooks) {
+        use soulshale_game::survival::Rule;
+        let hooks = crate::plugins::hooks(global, &self.dimension);
+        if !soulshale_game::survival::skip_night(&mut self.level, &hooks) {
             return;
         }
         let (advance_time, advance_weather) = {
-            let rules = global.level.rules();
+            let rules = global.world.level.rules();
             (
                 rules.bool(Rule::ADVANCE_TIME),
                 rules.bool(Rule::ADVANCE_WEATHER),
             )
         };
-        let clock = global.dimensions.default_clock(self.id);
+        let clock = global.world.dimensions.default_clock(self.id);
         if advance_time && let Some(clock) = clock {
             // `modifyClock` sends the clock whatever the marker did; a skip a plugin
             // cancelled changes nothing.
             let moved = if global
+                .plugin
                 .plugins
                 .wants(soulshale_abi::events::event::TIME_SKIP)
             {
-                self.time_skip(global, clock) == soulshale_game::survival::clock::MoveResult::Moved
+                self.time_skip(global, clock) == soulshale_game::survival::MoveResult::Moved
             } else {
                 global
+                    .world
                     .level
                     .clocks()
                     .move_to_marker(clock, "minecraft:wake_up_from_sleep");
@@ -38,14 +40,14 @@ impl ServerWorld {
             };
             if moved {
                 crate::survival::broadcast_time(
-                    global,
-                    &crate::survival::clock_update(&global.level, clock),
+                    &global.parts(),
+                    &crate::survival::clock_update(&global.world.level, clock),
                 );
             }
         }
         if advance_weather && self.survival.weather.is_raining() {
             // `resetWeatherCycle`.
-            let mut weather = global.level.weather();
+            let mut weather = global.world.level.weather();
             weather.rain_time = 0;
             weather.raining = false;
             weather.thunder_time = 0;
@@ -60,12 +62,12 @@ impl ServerWorld {
         &mut self,
         global: &Global,
         clock: usize,
-    ) -> soulshale_game::survival::clock::MoveResult {
-        use soulshale_game::survival::clock::MoveResult;
+    ) -> soulshale_game::survival::MoveResult {
+        use soulshale_game::survival::MoveResult;
         /// The most ticks a plugin may skip at once (a thousand days).
         const MAX_SKIP: i64 = 24_000_000;
         let skip = {
-            let clocks = global.level.clocks();
+            let clocks = global.world.level.clocks();
             let Some(c) = clocks.clocks.get(clock) else {
                 return MoveResult::NoTimeMarkerFound;
             };
@@ -79,17 +81,18 @@ impl ServerWorld {
         };
         let mut ev = soulshale_game::hooks::Event {
             value: skip,
-            ..soulshale_game::hooks::Event::new(soulshale_abi::events::event::TIME_SKIP)
+            ..soulshale_game::hooks::Event::new(soulshale_game::hooks::EventKind::TimeSkip)
         };
-        crate::plugins::Hooks::of(global, &self.dimension).event_in(
-            Some(&mut crate::plugins::PluginWorld(self, global)),
+        let frame = std::sync::Arc::clone(&self.frame);
+        crate::plugins::hooks(global, &self.dimension.clone()).event_in(
+            Some(&mut crate::plugins::PluginWorld(self, &*frame)),
             &mut ev,
         );
         if ev.cancelled {
             return MoveResult::NotMoved;
         }
-        let mut clocks = global.level.clocks();
-        let Some(total) = clocks.clocks.get(clock).map(|c| c.total_ticks) else {
+        let mut clocks = global.world.level.clocks();
+        let Some(total) = clocks.ticks(clock) else {
             return MoveResult::NoTimeMarkerFound;
         };
         let skip = ev.value.clamp(0, MAX_SKIP);

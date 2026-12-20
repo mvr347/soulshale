@@ -15,6 +15,7 @@ use soulshale_world::entity::EntityId;
 use super::{
     G, Goal as FamGoal, Interact, SpawnContext, TemptItems, consume, dirty, fam, in_tag, st, st_mut,
 };
+use crate::entity_data::DataWriter;
 use crate::item::{EquipmentSlot, ItemStack};
 use crate::mob::animal::Interaction;
 use crate::mob::common::{CommonGoal, TargetFilter};
@@ -23,8 +24,7 @@ use crate::mob::fam::Hurt;
 use crate::mob::goals::{flag, reduced};
 use crate::mob::kinds::Kind;
 use crate::mob::{MobData, Tick, nav};
-use crate::player::encode::DataWriter;
-use crate::survival::rules::Rule;
+use crate::rules::Rule;
 
 const SNEEZING: u8 = 2;
 const ROLLING: u8 = 4;
@@ -51,24 +51,7 @@ pub mod gene {
     ];
 }
 
-/// The panda goals.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// `PandaPanicGoal` (environmental causes; ends when sitting).
-    Panic { pos: Vec3 },
-    /// `PandaBreedGoal`'s bamboo check before the shared breed goal.
-    BreedCheck { unhappy_cooldown: i32 },
-    /// `PandaAvoidGoal` (worried pandas).
-    Avoid(CommonGoal),
-    /// `PandaSitGoal`.
-    Sit { cooldown: i32 },
-    /// `PandaLieOnBackGoal`.
-    LieOnBack { cooldown: i32 },
-    /// `PandaSneezeGoal`.
-    Sneeze,
-    /// `PandaRollGoal`.
-    Roll,
-}
+pub use crate::state::mob::fam::companion::panda::Goal;
 
 pub fn flags(g: &Goal) -> u8 {
     match g {
@@ -219,7 +202,10 @@ pub fn register_goals(m: &mut MobData) {
         3,
         G::melee(super::MeleeKind::Plain, f64::from(1.2_f32), true),
     );
-    g.add(4, G::tempt(1.0, TemptItems::Tag("minecraft:panda_food")));
+    g.add(
+        4,
+        G::tempt(1.0, TemptItems::Tag(soulshale_data::tags::item::PANDA_FOOD)),
+    );
     let players: TargetFilter = any_player;
     let monsters: TargetFilter = crate::mob::common::enemy;
     g.add(
@@ -434,13 +420,19 @@ fn handle_eating(t: &mut Tick<'_, '_>) {
     }
     if counter > 80 && t.mob().random.next_int_bounded(20) == 1 {
         let held = t.mob_ref().equipment.get(EquipmentSlot::MainHand).clone();
-        if counter > 100 && in_tag(&held, "minecraft:panda_eats_from_ground") {
+        if counter > 100
+            && in_tag(
+                t.level.game_data(),
+                &held,
+                soulshale_data::tags::item::PANDA_EATS_FROM_GROUND,
+            )
+        {
             t.mob()
                 .equipment
                 .set(EquipmentSlot::MainHand, ItemStack::default());
             crate::mob::equipment::broadcast(t);
             let at = t.pos();
-            let eat = crate::level::game_event::events().eat;
+            let eat = crate::game_events::events().eat;
             crate::mob::living::post_game_event(t, eat, at, None);
             set(t, SITTING, false);
         }
@@ -460,7 +452,7 @@ pub fn do_hurt_target(t: &mut Tick<'_, '_>, target: EntityId) -> Option<bool> {
     if kind_gene(t.mob_ref()) != gene::AGGRESSIVE {
         st_mut(t.mob()).did_bite = true;
     }
-    let r = crate::mob::combat::base_mob_attack(t, target);
+    let r = crate::mob::combat::base_mob_attack(t.level.game_data(), t, target);
     crate::mob::kinds::play_sound(t, "minecraft:entity.panda.bite", 1.0, 1.0);
     Some(r)
 }
@@ -540,7 +532,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         dirty(ix);
         return Interaction::Success;
     }
-    if !crate::mob::fam::is_food(Kind::Panda, ix.stack.item) {
+    if !crate::mob::fam::is_food(ix.level.game_data(), Kind::Panda, ix.stack.item) {
         let dandelion = super::item_name(ix.stack) == "minecraft:golden_dandelion";
         return if m.baby && dandelion {
             super::animal_interact(ix)
@@ -634,8 +626,12 @@ pub fn load(m: &mut MobData, tag: &Compound) {
 }
 
 /// `canPickUpAndEat`: food from the ground (`#panda_eats_from_ground`).
-fn eats_from_ground(_m: &MobData, s: &ItemStack) -> bool {
-    in_tag(s, "minecraft:panda_eats_from_ground")
+fn eats_from_ground(
+    data: Option<&soulshale_gamedata::GameData>,
+    _m: &MobData,
+    s: &ItemStack,
+) -> bool {
+    in_tag(data, s, soulshale_data::tags::item::PANDA_EATS_FROM_GROUND)
 }
 
 /// The panda's pickup rules.
@@ -703,7 +699,11 @@ fn ground_food_nearby(t: &Tick<'_, '_>, r: f64) -> Option<Vec3> {
         }
         if let Some(d) = ents.item(id)
             && d.pickup_delay <= 0
-            && in_tag(&d.stack, "minecraft:panda_eats_from_ground")
+            && in_tag(
+                t.level.game_data(),
+                &d.stack,
+                soulshale_data::tags::item::PANDA_EATS_FROM_GROUND,
+            )
         {
             first = ents.store.get(id).map(|e| e.pos());
         }
@@ -728,7 +728,7 @@ pub fn can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
                 .is_some_and(|k| {
                     t.env
                         .types
-                        .is(k, crate::survival::damage::tag::PANIC_ENVIRONMENTAL_CAUSES)
+                        .is(k, crate::state::damage::tag::PANIC_ENVIRONMENTAL_CAUSES)
                 });
             if !env {
                 return false;

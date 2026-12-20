@@ -6,6 +6,9 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, RidingActions};
+
+use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
 use soulshale_data::entity::ids;
 use soulshale_nbt::{Compound, Tag};
@@ -15,15 +18,16 @@ use soulshale_world::entity::{Dimensions, EntityId, Rotation};
 
 use super::hanging::{Attached, Placed};
 use super::{Decor, DecorData};
-use crate::entities::Entities;
+use crate::entity_data::DataWriter;
+use crate::entity_data::serializer;
 use crate::item::ItemStack;
-use crate::level::Level;
 use crate::mob::MobContext;
 use crate::mob::animal::Interaction;
-use crate::player::encode::{DataWriter, serializer};
-use crate::survival::Effect;
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
+use crate::output::Effect;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 
 /// `Cushion.DEFAULT_COLOR`: white.
 const DEFAULT_COLOR: u8 = 0;
@@ -48,13 +52,7 @@ pub const COLORS: [&str; 16] = [
     "black",
 ];
 
-/// A cushion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Cushion {
-    pub attached: Attached,
-    /// `DATA_COLOR` (`DyeColor` id).
-    pub color: u8,
-}
+pub use crate::state::decoration::cushion::Cushion;
 
 /// The item of a cushion colour (`Items.CUSHION.pick(color)`).
 pub fn item_name(color: u8) -> String {
@@ -94,11 +92,18 @@ pub fn placed_color(stack: &ItemStack) -> Option<u8> {
 
 /// `BlockState.isSuffocating` without the world's block facts: `#causes_suffocation` blocks
 /// with a full collision cube.
-fn suffocating(state: soulshale_data::block::BlockState) -> bool {
+fn suffocating(
+    data: Option<&soulshale_gamedata::GameData>,
+    state: soulshale_data::block::BlockState,
+) -> bool {
     let full = state.has(soulshale_data::block::flags::COLLISION_FULL_BLOCK);
     full && !crate::survival::blocks::never_suffocating(state.block())
-        && crate::player::play::game_data()
-            .is_none_or(|d| d.block_in_tag(state.block().0, "minecraft:causes_suffocation"))
+        && data.is_none_or(|d| {
+            d.tags.block(
+                state.block().0,
+                soulshale_data::tags::block::CAUSES_SUFFOCATION,
+            )
+        })
 }
 
 fn floor(v: f64) -> i32 {
@@ -220,7 +225,7 @@ fn covered_by_suffocating_blocks(level: &Level, b: &Aabb) -> bool {
     for x in floor(d.min_x)..=floor(d.max_x) {
         for y in floor(d.min_y)..=floor(d.max_y) {
             for z in floor(d.min_z)..=floor(d.max_z) {
-                if !suffocating(level.block(BlockPos::new(x, y, z))) {
+                if !suffocating(level.game_data(), level.block(BlockPos::new(x, y, z))) {
                     return false;
                 }
             }
@@ -252,12 +257,18 @@ pub fn use_on(
     player: Option<EntityId>,
     infinite: bool,
 ) -> Placed {
+    let level_data = level.game_data_arc().cloned();
     let Some(color) = placed_color(stack) else {
         return Placed::Fail;
     };
     let state = level.block(pos);
-    let (face, click_y) = match crate::player::play::game_data() {
-        Some(d) if d.block_in_tag(state.block().0, "minecraft:cushion_uses_collision_shape") => {
+    let (face, click_y) = match level_data.as_deref() {
+        Some(d)
+            if d.tags.block(
+                state.block().0,
+                soulshale_data::tags::block::CUSHION_USES_COLLISION_SHAPE,
+            ) =>
+        {
             match state
                 .collision_shape()
                 .iter()
@@ -298,21 +309,28 @@ pub fn use_on(
     if other {
         return Placed::Fail;
     }
-    let mut decor = Decor::new(DecorData::Cushion(Cushion {
-        attached: Attached {
-            pos: BlockPos::containing(entity_pos.x, entity_pos.y, entity_pos.z),
-            direction: Direction::South,
-            checks: 0,
-        },
-        color,
-    }));
+    // `EntityType.create(..., SPAWN_ITEM_USE, true, true)` snaps the new cushion to the level
+    // random's yaw, which `snapTo` replaces below with the placement's.
+    let _ = level.random().next_float();
+    let mut decor = Decor::new(
+        &level.seeds,
+        DecorData::Cushion(Cushion {
+            attached: Attached {
+                pos: BlockPos::containing(entity_pos.x, entity_pos.y, entity_pos.z),
+                direction: Direction::South,
+                checks: 0,
+            },
+            color,
+        }),
+    );
     decor.name = stack
         .component(soulshale_protocol::components::ids::CUSTOM_NAME)
         .map(Box::from);
     let yaw = (super::data_2d(super::from_y_rot(y_rot)) * 90) as f32;
     let network_ids = std::sync::Arc::clone(level.network_ids_arc());
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(&level.seeds);
     let id = super::spawn(
+        level_data.as_deref(),
         &mut level.entities,
         &network_ids,
         ids::CUSHION,
@@ -325,8 +343,13 @@ pub fn use_on(
         },
         decor,
     );
-    super::stand::apply_entity_data_component(&mut level.entities, id, stack);
-    if !level.spawned(id, soulshale_abi::events::spawn_reason::DEFAULT, 0) {
+    super::stand::apply_entity_data_component(
+        level_data.as_deref(),
+        &mut level.entities,
+        id,
+        stack,
+    );
+    if !level.spawned(id, crate::hooks::codes::spawn_reason::DEFAULT, 0) {
         return Placed::Fail;
     }
     if in_fire(level, &aabb) {
@@ -339,7 +362,7 @@ pub fn use_on(
             entity_pos.y,
             entity_pos.z,
             super::hanging::sound_id("minecraft:entity.cushion.break"),
-            crate::level::SOUND_NEUTRAL,
+            crate::output::SOUND_NEUTRAL,
             1.0,
             1.0,
         );
@@ -356,11 +379,11 @@ pub fn use_on(
         entity_pos.y,
         entity_pos.z,
         super::hanging::sound_id("minecraft:entity.cushion.place"),
-        crate::level::SOUND_BLOCKS,
+        crate::output::SOUND_BLOCKS,
         0.75,
         0.8,
     );
-    let event = crate::level::game_event::events().entity_place;
+    let event = crate::game_events::events().entity_place;
     level.game_event(
         event,
         entity_pos,
@@ -393,7 +416,7 @@ pub fn interact(
     if sneaking || !ents.passengers_of(id).is_empty() {
         return Interaction::Pass;
     }
-    if crate::riding::start_riding(ents, env, player, id, false) {
+    if Game::start_riding(ents, env, player, id, false) {
         super::play_sound(ents, env, id, "minecraft:entity.cushion.sit", 1.0, 1.0);
         return Interaction::Success;
     }
@@ -434,14 +457,16 @@ pub fn tick_at_check_interval(
 /// Whether a `#minecraft:fire` block is in the box.
 fn in_fire(level: &Level, aabb: &Aabb) -> bool {
     let d = next_deflated(aabb);
-    let Some(g) = crate::player::play::game_data() else {
+    let Some(g) = level.game_data() else {
         return false;
     };
     for x in floor(d.min_x)..=floor(d.max_x) {
         for y in floor(d.min_y)..=floor(d.max_y) {
             for z in floor(d.min_z)..=floor(d.max_z) {
                 let state = level.block(BlockPos::new(x, y, z));
-                if g.block_in_tag(state.block().0, "minecraft:fire") {
+                if g.tags
+                    .block(state.block().0, soulshale_data::tags::block::FIRE)
+                {
                     return true;
                 }
             }
@@ -507,9 +532,7 @@ pub fn drop_item(ents: &Entities, env: &mut Env<'_>, id: EntityId, caused_by: Op
             }),
         });
     }
-    if !env.rules.bool(crate::survival::rules::Rule::ENTITY_DROPS)
-        || super::creative(ents, caused_by)
-    {
+    if !env.rules.bool(crate::rules::Rule::ENTITY_DROPS) || super::creative(ents, caused_by) {
         return;
     }
     let name = ents.decor(id).and_then(|d| d.name.clone());
@@ -517,7 +540,8 @@ pub fn drop_item(ents: &Entities, env: &mut Env<'_>, id: EntityId, caused_by: Op
         super::stack_of(&item_name(color)),
         ents.store.get(id).map(|e| e.pos()),
     ) {
-        super::spawn_item(env, pos, super::with_name(stack, name.as_deref()));
+        let dropper = ents.dropper(id);
+        super::spawn_item(env, pos, super::with_name(stack, name.as_deref()), dropper);
     }
 }
 

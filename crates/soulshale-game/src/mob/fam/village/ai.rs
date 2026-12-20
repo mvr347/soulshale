@@ -13,10 +13,10 @@
 
 use soulshale_base::{BlockPos, SectionPos, Vec3};
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::{AGE, OPEN};
 use soulshale_data::item::ids as items;
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::villager::{self as v, profession, vs};
 use crate::mob::brain::behavior::{self as bh, FamBehavior, Shape, Spec, present};
@@ -41,149 +41,7 @@ pub use triggers::*;
 
 const SPEED: f32 = 0.5;
 
-/// Which `AcquirePoi` of the core package.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Acquire {
-    /// A job site into `POTENTIAL_JOB_SITE` (adults without a job site).
-    Job,
-    /// A free bed into `HOME` (event 14).
-    Home,
-    /// A bell into `MEETING_POINT` (adults, event 14).
-    Meeting,
-}
-
-/// The villager behaviours.
-#[derive(Clone, Copy, Debug)]
-pub enum Behavior {
-    /// Never runs.
-    Idle,
-    /// `InteractWithDoor`.
-    Door {
-        last_node: Option<BlockPos>,
-        cooldown: i32,
-    },
-    /// `VillagerPanicTrigger`.
-    PanicTrigger,
-    /// `WakeUp`.
-    WakeUp,
-    /// `ReactToBell`.
-    ReactToBell,
-    /// `SetRaidStatus`.
-    SetRaidStatus,
-    /// `ValidateNearbyPoi(predicate of the memory, memory)`.
-    ValidatePoi { memory: M },
-    /// `PoiCompetitorScan`.
-    PoiCompetitorScan,
-    /// `LookAndFollowTradingPlayerSink(speed)`.
-    FollowTradingPlayer,
-    /// `AcquirePoi`.
-    AcquirePoi { which: Acquire, next_start: i64 },
-    /// `GoToPotentialJobSite(speed)`.
-    GoToPotentialJobSite,
-    /// `YieldJobSite(speed)`.
-    YieldJobSite,
-    /// `AssignProfessionFromJobSite`.
-    AssignProfession,
-    /// `ResetProfession`.
-    ResetProfession,
-    /// `WorkAtPoi` / `WorkAtComposter`.
-    WorkAtPoi { composter: bool, last_check: i64 },
-    /// `StrollToPoiList(SECONDARY_JOB_SITE, speed, 1, 6, JOB_SITE)`.
-    StrollToPoiList { next_ok: i64 },
-    /// `HarvestFarmland`.
-    HarvestFarmland {
-        target: Option<BlockPos>,
-        next_ok: i64,
-        worked: i32,
-    },
-    /// `UseBonemeal`.
-    UseBonemeal {
-        crop: Option<BlockPos>,
-        next_cycle: i64,
-        last_session: i32,
-        worked: i32,
-    },
-    /// `ShowTradesToPlayer(400, 1600)`.
-    ShowTrades {
-        cycle: i32,
-        index: i32,
-        look_time: i32,
-    },
-    /// `SetWalkTargetFromBlockMemory(memory, speed, closeEnough, tooFar, tooLong)`.
-    WalkToMemory {
-        memory: M,
-        speed: f32,
-        close: i32,
-        too_far: i32,
-        too_long: i64,
-    },
-    /// `GiveGiftToHero(100)`.
-    GiveGift {
-        until_next: i32,
-        given: bool,
-        since: i64,
-    },
-    /// `UpdateActivityFromSchedule`.
-    UpdateSchedule,
-    /// `PlayTagWithOtherKids`.
-    PlayTag,
-    /// `VillageBoundRandomStroll(speed, xz, y)`.
-    VillageStroll { speed: f32, xz: i32, y: i32 },
-    /// `JumpOnBed(speed)`.
-    JumpOnBed {
-        bed: Option<BlockPos>,
-        time_to_reach: i32,
-        jumps: i32,
-        cooldown: i32,
-    },
-    /// `SleepInBed`.
-    SleepInBed { next_ok: i64 },
-    /// `SetClosestHomeAsWalkTarget(speed)`.
-    ClosestHome,
-    /// `InsideBrownianWalk(speed)`.
-    InsideBrownian,
-    /// `GoToClosestVillage(speed, 4)`.
-    ClosestVillage,
-    /// `SocializeAtBell`.
-    SocializeAtBell,
-    /// `TradeWithVillager`.
-    TradeWithVillager,
-    /// `VillagerMakeLove`.
-    MakeLove { birth: i64 },
-    /// `VillagerCalmDown`.
-    CalmDown,
-    /// `RingBell`.
-    RingBell,
-    /// `MoveToSkySeeingSpot(speed)`.
-    SkySeeingSpot { speed: f32 },
-    /// `CelebrateVillagersSurvivedRaid(600, 600)`.
-    Celebrate,
-    /// `LocateHidingPlace(radius, speed, closeEnough)`.
-    LocateHiding { radius: i32, speed: f32, close: i32 },
-    /// `ResetRaidStatus`.
-    ResetRaidStatus,
-    /// `SetHiddenState(seconds, closeEnough)`.
-    HiddenState { stay_ticks: i32, close: i32 },
-    /// `InteractWith.of(VILLAGER, 8, canBreed, canBreed, BREED_TARGET, speed, 2)`.
-    InteractBreed,
-}
-
-/// The villager sensors.
-#[derive(Clone, Copy, Debug)]
-pub enum Sensor {
-    /// Never ticks.
-    Idle,
-    /// `NearestBedSensor`.
-    NearestBed,
-    /// `VillagerHostilesSensor`.
-    Hostiles,
-    /// `VillagerBabiesSensor`.
-    Babies,
-    /// `SecondaryPoiSensor`.
-    SecondaryPois,
-    /// `GolemSensor`.
-    Golem,
-}
+pub use crate::state::mob::fam::village::ai::{Acquire, Behavior, Sensor};
 
 fn spec(b: Behavior) -> Spec {
     Spec::fam(FamBehavior::Village(b))
@@ -208,7 +66,9 @@ fn is_player(t: &Tick<'_, '_>, id: EntityId) -> bool {
 }
 
 fn category(t: &Tick<'_, '_>, id: EntityId) -> Option<Category> {
-    t.ents.store.get(id).and_then(|e| Category::of(e.kind()))
+    t.ents
+        .look_candidate(id)
+        .and_then(|(kind, _)| Category::of(kind))
 }
 
 fn is_creature(t: &Tick<'_, '_>, id: EntityId) -> bool {
@@ -337,103 +197,108 @@ fn raid_active(t: &mut Tick<'_, '_>) -> bool {
 /// `raidExistsAndNotVictory` (true for a victory, like Vanilla's).
 fn raid_victory(t: &mut Tick<'_, '_>) -> bool {
     let pos = t.block_pos();
-    t.ents.raids.raid_at(pos).is_some_and(|r| r.is_victory())
+    t.ents
+        .raids
+        .raid_at(pos)
+        .is_some_and(crate::state::raid::Raid::is_victory)
 }
 
-/// The brain of a villager (`BRAIN_PROVIDER` with `VillagerGoalPackages`).
-pub fn brain_spec(prof: u16, baby: bool) -> BrainSpec {
-    let mut activities = Vec::new();
-    if baby {
-        activities.push(ActivitySpec::with_priorities(
-            Activity::Play,
-            vec![
-                (0, Spec::move_to_target_sink_for(80, 120)),
-                full_look(),
-                (5, spec(Behavior::PlayTag)),
-                (
-                    5,
-                    Spec::run_one_if(
-                        &[(M::VisibleVillagerBabies, S::ValueAbsent)],
-                        vec![
-                            (interact_with(is_villager), 2),
-                            (interact_with(is_cat), 1),
-                            (stroll(SPEED), 1),
-                            (Spec::walk_to_look_target(SPEED, 2), 1),
-                            (jump_on_bed(), 2),
-                            (Spec::do_nothing(20, 40), 2),
-                        ],
-                    ),
+/// `VillagerGoalPackages.getPlayPackage`.
+fn play_package() -> ActivitySpec {
+    ActivitySpec::with_priorities(
+        Activity::Play,
+        vec![
+            (0, Spec::move_to_target_sink_for(80, 120)),
+            full_look(),
+            (5, spec(Behavior::PlayTag)),
+            (
+                5,
+                Spec::run_one_if(
+                    &[(M::VisibleVillagerBabies, S::ValueAbsent)],
+                    vec![
+                        (interact_with(is_villager), 2),
+                        (interact_with(is_cat), 1),
+                        (stroll(SPEED), 1),
+                        (Spec::walk_to_look_target(SPEED, 2), 1),
+                        (jump_on_bed(), 2),
+                        (Spec::do_nothing(20, 40), 2),
+                    ],
                 ),
-                (99, spec(Behavior::UpdateSchedule)),
-            ],
-        ));
-    } else {
-        let farmer = prof == profession::FARMER;
-        activities.push(
-            ActivitySpec::with_priorities(
-                Activity::Work,
-                vec![
-                    minimal_look(),
+            ),
+            (99, spec(Behavior::UpdateSchedule)),
+        ],
+    )
+}
+
+/// `VillagerGoalPackages.getWorkPackage`.
+fn work_package(prof: u16) -> ActivitySpec {
+    let farmer = prof == profession::FARMER;
+    ActivitySpec::with_priorities(
+        Activity::Work,
+        vec![
+            minimal_look(),
+            (
+                5,
+                Spec::run_one(vec![
                     (
-                        5,
-                        Spec::run_one(vec![
-                            (
-                                spec(Behavior::WorkAtPoi {
-                                    composter: farmer,
-                                    last_check: 0,
-                                }),
-                                7,
-                            ),
-                            (
-                                Spec::of(bh::Behavior::StrollAroundPoi {
-                                    memory: M::JobSite,
-                                    speed: 0.4,
-                                    max_dist: 4,
-                                    next_ok: 0,
-                                }),
-                                2,
-                            ),
-                            (
-                                Spec::of(bh::Behavior::StrollToPoi {
-                                    memory: M::JobSite,
-                                    speed: 0.4,
-                                    close: 1,
-                                    max_dist: 10,
-                                    next_ok: 0,
-                                }),
-                                5,
-                            ),
-                            (spec(Behavior::StrollToPoiList { next_ok: 0 }), 5),
-                            (
-                                spec(Behavior::HarvestFarmland {
-                                    target: None,
-                                    next_ok: 0,
-                                    worked: 0,
-                                }),
-                                if farmer { 2 } else { 5 },
-                            ),
-                            (
-                                spec(Behavior::UseBonemeal {
-                                    crop: None,
-                                    next_cycle: 0,
-                                    last_session: 0,
-                                    worked: 0,
-                                }),
-                                if farmer { 4 } else { 7 },
-                            ),
-                        ]),
+                        spec(Behavior::WorkAtPoi {
+                            composter: farmer,
+                            last_check: 0,
+                        }),
+                        7,
                     ),
-                    (10, show_trades()),
-                    (10, set_look_and_interact()),
-                    (2, walk_to_memory(M::JobSite, SPEED, 9, 100, 1200)),
-                    (3, give_gift()),
-                    (99, spec(Behavior::UpdateSchedule)),
-                ],
-            )
-            .requires(&[(M::JobSite, S::ValuePresent)]),
-        );
-    }
-    activities.push(ActivitySpec::with_priorities(
+                    (
+                        Spec::of(bh::Behavior::StrollAroundPoi {
+                            memory: M::JobSite,
+                            speed: 0.4,
+                            max_dist: 4,
+                            next_ok: 0,
+                        }),
+                        2,
+                    ),
+                    (
+                        Spec::of(bh::Behavior::StrollToPoi {
+                            memory: M::JobSite,
+                            speed: 0.4,
+                            close: 1,
+                            max_dist: 10,
+                            next_ok: 0,
+                        }),
+                        5,
+                    ),
+                    (spec(Behavior::StrollToPoiList { next_ok: 0 }), 5),
+                    (
+                        spec(Behavior::HarvestFarmland {
+                            target: None,
+                            next_ok: 0,
+                            worked: 0,
+                        }),
+                        if farmer { 2 } else { 5 },
+                    ),
+                    (
+                        spec(Behavior::UseBonemeal {
+                            crop: None,
+                            next_cycle: 0,
+                            last_session: 0,
+                            worked: 0,
+                        }),
+                        if farmer { 4 } else { 7 },
+                    ),
+                ]),
+            ),
+            (10, show_trades()),
+            (10, set_look_and_interact()),
+            (2, walk_to_memory(M::JobSite, SPEED, 9, 100, 1200)),
+            (3, give_gift()),
+            (99, spec(Behavior::UpdateSchedule)),
+        ],
+    )
+    .requires(&[(M::JobSite, S::ValuePresent)])
+}
+
+/// `VillagerGoalPackages.getCorePackage`.
+fn core_package() -> ActivitySpec {
+    ActivitySpec::with_priorities(
         Activity::Core,
         vec![
             (0, Spec::swim(0.8)),
@@ -486,47 +351,53 @@ pub fn brain_spec(prof: u16, baby: bool) -> BrainSpec {
             (10, spec(Behavior::AssignProfession)),
             (10, spec(Behavior::ResetProfession)),
         ],
-    ));
-    activities.push(
-        ActivitySpec::with_priorities(
-            Activity::Meet,
-            vec![
-                (
-                    2,
-                    Spec::trigger_one_shuffled(vec![
-                        (
-                            Spec::of(bh::Behavior::StrollAroundPoi {
-                                memory: M::MeetingPoint,
-                                speed: 0.4,
-                                max_dist: 40,
-                                next_ok: 0,
-                            }),
-                            2,
-                        ),
-                        (spec(Behavior::SocializeAtBell), 2),
-                    ]),
-                ),
-                (10, show_trades()),
-                (10, set_look_and_interact()),
-                (2, walk_to_memory(M::MeetingPoint, SPEED, 6, 100, 200)),
-                (3, give_gift()),
-                (
-                    3,
-                    spec(Behavior::ValidatePoi {
-                        memory: M::MeetingPoint,
-                    }),
-                ),
-                (
-                    3,
-                    gate_exit(&[M::InteractionTarget], spec(Behavior::TradeWithVillager)),
-                ),
-                full_look(),
-                (99, spec(Behavior::UpdateSchedule)),
-            ],
-        )
-        .requires(&[(M::MeetingPoint, S::ValuePresent)]),
-    );
-    activities.push(ActivitySpec::with_priorities(
+    )
+}
+
+/// `VillagerGoalPackages.getMeetPackage`.
+fn meet_package() -> ActivitySpec {
+    ActivitySpec::with_priorities(
+        Activity::Meet,
+        vec![
+            (
+                2,
+                Spec::trigger_one_shuffled(vec![
+                    (
+                        Spec::of(bh::Behavior::StrollAroundPoi {
+                            memory: M::MeetingPoint,
+                            speed: 0.4,
+                            max_dist: 40,
+                            next_ok: 0,
+                        }),
+                        2,
+                    ),
+                    (spec(Behavior::SocializeAtBell), 2),
+                ]),
+            ),
+            (10, show_trades()),
+            (10, set_look_and_interact()),
+            (2, walk_to_memory(M::MeetingPoint, SPEED, 6, 100, 200)),
+            (3, give_gift()),
+            (
+                3,
+                spec(Behavior::ValidatePoi {
+                    memory: M::MeetingPoint,
+                }),
+            ),
+            (
+                3,
+                gate_exit(&[M::InteractionTarget], spec(Behavior::TradeWithVillager)),
+            ),
+            full_look(),
+            (99, spec(Behavior::UpdateSchedule)),
+        ],
+    )
+    .requires(&[(M::MeetingPoint, S::ValuePresent)])
+}
+
+/// `VillagerGoalPackages.getRestPackage`.
+fn rest_package() -> ActivitySpec {
+    ActivitySpec::with_priorities(
         Activity::Rest,
         vec![
             (2, walk_to_memory(M::Home, SPEED, 1, 150, 1200)),
@@ -547,8 +418,12 @@ pub fn brain_spec(prof: u16, baby: bool) -> BrainSpec {
             minimal_look(),
             (99, spec(Behavior::UpdateSchedule)),
         ],
-    ));
-    activities.push(ActivitySpec::with_priorities(
+    )
+}
+
+/// `VillagerGoalPackages.getIdlePackage`.
+fn idle_package() -> ActivitySpec {
+    ActivitySpec::with_priorities(
         Activity::Idle,
         vec![
             (
@@ -577,9 +452,13 @@ pub fn brain_spec(prof: u16, baby: bool) -> BrainSpec {
             full_look(),
             (99, spec(Behavior::UpdateSchedule)),
         ],
-    ));
+    )
+}
+
+/// `VillagerGoalPackages.getPanicPackage`.
+fn panic_package() -> ActivitySpec {
     let runaway = SPEED * 1.5;
-    activities.push(ActivitySpec::with_priorities(
+    ActivitySpec::with_priorities(
         Activity::Panic,
         vec![
             (0, spec(Behavior::CalmDown)),
@@ -598,8 +477,12 @@ pub fn brain_spec(prof: u16, baby: bool) -> BrainSpec {
             ),
             minimal_look(),
         ],
-    ));
-    activities.push(ActivitySpec::with_priorities(
+    )
+}
+
+/// `VillagerGoalPackages.getPreRaidPackage`.
+fn pre_raid_package() -> ActivitySpec {
+    ActivitySpec::with_priorities(
         Activity::PreRaid,
         vec![
             (0, spec(Behavior::RingBell)),
@@ -613,8 +496,12 @@ pub fn brain_spec(prof: u16, baby: bool) -> BrainSpec {
             minimal_look(),
             (99, spec(Behavior::ResetRaidStatus)),
         ],
-    ));
-    activities.push(ActivitySpec::with_priorities(
+    )
+}
+
+/// `VillagerGoalPackages.getRaidPackage`.
+fn raid_package() -> ActivitySpec {
+    ActivitySpec::with_priorities(
         Activity::Raid,
         vec![
             (
@@ -642,8 +529,12 @@ pub fn brain_spec(prof: u16, baby: bool) -> BrainSpec {
             minimal_look(),
             (99, spec(Behavior::ResetRaidStatus)),
         ],
-    ));
-    activities.push(ActivitySpec::with_priorities(
+    )
+}
+
+/// `VillagerGoalPackages.getHidePackage`.
+fn hide_package() -> ActivitySpec {
+    ActivitySpec::with_priorities(
         Activity::Hide,
         vec![
             (
@@ -663,7 +554,25 @@ pub fn brain_spec(prof: u16, baby: bool) -> BrainSpec {
             ),
             minimal_look(),
         ],
-    ));
+    )
+}
+
+/// The brain of a villager (`BRAIN_PROVIDER` with `VillagerGoalPackages`).
+pub fn brain_spec(prof: u16, baby: bool) -> BrainSpec {
+    let mut activities = Vec::new();
+    if baby {
+        activities.push(play_package());
+    } else {
+        activities.push(work_package(prof));
+    }
+    activities.push(core_package());
+    activities.push(meet_package());
+    activities.push(rest_package());
+    activities.push(idle_package());
+    activities.push(panic_package());
+    activities.push(pre_raid_package());
+    activities.push(raid_package());
+    activities.push(hide_package());
     BrainSpec {
         memories: vec![
             M::Home,
@@ -942,12 +851,12 @@ fn memory_poi(t: &Tick<'_, '_>, memory: M, ty: PoiType) -> bool {
 }
 
 /// `#mob_interactable_doors`: wooden and copper doors.
-fn is_mob_door(state: BlockState) -> bool {
-    crate::block::place::tags::MOB_INTERACTABLE_DOORS.has(state)
+fn is_mob_door(data: Option<&soulshale_gamedata::GameData>, state: BlockState) -> bool {
+    crate::block::place::tags::MOB_INTERACTABLE_DOORS.has(data, state)
 }
 
 fn is_open(state: BlockState) -> bool {
-    state.flag("open")
+    state.flag(OPEN)
 }
 
 fn set_door(t: &mut Tick<'_, '_>, pos: BlockPos, open: bool) {
@@ -979,7 +888,7 @@ fn path_nodes(t: &Tick<'_, '_>, id: EntityId) -> Option<(Option<BlockPos>, Block
         .next
         .checked_sub(1)
         .and_then(|i| path.nodes.get(i))
-        .map(|n| n.pos());
+        .map(crate::mob::path::PathNode::pos);
     Some((prev, next))
 }
 
@@ -1000,7 +909,7 @@ pub fn close_doors(t: &mut Tick<'_, '_>, from: Option<BlockPos>, to: Option<Bloc
             continue;
         }
         let state = t.level.block(pos);
-        if !is_mob_door(state) || !is_open(state) {
+        if !is_mob_door(t.level.game_data(), state) || !is_open(state) {
             continue;
         }
         if others_coming_through(t, pos) {
@@ -1106,11 +1015,11 @@ fn crop_max_age(state: BlockState) -> Option<i32> {
 }
 
 fn crop_at_max(state: BlockState) -> bool {
-    crop_max_age(state).is_some_and(|m| state.int("age").unwrap_or(0) >= m)
+    crop_max_age(state).is_some_and(|m| state.get(AGE).unwrap_or(0) >= m)
 }
 
 fn crop_growing(state: BlockState) -> bool {
-    crop_max_age(state).is_some_and(|m| state.int("age").unwrap_or(0) < m)
+    crop_max_age(state).is_some_and(|m| state.get(AGE).unwrap_or(0) < m)
 }
 
 fn is_farmland(state: BlockState) -> bool {
@@ -1136,8 +1045,8 @@ fn play_block_sound(t: &mut Tick<'_, '_>, pos: BlockPos, sound: &str, corner: bo
     } else {
         randompos::bottom_center(pos) + Vec3::new(0.0, 0.5, 0.0)
     };
-    let seed = crate::survival::sound_seed();
-    crate::survival::play_sound(
+    let seed = crate::output::sound_seed(&t.level.seeds);
+    crate::output::play_sound(
         t.env.out,
         None,
         at,
@@ -1154,6 +1063,43 @@ fn play_block_sound(t: &mut Tick<'_, '_>, pos: BlockPos, sound: &str, corner: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_monster_can_be_selected_but_not_tracked_after_removal() {
+        use crate::mob::brain::tests::{level_with, with_tick};
+        use crate::mob::brain::{Brain, sensing, sensor};
+        use crate::mob::{MobData, fam::SpawnReason, spawn::add_mob};
+
+        let (mut level, id) = level_with(Kind::Villager, 1);
+        let creeper = add_mob(
+            &mut level,
+            MobData::new(Kind::Creeper, 2),
+            Vec3::new(3.5, -60.0, 0.5),
+            0.0,
+            SpawnReason::Command,
+        );
+        with_tick(&mut level, id, 0, |t| {
+            let look = Spec::look_at_entity(Some(is_monster), 8.0);
+            let spec = BrainSpec {
+                sensors: vec![SensorKind::NearestLivingEntities],
+                activities: vec![ActivitySpec::new(Activity::Idle, 0, vec![look])],
+                ..BrainSpec::default()
+            };
+            *brain(t) = Brain::new(spec, t.env.random);
+            sensor::tick(t, SensorKind::NearestLivingEntities);
+            assert!(sensing::visible_contains(t, creeper));
+            t.ents.despawn(creeper);
+            assert!(bh::trigger(t, 0, 1));
+            let target = brain_ref(t).look_target().expect("cached target");
+            assert_eq!(target.entity_id(), Some(creeper));
+            assert!(!bh::tracker_visible(t, &target));
+            brain(t).erase(M::LookTarget);
+            sensor::tick(t, SensorKind::NearestLivingEntities);
+            assert!(!bh::trigger(t, 0, 2));
+        });
+        level.set_game_time(20);
+        assert!(level.entities.look_candidate(creeper).is_none());
+    }
 
     #[test]
     fn packages_build() {

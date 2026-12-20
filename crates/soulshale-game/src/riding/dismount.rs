@@ -7,14 +7,16 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, PlayerActions};
+
 use soulshale_base::math::floor;
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::is_animal;
-use crate::entities::Entities;
 use crate::mob::{Kind, physics};
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::context::Env;
 
 /// `dismountTo`: players are teleported (a plugin may cancel or move it: Bukkit's
 /// `PlayerTeleportEvent` with `DISMOUNT`, which Bukkit's `connection.teleport` leaves out for a
@@ -22,7 +24,7 @@ use crate::survival::player::Env;
 pub(super) fn dismount_to(
     ents: &mut Entities,
     hooks: &dyn crate::hooks::GameHooks,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     passenger: EntityId,
     target: Vec3,
 ) {
@@ -34,7 +36,7 @@ pub(super) fn dismount_to(
     let mut target = target;
     if ents.player(passenger).is_some()
         && target != e.pos()
-        && hooks.wants(soulshale_abi::events::event::PLAYER_TELEPORT)
+        && hooks.wants(crate::hooks::EventKind::PlayerTeleport)
     {
         let to = crate::hooks::Place::looking(target, rot.y_rot, rot.x_rot);
         let world = crate::hooks::HookWorld {
@@ -43,11 +45,11 @@ pub(super) fn dismount_to(
             player: None,
             attributes: None,
         };
-        let Some(place) = crate::player::movement::teleport_event(
+        let Some(place) = Game::teleport_event(
             Some(hooks),
             world,
             passenger,
-            soulshale_abi::events::teleport_cause::DISMOUNT,
+            crate::hooks::codes::teleport_cause::DISMOUNT,
             to,
         ) else {
             return;
@@ -62,7 +64,7 @@ pub(super) fn dismount_to(
     };
     let velocity = e.velocity();
     let on_ground = e.flags().contains(EntityFlags::ON_GROUND);
-    let mut body = crate::player::Body {
+    let mut body = crate::state::player::movement::Body {
         pos: e.pos(),
         velocity,
         y_rot: rot.y_rot,
@@ -94,9 +96,13 @@ pub(super) fn dismount_to(
             relatives,
             sink.as_ref(),
         );
+        rot.y_rot = body.y_rot;
+        rot.x_rot = body.x_rot;
+        rot.y_head_rot = body.y_rot;
     }
     if let Some(mut e) = ents.store.get_mut(passenger) {
         e.set_pos(target);
+        e.set_velocity(body.velocity);
         // `snapTo` / the player's teleport: `setOldPosAndRot`.
         e.set_old_pos();
         let old = e.as_ref().rot();
@@ -109,8 +115,8 @@ pub(super) fn dismount_to(
 
 /// The blocks of the survival environment as collision blocks (unloaded = air).
 struct EnvBlocks<'a>(
-    &'a dyn crate::survival::blocks::BlockAccess,
-    Option<&'a crate::level::border::WorldBorder>,
+    &'a dyn crate::state::survival::blocks::BlockAccess,
+    Option<&'a crate::state::level::border::WorldBorder>,
 );
 
 impl physics::Blocks for EnvBlocks<'_> {
@@ -120,7 +126,7 @@ impl physics::Blocks for EnvBlocks<'_> {
             .unwrap_or(soulshale_data::block::BlockState::AIR)
     }
 
-    fn border(&self) -> Option<&crate::level::border::WorldBorder> {
+    fn border(&self) -> Option<&crate::state::level::border::WorldBorder> {
         self.1
     }
 }
@@ -184,8 +190,11 @@ pub(super) fn dismount_vehicle(
         let at = BlockPos::containing(vpos.x, vpos.y, vpos.z);
         env.blocks
             .block_state(at)
-            .zip(crate::player::play::game_data())
-            .is_some_and(|(s, d)| d.block_in_tag(s.block().0, "minecraft:portals"))
+            .zip(env.data)
+            .is_some_and(|(s, d)| {
+                d.tags
+                    .block(s.block().0, soulshale_data::tags::block::PORTALS)
+            })
     };
     if !removed && !in_portal {
         return dismount_location(ents, env, vehicle, passenger);
@@ -368,7 +377,7 @@ fn horse_dismount(
     let v = ents.store.get(vehicle)?;
     let p = ents.store.get(passenger)?;
     let right = match ents.player(passenger) {
-        Some(pd) => pd.client.main_hand == crate::player::MainHand::Right,
+        Some(pd) => pd.client.main_hand == crate::state::player::MainHand::Right,
         None => !ents.mob(passenger).is_some_and(|m| m.left_handed),
     };
     let (vw, pw) = (f64::from(v.dims().width), f64::from(p.dims().width));

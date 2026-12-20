@@ -17,17 +17,17 @@ use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::data;
 use crate::effect::{EffectInstance, MobEffect};
-use crate::entities::Entities;
-use crate::level::Level;
 use crate::mob::goals::{self, Goal, TargetState, flag, reduced};
 use crate::mob::living::{self, has_line_of_sight};
 use crate::mob::nav::{self, Operation, rotlerp};
 use crate::mob::path::{malus_of, path_type_static};
 use crate::mob::{Kind, MobContext, MobData, Tick, atan2_deg, combat, kinds};
-use crate::survival::Effect;
-use crate::survival::damage::{DamageSource, DamageTypes, tag};
-use crate::survival::player::Env;
-use crate::survival::rules::Difficulty;
+use crate::output::Effect;
+use crate::rules::Difficulty;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::{DamageSource, DamageTypes, tag};
 
 /// `DATA_ID_MOVING`.
 const DATA_MOVING: u8 = 16;
@@ -38,16 +38,7 @@ const EVENT_ATTACK: i8 = 21;
 /// `ClientboundGameEventPacket.GUARDIAN_ELDER_EFFECT`.
 const GAME_EVENT_ELDER_EFFECT: u8 = 10;
 
-/// The kind state.
-#[derive(Clone, Debug, Default)]
-pub struct State {
-    /// `DATA_ID_MOVING`: swimming under its move control (spikes retracted).
-    pub moving: bool,
-    /// `DATA_ID_ATTACK_TARGET`: network id of the beam's target, `0` without one.
-    pub attack_target: i32,
-    /// `Mob.homePosition` and `homeRadius` (elder guardians stay near where they started).
-    pub home: Option<(BlockPos, i32)>,
-}
+pub use crate::state::mob::boss::guardian::{GuardianGoal, State};
 
 /// Whether `kind` is a guardian or an elder guardian.
 pub fn is_guardian(kind: Kind) -> bool {
@@ -86,35 +77,6 @@ pub fn sound_variant(m: &MobData, sound: &'static str) -> &'static str {
         "minecraft:entity.elder_guardian.death" => "minecraft:entity.elder_guardian.death_land",
         other => other,
     }
-}
-
-// --- Goals --------------------------------------------------------------------------------
-
-/// The guardian specific goals.
-#[derive(Clone, Copy, Debug)]
-pub enum GuardianGoal {
-    /// `GuardianAttackGoal`.
-    Attack { attack_time: i32 },
-    /// `MoveTowardsRestrictionGoal(mob, 1.0)` (flags move and look).
-    MoveTowardsRestriction { wanted: Vec3 },
-    /// `RandomStrollGoal(mob, 1.0, interval)` (flags move and look).
-    Stroll {
-        interval: i32,
-        wanted: Vec3,
-        force_trigger: bool,
-    },
-    /// `LookAtPlayerGoal(mob, Guardian.class, 12.0F, 0.01F)`.
-    LookAtGuardian {
-        look_at: Option<EntityId>,
-        time: i32,
-    },
-    /// `NearestAttackableTargetGoal(mob, LivingEntity.class, 10, true, false,
-    /// GuardianAttackSelector)`.
-    Target {
-        state: TargetState,
-        interval: i32,
-        found: Option<EntityId>,
-    },
 }
 
 impl GuardianGoal {
@@ -432,7 +394,7 @@ fn attack_tick(t: &mut Tick<'_, '_>, attack_time: &mut i32) {
         let source = combat::entity_source(t.ents, t.env.types.indirect_magic, t.id, t.id);
         combat::hurt(t.level, t.ents, t.env, t.cx, target, source, damage);
         if t.exists() {
-            combat::mob_attack(t, target);
+            combat::mob_attack(t.level.game_data(), t, target);
         }
         if t.exists() {
             goals::set_target(t, None);
@@ -712,6 +674,7 @@ pub fn custom_server_ai_step(t: &mut Tick<'_, '_>) {
         });
         for player in cursed {
             crate::effect::living::add_detached_by(
+                t.level.game_data(),
                 t.ents,
                 player,
                 curse_effect(),
@@ -1044,14 +1007,6 @@ pub fn can_see_sky_from_below_water(level: &Level, pos: BlockPos) -> bool {
     true
 }
 
-/// `SpawnPlacementTypes.IN_WATER.isSpawnPositionOk`.
-pub fn in_water_spawn_position_ok(level: &Level, pos: BlockPos) -> bool {
-    crate::mob::is_water(level.block(pos))
-        && !level
-            .block(BlockPos::new(pos.x, pos.y + 1, pos.z))
-            .has(flags::REDSTONE_CONDUCTOR)
-}
-
 /// `Math.sin` and `Math.cos` of `yRot * (float)(Math.PI / 180.0)`.
 fn java_sin_cos(y_rot: f32) -> (f64, f64) {
     let rad = f64::from(y_rot * (std::f64::consts::PI / 180.0) as f32);
@@ -1064,7 +1019,7 @@ fn java_sin_cos(y_rot: f32) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::survival::damage::{DamageKind, DamageType, DeathMessageType, Effects, Scaling};
+    use crate::state::damage::{DamageKind, DamageType, DeathMessageType, Effects, Scaling};
 
     #[test]
     fn beam_charges_and_hurts_like_vanilla() {
@@ -1083,7 +1038,7 @@ mod tests {
     }
 
     fn types() -> DamageTypes {
-        let ty = |id: &str, tags: u32| DamageType {
+        let ty = |id: &str, tags: u64| DamageType {
             id: id.to_owned(),
             msg_id: String::new(),
             scaling: Scaling::Never,
@@ -1139,7 +1094,7 @@ mod tests {
 
     #[test]
     fn mining_fatigue_and_haste_change_the_dig_speed() {
-        use crate::player::play::dig_effects;
+        use crate::inventory::dig_effects;
         assert!((dig_effects(1.0, None, Some(2)) - 0.027).abs() < 1.0e-6);
         assert!((dig_effects(10.0, Some(1), None) - 14.0).abs() < 1.0e-5);
         assert_eq!(dig_effects(3.0, None, None), 3.0);

@@ -1,27 +1,18 @@
 //! `TestBlock`: the start, log, fail and accept blocks of block based game tests.
 
 use soulshale_base::{BlockPos, Direction};
+use soulshale_data::block::property::TEST_BLOCK_MODE;
+use soulshale_data::block::values::TestBlockMode;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::packets::play::serverbound::SetTestBlock;
 
 use super::Editor;
 use crate::block::BlockBehaviour;
-use crate::level::{BlockEntity, Level};
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
-/// `TestBlockMode`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Mode {
-    /// `start`: powered by the test when it starts.
-    #[default]
-    Start,
-    /// `log`: logs its message when powered.
-    Log,
-    /// `fail`: fails the test when powered.
-    Fail,
-    /// `accept`: passes the test when powered.
-    Accept,
-}
+pub use crate::state::block::technical::test_block::{Mode, TestBlock};
 
 impl Mode {
     /// The modes in id order.
@@ -60,24 +51,16 @@ impl Mode {
 
     /// The `mode` of a test block state.
     pub fn of_state(state: BlockState) -> Mode {
+        // Both enums list the modes in the same (Vanilla) order.
         state
-            .value("mode")
-            .and_then(Mode::by_name)
-            .unwrap_or_default()
+            .get(TEST_BLOCK_MODE)
+            .map_or_else(Mode::default, |m| Mode::ALL[m as usize])
     }
-}
 
-/// `TestBlockEntity`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct TestBlock {
-    /// `mode` (the constructor takes the block state's).
-    pub mode: Mode,
-    /// `message`.
-    pub message: String,
-    /// `powered`.
-    pub powered: bool,
-    /// `triggered`: not saved.
-    pub triggered: bool,
+    /// The value of the `mode` block state property.
+    pub fn value(self) -> TestBlockMode {
+        TestBlockMode::ALL[self as usize]
+    }
 }
 
 impl TestBlock {
@@ -99,7 +82,7 @@ impl TestBlock {
             Some(Tag::String(m)) => m.clone(),
             _ => String::new(),
         };
-        self.powered = matches!(nbt.get("powered"), Some(Tag::Byte(b)) if *b != 0);
+        self.powered = nbt.get_bool_or("powered", false);
     }
 
     /// `saveAdditional`.
@@ -178,9 +161,9 @@ pub fn set_mode(level: &mut Level, pos: BlockPos, mode: Mode) {
     block.mode = mode;
     let state = level.block(pos);
     if state.block() == ids::TEST_BLOCK
-        && let Some(new) = state.with("mode", mode.name())
+        && let Some(new) = state.with(TEST_BLOCK_MODE, mode.value())
     {
-        level.set_block(pos, new, crate::level::update::CLIENTS);
+        level.set_block(pos, new, crate::update::CLIENTS);
     }
 }
 
@@ -386,7 +369,7 @@ pub fn handle(level: &mut Level, packet: SetTestBlock, editor: &Editor<'_>) {
     if !editor.allowed {
         return;
     }
-    let pos = BlockPos::new(packet.pos.x, packet.pos.y, packet.pos.z);
+    let pos = packet.pos;
     if !matches!(level.block_entity(pos), Some(BlockEntity::TestBlock(_))) {
         return;
     }
@@ -401,6 +384,7 @@ pub fn handle(level: &mut Level, packet: SetTestBlock, editor: &Editor<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soulshale_data::block::property::LIT;
 
     #[test]
     fn test_block_nbt_round_trip() {
@@ -430,9 +414,9 @@ mod tests {
     fn place(level: &mut Level, pos: BlockPos, mode: Mode) {
         let state = ids::TEST_BLOCK
             .default_state()
-            .with("mode", mode.name())
+            .with(TEST_BLOCK_MODE, mode.value())
             .unwrap_or_else(|| ids::TEST_BLOCK.default_state());
-        level.set_block(pos, state, crate::level::update::ALL);
+        level.set_block(pos, state, crate::update::ALL);
     }
 
     fn block(level: &Level, pos: BlockPos) -> TestBlock {
@@ -451,7 +435,7 @@ mod tests {
         level.set_block(
             fail.relative(Direction::East),
             ids::REDSTONE_BLOCK.default_state(),
-            crate::level::update::ALL,
+            crate::update::ALL,
         );
         let b = block(&level, fail);
         assert!(b.powered && b.triggered);
@@ -461,15 +445,11 @@ mod tests {
         let start = BlockPos::new(4, 0, 0);
         place(&mut level, start, Mode::Start);
         let lamp = start.relative(Direction::East);
-        level.set_block(
-            lamp,
-            ids::REDSTONE_LAMP.default_state(),
-            crate::level::update::ALL,
-        );
+        level.set_block(lamp, ids::REDSTONE_LAMP.default_state(), crate::update::ALL);
         trigger(&mut level, start);
         assert!(block(&level, start).powered);
         assert!(!block(&level, start).triggered);
-        assert_eq!(level.block(lamp).value("lit"), Some("true"));
+        assert_eq!(level.block(lamp).get(LIT), Some(true));
         set_mode(&mut level, start, Mode::Log);
         assert_eq!(Mode::of_state(level.block(start)), Mode::Log);
     }

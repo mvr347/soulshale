@@ -2,7 +2,7 @@
 //! particle wall near the player, as Bedrock has no border), `stop_sound`, `hurt_animation` and
 //! `transfer`.
 
-use std::time::{Duration, Instant};
+use soulshale_platform::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
 use soulshale_protocol::codec::{Decode, Reader as JReader};
@@ -42,6 +42,8 @@ pub(super) struct Border {
     lerp_start: Instant,
     lerp: Duration,
     warning_blocks: f64,
+    /// `WorldBorder.warningTime` (ticks): a moving border warns this long before it arrives.
+    warning_time: f64,
     absolute_max: f64,
     /// When the wall was last drawn (at most every [`WALL_EVERY`], however fast the client
     /// sends movement).
@@ -54,11 +56,12 @@ impl Default for Border {
             center: [0.0; 2],
             from: 59_999_968.0,
             to: 59_999_968.0,
-            lerp_start: Instant::now(),
+            lerp_start: soulshale_platform::time::now(),
             lerp: Duration::ZERO,
             warning_blocks: 5.0,
+            warning_time: 300.0,
             absolute_max: 29_999_984.0,
-            drawn: Instant::now(),
+            drawn: soulshale_platform::time::now(),
         }
     }
 }
@@ -73,11 +76,26 @@ impl Border {
         self.from + (self.to - self.from) * t
     }
 
-    fn set_lerp(&mut self, from: f64, to: f64, millis: i64) {
+    /// A lerp over `ticks` game ticks (the 26.x border counts ticks, not milliseconds).
+    fn set_lerp(&mut self, from: f64, to: f64, ticks: i64) {
         self.from = from;
         self.to = to;
-        self.lerp_start = Instant::now();
-        self.lerp = Duration::from_millis(u64::try_from(millis).unwrap_or(0));
+        self.lerp_start = soulshale_platform::time::now();
+        self.lerp = Duration::from_millis(u64::try_from(ticks).unwrap_or(0).saturating_mul(50));
+    }
+
+    /// The distance from the border at which the Java client warns (`Gui.renderVignette`):
+    /// the warning blocks, or for a moving border the distance it covers in the warning time
+    /// (at most the rest of the move).
+    fn warning(&self, now: Instant) -> f64 {
+        let ticks = self.lerp.as_secs_f64() * 20.0;
+        let moving = if ticks > 0.0 && now.saturating_duration_since(self.lerp_start) < self.lerp {
+            let speed = (self.from - self.to).abs() / ticks;
+            (speed * self.warning_time).min((self.to - self.size(now)).abs())
+        } else {
+            0.0
+        };
+        self.warning_blocks.max(moving)
     }
 
     /// `(min x, min z, max x, max z)`.
@@ -100,11 +118,11 @@ const HALF_WIDTH: f64 = 0.3;
 /// player was inside and would leave (Java's border collides only with entities inside it, so
 /// a player outside after the border shrank may walk freely). `None` when the move is free.
 fn clamp_move(bounds: [f64; 4], from: [f64; 3], to: [f64; 3]) -> Option<[f64; 3]> {
+    // A little slack: the last position may already be clamped.
+    const SLACK: f64 = 1e-3;
     let [min_x, min_z, max_x, max_z] = bounds;
     let (lo_x, hi_x) = (min_x + HALF_WIDTH, max_x - HALF_WIDTH);
     let (lo_z, hi_z) = (min_z + HALF_WIDTH, max_z - HALF_WIDTH);
-    // A little slack: the last position may already be clamped.
-    const SLACK: f64 = 1e-3;
     let inside = from[0] >= lo_x - SLACK
         && from[0] <= hi_x + SLACK
         && from[2] >= lo_z - SLACK
@@ -234,6 +252,7 @@ impl Session {
                     b.set_lerp(p.old_size, p.new_size, p.lerp_time);
                     b.absolute_max = f64::from(p.absolute_max_size.max(1));
                     b.warning_blocks = f64::from(p.warning_blocks.max(0));
+                    b.warning_time = f64::from(p.warning_time.max(0));
                 }
             }
             ids::SET_BORDER_CENTER => {
@@ -256,6 +275,11 @@ impl Session {
                     b.warning_blocks = f64::from(p.warning_blocks.max(0));
                 }
             }
+            ids::SET_BORDER_WARNING_DELAY => {
+                if let Ok(p) = pcb::SetBorderWarningDelay::decode(r) {
+                    b.warning_time = f64::from(p.warning_delay.max(0));
+                }
+            }
             _ => {}
         }
     }
@@ -263,7 +287,11 @@ impl Session {
     /// The border collision of a Bedrock move (Bedrock has no border): the position the player
     /// stops at when the move from `from` to `to` would cross it.
     pub(super) fn border_stop(&self, from: [f64; 3], to: [f64; 3]) -> Option<[f64; 3]> {
-        clamp_move(self.border.bounds(Instant::now()), from, to)
+        clamp_move(
+            self.border.bounds(soulshale_platform::time::now()),
+            from,
+            to,
+        )
     }
 
     /// The wall near the player, five times a second.
@@ -271,13 +299,13 @@ impl Session {
         let Some(pos) = self.world.as_ref().map(|w| w.pos) else {
             return;
         };
-        let now = Instant::now();
+        let now = soulshale_platform::time::now();
         if now.saturating_duration_since(self.border.drawn) < WALL_EVERY {
             return;
         }
         self.border.drawn = now;
         let bounds = self.border.bounds(now);
-        for p in wall(bounds, self.border.warning_blocks, pos) {
+        for p in wall(bounds, self.border.warning(now), pos) {
             self.send(id::LEVEL_EVENT, &bp::level_event(PARTICLE_DENY_BLOCK, p, 0));
         }
     }
@@ -309,7 +337,7 @@ impl Session {
             self.shown(),
             t.host
         );
-        self.send(id::TRANSFER, &bp::transfer(&t.host, port));
+        self.send(id::TRANSFER, &bp::transfer(&t.host, port, self.version));
     }
 }
 
@@ -389,6 +417,26 @@ mod tests {
     }
 
     #[test]
+    fn moving_border_warns_by_its_warning_time() {
+        let mut b = Border::default();
+        // 200 blocks in 2000 ticks: 0.1 blocks a tick, 300 ticks of warning: 30 blocks.
+        b.set_lerp(1000.0, 800.0, 2000);
+        assert_eq!(b.lerp, Duration::from_secs(100));
+        let now = b.lerp_start;
+        assert!((b.warning(now) - 30.0).abs() < 1e-9, "{}", b.warning(now));
+        b.warning_time = 20.0;
+        assert!(
+            (b.warning(now) - 5.0).abs() < 1e-9,
+            "warning blocks at least"
+        );
+        // At most the rest of the move; a static border warns by its warning blocks.
+        b.warning_time = 1e6;
+        assert!((b.warning(now) - 200.0).abs() < 1e-9);
+        b.set_lerp(800.0, 800.0, 0);
+        assert!((b.warning(b.lerp_start) - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn wall_shows_near_the_border_only() {
         let b = Border {
             center: [0.0, 0.0],
@@ -396,9 +444,10 @@ mod tests {
             to: 20.0,
             ..Border::default()
         };
-        let bounds = b.bounds(Instant::now());
+        let bounds = b.bounds(soulshale_platform::time::now());
         assert_eq!(bounds, [-10.0, -10.0, 10.0, 10.0]);
-        assert!(wall(bounds, 5.0, [0.0, 64.0, 0.0]).is_empty());
+        let got = &wall(bounds, 5.0, [0.0, 64.0, 0.0]);
+        assert!(got.is_empty(), "{got:?}");
         let near = wall(bounds, 5.0, [8.0, 64.0, 0.0]);
         assert_eq!(near.len(), 30);
         assert!(near.iter().all(|p| p[0] == 10.0));

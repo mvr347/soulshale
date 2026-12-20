@@ -32,7 +32,7 @@ use soulshale_abi::commands::{self as cmd, arg, node};
 use soulshale_abi::{self as abi, BlockPos, ListSink, Status, Uuid, Vec3, WorldHandle, status};
 
 use crate::ctx::Ctx;
-use crate::entry::{Mode, Serialized, guard};
+use crate::entry::{Handover, Mode, Serialized, guard};
 use crate::error::{Error, Result};
 use crate::raw;
 use crate::text::{Text, str};
@@ -296,20 +296,17 @@ pub(crate) fn register<P: Send + 'static, M: Mode<P>>(command: Command<P, M>) ->
         node.name = abi::Str::new(name);
         node.permission = permission.as_deref().map_or(abi::Str::EMPTY, abi::Str::new);
     }
-    let user = Box::into_raw(Box::new(tree));
+    // Kept by the host for good once accepted: command trees are never removed.
+    let user = Handover::new(tree);
     let spec = cmd::CommandSpec {
         size: soulshale_abi::size_of::<cmd::CommandSpec>(),
         nodes: abi::Items::new(&nodes),
         execute: execute::<P, M>,
         suggest: Some(suggest::<P, M>),
-        user: user.cast(),
+        user: user.user(),
+        flags: 0,
     };
-    let result = raw::commands::add(&spec);
-    if result.is_err() {
-        // SAFETY: the host refused the tree, so it never took the box.
-        drop(unsafe { Box::from_raw(user) });
-    }
-    result
+    user.settle(raw::commands::add(&spec))
 }
 
 unsafe extern "C" fn execute<P: Send + 'static, M: Mode<P>>(
@@ -360,14 +357,30 @@ unsafe extern "C" fn suggest<P: Send + 'static, M: Mode<P>>(
 ) -> Status {
     guard(|| {
         // SAFETY: the host passes records valid for the call; `user` is this tree.
-        let (tree, raw, sink) =
-            unsafe { (&*user.cast::<Tree<P, M>>(), request.as_ref(), sink.as_ref()) };
-        let (Some(raw), Some(sink)) = (raw, sink) else {
+        let (tree, Some(sink)) = (unsafe { (&*user.cast::<Tree<P, M>>(), sink.as_ref()) }) else {
             return status::INVALID_ARGUMENT;
         };
-        let request = SuggestRequest { raw };
+        // SAFETY: the first field is the record size. Only borrow fields within that
+        // size, never the extended record itself on hosts before 1.6.
+        let (index, request) = unsafe {
+            let raw = request;
+            let size = raw.cast::<u32>().as_ref().copied().unwrap_or(0) as usize;
+            if size < std::mem::offset_of!(cmd::SuggestRequest, has_rotation) {
+                return status::INVALID_ARGUMENT;
+            }
+            let rotation = (size >= size_of::<cmd::SuggestRequest>() && (*raw).has_rotation != 0)
+                .then(|| ((*raw).yaw, (*raw).pitch));
+            (
+                usize::try_from((*raw).provider).unwrap_or(0),
+                SuggestRequest {
+                    sender: (*raw).sender,
+                    remaining: str((*raw).remaining),
+                    args: (*raw).args,
+                    rotation,
+                },
+            )
+        };
         let ctx = Ctx::new(ctx);
-        let index = usize::try_from(raw.provider).unwrap_or(0);
         let Some(f) = index.checked_sub(1).and_then(|i| tree.suggests.get(i)) else {
             return status::NOT_FOUND;
         };
@@ -396,14 +409,52 @@ pub enum Sender {
 
 /// The arguments of a command.
 trait Args {
-    fn raw_args(&self) -> &[cmd::CommandArg];
-    fn raw_sender(&self) -> cmd::Sender;
+    fn raw_args(&self) -> abi::Items<cmd::CommandArg>;
+    fn raw_sender(&self) -> *const cmd::Sender;
 
     fn find(&self, name: &str) -> Option<&cmd::CommandArg> {
-        // SAFETY: the host's names are valid for the call.
-        self.raw_args()
-            .iter()
+        let items = self.raw_args();
+        // They are `size` bytes apart (a newer host's records are longer); none when the host's
+        // records are shorter than this SDK's.
+        let stride = if items.len == 0 {
+            0
+        } else {
+            // SAFETY: the host's array of `len` records is valid for the call.
+            unsafe { (*items.ptr).size as usize }
+        };
+        let len = if stride >= size_of::<cmd::CommandArg>()
+            && stride.is_multiple_of(align_of::<cmd::CommandArg>())
+        {
+            items.len
+        } else {
+            0
+        };
+        (0..len)
+            // SAFETY: element `i` starts `i * stride` bytes in; it and its name are valid for
+            // the call.
+            .map(|i| unsafe { &*items.ptr.byte_add(i * stride) })
+            // SAFETY: the host's names are valid for the call.
             .find(|a| unsafe { str(a.name) } == name)
+    }
+
+    /// The sender; an unknown one (the console's rights) when the host's record is too short.
+    fn sender_record(&self) -> cmd::Sender {
+        let raw = self.raw_sender();
+        // SAFETY: the host's record is valid for the call; its size is read first.
+        match unsafe { raw.as_ref() } {
+            Some(s) if s.size as usize >= size_of::<cmd::Sender>() => *s,
+            _ => cmd::Sender {
+                size: abi::size_of::<cmd::Sender>(),
+                kind: cmd::sender::CONSOLE,
+                entity: Uuid::from_u128(0),
+                world: WorldHandle::NONE,
+                pos: Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            },
+        }
     }
 }
 
@@ -441,7 +492,7 @@ macro_rules! args_api {
             pub fn entities(&self, name: &str) -> Vec<Uuid> {
                 self.find(name)
                     // SAFETY: the host's list is valid for the call.
-                    .map(|a| unsafe { crate::event::slice(a.entities) }.to_vec())
+                    .map(|a| unsafe { a.entities.as_slice() }.to_vec())
                     .unwrap_or_default()
             }
 
@@ -457,7 +508,7 @@ macro_rules! args_api {
 
             /// Who runs the command.
             pub fn sender(&self) -> Sender {
-                let s = self.raw_sender();
+                let s = self.sender_record();
                 match s.kind {
                     cmd::sender::PLAYER => Sender::Player(s.entity),
                     cmd::sender::COMMAND_BLOCK => Sender::CommandBlock(s.world, s.pos),
@@ -468,13 +519,13 @@ macro_rules! args_api {
 
             /// The sender's world, when it has one.
             pub fn world(&self) -> Option<WorldHandle> {
-                let w = self.raw_sender().world;
+                let w = self.sender_record().world;
                 (w.index != WorldHandle::NONE.index).then_some(w)
             }
 
             /// The sender's position.
             pub fn position(&self) -> Vec3 {
-                self.raw_sender().pos
+                self.sender_record().pos
             }
         }
     };
@@ -487,12 +538,11 @@ pub struct Invocation<'a> {
 }
 
 impl Args for Invocation<'_> {
-    fn raw_args(&self) -> &[cmd::CommandArg] {
-        // SAFETY: the host's list is valid for the call.
-        unsafe { crate::event::slice(self.raw.args) }
+    fn raw_args(&self) -> abi::Items<cmd::CommandArg> {
+        self.raw.args
     }
 
-    fn raw_sender(&self) -> cmd::Sender {
+    fn raw_sender(&self) -> *const cmd::Sender {
         self.raw.sender
     }
 }
@@ -519,7 +569,7 @@ impl Invocation<'_> {
         if let Sender::Player(uuid) = self.sender() {
             raw::players::send_message(uuid, text)
         } else {
-            raw::log(abi::log_level::INFO, text.as_str());
+            raw::log(abi::log_level::INFO, &text.plain_text());
             Ok(())
         }
     }
@@ -528,17 +578,19 @@ impl Invocation<'_> {
 /// A request for suggestions.
 #[derive(Debug)]
 pub struct SuggestRequest<'a> {
-    raw: &'a cmd::SuggestRequest,
+    sender: *const cmd::Sender,
+    remaining: &'a str,
+    args: abi::Items<cmd::CommandArg>,
+    rotation: Option<(f32, f32)>,
 }
 
 impl Args for SuggestRequest<'_> {
-    fn raw_args(&self) -> &[cmd::CommandArg] {
-        // SAFETY: the host's list is valid for the call.
-        unsafe { crate::event::slice(self.raw.args) }
+    fn raw_args(&self) -> abi::Items<cmd::CommandArg> {
+        self.args
     }
 
-    fn raw_sender(&self) -> cmd::Sender {
-        self.raw.sender
+    fn raw_sender(&self) -> *const cmd::Sender {
+        self.sender
     }
 }
 
@@ -547,8 +599,12 @@ args_api!(SuggestRequest);
 impl SuggestRequest<'_> {
     /// What the sender typed for this argument so far.
     pub fn remaining(&self) -> &str {
-        // SAFETY: the host's string is valid for the call.
-        unsafe { str(self.raw.remaining) }
+        self.remaining
+    }
+
+    /// The command source's yaw and pitch in degrees, when supplied by the host.
+    pub fn rotation(&self) -> Option<(f32, f32)> {
+        self.rotation
     }
 }
 

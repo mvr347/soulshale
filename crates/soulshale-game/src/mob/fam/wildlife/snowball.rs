@@ -8,24 +8,26 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{ExperienceOrbActions, FireworkActions, FishingActions, Game, PortalActions};
+
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{Aabb, Vec3};
 use soulshale_config::GameMode;
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds, Rotation};
 
-use crate::entities::Entities;
 use crate::item::ItemStack;
 use crate::mob::WorldAction;
 use crate::mob::missile::MissileData;
-use crate::survival::play_sound;
-use crate::survival::player::Env;
+use crate::output::play_sound;
+use crate::state::Entities;
+use crate::state::context::Env;
 
 use crate::mob::kinds::Kind;
 use crate::mob::missile::{MissileKind, MissileTick};
 use crate::mob::physics::{self, Blocks};
 use crate::mob::projectile::{BubbleDrag, bubble_columns, lerp_rotation, segment_box};
-use crate::survival::damage::DamageSource;
+use crate::state::damage::DamageSource;
 
 /// `Projectile.shoot(x, y, z, power, uncertainty)`.
 pub(crate) fn shoot(
@@ -67,6 +69,7 @@ pub(super) fn fly(t: &mut MissileTick<'_, '_>) -> Flight {
     };
     let (owner, mut left, life) = (d.owner, d.left_owner, d.life);
     let kind = d.kind;
+    let (in_water, tracked) = (d.touching_water, d.fluid_tracked);
     let Some(core) = t.core() else {
         return Flight::Gone;
     };
@@ -93,7 +96,6 @@ pub(super) fn fly(t: &mut MissileTick<'_, '_>) -> Flight {
         };
     }
     // `isInWater()`: water reaches into the box (where the last tick's `baseTick` saw it).
-    let in_water = crate::experience_orb::touching_water(t.level, &aabb);
     let inertia = f64::from(if in_water { 0.8_f32 } else { 0.99_f32 });
     v = v * inertia;
     // `getHitResultOnMoveVector`: blocks first, then entities up to that point.
@@ -172,7 +174,7 @@ pub(super) fn fly(t: &mut MissileTick<'_, '_>) -> Flight {
         e.set_rot(new_rot);
     }
     // `applyEffectsFromBlocks`: End gateways and bubble columns on the way.
-    crate::portal::enter_portals(t.level, t.ents, t.id, &mut t.cx.gateways);
+    Game::enter_portals(t.level, t.ents, t.id, &mut t.cx.gateways);
     bubble_columns(t.level, t.ents, t.env.random, t.cx, t.id, Some(pos), drag);
     crate::mob::missile::shoot_after_move(t);
     // `Projectile.checkLeftOwner`, after the move.
@@ -188,9 +190,10 @@ pub(super) fn fly(t: &mut MissileTick<'_, '_>) -> Flight {
     }
     // `baseTick`: `handlePortal`, then `checkBelowWorld`.
     let in_end = t.env.dimension == "minecraft:the_end";
-    if crate::portal::tick_portal(t.level, t.ents, t.id, in_end, &mut t.cx.travel) {
+    if Game::tick_portal(t.level, t.ents, t.id, in_end, &mut t.cx.travel) {
         return Flight::Away;
     }
+    update_fluids(t, tracked);
     if t.core()
         .is_some_and(|e| e.pos().y < f64::from(t.level.min_y() - 64))
     {
@@ -201,7 +204,7 @@ pub(super) fn fly(t: &mut MissileTick<'_, '_>) -> Flight {
     }
     // `hitTargetOrDeflectSelf`: a breeze turns it back (once in a row) instead of a hit.
     if let Some((target, _)) = hit
-        && crate::mob::missile::deflects(t.ents, target, kind.type_id())
+        && crate::mob::missile::deflects(t.level.game_data(), t.ents, target, kind.type_id())
     {
         deflect(t, target);
         return Flight::Miss;
@@ -215,6 +218,25 @@ pub(super) fn fly(t: &mut MissileTick<'_, '_>) -> Flight {
         }
         (None, Some((block, at))) => Flight::Hit(None, Some(block), at),
         (None, None) => Flight::Miss,
+    }
+}
+
+fn update_fluids(t: &mut MissileTick<'_, '_>, tracked: bool) {
+    let Some(mut e) = t.ents.store.get_mut(t.id) else {
+        return;
+    };
+    let mut velocity = e.as_ref().velocity();
+    let fluids = crate::mob::projectile::flight_fluids(
+        t.level,
+        e.as_ref().aabb(),
+        e.as_ref().pos(),
+        &mut velocity,
+        tracked,
+        true,
+    );
+    e.set_velocity(velocity);
+    if let Some(d) = t.data() {
+        (d.touching_water, d.fluid_tracked) = fluids;
     }
 }
 
@@ -257,67 +279,110 @@ pub(super) fn thrown_source(t: &MissileTick<'_, '_>, owner: Option<EntityId>) ->
     source
 }
 
-/// `ThrowableProjectile.tick` of a snowball.
+/// `ThrowableProjectile.tick` of a snowball or an ice ball.
 pub(super) fn tick(t: &mut MissileTick<'_, '_>) {
     let Some(d) = t.ents.missile(t.id) else {
         return;
     };
     match d.kind {
-        MissileKind::Snowball => {}
+        MissileKind::Snowball | MissileKind::IceBall => {}
         MissileKind::EnderPearl => return super::ender_pearl::tick(t),
         MissileKind::Egg | MissileKind::ExperienceBottle => return tick_egg_or_bottle(t),
         MissileKind::EyeOfEnder => return super::eye_of_ender::tick(t),
-        MissileKind::FireworkRocket => return crate::firework::tick(t),
-        MissileKind::FishingBobber => return crate::fishing::tick(t),
+        MissileKind::FireworkRocket => return Game::firework_tick(t),
+        MissileKind::FishingBobber => return Game::fishing_tick(t),
         _ => return,
     }
     let owner = d.owner;
     let Flight::Hit(target, block, at) = fly(t) else {
         return;
     };
-    snowball_hit(t, owner, target, block, at);
+    ball_hit(t, owner, target, block, at);
 }
 
-/// A snowball's `onHit`: blazes take 3 damage, everything else a damage-free hit; it breaks.
-fn snowball_hit(
+/// `ThrowableBallProjectile.onHit` of a snowball or an ice ball: `onHitEntity` hurts the
+/// entity by `getDamage` (with the post attack effects of the thrown item when it took damage),
+/// then the break particles, the hit sound and the ball is gone.
+fn ball_hit(
     t: &mut MissileTick<'_, '_>,
     owner: Option<EntityId>,
     target: Option<EntityId>,
     block: Option<soulshale_base::BlockPos>,
     at: Vec3,
 ) {
+    let Some(kind) = t.ents.missile(t.id).map(|d| d.kind) else {
+        return;
+    };
     if let Some(target) = target {
         let source = thrown_source(t, owner);
-        let damage = if t.ents.mob(target).is_some_and(|m| m.kind == Kind::Blaze) {
-            3.0
-        } else {
-            0.0
-        };
-        crate::mob::combat::hurt(t.level, t.ents, t.env, t.cx, target, source, damage);
+        let damage = ball_damage(t, kind, target);
+        let hurt = crate::mob::combat::hurt(t.level, t.ents, t.env, t.cx, target, source, damage);
+        if hurt && damage > 0.0 {
+            let weapon = t.ents.missile(t.id).map(|d| d.item.clone());
+            crate::mob::attack::post_attack(
+                t.level,
+                t.ents,
+                t.env,
+                t.cx,
+                target,
+                &source,
+                weapon.as_ref().filter(|w| !w.is_empty()),
+            );
+        }
     }
     if let Some(block) = block {
         crate::mob::missile::hit_block(t.level, t.cx, t.id, block, at);
     }
     crate::mob::missile::land_event(t.env.out, t.level, t.id, owner, block, at);
     break_event(t);
+    if kind == MissileKind::IceBall {
+        let pitch = 0.4 / (t.env.random.next_float() * 0.4 + 0.8);
+        play_sound(
+            t.env.out,
+            None,
+            at,
+            "minecraft:entity.ice_ball.break",
+            SoundSource::Neutral,
+            0.5,
+            pitch,
+            crate::output::sound_seed(&t.level.seeds),
+        );
+    }
     if let Some(d) = t.data() {
         d.removed = true;
     }
 }
 
-/// Paper's `Projectile.hitEntity` of a snowball, egg, experience bottle or ender pearl: its
+/// `getDamage`: a snowball hurts blazes by 3 and nothing else; an ice ball hurts by its speed
+/// times 1.3, rounded up.
+fn ball_damage(t: &MissileTick<'_, '_>, kind: MissileKind, target: EntityId) -> f32 {
+    if kind == MissileKind::IceBall {
+        let speed = t.core().map_or(0.0, |e| e.velocity().length()) as f32;
+        return (speed * 1.3).clamp(0.0, 2.147_483_6E9).ceil();
+    }
+    if t.ents.mob(target).is_some_and(|m| m.kind == Kind::Blaze) {
+        3.0
+    } else {
+        0.0
+    }
+}
+
+/// Paper's `Projectile.hitEntity` of a snowball, ice ball, egg, experience bottle or ender pearl: its
 /// `onHit` on `target` at `at` (where it stays); false for another kind.
 pub(crate) fn forced_hit(t: &mut MissileTick<'_, '_>, target: EntityId, at: Vec3) -> bool {
     let Some((kind, owner)) = t.ents.missile(t.id).map(|d| (d.kind, d.owner)) else {
         return false;
     };
     match kind {
-        MissileKind::Snowball | MissileKind::Egg | MissileKind::ExperienceBottle => {
+        MissileKind::Snowball
+        | MissileKind::IceBall
+        | MissileKind::Egg
+        | MissileKind::ExperienceBottle => {
             // `Projectile.onHit`: a `#redirectable_projectile` it hits flies off along the
             // owner's look.
             crate::mob::attack::aim_deflect(t.ents, target, owner, owner);
-            if kind == MissileKind::Snowball {
-                snowball_hit(t, owner, Some(target), None, at);
+            if matches!(kind, MissileKind::Snowball | MissileKind::IceBall) {
+                ball_hit(t, owner, Some(target), None, at);
             } else {
                 egg_or_bottle_hit(t, kind, owner, Some(target), None, at, None);
             }
@@ -334,7 +399,7 @@ fn break_event(t: &mut MissileTick<'_, '_>) {
         let network_id = e.network_id().0;
         let id = t.id;
         // The projectile is discarded right after: the packet goes where it was.
-        t.env.out.push(crate::survival::Effect::TrackingAt {
+        t.env.out.push(crate::output::Effect::TrackingAt {
             entity: id,
             pos: e.pos(),
             packet: soulshale_protocol::SharedPacket::of(
@@ -359,20 +424,22 @@ fn expand_towards(b: Aabb, v: Vec3) -> Aabb {
     )
 }
 
-/// The kind a thrown item flies as: snowballs, eggs and experience bottles.
+/// The kind a thrown item flies as: snowballs, ice balls, eggs and experience bottles.
 pub fn thrown_kind(stack: &ItemStack) -> Option<MissileKind> {
     if stack.is_empty() {
         return None;
     }
     match crate::item::item_id(stack).name() {
         "minecraft:snowball" => Some(MissileKind::Snowball),
+        "minecraft:ice_ball" => Some(MissileKind::IceBall),
         "minecraft:egg" | "minecraft:blue_egg" | "minecraft:brown_egg" => Some(MissileKind::Egg),
         "minecraft:experience_bottle" => Some(MissileKind::ExperienceBottle),
         _ => None,
     }
 }
 
-/// `SnowballItem.use`, `EggItem.use` and `ExperienceBottleItem.use`: the throw sound, the
+/// `SnowballItem.use`, `IceBallItem.use`, `EggItem.use` and `ExperienceBottleItem.use`: the
+/// throw sound, the
 /// projectile from the player's eyes (`spawnProjectileFromRotation` with power 1.5, the bottle
 /// 0.7 aimed 20 degrees higher), the use statistic and one item less.
 pub fn player_throw(
@@ -388,6 +455,7 @@ pub fn player_throw(
     };
     let (sound, source) = match kind {
         MissileKind::Egg => ("minecraft:entity.egg.throw", SoundSource::Players),
+        MissileKind::IceBall => ("minecraft:entity.ice_ball.throw", SoundSource::Players),
         MissileKind::ExperienceBottle => (
             "minecraft:entity.experience_bottle.throw",
             SoundSource::Neutral,
@@ -403,7 +471,7 @@ pub fn player_throw(
         source,
         0.5,
         pitch,
-        crate::survival::sound_seed(),
+        crate::output::sound_seed(env.seeds),
     );
     // `ThrowableItemProjectile(type, owner, level, stack)`: at the eyes, 0.1 lower.
     let eye = crate::mob::missile::eye_height(ents, player);
@@ -416,6 +484,7 @@ pub fn player_throw(
         (0.0, 1.5)
     };
     if crate::mob::missile::spawn_from_rotation(
+        env.seeds,
         ents,
         network_ids,
         player,
@@ -563,14 +632,15 @@ fn egg_or_bottle_hit(
         let uuid =
             |id: Option<EntityId>| id.and_then(|i| t.ents.store.get(i)).map_or(0, |e| e.uuid());
         let owner = t.ents.missile(t.id).and_then(|d| d.owner);
-        let cause = crate::paper_more::orb_cause(
-            soulshale_abi::entities::xp_orb_reason::EXP_BOTTLE,
+        let cause = crate::output::orb_cause(
+            crate::hooks::codes::xp_orb_reason::EXP_BOTTLE,
             uuid(Some(t.id)),
             uuid(owner),
         );
         let (level, random) = (t.level, &mut *t.env.random);
         t.ents.with_orb_cause(cause, |ents| {
-            crate::experience_orb::award_in(
+            Game::award_in(
+                &t.level.seeds,
                 ents,
                 Some(level),
                 &network_ids,
@@ -626,49 +696,37 @@ fn egg_variant(item: Option<&ItemStack>) -> i32 {
 /// A chick from an egg (`EntityType.CHICKEN.create`, `setAge(-24000)`, `snapTo`, the egg's
 /// variant, `fudgePositionAfterSizeChange(ZERO)`): `false` when it finds no room.
 fn spawn_chick(t: &mut MissileTick<'_, '_>, at: Vec3, y_rot: f32, variant: i32) -> bool {
-    let seed = crate::mob::new_entity_seed();
-    let mut chick = crate::mob::MobData::new(Kind::Chicken, seed);
-    chick.age = -24000;
+    let seed = crate::seeds::new_entity_seed(&t.level.seeds);
+    let mut chick = crate::state::MobData::new(Kind::Chicken, seed);
+    chick.age = crate::mob::age_lock::baby_start_age(chick.kind);
     chick.baby = true;
     chick.variant = variant;
-    let height = f64::from(Kind::Chicken.type_id().info().height * 0.5);
-    let width = f64::from(Kind::Chicken.type_id().info().width * 0.5);
-    // The free centre closest to `at` with a box of the chick's size: the centre may move up
-    // to half the chick's height, which lifts it out of a floor the egg broke on.
-    let mut feet = at.y - height / 2.0;
-    let mut scratch = Vec::new();
-    let boxed = |y: f64| {
-        Aabb::new(
-            at.x - width / 2.0,
-            y,
-            at.z - width / 2.0,
-            at.x + width / 2.0,
-            y + height,
-            at.z + width / 2.0,
-        )
+    let dims = crate::mob::mob_dimensions(&chick);
+    let (width, height) = (f64::from(dims.width), f64::from(dims.height));
+    // fudgePositionAfterSizeChange from zero dimensions, including the horizontal fallback.
+    let allowed = |h: f64| {
+        let w = (width + 1.0e-6) / 2.0;
+        let y = (h + 1.0e-6) / 2.0;
+        Aabb::new(at.x - w, at.y - y, at.z - w, at.x + w, at.y + y, at.z + w)
     };
-    if !physics::no_collision(t.level as &dyn Blocks, &boxed(feet), &mut scratch) {
-        let mut boxes = Vec::new();
-        physics::block_boxes(t.level as &dyn Blocks, &boxed(feet), &mut boxes);
-        let top = boxes.iter().fold(feet, |m, b| m.max(b.max_y));
-        if top - feet > height / 2.0 + 5.0e-7
-            || !physics::no_collision(t.level as &dyn Blocks, &boxed(top), &mut scratch)
-        {
-            return false;
-        }
-        feet = top;
-    }
-    let pos = Vec3::new(at.x, feet, at.z);
+    let free = |h: f64| Game::find_free_position(t.level, &allowed(h), at, [width, h, width]);
+    let pos = if let Some(p) = free(height) {
+        Vec3::new(p.x, p.y - height / 2.0, p.z)
+    } else if let Some(p) = free(0.0) {
+        Vec3::new(p.x, p.y + 1.0e-6, p.z)
+    } else {
+        return false;
+    };
     let network_ids = std::sync::Arc::clone(t.level.network_ids_arc());
     crate::mob::spawn(
         t.ents,
         &network_ids,
-        crate::mob::new_uuid(),
+        crate::seeds::new_uuid(&t.level.seeds),
         pos,
         Rotation {
             y_rot,
             x_rot: 0.0,
-            y_head_rot: y_rot,
+            y_head_rot: chick.constructor_y_rot,
         },
         chick,
     );
@@ -684,7 +742,7 @@ fn egg_throw_event(
     count: u32,
 ) -> (bool, u32, Kind) {
     let unchanged = (hatching, count, Kind::Chicken);
-    let kind = soulshale_abi::events::event::PLAYER_EGG_THROW;
+    let kind = crate::hooks::EventKind::PlayerEggThrow;
     let Some(hooks) = t.level.hooks_for(kind) else {
         return unchanged;
     };
@@ -702,7 +760,7 @@ fn egg_throw_event(
         player: None,
         attributes: None,
     };
-    let Some(e) = crate::player::player_event(&*hooks, world, kind, player, |e| {
+    let Some(e) = crate::gameplay_events::player_event(&*hooks, world, kind, player, |e| {
         e.other = egg;
         e.flags = u32::from(hatching);
         e.value = i64::from(if hatching { count } else { 0 });
@@ -724,12 +782,12 @@ fn egg_throw_event(
 /// A mob of another type than a chick hatched from an egg (a handler of `PLAYER_EGG_THROW`
 /// chose it): spawned as an adult where the egg broke.
 fn spawn_hatched(t: &mut MissileTick<'_, '_>, kind: Kind, at: Vec3, y_rot: f32) {
-    let mob = crate::mob::MobData::new(kind, crate::mob::new_entity_seed());
+    let mob = crate::state::MobData::new(kind, crate::seeds::new_entity_seed(&t.level.seeds));
     let network_ids = std::sync::Arc::clone(t.level.network_ids_arc());
     crate::mob::spawn(
         t.ents,
         &network_ids,
-        crate::mob::new_uuid(),
+        crate::seeds::new_uuid(&t.level.seeds),
         at,
         Rotation {
             y_rot,

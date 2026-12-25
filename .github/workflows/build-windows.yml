@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
     inputs:
       target_cpu:
-        description: "Rust target-cpu (znver4 for Ryzen 7000/9000, x86-64-v3 for general AVX2)"
-        default: "znver4"
+        description: "Rust target-cpu (x86-64-v3: AVX2; znver4 crashes LLVM of Rust 1.99.0 in this crate)"
+        default: "x86-64-v3"
         required: false
         type: choice
         options:
@@ -22,6 +22,10 @@ on:
         options:
           - release
           - release-fast
+      linux:
+        description: "Also build the Linux (glibc, jemalloc) binary"
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -55,7 +59,7 @@ jobs:
           retention-days: 1
 
   build-windows:
-    name: Build soulshale.exe (windows-x86_64, ${{ inputs.target_cpu || 'znver4' }})
+    name: Build soulshale.exe (windows-x86_64, ${{ inputs.target_cpu || 'x86-64-v3' }})
     needs: vanilla-data
     runs-on: windows-latest
     timeout-minutes: 45
@@ -68,7 +72,7 @@ jobs:
       - run: rustup toolchain install --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: win-${{ inputs.target_cpu || 'znver4' }}-${{ inputs.profile || 'release' }}
+          key: win-${{ inputs.target_cpu || 'x86-64-v3' }}-${{ inputs.profile || 'release' }}
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-about
@@ -82,7 +86,7 @@ jobs:
         shell: bash
         env:
           SOULSHALE_DATA_DIR: ${{ runner.temp }}/vanilla-data
-          RUSTFLAGS: "-C target-cpu=${{ inputs.target_cpu || 'znver4' }}"
+          RUSTFLAGS: "-C target-cpu=${{ inputs.target_cpu || 'x86-64-v3' }}"
         run: |
           PROFILE="${{ inputs.profile || 'release' }}"
           cargo build --profile "$PROFILE" --locked -p soulshale --target x86_64-pc-windows-msvc
@@ -90,6 +94,45 @@ jobs:
           cp "target/x86_64-pc-windows-msvc/$PROFILE/soulshale.exe" bin/soulshale.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: soulshale-windows-x86_64-${{ inputs.target_cpu || 'znver4' }}
+          name: soulshale-windows-x86_64-${{ inputs.target_cpu || 'x86-64-v3' }}
           path: bin/soulshale.exe
+          if-no-files-found: error
+
+  build-linux:
+    name: Build soulshale (linux-x86_64-gnu, ${{ inputs.target_cpu || 'x86-64-v3' }})
+    if: inputs.linux
+    needs: vanilla-data
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: vanilla-data
+          path: ${{ runner.temp }}/vanilla-data
+      - run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: linux-${{ inputs.target_cpu || 'x86-64-v3' }}-${{ inputs.profile || 'release' }}
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-about
+      - name: Third-party licences
+        run: |
+          file="$PWD/target/THIRD-PARTY-LICENSES"
+          python3 scripts/release/third-party-licenses.py --crate soulshale --target x86_64-unknown-linux-gnu --output "$file"
+          echo "SOULSHALE_THIRD_PARTY_LICENSES=$file" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          SOULSHALE_DATA_DIR: ${{ runner.temp }}/vanilla-data
+          RUSTFLAGS: "-C target-cpu=${{ inputs.target_cpu || 'x86-64-v3' }}"
+        run: |
+          PROFILE="${{ inputs.profile || 'release' }}"
+          cargo build --profile "$PROFILE" --locked -p soulshale --features release-allocator --target x86_64-unknown-linux-gnu
+          mkdir -p bin
+          cp "target/x86_64-unknown-linux-gnu/$PROFILE/soulshale" bin/soulshale
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: soulshale-linux-x86_64-gnu-${{ inputs.target_cpu || 'x86-64-v3' }}
+          path: bin/soulshale
           if-no-files-found: error

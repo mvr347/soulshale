@@ -293,7 +293,7 @@ impl Chunks {
     /// Live chunks whose post-processing marks can be handled now, with the marks; the marks
     /// are removed from the chunks. Vanilla runs `LevelChunk.postProcessGeneration` in
     /// `ChunkMap.prepareTickingChunk`: only once the chunk's level reaches block ticking and
-    /// its 3 × 3 area is full. A full chunk at the border of the loaded area (level 33) keeps
+    /// its 3 × 3 area is full and accessible. A full chunk at the border of the loaded area (level 33) keeps
     /// its marks even if its neighbours are loaded full, and generation's water does not flow
     /// nor do its leaves schedule ticks before it ticks.
     pub fn take_post_processing(&mut self, out: &mut Vec<(ChunkPos, Vec<BlockPos>)>) {
@@ -316,8 +316,14 @@ impl Chunks {
             }
             let at =
                 |i: u8| ChunkPos::new(pos.x + i32::from(i % 3) - 1, pos.z + i32::from(i / 3) - 1);
-            let not_full = if self.is_loaded_full(at(hint)) {
-                (0..9).find(|&i| i != hint && !self.is_loaded_full(at(i)))
+            // A full neighbour that is not yet accessible (visibility still hidden) would make
+            // post-processing hooks read it and fail with NOT_LOADED / WRONG_OWNER.
+            let ready = |chunks: &Self, i: u8| {
+                let neighbour = at(i);
+                chunks.is_loaded_full(neighbour) && chunks.is_accessible(neighbour)
+            };
+            let not_full = if ready(self, hint) {
+                (0..9).find(|&i| i != hint && !ready(self, i))
             } else {
                 Some(hint)
             };

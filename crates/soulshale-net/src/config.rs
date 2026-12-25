@@ -64,6 +64,8 @@ pub struct NetConfig {
     pub io_threads: usize,
     /// Online mode: authenticate with the session server and encrypt. Default true (SEC-14).
     pub online_mode: bool,
+    /// Hybrid mode: when `online_mode` is false, verify registered Mojang usernames. Default false.
+    pub hybrid_auth: bool,
     /// Pass the client address to the session server (`prevent-proxy-connections`). Default false.
     pub prevent_proxy_connections: bool,
     /// Compression threshold in bytes; negative turns compression off. Default 256.
@@ -289,6 +291,7 @@ impl Default for NetConfig {
             bind: SocketAddr::from(([0, 0, 0, 0], 25565)),
             io_threads: 2,
             online_mode: true,
+            hybrid_auth: false,
             prevent_proxy_connections: false,
             compression_threshold: 256,
             compression_level: 4,

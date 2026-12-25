@@ -186,6 +186,7 @@ mod ping;
 mod resource_pack;
 use ping::status_hook;
 use resource_pack::{Ready, in_time};
+mod hybrid;
 mod legacy_login;
 mod verdict;
 #[cfg(test)]
@@ -1028,10 +1029,10 @@ impl Conn {
                 profile.name
             );
             profile
-        } else if shared.keys.is_some() && before_key_exchange {
-            self.legacy_encrypted_login(hello.name).await?
-        } else if shared.keys.is_some() {
-            self.encrypted_login(hello.name).await?
+        } else if shared.keys.is_some()
+            && Self::verifies_name(Arc::clone(&shared), self.deadline, hello.name.clone()).await?
+        {
+            self.online_login(hello.name, before_key_exchange).await?
         } else {
             log::debug!("{}: offline-mode login of {}", self.shown(), hello.name);
             GameProfile {

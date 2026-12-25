@@ -485,7 +485,10 @@ impl Network {
             builder.on_thread_park(move || (hook.0)());
         }
         let runtime = builder.build()?;
-        let keys = if config.online_mode {
+        let keys = if config.online_mode || config.hybrid_auth {
+            if !config.online_mode {
+                log::info!("Hybrid authentication is enabled: Mojang accounts will be verified");
+            }
             Some(KeyPair::generate().map_err(std::io::Error::other)?)
         } else {
             log::warn!("The server runs in offline mode: player identities are not verified");

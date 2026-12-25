@@ -523,6 +523,7 @@ impl NetState {
             trusted_proxies: trusted_proxies(&config.server.proxy.trusted_proxies),
             allow_direct_connections: config.server.proxy.allow_direct_connections,
             reasonable_player_names: security.reasonable_player_names,
+            hybrid_auth: security.hybrid_auth,
             multiversion: soulshale_multiversion::Accepted::parse(
                 &config.server.multiversion.versions,
             )

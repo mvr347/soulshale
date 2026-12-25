@@ -82,6 +82,76 @@ decl! {
             TIME = 21,
             /// A UUID in its text form ([`CommandArg::text`]).
             UUID = 22,
+            /// Since 1.8. A loaded world by its dimension id, e.g. `minecraft:the_nether`
+            /// ([`CommandArg::integer`]: its [`WorldHandle`], `index` in the low and `generation`
+            /// in the high 32 bits; [`CommandArg::text`]: the id). An id of no loaded world
+            /// fails the command like Vanilla's `argument.dimension.invalid`.
+            WORLD = 23,
+            /// Since 1.8. A position like [`VEC3`] but whole numbers stay on the block corner
+            /// (Paper's `finePosition()`; [`CommandArg::vec`]).
+            FINE_POSITION = 24,
+            /// Since 1.8. An entry of a registry ([`CommandSpec::registries`]) that must exist,
+            /// e.g. `minecraft:sharpness` ([`CommandArg::text`], with its namespace). Only
+            /// built-in registries and those sent to clients.
+            RESOURCE = 25,
+            /// Since 1.8. A key of a registry ([`CommandSpec::registries`]), not checked
+            /// against its entries ([`CommandArg::text`], with its namespace).
+            RESOURCE_KEY = 26,
+            /// Since 1.8. A named colour of the chat formatting ([`CommandArg::integer`]: 0 =
+            /// black ..= 15 = white; [`CommandArg::text`]: its name).
+            NAMED_COLOR = 27,
+            /// Since 1.8. A colour as six hex digits ([`CommandArg::integer`]: `0xRRGGBB`).
+            HEX_COLOR = 28,
+            /// Since 1.8. An item predicate, e.g. `#minecraft:swords[damage=0]`, as typed
+            /// ([`CommandArg::text`]).
+            ITEM_PREDICATE = 29,
+            /// Since 1.8. A block predicate, e.g. `#minecraft:logs[axis=y]`, as typed
+            /// ([`CommandArg::text`]).
+            BLOCK_PREDICATE = 30,
+            /// Since 1.8. An integer range like `1..5`, `..3` or `7` ([`CommandArg::vec`]: `x`
+            /// the minimum, `y` the maximum, infinite when open; [`CommandArg::text`] as typed).
+            INTEGER_RANGE = 31,
+            /// Since 1.8. A number range like `0.5..2` (as [`INTEGER_RANGE`]).
+            DOUBLE_RANGE = 32,
+            /// Since 1.8. The rest of the input as a chat message (Vanilla's `message`, signed by
+            /// the client): [`CommandArg::text`] as a JSON text component, selectors replaced by
+            /// the names they select (when the sender may use selectors).
+            SIGNED_MESSAGE = 33,
+            /// Since 1.8. A scoreboard display slot, e.g. `sidebar.team.red`
+            /// ([`CommandArg::integer`]: the slot's protocol id; [`CommandArg::text`] its name).
+            SCOREBOARD_DISPLAY_SLOT = 34,
+            /// Since 1.8. An objective criterion, e.g. `minecraft.mined:minecraft.stone`
+            /// ([`CommandArg::text`]).
+            OBJECTIVE_CRITERIA = 35,
+            /// Since 1.8. A yaw angle in degrees, `~` relative to the sender's yaw, wrapped to
+            /// -180..180 ([`CommandArg::number`]).
+            ANGLE = 36,
+            /// Since 1.8. A set of axes like `xz` ([`CommandArg::integer`]: bits 1 `x`, 2 `y`,
+            /// 4 `z`; [`CommandArg::text`] as typed).
+            AXES = 37,
+            /// Since 1.8. A block column `x z`, relative coordinates resolved
+            /// ([`CommandArg::pos`], `y` 0).
+            COLUMN_BLOCK_POS = 38,
+            /// Since 1.8. A column position `x z`, relative coordinates resolved
+            /// ([`CommandArg::vec`], `y` 0).
+            COLUMN_FINE_POSITION = 39,
+            /// Since 1.8. Player profiles: a selector of players or a name of an online, known
+            /// or (online mode) existing account ([`CommandArg::entities`]: their UUIDs).
+            PLAYER_PROFILES = 40,
+            /// Since 1.8. A structure mirror ([`CommandArg::integer`]: 0 `none`, 1
+            /// `left_right`, 2 `front_back`; [`CommandArg::text`] its name).
+            TEMPLATE_MIRROR = 41,
+            /// Since 1.8. A structure rotation ([`CommandArg::integer`]: 0 `none`, 1
+            /// `clockwise_90`, 2 `180`, 3 `counterclockwise_90`; [`CommandArg::text`] its name).
+            TEMPLATE_ROTATION = 42,
+            /// Since 1.8. A heightmap type, e.g. `motion_blocking` ([`CommandArg::text`]).
+            HEIGHTMAP = 43,
+            /// Since 1.8. An entity anchor ([`CommandArg::integer`]: 0 `feet`, 1 `eyes`;
+            /// [`CommandArg::text`] its name).
+            ENTITY_ANCHOR = 44,
+            /// Since 1.8. A text style in SNBT or JSON, e.g. `{bold:true}`, as typed
+            /// ([`CommandArg::text`]).
+            STYLE = 45,
         }
         /// Command senders ([`Sender::kind`]).
         pub mod sender: u32 {
@@ -96,7 +166,7 @@ decl! {
             /// the console. A player's command stays `PLAYER`, whoever it runs as.
             ENTITY = 3,
         }
-        /// Answers of a permission provider and of `has_permission`.
+        /// Answers of a permission provider and of [`Commands::permission_state`].
         pub mod permission: u32 {
             /// Denied.
             DENY = 0,
@@ -104,6 +174,13 @@ decl! {
             ALLOW = 1,
             /// Not decided: the server's default applies (operators and the console).
             UNDEFINED = 2,
+            /// Since 1.10, only from a provider: granted, but only by a default the provider
+            /// keeps for the node itself; nobody gave it to the player. `has_permission` and the
+            /// checks of commands take it as `ALLOW`, `permission_state` answers `UNDEFINED`.
+            /// A host before 1.10 takes it as a denial.
+            ALLOW_BY_DEFAULT = 3,
+            /// Since 1.10, only from a provider: as `ALLOW_BY_DEFAULT`, but denied.
+            DENY_BY_DEFAULT = 4,
         }
         /// Flags of [`CommandSpec::flags`]. Since 1.4.
         pub mod command_flag: u32 {
@@ -169,6 +246,10 @@ decl! {
             pub user: *mut c_void,
             /// Since 1.4. Bits of [`command_flag`] (a smaller record has none).
             pub flags: u32,
+            /// Since 1.8. The registries of [`arg::RESOURCE`] and [`arg::RESOURCE_KEY`] nodes by
+            /// node index, e.g. `minecraft:enchantment` (a smaller record or a shorter array has
+            /// none; the entries of other nodes are ignored).
+            pub registries: Items<Str>,
         }
         /// Who runs a command.
         pub struct Sender {
@@ -182,6 +263,13 @@ decl! {
             pub world: WorldHandle,
             /// The sender's position.
             pub pos: Vec3,
+            /// Since 1.9 (a smaller record has none). Where the output for this sender goes when
+            /// the command came from a remote console: the id of the RCON connection (or of the
+            /// control socket's command) for [`Commands::answer`]; 0 for none. `kind` is
+            /// `CONSOLE`, or `ENTITY` after `execute as`. Given to [`Commands::run`] with
+            /// `CONSOLE`, the line runs as that remote console and its feedback joins the
+            /// answer. Ids are never used again while the server runs.
+            pub answer: u64,
         }
         /// A parsed command argument. In an array the arguments are `size` bytes apart.
         pub struct CommandArg {
@@ -242,6 +330,23 @@ decl! {
             pub level: u32,
             /// Non-zero for an alias that redirects to another command.
             pub alias: Bool,
+            /// Since 1.11 (a smaller record ends before it). The id of the plugin that added
+            /// it; empty for the server's own commands. The commands of Java plugins belong to
+            /// the Open Bukkit Layer (`openbukkit`), which adds them.
+            pub owner: Str,
+        }
+        /// Since 1.11. A top-level command name a plugin asked for and does not have.
+        pub struct TakenCommand {
+            /// Size of this record in bytes.
+            pub size: u32,
+            /// The name the plugin asked for.
+            pub name: Str,
+            /// The id of the plugin that has it (`openbukkit` for a Java plugin's command);
+            /// empty for the server.
+            pub owner: Str,
+            /// The name the plugin's command has instead, `<plugin id>:<name>`; empty when it
+            /// has none.
+            pub given: Str,
         }
         /// A request for suggestions of a custom provider.
         pub struct SuggestRequest {
@@ -261,6 +366,10 @@ decl! {
             pub yaw: f32,
             /// Since 1.6. Pitch of the command source in degrees.
             pub pitch: f32,
+            /// Since 1.7. Where the suggestions begin: the provider may set the byte offset into
+            /// `remaining` (a character boundary, at most its length) from which its suggestions
+            /// replace the typed text; 0 = the argument's start. Other values are ignored.
+            pub start: *mut u32,
         }
     }
 }
@@ -269,12 +378,14 @@ output_by_pointer!(CommandResult);
 
 interface! {
     /// Command trees, running commands and permissions.
-    pub interface Commands = "soulshale.commands" (1, 6), export soulshale_commands {
+    pub interface Commands = "soulshale.commands" (1, 12), export soulshale_commands {
         /// Adds a command tree, also after `load`: the server adds the trees registered during
         /// a tick at its next tick and sends every player its command tree again. A top-level
-        /// name of a server command replaces it (the server's stays as `minecraft:<name>`), one
-        /// of an earlier plugin is skipped; trees cannot be removed (hide them with a node
-        /// permission the permission provider denies).
+        /// name of a server command replaces it, also `stop` and `op` (the server's stays as
+        /// `minecraft:<name>`); one of an earlier plugin stays with that plugin. Neither is an
+        /// error: [`Commands::taken_commands`] lists the names the plugin did not get.
+        /// [`Commands::remove`] removes a tree; adding one of the name again afterwards replaces
+        /// it.
         fn add(plugin: PluginId, spec: In<CommandSpec>) [host];
         /// Runs a command line (without `/`) as the console in the next global phase.
         fn run_console(plugin: PluginId, line: Str) [global];
@@ -296,10 +407,17 @@ interface! {
         /// `ServerCommandEvent` fires. Commands plugins added during this tick exist already;
         /// a command of the calling plugin the line runs (`execute as @a run <its command>`)
         /// reaches it nested, with its own context. A command run from inside a running
-        /// command nests at most 16 deep, then [`status::ERROR`]. [`status::WRONG_OWNER`] when the context
-        /// does not own `world` (e.g. the read-only view of an event while the world ticks:
-        /// queue the line for the world's owner with the same sender, never as the console);
-        /// [`status::NOT_FOUND`] for a player or entity sender that is not in `world`.
+        /// command nests at most 16 deep, then [`status::ERROR`]. Inside an event of `world` whose
+        /// action can let go of its player and of the world (clicks, interactions, block breaks and
+        /// places, damage, drops, joins) it runs at once like everywhere: its effect is there when
+        /// the call returns, the acting player's slots, carried stack and position included. A menu
+        /// of that player the line's own handlers open or close follows after the event. Inside the
+        /// other events (a step in the middle of the world's tick, read-only views) the line waits
+        /// for the world's next apply point in the same tick: the result tells only whether the
+        /// command is known and parses (`successes` and `result` are 0), and a line that does not
+        /// parse tells the sender at once and never runs. [`status::WRONG_OWNER`] when the context
+        /// does not reach `world`; [`status::NOT_FOUND`] for a player or entity sender that is not
+        /// in `world`.
         fn run(ctx: Ctx, world: WorldHandle, sender: In<Sender>, line: Str) -> CommandResult [write(world)];
         /// (1.2) The top-level commands of the server's command tree (Vanilla's, the
         /// server's and the plugins' added so far) in registration order, with the permission
@@ -332,6 +450,49 @@ interface! {
         /// Since 1.5. The ids of the command storage that hold a compound
         /// (`CommandStorage.keys`).
         fn storage_keys(plugin: PluginId) -> Each<Str> [global];
+        /// Since 1.9. Appends `text` to the answer ([`Sender::answer`]) of the remote command
+        /// that runs there now, from any thread. End each message with a line break; colours
+        /// are `§` codes, which RCON clients get as they are. [`status::NOT_FOUND`] once the
+        /// answer went out: such output is lost, as on Paper, unless the same connection runs
+        /// its next command by then. It never reaches another client.
+        /// [`status::LIMIT`] when the answer is longer than 1 MiB.
+        fn answer(plugin: PluginId, answer: u64, text: Str) [global];
+        /// Since 1.9. Lets the answer of the remote command that runs there now wait until
+        /// [`Commands::release_answer`], for a command that continues after its callback (in a
+        /// later tick); writes the hold's handle. No tick waits, only the remote client, and at
+        /// most 5 seconds: then the answer goes out as it is. A disabled plugin's holds end.
+        /// [`status::NOT_FOUND`] when no command runs there, [`status::LIMIT`] when the plugin
+        /// holds the answer 16 times.
+        fn hold_answer(plugin: PluginId, answer: u64) -> u64 [global];
+        /// Since 1.9. Ends a hold of the plugin; [`status::NOT_FOUND`] for one that ended
+        /// already.
+        fn release_answer(plugin: PluginId, hold: u64) [global];
+        /// Since 1.10. Whether a permission node was allowed or denied to a player on purpose:
+        /// `ALLOW`, `DENY` or `UNDEFINED` of [`permission`], from the same grants and permission
+        /// provider as `has_permission`, on the same threads. A value the provider finds through
+        /// a wildcard, a group or a parent node counts as set. `UNDEFINED`: nobody set the
+        /// node, `has_permission` answers by a default. What an operator may do by being one and
+        /// the defaults of nodes (`register_permission`, `plugin.yml`) never count as set. The
+        /// provider answers for players who are offline as it does in `has_permission`; one that
+        /// cannot tell answers `UNDEFINED`. [`status::ERROR`] when the provider fails (then
+        /// `has_permission` denies): do not take that as `UNDEFINED`. An Open Bukkit Layer built
+        /// before 1.10 reports the defaults of registered Bukkit permissions as set.
+        fn permission_state(plugin: PluginId, player: Uuid, node: Str) -> u32 [host];
+        /// Since 1.11. The top-level names of the plugin's own commands that somebody else has,
+        /// in the order they were added; none when it got them all. In `load` it knows the
+        /// server's commands and those of the plugins loaded before, later every plugin's: ask
+        /// again in `enable`. A command added a moment ago counts already. A name that becomes
+        /// free goes to the first plugin that waits for it.
+        fn taken_commands(plugin: PluginId) -> Each<TakenCommand> [host];
+        /// Since 1.12. The permission provider says that its answers may have changed, for one
+        /// player or (none) for everybody, e.g. after a group changed. Call it after the change,
+        /// from any thread. The announcements up to the next tick count as one: each player
+        /// concerned gets one `PERMISSIONS_CHANGED` with an empty node and, with `commands`
+        /// non-zero in any of them, its command tree once (many players over several ticks).
+        /// Without `commands` the plugin sends the trees itself ([`Commands::update`]).
+        /// Nothing happens for a player who is offline. [`status::DENIED`] for a plugin that is
+        /// not the registered permission provider.
+        fn permissions_changed(plugin: PluginId, player: Opt<Uuid>, commands: Bool) [host];
     }
 }
 

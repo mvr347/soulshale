@@ -39,9 +39,13 @@ impl Conn {
     }
 
     /// The encrypted login of a name that goes through the session server: the legacy one for
-    /// a pre-1.7 client behind an adapter, the current one otherwise.
-    pub(super) async fn online_login(&mut self, name: String) -> Result<GameProfile> {
-        if self.adapter.is_some() {
+    /// a client before key exchange, the current one otherwise.
+    pub(super) async fn online_login(
+        &mut self,
+        name: String,
+        before_key_exchange: bool,
+    ) -> Result<GameProfile> {
+        if before_key_exchange {
             self.legacy_encrypted_login(name).await
         } else {
             self.encrypted_login(name).await

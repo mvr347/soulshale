@@ -1,8 +1,9 @@
 //! Publishing results and finding changes against the history.
 
+use super::earlier::method_change;
 use super::{
-    Better, Ctx, HISTORY_MAX, REMOTE_RESULTS, RESULTS, SCENARIOS, Scenario, environment, median,
-    num, report, servers, unreliable_result,
+    Better, Ctx, HISTORY_MAX, REMOTE_RESULTS, RESULTS, SCENARIOS, Scenario, environment,
+    highest_p99, median, num, report, servers, software, unreliable_result,
 };
 use crate::Result;
 use crate::loadtest;
@@ -92,6 +93,7 @@ fn remote_run(host: &str, stamp: &str) -> Result<Value> {
         bin_dir: root.to_path_buf(),
         versions,
         jars: BTreeMap::new(),
+        soulshale: Value::Null,
         hardware: Value::Null,
         limits: Value::Null,
         profile: loadtest::LIMITS.to_owned(),
@@ -162,6 +164,13 @@ pub(super) fn metrics_of(name: &str) -> Vec<Metric> {
                 r["warm_start_s"].clone()
             }),
         ],
+        "first-join" => vec![m(
+            "restart_in_world_s",
+            "first player after a restart",
+            "s",
+            Better::Lower,
+            |r| r["restart"]["in_world_s"]["median"].clone(),
+        )],
         "pregen" => vec![
             m(
                 "cpu_ms_per_chunk",
@@ -219,6 +228,7 @@ pub(super) fn metrics_of(name: &str) -> Vec<Metric> {
             |r| r["flight_mspt_p95"].clone(),
         )],
         "weak" => vec![
+            m("mspt_p99", "MSPT p99", "ms", Better::Lower, highest_p99),
             m("idle_rss_mib", "idle RSS", "MiB", Better::Lower, |r| {
                 r["idle_rss_mib"].clone()
             }),
@@ -238,8 +248,8 @@ pub(super) fn metrics_of(name: &str) -> Vec<Metric> {
                 r["teleports"].clone()
             }),
         ],
-        "redstone" | "mobs" | "farm" | "monsters" | "villagers" | "mobs-far" | "items"
-        | "hoppers" | "smelters" | "tnt" | "fluids" | "light" => vec![
+        "redstone" | "mobs" | "farm" | "monsters" | "cramming" | "villagers" | "mobs-far"
+        | "items" | "hoppers" | "smelters" | "tnt" | "fluids" | "light" => vec![
             m("mspt_p95", "MSPT p95", "ms", Better::Lower, |r| {
                 r["mspt"]["p95"].clone()
             }),
@@ -280,10 +290,17 @@ pub(super) fn metrics_of(name: &str) -> Vec<Metric> {
 }
 
 pub(super) fn publish_results(root: &Path, run: &Value) -> Result<()> {
+    let mut run = run.clone();
+    software::name_references(&mut run["environment"]);
+    let run = &run;
     let dir = root.join(RESULTS);
     let stamp = run["date"].as_str().ok_or("the run has no date")?;
     let latest_path = dir.join("latest.json");
     let mut latest = crate::read_json(&latest_path).unwrap_or_else(|_| json!({ "scenarios": {} }));
+    let series = &run["environment"]["series"];
+    if latest["date"].is_string() && latest["environment"]["series"] != *series {
+        return Err("cannot combine benchmark series with different Java heap settings".into());
+    }
     if latest["date"].as_str().is_some_and(|d| d > stamp) {
         return Err(format!(
             "results of a newer run ({}) are already published",
@@ -358,6 +375,9 @@ pub(super) fn publish_results(root: &Path, run: &Value) -> Result<()> {
         "headline": headlines,
         "metrics": metrics,
     });
+    if series.is_string() {
+        entry["series"] = series.clone();
+    }
     if let Some(b) = run["hardware"]["baseline"].as_str() {
         entry["baseline"] = json!(b);
     }
@@ -456,12 +476,13 @@ pub(super) fn noise_floor(unit: &str) -> f64 {
 /// Changes of the newest history entry against the runs before, beyond the noise: against
 /// the median of the last [`BASE_RUNS`] reliable runs, at least 10 % (and a small absolute step
 /// per unit), or 3 robust deviations of the last 10 runs where the metric is noisier than that.
-/// Only runs of the same baseline on a quiet host serve as the base.
+/// Only runs of the same baseline and measuring method on a quiet host serve as the base.
 pub(super) fn changes(latest: &Value, history: &[Value]) -> Vec<Change> {
     let Some((newest, before)) = current_baseline(history).split_last() else {
         return Vec::new();
     };
     let mut out = Vec::new();
+    let date = |h: &Value| h["date"].as_str().unwrap_or("").to_owned();
     for sc_def in SCENARIOS {
         let name = sc_def.name;
         let Some(sc) = latest["scenarios"].get(name) else {
@@ -496,6 +517,7 @@ pub(super) fn changes(latest: &Value, history: &[Value]) -> Vec<Change> {
                     .iter()
                     .rev()
                     .filter(|h| !unreliable(h, name, server))
+                    .filter(|h| method_change(name, server, &date(h), &date(newest)).is_none())
                     .filter_map(|h| value_in(h, key))
                     .take(10)
                     .collect();

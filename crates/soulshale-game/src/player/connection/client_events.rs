@@ -4,6 +4,7 @@
 //! built while no plugin listens.
 
 use crate::hooks::EventKind;
+use soulshale_data::names;
 use soulshale_protocol::packets::play::serverbound::Input;
 
 use super::{Connection, PlayerState};
@@ -40,7 +41,7 @@ impl Connection {
         let to = crate::hooks::Place::looking(body.pos, body.y_rot, body.x_rot);
         let mut ev = crate::hooks::Event {
             entity: play.actor.uuid,
-            entity_type: "minecraft:player".to_owned(),
+            entity_type: names::entity_type::PLAYER.to_owned(),
             from,
             to,
             ..crate::hooks::Event::new(EventKind::PlayerMove)
@@ -122,11 +123,14 @@ impl Connection {
 
     /// Paper's `PlayerArmSwingEvent` for the main hand's swing of a `swing` packet
     /// (`PLAYER_ARM_SWING`): whether the swing is shown (not cancelled).
-    pub(super) fn arm_swing_event(play: &mut PlayContext<'_>) -> bool {
+    pub(super) fn arm_swing_event(
+        play: &mut PlayContext<'_>,
+        motion: crate::player::play::PacketMotion<'_>,
+    ) -> bool {
         let kind = EventKind::PlayerArmSwing;
         !play.hooks.wants(kind)
             || play
-                .player_event(kind, |_, e| {
+                .player_event_in_packet(kind, Some(motion), |_, e| {
                     e.cause = crate::hooks::codes::hand::MAIN;
                 })
                 .is_none_or(|e| !e.cancelled)
@@ -173,7 +177,7 @@ pub fn client_options(
 pub fn client_options_event(player: u128, client: &ClientInformation) -> crate::hooks::Event {
     crate::hooks::Event {
         entity: player,
-        entity_type: "minecraft:player".to_owned(),
+        entity_type: names::entity_type::PLAYER.to_owned(),
         key: client.language.clone(),
         value: i64::from(client.view_distance),
         cause: u32::try_from(client.chat_visibility.id()).unwrap_or(0),

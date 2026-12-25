@@ -6,6 +6,7 @@
     reason = "the generated code names the types of the definition"
 )]
 use soulshale_abi::network::*;
+use soulshale_abi::players::ClientMod;
 #[allow(
     unused_imports,
     clippy::wildcard_imports,
@@ -99,7 +100,8 @@ impl Inner {
 
 impl NetworkHost for HostCall<'_> {
     fn subscribe(&self, spec: &PacketSpec) -> Result<u64> {
-        if (spec.size as usize) < size_of::<PacketSpec>() {
+        // Before 1.6 the record ends before `filter`.
+        if (spec.size as usize) < std::mem::offset_of!(PacketSpec, filter) {
             Err(Error::invalid("the packet spec is too small"))
         } else {
             self.inner
@@ -139,6 +141,49 @@ impl NetworkHost for HostCall<'_> {
         self.inner.register_channel(self.plugin, channel)
     }
 
+    fn decode(&self, state: u32, direction: u32, body: &[u8], flags: u32) -> Result<Vec<u8>> {
+        let protocol = self.inner.packets.protocol().map_err(Error::code)?;
+        let value = protocol
+            .decode_value(state, direction, body)
+            .map_err(|(s, m)| Error::new(s, m))?;
+        if flags & packet_value::SNBT != 0 {
+            let text = soulshale_nbt::snbt::to_string(&soulshale_nbt::Tag::Compound(value));
+            return Ok(text.into_bytes());
+        }
+        let mut out = Vec::new();
+        soulshale_nbt::write::write_named("", &value, &mut out)
+            .map_err(|e| Error::new(status::ERROR, format!("NBT: {e}")))?;
+        Ok(out)
+    }
+
+    fn encode(
+        &self,
+        state: u32,
+        direction: u32,
+        id: i32,
+        value: &[u8],
+        flags: u32,
+    ) -> Result<Vec<u8>> {
+        let protocol = self.inner.packets.protocol().map_err(Error::code)?;
+        let value = if flags & packet_value::SNBT != 0 {
+            let text =
+                std::str::from_utf8(value).map_err(|_| Error::invalid("the SNBT is not UTF-8"))?;
+            soulshale_nbt::snbt::parse_compound(text)
+                .map_err(|e| Error::invalid(format!("SNBT: {e}")))?
+        } else {
+            let mut input = value;
+            let mut budget = soulshale_nbt::Budget::new(
+                u64::from(network_limits::MAX_BODY),
+                soulshale_nbt::read::MAX_DEPTH,
+            );
+            soulshale_nbt::read::read_named(&mut input, &mut budget)
+                .map_err(|e| Error::invalid(format!("NBT: {e}")))?
+        };
+        protocol
+            .encode_value(state, direction, id, &value)
+            .map_err(|(s, m)| Error::new(s, m))
+    }
+
     fn subscribe_transactions(&self, spec: &TransactionSpec) -> Result<u64> {
         if (spec.size as usize) < size_of::<TransactionSpec>() {
             Err(Error::invalid("the transaction spec is too small"))
@@ -163,5 +208,45 @@ impl NetworkHost for HostCall<'_> {
 
     fn send_transaction(&self, player: Uuid) -> Result<i32> {
         self.inner.send_transaction(self.plugin, player.to_u128())
+    }
+
+    fn subscribe_http(&self, spec: &HttpSpec) -> Result<u64> {
+        if (spec.size as usize) < size_of::<HttpSpec>() {
+            Err(Error::invalid("the HTTP spec is too small"))
+        } else {
+            self.inner
+                .packets
+                .http
+                .add(self.plugin, spec)
+                .map_err(Error::from)
+        }
+    }
+
+    fn unsubscribe_http(&self, handler: u64) -> Result<()> {
+        match self
+            .inner
+            .packets
+            .http
+            .remove(self.plugin.local, Some(handler))
+        {
+            status::OK => Ok(()),
+            s => Err(Error::code(s)),
+        }
+    }
+
+    fn http_write(&self, connection: u64, data: &[u8]) -> Result<()> {
+        let port = self.inner.packets.http.port().map_err(Error::code)?;
+        match port.write(self.plugin.local, connection, data) {
+            status::OK => Ok(()),
+            s => Err(Error::code(s)),
+        }
+    }
+
+    fn http_close(&self, connection: u64) -> Result<()> {
+        let port = self.inner.packets.http.port().map_err(Error::code)?;
+        match port.close(self.plugin.local, connection) {
+            status::OK => Ok(()),
+            s => Err(Error::code(s)),
+        }
     }
 }

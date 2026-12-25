@@ -2,6 +2,7 @@
 //! dashing with a saddle, two riders, sand spawning; their brain is in [`super::ai`].
 
 use crate::actions::{Game, RidingActions};
+use soulshale_data::names;
 
 use soulshale_base::BlockPos;
 use soulshale_base::RandomSource;
@@ -126,25 +127,25 @@ fn full_stand_tick(now: i64) -> i64 {
 
 pub fn ambient_sound(m: &MobData) -> &'static str {
     if m.kind == Kind::CamelHusk {
-        "minecraft:entity.camel_husk.ambient"
+        names::sound_event::ENTITY_CAMEL_HUSK_AMBIENT
     } else {
-        "minecraft:entity.camel.ambient"
+        names::sound_event::ENTITY_CAMEL_AMBIENT
     }
 }
 
 fn sound(m: &MobData, what: &str) -> &'static str {
     let husk = m.kind == Kind::CamelHusk;
     match (husk, what) {
-        (false, "dash") => "minecraft:entity.camel.dash",
-        (true, "dash") => "minecraft:entity.camel_husk.dash",
-        (false, "dash_ready") => "minecraft:entity.camel.dash_ready",
-        (true, "dash_ready") => "minecraft:entity.camel_husk.dash_ready",
-        (false, "sit") => "minecraft:entity.camel.sit",
-        (true, "sit") => "minecraft:entity.camel_husk.sit",
-        (false, "stand") => "minecraft:entity.camel.stand",
-        (true, "stand") => "minecraft:entity.camel_husk.stand",
-        (false, _) => "minecraft:entity.camel.eat",
-        (true, _) => "minecraft:entity.camel_husk.eat",
+        (false, "dash") => names::sound_event::ENTITY_CAMEL_DASH,
+        (true, "dash") => names::sound_event::ENTITY_CAMEL_HUSK_DASH,
+        (false, "dash_ready") => names::sound_event::ENTITY_CAMEL_DASH_READY,
+        (true, "dash_ready") => names::sound_event::ENTITY_CAMEL_HUSK_DASH_READY,
+        (false, "sit") => names::sound_event::ENTITY_CAMEL_SIT,
+        (true, "sit") => names::sound_event::ENTITY_CAMEL_HUSK_SIT,
+        (false, "stand") => names::sound_event::ENTITY_CAMEL_STAND,
+        (true, "stand") => names::sound_event::ENTITY_CAMEL_HUSK_STAND,
+        (false, _) => names::sound_event::ENTITY_CAMEL_EAT,
+        (true, _) => names::sound_event::ENTITY_CAMEL_HUSK_EAT,
     }
 }
 
@@ -228,7 +229,7 @@ fn apply_pose(t: &mut Tick<'_, '_>) {
 
 /// `sitDown`.
 pub fn sit_down(t: &mut Tick<'_, '_>) {
-    if is_sitting(t.mob_ref()) {
+    if is_sitting(t.mob_ref()) || !crate::mob::tame::may_sit(t, true) {
         return;
     }
     let s = sound(t.mob_ref(), "sit");
@@ -248,7 +249,7 @@ fn own_game_event(t: &mut Tick<'_, '_>) {
 
 /// `standUp`.
 pub fn stand_up(t: &mut Tick<'_, '_>) {
-    if !is_sitting(t.mob_ref()) {
+    if !is_sitting(t.mob_ref()) || !crate::mob::tame::may_sit(t, false) {
         return;
     }
     let s = sound(t.mob_ref(), "stand");
@@ -262,6 +263,9 @@ pub fn stand_up(t: &mut Tick<'_, '_>) {
 /// `standUpInstantly` (from outside a tick: when hurt).
 pub fn stand_up_instantly(ents: &mut Entities, env: &mut Env<'_>, id: EntityId) {
     let now = env.game_time;
+    if ents.mob(id).is_some_and(is_sitting) && !crate::mob::tame::may_sit_in(ents, id, false) {
+        return;
+    }
     let Some(m) = ents.mob_mut(id) else {
         return;
     };

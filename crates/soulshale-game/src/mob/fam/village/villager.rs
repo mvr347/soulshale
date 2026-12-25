@@ -7,6 +7,7 @@
 )]
 
 use crate::actions::{Game, RidingActions};
+use soulshale_data::names;
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
@@ -14,7 +15,7 @@ use soulshale_data::block::BlockState;
 use soulshale_data::block::property::OCCUPIED;
 use soulshale_data::item::ids as items;
 use soulshale_nbt::Compound;
-use soulshale_world::entity::{EntityId, Pose};
+use soulshale_world::entity::{EntityFlags, EntityId, Pose};
 
 use super::super::{FamilyHooks, Hurt, Interact, SpawnContext, SpawnReason};
 use super::gossip::{GossipType, Gossips};
@@ -51,7 +52,7 @@ pub mod profession {
 pub fn profession_name(p: u16) -> &'static str {
     let n = soulshale_data::registry::VILLAGER_PROFESSION
         .name(p)
-        .unwrap_or("minecraft:none");
+        .unwrap_or(names::villager_profession::NONE);
     n.strip_prefix("minecraft:").unwrap_or(n)
 }
 
@@ -62,7 +63,7 @@ pub fn type_name_key(m: &MobData) -> Option<String> {
     }
     let n = soulshale_data::registry::VILLAGER_PROFESSION
         .name(state(m).villager.profession)
-        .unwrap_or("minecraft:none");
+        .unwrap_or(names::villager_profession::NONE);
     let (namespace, path) = n.split_once(':').unwrap_or(("minecraft", n));
     Some(format!("entity.{namespace}.villager.{path}"))
 }
@@ -118,19 +119,19 @@ pub fn secondary_poi(p: u16, state: BlockState) -> bool {
 /// `workSound`.
 pub fn work_sound(p: u16) -> Option<&'static str> {
     Some(match profession_name(p) {
-        "armorer" => "minecraft:entity.villager.work_armorer",
-        "butcher" => "minecraft:entity.villager.work_butcher",
-        "cartographer" => "minecraft:entity.villager.work_cartographer",
-        "cleric" => "minecraft:entity.villager.work_cleric",
-        "farmer" => "minecraft:entity.villager.work_farmer",
-        "fisherman" => "minecraft:entity.villager.work_fisherman",
-        "fletcher" => "minecraft:entity.villager.work_fletcher",
-        "leatherworker" => "minecraft:entity.villager.work_leatherworker",
-        "librarian" => "minecraft:entity.villager.work_librarian",
-        "mason" => "minecraft:entity.villager.work_mason",
-        "shepherd" => "minecraft:entity.villager.work_shepherd",
-        "toolsmith" => "minecraft:entity.villager.work_toolsmith",
-        "weaponsmith" => "minecraft:entity.villager.work_weaponsmith",
+        "armorer" => names::sound_event::ENTITY_VILLAGER_WORK_ARMORER,
+        "butcher" => names::sound_event::ENTITY_VILLAGER_WORK_BUTCHER,
+        "cartographer" => names::sound_event::ENTITY_VILLAGER_WORK_CARTOGRAPHER,
+        "cleric" => names::sound_event::ENTITY_VILLAGER_WORK_CLERIC,
+        "farmer" => names::sound_event::ENTITY_VILLAGER_WORK_FARMER,
+        "fisherman" => names::sound_event::ENTITY_VILLAGER_WORK_FISHERMAN,
+        "fletcher" => names::sound_event::ENTITY_VILLAGER_WORK_FLETCHER,
+        "leatherworker" => names::sound_event::ENTITY_VILLAGER_WORK_LEATHERWORKER,
+        "librarian" => names::sound_event::ENTITY_VILLAGER_WORK_LIBRARIAN,
+        "mason" => names::sound_event::ENTITY_VILLAGER_WORK_MASON,
+        "shepherd" => names::sound_event::ENTITY_VILLAGER_WORK_SHEPHERD,
+        "toolsmith" => names::sound_event::ENTITY_VILLAGER_WORK_TOOLSMITH,
+        "weaponsmith" => names::sound_event::ENTITY_VILLAGER_WORK_WEAPONSMITH,
         _ => return None,
     })
 }
@@ -143,13 +144,13 @@ fn type_id(name: &str) -> u16 {
 
 /// The plains villager type id (`VillagerData.DEFAULT_TYPE`).
 pub fn plains() -> u16 {
-    type_id("minecraft:plains")
+    type_id(names::worldgen::biome::PLAINS)
 }
 
 /// The biome name at `pos` (`level.getBiome(pos)`).
 pub fn biome_at(level: &crate::state::Level, pos: BlockPos) -> String {
     level.climate().map_or_else(
-        || "minecraft:plains".to_owned(),
+        || names::worldgen::biome::PLAINS.to_owned(),
         |c| c.biomes.get(level.biome(pos)).name.clone(),
     )
 }
@@ -188,6 +189,7 @@ impl Default for Villager {
             last_gossip_time: 0,
             last_gossip_decay: 0,
             sleeping_pos: None,
+            loaded_asleep: false,
             brain_baby: false,
             acquire_cache: Default::default(),
             bed_cache: Vec::new(),
@@ -404,6 +406,10 @@ pub fn wants_to_pick_up(
 
 /// `InventoryCarrier.pickUpItem`.
 fn pick_up(t: &mut Tick<'_, '_>, item: EntityId) -> bool {
+    use crate::mob::equipment::{PickupAnswer, pickup_event};
+    if pickup_event(t, item, true) != PickupAnswer::Take {
+        return false;
+    }
     let Some(stack) = t.ents.item(item).map(|d| d.stack.clone()) else {
         return false;
     };
@@ -460,7 +466,7 @@ pub fn update_activity_from_schedule(t: &mut Tick<'_, '_>) {
 pub fn set_profession(m: &mut MobData, p: u16) {
     let s = state_mut(m);
     if s.villager.profession != p {
-        s.merchant.offers = None;
+        *s.merchant.offers = None;
     }
     s.villager.profession = p;
 }
@@ -734,6 +740,7 @@ fn legacy_golem_can_spawn_on(state: BlockState, above: BlockState) -> bool {
             | "frosted_ice"
             | "tinted_glass"
             | "glass"
+            | "brittle_ice"
     ) || name.ends_with("stained_glass_pane")
         || name.ends_with("stained_glass")
         || name.ends_with("leaves");
@@ -804,6 +811,8 @@ fn try_spawn_golem(t: &mut Tick<'_, '_>) -> bool {
             SpawnReason::MobSummoned,
         );
         if !rules_ok || !crate::mob::spawn::check_spawn_obstruction(t.level, &env, &mob, at) {
+            // The rejected golem was created all the same: its entity id is taken.
+            let _ = t.level.network_ids().next();
             continue;
         }
         let uuid = crate::seeds::new_uuid(&t.level.seeds);
@@ -863,11 +872,7 @@ pub fn start_sleeping(t: &mut Tick<'_, '_>, bed: BlockPos) -> bool {
         let id = t.id;
         Game::stop_riding(t.ents, t.env, id);
     }
-    let pos = Vec3::new(
-        f64::from(bed.x) + 0.5,
-        f64::from(bed.y) + h + 0.125,
-        f64::from(bed.z) + 0.5,
-    );
+    let pos = pos_in_bed(bed, h);
     if let Some(occupied) = state.with(OCCUPIED, true) {
         t.cx.actions.push(WorldAction::SetBlock(
             bed,
@@ -882,8 +887,18 @@ pub fn start_sleeping(t: &mut Tick<'_, '_>, bed: BlockPos) -> bool {
     e.set_pose(Pose::Sleeping);
     e.set_dims(dims);
     e.set_velocity(Vec3::ZERO);
+    e.set_flags(EntityFlags::HAS_IMPULSE, true);
     e.mark_data_dirty();
     true
+}
+
+/// `LivingEntity.setPosToBed` for a bed of this sleep height.
+pub fn pos_in_bed(bed: BlockPos, height: f64) -> Vec3 {
+    Vec3::new(
+        f64::from(bed.x) + 0.5,
+        f64::from(bed.y) + height + 0.125,
+        f64::from(bed.z) + 0.5,
+    )
 }
 
 /// `LivingEntity.stopSleeping`.
@@ -1129,7 +1144,7 @@ pub fn cured(
     s.villager.level = level;
     s.villager.data_finalized = finalized;
     s.villager.gossips.put_all(gossips);
-    s.merchant.offers = offers;
+    *s.merchant.offers = offers;
     s.merchant.villager_xp = xp;
     rebuild_brain(m, None);
     crate::effect::living::add_to_mob(data, m, EffectInstance::new(MobEffect::NAUSEA, 200, 0));

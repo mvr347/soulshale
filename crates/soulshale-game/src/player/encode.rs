@@ -3,6 +3,7 @@
 //!
 //! [`TrackerOutput::fan_out`]: soulshale_world::tracking::TrackerOutput::fan_out
 
+use soulshale_data::names;
 use std::sync::Arc;
 
 use soulshale_base::Vec3;
@@ -200,6 +201,7 @@ pub(crate) fn entity_data(
         .decor(entity.id())
         .map(|d| d.silent)
         .or_else(|| entities.mob(entity.id()).map(|m| m.silent))
+        .or_else(|| entities.player(entity.id()).map(|p| p.survival.silent))
         .unwrap_or(false);
     if all || silent {
         item(&mut out, 4, serializer::BOOLEAN, |o| {
@@ -334,6 +336,22 @@ fn mob_entity_data(
     let as_player = entities.npc_player(entity.id()).is_some();
     let riptide = entities.plugin_riptide(entity.id());
     mob_data(out, mob, arrows, all, (as_player, riptide));
+}
+
+/// Whether the player with this id uses an item, for its own client.
+pub(crate) fn using_item(
+    network_id: i32,
+    using: Option<crate::player::using::UsingItem>,
+) -> SetEntityData {
+    let mut items = Vec::new();
+    item(&mut items, data_id::LIVING_FLAGS, serializer::BYTE, |o| {
+        o.push(crate::player::using::living_flags(using));
+    });
+    items.push(0xFF);
+    SetEntityData {
+        entity_id: network_id,
+        items: RawBytes(items),
+    }
 }
 
 /// The player items of [`entity_data`].
@@ -501,12 +519,12 @@ fn cloud_data(out: &mut Vec<u8>, cloud: &crate::effect::cloud::CloudData, all: b
     let color = cloud.particle_color();
     if cloud.dragon_breath {
         item(out, 10, serializer::PARTICLE, |o| {
-            write_varint(o, particle_id("minecraft:dragon_breath"));
+            write_varint(o, particle_id(names::particle_type::DRAGON_BREATH));
             o.extend_from_slice(&1.0_f32.to_be_bytes());
         });
     } else if all || color != -1 {
         item(out, 10, serializer::PARTICLE, |o| {
-            write_varint(o, particle_id("minecraft:entity_effect"));
+            write_varint(o, particle_id(names::particle_type::ENTITY_EFFECT));
             o.extend_from_slice(&color.to_be_bytes());
         });
     }
@@ -546,12 +564,12 @@ pub fn all_entity_data(
 fn arrow_count(out: &mut Vec<u8>, stuck: crate::mob::projectile::StuckArrows, all: bool) {
     if all || stuck.count != 0 {
         item(out, 12, serializer::INT, |o| {
-            write_varint(o, i32::from(stuck.count));
+            write_varint(o, stuck.count);
         });
     }
     if all || stuck.stingers != 0 {
         item(out, 13, serializer::INT, |o| {
-            write_varint(o, i32::from(stuck.stingers));
+            write_varint(o, stuck.stingers);
         });
     }
 }
@@ -687,7 +705,7 @@ fn mob_data(
             match mob.kind {
                 Kind::Sheep => {
                     let color = crate::mob::fam::classic::sheep(mob).color;
-                    let wool = (color & 0x0F) | if mob.sheared { 0x10 } else { 0 };
+                    let wool = (color & 0x0F) | if *mob.sheared { 0x10 } else { 0 };
                     if all || wool != 0 {
                         item(out, data_id::KIND_18, serializer::BYTE, |o| o.push(wool));
                     }

@@ -8,6 +8,7 @@
 )]
 
 use soulshale_base::jcast;
+use soulshale_data::names;
 use std::sync::Arc;
 
 use soulshale_base::hash::{FxHashMap, FxHashSet};
@@ -59,10 +60,12 @@ impl AntiXray {
             AntiXrayMode::Hide => {
                 mark(&rules.hidden_blocks);
                 let (base, deep) = match dimension {
-                    "minecraft:the_nether" => ("minecraft:netherrack", None),
-                    "minecraft:the_end" => ("minecraft:end_stone", None),
-                    "minecraft:overworld" => ("minecraft:stone", Some("minecraft:deepslate")),
-                    _ => ("minecraft:stone", None),
+                    names::dimension::THE_NETHER => (names::block::NETHERRACK, None),
+                    names::dimension::THE_END => (names::block::END_STONE, None),
+                    names::dimension::OVERWORLD => {
+                        (names::block::STONE, Some(names::block::DEEPSLATE))
+                    }
+                    _ => (names::block::STONE, None),
                 };
                 (vec![state(base)?], deep.and_then(state))
             }
@@ -241,17 +244,24 @@ impl AntiXray {
     pub(crate) fn reveal(
         &self,
         chunks: &Chunks,
-        changes: &[BlockPos],
+        changes: impl Iterator<Item = BlockPos>,
         changed: &mut FxHashMap<SectionPos, soulshale_game::level::SectionChanges>,
     ) {
         let mut seen: FxHashSet<BlockPos> = changed
             .values()
             .flat_map(soulshale_game::level::SectionChanges::positions)
-            .copied()
             .collect();
         let r = self.radius;
-        for &center in changes {
+        for center in changes {
             if center.y.saturating_sub(r) >= self.max_y {
+                continue;
+            }
+            // A covered opaque block opens the view on nothing.
+            if chunks
+                .block(center)
+                .is_some_and(|s| BlockState(s).has(flags::SOLID_RENDER))
+                && soulshale_game::level::covered(chunks, center)
+            {
                 continue;
             }
             for dy in -r..=r {
@@ -470,6 +480,14 @@ pub(crate) mod tests {
         assert_eq!(block_of(&sent, near), state("minecraft:deepslate"));
         assert_eq!(block_of(&sent, exposed), diamond, "exposed ores stay");
 
+        // A change of a covered block shows nothing around it.
+        changed.clear();
+        let hidden = BlockPos::new(5, -63, 6);
+        let lit = state("minecraft:stone");
+        chunks.set_block(hidden, lit).expect("change");
+        packets.invalidate(&mut chunks, &[], &mut changed);
+        assert!(changed.is_empty());
+
         // Mine the dirt above the covered ore: the ores within the update radius get their real
         // state with the tick's block updates.
         changed.clear();
@@ -479,7 +497,6 @@ pub(crate) mod tests {
         let updates: Vec<BlockPos> = changed
             .values()
             .flat_map(soulshale_game::level::SectionChanges::positions)
-            .copied()
             .collect();
         assert!(updates.contains(&covered));
         assert!(updates.contains(&near));
@@ -506,7 +523,7 @@ pub(crate) mod tests {
             changed
                 .values()
                 .flat_map(soulshale_game::level::SectionChanges::positions)
-                .all(|p| *p == covered)
+                .all(|p| p == covered)
         );
     }
 }

@@ -174,11 +174,11 @@ pub fn resolve_lines(level: &mut Level, pos: BlockPos, sign: &mut Sign) {
         let text = sign.text_mut(front);
         let mut filtered = text.messages.clone();
         for (message, filtered) in text.messages.iter_mut().zip(filtered.iter_mut()) {
-            let plain = message.clone();
-            if let Some(r) = runner.resolve(level, &plain, at) {
+            let (plain, copy) = runner.resolve_twice(level, message, at);
+            if let Some(r) = plain {
                 *message = r;
             }
-            if let Some(r) = runner.resolve(level, &plain, at) {
+            if let Some(r) = copy {
                 *filtered = r;
             }
         }
@@ -508,21 +508,22 @@ fn use_item_on(
 }
 
 /// `updateSignText` of `ServerboundSignUpdatePacket`: the editing player sets one side.
+/// `false` when the player may not edit the sign.
 pub fn update_text(
     level: &mut Level,
     pos: BlockPos,
     player: u128,
     front: bool,
     lines: &[String; 4],
-) {
+) -> bool {
     let Some(BlockEntity::Sign(sign)) = level.block_entity(pos) else {
-        return;
+        return true;
     };
     if sign.waxed || sign.editor != Some(player) {
-        log::warn!("A player just tried to change a non-editable sign");
-        return;
+        return false;
     }
     write_text(level, pos, player, front, lines);
+    true
 }
 
 /// [`update_text`] of an editable sign.

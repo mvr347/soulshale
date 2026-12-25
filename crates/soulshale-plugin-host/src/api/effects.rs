@@ -8,12 +8,14 @@
 /// console commands, packets fed in as a client's).
 pub(crate) const CHANGES: &[(&str, &[&str])] = &[
     ("Advancements", &["load", "remove"]),
-    ("Chunks", &["write_queued", "request"]),
+    ("Chunks", &["write_queued", "request", "release"]),
+    ("Entities", &["move_now"]),
     (
         "Commands",
         &["run_console", "grant", "revoke", "remove", "set_storage"],
     ),
-    ("Data", &["modify_registry"]),
+    ("Data", &["modify_registry", "defer_data_pack"]),
+    ("FakePlayers", &["place", "remove"]),
     (
         "Maps",
         &["set_info", "create", "colors", "set_plugin_drawn"],
@@ -63,9 +65,17 @@ pub(crate) const CHANGES: &[(&str, &[&str])] = &[
             "request_sprint",
         ],
     ),
-    ("Slots", &["generator", "populator"]),
+    (
+        "Slots",
+        &[
+            "generator",
+            "populator",
+            "mark_post_processing",
+            "density_function",
+        ],
+    ),
     ("Structures", &["store", "forget"]),
-    ("Trim", &["remove", "restore"]),
+    ("Trim", &["remove", "restore", "remove_chosen"]),
     ("Worldgen", &["transform"]),
     (
         "Worlds",
@@ -93,13 +103,72 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "set_prepared_property",
             "prepared_attribute",
             "set_prepared_base",
+            "prepared_modifiers",
+            "add_prepared_modifier",
+            "remove_prepared_modifier",
             "prepared_slot",
             "set_prepared_slot",
             "prepared_data",
+            "watch_removal",
         ],
     ),
+    // Audio only the voice chat's clients hear, and the plugins' own codecs and channels.
+    (
+        "Audio",
+        &[
+            "provider_register",
+            "provider_unregister",
+            "distance",
+            "open",
+            "update",
+            "target",
+            "frame",
+            "close",
+            "codec_open",
+            "codec",
+            "category",
+            "category_remove",
+            "voice_state",
+        ],
+    ),
+    // The motion packets kept for the plugin that holds the player, read off its connection.
+    ("FakePlayers", &["take_packet"]),
     ("MenuStorage", &["track", "deposits"]),
+    (
+        "Services",
+        &[
+            "placeholder_register",
+            "placeholder_unregister",
+            "placeholder_resolve",
+            "placeholder_value",
+            "economy_register",
+            "economy_unregister",
+            "economy_has_account",
+            "economy_create_account",
+            "economy_balance",
+            "economy_change",
+            "economy_text",
+            "economy_digits",
+            "groups_register",
+            "groups_unregister",
+            "groups_list",
+            "groups_value",
+            "groups_listen",
+            "groups_changed",
+            "protection_register",
+            "protection_unregister",
+            "may",
+            "providers",
+            "protection_area_register",
+            "may_area",
+        ],
+    ),
     ("Advancements", &["list", "info", "toast"]),
+    ("FakePlayers", &["take_packet"]),
+    (
+        "Translations",
+        &["add", "set_default_locale", "clear", "pattern"],
+    ),
     ("Bedrock", &["player", "send_form"]),
     (
         "Blocks",
@@ -109,6 +178,9 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "state_type",
             "face_sturdy",
             "state_shape",
+            "state_outline",
+            "transform_states",
+            "upgrade_state",
         ],
     ),
     (
@@ -123,6 +195,7 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "capture_nbt",
             "read_queued",
             "capture_queued",
+            "capture_read",
             "release_capture",
         ],
     ),
@@ -172,6 +245,7 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "request_cookie",
             "server_links",
             "chat_completions",
+            "entity_view",
         ],
     ),
     (
@@ -184,6 +258,12 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "has_permission",
             "storage",
             "storage_keys",
+            "answer",
+            "hold_answer",
+            "release_answer",
+            "permission_state",
+            "taken_commands",
+            "permissions_changed",
         ],
     ),
     (
@@ -212,6 +292,8 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "key",
             "key_name",
             "game",
+            "upgrade_nbt",
+            "upgrade_biome",
         ],
     ),
     (
@@ -224,6 +306,10 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "fired_kinds",
             "take_stages",
             "fire_voice",
+            "set_armed",
+            // What the handlers write counts itself.
+            "publish",
+            "has_handlers",
         ],
     ),
     (
@@ -236,6 +322,25 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "remove_child",
             "set_child_state",
             "set_hang_report",
+            "lock_token",
+            "wait_lock",
+            "wake_lock",
+            "open_identity",
+            "close_identity",
+            "set_child_rights",
+        ],
+    ),
+    // What the called function writes counts itself.
+    (
+        "Interop",
+        &[
+            "offer",
+            "withdraw",
+            "find",
+            "call",
+            "call_later",
+            "answer",
+            "apis",
         ],
     ),
     (
@@ -246,6 +351,7 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "container_slot",
             "set_container_slot",
             "container_version",
+            "set_container_max_stack",
         ],
     ),
     (
@@ -274,6 +380,9 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "components",
             "set_components",
             "reset_component",
+            "wire_len",
+            "from_wire",
+            "to_wire",
         ],
     ),
     (
@@ -294,6 +403,7 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "send",
             "send_plugin_message",
             "send_connection",
+            "connection_mods",
             "set_login_profile",
             "subscribe",
             "unsubscribe",
@@ -304,6 +414,12 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "subscribe_transactions",
             "unsubscribe_transactions",
             "send_transaction",
+            "decode",
+            "encode",
+            "subscribe_http",
+            "unsubscribe_http",
+            "http_write",
+            "http_close",
         ],
     ),
     (
@@ -335,15 +451,28 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "position",
             "positions",
             "set_display_name",
+            "display_name",
+            "list_name",
             "profile_properties",
             "known",
             "send_chat",
             "delete_chat",
             "hidden_by_default",
+            "can_see",
+            "hidden_from",
+            "client_mods",
+            "data_on_disk",
+            "item_use_hand",
+            "find_known",
+            "lookup_profile",
+            "click_callback",
         ],
     ),
     ("Recipes", &["list", "info"]),
-    ("Scheduler", &["of_entity", "schedule", "cancel", "current"]),
+    (
+        "Scheduler",
+        &["of_entity", "schedule", "cancel", "current", "thread_ctx"],
+    ),
     (
         "Scoreboard",
         &[
@@ -360,6 +489,8 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
         "Server",
         &[
             "stats",
+            "version",
+            "motd",
             "set_motd",
             "broadcast",
             "access_get",
@@ -378,6 +509,8 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "start_backup",
             "cancel_pregen",
             "tick_times",
+            "tick_window",
+            "resources",
             "set_max_players",
             "update_resources",
             "next_entity_id",
@@ -391,7 +524,10 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
         "Slots",
         &["permissions", "player_data", "permissions_with_location"],
     ),
-    ("Structures", &["load", "save", "find", "info", "release"]),
+    (
+        "Structures",
+        &["load", "save", "find", "info", "release", "place_release"],
+    ),
     (
         "Trim",
         &[
@@ -423,6 +559,7 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "unload",
             "unload_now",
             "save_now",
+            "tick_time_left",
             "time",
             "weather",
             "game_rule",
@@ -442,7 +579,7 @@ pub(crate) const fn changes(table: &str, function: &str) -> bool {
     !listed(NO_CHANGE, table, function) || listed(CHANGES, table, function)
 }
 
-const fn listed(list: &[(&str, &[&str])], table: &str, function: &str) -> bool {
+pub(super) const fn listed(list: &[(&str, &[&str])], table: &str, function: &str) -> bool {
     let mut i = 0;
     while i < list.len() {
         if same(list[i].0, table) {
@@ -574,10 +711,12 @@ mod tests {
         }
     }
 
-    /// Every host function the distant terrain plugin (`plugins/soulshale-distant`) calls, by
-    /// table. It reads chunks through captures and only sends plugin messages, so servers
-    /// that record their sessions for replays can run it: none may count as an intervention;
-    /// its event handlers change no record. Keep in step with the plugin.
+    /// Every host function the distant terrain plugin (`soulshale-distant`) calls with
+    /// `generate = false`, by table. It reads chunks through captures and only sends plugin
+    /// messages, so servers that record their sessions for replays can run it so: none may
+    /// count as an intervention; its event handlers change no record. With `generate` it also
+    /// calls `Chunks::request`, which counts (it generates chunks). Keep in step with the
+    /// plugin.
     const DISTANT_PLUGIN_CALLS: &[(&str, &[&str])] = &[
         ("Data", &["config_load", "config_int", "config_bool"]),
         ("Network", &["register_channel", "send_plugin_message"]),

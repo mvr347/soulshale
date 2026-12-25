@@ -11,6 +11,7 @@
 )]
 
 use soulshale_base::jcast;
+use soulshale_data::names;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -130,7 +131,7 @@ pub(crate) fn run(
                         "argument.resource.not_found",
                         vec![
                             ErrArg::Str(id.clone()),
-                            ErrArg::Str("minecraft:entity_type".into()),
+                            ErrArg::Str(names::entity_sub_predicate_type::ENTITY_TYPE.into()),
                         ],
                     )
                 })?),
@@ -163,8 +164,10 @@ pub(crate) fn run(
         | SoulshaleOp::PluginsLoad => super::plugin_manager::run(op, parsed, source, server),
         SoulshaleOp::Tunnel
         | SoulshaleOp::TunnelOn
+        | SoulshaleOp::TunnelOnConfirm
         | SoulshaleOp::TunnelOff
         | SoulshaleOp::TunnelName => super::tunnel_cmd::run(op, parsed, source, frame),
+        SoulshaleOp::Multiversion => super::multiversion_cmd::run(parsed, source, frame),
         // The operator subcommands.
         _ => super::admin_cmd::run(op, parsed, source, env, server),
     }
@@ -383,6 +386,29 @@ fn lines_hover(c: Component, lines: &[String]) -> Component {
     style::hover(c, Component::text(lines.join("\n")))
 }
 
+/// The required plugins that are not running (`plugins.required`), while there are any.
+fn required_line(global: &Global) -> Option<Component> {
+    let missing = global.plugin.plugins.missing_required();
+    if missing.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = missing.iter().map(|m| m.name.as_str()).collect();
+    let reasons: Vec<String> = missing
+        .iter()
+        .map(|m| format!("{}: {}", m.name, m.reason))
+        .collect();
+    Some(lines_hover(
+        style::colored(
+            format!(
+                "Only operators can join, required plugin not running: {}",
+                names.join(", ")
+            ),
+            style::ERROR,
+        ),
+        &reasons,
+    ))
+}
+
 /// `soulshale status`.
 fn status(
     global: &Global,
@@ -409,6 +435,7 @@ fn status(
             )),
         ),
     ];
+    lines.extend(required_line(global));
     let mut tps = style::text(Component::text("TPS: "));
     let mut mspt = style::text(Component::text("MSPT: "));
     let mut details = Vec::new();
@@ -680,7 +707,7 @@ fn entities_impl(worlds: &[WorldSnapshot], detail: Detail, only: Option<&str>) -
         "Entities in %s: %s",
         vec![plain(where_text(only)), plain(style::number(total as u64))],
     ))];
-    let world = only.unwrap_or("minecraft:overworld");
+    let world = only.unwrap_or(names::dimension::OVERWORLD);
     for (kind, n) in types.iter().take(TYPES_SHOWN) {
         lines.push(style::run(
             style::item(
@@ -843,18 +870,18 @@ fn profile_lines(report: &Report, file: Option<&Path>) -> Vec<Component> {
                 .map(|r| row_line_of(r, "spawn attempts")),
         );
     }
-    if !report.random_ticks.is_empty() {
+    if !report.block_work.is_empty() {
         lines.push(style::section(t(
-            "profile.random_ticks",
-            "Random ticks by block:",
+            "profile.block_work",
+            "Block work by kind:",
             vec![],
         )));
         lines.extend(
             report
-                .random_ticks
+                .block_work
                 .iter()
                 .take(5)
-                .map(|r| row_line_of(r, "random ticks")),
+                .map(|r| row_line_of(r, "calls")),
         );
     }
     if !report.chunks.is_empty() {
@@ -941,7 +968,13 @@ fn reload(
     let handle = frame.handle.get().ok_or_else(not_running)?;
     let source = source.clone();
     handle.run_global(move |server: &mut Server| {
-        let lines = reload_lines(&server.reload_config_report());
+        let mut lines = reload_lines(&server.reload_config_report());
+        let warnings = server.reload_multiversion();
+        lines.extend(
+            warnings
+                .into_iter()
+                .map(|w| style::warning(Component::text(w))),
+        );
         for line in lines {
             source.send_system(&source.global(), line);
         }
@@ -1328,7 +1361,8 @@ mod tests {
                 chunk: Some(("minecraft:overworld".into(), ChunkPos::new(1, 2))),
             }],
             plugins: Vec::new(),
-            random_ticks: Vec::new(),
+            block_work: Vec::new(),
+            unattributed: Vec::new(),
             spawning: vec![Row {
                 name: "ambient".into(),
                 millis_per_tick: 0.25,

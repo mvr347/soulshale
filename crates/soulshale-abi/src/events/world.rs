@@ -15,7 +15,8 @@ decl! {
             TRIDENT = 2,
             /// A command.
             COMMAND = 3,
-            /// A skeleton trap.
+            /// A skeleton trap that springs. The strike of a thunderstorm that brings the trap
+            /// horse is `WEATHER`.
             TRAP = 4,
             /// A plugin.
             CUSTOM = 5,
@@ -168,8 +169,14 @@ decl! {
             pub pos: BlockPos,
             /// The entity whose travel created it ([`Uuid::NIL`] when fire lit it).
             pub entity: Uuid,
+            /// Since 1.39. Every block the portal sets (a traveller's exit: its platform, frame
+            /// and portal blocks; fire: the portal blocks), each once, in the order of its last
+            /// change; read it only when the header's size covers it.
+            pub blocks: Items<BlockPos>,
+            /// Since 1.39. The state each of [`Self::blocks`] gets.
+            pub states: Items<BlockState>,
         }
-        /// `WORLD_LOAD` and `WORLD_UNLOAD`.
+        /// `WORLD_INIT`, `WORLD_LOAD` and `WORLD_UNLOAD`.
         pub struct WorldLoadEvent {
             /// Header; cancellable for unloading: it stays loaded.
             pub header: EventHeader,
@@ -267,7 +274,8 @@ decl! {
             pub header: EventHeader,
             /// The world.
             pub world: WorldHandle,
-            /// The bolt (not in the world yet).
+            /// The bolt, not in the world yet. Since 1.70 always given, and its properties can be
+            /// read and changed (the player who caused it, its flashes).
             pub bolt: Uuid,
             /// Where it strikes.
             pub pos: Vec3,

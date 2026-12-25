@@ -6,7 +6,7 @@ use soulshale_command::error::CommandError;
 use soulshale_command::selector::EntitySelector;
 use soulshale_command::values::Anchor;
 use soulshale_command::{GameProfileArg, Message, Parsed, Source as _};
-use soulshale_game::player::{ChatMessage, display_name};
+use soulshale_game::player::ChatMessage;
 use soulshale_protocol::packets::play::clientbound::{LookAtEntity, PlayerLookAt};
 use soulshale_protocol::text::Component;
 
@@ -55,6 +55,18 @@ pub fn profiles(
         .args
         .game_profile("targets")
         .ok_or_else(|| missing("targets"))?;
+    profiles_of(env, source, arg)
+}
+
+/// The level of `/op`, `/ban` and `/whitelist`.
+const OPERATOR_LEVEL: u8 = 3;
+
+/// The profiles of a game profile argument ([`profiles`]).
+pub fn profiles_of(
+    env: &Env<'_>,
+    source: &CommandSource,
+    arg: &GameProfileArg,
+) -> Result<Vec<Profile>, CommandError> {
     match arg {
         GameProfileArg::Selector(selector) => Ok(targets(env, source, selector, true)?
             .into_iter()
@@ -87,10 +99,16 @@ pub fn profiles(
             // from then on), else the offline UUID.
             let looked_up = || {
                 if global.roster.online_mode {
-                    let (uuid, name) = soulshale_net::services::lookup_profile(
-                        name,
-                        std::time::Duration::from_secs(5),
-                    )?;
+                    // Vanilla's commands that take such names need operator rights; a plugin's
+                    // command may be open to everybody, who must not hold the server up.
+                    let (uuid, name) = if source.level >= OPERATOR_LEVEL {
+                        soulshale_net::services::lookup_profile(
+                            name,
+                            std::time::Duration::from_secs(5),
+                        )
+                    } else {
+                        global.roster.lookups.by_name(name)
+                    }?;
                     global.roster.access.remember_user(uuid, &name);
                     Some(Profile { uuid, name })
                 } else {
@@ -130,7 +148,7 @@ pub fn resolve_message(
     for part in &message.parts {
         let names = select::select(&part.selector, source, env)
             .into_iter()
-            .map(|t| display_name(&t.name, t.uuid))
+            .map(|t| t.display(env.global))
             .collect();
         if previous < part.start {
             out = out.append(Component::text(
@@ -156,7 +174,16 @@ pub fn chat_message(
     name: &str,
 ) -> Result<ChatMessage, CommandError> {
     let message = parsed.args.message(name).ok_or_else(|| missing(name))?;
-    let formatted = resolve_message(env, source, message)?;
+    let mut formatted = resolve_message(env, source, message)?;
+    if env
+        .frame
+        .wants_event(soulshale_abi::events::event::COMMAND_MESSAGE)
+        && let Some(new) =
+            env.frame
+                .command_message((&*env.level, env.world), source.uuid(), &formatted)
+    {
+        formatted = new;
+    }
     let mut out = match signed.get(name) {
         Some(m) => m.clone(),
         None => ChatMessage::system(message.text.clone()),
@@ -198,7 +225,7 @@ pub fn self_target(env: &Env<'_>, source: &CommandSource) -> Result<Target, Comm
                     game_mode: soulshale_config::GameMode::Survival,
                     kind: own.kind,
                     custom: None,
-                    type_key: None,
+                    type_name: None,
                 })
             }),
     };
@@ -342,7 +369,11 @@ pub fn execute(
         | CommandId::TimeAdd
         | CommandId::TimePause
         | CommandId::TimeResume
-        | CommandId::TimeRate => time(source, global, parsed),
+        | CommandId::TimeRate => time(
+            source,
+            (global, env.level_ref(source.world).as_deref()),
+            parsed,
+        ),
         CommandId::GameRuleQuery(index) => Ok(survival::game_rule_query(
             source,
             global,
@@ -355,7 +386,8 @@ pub fn execute(
                 (None, Some(i)) => *i,
                 (None, None) => return Err(missing("value")),
             };
-            survival::game_rule_set(source, global, env.frame, rule, value)
+            let level = env.level_ref(source.world);
+            survival::game_rule_set(source, (global, level.as_deref()), env.frame, rule, value)
         }
         CommandId::KillSelf | CommandId::KillTargets => {
             let victims = if parsed.command == CommandId::KillSelf {
@@ -398,7 +430,7 @@ pub fn execute(
             let profiles = profiles(env, source, parsed)?;
             exec::whitelist_change(source, global, &profiles, false)
         }
-        CommandId::WhitelistReload => Ok(exec::whitelist_reload(source, global)),
+        CommandId::WhitelistReload => Ok(exec::whitelist_reload(source, global, env.frame)),
         CommandId::Execute(ExecuteOp::Test { condition, unless }) => {
             super::execute::run_condition(condition, unless, &parsed.args, source, env)
         }
@@ -510,7 +542,10 @@ fn execute_other(
             super::world_cmd::spawn_point(&targets, &parsed.args, source, env)
         }
         CommandId::DifficultyQuery => Ok(super::world_cmd::difficulty_query(source, global)),
-        CommandId::DifficultySet(id) => super::world_cmd::difficulty_set(source, global, id),
+        CommandId::DifficultySet(id) => {
+            let level = env.level_ref(source.world);
+            super::world_cmd::difficulty_set(source, (global, level.as_deref()), id)
+        }
         CommandId::DefaultGameMode => {
             super::world_cmd::default_game_mode(&parsed.args, source, env)
         }
@@ -595,7 +630,7 @@ fn teleport(
 /// The `time` commands of `execute`.
 fn time(
     source: &CommandSource,
-    global: &crate::Parts<'_>,
+    (global, level): (&crate::Parts<'_>, Option<&soulshale_game::level::Level>),
     parsed: &Parsed<CommandId>,
 ) -> Result<i32, CommandError> {
     let clock = survival::clock(
@@ -620,18 +655,18 @@ fn time(
         }
         CommandId::TimeSet => {
             let time = parsed.args.time("time").ok_or_else(|| missing("time"))?;
-            survival::time_set(source, global, clock, *time)
+            survival::time_set(source, (global, level), clock, *time)
         }
         CommandId::TimeSetMarker => {
             let marker = parsed
                 .args
                 .identifier("timemarker")
                 .ok_or_else(|| missing("timemarker"))?;
-            survival::time_set_marker(source, global, clock, marker)
+            survival::time_set_marker(source, (global, level), clock, marker)
         }
         CommandId::TimeAdd => {
             let time = parsed.args.time("time").ok_or_else(|| missing("time"))?;
-            Ok(survival::time_add(source, global, clock, *time))
+            Ok(survival::time_add(source, (global, level), clock, *time))
         }
         CommandId::TimePause => survival::time_pause(source, global, clock, true),
         CommandId::TimeResume => survival::time_pause(source, global, clock, false),
@@ -661,10 +696,17 @@ pub fn plugin_args(
             Some(NodeKind::Argument { ty, .. }) => Some(ty),
             _ => None,
         };
-        let raw = |kind: u32| {
-            let text = input.get(a.range.start..a.range.end).unwrap_or_default();
-            ArgValue::Raw(kind, text.to_owned())
-        };
+        let typed_text = input.get(a.range.start..a.range.end).unwrap_or_default();
+        let raw = |kind: u32| ArgValue::Raw(kind, typed_text.to_owned());
+        if let Some(ty) = ty
+            && let Some(typed) = typed_arg(env, source, &a.value, ty, typed_text)?
+        {
+            out.push(Arg {
+                name: a.name.clone(),
+                value: ArgValue::Typed(Box::new(typed)),
+            });
+            continue;
+        }
         let value = match (&a.value, ty) {
             (V::Bool(b), _) => ArgValue::Bool(*b),
             (V::Int(v), _) => ArgValue::Integer(i64::from(*v)),
@@ -732,25 +774,163 @@ pub fn plugin_args(
     Ok(out)
 }
 
-/// Runs a plugin's command with a read-only view of the world the execution owns (writes go
-/// through the plugin's tasks on that world).
+/// The value of an argument type plugins declare since commands 1.8 (`typed`: the input as
+/// typed); `None` for the older ones and for selectors without an `env` (suggestions).
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "Vanilla's `Vec2Argument` holds floats"
+)]
+fn typed_arg(
+    env: Option<&Env<'_>>,
+    source: &CommandSource,
+    value: &soulshale_command::ArgValue,
+    ty: &soulshale_command::ArgumentType,
+    typed: &str,
+) -> Result<Option<soulshale_plugin_host::TypedArg>, CommandError> {
+    use soulshale_abi::commands::arg;
+    use soulshale_command::{ArgValue as V, ArgumentType as T, GameValue as G};
+    use soulshale_plugin_host::TypedArg;
+    let with = |kind: u32, integer: i64| TypedArg {
+        kind,
+        integer,
+        text: typed.to_owned(),
+        ..TypedArg::default()
+    };
+    let range = |kind: u32, min: Option<f64>, max: Option<f64>| TypedArg {
+        vec: [
+            min.unwrap_or(f64::NEG_INFINITY),
+            max.unwrap_or(f64::INFINITY),
+            0.0,
+        ],
+        ..with(kind, 0)
+    };
+    Ok(Some(match (ty, value) {
+        (T::Dimension, V::Identifier(id)) => {
+            let world = source.global().world.dimensions.world(id).ok_or_else(|| {
+                CommandError::new(
+                    "argument.dimension.invalid",
+                    vec![soulshale_command::Arg::from(id.as_str())],
+                )
+            })?;
+            TypedArg {
+                world: Some(u32::from(world.0)),
+                text: id.clone(),
+                ..with(arg::WORLD, 0)
+            }
+        }
+        (T::Vec3 { center: false }, V::Coordinates(c)) => {
+            let pos = exec::resolve_position(source, c);
+            TypedArg {
+                vec: [pos.x, pos.y, pos.z],
+                ..with(arg::FINE_POSITION, 0)
+            }
+        }
+        (T::Vec2 { .. }, V::Coordinates(c)) => {
+            let pos = exec::resolve_position(source, c);
+            TypedArg {
+                vec: [f64::from(pos.x as f32), 0.0, f64::from(pos.z as f32)],
+                ..with(arg::COLUMN_FINE_POSITION, 0)
+            }
+        }
+        (T::ColumnPos, V::Coordinates(c)) => {
+            let pos = exec::resolve_position(source, c);
+            let floor = soulshale_base::math::floor;
+            TypedArg {
+                pos: [floor(pos.x), 0, floor(pos.z)],
+                ..with(arg::COLUMN_BLOCK_POS, 0)
+            }
+        }
+        (T::Resource { .. }, V::Identifier(id)) => TypedArg {
+            text: id.clone(),
+            ..with(arg::RESOURCE, 0)
+        },
+        (T::ResourceKey { .. }, V::Identifier(id)) => TypedArg {
+            text: id.clone(),
+            ..with(arg::RESOURCE_KEY, 0)
+        },
+        (_, V::Game(G::TeamColor(c))) => with(arg::NAMED_COLOR, i64::from(*c)),
+        (_, V::Game(G::HexColor(rgb))) => with(arg::HEX_COLOR, i64::from(*rgb & 0x00ff_ffff)),
+        (T::ItemPredicate, _) => with(arg::ITEM_PREDICATE, 0),
+        (T::BlockPredicate, _) => with(arg::BLOCK_PREDICATE, 0),
+        (_, V::IntRange(b)) => range(
+            arg::INTEGER_RANGE,
+            b.min.map(f64::from),
+            b.max.map(f64::from),
+        ),
+        (_, V::FloatRange(b)) => range(arg::DOUBLE_RANGE, b.min, b.max),
+        (_, V::Message(m)) => {
+            let Some(env) = env else { return Ok(None) };
+            TypedArg {
+                text: resolve_message(env, source, m)?.to_json_string(),
+                ..with(arg::SIGNED_MESSAGE, 0)
+            }
+        }
+        (_, V::Game(G::DisplaySlot(slot))) => {
+            with(arg::SCOREBOARD_DISPLAY_SLOT, i64::from(slot.id()))
+        }
+        (T::ObjectiveCriteria, _) => with(arg::OBJECTIVE_CRITERIA, 0),
+        (_, V::Game(G::Angle(a))) => {
+            // `AngleArgument.SingleAngle.getAngle`.
+            let angle = if a.relative {
+                a.angle + source.rot.0
+            } else {
+                a.angle
+            };
+            TypedArg {
+                number: f64::from(soulshale_base::math::wrap_degrees_f(angle)),
+                ..with(arg::ANGLE, 0)
+            }
+        }
+        (_, V::Game(G::Swizzle(axes))) => with(
+            arg::AXES,
+            i64::from(axes.x) | i64::from(axes.y) << 1 | i64::from(axes.z) << 2,
+        ),
+        (_, V::GameProfile(profile)) => {
+            let Some(env) = env else { return Ok(None) };
+            TypedArg {
+                entities: profiles_of(env, source, profile)?
+                    .into_iter()
+                    .map(|p| p.uuid)
+                    .collect(),
+                ..with(arg::PLAYER_PROFILES, 0)
+            }
+        }
+        (T::TemplateMirror, _) => with(arg::TEMPLATE_MIRROR, enum_index(&MIRRORS, typed)),
+        (T::TemplateRotation, _) => with(arg::TEMPLATE_ROTATION, enum_index(&ROTATIONS, typed)),
+        (T::Heightmap, _) => with(arg::HEIGHTMAP, 0),
+        (_, V::Anchor(anchor)) => with(arg::ENTITY_ANCHOR, i64::from(*anchor == Anchor::Eyes)),
+        (T::Style, _) => with(arg::STYLE, 0),
+        _ => return Ok(None),
+    }))
+}
+
+/// The names of `TemplateMirror` and `TemplateRotation` in the plugins' numbering.
+const MIRRORS: [&str; 3] = ["none", "left_right", "front_back"];
+const ROTATIONS: [&str; 4] = ["none", "clockwise_90", "180", "counterclockwise_90"];
+
+fn enum_index(names: &[&str], name: &str) -> i64 {
+    names
+        .iter()
+        .position(|n| *n == name)
+        .and_then(|i| i64::try_from(i).ok())
+        .unwrap_or(0)
+}
+
+/// Runs a plugin's command with the world the execution owns lent whole, as a plugin's task on
+/// that world has it.
 fn plugin_command(
     env: &mut Env<'_>,
     source: &CommandSource,
     parsed: &Parsed<CommandId>,
-    command: u32,
+    command: u64,
 ) -> Result<i32, CommandError> {
     let args = plugin_args(Some(env), source, &parsed.args, &parsed.input)?;
-    env.frame
-        .plugin_command(
-            env.level,
-            env.world,
-            command,
-            &source.plugin_sender(),
-            &parsed.input,
-            &args,
-        )
-        .ok_or_else(|| CommandError::new("command.failed", vec![]))
+    let sender = source.plugin_sender();
+    soulshale_plugin_host::api::run_sandboxed(source.sandboxed, || {
+        env.frame
+            .plugin_command(env.level, env.world, command, &sender, &parsed.input, &args)
+    })
+    .ok_or_else(|| CommandError::new("command.failed", vec![]))
 }
 
 /// The result of a command `execute` already dispatched: never reached, kept for an exhaustive

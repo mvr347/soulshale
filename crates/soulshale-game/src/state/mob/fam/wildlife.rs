@@ -4,7 +4,7 @@ use soulshale_world::entity::EntityId;
 
 /// The kind state of the family's mobs (in [`super::Ext::Wildlife`]). One flat record: each
 /// kind uses its own fields.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, soulshale_macros::CutTracked)]
 pub struct State {
     /// The air supply before `baseTick` (`WaterAnimal.handleAirSupply`).
     pub pre_air: i32,
@@ -69,7 +69,7 @@ pub struct State {
     // Striders.
     pub suffocating: bool,
     // Golems.
-    pub pumpkin: bool,
+    pub pumpkin: crate::state::cut::Tracked<bool>,
     pub player_created: bool,
     pub attack_animation: i32,
     pub offer_flower: i32,
@@ -107,7 +107,11 @@ pub enum Goal {
     /// `BreathAirGoal`.
     BreathAir,
     /// `DolphinSwimToTreasureGoal`.
-    DolphinSwimToTreasure { stuck: bool },
+    DolphinSwimToTreasure {
+        stuck: bool,
+        /// Where the dolphin was when the search that still runs started.
+        searching: Option<soulshale_base::BlockPos>,
+    },
     /// `DolphinSwimWithPlayerGoal`.
     DolphinSwimWithPlayer {
         speed: f64,

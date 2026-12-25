@@ -52,14 +52,17 @@ pub(super) fn valid_position_for_type(
     if !check_spawn_rules(level, &input.env, kind, pos, random, SpawnReason::Natural) {
         return false;
     }
-    let dims = super::super::Dimensions::of(entry.type_id);
-    let aabb = dims.bounding_box(Vec3::new(
-        f64::from(pos.x) + 0.5,
-        f64::from(pos.y),
-        f64::from(pos.z) + 0.5,
-    ));
-    let mut scratch = Vec::new();
-    physics::no_collision(&level.view(), &aabb, &mut scratch)
+    // `level.noCollision(type.getSpawnAABB(x + 0.5, y, z + 0.5))`: cubes need room for the
+    // largest of their sizes.
+    crate::block::spawner::no_collision_at(
+        level,
+        entry.type_id,
+        Vec3::new(
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y),
+            f64::from(pos.z) + 0.5,
+        ),
+    )
 }
 
 /// `Mob.checkSpawnRules` of a fresh mob: pathfinder mobs need a walk target value of at
@@ -321,7 +324,7 @@ pub fn valid_spawn_floor(state: BlockState, type_id: EntityTypeId) -> bool {
     if name.ends_with("leaves") {
         return type_id == entity_ids::OCELOT || type_id == entity_ids::PARROT;
     }
-    if name == "ice" || name == "frosted_ice" {
+    if matches!(name, "ice" | "frosted_ice" | "brittle_ice") {
         return type_id == entity_ids::POLAR_BEAR;
     }
     if state.block() == ids::MAGMA_BLOCK {
@@ -365,6 +368,12 @@ pub fn check_spawn_rules(
     random: &mut LegacyRandom,
     reason: SpawnReason,
 ) -> bool {
+    // Peaceful rejects the types built with `notInPeaceful()` before any rule draws.
+    if level.settings.difficulty == crate::rules::Difficulty::Peaceful
+        && !kind.allowed_in_peaceful()
+    {
+        return false;
+    }
     super::super::fam::check_spawn_rules(kind, level, env, pos, random, reason)
 }
 
@@ -386,7 +395,7 @@ pub fn default_spawn_rules(
 }
 
 /// The entity types built with `notInPeaceful()` (`EntityType.isAllowedInPeaceful`).
-pub const NOT_IN_PEACEFUL: [&str; 38] = [
+pub const NOT_IN_PEACEFUL: [&str; 39] = [
     "blaze",
     "bogged",
     "breeze",
@@ -398,6 +407,7 @@ pub const NOT_IN_PEACEFUL: [&str; 38] = [
     "enderman",
     "endermite",
     "evoker",
+    "frostbite",
     "ghast",
     "giant",
     "guardian",

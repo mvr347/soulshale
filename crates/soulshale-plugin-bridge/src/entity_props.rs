@@ -184,8 +184,8 @@ pub(super) fn entity_get(w: &impl ReadWorld, entity: u128, prop: u32) -> Result<
                     .map_or(0, |u| u.duration.saturating_sub(u.ticks)),
             ),
             p::ITEM_USE_START | p::ITEM_USE_END => 0.0,
-            // Players here are never silent or invulnerable as an entity.
-            p::SILENT | p::INVULNERABLE => 0.0,
+            p::SILENT => flag(s.silent),
+            p::INVULNERABLE => flag(s.invulnerable),
             p::CUSTOM_NAME_VISIBLE => flag(flags.contains(EntityFlags::NAME_VISIBLE)),
             _ => return Err(status::INVALID_ARGUMENT),
         });
@@ -212,8 +212,8 @@ pub(super) fn entity_get(w: &impl ReadWorld, entity: u128, prop: u32) -> Result<
             p::ITEM_USE_HAND if m.using_item >= 0 => f64::from(hand::MAIN),
             p::ITEM_USE_HAND => -1.0,
             p::ITEM_USE_END => 0.0,
-            // Mobs here keep no invulnerable flag.
-            p::INVULNERABLE => 0.0,
+            // `Entity.isInvulnerable`: the `Invulnerable` tag (`invulnerable_time` is not part of it).
+            p::INVULNERABLE => flag(flags.contains(EntityFlags::INVULNERABLE)),
             p::CUSTOM_NAME_VISIBLE => flag(flags.contains(EntityFlags::NAME_VISIBLE)),
             _ => return Err(status::INVALID_ARGUMENT),
         });
@@ -223,9 +223,148 @@ pub(super) fn entity_get(w: &impl ReadWorld, entity: u128, prop: u32) -> Result<
         (p::TICKS_LIVED, None) => entities
             .primed_tnt(id)
             .map(|t| f64::from(t.tick_count))
+            .or_else(|| object_field(entities, id, prop))
             .ok_or(status::INVALID_ARGUMENT),
-        _ => Err(status::INVALID_ARGUMENT),
+        _ => object_base(w, entities, id, prop),
     }
+}
+
+/// The `Entity` fields every other entity (items, vehicles, projectiles ...) has, as its
+/// saved data shows them (`Entity.saveWithoutId`: the values the server keeps for it).
+fn object_base(w: &impl ReadWorld, entities: &Entities, id: EntityId, prop: u32) -> Result<f64> {
+    if let Some(value) = object_field(entities, id, prop) {
+        return Ok(value);
+    }
+    let key = match prop {
+        p::FIRE_TICKS => "Fire",
+        p::FREEZE_TICKS => "TicksFrozen",
+        p::FALL_DISTANCE => "fall_distance",
+        p::SILENT => "Silent",
+        p::INVULNERABLE => "Invulnerable",
+        p::CUSTOM_NAME_VISIBLE => "CustomNameVisible",
+        _ => return Err(status::INVALID_ARGUMENT),
+    };
+    let data = soulshale_command_exec::entity_nbt(crate::game_data_of(w).as_deref(), entities, id)
+        .ok_or(status::NOT_FOUND)?;
+    Ok(data
+        .get(key)
+        .and_then(soulshale_nbt::Tag::as_f64)
+        .unwrap_or(0.0))
+}
+
+/// The fire, fall and age of an item, minecart or boat as the server keeps them, and the fire
+/// of every other kind but decorations.
+fn object_field(entities: &Entities, id: EntityId, prop: u32) -> Option<f64> {
+    if prop == p::FIRE_TICKS {
+        // The saved data keeps only a short.
+        let fire = soulshale_game::entity_fire::ticks(entities, id)
+            .or_else(|| entities.experience_orb(id).map(|o| o.fire_ticks))
+            .or_else(|| entities.arrow(id).map(|a| a.fire));
+        if let Some(fire) = fire {
+            return Some(f64::from(fire));
+        }
+    }
+    let (fire, fall, ticks) = if let Some(i) = entities.item(id) {
+        (i.fire_ticks, i.fall_distance, f64::from(i.tick_count))
+    } else if let Some(m) = entities.minecart(id) {
+        (m.fire_ticks, m.fall_distance, f64::from(m.tick_count))
+    } else {
+        let b = entities.boat(id)?;
+        (b.fire_ticks, b.fall_distance, f64::from(b.tick_count))
+    };
+    match prop {
+        p::FIRE_TICKS => Some(f64::from(fire)),
+        p::FALL_DISTANCE => Some(fall),
+        p::TICKS_LIVED => Some(ticks),
+        _ => None,
+    }
+}
+
+/// `setFireTicks`, `setFallDistance`, `setTicksLived` and `setInvulnerable` of an item,
+/// minecart or boat, `setFireTicks` of every other kind (`None`: not one of them, or another
+/// field).
+pub(super) fn set_object(
+    entities: &mut Entities,
+    id: EntityId,
+    prop: u32,
+    value: f64,
+) -> Option<Result<()>> {
+    // A hanging or display entity keeps its fire among the stored fields it does not model.
+    if prop == p::FIRE_TICKS
+        && let Some(d) = entities.decor_mut(id)
+    {
+        return Some(whole(value, i32::MIN..=i32::MAX).map(|fire| {
+            d.extra.insert("Fire", fire.clamp(-32768, 32767) as i16);
+        }));
+    }
+    if prop == p::FIRE_TICKS
+        && let Some(a) = entities.arrow_mut(id)
+    {
+        return Some(whole(value, i32::MIN..=i32::MAX).map(|fire| a.fire = fire));
+    }
+    if prop == p::FIRE_TICKS
+        && let Some(o) = entities.experience_orb_mut(id)
+    {
+        return Some(whole(value, i32::MIN..=i32::MAX).map(|fire| o.fire_ticks = fire));
+    }
+    if prop == p::FIRE_TICKS && soulshale_game::entity_fire::ticks(entities, id).is_some() {
+        return Some(whole(value, i32::MIN..=i32::MAX).map(|fire| {
+            soulshale_game::entity_fire::set_ticks(entities, id, fire);
+        }));
+    }
+    if !matches!(
+        prop,
+        p::FIRE_TICKS | p::FALL_DISTANCE | p::TICKS_LIVED | p::INVULNERABLE
+    ) || (entities.item(id).is_none()
+        && entities.minecart(id).is_none()
+        && entities.boat(id).is_none())
+    {
+        return None;
+    }
+    Some(set_object_field(entities, id, prop, value))
+}
+
+fn set_object_field(entities: &mut Entities, id: EntityId, prop: u32, value: f64) -> Result<()> {
+    if prop == p::INVULNERABLE {
+        // `Entity.setInvulnerable`: the `Invulnerable` tag their hurt checks read.
+        let on = whole(value, 0..=1)? == 1;
+        let mut e = entities.store.get_mut(id).ok_or(status::NOT_FOUND)?;
+        e.set_flags(EntityFlags::INVULNERABLE, on);
+        return Ok(());
+    }
+    let fire = whole(value, i32::MIN..=i32::MAX);
+    let ticks = whole(value, 0..=i32::MAX);
+    if prop == p::FALL_DISTANCE && value < 0.0 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if let Some(i) = entities.item_mut(id) {
+        match prop {
+            p::FIRE_TICKS => i.fire_ticks = fire?,
+            p::FALL_DISTANCE => i.fall_distance = value,
+            _ => {
+                let ticks = ticks?;
+                i.tick_count = ticks.unsigned_abs();
+                // `CraftItem.setTicksLived`: also the age it despawns at.
+                if i.age != soulshale_game::item_entity::UNLIMITED_LIFETIME {
+                    i.age = i16::try_from(ticks).unwrap_or(i16::MAX);
+                }
+            }
+        }
+    } else if let Some(m) = entities.minecart_mut(id) {
+        match prop {
+            p::FIRE_TICKS => m.fire_ticks = fire?,
+            p::FALL_DISTANCE => m.fall_distance = value,
+            _ => m.tick_count = ticks?,
+        }
+    } else {
+        let b = entities.boat_mut(id).ok_or(status::NOT_FOUND)?;
+        match prop {
+            p::FIRE_TICKS => b.fire_ticks = fire?,
+            p::FALL_DISTANCE => b.fall_distance = value,
+            _ => b.tick_count = ticks?,
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn set_glowing(entities: &mut Entities, id: EntityId, on: bool) -> Result<()> {
@@ -302,6 +441,164 @@ fn glowing_tag_and_effect_control_the_client_outline() {
     }
 }
 
+#[test]
+fn items_and_vehicles_answer_their_entity_fields() {
+    use soulshale_game::hooks::HookWorld;
+    use soulshale_nbt::Tag;
+
+    let stacks = crate::items::Stacks::default();
+    let mut level = crate::test_level::flat_level();
+    for (uuid, snbt) in [
+        (
+            1,
+            "{id:\"minecraft:item\",Pos:[0.5d,-59.0d,0.5d],Item:{id:\"minecraft:stone\",count:2},Fire:5s,Invulnerable:1b}",
+        ),
+        (
+            2,
+            "{id:\"minecraft:minecart\",Pos:[0.5d,-59.0d,2.5d],CustomNameVisible:1b,fall_distance:2.5d}",
+        ),
+        (
+            3,
+            "{id:\"minecraft:oak_boat\",Pos:[0.5d,-59.0d,4.5d],Fire:7s}",
+        ),
+        (
+            4,
+            "{id:\"minecraft:item_display\",Pos:[0.5d,-59.0d,6.5d],Fire:9s}",
+        ),
+    ] {
+        let tag = crate::entities::parse_snbt(snbt)
+            .expect("entity")
+            .with("UUID", Tag::uuid(uuid));
+        assert!(level.load_entity(tag), "{snbt}");
+    }
+    let view = crate::LevelView::new(HookWorld::of(&level), 0, 0, &stacks);
+    let read = |uuid, prop| entity_get(&view, uuid, prop);
+    assert_eq!(read(1, p::FIRE_TICKS), Ok(5.0));
+    assert_eq!(read(1, p::INVULNERABLE), Ok(1.0));
+    assert_eq!(read(1, p::SILENT), Ok(0.0));
+    assert_eq!(read(1, p::FREEZE_TICKS), Ok(0.0));
+    assert_eq!(read(2, p::SILENT), Ok(0.0));
+    assert_eq!(read(4, p::FIRE_TICKS), Ok(9.0));
+    assert_eq!(read(4, p::FALL_DISTANCE), Ok(0.0));
+    assert_eq!(read(2, p::CUSTOM_NAME_VISIBLE), Ok(1.0));
+    assert_eq!(read(2, p::FALL_DISTANCE), Ok(2.5));
+    assert_eq!(read(2, p::FIRE_TICKS), Ok(0.0));
+    assert_eq!(read(2, p::INVULNERABLE), Ok(0.0));
+    assert_eq!(read(2, p::HEALTH), Err(status::INVALID_ARGUMENT));
+    assert_eq!(read(3, p::FIRE_TICKS), Ok(7.0));
+    // Plugins set the fields every entity has; a minecart keeps any fire count.
+    for uuid in 1..=3 {
+        let id = level.entities.store.by_uuid(uuid).expect("spawned");
+        for (prop, value) in [
+            (p::FIRE_TICKS, f64::from(i32::MIN)),
+            (p::FALL_DISTANCE, 4.0),
+            (p::TICKS_LIVED, 30.0),
+            (p::INVULNERABLE, 1.0),
+        ] {
+            assert_eq!(
+                set_object(&mut level.entities, id, prop, value),
+                Some(Ok(()))
+            );
+            let view = crate::LevelView::new(HookWorld::of(&level), 0, 0, &stacks);
+            assert_eq!(entity_get(&view, uuid, prop), Ok(value), "{uuid} {prop}");
+        }
+        assert_eq!(
+            set_object(&mut level.entities, id, p::FALL_DISTANCE, -1.0),
+            Some(Err(status::INVALID_ARGUMENT))
+        );
+        assert_eq!(set_object(&mut level.entities, id, p::SILENT, 1.0), None);
+    }
+    // The kinds without a field for it keep their fire too, beyond the short they save.
+    for (uuid, id) in (10..).zip([
+        "tnt",
+        "falling_block",
+        "experience_orb",
+        "arrow",
+        "snowball",
+        "fireball",
+        "wither_skull",
+        "area_effect_cloud",
+    ]) {
+        let tag = crate::entities::parse_snbt(&format!(
+            "{{id:\"minecraft:{id}\",Pos:[0.5d,-50.0d,0.5d],Fire:12s}}"
+        ))
+        .expect("entity")
+        .with("UUID", Tag::uuid(uuid));
+        assert!(level.load_entity(tag), "{id}");
+        let entity = level.entities.store.by_uuid(uuid).expect("spawned");
+        let view = crate::LevelView::new(HookWorld::of(&level), 0, 0, &stacks);
+        assert_eq!(entity_get(&view, uuid, p::FIRE_TICKS), Ok(12.0), "{id}");
+        for value in [-5.0, 100_000.0, 30.0] {
+            assert_eq!(
+                set_object(&mut level.entities, entity, p::FIRE_TICKS, value),
+                Some(Ok(())),
+                "{id}"
+            );
+            let view = crate::LevelView::new(HookWorld::of(&level), 0, 0, &stacks);
+            assert_eq!(entity_get(&view, uuid, p::FIRE_TICKS), Ok(value), "{id}");
+        }
+        let saved = level.save_entity(entity).expect("saved");
+        assert_eq!(saved.get("Fire").and_then(Tag::as_f64), Some(30.0), "{id}");
+    }
+    let display = level.entities.store.by_uuid(4).expect("spawned");
+    assert_eq!(
+        set_object(&mut level.entities, display, p::FIRE_TICKS, 20.0),
+        Some(Ok(()))
+    );
+    let saved = level.save_entity(display).expect("saved");
+    assert_eq!(saved.get("Fire").and_then(Tag::as_f64), Some(20.0));
+    let cart = level.entities.store.by_uuid(2).expect("spawned");
+    assert_eq!(
+        set_object(&mut level.entities, cart, p::FIRE_TICKS, 1000.0),
+        Some(Ok(()))
+    );
+    let saved = level.save_entity(cart).expect("saved");
+    assert_eq!(saved.get("Fire").and_then(Tag::as_f64), Some(1000.0));
+    // `setItemStack(null)`: the item entity stays, empty, until its next tick.
+    let item = level.entities.store.by_uuid(1).expect("spawned");
+    let empty = crate::entities::parse_snbt("{Item:{}}").expect("nbt");
+    assert!(crate::entity_ops::empties_item(
+        &mut level.entities,
+        item,
+        &empty
+    ));
+    assert!(
+        level
+            .entities
+            .item(item)
+            .is_some_and(|i| i.stack.is_empty())
+    );
+    assert!(!crate::entity_ops::empties_item(
+        &mut level.entities,
+        cart,
+        &empty
+    ));
+}
+
+#[test]
+fn mobs_keep_the_invulnerable_tag_plugins_set() {
+    use soulshale_game::hooks::HookWorld;
+    use soulshale_nbt::Tag;
+
+    let stacks = crate::items::Stacks::default();
+    let mut level = crate::test_level::flat_level();
+    let tag = crate::entities::parse_snbt(
+        "{id:\"minecraft:pig\",Pos:[0.5d,-59.0d,0.5d],Invulnerable:1b}",
+    )
+    .expect("entity")
+    .with("UUID", Tag::uuid(3));
+    assert!(level.load_entity(tag));
+    let view = crate::LevelView::new(HookWorld::of(&level), 0, 0, &stacks);
+    assert_eq!(entity_get(&view, 3, p::INVULNERABLE), Ok(1.0));
+    let id = crate::player_props::any_entity(&level.entities, 3).expect("pig");
+    assert_eq!(
+        set_live_mob(&mut level.entities, id, p::INVULNERABLE, 0.0, false),
+        Ok(())
+    );
+    let view = crate::LevelView::new(HookWorld::of(&level), 0, 0, &stacks);
+    assert_eq!(entity_get(&view, 3, p::INVULNERABLE), Ok(0.0));
+}
+
 /// Sets a property. Health 0 kills as `/kill` does (as `player_set`); flags take 0 or 1;
 /// read-only properties and those the entity does not have are `INVALID_ARGUMENT`, those the
 /// server does not keep for it `UNSUPPORTED`.
@@ -370,7 +667,10 @@ pub(super) fn entity_set(
     if prop == p::GLOWING {
         return set_glowing(w.0.entities_mut(), id, on);
     }
+    // An armor stand keeps `Invulnerable` as its entity flag, as the other mobs do.
+    let stand_flag = prop == p::INVULNERABLE && w.0.entities().mob(id).is_some();
     if let Some(key) = decor_key(prop)
+        && !stand_flag
         && decor_like(w.0.entities(), id)
     {
         return set_decor_flag(
@@ -382,15 +682,16 @@ pub(super) fn entity_set(
             on,
         );
     }
+    if let Some(r) = set_object(w.0.entities_mut(), id, prop, value) {
+        return r;
+    }
     let is_player = w.0.entities().player(id).is_some();
     let is_mob = w.0.entities().mob(id).is_some();
     match prop {
         // `setNoGravity`, `setInvisible`: the shared flags (an invisibility effect sets the
         // latter again when the effects change, as in Vanilla).
-        // `setCustomNameVisible` of a player or mob: the flag its data and NBT show.
-        p::NO_GRAVITY | p::INVISIBLE | p::CUSTOM_NAME_VISIBLE
-            if prop != p::CUSTOM_NAME_VISIBLE || is_player || is_mob =>
-        {
+        // `setCustomNameVisible` of any other entity: the flag its data and NBT show.
+        p::NO_GRAVITY | p::INVISIBLE | p::CUSTOM_NAME_VISIBLE => {
             if prop == p::INVISIBLE
                 && let Some(m) = w.0.entities_mut().mob_mut(id)
             {
@@ -466,7 +767,17 @@ fn set_player(
             s.fall_distance = value;
             return Ok(());
         }
-        p::SILENT | p::INVULNERABLE => return Err(status::UNSUPPORTED),
+        // `Entity.tickCount` (`setTicksLived`)
+        p::TICKS_LIVED => {
+            s.tick_count = whole(value, 0..=i32::MAX)?;
+            return Ok(());
+        }
+        // `setSilent` (the client's `DATA_SILENT` too) and `setInvulnerable` (the hurt checks).
+        p::SILENT => s.silent = value != 0.0,
+        p::INVULNERABLE => {
+            s.invulnerable = value != 0.0;
+            return Ok(());
+        }
         _ => return Err(status::INVALID_ARGUMENT),
     }
     if let Some(mut e) = entities.store.get_mut(id) {
@@ -488,7 +799,8 @@ fn set_item_use(w: &mut PluginWorld<'_>, id: EntityId, prop: u32, value: f64) ->
     let entities = w.0.entities_mut();
     if entities.player(id).is_none() {
         let m = entities.mob_mut(id).ok_or(status::INVALID_ARGUMENT)?;
-        if prop != p::ITEM_USE_END || code != item_use_end::STOP {
+        // A release or completion without an item in use only stops (nothing).
+        if prop != p::ITEM_USE_END || (code != item_use_end::STOP && m.using_item >= 0) {
             return Err(status::UNSUPPORTED);
         }
         // `stopUsingItem` (`projectile::stop_using_item`).
@@ -572,6 +884,13 @@ pub(super) fn set_live_mob(
     value: f64,
     on: bool,
 ) -> Result<()> {
+    if prop == p::INVULNERABLE {
+        // `Entity.setInvulnerable`: the `Invulnerable` tag, which the mob's hurt checks.
+        entities.mob(id).ok_or(status::NOT_FOUND)?;
+        let mut e = entities.store.get_mut(id).ok_or(status::NOT_FOUND)?;
+        e.set_flags(EntityFlags::INVULNERABLE, on);
+        return Ok(());
+    }
     let live_max = live_max_health(entities, id);
     let m = entities.mob_mut(id).ok_or(status::NOT_FOUND)?;
     // Whether the synched entity data changed.
@@ -617,8 +936,14 @@ pub(super) fn set_live_mob(
             m.tick_count = whole(value, 0..=i32::MAX)?;
             data_changed = false;
         }
-        p::INVULNERABLE => return Err(status::UNSUPPORTED),
-        _ => return Err(status::INVALID_ARGUMENT),
+        // A mob flag (`setJumping`, `setAggressive`, ...) as outside events.
+        _ => {
+            let flag = super::entity_gaps::mob_flag(prop).ok_or(status::INVALID_ARGUMENT)?;
+            let on = whole(value, 0..=1)? == 1;
+            if !soulshale_game::mob::plugin_state::set(m, flag, on) {
+                return Err(status::INVALID_ARGUMENT);
+            }
+        }
     }
     if data_changed && let Some(mut e) = entities.store.get_mut(id) {
         e.mark_data_dirty();
@@ -674,6 +999,17 @@ pub(super) fn set_entity_name(
     entity: u128,
     name: Option<Text<'_>>,
 ) -> Result<()> {
+    let entities = w.0.entities_mut();
+    let id = any_entity(entities, entity)?;
+    set_name_of(entities, id, name)
+}
+
+/// [`set_entity_name`] of the entity `id`.
+pub(super) fn set_name_of(
+    entities: &mut Entities,
+    id: EntityId,
+    name: Option<Text<'_>>,
+) -> Result<()> {
     let encoded = match name {
         Some(text) => {
             let tag = super::component(text).to_nbt();
@@ -685,8 +1021,6 @@ pub(super) fn set_entity_name(
         }
         None => None,
     };
-    let entities = w.0.entities_mut();
-    let id = any_entity(entities, entity)?;
     let slot = name_slot(entities, id).ok_or(status::UNSUPPORTED)?;
     if *slot != encoded {
         *slot = encoded;
@@ -738,6 +1072,12 @@ pub(super) fn mount(w: &mut PluginWorld<'_>, passenger: u128, vehicle: u128) -> 
     }
 }
 
+/// `Entity.discard`: its passengers get off as off a removed vehicle, then it goes; players
+/// cannot be removed.
+pub(super) fn remove(w: &mut PluginWorld<'_>, entity: u128) -> Result<()> {
+    super::entity_ops::remove_entity(w.0.level_mut(), entity)
+}
+
 /// `/ride <passenger> dismount`: `NOT_FOUND` when it rides nothing.
 pub(super) fn dismount(w: &mut PluginWorld<'_>, passenger: u128) -> Result<()> {
     let entities = w.0.entities();
@@ -754,7 +1094,12 @@ pub(super) fn dismount(w: &mut PluginWorld<'_>, passenger: u128) -> Result<()> {
 /// An attribute of a living entity as `AttributeArgument` reads it (`speed` is
 /// `minecraft:speed`): `INVALID_ARGUMENT` when the entity does not have it
 /// (`commands.attribute.failed.entity`, `...no_attribute`).
-fn attribute_of(entities: &Entities, id: EntityId, name: &str, lent: bool) -> Result<Attribute> {
+pub(super) fn attribute_of(
+    entities: &Entities,
+    id: EntityId,
+    name: &str,
+    lent: bool,
+) -> Result<Attribute> {
     use soulshale_game::effect::attribute_map as map;
     let kind = entities.store.get(id).ok_or(status::NOT_FOUND)?.kind();
     let attribute = attribute_named(name)?;
@@ -781,7 +1126,10 @@ fn lent_player<'w>(
     w.lent_attributes(uuid)
 }
 
-fn lent_kind(entities: &Entities, id: EntityId) -> Result<soulshale_data::entity::EntityTypeId> {
+pub(super) fn lent_kind(
+    entities: &Entities,
+    id: EntityId,
+) -> Result<soulshale_data::entity::EntityTypeId> {
     Ok(entities.store.get(id).ok_or(status::NOT_FOUND)?.kind())
 }
 
@@ -838,14 +1186,18 @@ pub(super) fn modifiers(
         None => map::modifiers_of(entities, id, a).map_err(|_| status::INVALID_ARGUMENT)?,
     };
     for m in list {
-        let op = match m.operation {
-            Operation::AddValue => attribute_op::ADD_VALUE,
-            Operation::AddMultipliedBase => attribute_op::ADD_MULTIPLIED_BASE,
-            Operation::AddMultipliedTotal => attribute_op::ADD_MULTIPLIED_TOTAL,
-        };
-        out(&m.id, m.amount, op);
+        out(&m.id, m.amount, operation_code(m.operation));
     }
     Ok(())
+}
+
+/// The [`attribute_op`] of a modifier's operation.
+pub(super) fn operation_code(operation: Operation) -> u32 {
+    match operation {
+        Operation::AddValue => attribute_op::ADD_VALUE,
+        Operation::AddMultipliedBase => attribute_op::ADD_MULTIPLIED_BASE,
+        Operation::AddMultipliedTotal => attribute_op::ADD_MULTIPLIED_TOTAL,
+    }
 }
 
 /// The players an entity is shown to: the tracker's `seenBy` (of the last update, or as the
@@ -853,134 +1205,153 @@ pub(super) fn modifiers(
 pub(super) fn viewers(w: &PluginWorld<'_>, entity: u128) -> Result<Vec<u128>> {
     let entities = w.0.entities();
     let id = any_entity(entities, entity)?;
-    Ok(w.0
-        .viewers_now(id)
-        .iter()
+    Ok(uuids(entities, &w.0.ports()?.viewers_now(id)))
+}
+
+/// `Entity.getTrackedBy` in the middle of a step, from the entities alone: the players the
+/// entity is shown to ([`Entities::viewers`]).
+pub(super) fn tracked_by(entities: &Entities, entity: u128) -> Result<Vec<u128>> {
+    let id = any_entity(entities, entity)?;
+    Ok(uuids(entities, entities.viewers(id)))
+}
+
+fn uuids(entities: &Entities, ids: &[EntityId]) -> Vec<u128> {
+    ids.iter()
         .filter_map(|&p| entities.store.get(p).map(|e| e.uuid()))
-        .collect())
+        .collect()
 }
 
-/// `/attribute ... base set`; a base outside the attribute's range is `INVALID_ARGUMENT`.
-pub(super) fn set_attribute_base(
-    entities: &mut Entities,
-    entity: u128,
-    name: &str,
-    value: f64,
-) -> Result<()> {
-    let id = any_entity(entities, entity)?;
-    let a = attribute_of(entities, id, name, false)?;
-    // `setBaseValue` keeps any value (the attribute's value is clamped to its range); one that
-    // is not finite is stored clamped, so the entity's saved data stays a number.
-    let value = if value.is_finite() {
-        value
-    } else {
-        a.sanitize(value)
+#[cfg(test)]
+mod tests {
+    use soulshale_abi::Uuid;
+    use soulshale_base::{ChunkPos, Vec3};
+    use soulshale_config::{Profile, RuleSet, WorldRules};
+    use soulshale_game::hooks::HookWorld;
+    use soulshale_game::player::PlayerData;
+    use soulshale_game::presence::{PlayerValues, PlayersElsewhere, RemotePlayer};
+    use soulshale_plugin_host::api::EntitiesRead;
+    use soulshale_world::entity::Rotation;
+    use soulshale_world::tracking::{
+        ChunkTracker, EntityTracker, TrackerInput, TrackerOutput, TrackerSettings, Viewer,
+        inline_fork,
     };
-    soulshale_game::effect::attribute_map::set_base(entities, id, a, value, false)
-        .map_err(|_| status::INVALID_ARGUMENT)
-}
 
-/// `AttributeMap.getInstance` of an attribute the entity's type has (`NOT_FOUND` for one it
-/// does not have): its instance is saved from now on.
-pub(super) fn touch_attribute(entities: &mut Entities, entity: u128, name: &str) -> Result<()> {
-    let id = any_entity(entities, entity)?;
-    let a = attribute_named(name)?;
-    soulshale_game::effect::attribute_map::touch(entities, id, a).map_err(|e| match e {
-        soulshale_game::effect::attribute_map::AttributeError::NoAttribute => status::NOT_FOUND,
-        _ => status::INVALID_ARGUMENT,
-    })
-}
+    use crate::LevelView;
 
-/// `/attribute ... modifier add` (`INVALID_ARGUMENT` when the id is already there) and
-/// `... modifier remove` (`NOT_FOUND` when it is not); the value and the trackers follow
-/// with the entity's next effect sync.
-pub(super) fn attribute_modifier(
-    entities: &mut Entities,
-    entity: u128,
-    name: &str,
-    modifier: &str,
-    change: Option<(f64, Operation)>,
-) -> Result<()> {
-    use soulshale_game::effect::attribute_map as map;
-    let id = any_entity(entities, entity)?;
-    let a = attribute_of(entities, id, name, false)?;
-    let Some((amount, operation)) = change else {
-        return map::remove_modifier(entities, id, a, modifier, false)
-            .map_err(|_| status::NOT_FOUND);
-    };
-    map::add_modifier(entities, id, a, modifier, amount, operation, false)
-        .map_err(|_| status::INVALID_ARGUMENT)
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum AttributeWrite<'a> {
-    Touch,
-    Base(f64),
-    Modifier(&'a str, Option<(f64, Operation)>),
-}
-
-pub(super) fn write_lent_attribute(
-    w: &mut super::LevelView<'_>,
-    entity: u128,
-    name: &str,
-    write: AttributeWrite<'_>,
-) -> soulshale_plugin_host::api::Result<()> {
-    use soulshale_game::effect::attribute_map as map;
-    use soulshale_plugin_host::api::Error;
-    if w.lent_play(entity).is_none() {
-        let entities = w.event_entities()?;
-        return match write {
-            AttributeWrite::Touch => touch_attribute(entities, entity, name),
-            AttributeWrite::Base(value) => set_attribute_base(entities, entity, name, value),
-            AttributeWrite::Modifier(id, change) => {
-                attribute_modifier(entities, entity, name, id, change)
-            }
-        }
-        .map_err(Error::code);
+    /// `Entity.getTrackedBy` in an event of a step that lends only the entities (a mob's
+    /// tick): the players of the tracker's last update, as from the whole world.
+    #[test]
+    fn tracked_by_reads_from_the_entities_in_the_middle_of_a_step() {
+        let mut level = crate::test_level::flat_level();
+        let ids = std::sync::Arc::clone(level.network_ids_arc());
+        let players = [(1, 1.5), (2, 4.5)].map(|(uuid, x)| {
+            level.entities.spawn_player(
+                &ids,
+                uuid,
+                Vec3::new(x, -60.0, 2.5),
+                Rotation::default(),
+                PlayerData::placeholder(),
+            )
+        });
+        let viewers = players.map(|entity| Viewer {
+            entity,
+            view_center: ChunkPos::new(0, 0),
+            view_distance: 4,
+            sent_radius: 4,
+        });
+        let rules = WorldRules::for_profile(Profile::Vanilla);
+        let mut tracker = ChunkTracker::new(TrackerSettings::new(4, 100, &rules.tracking));
+        let (entities, seen) = level.entities.tracking_parts();
+        let input = TrackerInput {
+            entities: entities.store,
+            viewers: &viewers,
+            chunk_pending: &|_, _| false,
+            moved_viewers: &[],
+            shown: &|_, _| None,
+            update_scale: 1,
+            threads: 1,
+            fork: &inline_fork,
+        };
+        tracker.update(&input, seen, &mut TrackerOutput::default());
+        let stacks = crate::items::Stacks::default();
+        let view = LevelView::new(HookWorld::entities(&level.entities), 0, 0, &stacks);
+        let mut tracked_by = Vec::new();
+        view.viewers(Uuid::from_u128(1), &mut |v| tracked_by.push(v.to_u128()))
+            .expect("the entities answer");
+        assert_eq!(tracked_by, [2]);
     }
-    let (entities, survival) = w
-        .acting_player(entity)?
-        .entities_and_survival()
-        .ok_or_else(Error::wrong_owner)?;
-    let id = any_entity(entities, entity).map_err(Error::code)?;
-    let kind = lent_kind(entities, id).map_err(Error::code)?;
-    let attribute = attribute_named(name).map_err(Error::code)?;
-    let has = map::has_attribute(kind, attribute);
-    match write {
-        AttributeWrite::Touch => {
-            if !has {
-                return Err(Error::code(status::NOT_FOUND));
-            }
-            let base = survival
-                .effects
-                .modifiers
-                .base(attribute)
-                .unwrap_or_else(|| attribute.base_of(kind));
-            survival.attributes.entry(attribute, base);
-            Ok(())
+
+    /// The players of other worlds as one published them, for a player travelling between
+    /// worlds.
+    struct Travelling(PlayerValues);
+
+    impl PlayersElsewhere for Travelling {
+        fn find(&self, _uuid: u128) -> Option<RemotePlayer> {
+            None
         }
-        AttributeWrite::Base(value) => {
-            if !has && !map::registered(entities, id, attribute) {
-                return Err(Error::code(status::INVALID_ARGUMENT));
-            }
-            let value = if value.is_finite() {
-                value
-            } else {
-                attribute.sanitize(value)
-            };
-            map::lent_base(survival, kind, attribute, value);
-            Ok(())
+
+        fn values(&self, uuid: u128) -> Option<(PlayerValues, bool)> {
+            (uuid == 7).then_some((self.0, true))
         }
-        AttributeWrite::Modifier(modifier, change) => {
-            if !has && !map::registered(entities, id, attribute) {
-                return Err(Error::code(status::INVALID_ARGUMENT));
-            }
-            map::lent_modifier(survival, kind, attribute, modifier, change).map_err(|e| {
-                Error::code(match e {
-                    map::AttributeError::NoModifier => status::NOT_FOUND,
-                    _ => status::INVALID_ARGUMENT,
-                })
-            })
-        }
+    }
+
+    /// A player between worlds, read in the `PlayerTeleportEvent` of a portal and in the
+    /// `InventoryCloseEvent` (`UNLOADED`) of its arrival: the landing lends its inventory, its
+    /// place answers from what its world published last.
+    #[test]
+    fn a_player_between_worlds_answers_from_its_landing_and_its_last_tick() {
+        use soulshale_abi::inventories::{Holder, SlotContent, holder};
+        use soulshale_game::item::ItemStack;
+        use soulshale_game::presence::{Elsewhere, PLAYER_PROPS};
+        use soulshale_plugin_host::api::{InventoriesRead, Owned, Subject};
+
+        let mut level = crate::test_level::flat_level();
+        let published = PlayerValues {
+            world: 1,
+            generation: 0,
+            pos: Vec3::new(8.5, 70.0, -3.5),
+            rot: (90.0, 10.0),
+            velocity: Vec3::ZERO,
+            props: [0.0; PLAYER_PROPS],
+        };
+        level.entities.elsewhere = Elsewhere(Some(std::sync::Arc::new(Travelling(published))));
+        let stone = soulshale_data::registry::ITEM
+            .id(soulshale_data::names::item::STONE)
+            .expect("stone");
+        let mut inventory = PlayerData::placeholder().inventory;
+        inventory.set(0, ItemStack::new(stone, 3));
+        let stacks = crate::items::Stacks::default();
+        let world = HookWorld::of(&level).with_player(7, &inventory);
+        let view = LevelView::new(world, 0, 0, &stacks);
+        let uuid = Uuid::from_u128(7);
+        let player = Subject::Entity(uuid);
+        assert!(view.owns(&player) && view.owns_inventory_only(&player));
+        let mut location = None;
+        view.last_tick(&player, &mut |w| location = Some(w.location(uuid)));
+        let location = location.expect("published").expect("its place");
+        assert_eq!(location.world.index, 1);
+        assert_eq!(
+            (location.pos.x, location.pos.y, location.pos.z),
+            (8.5, 70.0, -3.5)
+        );
+        let inventory = Holder {
+            size: soulshale_abi::size_of::<Holder>(),
+            kind: holder::ENTITY,
+            entity: uuid,
+            pos: soulshale_abi::BlockPos { x: 0, y: 0, z: 0 },
+            world: soulshale_abi::WorldHandle {
+                index: 0,
+                generation: 0,
+            },
+            container: 0,
+        };
+        let mut out = [SlotContent {
+            item: 0,
+            count: 0,
+            stack: soulshale_abi::item_stack::EMPTY,
+        }];
+        view.slot_contents(&inventory, 0, &mut out)
+            .expect("the landing lends it");
+        assert_eq!((out[0].item, out[0].count), (u32::from(stone), 3));
     }
 }

@@ -1,17 +1,21 @@
 //! `soulshale.data` for plugins: server rules, registries, tags, data packs and the
 //! static facts of block, item and entity types.
 
+use std::borrow::Cow;
+
 use soulshale_abi::data::{
     AttributeInfo, BlockStateInfo, BlockTypeInfo, EntityTypeInfo, ItemTypeInfo, block_state_flag,
-    block_type_flag, entity_type_flag, item_type_flag, mob_category, push_reaction,
+    block_type_flag, entity_type_flag, item_type_flag, mob_category, push_reaction, upgrade_kind,
 };
 use soulshale_abi::{BlockState, Key, Str, status};
+use soulshale_config::{RuleSet as _, ServerRules, WorldRules};
 use soulshale_data::block::{BlockId, BlockKind, PushReaction, flags, ids};
 use soulshale_data::item::{ItemId, Rarity};
 use soulshale_plugin_host::PluginHost;
 use soulshale_plugin_host::api::{Caller, DataGlobal, Error, Result, keys};
+use soulshale_storage::datafix::{self, RecordError, RecordKind};
 
-use super::Services;
+use super::{Constants, Services};
 
 /// The size of a record as its `size` field.
 fn size_of_record<T>() -> u32 {
@@ -85,14 +89,15 @@ fn collides(info: &soulshale_data::block::BlockInfo) -> bool {
     })
 }
 
-impl DataGlobal for Services {
-    fn server_rule(&self, _caller: &Caller<'_>, name: &str) -> Result<String> {
-        self.rules
-            .get(name)
-            .cloned()
-            .ok_or_else(|| Error::not_found(format!("no rule {name}")))
-    }
+/// Whether a rule holds a password or a shared key.
+fn is_secret(rule: &str) -> bool {
+    ServerRules::RULES
+        .iter()
+        .chain(WorldRules::RULES)
+        .any(|info| info.secret && info.key == rule)
+}
 
+impl DataGlobal for Services {
     fn registry_entries(
         &self,
         _caller: &Caller<'_>,
@@ -180,6 +185,64 @@ impl DataGlobal for Services {
             out(&Str::new(p));
         }
         Ok(())
+    }
+}
+
+/// Why data of an older version is not upgraded, as a plugin sees it.
+pub(crate) fn record_error(error: &RecordError) -> Error {
+    let code = match error {
+        RecordError::Version(_) => status::UNSUPPORTED,
+        RecordError::Invalid(_) => status::INVALID_ARGUMENT,
+        RecordError::Limit(_) => status::LIMIT,
+        RecordError::Thread(_) => status::ERROR,
+    };
+    Error::new(code, error.to_string())
+}
+
+impl DataGlobal for Constants {
+    fn upgrade_nbt(
+        &self,
+        _caller: &Caller<'_>,
+        kind: u32,
+        data_version: i32,
+        nbt: &[u8],
+    ) -> Result<Vec<u8>> {
+        let kind = match kind {
+            upgrade_kind::ENTITY => RecordKind::Entity,
+            upgrade_kind::BLOCK_ENTITY => RecordKind::BlockEntity,
+            upgrade_kind::ITEM => RecordKind::Item,
+            _ => {
+                return Err(Error::new(
+                    status::UNSUPPORTED,
+                    format!("unknown kind of record {kind}"),
+                ));
+            }
+        };
+        datafix::upgrade_record(kind, data_version, nbt)
+            .map(Cow::into_owned)
+            .map_err(|e| record_error(&e))
+    }
+
+    fn upgrade_biome(
+        &self,
+        _caller: &Caller<'_>,
+        data_version: i32,
+        biome: &str,
+    ) -> Result<String> {
+        datafix::upgrade_biome(data_version, biome).map_err(|e| record_error(&e))
+    }
+
+    fn server_rule(&self, caller: &Caller<'_>, name: &str) -> Result<String> {
+        if caller.sandboxed() && is_secret(name) {
+            return Err(Error::new(
+                status::DENIED,
+                format!("{name} is a secret: a sandboxed plugin does not read it"),
+            ));
+        }
+        self.rules
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::not_found(format!("no rule {name}")))
     }
 
     fn block_type(&self, _caller: &Caller<'_>, block: Key) -> Result<BlockTypeInfo> {
@@ -352,5 +415,16 @@ impl soulshale_datapack::RegistryModifier for RegistryChanges<'_> {
 
     fn modify(&self, registry: &str, id: &str, json: &str) -> Option<String> {
         self.0.modify_registry_entry(registry, id, json)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn passwords_and_shared_keys_are_secret() {
+        for rule in ["proxy.velocity-secret", "proxy.bungeeguard-tokens"] {
+            assert!(super::is_secret(rule), "{rule}");
+        }
+        assert!(!super::is_secret("network.compression-threshold"));
     }
 }

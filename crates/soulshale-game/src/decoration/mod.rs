@@ -15,6 +15,7 @@ pub(crate) mod stand;
 
 pub use display::{last_attacker, target as display_target};
 pub use hanging::{held_item, set_frame_item};
+use soulshale_data::names;
 pub use stand::{can_use_slot, interact as stand_interact, is_stand, state_mut as stand_state_mut};
 
 use soulshale_base::jcast;
@@ -46,7 +47,7 @@ impl Decor {
             silent: false,
             invulnerable: false,
             tick_count: 0,
-            extra: Compound::new(),
+            extra: crate::state::cut::Tracked::new(Compound::new()),
             random: soulshale_base::random::LegacyRandom::new(crate::seeds::new_entity_seed(seeds)),
         }
     }
@@ -62,7 +63,7 @@ impl Decor {
             silent: false,
             invulnerable: false,
             tick_count: 0,
-            extra: Compound::new(),
+            extra: crate::state::cut::Tracked::new(Compound::new()),
             random: soulshale_base::random::LegacyRandom::new(0),
         }
     }
@@ -126,10 +127,20 @@ pub fn spawn(
     rot: Rotation,
     decor: Decor,
 ) -> EntityId {
+    // Pairing records the initial position as the movement base. Moving from the block
+    // center to the wall after insertion would send that offset on top of the spawn anchor.
+    let hanging_box = hanging::bounding_box(data, kind, &decor.data);
+    let pos = hanging_box.map_or(pos, |aabb| aabb.center());
     let mut new = NewEntity::new(kind, network_ids.next(), uuid, pos);
     new.rot = rot;
     let id = ents.spawn_decor(new, decor);
-    refresh_box(data, ents, id);
+    if let Some(aabb) = hanging_box {
+        if let Some(mut entity) = ents.store.get_mut(id) {
+            entity.set_aabb(aabb);
+        }
+    } else {
+        refresh_box(data, ents, id);
+    }
     id
 }
 
@@ -208,9 +219,9 @@ pub fn tick(
     if ents
         .store
         .get(id)
-        .is_some_and(|e| e.pos().y < f64::from(env.min_y - 64))
+        .is_some_and(|e| env.void_damage.reaches(e.pos().y, env.min_y))
     {
-        cx.discarded.push(id);
+        cx.discard_for(id, crate::gameplay_actions::remove_cause::OUT_OF_WORLD);
         return;
     }
     if matches!(ents.decor(id).map(|d| &d.data), Some(DecorData::Frame(_))) && (tick - 1) % 10 == 0
@@ -234,6 +245,8 @@ pub fn tick(
     }
     if !survives(level, ents, id) && physics_break(level, ents, env, id) {
         kill(level, ents, env, cx, id);
+        cx.discard_causes
+            .insert(id, crate::gameplay_actions::remove_cause::DROP);
         drop_item(level, ents, env, cx, id, None);
     }
 }
@@ -250,7 +263,7 @@ fn hanging_kind(ents: &Entities, id: EntityId) -> bool {
 
 /// `HANGING_BREAK` of a painting or item frame that no longer survives where it hangs: a
 /// block in its place obstructs it, else it lost its support. Whether it may break.
-fn physics_break(level: &Level, ents: &Entities, env: &Env<'_>, id: EntityId) -> bool {
+fn physics_break(level: &Level, ents: &mut Entities, env: &Env<'_>, id: EntityId) -> bool {
     if !hanging_kind(ents, id) {
         return true;
     }
@@ -310,7 +323,7 @@ pub fn kill(
             },
         ));
     }
-    cx.discarded.push(id);
+    cx.discard_for(id, crate::gameplay_actions::remove_cause::DEATH);
 }
 
 /// `dropItem(level, causedBy)` of a block-attached entity.
@@ -454,7 +467,9 @@ pub fn attack(
     id: EntityId,
 ) -> bool {
     match ents.decor(id).map(|d| &d.data) {
-        Some(DecorData::Interaction(_)) => display::attack_interaction(ents, env, player, id),
+        Some(DecorData::Interaction(_)) => {
+            display::attack_interaction(level, ents, env, player, id)
+        }
         Some(data @ (DecorData::Frame(_) | DecorData::Painting(_) | DecorData::Cushion(_))) => {
             let pos = match data {
                 DecorData::Frame(f) => f.attached.pos,
@@ -507,7 +522,7 @@ pub fn pick_result(ents: &Entities, id: EntityId) -> Option<ItemStack> {
         } else {
             f.item.clone()
         }),
-        DecorData::Painting(_) => stack_of("minecraft:painting"),
+        DecorData::Painting(_) => stack_of(names::item::PAINTING),
         DecorData::Cushion(c) => stack_of(&cushion::item_name(c.color)),
         _ => None,
     }
@@ -665,10 +680,13 @@ pub fn save(ents: &Entities, id: EntityId) -> Option<Compound> {
     Some(out)
 }
 
-/// `EntityType.create` + `load` of stored decoration data; `None` for other kinds.
+/// `EntityType.create` + `load` of stored decoration data; `None` for other kinds. Its random
+/// starts from `seed` (the seed its constructor took, or the stored entity's), else from a new
+/// entity seed.
 pub fn load(
     seeds: &crate::seeds::Seeds,
     tag: &Compound,
+    seed: Option<i64>,
 ) -> Option<(
     EntityTypeId,
     crate::mob::nbt::LoadedEntity,
@@ -682,9 +700,15 @@ pub fn load(
     let base = crate::mob::nbt::load_entity_base(tag)?;
     let mut flags = EntityFlags::EMPTY;
     let data = read_data(kind, tag, base.pos, &mut flags)?;
-    let mut d = Decor::new(seeds, data);
+    let mut d = match seed {
+        Some(seed) => Decor {
+            random: soulshale_base::random::LegacyRandom::new(seed),
+            ..Decor::new_without_seed(data)
+        },
+        None => Decor::new(seeds, data),
+    };
     read_base(&mut d, tag, &mut flags);
-    d.extra = tag.clone();
+    *d.extra = tag.clone();
     for k in BASE_KEYS.iter().chain(kind_keys(kind)) {
         d.extra.remove(k);
     }
@@ -793,12 +817,13 @@ pub fn apply_nbt(
     };
     read_base(&mut fresh, tag, &mut flags);
     fresh.tick_count = tick;
-    fresh.extra = tag.clone();
+    *fresh.extra = tag.clone();
     for k in BASE_KEYS.iter().chain(kind_keys(kind)) {
         fresh.extra.remove(k);
     }
     fresh.extra.remove("Tags");
     // Interaction records survive a load that does not name them.
+    let display = matches!(fresh.data, DecorData::Display(_));
     *d = fresh;
     let _ = old_frame_item;
     let rot = match ents.decor(id).map(|d| &d.data) {
@@ -819,6 +844,9 @@ pub fn apply_nbt(
             e.set_rot(rot);
         }
         e.mark_data_dirty();
+        if display {
+            e.force_data_item(display::START_INTERPOLATION_ITEM);
+        }
     }
     refresh_box(game_data, ents, id);
     true
@@ -940,22 +968,22 @@ pub fn break_in_level(level: &mut Level, id: EntityId) {
                 items.push(f.item.clone());
             }
             let s = if kind == ids::GLOW_ITEM_FRAME {
-                "minecraft:entity.glow_item_frame.break"
+                names::sound_event::ENTITY_GLOW_ITEM_FRAME_BREAK
             } else {
-                "minecraft:entity.item_frame.break"
+                names::sound_event::ENTITY_ITEM_FRAME_BREAK
             };
             (s, items, Some(f.attached.direction))
         }
         DecorData::Painting(p) => (
-            "minecraft:entity.painting.break",
-            stack_of("minecraft:painting")
+            names::sound_event::ENTITY_PAINTING_BREAK,
+            stack_of(names::item::PAINTING)
                 .map(|s| with_name(s, name.as_deref()))
                 .into_iter()
                 .collect(),
             Some(p.attached.direction),
         ),
         DecorData::Cushion(c) => (
-            "minecraft:entity.cushion.break",
+            names::sound_event::ENTITY_CUSHION_BREAK,
             stack_of(&cushion::item_name(c.color))
                 .map(|s| with_name(s, name.as_deref()))
                 .into_iter()
@@ -986,7 +1014,7 @@ pub fn break_in_level(level: &mut Level, id: EntityId) {
         pos,
         crate::level::game_event::GameEventContext::of(Some(id)),
     );
-    level.entities.despawn(id);
+    level.despawn_for(id, crate::gameplay_actions::remove_cause::DEATH);
     if !(silent || kind == ids::PAINTING && !drops) {
         level.play_sound(
             None,
@@ -1022,8 +1050,50 @@ pub fn break_in_level(level: &mut Level, id: EntityId) {
 }
 
 #[cfg(test)]
-mod flag_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn frames_spawn_flush_without_a_first_move() {
+        use soulshale_base::Aabb;
+        use soulshale_data::block::ids as blocks;
+        use soulshale_world::tracking::{EntityUpdate, spawn_of};
+
+        let mut level = crate::level::tests::flat_level();
+        let mut support = BlockPos::new(-8, 64, -1);
+        for block in [blocks::CHEST, blocks::STONE] {
+            for kind in [ids::ITEM_FRAME, ids::GLOW_ITEM_FRAME] {
+                assert!(level.set_block(support, block.default_state(), crate::level::update::ALL));
+                let wall = Aabb::of_block(support);
+                for face in Direction::ALL {
+                    let mut stack = hanging::frame_item(kind);
+                    assert_eq!(
+                        hanging::use_on(
+                            &mut level, kind, support, face, &mut stack, None, true, false, 0
+                        ),
+                        hanging::Placed::Success
+                    );
+                    assert!(stack.is_empty());
+                    let ents = &level.entities;
+                    let id = *ents.store.columns().id.last().expect("placed frame");
+                    let frame = ents.store.get(id).expect("live frame");
+                    let anchor = block_vec(support.relative(face));
+                    assert_eq!(
+                        add_entity_packet(ents, id),
+                        Some((i32::from(face as u8), anchor))
+                    );
+                    let [x, y, z] = face.normal().map(f64::from);
+                    let center = wall.center() + Vec3::new(x, y, z) * (0.5 + 1.0 / 32.0);
+                    assert_eq!(frame.pos(), center);
+                    assert!(!frame.aabb().intersects(&wall));
+                    assert!(
+                        matches!(spawn_of(&frame), EntityUpdate::Spawn { pos, .. } if pos == center)
+                    );
+                }
+                support = support.offset(4, 0, 0);
+            }
+        }
+    }
 
     /// Entity flags read like `getBooleanOr`: `byteValue() != 0`, so `256` is `false`.
     #[test]

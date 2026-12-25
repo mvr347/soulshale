@@ -9,6 +9,7 @@
 )]
 
 use crate::actions::{ExperienceOrbActions, FireworkActions, FishingActions, Game, PortalActions};
+use soulshale_data::names;
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{Aabb, Vec3};
@@ -69,7 +70,7 @@ pub(super) fn fly(t: &mut MissileTick<'_, '_>) -> Flight {
     };
     let (owner, mut left, life) = (d.owner, d.left_owner, d.life);
     let kind = d.kind;
-    let (in_water, tracked) = (d.touching_water, d.fluid_tracked);
+    let in_water = d.fluids.in_water;
     let Some(core) = t.core() else {
         return Flight::Gone;
     };
@@ -100,7 +101,8 @@ pub(super) fn fly(t: &mut MissileTick<'_, '_>) -> Flight {
     v = v * inertia;
     // `getHitResultOnMoveVector`: blocks first, then entities up to that point.
     let mut to = pos + v;
-    let block_hit = physics::clip(t.level as &dyn Blocks, pos, to);
+    let falling = t.ents.missile(t.id).is_some_and(|d| d.fall_distance > 2.5);
+    let block_hit = physics::clip_projectile(t.level as &dyn Blocks, pos, to, falling);
     if let Some((_, at)) = block_hit {
         to = at;
     }
@@ -189,17 +191,17 @@ pub(super) fn fly(t: &mut MissileTick<'_, '_>) -> Flight {
         }
     }
     // `baseTick`: `handlePortal`, then `checkBelowWorld`.
-    let in_end = t.env.dimension == "minecraft:the_end";
+    let in_end = t.env.dimension == names::dimension::THE_END;
     if Game::tick_portal(t.level, t.ents, t.id, in_end, &mut t.cx.travel) {
         return Flight::Away;
     }
-    update_fluids(t, tracked);
-    if t.core()
-        .is_some_and(|e| e.pos().y < f64::from(t.level.min_y() - 64))
-    {
+    crate::mob::missile::update_fluids(t);
+    if t.core().is_some_and(|e| t.level.below_world(e.pos().y)) {
         if let Some(d) = t.data() {
             d.removed = true;
         }
+        t.cx.discard_causes
+            .insert(t.id, crate::gameplay_actions::remove_cause::OUT_OF_WORLD);
         return Flight::Gone;
     }
     // `hitTargetOrDeflectSelf`: a breeze turns it back (once in a row) instead of a hit.
@@ -218,25 +220,6 @@ pub(super) fn fly(t: &mut MissileTick<'_, '_>) -> Flight {
         }
         (None, Some((block, at))) => Flight::Hit(None, Some(block), at),
         (None, None) => Flight::Miss,
-    }
-}
-
-fn update_fluids(t: &mut MissileTick<'_, '_>, tracked: bool) {
-    let Some(mut e) = t.ents.store.get_mut(t.id) else {
-        return;
-    };
-    let mut velocity = e.as_ref().velocity();
-    let fluids = crate::mob::projectile::flight_fluids(
-        t.level,
-        e.as_ref().aabb(),
-        e.as_ref().pos(),
-        &mut velocity,
-        tracked,
-        true,
-    );
-    e.set_velocity(velocity);
-    if let Some(d) = t.data() {
-        (d.touching_water, d.fluid_tracked) = fluids;
     }
 }
 
@@ -267,7 +250,7 @@ pub(crate) fn deflect(t: &mut MissileTick<'_, '_>, by: EntityId) {
 
 /// `damageSources().thrown(projectile, owner)` of the ticking projectile.
 pub(super) fn thrown_source(t: &MissileTick<'_, '_>, owner: Option<EntityId>) -> DamageSource {
-    let kind = t.env.types.named("minecraft:thrown");
+    let kind = t.env.types.thrown;
     let mut source = DamageSource::of(kind);
     source.direct = Some(t.id);
     source.cause = owner.filter(|o| t.ents.store.get(*o).is_some());
@@ -341,7 +324,7 @@ fn ball_hit(
             t.env.out,
             None,
             at,
-            "minecraft:entity.ice_ball.break",
+            names::sound_event::ENTITY_ICE_BALL_BREAK,
             SoundSource::Neutral,
             0.5,
             pitch,
@@ -351,6 +334,8 @@ fn ball_hit(
     if let Some(d) = t.data() {
         d.removed = true;
     }
+    t.cx.discard_causes
+        .insert(t.id, crate::gameplay_actions::remove_cause::HIT);
 }
 
 /// `getDamage`: a snowball hurts blazes by 3 and nothing else; an ice ball hurts by its speed
@@ -430,10 +415,12 @@ pub fn thrown_kind(stack: &ItemStack) -> Option<MissileKind> {
         return None;
     }
     match crate::item::item_id(stack).name() {
-        "minecraft:snowball" => Some(MissileKind::Snowball),
-        "minecraft:ice_ball" => Some(MissileKind::IceBall),
-        "minecraft:egg" | "minecraft:blue_egg" | "minecraft:brown_egg" => Some(MissileKind::Egg),
-        "minecraft:experience_bottle" => Some(MissileKind::ExperienceBottle),
+        names::entity_type::SNOWBALL => Some(MissileKind::Snowball),
+        names::entity_type::ICE_BALL => Some(MissileKind::IceBall),
+        names::entity_type::EGG | names::item::BLUE_EGG | names::item::BROWN_EGG => {
+            Some(MissileKind::Egg)
+        }
+        names::entity_type::EXPERIENCE_BOTTLE => Some(MissileKind::ExperienceBottle),
         _ => None,
     }
 }
@@ -454,13 +441,19 @@ pub fn player_throw(
         return;
     };
     let (sound, source) = match kind {
-        MissileKind::Egg => ("minecraft:entity.egg.throw", SoundSource::Players),
-        MissileKind::IceBall => ("minecraft:entity.ice_ball.throw", SoundSource::Players),
+        MissileKind::Egg => (names::sound_event::ENTITY_EGG_THROW, SoundSource::Players),
+        MissileKind::IceBall => (
+            names::sound_event::ENTITY_ICE_BALL_THROW,
+            SoundSource::Players,
+        ),
         MissileKind::ExperienceBottle => (
-            "minecraft:entity.experience_bottle.throw",
+            names::sound_event::ENTITY_EXPERIENCE_BOTTLE_THROW,
             SoundSource::Neutral,
         ),
-        _ => ("minecraft:entity.snowball.throw", SoundSource::Neutral),
+        _ => (
+            names::sound_event::ENTITY_SNOWBALL_THROW,
+            SoundSource::Neutral,
+        ),
     };
     let pitch = 0.4 / (env.random.next_float() * 0.4 + 0.8);
     play_sound(
@@ -477,7 +470,7 @@ pub fn player_throw(
     let eye = crate::mob::missile::eye_height(ents, player);
     let start = Vec3::new(pos.x, pos.y + eye - f64::from(0.1_f32), pos.z);
     let mut data = MissileData::new(kind);
-    data.item = stack.with_count(1);
+    *data.item = stack.with_count(1);
     let (y_offset, pow) = if kind == MissileKind::ExperienceBottle {
         (-20.0, 0.7)
     } else {
@@ -485,6 +478,7 @@ pub fn player_throw(
     };
     if crate::mob::missile::spawn_from_rotation(
         env.seeds,
+        env.hook_world.level,
         ents,
         network_ids,
         player,
@@ -578,7 +572,7 @@ fn egg_or_bottle_hit(
         };
         if hatching {
             let y_rot = t.core().map_or(0.0, |e| e.rot().y_rot);
-            let variant = egg_variant(t.ents.missile(t.id).map(|d| &d.item));
+            let variant = egg_variant(t.ents.missile(t.id).map(|d| &*d.item));
             for _ in 0..count {
                 if hatched != Kind::Chicken {
                     spawn_hatched(t, hatched, at, y_rot);
@@ -589,6 +583,7 @@ fn egg_or_bottle_hit(
         }
         break_event(t);
     } else {
+        let hit_block = block;
         if let Some(block) = block {
             crate::mob::missile::hit_block(t.level, t.cx, t.id, block, hit_at);
         }
@@ -597,15 +592,20 @@ fn egg_or_bottle_hit(
         let block = soulshale_base::BlockPos::containing(at.x, at.y, at.z);
         let amount = 3 + random.next_int_bounded(5) + random.next_int_bounded(5);
         // Bukkit's `ExpBottleEvent`: the experience and the effect may change.
-        let (amount, show) = match crate::gameplay_actions::fire(
+        let (amount, show) = match crate::gameplay_actions::fire_split(
+            t.level,
             t.ents,
             crate::gameplay_actions::action::EXP_BOTTLE,
             t.id,
             |a| {
-                a.other_of(t.ents, target)
-                    .pos(block)
-                    .value(i64::from(amount))
-                    .flags(1)
+                let a = a.other_of(t.ents, target).value(i64::from(amount));
+                match hit_block {
+                    Some(hit) => a
+                        .pos(hit)
+                        .cause(crate::mob::missile::face_at(hit, hit_at))
+                        .flags(1 | 2),
+                    None => a.pos(block).flags(1),
+                }
             },
         ) {
             Some(f) => (
@@ -655,6 +655,8 @@ fn egg_or_bottle_hit(
         d.random_state = random.state();
         d.removed = true;
     }
+    t.cx.discard_causes
+        .insert(t.id, crate::gameplay_actions::remove_cause::HIT);
 }
 
 /// The unit normal of the face of block `b` the point `at` lies on.
@@ -680,15 +682,16 @@ fn egg_variant(item: Option<&ItemStack>) -> i32 {
     let Some(item) = item else {
         return 1;
     };
-    if let Some(id) = soulshale_data::registry::DATA_COMPONENT_TYPE.id("minecraft:chicken/variant")
+    if let Some(id) = soulshale_data::registry::DATA_COMPONENT_TYPE
+        .id(names::data_component_type::CHICKEN_VARIANT)
         && let Some(v) = item.patch().and_then(|p| p.get(id))
         && let Ok(v) = soulshale_protocol::codec::Reader::new(v).varint()
     {
         return v;
     }
     match crate::item::item_id(item).name() {
-        "minecraft:blue_egg" => 0,
-        "minecraft:brown_egg" => 2,
+        names::item::BLUE_EGG => 0,
+        names::item::BROWN_EGG => 2,
         _ => 1,
     }
 }
@@ -759,12 +762,13 @@ fn egg_throw_event(
         entities: Some(&*t.ents),
         player: None,
         attributes: None,
+        held: None,
     };
     let Some(e) = crate::gameplay_events::player_event(&*hooks, world, kind, player, |e| {
         e.other = egg;
         e.flags = u32::from(hatching);
         e.value = i64::from(if hatching { count } else { 0 });
-        "minecraft:chicken".clone_into(&mut e.key);
+        names::item::CHICKEN.clone_into(&mut e.key);
     }) else {
         return unchanged;
     };

@@ -12,6 +12,7 @@ homepage.workspace = true
 
 [dependencies]
 soulshale-gamedata.workspace = true
+soulshale-handover.workspace = true
 soulshale-item.workspace = true
 soulshale-block.workspace = true
 soulshale-abi.workspace = true
@@ -30,6 +31,7 @@ soulshale-net.workspace = true
 soulshale-platform.workspace = true
 soulshale-plugin-host.workspace = true
 soulshale-protocol.workspace = true
+soulshale-release.workspace = true
 soulshale-server-state.workspace = true
 soulshale-storage.workspace = true
 soulshale-world.workspace = true
@@ -40,6 +42,10 @@ serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
 zip.workspace = true
+
+[dev-dependencies]
+# The plugins linked into the tests, one per test binary: the SDK connects one per process.
+soulshale-plugin.workspace = true
 
 [lints]
 workspace = true

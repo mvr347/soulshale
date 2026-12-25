@@ -10,6 +10,7 @@
 )]
 
 use crate::actions::{CrossbowActions, Game};
+use soulshale_data::names;
 
 use soulshale_data::block::BlockState;
 use soulshale_data::entity::{EntityTypeId, ids};
@@ -23,6 +24,7 @@ use crate::entity_data::serializer;
 use crate::item::ItemStack;
 use crate::mob::animal::Interaction as Result;
 use crate::state::Entities;
+use crate::state::Level;
 use crate::state::context::Env;
 
 /// Whether `kind` is a display entity.
@@ -179,10 +181,10 @@ pub fn load(kind: EntityTypeId, tag: &Compound) -> Option<Display> {
         )
     } else if kind == ids::ITEM_DISPLAY {
         Shown::Item {
-            item: match tag.get("item") {
+            item: crate::state::cut::Tracked::new(match tag.get("item") {
                 Some(Tag::Compound(c)) => crate::inventory::stack_from_nbt(c),
                 _ => ItemStack::EMPTY,
-            },
+            }),
             context: name_index(tag.get("item_display"), &ITEM_CONTEXTS).unwrap_or(0),
         }
     } else if kind == ids::TEXT_DISPLAY {
@@ -344,12 +346,17 @@ fn vec_item(w: &mut DataWriter<'_>, id: u8, v: &[f32], default: &[f32]) {
     });
 }
 
+/// The synched data item of the transformation interpolation's start
+/// (`DATA_TRANSFORMATION_INTERPOLATION_START_DELTA_TICKS_ID`): a load sets it dirty whatever
+/// its value (`setTransformationInterpolationDelay` forces it), the clients start the
+/// interpolation.
+pub(crate) const START_INTERPOLATION_ITEM: u8 = 8;
+
 /// The synched data of a display (ids 8–22, then the kind's from 23).
 pub fn entity_data(w: &mut DataWriter<'_>, d: &Display) {
     let t = &d.transformation;
     let id = Transformation::IDENTITY;
-    // `setTransformationInterpolationDelay(ticks, true)`: every data update sends it.
-    w.int(8, d.start_interpolation, 0);
+    w.int(START_INTERPOLATION_ITEM, d.start_interpolation, 0);
     w.int(9, d.interpolation_duration, 0);
     w.int(10, d.teleport_duration, 0);
     vec_item(w, 11, &t.translation, &id.translation);
@@ -437,6 +444,7 @@ pub fn interaction_data(w: &mut DataWriter<'_>, i: &Interaction) {
 /// `Interaction.skipAttackInteraction`: the attack is recorded; without a response the attack
 /// ends here. Returns whether it ends.
 pub fn attack_interaction(
+    level: &Level,
     ents: &mut Entities,
     env: &mut Env<'_>,
     player: EntityId,
@@ -446,6 +454,12 @@ pub fn attack_interaction(
         return true;
     };
     let time = env.game_time;
+    // The plugins' damage event of 1 names the player; cancelled, nobody attacked.
+    let source = crate::state::damage::DamageSource::shown_by(env.types.generic, player);
+    let Some(taken) = crate::mob::combat::plugin_damage(Some(level), ents, env, id, &source, 1.0)
+    else {
+        return true;
+    };
     let Some(DecorData::Interaction(i)) = ents.decor_mut(id).map(|d| &mut d.data) else {
         return true;
     };
@@ -459,9 +473,8 @@ pub fn attack_interaction(
     if crate::advancements::view::listens(ents, player, kind)
         && let Some(target) = crate::advancements::view::snapshot(env.data, ents, id)
     {
-        let source = crate::state::damage::DamageSource::of(env.types.generic);
         let damage = crate::advancements::view::damage_event(
-            env.data, ents, env.types, &source, 1.0, 1.0, false,
+            env.data, ents, env.types, &source, 1.0, taken, false,
         );
         if let Some(p) = ents.player_mut(player) {
             p.advancements.trigger(
@@ -476,7 +489,7 @@ pub fn attack_interaction(
                 env.out,
                 None,
                 p,
-                "minecraft:entity.player.attack.nodamage",
+                names::sound_event::ENTITY_PLAYER_ATTACK_NODAMAGE,
                 SoundSource::Players,
                 1.0,
                 1.0,

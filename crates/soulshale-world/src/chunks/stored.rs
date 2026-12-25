@@ -4,7 +4,7 @@
 use super::*;
 
 impl Chunks {
-    /// Live chunks the next [`Chunks::tick`] unloads unless a ticket comes back meanwhile (the
+    /// Live chunks due for possible removal in the next [`Chunks::tick`] (the
     /// game writes their block entities back first).
     pub fn unloading_next_tick(&self, out: &mut Vec<ChunkPos>) {
         if self.no_save {
@@ -100,7 +100,8 @@ impl Chunks {
     /// blocks post-processing changes are in the chunk packet instead of following it as
     /// light and block updates.
     pub fn is_ready_to_send(&self, pos: ChunkPos) -> bool {
-        self.meta(pos).is_some_and(|c| c.post_processing.is_empty())
+        self.meta(pos)
+            .is_some_and(|c| c.post_processing.is_empty() && !c.upgrade_pending)
             && neighbours_full(&self.holders, pos)
     }
 
@@ -177,32 +178,116 @@ impl Chunks {
         holder.touch(pos, &mut self.changed);
     }
 
+    /// The stored tags of a full chunk whose `UpgradeData` is still to be worked out
+    /// ([`ProtoChunk::upgrade_pending`]); from now on it is not. The caller stores the tags
+    /// without it ([`Self::set_stored_extra`]).
+    pub fn take_upgrade_pending(&mut self, pos: ChunkPos) -> Option<Arc<[u8]>> {
+        if !self.meta(pos)?.upgrade_pending {
+            return None;
+        }
+        let chunk = self.holders.map_mut().get_mut(&pos)?.chunk.meta_mut()?;
+        chunk.upgrade_pending = false;
+        let extra = chunk.extra.clone();
+        self.ready.changed(pos);
+        extra
+    }
+
     /// Sets `noSave` (`/save-off`): while set, chunks no ticket needs stay loaded instead of
     /// being saved and unloaded (`ChunkMap.tick` skips `processUnloads`).
     pub fn set_no_save(&mut self, no_save: bool) {
         self.no_save = no_save;
     }
 
-    /// Unloads the unneeded chunks whose time came, full ones here and those below full in the
-    /// chunk system; what is unsaved is saved.
-    pub(super) fn unload(&mut self, system: &mut system::ChunkSystem) {
+    pub(super) fn ready_to_unload(
+        &self,
+        system: &system::ChunkSystem,
+    ) -> Option<(bool, Vec<ChunkPos>)> {
         if self.no_save {
-            return;
+            return None;
         }
-        let now = self.tick;
         // Above the backlog limit changed chunks stay loaded until the IO threads caught up.
         let save_allowed = self.slots.store.backlog() <= self.settings.save.max_backlog;
         let mut ready = Vec::new();
         for &pos in &self.unload_candidates {
-            if let Some(holder) = self.holders.get(&pos)
-                && holder.level > MAX_LEVEL
-                && holder.unload_at.is_some_and(|at| at <= now)
-                && (save_allowed || !holder.unsaved())
-                && !system.relight_reaches(pos, &self.relight)
-            {
+            if self.may_unload(system, save_allowed, pos) {
                 ready.push(pos);
             }
         }
+        Some((save_allowed, ready))
+    }
+
+    /// Whether the full chunk `pos` unloads now: no ticket needs it, its time came and its
+    /// light is the light of its blocks.
+    pub(super) fn may_unload(
+        &self,
+        system: &system::ChunkSystem,
+        save_allowed: bool,
+        pos: ChunkPos,
+    ) -> bool {
+        self.holders.get(&pos).is_some_and(|holder| {
+            holder.level > MAX_LEVEL
+                && holder.unload_at.is_some_and(|at| at <= self.tick)
+                && (save_allowed || !holder.unsaved())
+        }) && !system.relight_reaches(pos, &self.relight)
+    }
+
+    /// Whether the unload of a chunk is still to be told to the game: it went live, was not told
+    /// since it was last accessible ([`Chunks::note_unload_told`]), and nothing needs it again (a
+    /// handler of another chunk's unload can load it).
+    pub fn unload_untold(&self, pos: ChunkPos) -> bool {
+        self.holders
+            .get(&pos)
+            .is_some_and(|h| !h.unpromoted && !h.unload_told && h.level > MAX_LEVEL)
+    }
+
+    /// The game told the unload of a chunk. A chunk whose unload then waits (its handlers
+    /// changed blocks, so its light is computed again) is not told a second time.
+    pub fn note_unload_told(&mut self, pos: ChunkPos) {
+        if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
+            holder.unload_told = true;
+        }
+    }
+
+    /// Makes a full chunk that is loaded but no longer accessible readable and writable like
+    /// one at the border of the loaded area, for the handlers of an event about its unload. It
+    /// stays so until it closes, also while they load chunks beside it.
+    /// Returns the level to give back to [`Chunks::close_hidden`]; `None` (and no change) for a
+    /// chunk that is accessible, did not go live or is not loaded.
+    pub fn open_hidden(&mut self, pos: ChunkPos) -> Option<u8> {
+        if self.is_accessible(pos) {
+            return None;
+        }
+        let holder = self.holders.map_mut().get_mut(&pos)?;
+        if holder.unpromoted || holder.level <= FULL_LEVEL {
+            return None;
+        }
+        let level = std::mem::replace(&mut holder.level, FULL_LEVEL);
+        holder.accessible = true;
+        self.visibility.insert(pos, visibility_of_level(FULL_LEVEL));
+        self.opened.push(pos);
+        Some(level)
+    }
+
+    /// Ends [`Chunks::open_hidden`]: the chunk is as its tickets say, also those the handlers
+    /// added.
+    pub fn close_hidden(&mut self, pos: ChunkPos, level: u8) {
+        self.opened.retain(|&p| p != pos);
+        self.visibility.remove(&pos);
+        let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
+            return;
+        };
+        holder.level = level;
+        holder.accessible = false;
+        self.with_system(|system, chunks| chunks.apply_level_change(pos, system));
+    }
+
+    pub(super) fn unload(
+        &mut self,
+        system: &mut system::ChunkSystem,
+        save_allowed: bool,
+        ready: Vec<ChunkPos>,
+    ) {
+        let now = self.tick;
         let mut save = Vec::new();
         for pos in ready {
             self.unload_candidates.remove(&pos);
@@ -254,6 +339,11 @@ impl Chunks {
             }
         }
         self.idle.unloaded += system.unload(save_allowed, &mut save, self);
-        self.save.submit(&save, false);
+        // A pregeneration (or plugins' chunk requests) without players unloads chunks as fast
+        // as it generates them and no generation step is awaited: encoded first, they never
+        // pile up in memory behind it.
+        let first =
+            (self.pregen_hold.is_some() || self.requests_open) && self.player_centers.is_empty();
+        self.save.submit_unloaded(&save, first);
     }
 }

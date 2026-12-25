@@ -1,7 +1,7 @@
 //! `soulshale.server` for plugins: tick statistics, the server list's message, messages
 //! to everyone and the access lists, as `/op`, `/whitelist`, `/ban` and `/ban-ip` change them.
 
-use soulshale_abi::server::{AccessEntry, ServerStats, access_list, tick_flag};
+use soulshale_abi::server::{AccessEntry, ServerStats, TickWindowStats, access_list, tick_flag};
 use soulshale_abi::{Str, Uuid as AbiUuid, WorldHandle, status};
 use soulshale_plugin_host::Text;
 use soulshale_plugin_host::api::{Caller, Error, Result, ServerGlobal};
@@ -43,17 +43,8 @@ pub(super) fn access_set(
     let access = &global.parts().roster.access;
     let reason = (!reason.is_empty()).then(|| reason.to_owned());
     let changed = match (list, add) {
-        (access_list::OPERATOR, op) => {
-            let changed = if op {
-                access.op(player, name)
-            } else {
-                access.deop(player)
-            };
-            if changed {
-                soulshale_command_exec::permissions_changed(&global.parts(), &**frame, player);
-            }
-            changed
-        }
+        (access_list::OPERATOR, true) => access.op(player, name),
+        (access_list::OPERATOR, false) => access.deop(player),
         (access_list::WHITELIST, true) => access.whitelist_add(player, name),
         (access_list::WHITELIST, false) => access.whitelist_remove(player),
         (access_list::BAN, true) => {
@@ -149,6 +140,10 @@ impl ServerGlobal for Services {
             max_players: u32::try_from(global.parts().roster.players.max_players())
                 .unwrap_or(u32::MAX),
         })
+    }
+
+    fn motd(&self, _caller: &Caller<'_>) -> Result<String> {
+        Ok(self.live()?.motd().as_ref().clone())
     }
 
     fn set_motd(&self, _caller: &Caller<'_>, motd: Text<'_>) -> Result<()> {
@@ -389,6 +384,39 @@ impl ServerGlobal for Services {
         Ok(self.live()?.cancel_pregen(world))
     }
 
+    fn tick_window(
+        &self,
+        _caller: &Caller<'_>,
+        ticks: u32,
+        percentile: f64,
+    ) -> Result<TickWindowStats> {
+        if !(0.0..=1.0).contains(&percentile) {
+            return Err(Error::invalid("percentile outside 0 to 1"));
+        }
+        let ticks = usize::try_from(ticks).unwrap_or(usize::MAX);
+        let window = self
+            .live()?
+            .parts()
+            .ticking
+            .tick_times
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .window_at(ticks, percentile);
+        let (w, at) = window.unwrap_or_default();
+        let stats = TickWindowStats {
+            size: soulshale_abi::size_of::<TickWindowStats>(),
+            ticks: u32::try_from(w.ticks).unwrap_or(u32::MAX),
+            tps: w.tps,
+            mean: w.mean,
+            median: w.p50,
+            p95: w.p95,
+            min: w.min,
+            max: w.max,
+            percentile: at,
+        };
+        Ok(stats)
+    }
+
     fn tick_times(&self, _caller: &Caller<'_>, out: &mut dyn FnMut(&i64)) -> Result<()> {
         let samples = *self
             .live()?
@@ -441,7 +469,7 @@ impl ServerGlobal for Services {
             let pos = soulshale_base::BlockPos::new(x as i32, y as i32, z as i32);
             soulshale_command_exec::world_cmd::set_respawn(
                 &shared.parts(),
-                w.frame(),
+                (w.frame(), Some(w.level())),
                 &dimension,
                 pos,
                 spawn.yaw,

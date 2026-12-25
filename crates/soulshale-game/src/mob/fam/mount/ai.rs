@@ -12,6 +12,7 @@
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_nbt::Compound;
 use soulshale_world::entity::{EntityId, Pose};
 
@@ -286,8 +287,8 @@ pub fn nautilus_brain(m: &mut MobData) {
 }
 
 /// `NautilusAi.initMemories`: the first non-player attack waits 2400 to 3600 ticks.
-pub fn nautilus_init_memories(m: &mut MobData) {
-    let ticks = m.random.next_int_between_inclusive(2400, 3600);
+pub fn nautilus_init_memories(m: &mut MobData, random: &mut crate::mob::fam::SpawnRandom) {
+    let ticks = random.next_int_between_inclusive(2400, 3600);
     if let Some(b) = m.brain.as_deref_mut() {
         b.set(M::AttackTargetCooldown, MemValue::Int(ticks));
     }
@@ -690,7 +691,7 @@ fn breeze_slide_pose(t: &mut Tick<'_, '_>) {
     let pose = t.core().pose();
     let walking = brain_ref(t).has(M::WalkTarget) && !t.nav_ref().is_done();
     if walking && pose == Pose::Standing && brain_ref(t).is_active(Activity::Idle) {
-        crate::mob::kinds::play_sound(t, "minecraft:entity.breeze.slide", 1.0, 1.0);
+        crate::mob::kinds::play_sound(t, names::sound_event::ENTITY_BREEZE_SLIDE, 1.0, 1.0);
         set_pose(t, Pose::Sliding);
     } else if !walking && pose == Pose::Sliding {
         set_pose(t, Pose::Standing);
@@ -818,7 +819,8 @@ mod tests {
     #[test]
     fn nautilus_memories() {
         let mut m = MobData::new(Kind::Nautilus, 9);
-        nautilus_init_memories(&mut m);
+        let mut random = crate::mob::fam::SpawnRandom::Legacy(m.random.clone());
+        nautilus_init_memories(&mut m, &mut random);
         let b = m.brain.as_deref().expect("brain");
         let ticks = b.int(M::AttackTargetCooldown).expect("cooldown");
         assert!((2400..=3600).contains(&ticks));
@@ -865,12 +867,14 @@ mod tests {
                 raining_at: &raining,
                 border: None,
                 void_damage: crate::level::VoidDamage::default(),
+                invulnerable_heal_exhaustion: true,
                 display_name: &names,
                 entity_team: &|_| None,
                 enter_gateway: &mut |_| false,
                 random: &mut random,
                 out: &mut out,
                 hooks: &hooks,
+                level: None,
                 hook_world: crate::hooks::HookWorld::NONE,
                 ahead: &[],
                 lend: None,

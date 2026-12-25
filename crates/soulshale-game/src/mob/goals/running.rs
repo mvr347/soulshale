@@ -12,6 +12,7 @@ use crate::hooks::codes::target_reason;
 use alert::alert_others;
 use soulshale_base::Vec3;
 use soulshale_base::random::RandomSource;
+use soulshale_data::names;
 
 /// `start`.
 pub(crate) fn start(t: &mut Tick<'_, '_>, g: &mut Goal) {
@@ -373,7 +374,7 @@ pub(crate) fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
                     set_target_why(t, Some(id), target_reason::CLOSEST_PLAYER);
                     state.target_mob = Some(id);
                     *pending = None;
-                    kinds::play_sound(t, "minecraft:entity.enderman.stare", 2.5, 1.0);
+                    kinds::play_sound(t, names::sound_event::ENTITY_ENDERMAN_STARE, 2.5, 1.0);
                 }
             } else if let Some(target) = state.target_mob
                 && t.ents.vehicle_of(t.id).is_none()
@@ -455,6 +456,10 @@ fn melee_tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
     *attack_in = (*attack_in - 1).max(0);
     if *attack_in <= 0 && within_melee_range(t, target) && has_line_of_sight(t, target) {
         *attack_in = *interval;
+        // The foxes' and polar bears' own `checkAndPerformAttack` does not swing.
+        if !matches!(t.mob_ref().kind, Kind::Fox | Kind::PolarBear) {
+            crate::mob::brain::behavior::swing_for_attack(t);
+        }
         combat::mob_attack(t.level.game_data(), t, target);
     }
     if !t.exists() {

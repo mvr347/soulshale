@@ -4,6 +4,7 @@
 
 use soulshale_base::jcast;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_world::entity::EntityId;
 
@@ -14,6 +15,7 @@ use crate::item::{EquipmentSlot, ItemStack};
 use crate::level::game_event::{EntityListener, GameEventContext, Listener, events};
 use crate::mob::animal::{self, Interaction};
 use crate::mob::boss::warden::LevelAction;
+use crate::mob::equipment::{PickupAnswer, pickup_event};
 use crate::mob::fam::{Hurt, Interact};
 use crate::mob::nav::{MoveKind, NavKind};
 use crate::mob::{Kind, MobData, Tick};
@@ -69,9 +71,9 @@ pub fn init(m: &mut MobData) {
 
 pub fn ambient_sound(m: &MobData) -> &'static str {
     if m.equipment.get(EquipmentSlot::MainHand).is_empty() {
-        "minecraft:entity.allay.ambient_without_item"
+        names::sound_event::ENTITY_ALLAY_AMBIENT_WITHOUT_ITEM
     } else {
-        "minecraft:entity.allay.ambient_with_item"
+        names::sound_event::ENTITY_ALLAY_AMBIENT_WITH_ITEM
     }
 }
 
@@ -309,7 +311,7 @@ fn should_stop_dancing(t: &Tick<'_, '_>, a: &Allay) -> bool {
         f64::from(j.z) + 0.5,
     );
     center.distance_to_sqr(t.pos()) >= JUKEBOX_RADIUS * JUKEBOX_RADIUS
-        || t.level.block(j).block().name() != "minecraft:jukebox"
+        || t.level.block(j).block().name() != names::block::JUKEBOX
 }
 
 /// Paper's `startDancing()` (`on`: dances without a jukebox) and `stopDancing()` (the
@@ -357,46 +359,6 @@ pub fn hurt_filter(h: &mut Hurt<'_, '_>, amount: f32) -> Option<f32> {
         return None;
     }
     Some(amount)
-}
-
-/// `dropEquipment`: the inventory and the held item drop.
-pub fn on_die(h: &mut Hurt<'_, '_>) {
-    let Some(pos) = h.ents.store.get(h.target).map(|e| e.pos()) else {
-        return;
-    };
-    let Some(m) = h.ents.mob_mut(h.target) else {
-        return;
-    };
-    let inv = std::mem::take(&mut allay_mut(m).inventory);
-    let mut held = m.equipment.get(EquipmentSlot::MainHand).clone();
-    // The held item is guaranteed (`dropEquipment`), not by chance, unless it vanishes.
-    if crate::mob::equipment::prevents_drop(h.level.game_data(), &held) {
-        held = ItemStack::default();
-    } else {
-        m.equipment
-            .set(EquipmentSlot::MainHand, ItemStack::default());
-    }
-    m.equipment.set_drop_chance(EquipmentSlot::MainHand, 0.0);
-    for stack in [inv, held] {
-        drop_at(h.env, pos, stack);
-    }
-}
-
-fn drop_at(env: &mut Env<'_>, pos: Vec3, stack: ItemStack) {
-    if stack.is_empty() {
-        return;
-    }
-    let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
-    env.out.push(Effect::DropItem {
-        dropper: None,
-        random: item_random,
-        uuid,
-        pos,
-        velocity,
-        y_rot,
-        pickup_delay: 10,
-        stack,
-    });
 }
 
 /// `BehaviorUtils.throwItem(thrower, item, target, velocity, handYDistanceFromEye)`.
@@ -448,7 +410,24 @@ pub fn wants_to_pick_up(m: &MobData, rules: bool, stack: &ItemStack) -> bool {
     }
     let inv = &allay(m).inventory;
     inv.is_empty()
-        || (crate::item::matches(inv, stack) && inv.count < crate::item::max_stack_size(inv))
+        || (inv.same_item_same_components(stack) && inv.count < crate::item::max_stack_size(inv))
+}
+
+/// How many items of `stack` fit into the allay's inventory.
+pub fn fits(m: &MobData, stack: &ItemStack) -> i32 {
+    room_for(&allay(m).inventory, stack)
+}
+
+/// How many items of `stack` an allay's inventory takes (`SimpleContainer.addItem`).
+fn room_for(inventory: &ItemStack, stack: &ItemStack) -> i32 {
+    let max = crate::item::max_stack_size(stack);
+    if inventory.is_empty() {
+        stack.count.min(max)
+    } else if inventory.same_item_same_components(stack) {
+        (max - inventory.count).min(stack.count).max(0)
+    } else {
+        0
+    }
 }
 
 /// `Mob.aiStep`'s looting with `Allay.canPickUpLoot` (no pickup cooldown, an item in hand),
@@ -481,21 +460,27 @@ pub fn pick_up_items(t: &mut Tick<'_, '_>) {
         if t.ents.mob_pickup_blocked(id) {
             continue;
         }
-        let stack = data.stack.clone();
-        if !wants_to_pick_up(t.mob_ref(), griefing, &stack) {
+        if !wants_to_pick_up(t.mob_ref(), griefing, &data.stack) {
             continue;
         }
+        match pickup_event(t, id, true) {
+            PickupAnswer::Take => {}
+            PickupAnswer::Leave => continue,
+            PickupAnswer::Gone => break,
+        }
+        let Some(stack) = t.ents.item(id).map(|d| d.stack.clone()) else {
+            continue;
+        };
         // `SimpleContainer.addItem`.
         let a = allay_mut(t.mob());
-        let added = if a.inventory.is_empty() {
-            a.inventory = stack.clone();
-            stack.count
-        } else {
-            let max = crate::item::max_stack_size(&a.inventory);
-            let n = (max - a.inventory.count).min(stack.count).max(0);
-            a.inventory.count += n;
-            n
-        };
+        let added = room_for(&a.inventory, &stack);
+        if added > 0 {
+            if a.inventory.is_empty() {
+                *a.inventory = stack.with_count(added);
+            } else {
+                a.inventory.count += added;
+            }
+        }
         if added > 0 {
             crate::mob::equipment::take(t, id, added);
         }
@@ -517,19 +502,20 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
     if a.dancing && duplicates && a.duplication_cooldown == 0 {
         duplicate(ix);
         animal::entity_event(ix.ents, ix.env, ix.target, 18);
-        sound_for_player(ix, "minecraft:block.amethyst_block.chime");
+        sound_for_player(ix, names::sound_event::BLOCK_AMETHYST_BLOCK_CHIME);
         animal::use_item(ix.ents, ix.player, ix.hand);
         return Interaction::Success;
     }
     if held.is_empty() && !ix.stack.is_empty() {
         let uuid = ix.ents.store.get(ix.player).map(|e| e.uuid());
         if let Some(m) = ix.ents.mob_mut(ix.target) {
-            m.equipment
-                .set(EquipmentSlot::MainHand, ix.stack.with_count(1));
+            let equipped =
+                crate::equip::mob_set_slot(m, EquipmentSlot::MainHand, ix.stack.with_count(1));
             super::ai::set_liked_player(m, uuid);
+            equipped.emit_to(ix.ents, ix.env.out, ix.target);
         }
         animal::use_item(ix.ents, ix.player, ix.hand);
-        sound_for_player(ix, "minecraft:entity.allay.item_given");
+        sound_for_player(ix, names::sound_event::ENTITY_ALLAY_ITEM_GIVEN);
         broadcast_equipment(ix.ents, ix.env, ix.target);
         return Interaction::Success;
     }
@@ -538,12 +524,16 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         soulshale_protocol::packets::play::serverbound::Hand::MainHand
     );
     if !held.is_empty() && main && ix.stack.is_empty() {
-        let inv = ix.ents.mob_mut(ix.target).map(|m| {
-            m.equipment
-                .set(EquipmentSlot::MainHand, ItemStack::default());
-            std::mem::take(&mut allay_mut(m).inventory)
+        let taken = ix.ents.mob_mut(ix.target).map(|m| {
+            let hand = EquipmentSlot::MainHand;
+            let equipped = crate::equip::mob_set_slot(m, hand, ItemStack::default());
+            (std::mem::take(&mut *allay_mut(m).inventory), equipped)
         });
-        sound_for_player(ix, "minecraft:entity.allay.item_taken");
+        let inv = taken.map(|(inv, equipped)| {
+            equipped.emit_to(ix.ents, ix.env.out, ix.target);
+            inv
+        });
+        sound_for_player(ix, names::sound_event::ENTITY_ALLAY_ITEM_TAKEN);
         // `swing(MAIN_HAND, itemInHand.getInteractAnimation())`: no Vanilla item has an
         // `interact_animation`, so the default whack.
         crate::mob::brain::behavior::send_swing_of(
@@ -697,8 +687,11 @@ pub fn load(m: &mut MobData, tag: &Compound) {
     if let Some(Tag::Compound(l)) = tag.get("listener") {
         a.vibration = VibrationData::load(l, |_| None);
         a.vibration_uuids = sculk_vibration::LoadedUuids::of(l);
+    } else {
+        a.vibration = VibrationData::default();
+        a.vibration_uuids = None;
     }
-    a.inventory = inv.unwrap_or_default();
+    *a.inventory = inv.unwrap_or_default();
     a.duplication_cooldown = cooldown;
     super::ai::load_brain(m, tag);
 }
@@ -725,12 +718,21 @@ mod tests {
     #[test]
     fn inventory_round_trip() {
         let mut m = MobData::new(Kind::Allay, 1);
-        allay_mut(&mut m).inventory = stack("minecraft:stone", 12);
+        *allay_mut(&mut m).inventory = stack("minecraft:stone", 12);
         allay_mut(&mut m).duplication_cooldown = 55;
         let mut out = Compound::new();
         save(&m, &mut out);
         let mut n = MobData::new(Kind::Allay, 2);
         load(&mut n, &out);
+        assert_eq!(allay(&n).inventory, allay(&m).inventory);
+        assert_eq!(allay(&n).duplication_cooldown, 55);
+
+        allay_mut(&mut n).vibration.travel_time = 5;
+        allay_mut(&mut n).vibration_uuids = Some(Box::default());
+        out.remove("listener");
+        load(&mut n, &out);
+        assert_eq!(allay(&n).vibration, VibrationData::default());
+        assert!(allay(&n).vibration_uuids.is_none());
         assert_eq!(allay(&n).inventory, allay(&m).inventory);
         assert_eq!(allay(&n).duplication_cooldown, 55);
     }

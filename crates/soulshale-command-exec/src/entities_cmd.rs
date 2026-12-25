@@ -7,6 +7,7 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use soulshale_data::names;
 use std::sync::Arc;
 
 use crate::syntax::CommandId;
@@ -66,13 +67,18 @@ fn on_entity(
 ) -> bool {
     let global = env.global;
     let dimension = global.world.dimensions.name_or_overworld(target.world);
-    if let Some((level, id)) = env.target_level(target) {
-        f(&mut level.entities, id, global, dimension);
+    let mut f = Some(f);
+    let now = env.in_target(target, |level, id| {
+        if let Some(f) = f.take() {
+            f(&mut level.entities, id, global, dimension);
+        }
+    });
+    let (None, Some(f)) = (now, f) else {
         return true;
-    }
+    };
     let uuid = target.uuid;
     let dimension = dimension.to_owned();
-    env.frame.run_in_world(target.world, move |w| {
+    env.frame.change_in_world(target.world, uuid, move |w| {
         let (level, frame) = w.level_and_frame();
         let entities = &mut level.entities;
         if let Some(id) = select::find_uuid(entities, uuid) {
@@ -164,7 +170,7 @@ fn effect_arg(
                     "argument.resource.not_found",
                     vec![
                         ErrArg::Str(name.clone()),
-                        ErrArg::Str("minecraft:mob_effect".to_owned()),
+                        ErrArg::Str(names::registry::MOB_EFFECT.to_owned()),
                     ],
                 )
             })
@@ -172,7 +178,7 @@ fn effect_arg(
         Some(GameValue::ResourceOrTag(ResourceOrTag::Tag(tag))) => Ok(data
             .and_then(|d| {
                 d.registry_tags
-                    .get("minecraft:mob_effect")
+                    .get(names::registry::MOB_EFFECT)
                     .and_then(|t| t.get(tag.as_str()))
                     .map(|ids| {
                         ids.iter()
@@ -267,7 +273,7 @@ fn effect_give(
             // The source's entity id only holds in its own world.
             let by = by.filter(|_| target.world == home);
             for instance in &instances {
-                let changed = if let Some((level, id)) = env.target_level(target) {
+                let here = env.in_target(target, |level, id| {
                     add_queued_from(
                         level_data.as_deref(),
                         &mut level.entities,
@@ -275,7 +281,8 @@ fn effect_give(
                         instance.clone(),
                         by,
                     )
-                } else {
+                });
+                let changed = here.unwrap_or_else(|| {
                     // An entity of another world: applied on its world's thread; counted as
                     // added when its kind can be affected.
                     let instance = instance.clone();
@@ -289,7 +296,7 @@ fn effect_give(
                         target.kind,
                         effect,
                     ) && !soulshale_game::effect::refuses_all_effects(target.kind)
-                };
+                });
                 added += i32::from(changed);
             }
         }
@@ -337,14 +344,14 @@ fn remove_effects(
 /// `removeEffects`/`removeAllEffects` on one target (`only`: one effect, else all); whether it
 /// had it.
 fn clear_on(env: &mut Env<'_>, target: &Target, only: Option<MobEffect>) -> bool {
-    if let Some((level, id)) = env.target_level(target) {
+    let here = env.in_target(target, |level, id| {
         remove_effects(&mut level.entities, id, only)
-    } else {
+    });
+    here.unwrap_or_else(|| {
         on_entity(env, target, move |entities, id, _, _| {
             remove_effects(entities, id, only);
-        });
-        true
-    }
+        })
+    })
 }
 
 /// `EffectCommands.clearEffects` and `clearEffect` (26.4).
@@ -649,8 +656,8 @@ pub fn kill_any(
         .mob(id)
         .is_some_and(|m| m.kind == soulshale_game::mob::Kind::EnderDragon)
     {
-        frame.with_entities(level, dimension, |_, ents, _, cx| {
-            soulshale_game::mob::dragon_kill(ents, cx, id)
+        frame.with_entities(level, dimension, |level, ents, env, cx| {
+            soulshale_game::mob::dragon_kill(level, ents, env, cx, id)
         });
     } else if level.entities.mob(id).is_some() {
         let source = DamageSource::of(global.world.level.damage_types.generic_kill);
@@ -658,12 +665,13 @@ pub fn kill_any(
     } else if !frame.with_entities(level, dimension, |_, ents, e, cx| {
         soulshale_game::mob::kill_crystal(ents, e, cx, id)
     }) {
-        level.entities.despawn(id);
+        level.remove_killed(id);
     }
 }
 
 /// Runs `f` on the level of `world`: at once when `world` is at hand in `env`, otherwise on
-/// its thread without waiting.
+/// its thread without waiting. The plugin calls of the events `f` fires on another world reach
+/// this one ([`Env::at`]).
 pub fn on_level(
     env: &mut Env<'_>,
     world: crate::WorldId,
@@ -672,9 +680,9 @@ pub fn on_level(
     + 'static,
 ) {
     let (global, frame) = (env.global, env.frame);
-    if let Some(level) = env.level_of(world) {
+    if env.level_ref(world).is_some() {
         let dimension = global.world.dimensions.name_or_overworld(world);
-        f(level, global, frame, dimension);
+        env.at(world, |env| f(env.level, global, frame, dimension));
         return;
     }
     frame.run_in_world(world, move |w| {
@@ -915,7 +923,7 @@ fn damage(args: &Args, source: &CommandSource, env: &mut Env<'_>) -> Result<i32,
                 "argument.resource.not_found",
                 vec![
                     ErrArg::from(id.as_str()),
-                    ErrArg::from("minecraft:damage_type"),
+                    ErrArg::from(names::data_component_type::DAMAGE_TYPE),
                 ],
             )
         })?,
@@ -930,15 +938,16 @@ fn damage(args: &Args, source: &CommandSource, env: &mut Env<'_>) -> Result<i32,
         None => None,
     };
     let local = |t: &Option<Target>| t.as_ref().and_then(|t| t.entity);
+    let causing = cause.as_ref().or(entity.as_ref());
     // The causing mob's kind (difficulty scaling, the death message's killer).
-    let cause_kind = cause
-        .as_ref()
-        .or(entity.as_ref())
-        .and_then(|t| soulshale_game::mob::Kind::by_name(t.kind.name()));
+    let cause_kind = causing.and_then(|t| soulshale_game::mob::Kind::by_name(t.kind.name()));
+    // `new DamageSource(type, direct)` makes the direct entity the cause too.
+    let cause_id = local(&cause).or(local(&entity));
+    // A causing player in another world than the target stays the cause there.
+    let remote = causing.and_then(|t| remote_player(&env.level.entities, t));
     let damage_source = DamageSource {
         kind,
-        // `new DamageSource(type, direct)` makes the direct entity the cause too.
-        cause: local(&cause).or(local(&entity)),
+        cause: cause_id,
         direct: local(&entity),
         // `getSourcePosition`: the location, else the direct entity's position.
         position: args
@@ -952,22 +961,39 @@ fn damage(args: &Args, source: &CommandSource, env: &mut Env<'_>) -> Result<i32,
         projectile_motion: None,
         responsible_player: None,
         own_blocked_by_item: false,
+        remote: remote.filter(|_| cause_id.is_none()),
+        cause_creative_player: causing
+            .is_some_and(|t| t.is_player() && t.game_mode == soulshale_config::GameMode::Creative),
+        event_damager: None,
+        event_block: None,
     };
     let hurt = if let Some(id) = target.entity {
         let dimension = env.global.world.dimensions.name_or_overworld(target.world);
         hurt_any(env.level, env.frame, dimension, id, damage_source, amount)
     } else {
-        // Entity ids of this world mean nothing in the target's world.
-        let remote = DamageSource {
-            cause: None,
-            direct: None,
-            ..damage_source
-        };
-        let uuid = target.uuid;
+        // Entity ids of this world mean nothing in the target's world: the entities are
+        // found there by UUID, a causing player elsewhere stays the cause by `remote`.
+        let (uuid, world, cause_uuid) = (target.uuid, target.world, causing.map(|t| t.uuid));
+        let direct_uuid = entity.as_ref().map(|t| t.uuid);
         on_level(env, target.world, move |level, _, frame, dimension| {
-            if let Some(id) = select::find_uuid(&level.entities, uuid) {
-                hurt_any(level, frame, dimension, id, remote, amount);
-            }
+            let Some(id) = select::find_uuid(&level.entities, uuid) else {
+                return;
+            };
+            let here = |uuid: Option<u128>| select::find_uuid(&level.entities, uuid?);
+            let (cause, direct) = (here(cause_uuid), here(direct_uuid));
+            let position = damage_source.position.or_else(|| {
+                let e = level.entities.store.get(direct?)?;
+                Some(e.pos())
+            });
+            let source = DamageSource {
+                cause,
+                direct,
+                position,
+                remote: remote.filter(|_| cause.is_none()),
+                ..damage_source
+            };
+            hurt_any(level, frame, dimension, id, source, amount);
+            frame.player_changed(level, world, Some(uuid));
         });
         true
     };
@@ -983,6 +1009,23 @@ fn damage(args: &Args, source: &CommandSource, env: &mut Env<'_>) -> Result<i32,
         true,
     );
     Ok(1)
+}
+
+/// A player `t` as other worlds know it as a cause (`getEntityInAnyDimension`): its UUID,
+/// world and which player object it is.
+fn remote_player(entities: &Entities, t: &Target) -> Option<soulshale_game::survival::RemoteCause> {
+    if !t.is_player() {
+        return None;
+    }
+    let Some(id) = t.entity else {
+        return entities.elsewhere.cause(Some(t.uuid));
+    };
+    let (p, e) = (entities.player(id)?, entities.store.get(id)?);
+    Some(soulshale_game::survival::RemoteCause {
+        uuid: t.uuid,
+        world: t.world.0,
+        life: soulshale_game::presence::life(e.network_id().0, p.connection.presence.lives()),
+    })
 }
 
 /// `SwingCommand.swing`: living entities swing (`LivingEntity.swing(hand, animation, true)`).

@@ -41,8 +41,8 @@ fn parallel_checks_match_serial_order() {
             store.spawn(new, |_| u32::from(n))
         })
         .collect();
-    let mut serial = ChunkTracker::new(settings.clone());
-    let mut parallel = ChunkTracker::new(settings);
+    let mut serial = (ChunkTracker::new(settings.clone()), SeenBy::default());
+    let mut parallel = (ChunkTracker::new(settings), SeenBy::default());
     for round in 0..12 {
         for &id in &ids {
             if next(&mut seed) < 0.5 {
@@ -78,7 +78,7 @@ fn parallel_checks_match_serial_order() {
             (index(player) + chunk.x.unsigned_abs()).is_multiple_of(4)
         };
         let mut outputs = [TrackerOutput::default(), TrackerOutput::default()];
-        for (tracker, (threads, out)) in [&mut serial, &mut parallel]
+        for ((tracker, seen), (threads, out)) in [&mut serial, &mut parallel]
             .into_iter()
             .zip([1usize, 4].into_iter().zip(outputs.iter_mut()))
         {
@@ -97,12 +97,23 @@ fn parallel_checks_match_serial_order() {
                 threads,
                 fork,
             };
-            tracker.update(&input, out);
-            tracker.send_changes(&input, out);
+            tracker.update(&input, seen, out);
+            tracker.send_changes(&input, seen, out);
         }
         let [a, b] = &outputs;
         assert!(!a.messages.is_empty(), "round {round} sends nothing");
         assert_eq!(format!("{a:?}"), format!("{b:?}"), "round {round}");
+        let resolved = |out: &TrackerOutput, seen: &SeenBy| {
+            out.messages()
+                .iter()
+                .map(|m| out.viewers_of(m, seen).to_vec())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            resolved(a, &serial.1),
+            resolved(b, &parallel.1),
+            "round {round}"
+        );
     }
 }
 
@@ -118,6 +129,7 @@ fn position_sync_flag_sends_absolute_position() {
     let ghast = NewEntity::new(ids::HAPPY_GHAST, NetworkId(2), 2, Vec3::new(3.0, 70.0, 3.0));
     let ghast = store.spawn(ghast, |_| 2);
     let mut tracker = ChunkTracker::new(settings);
+    let mut seen = SeenBy::default();
     let viewers = [Viewer {
         entity: viewer,
         view_center: ChunkPos::new(0, 0),
@@ -137,8 +149,8 @@ fn position_sync_flag_sends_absolute_position() {
             threads: 1,
             fork: &inline_fork,
         };
-        tracker.update(&input, &mut out);
-        tracker.send_changes(&input, &mut out);
+        tracker.update(&input, &mut seen, &mut out);
+        tracker.send_changes(&input, &seen, &mut out);
         out.messages()
             .iter()
             .filter(|m| m.entity == ghast)
@@ -166,6 +178,74 @@ fn position_sync_flag_sends_absolute_position() {
     );
 }
 
+/// Movement goes to the tracker's own viewer list of the entity instead of a copy per
+/// update: a crowd's lists, one entry per viewer and entity, are not copied every tick.
+#[test]
+fn movement_shares_the_trackers_viewer_list() {
+    fn step(
+        (tracker, seen): (&mut ChunkTracker, &mut SeenBy),
+        store: &EntityStore,
+        viewers: &[Viewer],
+    ) -> TrackerOutput {
+        let mut out = TrackerOutput::default();
+        let input = TrackerInput {
+            entities: store,
+            viewers,
+            chunk_pending: &|_, _| false,
+            moved_viewers: &[],
+            shown: &|_, _| None,
+            update_scale: 1,
+            threads: 1,
+            fork: &inline_fork,
+        };
+        tracker.update(&input, seen, &mut out);
+        tracker.send_changes(&input, seen, &mut out);
+        out
+    }
+    let settings =
+        TrackerSettings::new(4, 100, &WorldRules::for_profile(Profile::Balanced).tracking);
+    let mut store = EntityStore::new();
+    let players: Vec<EntityId> = (0..3u16)
+        .map(|n| {
+            let pos = Vec3::new(f64::from(n) * 2.0, 64.0, 0.0);
+            let new = NewEntity::new(ids::PLAYER, NetworkId(i32::from(n) + 1), u128::from(n), pos);
+            store.spawn(new, |_| u32::from(n))
+        })
+        .collect();
+    let viewers: Vec<Viewer> = players
+        .iter()
+        .map(|&entity| Viewer {
+            entity,
+            view_center: ChunkPos::new(0, 0),
+            view_distance: 4,
+            sent_radius: 4,
+        })
+        .collect();
+    let mut tracker = ChunkTracker::new(settings);
+    let mut seen = SeenBy::default();
+    step((&mut tracker, &mut seen), &store, &viewers);
+    let mover = players[0];
+    if let Some(mut e) = store.get_mut(mover) {
+        e.set_pos(Vec3::new(0.5, 64.0, 0.5));
+    }
+    // The update interval of players sends every other tick.
+    let outs = [0; 2].map(|_| step((&mut tracker, &mut seen), &store, &viewers));
+    let (out, movement) = outs
+        .iter()
+        .find_map(|out| {
+            let m = out
+                .messages()
+                .iter()
+                .find(|m| m.entity == mover && matches!(m.update, EntityUpdate::Pos { .. }))?;
+            Some((out, m))
+        })
+        .expect("the move");
+    let viewers = out.viewers_of(movement, &seen);
+    assert_eq!(viewers.len(), 2);
+    assert!(std::ptr::eq(viewers, seen.get(mover)));
+    assert!(out.viewers.is_empty(), "copied {:?}", out.viewers);
+}
+
 /// Synched data of an entity no one sees counts as sent (`packDirty` runs without viewers
 /// too): the first update and a later change note it instead of dropping it, and a viewer
 /// gets the change as data.
@@ -181,6 +261,7 @@ fn data_without_viewers_is_noted_as_sent() {
     let far = NewEntity::new(ids::BAT, NetworkId(3), 3, Vec3::new(900.0, 40.0, 900.0));
     let far = store.spawn(far, |_| 3);
     let mut tracker = ChunkTracker::new(settings);
+    let mut seen = SeenBy::default();
     let viewers = [Viewer {
         entity: viewer,
         view_center: ChunkPos::new(0, 0),
@@ -200,8 +281,8 @@ fn data_without_viewers_is_noted_as_sent() {
             threads: 1,
             fork: &inline_fork,
         };
-        tracker.update(&input, &mut out);
-        tracker.send_changes(&input, &mut out);
+        tracker.update(&input, &mut seen, &mut out);
+        tracker.send_changes(&input, &seen, &mut out);
         let data = |id| {
             out.messages()
                 .iter()

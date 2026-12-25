@@ -1,5 +1,6 @@
 //! `TemplateStructurePiece`: a piece that places a structure template.
 
+use soulshale_data::names;
 use std::sync::Arc;
 
 use soulshale_base::{BlockPos, Direction};
@@ -7,6 +8,7 @@ use soulshale_data::block::{BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
 
 use super::piece::{PieceBase, PieceContext};
+use super::placed::Settled;
 use crate::template::{
     BoundingBox, LiquidSettings, Mirror, Rotation, StructurePlaceSettings, StructureProcessor,
     StructureTemplate, parse_state_string,
@@ -61,7 +63,8 @@ pub struct TemplatePiece {
     pub template: Arc<StructureTemplate>,
     /// `placeSettings`.
     pub settings: PieceSettings,
-    /// `templatePosition`.
+    /// `templatePosition` as generated; a piece that settles keeps its height in
+    /// [`PieceBase::placed`].
     pub template_position: BlockPos,
 }
 
@@ -90,9 +93,11 @@ impl TemplatePiece {
 
     /// `TemplateStructurePiece.addAdditionalSaveData`: `TPX`, `TPY`, `TPZ`, `Template`.
     pub fn save_data(&self) -> Compound {
+        let settled = self.base.placed.settled();
+        let height = settled.map_or(self.template_position.y, |at| at.height);
         Compound::new()
             .with("TPX", self.template_position.x)
-            .with("TPY", self.template_position.y)
+            .with("TPY", height)
             .with("TPZ", self.template_position.z)
             .with("Template", self.template_name.as_str())
     }
@@ -108,24 +113,32 @@ impl TemplatePiece {
         self.settings.rotation
     }
 
-    /// `TemplateStructurePiece.postProcess`: places the template clipped to `chunk_bb`, then
+    /// The box and the height a piece has with its template at `position`.
+    pub fn settled_at(&self, position: BlockPos) -> Settled {
+        let settings = self.settings.place_settings();
+        Settled {
+            min_y: self.template.bounding_box(&settings, position).min_y(),
+            height: position.y,
+        }
+    }
+
+    /// `TemplateStructurePiece.postProcess`: places the template at `position` (the piece's
+    /// `templatePosition` at the height it settled at), clipped to `chunk_bb`, then
     /// calls `handle_data_marker(metadata, pos, ctx, chunk_bb)` for every data structure block
     /// and turns jigsaw blocks into their final state.
     pub fn place(
-        &mut self,
+        &self,
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &BoundingBox,
+        position: BlockPos,
         reference: BlockPos,
         mut handle_data_marker: impl FnMut(&str, BlockPos, &mut PieceContext<'_, '_>, &BoundingBox),
     ) {
-        self.settings.bounding_box = Some(*chunk_bb);
-        let settings = self.settings.place_settings();
-        self.base.bounding_box = self
-            .template
-            .bounding_box(&settings, self.template_position);
+        let mut settings = self.settings.place_settings();
+        settings.bounding_box = Some(*chunk_bb);
         let placed = self.template.place_in_world(
             ctx.level,
-            self.template_position,
+            position,
             reference,
             &settings,
             &mut *ctx.random,
@@ -135,7 +148,7 @@ impl TemplatePiece {
             return;
         }
         let markers = self.template.filter_blocks(
-            self.template_position,
+            position,
             &settings,
             ids::STRUCTURE_BLOCK,
             true,
@@ -154,20 +167,16 @@ impl TemplatePiece {
                 handle_data_marker(metadata, marker.pos, ctx, chunk_bb);
             }
         }
-        let jigsaws = self.template.filter_blocks(
-            self.template_position,
-            &settings,
-            ids::JIGSAW,
-            true,
-            &mut *ctx.random,
-        );
+        let jigsaws =
+            self.template
+                .filter_blocks(position, &settings, ids::JIGSAW, true, &mut *ctx.random);
         for jigsaw in jigsaws {
             let Some(nbt) = &jigsaw.nbt else {
                 continue;
             };
             let final_state = match nbt.get("final_state") {
                 Some(Tag::String(s)) => s.as_str(),
-                _ => "minecraft:air",
+                _ => names::block::AIR,
             };
             let state = parse_state_string(final_state).unwrap_or(BlockState::AIR);
             ctx.level.set_block_and_update(jigsaw.pos, state);

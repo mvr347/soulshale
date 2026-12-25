@@ -10,6 +10,7 @@
 
 use soulshale_base::random::LegacyRandom;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_nbt::Compound;
 
 use super::{FamilyHooks, Hurt, SpawnReason};
@@ -40,6 +41,7 @@ impl FamilyHooks for Hooks {
         _data: Option<&soulshale_gamedata::GameData>,
         m: &mut MobData,
         _ctx: &mut super::SpawnContext<'_>,
+        _random: &mut crate::mob::fam::SpawnRandom,
     ) {
         // `Warden.finalizeSpawn`: every spawn waits 1200 ticks before it may dig back down.
         if m.kind == Kind::Warden
@@ -105,7 +107,7 @@ impl FamilyHooks for Hooks {
     fn death_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         if m.kind == Kind::EnderDragon {
             // The dragon has no own death sound (`GENERIC_DEATH`).
-            return "minecraft:entity.generic.death";
+            return names::sound_event::ENTITY_GENERIC_DEATH;
         }
         boss::guardian::sound_variant(m, m.kind.default_sound(DefaultSound::Death))
     }

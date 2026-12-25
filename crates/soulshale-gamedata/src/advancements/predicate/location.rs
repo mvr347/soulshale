@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::BlockState;
 use soulshale_data::registry::{self, qualify};
+use soulshale_data::{names, tags};
 use soulshale_item::item::ItemStack;
 
 /// A property value matcher of `StatePropertiesPredicate`.
@@ -176,7 +177,7 @@ impl BlockPredicate {
             && self
                 .blocks
                 .as_ref()
-                .is_none_or(|b| b.contains("minecraft:block", state.block().name(), world))
+                .is_none_or(|b| b.contains(names::registry::BLOCK, state.block().name(), world))
             && self.state.as_ref().is_none_or(|s| s.matches(state))
     }
 
@@ -227,7 +228,7 @@ impl BlockPredicate {
 /// A stack whose effective components are exactly `components` (every default of the
 /// carrier item removed), so item predicates test a block entity's `collectComponents`.
 fn component_carrier(components: &[(u16, Box<[u8]>)]) -> ItemStack {
-    let item = registry::ITEM.id("minecraft:stone").unwrap_or(1);
+    let item = registry::ITEM.id(names::item::STONE).unwrap_or(1);
     let mut stack = ItemStack::new(item, 1);
     let types = u16::try_from(registry::DATA_COMPONENT_TYPE.len()).unwrap_or(u16::MAX);
     for t in 0..types {
@@ -264,10 +265,10 @@ impl FluidPredicate {
         let info = fluid.info();
         let name = registry::FLUID
             .name(info.fluid)
-            .unwrap_or("minecraft:empty");
+            .unwrap_or(names::fluid::EMPTY);
         self.fluids
             .as_ref()
-            .is_none_or(|f| f.contains("minecraft:fluid", name, world))
+            .is_none_or(|f| f.contains(names::registry::FLUID, name, world))
             && self.state.as_ref().is_none_or(|s| {
                 // 26.4 `FlowingFluid.SOURCE` and `LEVEL` (8 for sources) of every fluid but
                 // the empty one.
@@ -281,6 +282,30 @@ impl FluidPredicate {
                     _ => None,
                 })
             })
+    }
+}
+
+/// `Entity.getOnPos(offset)` of an entity at `pos`: with a supporting block its column at
+/// `offset` below the feet (the supporting block itself under fences, walls and fence gates),
+/// else the block at `offset` below the position.
+pub fn on_pos(world: &dyn World, pos: Vec3, supporting: Option<BlockPos>, offset: f32) -> BlockPos {
+    let below = soulshale_base::block_pos_of(Vec3::new(pos.x, pos.y - f64::from(offset), pos.z));
+    let Some(s) = supporting else {
+        return below;
+    };
+    let keeps = || {
+        world.block(s).is_some_and(|state| {
+            let name = state.block().name();
+            let is = |tag: &str| world.in_tag(names::registry::BLOCK, tag, name);
+            (offset <= 0.5 && is(tags::block::FENCES.name()))
+                || is(tags::block::WALLS.name())
+                || is(tags::block::FENCE_GATES.name())
+        })
+    };
+    if offset <= 1.0e-5 || keeps() {
+        s
+    } else {
+        BlockPos::new(s.x, below.y, s.z)
     }
 }
 
@@ -352,8 +377,22 @@ impl LocationPredicate {
     }
 
     /// Whether every part is evaluated.
-    pub(super) fn is_supported(&self) -> bool {
+    pub(crate) fn is_supported(&self) -> bool {
         self.block.as_ref().is_none_or(|b| b.supported)
+    }
+
+    /// The fields of the predicate `v` that are not valid or not evaluated, by name; empty when
+    /// it is no object.
+    pub(crate) fn unsupported_fields(v: &Value) -> Vec<String> {
+        v.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, v)| {
+                let field = std::iter::once(((*k).clone(), (*v).clone())).collect();
+                !LocationPredicate::parse(&Value::Object(field)).is_ok_and(|p| p.is_supported())
+            })
+            .map(|(k, v)| format!("`{k}` ({v})"))
+            .collect()
     }
 
     /// `matches(level, x, y, z)`.
@@ -377,7 +416,7 @@ impl LocationPredicate {
             let inside = loaded
                 && world
                     .biome(pos)
-                    .is_some_and(|b| biomes.contains("minecraft:worldgen/biome", &b, world));
+                    .is_some_and(|b| biomes.contains(names::registry::WORLDGEN_BIOME, &b, world));
             if !inside {
                 return false;
             }

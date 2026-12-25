@@ -10,6 +10,7 @@
 )]
 
 use crate::actions::{ExperienceOrbActions, Game};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
@@ -36,7 +37,7 @@ pub fn throw(t: &mut Tick<'_, '_>, start: Vec3, dir: Vec3, item: ItemStack, unce
     let mut d = MissileData::new(MissileKind::Trident);
     d.ints[3] = loyalty(&t.level.seeds, t.level.game_data(), &item);
     d.foil = has_foil(&item);
-    d.item = item;
+    *d.item = item;
     d.random_state = own.state();
     crate::mob::missile::spawn_shot(t, start, velocity, rot, d);
 }
@@ -193,26 +194,15 @@ fn hit_block(
     d.in_ground = true;
     let pitch = 1.2 / (own.next_float() * 0.2 + 0.9);
     let ground_sound = if d.arrow_hit_sound {
-        "minecraft:entity.arrow.hit"
+        names::sound_event::ENTITY_ARROW_HIT
     } else {
-        "minecraft:item.trident.hit_ground"
+        names::sound_event::ITEM_TRIDENT_HIT_GROUND
     };
     sound(t, pos, ground_sound, 1.0, pitch);
     d.shake = 7;
     d.arrow_hit_sound = true;
     crate::mob::missile::land_event(t.env.out, t.level, id, d.owner, Some(hit_pos), at);
     pos
-}
-
-/// `isInWater`.
-fn in_water(t: &MissileTick<'_, '_>, aabb: Aabb, pos: Vec3) -> bool {
-    crate::survival::blocks::fluid_contact(
-        &t.level.view(),
-        crate::survival::blocks::fluid_facts(),
-        aabb,
-        pos,
-    )
-    .in_water()
 }
 
 /// The pitch and yaw a flying trident turns to along `movement`; a returning trident comes
@@ -268,11 +258,13 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
                 drop_pickup_item(t, &d, pos);
             }
             d.removed = true;
+            t.cx.discard_causes
+                .insert(t.id, crate::gameplay_actions::remove_cause::DROP);
         } else if !player && pos.distance_to_sqr(eye).sqrt() < width + 1.0 {
             d.removed = true;
         } else {
             if d.ints[2] & RETURNING == 0 {
-                sound(t, pos, "minecraft:item.trident.return", 10.0, 1.0);
+                sound(t, pos, names::sound_event::ITEM_TRIDENT_RETURN, 10.0, 1.0);
             }
             d.ints[2] |= RETURNING;
             let v = eye - pos;
@@ -294,7 +286,8 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
         d.in_ground = true;
     }
     d.shake = d.shake.saturating_sub(1);
-    if d.in_ground && !no_physics {
+    let rests = d.in_ground && !no_physics;
+    if rests {
         velocity = tick_in_ground(t, &mut d, &mut own, (pos, state), loyalty, velocity);
     } else {
         set_in_ground_time(&mut d, 0);
@@ -302,7 +295,7 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
         // (`isInWater` of the last `baseTick`: never in the first tick) the inertia comes
         // before the step, else after it.
         let movement = velocity;
-        let in_water = d.life > 1 && in_water(t, aabb, pos);
+        let in_water = d.fluids.in_water;
         if in_water {
             velocity = velocity * f64::from(0.99_f32);
         }
@@ -358,7 +351,7 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
                 // `projectileReceivesSideEffectsOnHit(wasHurt)`: the hit sound and the bounce
                 // (`deflect(REVERSE, .., (0.02, 0.2, 0.02))`), not for an enderman that dodged.
                 if hit_entity(t, &mut d, target, pos) {
-                    sound(t, pos, "minecraft:item.trident.hit", 1.0, 1.0);
+                    sound(t, pos, names::sound_event::ITEM_TRIDENT_HIT, 1.0, 1.0);
                     velocity = velocity.multiply(-0.01, -0.1, -0.01);
                     let turn = 170.0 + own.next_float() * 20.0;
                     rot.y_rot += turn;
@@ -386,18 +379,33 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
     if !d.removed {
         crate::mob::projectile::inside_blocks(t.level, t.cx, id, aabb, start, pos);
     }
-    if let Some(mut e) = t.ents.store.get_mut(id) {
+    d.random_state = own.state();
+    // Only `IN_GROUND` of the synched values changes here; resending it would restart the
+    // client's shake.
+    let dirty = d.in_ground != was_in_ground || (d.ints[2] & RETURNING != 0) != was_returning;
+    store(t, d, (pos, velocity, rot), dirty);
+    // `super.tick()` of the flight: `baseTick` where the trident is now.
+    if !rests {
+        crate::mob::missile::update_fluids(t);
+    }
+}
+
+/// Writes the ticked trident back; `dirty` when one of its synched values changed.
+fn store(
+    t: &mut MissileTick<'_, '_>,
+    d: MissileData,
+    (pos, velocity, rot): (Vec3, Vec3, Rotation),
+    dirty: bool,
+) {
+    if let Some(mut e) = t.ents.store.get_mut(t.id) {
         e.set_pos(pos);
         e.set_velocity(velocity);
-        e.set_rot(Rotation { ..rot });
-        // Only `IN_GROUND` of the synched values changes here; resending it would restart the
-        // client's shake.
-        if d.in_ground != was_in_ground || (d.ints[2] & RETURNING != 0) != was_returning {
+        e.set_rot(rot);
+        if dirty {
             e.mark_data_dirty();
         }
     }
-    d.random_state = own.state();
-    if let Some(m) = t.ents.missile_mut(id) {
+    if let Some(m) = t.data() {
         *m = d;
     }
 }
@@ -480,9 +488,16 @@ fn hit_entity(
         .owner
         .filter(|o| t.ents.store.contains(*o))
         .unwrap_or(t.id);
-    let kind = t.env.types.named("minecraft:trident");
+    let kind = t.env.types.trident;
     let mut source = combat::entity_source(t.ents, kind, owner, t.id);
     source.position = Some(pos);
+    // `getOwner()` finds an owner in another world too (`getEntityInAnyDimension`).
+    if d.owner.is_none()
+        && let Some(remote) = t.ents.elsewhere.cause(d.owner_uuid)
+    {
+        source.cause = None;
+        source.remote = Some(remote);
+    }
     let mut damage = 8.0_f32;
     if !d.item.is_empty() {
         let combat = crate::mob::attack::combat_data(t.level.game_data());
@@ -490,20 +505,22 @@ fn hit_entity(
             &soulshale_gamedata::enchant::Enchantments,
             &dyn soulshale_gamedata::predicate::EntityTags,
         ) = (&combat.enchants, combat);
-        let cx = soulshale_gamedata::enchant::EnchantContext {
-            types: t.env.types,
+        let world = crate::loot::EnchantWorld::new(Some(t.level), t.ents);
+        let mut cx = crate::mob::attack::damage_context(
+            &world,
+            t.level.game_data(),
+            t.env.types,
             tags,
-            this: crate::mob::attack::facts(t.level.game_data(), t.ents, target),
-            attacker: crate::mob::attack::facts(t.level.game_data(), t.ents, owner),
-            direct_attacker: None,
-            attacking_player: None,
-            source: None,
-            raining: false,
-            thundering: false,
-            location: None,
-            enchantment_active: None,
-            block_state: None,
-        };
+            target,
+            &source,
+        );
+        // The trident is at the hit, its stored position still at the start of the tick.
+        if let Some(trident) = &mut cx.direct_attacker {
+            trident.pos = Some(pos);
+        }
+        if let Some(s) = &mut cx.source {
+            s.direct = cx.direct_attacker;
+        }
         damage = enchants.modify_damage(t.level.game_data(), &d.item, &cx, t.env.random, damage);
     }
     d.ints[2] |= DEALT;
@@ -541,7 +558,7 @@ pub(crate) fn forced_hit(t: &mut MissileTick<'_, '_>, target: EntityId, at: Vec3
     let mut own = soulshale_base::random::LegacyRandom::from_state(d.random_state);
     crate::mob::attack::aim_deflect(t.ents, target, d.owner, d.owner);
     if hit_entity(t, &mut d, target, at) {
-        sound(t, at, "minecraft:item.trident.hit", 1.0, 1.0);
+        sound(t, at, names::sound_event::ITEM_TRIDENT_HIT, 1.0, 1.0);
         let turn = 170.0 + own.next_float() * 20.0;
         if let Some(mut e) = t.ents.store.get_mut(t.id) {
             e.set_velocity(velocity.multiply(-0.01, -0.1, -0.01));
@@ -643,9 +660,9 @@ pub fn save(d: &MissileData, out: &mut Compound) {
     out.insert(
         "SoundEvent",
         if d.arrow_hit_sound {
-            "minecraft:entity.arrow.hit"
+            names::sound_event::ENTITY_ARROW_HIT
         } else {
-            "minecraft:item.trident.hit_ground"
+            names::sound_event::ITEM_TRIDENT_HIT_GROUND
         },
     );
     out.insert("DealtDamage", d.ints[2] & DEALT != 0);
@@ -669,7 +686,7 @@ pub fn load(
     d.shake = crate::mob::entity_nbt::get_int(tag, "shake")
         .map_or(0, |v| u8::try_from(v & 255).unwrap_or(0));
     d.arrow_hit_sound =
-        tag.get("SoundEvent").and_then(Tag::as_str) == Some("minecraft:entity.arrow.hit");
+        tag.get("SoundEvent").and_then(Tag::as_str) == Some(names::sound_event::ENTITY_ARROW_HIT);
     d.ints[1] = tag
         .get("inBlockState")
         .and_then(crate::level::block_entity::read_state_codec)
@@ -685,9 +702,9 @@ pub fn load(
         .map_or(0, |v| u8::try_from(v).unwrap_or(0).min(2));
     // `AbstractArrow.readAdditionalSaveData`: a missing item is the default pickup item.
     if d.item.is_empty() {
-        d.item = match tag.get("item") {
+        *d.item = match tag.get("item") {
             Some(Tag::Compound(c)) => crate::inventory::stack_from_nbt(c),
-            _ => crate::mob::equipment::stack("minecraft:trident"),
+            _ => crate::mob::equipment::stack(names::entity_type::TRIDENT),
         };
     }
     d.ints[3] = loyalty(seeds, data, &d.item);
@@ -726,6 +743,12 @@ mod tests {
                     alive: true,
                     spectator: false,
                     world: 1,
+                    velocity: Vec3::ZERO,
+                    fall_flying: false,
+                    rocket_hand: Vec3::ZERO,
+                    network_id: 0,
+                    lives: 0,
+                    luck: 0.0,
                 })
             }
         }
@@ -740,7 +763,7 @@ mod tests {
         d.owner_uuid = Some(OWNER);
         d.in_ground = true;
         d.pickup = 1;
-        d.item = ItemStack::new(soulshale_data::item::ids::TRIDENT.0, 1);
+        *d.item = ItemStack::new(soulshale_data::item::ids::TRIDENT.0, 1);
         let network_ids = std::sync::Arc::clone(level.network_ids_arc());
         let trident = crate::mob::missile::spawn(
             &mut level.entities,

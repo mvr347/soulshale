@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use soulshale_data::registry::qualify;
 
-use crate::{Error, OpenedPack, io_err};
+use crate::{COMPLETE, Error, OpenedPack, begin_extraction, io_err};
 
 /// `BuiltInPackSource.VANILLA_ID`.
 pub const VANILLA: &str = "vanilla";
@@ -51,8 +51,6 @@ const MAX_DEPTH: usize = 64;
 const MAX_EXTRACTED: u64 = 1 << 30;
 /// Most entries of a packs folder that are looked at.
 const MAX_PACKS: usize = 4096;
-/// Marks a completely extracted zip pack.
-const COMPLETE: &str = ".complete";
 /// `PackFormat.lastPreMinorVersion(SERVER_DATA)`.
 const LAST_PRE_MINOR: i64 = 81;
 /// `Integer.MAX_VALUE`: the default minor version of `max_format`, and the unknown format.
@@ -249,6 +247,8 @@ pub struct PackRepository {
     plugins: Vec<(String, PathBuf)>,
     available: BTreeMap<String, Pack>,
     selected: Vec<String>,
+    /// Names in `folder` the next [`configure`] does not find ([`PackRepository::defer`]).
+    deferred: Vec<String>,
 }
 
 impl PackRepository {
@@ -261,7 +261,14 @@ impl PackRepository {
             plugins: Vec::new(),
             available: BTreeMap::new(),
             selected: Vec::new(),
+            deferred: Vec::new(),
         }
+    }
+
+    /// The next [`configure`] does not find `names` in the world's folder, but those its
+    /// configuration enables; every later [`PackRepository::reload`] does.
+    pub fn defer(&mut self, names: Vec<String>) {
+        self.deferred = names;
     }
 
     /// The plugin packages that are data packs too (plugin id, directory or zip file), found
@@ -440,6 +447,12 @@ pub fn configure(
         features.to_vec()
     };
     repository.reload();
+    for name in std::mem::take(&mut repository.deferred) {
+        let id = format!("file/{name}");
+        if !config.enabled.contains(&id) && repository.available.remove(&id).is_some() {
+            log::debug!("Data pack {id} was added while the plugins loaded; a reload finds it");
+        }
+    }
     let mut selected: Vec<String> = Vec::new();
     for id in &config.enabled {
         if repository.available.contains_key(id) {
@@ -713,7 +726,22 @@ fn compatibility(min: Format, max: Format) -> Compatibility {
 
 /// A non-negative int.
 fn non_negative(v: &Value) -> Option<i64> {
-    v.as_i64().filter(|n| (0..=UNKNOWN).contains(n))
+    java_int(v).filter(|n| *n >= 0)
+}
+
+/// `Codec.INT` on a JSON number: Gson's `intValue()` cuts a fraction off (`121.0` is 121).
+fn java_int(v: &Value) -> Option<i64> {
+    let n = v.as_number()?;
+    let n = match n.as_i64() {
+        Some(n) => n,
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "Java's intValue; out of range fails below"
+        )]
+        None => n.as_f64()?.trunc() as i64,
+    };
+    i32::try_from(n).is_ok().then_some(n)
 }
 
 /// `PackFormat.BOTTOM_CODEC`/`TOP_CODEC`: `major` or `[major, minor, ...]`.
@@ -732,7 +760,7 @@ fn format_value(v: &Value, default_minor: i64) -> Option<Format> {
 
 /// `InclusiveRange.codec(Codec.INT)`: `n`, `[min, max]` or `{min_inclusive, max_inclusive}`.
 fn int_range(v: &Value) -> Option<(i64, i64)> {
-    let int = |v: &Value| v.as_i64().filter(|n| i32::try_from(*n).is_ok());
+    let int = java_int;
     let (min, max) = match v {
         Value::Array(list) if list.len() == 2 => (int(list.first()?)?, int(list.get(1)?)?),
         Value::Object(o) => (int(o.get("min_inclusive")?)?, int(o.get("max_inclusive")?)?),
@@ -843,9 +871,7 @@ fn pack_formats(pack: &Value) -> Result<(Format, Format), String> {
     Formats {
         min: field(pack, "min_format", |v| format_value(v, 0))?,
         max: field(pack, "max_format", |v| format_value(v, UNKNOWN))?,
-        format: field(pack, "pack_format", |v| {
-            v.as_i64().filter(|n| i32::try_from(*n).is_ok())
-        })?,
+        format: field(pack, "pack_format", java_int)?,
         supported: field(pack, "supported_formats", int_range)?,
     }
     .validate(true, false)
@@ -937,10 +963,9 @@ fn extract(file: &Path, cache: &Path) -> Result<PathBuf, Error> {
         });
     let prefix = format!("{name}-");
     let dir = cache.join(format!("{prefix}{key}"));
-    if dir.join(COMPLETE).exists() {
+    let Some(_lock) = begin_extraction(cache, &name, &dir)? else {
         return Ok(dir);
-    }
-    soulshale_platform::fs::create_dir_all(cache).map_err(io_err(cache))?;
+    };
     if let Ok(read) = soulshale_platform::fs::read_dir(cache) {
         for old in read.filter_map(Result::ok) {
             let old_name = old.file_name();
@@ -1035,6 +1060,33 @@ mod tests {
         let _ = soulshale_platform::fs::remove_dir_all(&dir);
         soulshale_platform::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn parallel_extractions_repair_an_incomplete_pack() {
+        let root = temp("parallel");
+        let cache = root.join("cache");
+        zip_pack(&root, "a.zip", &[("data/x/file", "valid")]);
+        let file = root.join("a.zip");
+        let dir = extract(&file, &cache).unwrap();
+        soulshale_platform::fs::remove_file(dir.join(COMPLETE)).unwrap();
+        soulshale_platform::fs::write(dir.join("data/x/file"), "stale").unwrap();
+
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    let pack = extract(&file, &cache).unwrap();
+                    assert!(pack.join(COMPLETE).is_file());
+                    assert_eq!(
+                        soulshale_platform::fs::read_to_string(pack.join("data/x/file")).unwrap(),
+                        "valid"
+                    );
+                });
+            }
+        });
+        let _ = soulshale_platform::fs::remove_dir_all(root);
     }
 
     fn mcmeta(extra: &str) -> String {
@@ -1137,6 +1189,30 @@ mod tests {
         let _ = soulshale_platform::fs::remove_dir_all(&root);
     }
 
+    /// A deferred pack is unknown to the start (not even disabled) and found by a reload,
+    /// unless the world enabled it before.
+    #[test]
+    fn deferred_packs_wait_for_a_reload() {
+        let root = temp("defer");
+        let folder = root.join("datapacks");
+        soulshale_platform::fs::create_dir_all(&folder).unwrap();
+        folder_pack(&folder, "new", &mcmeta(""));
+        folder_pack(&folder, "used", &mcmeta(""));
+        let mut repo = PackRepository::new(Some(vanilla(&root)), folder);
+        repo.defer(vec!["new".into(), "used".into()]);
+        let config = DataPackConfig {
+            enabled: vec!["vanilla".into(), "file/used".into()],
+            disabled: Vec::new(),
+        };
+        let (config, _) = configure(&mut repo, &config, &["minecraft:vanilla".to_owned()], false);
+        assert_eq!(config.enabled, ["vanilla", "file/used"]);
+        assert_eq!(config.disabled, ["trade_rebalance"]);
+        repo.reload();
+        assert!(repo.get("file/new").is_some());
+        assert_eq!(repo.selected(), ["vanilla", "file/used"]);
+        let _ = soulshale_platform::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn metadata_formats_and_overlays() {
         let meta = |text: &str| parse_metadata(text).unwrap().unwrap();
@@ -1156,6 +1232,13 @@ mod tests {
             Compatibility::Unknown
         );
         assert!(parse_metadata(r#"{"pack": {"min_format": 121, "max_format": 121}}"#).is_err());
+        // Numbers with a fraction count as their integer part, as `Codec.INT` reads them.
+        assert_eq!(
+            meta(r#"{"pack": {"description": "", "min_format": 121.0, "max_format": 300.5}}"#)
+                .compatibility,
+            meta(r#"{"pack": {"description": "", "min_format": 121, "max_format": 300}}"#)
+                .compatibility
+        );
         assert!(parse_metadata(r#"{"other": 1}"#).unwrap().is_none());
         assert!(parse_metadata(&mcmeta(r#", "features": {"enabled": ["nope"]}"#)).is_err());
         let f = current_format().0;

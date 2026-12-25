@@ -82,6 +82,20 @@ impl<'a> BlockDropEvent<'a> {
     pub fn block_entity(&self) -> &'a str {
         self.lent.str(self.raw.block_entity)
     }
+
+    ///  Since 1.48. The item entity of each entry of `drops`, made but not yet in the
+    ///  world: a handler reads and changes them (their stacks too) with the entity
+    ///  functions, and one it removes does not drop. Entity queries leave them out. What
+    ///  is left joins the world after the event.
+    pub fn entities(&self) -> &'a [abi::Uuid] {
+        self.lent.items(self.raw.entities)
+    }
+
+    ///  Since 1.48. One byte per entry of `entities`, 1 at the start: a handler sets an
+    ///  entry to 0 so that item does not drop.
+    pub fn add(&mut self) -> &mut [u8] {
+        self.lent.items_mut(self.raw.add)
+    }
 }
 
 ///  `BLOCK_GROW`, `BLOCK_FORM`, `BLOCK_SPREAD`, `BLOCK_FADE`, `LEAVES_DECAY` and
@@ -134,6 +148,12 @@ impl<'a> BlockChangeEvent<'a> {
     ///  they become air).
     pub fn new_state(&self) -> abi::BlockState {
         self.raw.new_state
+    }
+
+    ///  Since 1.66. `BLOCK_BURN`: the block of the fire that burns it. Since 1.70 also
+    ///  `BLOCK_SPREAD`: the block it spreads from (the catalyst for sculk). Else `pos`.
+    pub fn source(&self) -> abi::BlockPos {
+        self.raw.source
     }
 }
 
@@ -247,6 +267,17 @@ impl<'a> IgniteEvent<'a> {
     pub fn player(&self) -> abi::Uuid {
         self.raw.player
     }
+
+    ///  Since 1.70. Whether a block lit it (`source`): lava, the fire that spreads or a
+    ///  dispenser.
+    pub fn has_source(&self) -> bool {
+        self.raw.has_source != 0
+    }
+
+    ///  Since 1.70. That block; `pos` without one.
+    pub fn source(&self) -> abi::BlockPos {
+        self.raw.source
+    }
 }
 
 ///  `STRUCTURE_GROW`.
@@ -356,12 +387,13 @@ impl<'a> PistonEvent<'a> {
         self.raw.facing
     }
 
-    ///  The blocks it moves.
+    ///  The blocks it moves: those it pushes, or those a retracting sticky piston pulls
+    ///  (since 1.67; empty when it leaves the block in front of it).
     pub fn moved(&self) -> &'a [abi::BlockPos] {
         self.lent.items(self.raw.moved)
     }
 
-    ///  The blocks it breaks.
+    ///  The blocks it breaks, on their way.
     pub fn broken(&self) -> &'a [abi::BlockPos] {
         self.lent.items(self.raw.broken)
     }
@@ -474,9 +506,21 @@ impl<'a> DispenseEvent<'a> {
         self.raw.state
     }
 
-    ///  The stack it dispenses; changeable.
+    ///  The stack it dispenses; changeable. Another item goes out in its own way.
     pub fn item(&self) -> crate::event::ItemRef<'a> {
         crate::event::ItemRef::new(self.raw.item)
+    }
+
+    ///  Since 1.67. The movement of an item that drops, the direction of a projectile, the
+    ///  place where TNT, a boat or a minecart appears, else the block it acts on;
+    ///  changeable.
+    pub fn velocity(&self) -> abi::Vec3 {
+        self.raw.velocity
+    }
+
+    /// Changes `velocity`.
+    pub fn set_velocity(&mut self, value: abi::Vec3) {
+        self.raw.velocity = value;
     }
 }
 

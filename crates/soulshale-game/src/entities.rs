@@ -16,12 +16,15 @@ use crate::state::MobData;
 use crate::state::PlayerData;
 
 mod access;
+#[macro_use]
 mod kinds;
+pub(crate) mod cut;
 mod membership;
+mod removal;
 
 pub use access::{Riding, SplitWorld};
 pub use kinds::KindData;
-pub use membership::{EntityCallbacks, Pairing};
+pub use membership::{EntityCallbacks, Pairing, TrackerView};
 
 use crate::state::entities::EntityHooks;
 pub use crate::state::entities::{
@@ -55,7 +58,7 @@ impl FallingBlockData {
             water_touched: false,
             stuck: soulshale_base::Vec3::ZERO,
             seed,
-            block_data: None,
+            block_data: crate::state::cut::Tracked::new(None),
         }
     }
 }
@@ -84,6 +87,27 @@ impl Entities {
         std::mem::take(&mut self.destroyed)
     }
 
+    /// Hands the network ids of the entities gone since the last call to `gone` (also when
+    /// there are none) and forgets them.
+    pub fn drain_gone_network_ids(&mut self, gone: impl FnOnce(&[i32])) {
+        gone(&self.gone_network_ids);
+        self.gone_network_ids.clear();
+    }
+
+    /// Notes the network ids of `id` (and an ender dragon's parts) for
+    /// [`Entities::drain_gone_network_ids`].
+    fn note_gone(&mut self, id: EntityId) {
+        let Some(e) = self.store.get(id) else {
+            return;
+        };
+        let (network_id, kind) = (e.network_id().0, e.kind());
+        self.gone_network_ids.push(network_id);
+        if kind == ids::ENDER_DRAGON {
+            self.gone_network_ids
+                .extend((1..=8).map(|i| network_id.wrapping_add(i)));
+        }
+    }
+
     /// Installs the plugin hooks of the world ([`crate::state::Level::set_hooks`]).
     pub(crate) fn set_hooks(&mut self, hooks: std::sync::Arc<dyn crate::hooks::GameHooks + Send>) {
         self.hooks = EntityHooks(Some(hooks));
@@ -100,6 +124,21 @@ impl Entities {
             Some(h) if h.wants(kind) => Some(std::sync::Arc::clone(h)),
             _ => None,
         }
+    }
+
+    /// [`Self::hooks_for`] the `REMOVE_FROM_WORLD` action of `id`, about to leave: also when no
+    /// plugin listens to its kind but one watches the removal of this entity.
+    pub fn removal_hooks(
+        &self,
+        id: EntityId,
+    ) -> Option<std::sync::Arc<dyn crate::hooks::GameHooks + Send>> {
+        let h = self.hooks.0.as_ref()?;
+        let fire = h.wants(crate::hooks::EventKind::EntityWorldChange)
+            || self
+                .store
+                .get(id)
+                .is_some_and(|e| h.watches_removal(e.uuid()));
+        fire.then(|| std::sync::Arc::clone(h))
     }
 
     /// The UUID and type of `id` as the dropper of an item it drops on its own (Bukkit's
@@ -135,12 +174,15 @@ impl Entities {
         placer: u128,
     ) -> bool {
         if self.has_hooks() {
+            self.record_spawn(id, reason);
             let mut data = self.take_spawn_data(id);
+            self.unadded.push(id);
             let world = crate::hooks::HookWorld {
                 level,
                 ..crate::hooks::HookWorld::entities(self)
             };
             let keep = self.spawn_event(world, id, reason, parent, placer, &mut data);
+            self.unadded.pop();
             if !self.finish_spawn_event(id, data, keep) {
                 return false;
             }
@@ -266,6 +308,25 @@ impl Entities {
         ) {
             return false;
         }
+        self.launch_event(level, id, shooter)
+    }
+
+    /// Whether `id` is a projectile ([`crate::mob::projectile::is_projectile_kind`]).
+    pub fn is_projectile(&self, id: EntityId) -> bool {
+        self.store
+            .loc(id)
+            .is_some_and(|l| crate::mob::projectile::is_projectile_kind(l.kind))
+    }
+
+    /// The launch event (`crate::hooks::EventKind::ProjectileLaunch`) of the projectile `id`
+    /// just added, shot by the entity with UUID `shooter` (0: none); `level` as in
+    /// [`Self::spawned`]. Cancelled removes the projectile again. Returns whether it stays.
+    pub fn launch_event(
+        &mut self,
+        level: Option<&crate::state::Level>,
+        id: EntityId,
+        shooter: u128,
+    ) -> bool {
         let Some(hooks) = self.hooks_for(crate::hooks::EventKind::ProjectileLaunch) else {
             return true;
         };
@@ -280,11 +341,13 @@ impl Entities {
             ..crate::hooks::Event::new(crate::hooks::EventKind::ProjectileLaunch)
         };
         let mut data = self.take_spawn_data(id);
+        self.unadded.push(id);
         let world = crate::hooks::HookWorld {
             level,
             ..crate::hooks::HookWorld::entities(self)
         };
         hooks.event_spawn(world, &mut ev, &mut data);
+        self.unadded.pop();
         self.finish_spawn_event(id, data, !ev.cancelled)
     }
 
@@ -315,6 +378,20 @@ impl Entities {
         };
         hooks.event(crate::hooks::HookWorld::entities(self), &mut ev);
         !ev.cancelled
+    }
+
+    /// [`Entities::transforming`] into the mob `new`, made with the old one's data before the
+    /// event as Paper makes it: handlers read and write it, while the plugins' entity queries
+    /// leave it out until it is added ([`Entities::unadded`]). The caller removes it unannounced
+    /// when this returns `false` ([`Entities::despawn_unspawned`]), or adds it.
+    pub fn transforming_into(&mut self, id: EntityId, new: EntityId, reason: u32) -> bool {
+        let Some((kind, uuid)) = self.store.get(new).map(|e| (e.kind(), e.uuid())) else {
+            return true;
+        };
+        self.unadded.push(new);
+        let go = self.transforming(id, kind, uuid, reason);
+        self.unadded.pop();
+        go
     }
 
     /// Adds a player entity.
@@ -360,6 +437,21 @@ impl Entities {
         y_rot: f32,
         data: ItemData,
     ) -> EntityId {
+        let id = self.make_item(network_id, uuid, pos, velocity, y_rot, data);
+        crate::gameplay_actions::added_to_world(self, id);
+        id
+    }
+
+    /// [`Entities::spawn_item`] before the item is announced as added to the world.
+    pub(crate) fn make_item(
+        &mut self,
+        network_id: NetworkId,
+        uuid: u128,
+        pos: Vec3,
+        velocity: Vec3,
+        y_rot: f32,
+        data: ItemData,
+    ) -> EntityId {
         let mut new = NewEntity::new(ids::ITEM, network_id, uuid, pos);
         new.velocity = velocity;
         new.rot = Rotation {
@@ -367,9 +459,7 @@ impl Entities {
             x_rot: 0.0,
             y_head_rot: y_rot,
         };
-        let id = self.spawn_with(new, |kinds, id| kinds.items.push(id, data));
-        crate::gameplay_actions::added_to_world(self, id);
-        id
+        self.spawn_with(new, |kinds, id| kinds.items.push(id, data))
     }
 
     /// Adds a falling block entity.
@@ -422,9 +512,15 @@ impl Entities {
 
     /// Adds an arrow.
     pub fn spawn_arrow(&mut self, new: NewEntity, data: ArrowData) -> EntityId {
-        let id = self.spawn_with(new, |kinds, id| kinds.arrows.push(id, data));
+        let id = self.make_arrow(new, data);
         crate::gameplay_actions::added_to_world(self, id);
         id
+    }
+
+    /// [`Self::spawn_arrow`] of an arrow whose shot plugins may still stop: the caller announces
+    /// it (`added_to_world`) once it flies.
+    pub(crate) fn make_arrow(&mut self, new: NewEntity, data: ArrowData) -> EntityId {
+        self.spawn_with(new, |kinds, id| kinds.arrows.push(id, data))
     }
 
     /// Adds a projectile of the missile store.
@@ -433,11 +529,22 @@ impl Entities {
         new: NewEntity,
         data: crate::mob::missile::MissileData,
     ) -> EntityId {
+        let id = self.make_missile(new, data);
+        crate::gameplay_actions::added_to_world(self, id);
+        id
+    }
+
+    /// [`Self::spawn_missile`] of a projectile whose shot plugins may still stop, as
+    /// [`Self::make_arrow`].
+    pub(crate) fn make_missile(
+        &mut self,
+        new: NewEntity,
+        data: crate::mob::missile::MissileData,
+    ) -> EntityId {
         let network_id = new.network_id.0;
         let id = self.spawn_with(new, |kinds, id| kinds.missiles.push(id, data));
         // Players hit fireballs, wind charges and shulker bullets.
         self.by_network_id.insert(network_id, id);
-        crate::gameplay_actions::added_to_world(self, id);
         id
     }
 
@@ -679,7 +786,11 @@ impl Entities {
     /// The plugins' persistent data of a live entity, for changing (created empty).
     #[inline]
     pub fn persistent_data_mut(&mut self, id: EntityId) -> Option<&mut soulshale_nbt::Compound> {
-        Some(self.kinds_of_mut(id)?.persistent.entry(id).or_default())
+        Some(
+            self.kinds_of_mut(id)?
+                .persistent
+                .get_or_insert_with(id, Default::default),
+        )
     }
 
     /// `Entity.customData` of an entity (NBT `data`), if it has any.
@@ -764,7 +875,7 @@ impl Entities {
         let Some(kinds) = self.kinds_of_mut(id) else {
             return false;
         };
-        let tags = kinds.tags.entry(id).or_default();
+        let tags = kinds.tags.get_or_insert_with(id, Vec::new);
         if tags.len() >= 1024 || tags.iter().any(|t| t == tag) {
             return false;
         }
@@ -852,15 +963,13 @@ impl Entities {
         kinds::KindStore::of(kind).is_some()
     }
 
-    /// Adds a lightning bolt.
+    /// Adds a lightning bolt; [`crate::gameplay_actions::added_to_world`] is the caller's.
     pub fn spawn_bolt(
         &mut self,
         new: NewEntity,
         data: crate::lightning::LightningData,
     ) -> EntityId {
-        let id = self.spawn_with(new, |kinds, id| kinds.bolts.push(id, data));
-        crate::gameplay_actions::added_to_world(self, id);
-        id
+        self.spawn_with(new, |kinds, id| kinds.bolts.push(id, data))
     }
 
     /// The lightning bolt data of an entity.
@@ -892,44 +1001,34 @@ impl Entities {
 
     /// [`Entities::despawn`] for `cause` (`remove_cause`: picked up, died), as plugins see it.
     pub fn despawn_for(&mut self, id: EntityId, cause: u32) -> Option<Removed> {
-        if self.store.detached(id) {
-            return None;
-        }
-        self.record_removal(id, cause);
-        self.take_out(id)
+        self.despawn_in(None, id, cause)
     }
 
-    fn record_removal(&mut self, id: EntityId, cause: u32) {
+    fn record_removal(&mut self, level: Option<&crate::state::Level>, id: EntityId, cause: u32) {
+        self.note_gone(id);
         if let Some(e) = self.store.get(id)
             && e.kind() != ids::PLAYER
         {
             self.destroyed.push(e.uuid());
-            if is_mob_kind(e.kind()) {
-                self.removed_mobs
-                    .insert(id, (e.kind(), e.pos(), self.game_time));
-            }
         }
-        crate::gameplay_actions::removed_from_world(self, id, cause);
+        crate::gameplay_actions::removed_from_world(self, level, id, cause);
     }
 
-    /// Discard a non-player immediately. The ticking mob's accessors require its row
-    /// until the current call unwinds, even after it has left the world.
-    pub fn remove_by_plugin(&mut self, id: EntityId) -> bool {
-        if self.store.detached(id) || self.store.loc(id).is_none_or(|loc| loc.kind == ids::PLAYER) {
-            return false;
+    /// Holds the entity `id` for a plugin event about it (the item a player picks up): a
+    /// handler that removes it takes it out of the world, but its row and data stay readable
+    /// until [`Self::release_held`], as Paper's removed entity keeps its fields.
+    pub fn hold(&mut self, id: EntityId) {
+        self.ticking_mob = Some(id);
+    }
+
+    /// Ends [`Self::hold`] of `id`: whether a handler removed it; then it is taken out now.
+    pub fn release_held(&mut self, id: EntityId) -> bool {
+        self.ticking_mob = None;
+        let removed = self.store.detached(id);
+        if removed {
+            self.take_out(id);
         }
-        let cause = crate::gameplay_actions::remove_cause::PLUGIN;
-        if self.ticking_mob != Some(id) {
-            return self.despawn_for(id, cause).is_some();
-        }
-        let Some(mob) = self.mob_mut(id) else {
-            return false;
-        };
-        mob.removed = true;
-        self.record_removal(id, cause);
-        self.unlink(id);
-        self.store.detach_ticking_mob(id);
-        true
+        removed
     }
 
     pub(crate) fn with_ticking_mob(&mut self, id: EntityId, tick: impl FnOnce(&mut Self)) {
@@ -954,17 +1053,22 @@ impl Entities {
     }
 
     /// [`Entities::despawn`] of a mob marked removed after its tick: killed (after the death
-    /// animation) at no health, else discarded.
-    pub fn despawn_removed_mob(&mut self, id: EntityId) -> Option<Removed> {
+    /// animation) at no health, else for what removed it ([`crate::state::MobData::remove_for`]).
+    pub fn despawn_removed_mob(
+        &mut self,
+        level: Option<&crate::state::Level>,
+        id: EntityId,
+    ) -> Option<Removed> {
         let dead = self.mob(id).is_some_and(|m| m.health <= 0.0 || m.killed);
         let cause = if dead {
             crate::gameplay_actions::remove_cause::DEATH
-        } else if self.mob(id).is_some_and(|m| m.despawned) {
-            crate::gameplay_actions::remove_cause::DESPAWN
         } else {
-            crate::gameplay_actions::remove_cause::DISCARD
+            self.mob(id)
+                .map_or(crate::gameplay_actions::remove_cause::DISCARD, |m| {
+                    u32::from(m.removed_for)
+                })
         };
-        self.despawn_for(id, cause)
+        self.despawn_in(level, id, cause)
     }
 
     /// A mob's `invulnerableDuration`: Vanilla's 20 unless a plugin changed it.
@@ -975,19 +1079,38 @@ impl Entities {
             .unwrap_or(20)
     }
 
-    /// [`Entities::despawn`] of an entity that lives on elsewhere (unloaded into its chunk,
-    /// moved to another world): it keeps its scores.
+    /// [`Entities::despawn`] of an entity that unloads into its chunk: it keeps its scores.
     pub fn despawn_kept(&mut self, id: EntityId) -> Option<Removed> {
+        self.note_gone(id);
         crate::gameplay_actions::removed_from_world(
             self,
+            None,
             id,
             crate::gameplay_actions::remove_cause::UNLOAD,
         );
         self.take_out(id)
     }
 
-    /// A positive sight test survives removal until the next sensor scan. Only look
-    /// selection can consult the final position. The tracker still checks liveness.
+    /// [`Entities::despawn_kept`] of an entity that moves to another world.
+    pub fn despawn_moved(&mut self, id: EntityId) -> Option<Removed> {
+        self.note_gone(id);
+        crate::gameplay_actions::moved_from_world(self, id);
+        self.take_out(id)
+    }
+
+    /// Keeps where a player or mob was for the brains that remember it.
+    fn remember_removed(&mut self, id: EntityId) {
+        if let Some(e) = self.store.get(id)
+            && (e.kind() == ids::PLAYER || is_mob_kind(e.kind()))
+        {
+            self.removed_mobs
+                .insert(id, (e.kind(), e.pos(), self.game_time));
+        }
+    }
+
+    /// The type and position of a living entity a brain remembers: its final ones once it left
+    /// the world, as Vanilla's memories hold the entity itself. Whether it is still visible is
+    /// the tracker's check.
     pub(crate) fn look_candidate(&self, id: EntityId) -> Option<(EntityTypeId, Vec3)> {
         self.store.get(id).map(|e| (e.kind(), e.pos())).or_else(|| {
             self.removed_mobs
@@ -1005,6 +1128,8 @@ impl Entities {
             self.npcs_gone.push(e.uuid());
         }
         self.unlink(id);
+        self.wanted_item_leaves(id);
+        self.remember_removed(id);
         let removed = self.store.despawn(id)?;
         self.leaving(id, true);
         self.kinds.forget(id);
@@ -1035,7 +1160,10 @@ impl Entities {
             return None;
         }
         let uuid = entity.uuid();
+        // A quick return can resolve the old hook's owner by UUID before its next tick.
+        crate::fishing::drop_player_bobber(self, id);
         self.unlink(id);
+        self.remember_removed(id);
         let removed = self.store.despawn(id)?;
         self.leaving(id, true);
         self.kinds.forget_player(id);
@@ -1049,10 +1177,11 @@ impl Entities {
         self.departed
             .retain(|_, &mut (_, left)| now.wrapping_sub(left) < DEPARTED_TICKS);
         self.departed.insert(id, (uuid, now));
-        let (data, moved) = self.kinds.players.swap_remove(removed.kind_row)?;
+        let (mut data, moved) = self.kinds.players.swap_remove(removed.kind_row)?;
         if let Some(moved) = moved {
             self.store.set_kind_row(moved, removed.kind_row);
         }
+        crate::survival::player::left_world(&mut data.survival, &self.store);
         Some((removed, data))
     }
 
@@ -1072,6 +1201,7 @@ impl Entities {
         let passengers: Vec<EntityId> = self.passengers_of(id).to_vec();
         for p in passengers {
             self.remove_passenger(p);
+            crate::riding::passenger_removed(self, p);
         }
         self.remove_leash(id);
     }
@@ -1087,11 +1217,7 @@ impl Entities {
     /// The player data of an entity, `None` if it is no (live) player.
     #[inline]
     pub fn player(&self, id: EntityId) -> Option<&PlayerData> {
-        let loc = self.store.loc(id)?;
-        if loc.kind != ids::PLAYER {
-            return None;
-        }
-        self.kinds.players.get(loc.kind_row)
+        player_in(&self.store, &self.kinds, id)
     }
 
     /// The player data of an entity, mutably.
@@ -1103,6 +1229,20 @@ impl Entities {
         }
         self.kinds.players.get_mut(loc.kind_row)
     }
+}
+
+/// [`Entities::player`] from the store and the kind data.
+#[inline]
+fn player_in<'a>(
+    store: &soulshale_world::entity::EntityStore,
+    kinds: &'a KindData,
+    id: EntityId,
+) -> Option<&'a PlayerData> {
+    let loc = store.loc(id)?;
+    if loc.kind != ids::PLAYER {
+        return None;
+    }
+    kinds.players.get(loc.kind_row)
 }
 
 /// The tick loop's check of an entity in the tick order (`ServerLevel.tick`): players always
@@ -1164,6 +1304,179 @@ pub use crate::state::entities::{
 mod tests {
     use super::*;
     use soulshale_world::entity::NetworkId;
+
+    #[test]
+    fn player_transfer_discards_only_own_hook() {
+        use crate::mob::{MissileData, MissileKind};
+
+        let mut ents = Entities::new();
+        let mut player = |n| {
+            ents.spawn_player_as(
+                NetworkId(n),
+                u128::try_from(n).expect("positive id"),
+                Vec3::ZERO,
+                Rotation::default(),
+                PlayerData::placeholder(),
+            )
+        };
+        let owner = player(1);
+        let traveller = player(2);
+        let mut data = MissileData::new(MissileKind::FishingBobber);
+        data.owner = Some(owner);
+        data.owner_uuid = Some(1);
+        data.bobber = Some(Box::default());
+        let hook = ents.spawn_missile(
+            NewEntity::new(data.kind.type_id(), NetworkId(3), 3, Vec3::ZERO),
+            data,
+        );
+        for id in [owner, traveller] {
+            ents.player_mut(id).expect("player").survival.fishing = Some(hook);
+        }
+        let (_, moved) = ents.despawn_player(traveller).expect("traveller");
+        assert!(moved.survival.fishing.is_none());
+        assert!(!ents.missile(hook).expect("foreign hook").removed);
+        let (_, moved) = ents.despawn_player(owner).expect("owner");
+        assert!(moved.survival.fishing.is_none());
+        assert!(ents.missile(hook).expect("own hook").removed);
+    }
+
+    /// Entities that leave for good hand their network ids on (plugins' views of them go); a
+    /// player moving to another world keeps its id and its views.
+    #[test]
+    fn gone_entities_name_their_network_ids() {
+        use crate::mob::{MissileData, MissileKind};
+
+        let mut ents = Entities::new();
+        let mut player = |n| {
+            ents.spawn_player_as(
+                NetworkId(n),
+                u128::try_from(n).expect("positive id"),
+                Vec3::ZERO,
+                Rotation::default(),
+                PlayerData::placeholder(),
+            )
+        };
+        let (traveller, quitter) = (player(1), player(2));
+        let mut missile = |n| {
+            let data = MissileData::new(MissileKind::Snowball);
+            let new = NewEntity::new(
+                data.kind.type_id(),
+                NetworkId(n),
+                u128::try_from(n).expect("positive id"),
+                Vec3::ZERO,
+            );
+            ents.spawn_missile(new, data)
+        };
+        let (killed, unloaded) = (missile(3), missile(4));
+        assert!(ents.despawn_player(traveller).is_some());
+        assert!(ents.despawn(killed).is_some());
+        assert!(ents.despawn_kept(unloaded).is_some());
+        assert!(ents.despawn(quitter).is_some());
+        let mut seen = Vec::new();
+        ents.drain_gone_network_ids(|gone| seen.extend_from_slice(gone));
+        assert_eq!(seen, vec![3, 4, 2]);
+        ents.drain_gone_network_ids(|gone| assert_eq!(gone, &[] as &[i32]));
+    }
+
+    #[test]
+    fn kill_credit_follows_the_attacker_not_its_id_into_another_world() {
+        use crate::survival::player::{forget_last_hurt_by_mob, kill_credit};
+
+        let spawn = |ents: &mut Entities, uuid: u128| {
+            let n = i32::try_from(uuid).expect("small uuid");
+            ents.spawn_player_as(
+                NetworkId(n),
+                uuid,
+                Vec3::ZERO,
+                Rotation::default(),
+                PlayerData::placeholder(),
+            )
+        };
+        let (mut from, mut to) = (Entities::new(), Entities::new());
+        let attacker = spawn(&mut from, 1);
+        let traveller = spawn(&mut from, 2);
+        let uninvolved = spawn(&mut to, 3);
+        assert_eq!(attacker, uninvolved, "worlds hand out the same ids");
+        let s = &mut from.player_mut(traveller).expect("traveller").survival;
+        s.last_hurt_by_mob = Some((Some(attacker), 0));
+        s.last_hurt_by_player = Some((Some(attacker), 100));
+        s.last_hurt_by_player_uuid = 0;
+        let (_, data) = from.despawn_player(traveller).expect("traveller");
+        let arrived = to.spawn_player_as(NetworkId(2), 2, Vec3::ZERO, Rotation::default(), data);
+        forget_last_hurt_by_mob(&mut to, arrived, true);
+        let s = &to.player(arrived).expect("arrived").survival;
+        assert_eq!(kill_credit(s), None);
+        assert_eq!(
+            (s.last_hurt_by_player_uuid, s.last_hurt_by_mob_uuid),
+            (1, 1)
+        );
+        let followed = spawn(&mut to, 1);
+        forget_last_hurt_by_mob(&mut to, arrived, true);
+        let s = &to.player(arrived).expect("arrived").survival;
+        assert_eq!(kill_credit(s), Some(followed));
+    }
+
+    /// An attacker that stays in the world the player left keeps the kill credit there, as
+    /// long as it is the same player (not after it respawned or left the server).
+    #[test]
+    fn kill_credit_stays_with_the_attacker_left_behind() {
+        use crate::state::presence::{Elsewhere, PlayersElsewhere, RemotePlayer, life};
+        use crate::survival::player::{KillCredit, forget_last_hurt_by_mob, kill_credit_at};
+        use std::sync::{Arc, Mutex};
+
+        struct Away(Mutex<Option<RemotePlayer>>);
+        impl PlayersElsewhere for Away {
+            fn find(&self, uuid: u128) -> Option<RemotePlayer> {
+                (uuid == 1).then(|| *self.0.lock().expect("away")).flatten()
+            }
+        }
+        let away = |lives| RemotePlayer {
+            eye: Vec3::ZERO,
+            pos: Vec3::ZERO,
+            rot: (0.0, 0.0),
+            alive: true,
+            spectator: false,
+            world: 0,
+            velocity: Vec3::ZERO,
+            fall_flying: false,
+            rocket_hand: Vec3::ZERO,
+            network_id: 1,
+            lives,
+            luck: 0.0,
+        };
+        let (mut from, mut to) = (Entities::new(), Entities::new());
+        let new = |ents: &mut Entities, n: i32, uuid| {
+            let data = PlayerData::placeholder();
+            ents.spawn_player_as(NetworkId(n), uuid, Vec3::ZERO, Rotation::default(), data)
+        };
+        let attacker = new(&mut from, 1, 1);
+        let traveller = new(&mut from, 2, 2);
+        let s = &mut from.player_mut(traveller).expect("traveller").survival;
+        s.last_hurt_by_mob = Some((Some(attacker), 0));
+        s.last_hurt_by_player = Some((Some(attacker), 100));
+        (s.last_hurt_by_mob_uuid, s.last_hurt_by_player_uuid) = (1, 1);
+        s.last_hurt_by_lives = (life(1, 0), life(1, 0));
+        s.last_hurt_by_names.1 = Some(soulshale_protocol::text::Component::text("Attacker"));
+        let (_, data) = from.despawn_player(traveller).expect("traveller");
+        let remote = Arc::new(Away(Mutex::new(Some(away(0)))));
+        to.elsewhere = Elsewhere(Some(remote.clone()));
+        let arrived = to.spawn_player_as(NetworkId(2), 2, Vec3::ZERO, Rotation::default(), data);
+        let credit = |to: &mut Entities| {
+            forget_last_hurt_by_mob(to, arrived, true);
+            let s = &to.player(arrived).expect("arrived").survival;
+            (
+                kill_credit_at(s),
+                crate::survival::kill_credit_name(s).is_some(),
+            )
+        };
+        assert_eq!(credit(&mut to), (Some(KillCredit::Elsewhere(1, 0)), true));
+        // Respawned: another player object with the same UUID.
+        *remote.0.lock().expect("away") = Some(away(1));
+        assert_eq!(credit(&mut to), (None, false));
+        // Left the server.
+        *remote.0.lock().expect("away") = None;
+        assert_eq!(credit(&mut to), (None, false));
+    }
 
     #[test]
     fn players_ride_in_front() {

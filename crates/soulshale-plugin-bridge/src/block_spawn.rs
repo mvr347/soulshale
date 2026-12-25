@@ -45,7 +45,7 @@ pub(super) fn merge_into(
 ) -> Result<()> {
     let old = level.block_entity_nbt(pos).ok_or(status::NOT_FOUND)?;
     let mut merged = old.clone();
-    soulshale_command_exec::merge_compound(&mut merged, nbt);
+    merged.merge(nbt);
     // A foreign key (Bukkit's persistent data) is the plugin's whole value: it replaces the old
     // one, so a removed persistent data key goes; an empty compound removes the key.
     for (key, value) in nbt.iter() {
@@ -53,11 +53,27 @@ pub(super) fn merge_into(
             merged.insert(key, value.clone());
         }
     }
-    if merged == old || level.load_block_entity_nbt(pos, &merged) {
-        Ok(())
-    } else {
-        Err(status::INVALID_ARGUMENT)
+    if merged == old {
+        return Ok(());
     }
+    let seed = level
+        .block_entity(pos)
+        .and_then(soulshale_game::block::loot_ref)
+        .flatten()
+        .map_or(0, |l| l.seed);
+    if !level.load_block_entity_nbt_paper(pos, &merged) {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    // The seed left of a loot table is not in the data: only a new one replaces it.
+    if seed != 0
+        && merged.get("LootTableSeed").is_none()
+        && let Some(loot) = level
+            .block_entity_mut(pos)
+            .and_then(soulshale_game::block::loot_mut)
+    {
+        super::vehicle_props::set_loot(loot, true, seed);
+    }
+    Ok(())
 }
 
 /// Paper's data of a dimension's own settings; it holds the plugin-set spawn of the default
@@ -93,11 +109,12 @@ pub fn own_spawn(data: &SavedDataStore, keys: ExtraData) -> Option<Spawn> {
 }
 
 /// Writes `spawn` into the place `keys` says, keeping the file's other entries.
-fn store_own_spawn(data: &SavedDataStore, keys: ExtraData, spawn: &Spawn) {
+pub fn store_own_spawn(data: &SavedDataStore, keys: ExtraData, spawn: &Spawn) {
     let [file, _] = spawn_files(keys);
-    let mut overrides = data.read(file).ok().flatten().unwrap_or_default();
-    overrides.insert("spawn", spawn.to_nbt());
-    data.write(file, overrides);
+    let spawn = spawn.to_nbt();
+    data.update(file, "spawn", move |overrides| {
+        overrides.insert("spawn", spawn.clone());
+    });
 }
 
 /// Stores a new own spawn of the Nether or End (its first start, as Paper's initial spawn of
@@ -123,12 +140,13 @@ pub(super) fn spawn(
     level: &soulshale_game::level::Level,
     server: Option<&SpawnReader>,
 ) -> Option<Place> {
-    level.own_spawn.or_else(|| server?.read())
+    level.own_spawn.get().or_else(|| server?.read())
 }
 
 /// Sets the world's spawn: an extra world's own; the Nether's or End's own, kept in its
 /// [`LEVEL_OVERRIDES`] like Paper (or Soulshale's own place, `storage.extra-data`); else the server's (`/setworldspawn`).
-pub fn set_spawn(w: &mut PluginWorld<'_>, pos: [f64; 3], yaw: f32, pitch: f32) {
+pub fn set_spawn(w: &mut PluginWorld<'_>, pos: [f64; 3], yaw: f32, pitch: f32) -> Result<()> {
+    w.0.ports()?;
     let id = w.0.id();
     let block = BlockPos::new(
         pos[0].floor() as i32,
@@ -140,7 +158,7 @@ pub fn set_spawn(w: &mut PluginWorld<'_>, pos: [f64; 3], yaw: f32, pitch: f32) {
     if id == WorldId(0) {
         soulshale_command_exec::world_cmd::set_respawn(
             &w.1.parts(),
-            w.0.frame(),
+            (w.0.frame(), Some(w.0.level())),
             dimension,
             block,
             yaw,
@@ -153,14 +171,18 @@ pub fn set_spawn(w: &mut PluginWorld<'_>, pos: [f64; 3], yaw: f32, pitch: f32) {
             yaw,
             pitch,
         };
-        w.0.level_mut().own_spawn = Some(spawn_place(&spawn));
+        w.0.level().own_spawn.set(Some(spawn_place(&spawn)));
         if dimensions.folder(id).is_none() {
-            store_own_spawn(w.0.saved_data(), w.1.parts().world.extra_data, &spawn);
-            return;
+            store_own_spawn(
+                w.0.ports()?.saved_data(),
+                w.1.parts().world.extra_data,
+                &spawn,
+            );
+            return Ok(());
         }
     }
     // Update player placement here too, before the next tick.
-    w.0.set_spawn(
+    w.0.ports_mut()?.set_spawn(
         Vec3::new(
             f64::from(block.x) + 0.5,
             f64::from(block.y),
@@ -168,6 +190,7 @@ pub fn set_spawn(w: &mut PluginWorld<'_>, pos: [f64; 3], yaw: f32, pitch: f32) {
         ),
         yaw,
     );
+    Ok(())
 }
 
 #[cfg(test)]

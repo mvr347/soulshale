@@ -9,7 +9,7 @@
 //! traffic, and how fast chunks reach the bots and the disk is read. Every step can move the
 //! bots differently (random walk or straight flight, see `tools/loadbot`). Output: one JSON file per server, a Markdown table and an SVG chart. Results are
 //! kept on the test server; the regression gate compares with the median of the last 5 runs
-//! on the same hardware and limits.
+//! with the same start mode, hardware and limits.
 //!
 //! Every server under test runs under a fixed hardware profile (`soulshale-bench limit`: pinned
 //! CPUs, CPU quota and memory limit), and every result records the test server's hardware
@@ -36,18 +36,22 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::Result;
+pub(crate) use bukkit::Bukkit;
 pub(crate) use load::{load_sample, load_window};
 pub(crate) use lock::{LOCK_HELD, Lock, overview as lock_overview};
+use plugins::{library_file, package_name, stage_plugin};
 use target_run::{prepare_and_ramp, run_settings, stop_target};
 pub(crate) use validity::{BOTS_SATURATED_PERCENT, max_players_under, step_invalid};
 
 mod bots;
+mod bukkit;
 mod charts;
 mod chunk_work;
 mod load;
 mod lock;
 mod monitor;
 mod mspt;
+mod plugins;
 mod target_run;
 mod validity;
 #[allow(
@@ -135,6 +139,8 @@ pub(crate) struct Options {
     pub(crate) settle: Duration,
     pub(crate) join_rate: f64,
     pub(crate) chat_interval: f64,
+    /// The bots' chat turns also send `/list` and plugin messages on `bench:ping`.
+    pub(crate) chat_mix: bool,
     pub(crate) view_distance: u8,
     pub(crate) profile: &'static str,
     /// Hardware profile of the server under test (`soulshale-bench limit`).
@@ -148,6 +154,8 @@ pub(crate) struct Options {
     pub(crate) binary: Option<PathBuf>,
     /// Plugins installed on `soulshale@30901` for the run.
     pub(crate) plugins: Vec<PluginSpec>,
+    /// Bukkit plugins (and a layer build) installed on `soulshale@30901` for the run.
+    pub(crate) bukkit: bukkit::Bukkit,
     /// Delete the saved players of `soulshale@30901` first, so the bots start at the spawn.
     pub(crate) fresh_players: bool,
     /// Delete the server's world first (`soulshale-bench reset`): a new world, the shared seed.
@@ -182,6 +190,7 @@ fn parse(args: &[&str]) -> Result<Options> {
         settle: Duration::ZERO,
         join_rate: 20.0,
         chat_interval: 0.0,
+        chat_mix: false,
         view_distance: 10,
         profile: "release-fast",
         limits: LIMITS.to_owned(),
@@ -189,11 +198,14 @@ fn parse(args: &[&str]) -> Result<Options> {
         gate: true,
         binary: None,
         plugins: Vec::new(),
+        bukkit: bukkit::Bukkit::default(),
         fresh_players: false,
         fresh_world: false,
         rules: Vec::new(),
     };
-    let mut movement = "random";
+    let mut movement = None;
+    let mut steps_given = false;
+    let mut scenario = None;
     let mut step_movements = vec![None; o.steps.len()];
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -223,12 +235,17 @@ fn parse(args: &[&str]) -> Result<Options> {
                     .collect::<Result<Vec<(u64, Option<String>)>>>()?
                     .into_iter()
                     .unzip();
+                steps_given = true;
             }
-            "--movement" => movement = value()?,
+            "--movement" => movement = Some(value()?),
+            "--scenario" => scenario = Some(value()?),
+            "--bukkit" => o.bukkit.jars.push(PathBuf::from(value()?)),
+            "--layer" => o.bukkit.layer = Some(PathBuf::from(value()?)),
             "--hold" => o.hold = Duration::from_secs_f64(num(value()?)?),
             "--settle" => o.settle = Duration::from_secs_f64(num(value()?)?),
             "--join-rate" => o.join_rate = num(value()?)?,
             "--chat" => o.chat_interval = num(value()?)?,
+            "--chat-mix" => o.chat_mix = true,
             "--view-distance" => {
                 o.view_distance = value()?.parse().map_err(|e| format!("{arg}: {e}"))?;
             }
@@ -268,15 +285,43 @@ fn parse(args: &[&str]) -> Result<Options> {
             _ => return Err(crate::USAGE.to_owned()),
         }
     }
+    if let Some(name) = scenario {
+        movement = bukkit::scenario(name, &mut o, steps_given, &mut step_movements, movement)?;
+    }
+    let rules = o.bukkit.check()?;
+    o.rules.splice(0..0, rules);
     if o.steps.is_empty() || o.steps.windows(2).any(|w| w[0] > w[1]) {
         return Err("--steps must not decrease".into());
     }
+    let movement = movement.unwrap_or("random");
     o.movements = step_movements
         .into_iter()
         .map(|m| m.unwrap_or_else(|| movement.to_owned()))
         .collect();
     o.rates = vec![None; o.steps.len()];
     Ok(o)
+}
+
+/// Builds the load bot, the server unless one is given, and the plugins that are crates; returns
+/// where they are.
+fn build_all(root: &Path, o: &Options) -> Result<PathBuf> {
+    let mut build = vec!["-p", "loadbot"];
+    let mut programs = vec!["loadbot".to_owned()];
+    if o.deploy && o.binary.is_none() && o.targets.contains(&Target::Soulshale) {
+        build.extend(["-p", "soulshale"]);
+        programs.push("soulshale".to_owned());
+    }
+    let packages = o
+        .plugins
+        .iter()
+        .map(|p| package_name(&p.dir))
+        .collect::<Result<Vec<_>>>()?;
+    build.extend(packages.iter().flatten().flat_map(|p| ["-p", p.as_str()]));
+    for (plugin, _) in o.plugins.iter().zip(&packages).filter(|(_, p)| p.is_some()) {
+        programs.push(library_file(&plugin.dir)?);
+    }
+    let programs: Vec<_> = programs.iter().map(String::as_str).collect();
+    crate::devenv::build_programs(root, o.profile, &build, &programs)
 }
 
 /// `cargo xtask loadtest [options]`.
@@ -286,19 +331,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
     }
     let o = parse(args)?;
     let host = bench_host()?;
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let mut build = vec!["build", "--locked", "--profile", o.profile, "-p", "loadbot"];
-    if o.deploy && o.binary.is_none() && o.targets.contains(&Target::Soulshale) {
-        build.extend(["-p", "soulshale"]);
-    }
-    let packages = o
-        .plugins
-        .iter()
-        .map(|p| package_name(&p.dir))
-        .collect::<Result<Vec<_>>>()?;
-    build.extend(packages.iter().flatten().flat_map(|p| ["-p", p.as_str()]));
-    crate::devenv::run(Command::new(&cargo).current_dir(root).args(&build))?;
-    let bin_dir = crate::target_dir(root).join(o.profile);
+    let bin_dir = build_all(root, &o)?;
     let mut specs = o.movements.clone();
     specs.dedup();
     for spec in &specs {
@@ -334,7 +367,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
             target.name(),
             target.port()
         );
-        let with_plugins = target == Target::Soulshale && !plugins.is_empty();
+        let with_plugins =
+            target == Target::Soulshale && !(plugins.is_empty() && o.bukkit.is_empty());
         let before = load_sample(&host);
         let reset = if o.fresh_world {
             bench_cmd(&host, &["reset", target.name()]).map(drop)
@@ -343,7 +377,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
         };
         let limits = reset.and_then(|()| bench_json(&host, &["limit", target.name(), &o.limits]));
         let result = prepare_and_ramp(&host, target, &o, &limits, &plugins, with_plugins, &bin_dir);
-        stop_target(&host, target, &plugins, with_plugins);
+        stop_target(&host, target, &o, &plugins, with_plugins);
         let steps = match result {
             Ok(steps) => steps,
             Err(e) => {
@@ -367,6 +401,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
                 "hold_s": o.hold.as_secs_f64(),
                 "join_rate": o.join_rate,
                 "chat_interval_s": o.chat_interval,
+                "chat_mix": o.chat_mix,
                 "view_distance": o.view_distance,
             },
             "hardware": hw,
@@ -495,77 +530,18 @@ impl Collected {
             _ => None,
         })
     }
-}
 
-/// The package of a plugin folder that is a crate (`Cargo.toml` in it), to build its library.
-fn package_name(dir: &Path) -> Result<Option<String>> {
-    let manifest = dir.join("Cargo.toml");
-    if !manifest.is_file() {
-        return Ok(None);
+    /// The RSS sample nearest to time `at` in MiB.
+    fn rss_mib_at(&self, at: f64) -> Option<f64> {
+        self.server
+            .iter()
+            .filter_map(|s| match s {
+                Sample::Stats(t, v) if v[0] > 0 => Some(((t - at).abs(), v[0] as f64 / 1024.0)),
+                _ => None,
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, rss)| rss)
     }
-    let text =
-        std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
-    let value: toml::Table = text
-        .parse()
-        .map_err(|e| format!("{}: {e}", manifest.display()))?;
-    value
-        .get("package")
-        .and_then(|p| p.get("name"))
-        .and_then(toml::Value::as_str)
-        .map(|name| Some(name.to_owned()))
-        .ok_or_else(|| format!("{}: no package name", manifest.display()))
-}
-
-/// Copies a plugin's files into `<out>/<folder name>`: `plugin.toml`, the library it names
-/// (from the folder, else from `bin_dir` where cargo built it) and `config.toml` (if any)
-/// with the `--plugin-set` lines set.
-fn stage_plugin(spec: &PluginSpec, bin_dir: &Path, out: &Path) -> Result<StagedPlugin> {
-    let dir = &spec.dir;
-    let name = dir
-        .canonicalize()
-        .ok()
-        .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .filter(|n| !n.is_empty() && !n.starts_with('.'))
-        .ok_or_else(|| format!("--plugin {}: not a plugin folder", dir.display()))?;
-    let manifest_path = dir.join("plugin.toml");
-    let manifest = std::fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    let library = manifest
-        .parse::<toml::Table>()
-        .map_err(|e| format!("{}: {e}", manifest_path.display()))?
-        .get("library")
-        .and_then(toml::Value::as_str)
-        .ok_or_else(|| format!("{}: no library", manifest_path.display()))?
-        .to_owned();
-    let file = format!("lib{library}.so");
-    let source = [dir.join(&file), bin_dir.join(&file)]
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("--plugin {}: no {file} (build the plugin)", dir.display()))?;
-    let staged = out.join(&name);
-    let _ = std::fs::remove_dir_all(&staged);
-    std::fs::create_dir_all(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
-    let copy = |from: &Path, to: &str| {
-        std::fs::copy(from, staged.join(to))
-            .map(|_| ())
-            .map_err(|e| format!("{}: {e}", from.display()))
-    };
-    copy(&manifest_path, "plugin.toml")?;
-    copy(&source, &file)?;
-    let config = std::fs::read_to_string(dir.join("config.toml")).unwrap_or_default();
-    let config = spec
-        .set
-        .iter()
-        .fold(config, |config, line| set_key(&config, line));
-    if !config.is_empty() {
-        crate::write(&staged.join("config.toml"), &config)?;
-    }
-    println!("plugin {name}: {}", source.display());
-    Ok(StagedPlugin {
-        info: json!({ "name": name, "set": spec.set }),
-        name,
-        dir: staged,
-    })
 }
 
 /// `config` with its first uncommented `key = ...` line replaced by `line` (`key = value`), or
@@ -721,6 +697,7 @@ impl Session {
                 "--view-distance",
                 &o.view_distance.to_string(),
             ])
+            .args(o.chat_mix.then_some("--chat-mix"))
             .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -788,8 +765,8 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
     for ((&n, spec), rate) in o.steps.iter().zip(&o.movements).zip(&o.rates) {
         if spec != movement {
             movement = spec;
-            // Hops are `/tp` commands of the bots: they must be op.
-            if spec.starts_with("hop:")
+            // Hops and changes of world are `/tp` commands of the bots: they must be op.
+            if (spec.starts_with("hop:") || spec.starts_with("worlds:"))
                 && !matches!(session.target, Target::Velocity | Target::SoulshaleProxy)
             {
                 crate::bench::commands(&session.host, session.target, &["op @a".to_owned()])?;
@@ -804,11 +781,13 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
         let ramp_complete = session.wait_online(n)?;
         let ramp_end = session.now();
         std::thread::sleep(o.settle);
+        let chunks_start = chunk_work::now(&session.host, session.target, session.now());
+        let plugin_start = bukkit::session_stats(o, session);
         let hold_start = session.now();
-        let work_start = chunk_work::now(&session.host, session.target);
         std::thread::sleep(o.hold);
         let hold_end = session.now();
-        let work_end = chunk_work::now(&session.host, session.target);
+        let plugin_end = bukkit::session_stats(o, session);
+        let chunks_end = chunk_work::now(&session.host, session.target, session.now());
         let mut step = {
             let d = session.data.lock().map_err(|_| "poisoned")?;
             let step = aggregate(&d, session.target, n, ramp_start, hold_start, hold_end);
@@ -819,8 +798,13 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
             }
             step
         };
-        if let (Some(a), Some(b)) = (work_start, work_end) {
-            step["server"]["chunk_work"] = chunk_work::step(&a, &b);
+        if let (Some(a), Some(b)) = (&chunks_start, &chunks_end) {
+            step["server"]["chunk_work"] = chunk_work::step(a, b);
+            let d = session.data.lock().map_err(|_| "poisoned")?;
+            step["server"]["loaded"] = chunk_work::loaded([a, b], |t| d.rss_mib_at(t));
+        }
+        if let (Some(a), Some(b)) = (&plugin_start, &plugin_end) {
+            step["plugin"] = bukkit::step(a, b);
         }
         step["command"] = command_latency(&session.host, session.target);
         step["movement"] = json!(spec);
@@ -1411,6 +1395,32 @@ mod tests {
 
     fn step(target: u64, players: u64) -> Value {
         json!({"target": target, "players": players, "peak_players": players, "movement": "random"})
+    }
+
+    #[test]
+    fn gate_settings_distinguish_world_and_player_resets() {
+        let settings = |target, args: &[&str]| {
+            let mut run = json!({"settings": {}});
+            let options = parse(args).unwrap();
+            run_settings(&mut run, &options, target, &Ok(Value::Null), &[], false);
+            run["settings"].take()
+        };
+        let reuse = settings(Target::Soulshale, &[]);
+        let players = settings(Target::Soulshale, &["--fresh-players"]);
+        let world = settings(Target::Soulshale, &["--fresh-world"]);
+        assert_eq!(reuse["start_state"], "reuse");
+        assert_ne!(
+            world,
+            settings(Target::Soulshale, &["--fresh-world", "--settle", "20"])
+        );
+        assert_ne!(reuse, players);
+        assert_ne!(reuse, world);
+        assert_ne!(players, world);
+        assert_eq!(settings(Target::Paper, &["--fresh-players"]), reuse);
+        assert_eq!(
+            settings(Target::Soulshale, &["--fresh-world", "--fresh-players"]),
+            world
+        );
     }
 
     #[test]

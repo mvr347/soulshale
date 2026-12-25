@@ -84,7 +84,7 @@ pub struct PathMob {
 pub type MalusTable = [(PathType, f32)];
 
 /// A node of a computed path.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, soulshale_macros::CutTracked)]
 pub struct PathNode {
     pub x: i32,
     pub y: i32,
@@ -93,7 +93,7 @@ pub struct PathNode {
 }
 
 /// `Path`: the nodes, the next node to walk to and the target.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, soulshale_macros::CutTracked)]
 pub struct Path {
     pub nodes: Vec<PathNode>,
     pub next: usize,
@@ -134,6 +134,63 @@ pub struct PathFinder {
     pub(crate) world: WorldCache,
     /// Nodes visited by searches since the last [`Self::take_visited`] (for budgets).
     pub(crate) visited: u64,
+}
+
+impl PathFinder {
+    /// Back to [`PathFinder::default`]; a finder no search used since is left as it is.
+    pub(crate) fn reset(&mut self) {
+        if !self.is_unused() {
+            *self = Self::default();
+        }
+    }
+
+    /// Whether `self` is as [`PathFinder::default`] makes it, without memory of its own.
+    fn is_unused(&self) -> bool {
+        // Every field by name: a new one must say when it is unused.
+        let PathFinder {
+            nodes,
+            index:
+                NodeIndex {
+                    slots: index,
+                    stamp: index_stamp,
+                    len,
+                },
+            heap,
+            types,
+            collisions,
+            boxes,
+            states:
+                StateCache {
+                    slots: states,
+                    statics,
+                    mob_types,
+                    stamp: states_stamp,
+                },
+            world:
+                WorldCache {
+                    key,
+                    cells,
+                    table,
+                    alarms,
+                    used,
+                },
+            visited,
+        } = self;
+        nodes.capacity() == 0
+            && index.capacity() == 0
+            && heap.capacity() == 0
+            && types.capacity() == 0
+            && collisions.capacity() == 0
+            && boxes.capacity() == 0
+            && states.capacity() == 0
+            && statics.capacity() == 0
+            && mob_types.capacity() == 0
+            && cells.capacity() == 0
+            && table.capacity() == 0
+            && alarms.capacity() == 0
+            && key.is_none()
+            && (*index_stamp, *len, *states_stamp, *used, *visited) == (0, 0, 0, 0, 0)
+    }
 }
 
 /// The nodes of a search by position (`PathFinder.nodes`): open addressing with a stamp per

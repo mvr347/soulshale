@@ -247,7 +247,7 @@ pub(crate) fn preload_snapshot(
 /// an offline copy) on first use.
 pub(crate) fn vanilla_pack() -> Result<PathBuf, String> {
     let cache = std::env::var_os("SOULSHALE_CACHE").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/vanilla-cache"),
+        || crate::golden::workspace_root().join("target/vanilla-cache"),
         PathBuf::from,
     );
     let jar = std::env::var_os("SOULSHALE_SERVER_JAR").map(PathBuf::from);
@@ -304,10 +304,22 @@ pub(crate) fn install() {
         if let Some(table) = soulshale_server::spawn_table(Some(&packs)) {
             soulshale_game::mob::install_table(Arc::new(table));
         }
-        // Loot tables and item tags (block drops), as the server installs them.
-        let _ = GAME_DATA.set(Arc::new(soulshale_server::game_data(Some(&packs))));
         let _ = PACKS.set(packs);
     });
+}
+
+/// The Vanilla data pack with everything the server installs from it.
+pub fn vanilla_packs() -> &'static soulshale_datapack::LoadedPacks {
+    install();
+    PACKS.get().expect("installed")
+}
+
+/// Loot tables and item tags (block drops) of the Vanilla data pack, as the server installs
+/// them. Not part of [`install`]: the first game data of a process also sets the registry names
+/// of saved items, which a server with a data pack must do itself.
+fn base_game_data() -> Arc<soulshale_gamedata::GameData> {
+    let data = GAME_DATA.get_or_init(|| Arc::new(soulshale_server::game_data(PACKS.get())));
+    Arc::clone(data)
 }
 
 /// The server of [`command_server`], once a scenario ran a command.
@@ -332,7 +344,7 @@ fn command_server() -> &'static (Arc<soulshale_server::Global>, Arc<soulshale_se
         std::fs::write(dir.join("soulshale.toml"), "profile = \"vanilla\"\n")
             .expect("scenario server profile");
         let cache = std::env::var_os("SOULSHALE_CACHE").map_or_else(
-            || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/vanilla-cache"),
+            || crate::golden::workspace_root().join("target/vanilla-cache"),
             PathBuf::from,
         );
         let cache = std::fs::canonicalize(&cache).unwrap_or(cache);
@@ -430,10 +442,14 @@ impl std::fmt::Debug for GameWorld {
 pub(crate) const PARITY_SHUFFLE_SEED: i64 = 0x5348_5546;
 
 /// The seed streams of a parity scenario, shared by all its levels: the recorder seeds every
-/// shuffled behaviour list's random alike (`ParityHooks.shuffleRandom`).
-pub(crate) fn parity_seeds() -> Arc<std::sync::Mutex<soulshale_game::seeds::ParitySeeds>> {
+/// shuffled behaviour list's random alike (`ParityHooks.shuffleRandom`), and the spawn
+/// searches' randoms with `spawn` first (`ParityHooks.spawnRandom`).
+pub(crate) fn parity_seeds(
+    spawn: &[i64],
+) -> Arc<std::sync::Mutex<soulshale_game::seeds::ParitySeeds>> {
     let mut seeds = soulshale_game::seeds::ParitySeeds::default();
     seeds.set_shuffle_seed(Some(PARITY_SHUFFLE_SEED));
+    seeds.set_spawn_seeds(spawn);
     Arc::new(std::sync::Mutex::new(seeds))
 }
 
@@ -454,9 +470,9 @@ impl GameWorld {
             )?;
         }
         let (mut level, network_ids) = open_level(spec, Arc::clone(&store))?;
-        level.seeds.share_parity(parity_seeds());
-        let mut rules = GameRules::default();
-        apply_rules(&mut LevelSettings::default(), &mut rules, &spec.rules)?;
+        level.seeds.share_parity(parity_seeds(&spec.spawn_seeds));
+        let rules = GameRules::default();
+        apply_rules(&mut LevelSettings::default(), &rules, &spec.rules)?;
         let difficulty = match spec.difficulty.as_str() {
             "peaceful" => Difficulty::Peaceful,
             "easy" => Difficulty::Easy,
@@ -465,6 +481,8 @@ impl GameWorld {
             d => return Err(format!("unknown difficulty `{d}`")),
         };
         level.settings.difficulty = difficulty;
+        level.values.set_difficulty(difficulty);
+        level.values.rules.assign(&rules);
         if let Some(max) = spec.server.max_chained_neighbor_updates {
             level.settings.max_chained_neighbor_updates = max;
         }
@@ -574,6 +592,7 @@ impl GameWorld {
             let mut env = Env {
                 types,
                 data: level.game_data(),
+                level: Some(level),
                 seeds: &level.seeds,
                 facts,
                 blocks: &blocks,
@@ -586,6 +605,7 @@ impl GameWorld {
                 raining_at: &raining,
                 border: None,
                 void_damage: soulshale_game::level::VoidDamage::default(),
+                invulnerable_heal_exhaustion: level.settings.invulnerable_heal_exhaustion,
                 enter_gateway: &mut no_gateway,
                 random: &mut random,
                 out: &mut self.effects,
@@ -675,6 +695,7 @@ impl GameWorld {
             ),
             recipe_book: soulshale_game::recipe::book::PlayerRecipeBook::default(),
         };
+        spec.resume_dig(&mut data);
         let rot = Rotation {
             y_rot: spec.rot[0],
             x_rot: spec.rot[1],
@@ -839,18 +860,18 @@ fn open_level(
     };
     let chunks = Chunks::new(info, ChunkSettings::default(), slots);
     let mut settings = LevelSettings::default();
-    apply_rules(&mut settings, &mut GameRules::default(), &spec.rules)?;
+    apply_rules(&mut settings, &GameRules::default(), &spec.rules)?;
     apply_profile(&mut settings, &spec.profile)?;
     let network_ids = Arc::new(NetworkIds::new());
     let mut level = Level::new(
         chunks,
         settings,
-        Arc::new(Behaviours::vanilla()),
+        Arc::new(behaviours(&spec.profile)?),
         Arc::clone(&network_ids),
         spec.seed,
     );
     level.set_tree_features(Arc::clone(TREES.get().expect("installed")));
-    level.set_game_data(GAME_DATA.get().cloned());
+    level.set_game_data(Some(base_game_data()));
     level.entities.minecart_improvements = spec
         .features
         .iter()
@@ -912,9 +933,23 @@ fn apply_profile(settings: &mut LevelSettings, profile: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// The block behaviours with the profile's redstone wire implementation
+/// (`performance.redstone.implementation`), as the server builds them.
+fn behaviours(profile: &str) -> Result<Behaviours, String> {
+    use soulshale_config::{Profile, RedstoneImplementation, RuleSet, ServerRules};
+    let profile = Profile::parse(profile).ok_or_else(|| format!("unknown profile `{profile}`"))?;
+    let mut behaviours = Behaviours::vanilla();
+    if ServerRules::for_profile(profile).redstone.implementation
+        == RedstoneImplementation::AlternateCurrent
+    {
+        soulshale_game::block::alternate_current_install(&mut behaviours);
+    }
+    Ok(behaviours)
+}
+
 fn apply_rules(
     settings: &mut LevelSettings,
-    game_rules: &mut GameRules,
+    game_rules: &GameRules,
     rules: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), String> {
     settings.random_tick_speed = 0;

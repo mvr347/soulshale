@@ -8,19 +8,25 @@
 
 pub mod accept_retry;
 mod auth;
+mod bodies;
 pub mod bungee;
 mod compression;
 mod config;
 mod configuration;
 mod conn;
 mod connections;
+mod ending;
 pub mod handover;
+pub mod http;
 mod limits;
+mod mods;
 mod outbound;
 mod oversized;
 mod player;
+pub mod profiles;
 pub mod query;
 pub mod rcon;
+mod resource_packs;
 mod sent_log;
 pub mod services;
 mod status;
@@ -34,11 +40,13 @@ pub mod velocity;
 pub const PROXY_COMMAND_CHANNEL: &str = "soulshale:proxy_command";
 
 pub use auth::{
-    AuthResult, Authenticator, KeyPair, SessionServer, is_valid_player_name, off_io, server_hash,
+    AuthResult, Authenticator, KeyPair, SessionServer, changed_profile, is_valid_player_name,
+    off_io, properties_json, server_hash,
 };
+pub use bodies::{BodyReceiver, BodySender, body_channel};
 pub use config::{
-    HttpReceiver, HttpSender, IdleHook, NetConfig, RateLimit, ResourcePackInfo, StatusAnswer,
-    StatusHook, StatusRequest,
+    ConfigureHook, ConfigureRequest, Hooks, HttpHandoff, HttpReceiver, HttpSender, IdleHook,
+    NetConfig, RateLimit, ResourcePackInfo, StatusAnswer, StatusHook, StatusRequest,
 };
 pub use configuration::{ConfigurationData, network_tags};
 pub use conn::rand_bytes;
@@ -47,8 +55,10 @@ pub use limits::{
     AddressMap, Admission, ConnectionGuard, ConnectionLimiter, ConnectionLimits, IpNet, Slot,
     ip_key,
 };
+pub use mods::ClientMods;
 pub use outbound::{Outbound, TickGate};
 pub use player::{ClientDetails, Injector, Joined, Latency, LoginCheck};
+pub use resource_packs::{CLIENT_VERSION_CHANNEL, FILE as RESOURCE_PACKS_FILE, ResourcePacks};
 pub use soulshale_protocol::{Inbound, SharedPacket};
 pub use status::{StatusCache, StatusInfo};
 
@@ -84,6 +94,9 @@ use tokio::sync::{Semaphore, mpsc};
 /// Transfers to the new tunnel relay let in at once at most.
 const MAX_RELAY_TRANSFERS: usize = 4096;
 
+/// The longest [`Network::shutdown`] waits for the players' connections to end.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// State shared by all connections.
 pub(crate) struct Shared {
     pub(crate) config: NetConfig,
@@ -113,6 +126,8 @@ pub(crate) struct Shared {
     pub(crate) adopting: std::sync::atomic::AtomicUsize,
     /// Connections in play (their [`Conn`](conn::Conn) has not ended yet).
     pub(crate) in_play: std::sync::atomic::AtomicUsize,
+    /// Connections in play and those still ending, for [`Network::shutdown`].
+    pub(crate) ending: Arc<ending::Ending>,
     /// Addresses of players the server transferred to its new tunnel relay, until when their
     /// transfer is let in ([`StreamAcceptor::expect_transfer`]).
     relay_transfers: std::sync::Mutex<Vec<(std::net::IpAddr, soulshale_platform::time::Instant)>>,
@@ -172,8 +187,8 @@ impl Shared {
 pub struct VirtualConnection {
     /// Packets to the server (bounded).
     pub to_server: mpsc::Sender<Vec<u8>>,
-    /// Packets from the server.
-    pub from_server: mpsc::Receiver<Vec<u8>>,
+    /// Packets from the server (bounded).
+    pub from_server: BodyReceiver,
 }
 
 /// Opens virtual connections (Bedrock layer, proxies, tests). Cheap to clone.
@@ -226,16 +241,23 @@ impl VirtualOpener {
         } else {
             1
         };
-        let (client_tx, from_server) = mpsc::channel(capacity);
+        // An in-process client is part of the server; everyone else may hold only so much.
+        let bytes = if memory && bound == usize::MAX {
+            usize::MAX
+        } else {
+            self.shared.config.max_outbound_bytes
+        };
+        let (client_tx, from_server) = body_channel(capacity, bytes);
         let tap = Arc::clone(&self.shared.config.tap);
         let connection = tap.next_connection();
         let (out, out_rx, queued) = Outbound::new(
             self.shared.config.max_outbound_bytes,
             connection,
             self.shared.config.tick_gate.clone(),
+            self.shared.config.degrade_oversized_packets,
         );
         let sent = out.sent_log();
-        let conn = conn::Conn::virtual_(
+        let mut conn = conn::Conn::virtual_(
             Arc::clone(&self.shared),
             address,
             server_rx,
@@ -243,6 +265,8 @@ impl VirtualOpener {
             profile,
             memory,
         );
+        // In-process clients and those of an embedding host; the others are Bedrock players.
+        conn.java = memory || bound != usize::MAX;
         self.runtime.spawn(outbound::virtual_writer(
             client_tx,
             out_rx,
@@ -502,6 +526,7 @@ impl Network {
             handed: std::sync::Mutex::new(Vec::new()),
             adopting: std::sync::atomic::AtomicUsize::new(0),
             in_play: std::sync::atomic::AtomicUsize::new(0),
+            ending: Arc::default(),
             relay_transfers: std::sync::Mutex::default(),
             config,
         });
@@ -606,9 +631,9 @@ impl Network {
     pub fn start_rcon(
         &self,
         config: rcon::RconConfig,
-        runner: rcon::RconRunner,
+        connect: rcon::RconConnect,
     ) -> std::io::Result<SocketAddr> {
-        self.runtime.block_on(rcon::bind(config, runner))
+        self.runtime.block_on(rcon::bind(config, connect))
     }
 
     /// Starts the Query listener (`enable-query`); returns the bound address.
@@ -663,6 +688,9 @@ impl Network {
     /// The returned guard disconnects the players that have not joined yet with a message
     /// if it is dropped (the server failed to start); [`Adoption::finish`] ends it.
     pub fn adopt(&self, mut package: handover::Package) -> Adoption {
+        for lost in &package.lost {
+            log::error!("Lost a player at the restart, the others stay connected: {lost}");
+        }
         let connections = std::mem::take(&mut package.connections);
         if !connections.is_empty() {
             log::info!(
@@ -713,6 +741,7 @@ impl Network {
             connections,
             started,
             bedrock: None,
+            lost: Vec::new(),
         }
     }
 
@@ -742,8 +771,15 @@ impl Network {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 
-    /// Stops accepting and closes all connections.
+    /// Stops accepting and closes all connections. Waits up to [`SHUTDOWN_GRACE`] for the
+    /// players' connections to end: a player kicked just before reads the disconnect message
+    /// and the end of the stream, not a reset of a connection cut while it was written.
     pub fn shutdown(self) {
+        self.accept.abort();
+        let ending = Arc::clone(&self.shared.ending);
+        self.runtime.block_on(async move {
+            let _ = tokio::time::timeout(SHUTDOWN_GRACE, ending.idle()).await;
+        });
         self.runtime
             .shutdown_timeout(std::time::Duration::from_secs(1));
     }
@@ -774,6 +810,7 @@ fn open_tcp(
         shared.config.max_outbound_bytes,
         connection,
         shared.config.tick_gate.clone(),
+        shared.config.degrade_oversized_packets,
     );
     tokio::spawn(outbound::tcp_writer(
         write,
@@ -821,7 +858,7 @@ fn serve(
     shared: &Arc<Shared>,
     tunnel: u32,
 ) {
-    let guard = match shared.limiter.admit_or_wait(addr.ip()) {
+    let guard = match shared.limiter.admit_or_wait(addr.ip(), via(tunnel)) {
         limits::Admission::Admitted(guard) => guard,
         // The pending pool is full for its address group (a burst of logins): wait for room
         // with the socket unread instead of closing it, at most as long as a handshake may
@@ -843,6 +880,23 @@ fn serve(
     start(socket, addr, shared, guard, tunnel);
 }
 
+/// How the address of a connection is known that came through the tunnel's relay connection
+/// `tunnel` (0: not through the tunnel).
+fn via(tunnel: u32) -> limits::Via {
+    if tunnel == 0 {
+        limits::Via::Socket
+    } else {
+        limits::Via::Tunnel
+    }
+}
+
+/// The time until `deadline` (none: as good as no limit).
+fn time_left(deadline: Option<tokio::time::Instant>) -> std::time::Duration {
+    deadline.map_or(std::time::Duration::MAX, |at| {
+        at.saturating_duration_since(tokio::time::Instant::now())
+    })
+}
+
 /// Starts the tasks of an admitted connection.
 fn start(
     socket: soulshale_platform::net::TcpStream,
@@ -851,31 +905,49 @@ fn start(
     guard: ConnectionGuard,
     tunnel: u32,
 ) {
-    let Some(http) = shared.config.http.clone() else {
+    // One deadline for everything before the handshake, whoever reads the first bytes.
+    let deadline = tokio::time::Instant::now().checked_add(shared.config.status_timeout);
+    // Read once: a connection keeps what it started with while handlers come and go.
+    let plugins = shared
+        .config
+        .http_plugins
+        .as_ref()
+        .filter(|p| p.wanted())
+        .cloned();
+    if shared.config.http.is_none() && plugins.is_none() {
         let (read, out) = open_tcp(shared, socket, addr, guard.slot());
-        let conn = conn::Conn::tcp(Arc::clone(shared), addr, read, out, guard);
+        let conn = conn::Conn::tcp(Arc::clone(shared), addr, read, out, guard, deadline);
         conn.details.set_tunnel(tunnel);
         tokio::spawn(conn.run());
         return;
-    };
+    }
     let shared = Arc::clone(shared);
     tokio::spawn(async move {
-        if starts_with_http(&socket, shared.config.status_timeout).await {
-            // Over the HTTP listener's own limits; the Java slot is free again.
-            drop(guard);
-            if let Ok(socket) = socket.into_std() {
-                let _ = http.try_send((socket, addr));
+        let http = tokio::select! {
+            http = starts_with_http(&socket, time_left(deadline)) => http,
+            () = guard.evicted() => return,
+        };
+        if http {
+            match plugins {
+                Some(plugins) => {
+                    let from = (addr, via(tunnel));
+                    http::serve(shared, socket, from, guard, plugins, time_left(deadline)).await;
+                }
+                None => http::decline(&shared, socket, addr, Vec::new(), guard),
             }
             return;
         }
         let (read, out) = open_tcp(&shared, socket, addr, guard.slot());
-        let conn = conn::Conn::tcp(Arc::clone(&shared), addr, read, out, guard);
+        let conn = conn::Conn::tcp(Arc::clone(&shared), addr, read, out, guard, deadline);
         conn.details.set_tunnel(tunnel);
         conn.run().await;
     });
 }
 
-/// Whether a connection starts with `GET ` or `POST`, without reading it. No Minecraft
+/// The longest pause between two looks at a connection that sent only its first byte.
+const SNIFF_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether a connection starts with `GET `, `HEAD` or `POST`, without reading it. No Minecraft
 /// connection does: its second byte would be packet id 0x45 or 0x4f of the handshake (0x00) or
 /// of the legacy ping (0xfe). A client that sends nothing in time is left to the Minecraft
 /// timeouts.
@@ -885,12 +957,15 @@ async fn starts_with_http(
 ) -> bool {
     let sniff = async {
         let mut head = [0u8; 2];
+        let mut wait = std::time::Duration::from_millis(5);
         loop {
             match socket.peek(&mut head).await {
-                Ok(n) if n >= 2 => return matches!(&head, b"GE" | b"PO"),
-                Ok(1) if matches!(head[0], b'G' | b'P') => {
-                    // The second byte is still on its way.
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                Ok(n) if n >= 2 => return matches!(&head, b"GE" | b"HE" | b"PO"),
+                Ok(1) if matches!(head[0], b'G' | b'H' | b'P') => {
+                    // The second byte is still on its way. The socket stays readable meanwhile,
+                    // so look again now and then, ever less often.
+                    tokio::time::sleep(wait).await;
+                    wait = wait.saturating_mul(2).min(SNIFF_POLL_MAX);
                 }
                 _ => return false,
             }
@@ -944,8 +1019,9 @@ mod tests {
     /// What a client sends first, and whether the game port hands it to [`NetConfig::http`].
     #[tokio::test]
     async fn http_is_told_apart_from_minecraft() {
-        let cases: [(&[u8], bool); 5] = [
+        let cases: [(&[u8], bool); 6] = [
             (b"GET /v1/join HTTP/1.1\r\n", true),
+            (b"HEAD /pack.zip HTTP/1.1\r\n", true),
             (b"POST /v1/join/1 HTTP/1.1\r\n", true),
             // A handshake of length 71 ('G') and the legacy ping.
             (&[0x47, 0x00, 0xff, 0x05], false),

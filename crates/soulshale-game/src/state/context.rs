@@ -21,6 +21,8 @@ use soulshale_world::entity::{EntityId, EntityMut};
 pub struct Env<'a> {
     /// The server's game data (loot tables, recipes, tags); `None` without data packs.
     pub data: Option<&'a soulshale_gamedata::GameData>,
+    /// The level (its blocks; its entities may be out). `None`: nothing of it is known.
+    pub level: Option<&'a crate::state::Level>,
     /// The level's seeds of new entities and sounds.
     pub seeds: &'a crate::seeds::Seeds,
     pub types: &'a DamageTypes,
@@ -33,6 +35,9 @@ pub struct Env<'a> {
     pub min_y: i32,
     /// The world's void damage (Paper's settings).
     pub void_damage: crate::state::level::settings::VoidDamage,
+    /// Invulnerable players spend exhaustion when they heal naturally
+    /// (`LevelSettings::invulnerable_heal_exhaustion`).
+    pub invulnerable_heal_exhaustion: bool,
     /// `logicalHeight` of the world's dimension type.
     pub logical_height: i32,
     /// The world's dimension, e.g. `minecraft:overworld`.
@@ -107,6 +112,26 @@ pub struct Interact<'a, 'e> {
     pub stack: &'a ItemStack,
 }
 
+/// The most entries a reused list keeps its capacity for ([`MobContext::clear`]): a larger one
+/// (a command over many entities) is given back to the allocator.
+pub(crate) const KEPT_CAPACITY: usize = 64;
+
+/// Empties `v`, keeping its capacity unless it is beyond [`KEPT_CAPACITY`].
+fn emptied<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > KEPT_CAPACITY {
+        *v = Vec::new();
+    }
+}
+
+/// [`emptied`] for a map.
+fn emptied_map<K: Eq + std::hash::Hash, V>(m: &mut soulshale_base::hash::FxHashMap<K, V>) {
+    m.clear();
+    if m.capacity() > KEPT_CAPACITY {
+        m.shrink_to(KEPT_CAPACITY);
+    }
+}
+
 /// The mob state of a world besides the entities: search buffers, queued world changes and
 /// this tick's environment.
 #[derive(Debug, Default)]
@@ -140,6 +165,8 @@ pub struct MobContext {
     /// Why entities of `discarded` go, where it is not `DISCARD` (`remove_cause`, as plugins
     /// see it).
     pub discard_causes: soulshale_base::hash::FxHashMap<EntityId, u32>,
+    /// The vehicles of `discarded` that go by `kill`: `entity_die` follows their removal.
+    pub killed: Vec<EntityId>,
     /// The boss bars of entities (the wither's), by entity; see
     /// [`boss::wither::sweep_boss_bars`].
     pub boss_bars: soulshale_base::hash::FxHashMap<EntityId, crate::boss_bar::BossBar>,
@@ -166,6 +193,74 @@ pub struct MobContext {
     pub sensor_range: Option<f64>,
 }
 
+impl MobContext {
+    /// Back to [`MobContext::default`] in place, keeping the capacity of small lists and the
+    /// spare places of a player's hurt (an [`EntitySession`](crate::state::level::EntitySession)
+    /// between uses).
+    pub fn clear(&mut self) {
+        // Every field by name: a new one must say how it is cleared.
+        let MobContext {
+            lend_spares: _,
+            team_push,
+            finder,
+            paths,
+            boxes,
+            colliders,
+            movements,
+            actions,
+            speed_instances,
+            env,
+            settings,
+            path_budget,
+            ids,
+            has_players,
+            discarded,
+            discard_causes,
+            killed,
+            boss_bars,
+            dragon_fight,
+            dragon_events,
+            menus,
+            gateways,
+            travel,
+            ai_throttled,
+            sensor_range,
+        } = self;
+        *team_push = None;
+        finder.reset();
+        paths.reset();
+        emptied(boxes);
+        emptied(colliders);
+        emptied(movements);
+        emptied(actions);
+        emptied(speed_instances);
+        *env = Environment::default();
+        *settings = MobSettings::default();
+        *path_budget = 0;
+        emptied(ids);
+        *has_players = false;
+        emptied(discarded);
+        emptied(killed);
+        emptied_map(discard_causes);
+        emptied_map(boss_bars);
+        *dragon_fight = None;
+        emptied(dragon_events);
+        emptied(menus);
+        emptied(gateways);
+        emptied(travel);
+        *ai_throttled = false;
+        *sensor_range = None;
+    }
+}
+
+impl crate::state::level::EntitySession {
+    /// Back to a fresh session, keeping the capacity of small lists.
+    pub(crate) fn reset(&mut self) {
+        emptied(&mut self.out);
+        self.cx.clear();
+    }
+}
+
 /// What one special entity tick works on (like [`crate::mob::Tick`]).
 pub struct SpecialTick<'a, 'e> {
     pub level: &'a Level,
@@ -189,10 +284,30 @@ pub struct PlayerHost<'a, 'b, 'c> {
     pub entity: &'a mut EntityMut<'b>,
     pub player: &'a mut PlayerData,
     pub env: &'a mut Env<'c>,
-    /// The players among the entities that may cause the damage, with their UUIDs, for the
-    /// pvp rule of player-caused damage; empty where effects hurt without a causing entity
-    /// (ticking effects).
-    pub players: &'a [(EntityId, u128)],
+    /// The players among the entities that may cause the damage, with their UUIDs and whether
+    /// they are in creative mode, for the pvp rule of player-caused damage and
+    /// `isCreativePlayer`; empty where effects hurt without a causing entity (ticking effects).
+    pub players: &'a [(EntityId, u128, bool)],
     /// Names and positions for death messages and knockback, resolved before borrowing the player.
     pub names: &'a [(EntityId, AttackerName, Vec3)],
+    /// The entities that may cause the damage, for the player's enchantments.
+    pub attackers: Option<&'a crate::state::damage::Attackers>,
+}
+
+/// The entities of an enchantment context, for the parts of `entity_properties` its facts do
+/// not answer: the complete predicate, tested where the loot conditions test it.
+#[derive(Clone, Copy, Debug)]
+pub struct EnchantWorld<'a> {
+    pub level: Option<&'a crate::state::Level>,
+    /// The level's entities (they may be taken out of it), with every entity of the context.
+    pub ents: &'a crate::state::Entities,
+}
+
+impl<'a> EnchantWorld<'a> {
+    pub fn new(
+        level: Option<&'a crate::state::Level>,
+        ents: &'a crate::state::Entities,
+    ) -> EnchantWorld<'a> {
+        EnchantWorld { level, ents }
+    }
 }

@@ -3,16 +3,18 @@
 use super::super::sink::PacketSink;
 use super::{
     Digging, LevelReader, PlayContext, Swing, after_item_use, any_block_use, block_effects,
-    block_update, build_limit_message, can_light, dig_events, direction_wrapped, events_ids,
-    hand_index, has_use_action, is_game_master_block, item_use, open_menu, relative, use_ender_eye,
-    was_block_placement_attempt, wear,
+    block_update, build_limit_message, can_light, click, dig_events, direction_wrapped, events_ids,
+    hand_index, has_use_action, is_game_master_block, item_use, menu_loot_ready, open_menu,
+    relative, use_ender_eye, was_block_placement_attempt, wear,
 };
 use crate::advancements::trigger::{Event, TriggerKind};
+use crate::block::bed::PlayerBlockUse;
 use crate::block::place::{self, PlaceContext};
 use crate::inventory::Drop;
 use crate::item::{self, ItemStack};
 use crate::level::update;
 use crate::player::world::SoundSource;
+use crate::state::menu::container::{MenuRequest, WaitingMenu};
 use crate::stats::{Stat, StatType};
 use block_effects::apply_player_effects;
 use dig_events::spawn_protection_message;
@@ -20,6 +22,7 @@ use soulshale_base::{BlockPos, Direction, Vec3};
 use soulshale_config::GameMode;
 use soulshale_data::block::BlockState;
 use soulshale_data::block::property::LIT;
+use soulshale_data::names;
 use soulshale_protocol::packets::play::serverbound::Hand;
 use std::ops::ControlFlow;
 use wear::hurt_and_break;
@@ -70,7 +73,8 @@ impl Digging {
             && (hit.y - center.y).abs() < limit
             && (hit.z - center.z).abs() < limit)
         {
-            log::warn!("Rejecting UseItemOnPacket: location too far away from hit block {pos:?}");
+            let what = "Rejecting UseItemOnPacket: location too far away from hit block";
+            self.warnings.warn(what, format_args!("{what} {pos:?}"));
             return;
         }
         let (min_y, max_y) = (ctx.level.min_y(), ctx.level.max_y());
@@ -79,6 +83,7 @@ impl Digging {
         } else if pos.y < min_y {
             build_limit_message(sink, false, min_y);
         } else {
+            let pending = ctx.level.level().map_or(0, |l| l.player_block_uses.len());
             if (ctx.spawn_protected)(pos) {
                 spawn_protection_message(sink, pos);
             } else if !ctx.level.is_loaded(pos) {
@@ -86,28 +91,7 @@ impl Digging {
             } else if awaiting_teleport || !ctx.level.within_border(pos) {
                 // `mayInteract` refuses: Vanilla answers with the build limit message.
                 build_limit_message(sink, true, max_y);
-            } else if !ctx.interact_in_packet(
-                crate::hooks::codes::interact::USE_ON_BLOCK,
-                p.hand,
-                Some((
-                    pos,
-                    Direction::ALL
-                        .iter()
-                        .position(|&d| d == face)
-                        .and_then(|i| u32::try_from(i).ok())
-                        .unwrap_or(0),
-                    ctx.level.block(pos),
-                    Some(soulshale_base::Vec3::new(
-                        f64::from(p.cursor_x),
-                        f64::from(p.cursor_y),
-                        f64::from(p.cursor_z),
-                    )),
-                )),
-                motion,
-            ) {
-                // A plugin cancelled the use: the block updates below correct the client.
-                self.plugin_denied = true;
-            } else {
+            } else if let Some(items) = self.ask_click(ctx, p, face, motion, sink) {
                 let before = match p.hand {
                     Hand::MainHand => ctx.inventory.selected_item().clone(),
                     Hand::OffHand => ctx.inventory.offhand.clone(),
@@ -115,7 +99,8 @@ impl Digging {
                 self.use_before = before.item;
                 self.item_used = false;
                 self.swing_server = false;
-                let swings = self.use_item_on_block(ctx, p.hand, pos, face, hit, p.inside, sink);
+                let swings =
+                    self.use_item_on_block(ctx, p.hand, pos, face, hit, (p.inside, items), sink);
                 if self.item_used {
                     after_item_use(ctx, p.hand, &before, sink);
                 }
@@ -142,15 +127,65 @@ impl Digging {
                     ctx.swings.push((p.hand, swing));
                 }
             }
-            block_update(sink, ctx.level, pos);
-            block_update(sink, ctx.level, relative(pos, face));
+            if let Some(level) = ctx.level.level_mut()
+                && let Some(&(player, _, PlayerBlockUse::Bed)) =
+                    level.player_block_uses.get(pending)
+            {
+                level.player_block_use(player, pos, PlayerBlockUse::BlockUpdates(face));
+            } else {
+                block_update(sink, ctx.level, pos);
+                block_update(sink, ctx.level, relative(pos, face));
+            }
             if std::mem::take(&mut self.plugin_denied) {
-                ctx.inventory.send_all(sink);
+                click::resync(ctx, sink);
             }
         }
     }
 
-    /// `ServerPlayerGameMode.useItemOn`; returns whether the hand swings for others.
+    /// `PLAYER_INTERACT` of the click on a block: `None` when plugins refuse the block (the
+    /// block updates after it correct the client), else whether the item may be used on it.
+    fn ask_click(
+        &mut self,
+        ctx: &mut PlayContext<'_>,
+        p: &soulshale_protocol::packets::play::serverbound::UseItemOn,
+        face: Direction,
+        motion: Option<super::PacketMotion<'_>>,
+        sink: &dyn PacketSink,
+    ) -> Option<bool> {
+        self.refused_item = None;
+        if !ctx.hooks.wants(crate::hooks::EventKind::PlayerInteract) {
+            return Some(true);
+        }
+        let state = ctx.level.block(p.pos);
+        let before = click::refused_before(ctx, p.pos, state, &item_use::held(ctx, p.hand));
+        let face = Direction::ALL.iter().position(|&d| d == face);
+        let click = ctx.interact_in_packet(
+            crate::hooks::codes::interact::USE_ON_BLOCK,
+            p.hand,
+            Some((
+                p.pos,
+                face.and_then(|i| u32::try_from(i).ok()).unwrap_or(0),
+                state,
+                Some(Vec3::new(
+                    f64::from(p.cursor_x),
+                    f64::from(p.cursor_y),
+                    f64::from(p.cursor_z),
+                )),
+            )),
+            motion,
+            before,
+        );
+        self.note_refused_item(ctx, p.pos, p.hand, (before, click));
+        if click.refuses_block() && (click.cancelled || !before.refuses_block()) {
+            self.refuse_block(ctx, (p.hand, p.pos, state), click, sink);
+            return None;
+        }
+        // The use itself refuses an item on cooldown.
+        Some(!click.refuses_item() || before.refuses_item())
+    }
+
+    /// `ServerPlayerGameMode.useItemOn`; returns whether the hand swings for others. Without
+    /// `items` a plugin refused the item in the hand: only the block reacts.
     #[allow(clippy::too_many_arguments, reason = "Vanilla's method parameters")]
     fn use_item_on_block(
         &mut self,
@@ -159,16 +194,17 @@ impl Digging {
         pos: BlockPos,
         face: Direction,
         hit: Vec3,
-        inside: bool,
+        (inside, items): (bool, bool),
         sink: &dyn PacketSink,
     ) -> bool {
         let state = ctx.level.block(pos);
         if ctx.actor.game_mode == GameMode::Spectator {
             // Spectators open the menus of blocks that have one, nothing else.
             if let Some(level) = ctx.level.level_mut()
-                && let Some(request) =
+                && let Some(mut request) =
                     crate::block::container::spectator_menu_provider(level, state, pos)
             {
+                request.player = ctx.actor.entity;
                 open_menu(ctx, request, sink);
             }
             return false;
@@ -182,15 +218,17 @@ impl Digging {
         {
             return done;
         }
-        let stack = match hand {
-            Hand::MainHand => ctx.inventory.selected_item().clone(),
-            Hand::OffHand => ctx.inventory.offhand.clone(),
-        };
+        ctx.inventory.start_use();
+        let stack = item_use::held(ctx, hand);
         let stack = match self.use_vault(ctx, hand, pos, state, suppress_use, stack) {
             ControlFlow::Break(done) => return done,
             ControlFlow::Continue(stack) => stack,
         };
         if stack.is_empty() {
+            return false;
+        }
+        if !items {
+            self.plugin_denied = true;
             return false;
         }
         // `useItemOn`: an item on cooldown is not used on the block.
@@ -228,6 +266,7 @@ impl Digging {
                 any_block_use(ctx, hand, pos, self.use_before);
                 return true;
             }
+            self.plugin_denied |= result == item_use::Used::Cancelled;
             return false;
         }
         if let Some(done) = self.spawn_egg_on_spawner(ctx, hand, pos, &stack, sink) {
@@ -252,7 +291,7 @@ impl Digging {
         if ctx.actor.game_mode == GameMode::Adventure && !item_use::can_place_on(ctx, &stack, pos) {
             return false;
         }
-        let place_ctx = PlaceContext::new(
+        let mut place_ctx = PlaceContext::new(
             pos,
             face,
             hit,
@@ -263,6 +302,11 @@ impl Digging {
             item::item_id(&stack),
             &LevelReader(&*ctx.level),
         );
+        if let Some(id) = ctx.actor.entity
+            && let Some(player) = ctx.level.level().and_then(|l| l.entities.store.get(id))
+        {
+            place_ctx.y_head_rot = player.rot().y_head_rot;
+        }
         let (place_ctx, too_high) =
             place::update_placement_context_checked(&place_ctx, &LevelReader(&*ctx.level));
         let Some(place_ctx) = place_ctx else {
@@ -437,10 +481,15 @@ impl Digging {
                 Hand::OffHand => ctx.inventory.offhand.clone(),
             };
             let before = held.clone();
-            let item_use = match ctx.level.level_mut() {
-                Some(level) if has_item_use => level.use_item_on(pos, &use_ctx, &mut held),
-                _ => crate::block::ItemInteraction::TryWithEmptyHand,
+            let item_use = if has_item_use {
+                ctx.lend_level(|level| {
+                    let level = level.level_mut()?;
+                    Some(level.use_item_on(pos, &use_ctx, &mut held))
+                })
+            } else {
+                None
             };
+            let item_use = item_use.unwrap_or(crate::block::ItemInteraction::TryWithEmptyHand);
             let (result, item_used) = match item_use {
                 crate::block::ItemInteraction::Done(result)
                 | crate::block::ItemInteraction::DoneWithStack(result) => {
@@ -451,7 +500,9 @@ impl Digging {
                             Hand::MainHand => ctx.inventory.selected_item_mut(),
                             Hand::OffHand => Some(&mut ctx.inventory.offhand),
                         };
-                        if let Some(slot) = slot {
+                        // A handler's change of the slot stands: the block used up the stack
+                        // that was in it.
+                        if let Some(slot) = slot.filter(|s| **s == before) {
                             *slot = held;
                         }
                     }
@@ -460,15 +511,15 @@ impl Digging {
                 crate::block::ItemInteraction::TryWithEmptyHand
                     if hand == Hand::MainHand && has_use =>
                 {
-                    let used = ctx
-                        .level
-                        .level_mut()
-                        .map(|level| level.use_without_item(pos, &use_ctx));
+                    let used = ctx.lend_level(|level| {
+                        let level = level.level_mut()?;
+                        Some(level.use_without_item(pos, &use_ctx))
+                    });
                     (used, false)
                 }
                 _ => (None, false),
             };
-            apply_player_effects(ctx, hand);
+            self.plugin_denied |= apply_player_effects(ctx, hand);
             self.open_requested(ctx, sink);
             if let Some(
                 result @ (crate::block::Interaction::Success
@@ -529,13 +580,7 @@ impl Digging {
             };
             if taken && !ctx.actor.creative() {
                 let count = crate::block::vault::key_count(level, pos);
-                let slot = match hand {
-                    Hand::MainHand => ctx.inventory.selected_item_mut(),
-                    Hand::OffHand => Some(&mut ctx.inventory.offhand),
-                };
-                if let Some(slot) = slot {
-                    slot.shrink(count);
-                }
+                item_use::use_up(ctx, hand, count);
             }
             ctx.trigger_at(TriggerKind::ITEM_USED_ON_BLOCK, pos, |state| {
                 Event::ItemUsedOnBlock(pos, state, stack)
@@ -588,7 +633,7 @@ impl Digging {
                     f64::from(pos.z) + 0.5,
                 ),
                 u16::try_from(
-                    crate::output::sound_event("minecraft:item.lodestone_compass.lock").0,
+                    crate::output::sound_event(names::sound_event::ITEM_LODESTONE_COMPASS_LOCK).0,
                 )
                 .unwrap_or(0),
                 crate::player::world::SoundSource::Players,
@@ -644,7 +689,7 @@ impl Digging {
             let done = if used == soulshale_data::item::ids::FLINT_AND_STEEL {
                 self.use_flint_and_steel(ctx, hand, pos, face)
             } else {
-                use_ender_eye(ctx, hand, pos)
+                use_ender_eye(ctx, hand, pos, &mut self.plugin_denied)
             };
             if done {
                 // `ItemStack.useOn` of a successful item interaction, then
@@ -670,13 +715,7 @@ impl Digging {
                 return ControlFlow::Break(false);
             }
             if !ctx.actor.creative() {
-                let slot = match hand {
-                    Hand::MainHand => ctx.inventory.selected_item_mut(),
-                    Hand::OffHand => Some(&mut ctx.inventory.offhand),
-                };
-                if let Some(slot) = slot {
-                    slot.shrink(1);
-                }
+                item_use::use_up(ctx, hand, 1);
             }
             ctx.award_stat(Stat::of(StatType::Used, stack.item), 1);
             self.item_used = true;
@@ -774,49 +813,45 @@ impl Digging {
         let player = ctx.actor.entity;
         let y_rot = ctx.actor.y_rot;
         let spectators = ctx.level.spectators();
-        let level = ctx.level.level_mut()?;
         let mut held = stack.clone();
-        let result = if kind == soulshale_data::entity::ids::ARMOR_STAND {
-            if crate::decoration::stand::use_on(
-                level,
-                pos,
-                face,
-                y_rot,
-                &mut held,
-                player,
-                creative,
-                &spectators,
-                hand_index(hand),
-            ) {
-                Placed::Success
+        let result = ctx.lend_level(|level| {
+            let level = level.level_mut()?;
+            Some(if kind == soulshale_data::entity::ids::ARMOR_STAND {
+                if crate::decoration::stand::use_on(
+                    level,
+                    pos,
+                    face,
+                    y_rot,
+                    &mut held,
+                    player,
+                    creative,
+                    &spectators,
+                    hand_index(hand),
+                ) {
+                    Placed::Success
+                } else {
+                    Placed::Fail
+                }
+            } else if kind == soulshale_data::entity::ids::CUSHION {
+                crate::decoration::cushion::use_on(
+                    level, pos, face, hit.y, y_rot, &mut held, player, creative,
+                )
             } else {
-                Placed::Fail
-            }
-        } else if kind == soulshale_data::entity::ids::CUSHION {
-            crate::decoration::cushion::use_on(
-                level, pos, face, hit.y, y_rot, &mut held, player, creative,
-            )
-        } else {
-            crate::decoration::hanging::use_on(
-                level,
-                kind,
-                pos,
-                face,
-                &mut held,
-                player,
-                true,
-                creative,
-                hand_index(hand),
-            )
-        };
+                crate::decoration::hanging::use_on(
+                    level,
+                    kind,
+                    pos,
+                    face,
+                    &mut held,
+                    player,
+                    true,
+                    creative,
+                    hand_index(hand),
+                )
+            })
+        })?;
         if result == Placed::Success {
-            let slot = match hand {
-                Hand::MainHand => ctx.inventory.selected_item_mut(),
-                Hand::OffHand => Some(&mut ctx.inventory.offhand),
-            };
-            if let Some(slot) = slot {
-                *slot = held;
-            }
+            item_use::use_up(ctx, hand, stack.count.saturating_sub(held.count));
             ctx.award_stat(Stat::of(StatType::Used, stack.item), 1);
             self.item_used = true;
             ctx.trigger_at(TriggerKind::ITEM_USED_ON_BLOCK, pos, |state| {
@@ -826,11 +861,59 @@ impl Digging {
         Some(result == Placed::Success)
     }
 
+    /// Opens the menu, or keeps it in [`Self::waiting_menu`] while a structure search its loot
+    /// needs runs ([`crate::map::search`]).
+    fn open_or_wait(
+        &mut self,
+        ctx: &mut PlayContext<'_>,
+        request: MenuRequest,
+        sink: &dyn PacketSink,
+    ) {
+        self.waiting_menu = None;
+        // Spectators open no container with a loot table.
+        let ready = ctx.actor.game_mode == GameMode::Spectator || menu_loot_ready(ctx, &request);
+        if let Some(level) = ctx.level.level_mut()
+            && !ready
+        {
+            self.waiting_menu = Some(Box::new(WaitingMenu {
+                world: level.settings.uid,
+                opened_on: crate::menu::container::identities(level, request.storage),
+                request,
+            }));
+            return;
+        }
+        open_menu(ctx, request, sink);
+    }
+
+    /// Opens a menu that waited, if its loot is ready and the player could still use the
+    /// container: it is the same one, within reach, and no other menu opened.
+    pub(super) fn open_waiting(
+        &mut self,
+        ctx: &mut PlayContext<'_>,
+        waiting: Box<WaitingMenu>,
+        sink: &dyn PacketSink,
+    ) {
+        let request = &waiting.request;
+        let there = ctx.level.level_mut().is_some_and(|level| {
+            level.settings.uid == waiting.world
+                && crate::menu::container::identities(level, request.storage) == waiting.opened_on
+        });
+        let gone = !there
+            || ctx.inventory.container.is_some()
+            || ctx.actor.game_mode == GameMode::Spectator
+            || !ctx.actor.within_block_range(request.pos, 4.0)
+            || ctx.actor.dead;
+        if gone {
+            return;
+        }
+        if menu_loot_ready(ctx, request) {
+            open_menu(ctx, waiting.request, sink);
+        } else {
+            self.waiting_menu = Some(waiting);
+        }
+    }
+
     /// Opens the menus and sign editors blocks asked for during a use.
-    #[allow(
-        clippy::unused_self,
-        reason = "Vanilla instance method, kept as a method of its type like in Java"
-    )]
     fn open_requested(&mut self, ctx: &mut PlayContext<'_>, sink: &dyn PacketSink) {
         let Some(level) = ctx.level.level_mut() else {
             return;
@@ -839,7 +922,7 @@ impl Digging {
         let editors = level.take_sign_editors();
         let gives = level.take_player_gives();
         for request in requests {
-            open_menu(ctx, request, sink);
+            self.open_or_wait(ctx, request, sink);
         }
         for (player, mut stack) in gives {
             if Some(player) == ctx.actor.entity {
@@ -854,6 +937,7 @@ impl Digging {
         }
         for (player, pos, front) in editors {
             if Some(player) == ctx.actor.entity {
+                self.sign_editor = Some(pos);
                 sink.send(
                     &soulshale_protocol::packets::play::clientbound::OpenSignEditor { pos, front },
                 );
@@ -885,7 +969,8 @@ impl Digging {
                 return false;
             }
         }
-        // Bukkit's `BlockIgniteEvent` (`FLINT_AND_STEEL`): a cancelled use does nothing.
+        // Bukkit's `BlockIgniteEvent` (`FLINT_AND_STEEL`): a cancelled use lights nothing but
+        // still wears the flint and steel, as in Paper.
         if ctx.hooks.wants(crate::hooks::EventKind::BlockIgnite) {
             let mut ev = crate::hooks::Event {
                 pos: target,
@@ -898,12 +983,16 @@ impl Digging {
             ctx.hooks.event(ctx.hook_world(), &mut ev);
             if ev.cancelled {
                 self.plugin_denied = true;
+                hurt_and_break(ctx, hand, 1);
                 return false;
             }
         }
         // Bukkit's `BlockPlaceEvent` of the fire (Paper's placement capture of `useOn`):
-        // cancelled, no fire.
+        // cancelled, no fire (the target reverted over the handlers' writes); else what they
+        // wrote at the target stays, as Paper fires it with the fire placed already.
+        let mut written = None;
         if !lightable {
+            let existing = ctx.level.block(target);
             let fire = place::fire_state(Some(ctx.data), &LevelReader(&*ctx.level), target);
             let item = match hand {
                 Hand::MainHand => ctx.inventory.selected_item().clone(),
@@ -914,17 +1003,22 @@ impl Digging {
                 hand: hand_index(hand),
                 item: &item,
             };
-            if !ctx.allow_place(hand, target, fire, &placed) {
+            if !ctx.allow_place(target, fire, &placed) {
+                if ctx.level.block(target) != existing {
+                    ctx.level
+                        .set_block(target, existing, update::CLIENTS | update::NO_OWN_EVENT);
+                }
                 self.plugin_denied = true;
                 return false;
             }
+            written = (ctx.level.block(target) != existing).then_some(existing);
         }
         // `FlintAndSteelItem.playSound` (26.4): for everyone, in the player's sound source; a
         // lit block hears it before it lights, placed fire after it is set.
         let play_use_sound = |ctx: &mut PlayContext<'_>| {
             let pitch = ctx.level.random_float() * 0.4 + 0.8;
             let sound = soulshale_data::registry::SOUND_EVENT
-                .id("minecraft:item.flintandsteel.use")
+                .id(names::sound_event::ITEM_FLINTANDSTEEL_USE)
                 .unwrap_or(0);
             ctx.level.play_sound(
                 None,
@@ -947,15 +1041,24 @@ impl Digging {
         } else {
             place::fire_state(Some(ctx.data), &LevelReader(&*ctx.level), target)
         };
-        ctx.level
-            .set_block(target, new_state, update::ALL_IMMEDIATE);
+        match written {
+            None => {
+                ctx.lend_level(|level| level.set_block(target, new_state, update::ALL_IMMEDIATE));
+            }
+            Some(existing) => {
+                if let Some(level) = ctx.level.level_mut() {
+                    level.finish_placement(target, existing);
+                }
+            }
+        }
         // `BLOCK_PLACE` at the clicked block for fire, `BLOCK_CHANGE` for a lit block.
         let event = if lightable {
             events_ids().block_change
         } else {
             events_ids().block_place
         };
-        ctx.level.game_event(event, pos, ctx.actor.entity, None);
+        let player = ctx.actor.entity;
+        ctx.lend_level(|level| level.game_event(event, pos, player, None));
         if !lightable {
             play_use_sound(ctx);
             // `PLACED_BLOCK` of the placed fire, before the damage.

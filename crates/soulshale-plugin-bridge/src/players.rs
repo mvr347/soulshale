@@ -2,12 +2,13 @@
 //! titles, the tab list, sounds, particles, kicks, transfers, moves, the client, saved data)
 //! and, on the player's owner, its movement state, statistics and advancements.
 
+use soulshale_data::names;
 use std::sync::Arc;
 
 use soulshale_abi::players::{
-    BlockChange, ChatSpec, ClientInfo, EquipmentItem, KnownPlayer, ParticleSpec, PlayTimes,
-    PlayerInfo, PlayerPosition, PlayerState, ResourcePackSpec, SignSpec, SoundSpec, TitleSpec,
-    client_edition, client_flag, input_key, player_flag, position_flag, sound_source,
+    BlockChange, ChatSpec, ClientInfo, ClientMod, EquipmentItem, KnownPlayer, ParticleSpec,
+    PlayTimes, PlayerInfo, PlayerPosition, PlayerState, ResourcePackSpec, SignSpec, SoundSpec,
+    TitleSpec, client_edition, client_flag, input_key, player_flag, position_flag, sound_source,
 };
 use soulshale_abi::{
     Aabb, BlockPos as AbiPos, ItemStack as Handle, Location, Str, Uuid as AbiUuid, Vec3 as AbiVec3,
@@ -41,14 +42,33 @@ impl Services {
         self.with_entry(player, PlayerEntry::clone)
     }
 
+    /// The global state while players can be online; `None` while the server starts or stops,
+    /// when no player is online (Paper's empty lists and `null`).
+    fn running(&self) -> Option<Arc<dyn PluginFrame>> {
+        self.frame.upgrade()
+    }
+
     /// `f` on an online player's entry, without copying the list (plugins ask per packet).
     fn with_entry<R>(&self, player: AbiUuid, f: impl FnOnce(&PlayerEntry) -> R) -> Result<R> {
-        self.live()?
+        self.running()
+            .ok_or_else(|| Error::not_found("the player is not online"))?
             .parts()
             .roster
             .players
             .with(Uuid(player.to_u128()), f)
             .ok_or_else(|| Error::not_found("the player is not online"))
+    }
+
+    /// The name `own` a plugin gave an online player, else its plain name, as JSON.
+    fn shown_name(
+        &self,
+        player: AbiUuid,
+        own: impl FnOnce(&PlayerEntry) -> Option<Component>,
+    ) -> Result<String> {
+        let name = self.with_entry(player, |p| {
+            own(p).unwrap_or_else(|| Component::text(p.name.clone()))
+        })?;
+        Ok(name.to_json().to_string())
     }
 
     /// An online player's connection, by its UUID.
@@ -130,6 +150,13 @@ pub(super) fn particle_packet(particles: &ParticleSpec) -> Result<LevelParticles
     })
 }
 
+/// The category of a plugin's sound; `None` for an unknown one.
+pub(super) fn category(
+    index: u32,
+) -> Option<soulshale_protocol::packets::play::clientbound::SoundSource> {
+    source(index).ok().map(soulshale_command_exec::sound_source)
+}
+
 /// A sound source of a plugin (`sound_source`, up to `UI`).
 fn source(source: u32) -> Result<u8> {
     u8::try_from(source)
@@ -170,7 +197,9 @@ fn position_of(
 
 impl PlayersGlobal for Services {
     fn position(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<PlayerPosition> {
-        let global = self.live()?;
+        let global = self
+            .running()
+            .ok_or_else(|| Error::not_found("the player is not online in a world"))?;
         let uuid = Uuid(player.to_u128());
         global
             .parts()
@@ -182,7 +211,9 @@ impl PlayersGlobal for Services {
     }
 
     fn positions(&self, _caller: &Caller<'_>, out: &mut dyn FnMut(&PlayerPosition)) -> Result<()> {
-        let global = self.live()?;
+        let Some(global) = self.running() else {
+            return Ok(());
+        };
         for (uuid, world, presence) in global.parts().roster.players.presences() {
             if let Some(p) = position_of(&*global, uuid, world, &presence) {
                 out(&p);
@@ -191,22 +222,66 @@ impl PlayersGlobal for Services {
         Ok(())
     }
 
+    fn item_use_hand(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<i32> {
+        use soulshale_abi::hand;
+        use soulshale_protocol::packets::play::serverbound::Hand;
+        self.with_entry(player, |p| match p.presence.item_use_hand() {
+            Some(Hand::MainHand) => hand::MAIN.cast_signed(),
+            Some(Hand::OffHand) => hand::OFF.cast_signed(),
+            None => -1,
+        })
+    }
+
     fn hidden_by_default(&self, _caller: &Caller<'_>, out: &mut dyn FnMut(&AbiUuid)) -> Result<()> {
-        for uuid in self.live()?.parts().roster.players.hidden_by_default() {
+        let Some(global) = self.running() else {
+            return Ok(());
+        };
+        for uuid in global.parts().roster.players.hidden_by_default() {
+            out(&AbiUuid::from_u128(uuid.0));
+        }
+        Ok(())
+    }
+
+    fn can_see(&self, _caller: &Caller<'_>, viewer: AbiUuid, entity: AbiUuid) -> Result<bool> {
+        self.running()
+            .and_then(|global| {
+                let players = &global.parts().roster.players;
+                players.can_see(Uuid(viewer.to_u128()), Uuid(entity.to_u128()))
+            })
+            .ok_or_else(|| {
+                Error::not_found("the viewer or the entity is no online player; read the entity's VISIBLE_BY_DEFAULT")
+            })
+    }
+
+    fn hidden_from(
+        &self,
+        _caller: &Caller<'_>,
+        viewer: AbiUuid,
+        out: &mut dyn FnMut(&AbiUuid),
+    ) -> Result<()> {
+        let hidden = self
+            .running()
+            .and_then(|g| g.parts().roster.players.hidden_from(Uuid(viewer.to_u128())))
+            .ok_or_else(|| Error::not_found("the player is not online"))?;
+        for uuid in hidden {
             out(&AbiUuid::from_u128(uuid.0));
         }
         Ok(())
     }
 
     fn online(&self, _caller: &Caller<'_>, out: &mut dyn FnMut(&AbiUuid)) -> Result<()> {
-        for uuid in self.live()?.parts().roster.players.uuids() {
+        let Some(global) = self.running() else {
+            return Ok(());
+        };
+        for uuid in global.parts().roster.players.uuids() {
             out(&AbiUuid::from_u128(uuid.0));
         }
         Ok(())
     }
 
     fn find(&self, _caller: &Caller<'_>, name: &str) -> Result<AbiUuid> {
-        self.live()?
+        self.running()
+            .ok_or_else(|| Error::not_found("no online player has that name"))?
             .parts()
             .roster
             .players
@@ -222,9 +297,11 @@ impl PlayersGlobal for Services {
     }
 
     fn info(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<PlayerInfo> {
-        let global = self.live()?;
+        let global = self
+            .running()
+            .ok_or_else(|| Error::not_found("the player is not online"))?;
         let (world, game_mode, latency) =
-            self.with_entry(player, |p| (p.world, p.info.game_mode, p.info.latency))?;
+            self.with_entry(player, |p| (p.world, p.info.game_mode, p.latency_ms()))?;
         Ok(PlayerInfo {
             size: soulshale_abi::size_of::<PlayerInfo>(),
             world: super::owners::handle_of(&*global, u32::from(world.0))
@@ -238,6 +315,17 @@ impl PlayersGlobal for Services {
                 .map_or(0, u32::from),
             ping: i32::try_from(latency).unwrap_or(i32::MAX),
         })
+    }
+
+    fn client_mods(
+        &self,
+        _caller: &Caller<'_>,
+        player: AbiUuid,
+        out: &mut dyn FnMut(&ClientMod),
+    ) -> Result<()> {
+        let entry = self.entry(player)?;
+        let mods = entry.details.as_ref().and_then(|d| d.mods());
+        super::network::each_mod(mods.as_ref(), out)
     }
 
     fn client(
@@ -275,6 +363,7 @@ impl PlayersGlobal for Services {
             brand: Str::new(""),
             address: Str::new(""),
             virtual_host: Str::new(""),
+            handshake_host: Str::new(""),
         };
         if protocol != own {
             info.flags |= client_flag::TRANSLATED;
@@ -297,13 +386,10 @@ impl PlayersGlobal for Services {
             Err(_) => entry.ip.clone(),
         };
         info.address = Str::new(&address);
-        let host = entry
-            .details
-            .as_ref()
-            .and_then(|d| d.virtual_host())
-            .unwrap_or_default()
-            .to_owned();
-        info.virtual_host = Str::new(&host);
+        let details = entry.details.as_ref();
+        info.virtual_host = Str::new(details.and_then(|d| d.virtual_host()).unwrap_or_default());
+        info.handshake_host =
+            Str::new(details.and_then(|d| d.handshake_host()).unwrap_or_default());
         out(&info);
         Ok(())
     }
@@ -331,7 +417,7 @@ impl PlayersGlobal for Services {
                 .packs
                 .loaded()
                 .and_then(|p| {
-                    p.registry("minecraft:chat_type")
+                    p.registry(names::registry::CHAT_TYPE)
                         .and_then(|r| r.id_of(name))
                 })
                 .and_then(|i| i32::try_from(i).ok())
@@ -487,9 +573,7 @@ impl PlayersGlobal for Services {
 
     fn move_to(&self, _caller: &Caller<'_>, player: AbiUuid, to: &Location) -> Result<()> {
         let pos = Vec3::new(to.pos.x, to.pos.y, to.pos.z);
-        let finite = [pos.x, pos.y, pos.z]
-            .iter()
-            .all(|v| v.is_finite() && v.abs() < 3.0e7);
+        let finite = [pos.x, pos.y, pos.z].iter().all(|v| v.is_finite());
         if !finite || !to.yaw.is_finite() || !to.pitch.is_finite() {
             return Err(Error::invalid("the location is not finite"));
         }
@@ -552,22 +636,49 @@ impl PlayersGlobal for Services {
         Ok(out)
     }
 
+    fn data_on_disk(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<bool> {
+        Ok(self.player_store.on_disk(player.to_u128()))
+    }
+
     fn known(&self, _caller: &Caller<'_>, out: &mut dyn FnMut(&KnownPlayer)) -> Result<()> {
         let global = self.live()?;
         let players = self.player_store.known().map_err(|e| {
             log::warn!("Cannot list the players' data: {e}");
             Error::new(status::ERROR, "cannot list the players' data")
         })?;
-        let names = global.parts().roster.access.known_names();
+        let roster = &global.parts().roster;
+        let users = roster.access.known_users();
+        let now = super::profiles::now_millis();
         for uuid in players {
-            let name = names.get(&uuid).map_or("", String::as_str);
+            let (name, seen) = users.get(&uuid).map_or(("", 0), |(n, s)| (n.as_str(), *s));
+            let online = roster.players.contains(Uuid(uuid));
             out(&KnownPlayer {
                 size: soulshale_abi::size_of::<KnownPlayer>(),
                 player: AbiUuid::from_u128(uuid),
                 name: Str::new(name),
+                last_seen: if online { now } else { seen },
             });
         }
         Ok(())
+    }
+
+    fn find_known(
+        &self,
+        _caller: &Caller<'_>,
+        name: &str,
+        out: &mut dyn FnMut(&KnownPlayer),
+    ) -> Result<()> {
+        super::profiles::find_known(self, name, out)
+    }
+
+    fn lookup_profile(
+        &self,
+        caller: &Caller<'_>,
+        name: &str,
+        id: AbiUuid,
+        flags: u32,
+    ) -> Result<String> {
+        super::profiles::lookup_profile(self, caller.may_wait(), name, id, flags)
     }
 
     fn play_times(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<PlayTimes> {
@@ -670,6 +781,14 @@ impl PlayersGlobal for Services {
         super::player_views::set_chat_name(self, player.to_u128(), name)
     }
 
+    fn display_name(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<String> {
+        self.shown_name(player, |p| p.chat_name.clone())
+    }
+
+    fn list_name(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<String> {
+        self.shown_name(player, |p| p.info.display_name.clone())
+    }
+
     fn profile_properties(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<String> {
         self.with_entry(player, |p| {
             let list: Vec<serde_json::Value> = p
@@ -739,7 +858,7 @@ pub(super) fn state(w: &impl ReadWorld, player: AbiUuid) -> Result<PlayerState> 
     let (survival, connection) = if let Some(p) = entities.player(id) {
         (
             &p.survival,
-            soulshale_game::hooks::LentConnection::new(&p.connection, p.survival.flying),
+            soulshale_game::hooks::SeenConnection::new(&p.connection, p.survival.flying),
         )
     } else if let Some(lent) = w.lent_attributes(player.to_u128()) {
         (lent.survival, lent.connection)
@@ -799,6 +918,26 @@ pub(super) fn statistic(w: &impl ReadWorld, player: u128, name: &str) -> Result<
     Ok(p.stats.get(stat))
 }
 
+/// Every statistic and obtained advancement criterion of a player of this world, as JSON.
+fn records(w: &impl ReadWorld, player: u128) -> Result<String> {
+    let entities = w.entities()?;
+    let id = entities
+        .player_by_uuid(player)
+        .ok_or_else(|| Error::not_found("no such player in this world"))?;
+    let p = entities.player(id).ok_or_else(|| {
+        Error::new(
+            status::WRONG_PHASE,
+            "the player's own packet is being handled",
+        )
+    })?;
+    let mut out = String::from("{\"stats\":{");
+    p.stats.write_members(&mut out);
+    out.push_str("},\"advancements\":{");
+    p.advancements.write_members(&mut out);
+    out.push_str("}}");
+    Ok(out)
+}
+
 /// Sets a statistic of a player; its scores follow at the end of the player's tick.
 pub(super) fn set_statistic(
     w: &mut PluginWorld<'_>,
@@ -822,18 +961,11 @@ pub(super) fn set_statistic(
     Ok(())
 }
 
-/// The most entities one player is told to see otherwise than by their default.
-const MAX_ENTITY_OVERRIDES: usize = 65_536;
-
-/// `Player.hideEntity` / `showEntity`: an entity of this world whose default already says so
-/// drops the override; the player's views are checked again with the next tracker update.
 /// `HumanEntity.openMerchant(villager, force)`.
 fn open_merchant(w: &mut PluginWorld<'_>, player: u128, merchant: u128, force: bool) -> Result<()> {
     use soulshale_game::mob::{OpenTradeError, open_for_plugin};
     let entities = w.0.entities();
-    let player = entities
-        .player_by_uuid(player)
-        .ok_or_else(|| Error::not_found("no such player in this world"))?;
+    let player = super::inventories::viewer(entities, player)?;
     let merchant = entities
         .store
         .by_uuid(merchant)
@@ -844,37 +976,56 @@ fn open_merchant(w: &mut PluginWorld<'_>, player: u128, merchant: u128, force: b
     })
 }
 
+/// `Player.hideEntity` / `showEntity`: what this player is told about the entity, dropped when
+/// its default already says so. Hidden, it leaves the player's client at once, a player also
+/// its tab list; shown, it comes back with the next tracker update.
 pub(super) fn set_entity_hidden(
     w: &mut PluginWorld<'_>,
     player: u128,
     entity: u128,
     hidden: bool,
 ) -> Result<()> {
+    w.0.ports()?;
     let entities = w.0.entities_mut();
     let id = entities
         .player_by_uuid(player)
         .ok_or_else(|| Error::not_found("no such player in this world"))?;
-    let by_default = entities
-        .store
-        .by_uuid(entity)
+    if player == entity {
+        return Ok(());
+    }
+    let target = entities.store.by_uuid(entity);
+    let here = target
         .and_then(|e| entities.store.get(e))
-        .map(|e| !e.flags().contains(EntityFlags::HIDDEN_BY_DEFAULT));
+        .map(|e| e.flags().contains(EntityFlags::HIDDEN_BY_DEFAULT));
     let p = entities
         .player_mut(id)
         .ok_or_else(|| Error::not_found("no such player"))?;
-    let overrides = &mut p.connection.chunks.entity_overrides;
-    if by_default == Some(!hidden) {
-        overrides.remove(&entity);
-    } else if overrides.len() < MAX_ENTITY_OVERRIDES || overrides.contains_key(&entity) {
-        overrides.insert(entity, !hidden);
-    } else {
-        return Err(Error::invalid("too many hidden entities"));
-    }
     // `ChunkMap.updatePlayer` for every entity, as after a move to another chunk.
     p.connection.movement.chunk_move = true;
-    if w.1.parts().roster.players.contains(Uuid(entity)) {
-        super::player_views::set_player_listed(w, player, entity, hidden);
+    let presence = Arc::clone(&p.connection.presence);
+    let players = &w.1.parts().roster.players;
+    // A player in another world has its default in the player list.
+    let elsewhere = || {
+        players
+            .presence(Uuid(entity))
+            .map(|(_, p)| p.hidden_by_default())
+    };
+    let by_default = here.or_else(elsewhere);
+    let told = (by_default != Some(hidden)).then_some(!hidden);
+    let mut kept = true;
+    let tab = players.change_sight(entity, |_| kept = presence.tell(entity, told));
+    if !kept {
+        return Err(Error::invalid("too many hidden entities"));
     }
+    // What enters in this tick pairs before the tracker reads the flag anew.
+    if let Some(mut e) = w.0.entities_mut().store.get_mut(id) {
+        e.set_flags(EntityFlags::VIEW_FILTERED, presence.has_told());
+    }
+    // The entity leaves the client before its tab list entry, as on Paper.
+    if let Some(target) = target.filter(|_| hidden) {
+        w.0.ports_mut()?.stop_showing(id, target);
+    }
+    tab.send();
     Ok(())
 }
 
@@ -909,8 +1060,7 @@ pub(super) fn set_advancement(
         .entities
         .player_by_uuid(player)
         .ok_or_else(|| Error::not_found("no such player in this world"))?;
-    soulshale_command_exec::perform_advancement(env.level, id, action, &[index], criterion, true);
-    global.grant_rewards(&mut env, id);
+    soulshale_command_exec::perform_advancement(&mut env, id, action, &[index], criterion, true);
     Ok(())
 }
 
@@ -968,6 +1118,10 @@ macro_rules! players_read {
                 statistic(self, player.to_u128(), name)
             }
 
+            fn records(&self, player: AbiUuid) -> Result<String> {
+                records(self, player.to_u128())
+            }
+
             fn advancement_done(&self, player: AbiUuid, advancement: &str) -> Result<bool> {
                 advancement_done(self, player.to_u128(), advancement)
             }
@@ -1017,7 +1171,7 @@ impl PlayersWrite for PluginWorld<'_> {
     }
 
     fn request_respawn(&mut self, player: AbiUuid) -> Result<()> {
-        if self.0.request_respawn(player.to_u128()) {
+        if self.0.ports_mut()?.request_respawn(player.to_u128()) {
             Ok(())
         } else {
             Err(Error::not_found("no such player in this world"))
@@ -1025,7 +1179,11 @@ impl PlayersWrite for PluginWorld<'_> {
     }
 
     fn refresh(&mut self, player: AbiUuid, respawn: bool) -> Result<()> {
-        if self.0.refresh_player(player.to_u128(), respawn) {
+        if self
+            .0
+            .ports_mut()?
+            .refresh_player(player.to_u128(), respawn)
+        {
             Ok(())
         } else {
             Err(Error::not_found("no such player in this world"))
@@ -1038,7 +1196,7 @@ impl PlayersWrite for PluginWorld<'_> {
 
     fn load_data(&mut self, player: AbiUuid) -> Result<()> {
         let player = player.to_u128();
-        match self.0.reload_player(player) {
+        match self.0.ports_mut()?.reload_player(player) {
             Ok(true) => Ok(()),
             Ok(false) => Err(Error::not_found("no such player in this world")),
             Err(e) => {
@@ -1049,10 +1207,13 @@ impl PlayersWrite for PluginWorld<'_> {
     }
 
     fn save_live(&mut self, player: AbiUuid) -> Result<()> {
-        match self.0.save_player_data(player.to_u128()) {
+        match self.0.ports_mut()?.save_player_data(player.to_u128()) {
             Ok(true) => Ok(()),
             Ok(false) => Err(Error::not_found("no such player in this world")),
             Err(e) => {
+                if e.kind() == std::io::ErrorKind::WouldBlock {
+                    return Err(Error::new(status::DENIED, "retry after a joint world save"));
+                }
                 log::warn!("Cannot save player data: {e}");
                 Err(Error::new(status::ERROR, "cannot save player data"))
             }

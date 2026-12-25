@@ -141,6 +141,14 @@ impl Path {
         self.next >= self.nodes.len()
     }
 
+    pub(crate) fn previous_and_next(&self) -> Option<(BlockPos, BlockPos)> {
+        let previous = self.next.checked_sub(1)?;
+        Some((
+            self.nodes.get(previous)?.pos(),
+            self.nodes.get(self.next)?.pos(),
+        ))
+    }
+
     /// `getEntityPosAtNode`.
     pub fn entity_pos_at(&self, width: f32, index: usize) -> Vec3 {
         let Some(n) = self.nodes.get(index) else {
@@ -161,9 +169,14 @@ impl Path {
         self.nodes.last()
     }
 
-    /// `sameAs`: the same nodes.
-    pub fn same_nodes(&self, other: &Path) -> bool {
-        self.nodes == other.nodes
+    /// `sameAs`: nodes at the same positions (`Node.equals` ignores the path type).
+    pub fn same_nodes(&self, other: &[PathNode]) -> bool {
+        self.nodes.len() == other.len()
+            && self
+                .nodes
+                .iter()
+                .zip(other)
+                .all(|(a, b)| (a.x, a.y, a.z) == (b.x, b.y, b.z))
     }
 }
 

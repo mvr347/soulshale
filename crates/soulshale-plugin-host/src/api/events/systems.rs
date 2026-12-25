@@ -12,7 +12,7 @@ use soulshale_abi::{BlockPos, Bool, Items, ItemsMut, Uuid, Vec3};
 use super::convert::{Conv, from_location};
 use super::text::{positions, positions_text};
 use crate::events::bus::{Handlers, record};
-use crate::events::{GameEvent, NewText, TextSlot};
+use crate::events::{GameEvent, NewText, PlannedBlocks, TextSlot};
 
 fn u(id: u128) -> Uuid {
     Uuid::from_u128(id)
@@ -20,6 +20,12 @@ fn u(id: u128) -> Uuid {
 
 fn pos([x, y, z]: [i32; 3]) -> BlockPos {
     BlockPos { x, y, z }
+}
+
+/// The block that contains a point.
+#[allow(clippy::cast_possible_truncation, reason = "block coordinates")]
+fn block_at(p: [f64; 3]) -> BlockPos {
+    pos(p.map(|v| v.floor() as i32))
 }
 
 fn v3([x, y, z]: [f64; 3]) -> Vec3 {
@@ -85,6 +91,8 @@ pub(crate) fn fire(
     match e.kind {
         s::PLAYER_ADVANCEMENT_CRITERION_REVOKE
         | s::PLAYER_ADVANCEMENT_REVOKE
+        | s::PLAYER_TRACK_ENTITY
+        | s::PLAYER_UNTRACK_ENTITY
         | s::ENTITY_PORTAL_ENTER
         | s::ENTITY_PORTAL_READY
         | s::ENTITY_PORTAL_EXIT => player_entity(e, kind, c, conv, h),
@@ -108,22 +116,6 @@ pub(crate) fn fire(
         | s::SERVER_RESTART_CANCEL
         | s::SERVER_BACKUP_START
         | s::SERVER_BACKUP_FINISH => server(e, kind, c, conv, h),
-        s::PLAYER_PRE_LOGIN => {
-            record!(
-                h,
-                c,
-                kind,
-                ev::LoginEvent {
-                    player: u(e.player),
-                    name: soulshale_abi::Str::new(e.key),
-                    address: soulshale_abi::Str::new(e.text),
-                    reason: soulshale_abi::events::login_reason::ALLOWED,
-                    message: soulshale_abi::Str::new(""),
-                    message_out: text.out(),
-                    hostname: soulshale_abi::Str::new(e.state)
-                }
-            );
-        }
         _ => return block(e, kind, text, c, conv, h) || block_more(e, kind, c, conv, h),
     }
     true
@@ -153,6 +145,22 @@ fn player_entity(e: &mut GameEvent<'_>, kind: u32, c: &mut bool, conv: &mut Conv
                     advancement: soulshale_abi::Str::new(e.key),
                     message: soulshale_abi::Str::new(""),
                     message_out: std::ptr::null()
+                }
+            );
+        }
+        s::PLAYER_TRACK_ENTITY | s::PLAYER_UNTRACK_ENTITY => {
+            let at = conv.location(e.from);
+            record!(
+                h,
+                c,
+                kind,
+                ev::TrackEntityEvent {
+                    player: u(e.entity),
+                    entity: u(e.other),
+                    kind: Conv::key(e.other_type),
+                    removed: flag(e.flags, 1),
+                    network_id: i32::try_from(e.value).unwrap_or(0),
+                    at
                 }
             );
         }
@@ -490,9 +498,51 @@ fn block(
                 text.set(NewText::Plain(positions_text(kept.map(|(b, _)| *b))));
             }
         }
+        s::GROWTH_BLOCKS => growth_blocks(e, c, conv, h),
         _ => return block_changes(e, kind, c, conv, h),
     }
     true
+}
+
+/// `GROWTH_BLOCKS`: the blocks with their states and a keep flag each, which come back in the
+/// lists themselves.
+fn growth_blocks(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>) {
+    let (world, state) = (conv.world(e.world), conv.state_or(e.block_state, e.state));
+    let Some(PlannedBlocks {
+        blocks,
+        states,
+        keep,
+    }) = e.blocks.as_deref_mut()
+    else {
+        return;
+    };
+    let planned = states.clone();
+    record!(
+        h,
+        c,
+        s::GROWTH_BLOCKS,
+        ev::GrowthBlocksEvent {
+            world,
+            pos: pos(e.pos),
+            state,
+            player: u(e.player),
+            cause: e.cause,
+            feature: soulshale_abi::Str::new(e.key),
+            blocks: Items::new(blocks),
+            states: ItemsMut {
+                ptr: states.as_mut_ptr(),
+                len: states.len()
+            },
+            keep: ItemsMut {
+                ptr: keep.as_mut_ptr(),
+                len: keep.len()
+            }
+        }
+    );
+    // The lists are outside the record: a change in them counts as its change.
+    if keep.contains(&0) || *states != planned {
+        crate::events::bus::note_out_write();
+    }
 }
 
 /// The block events of a block's state changes; whether `e.kind` was one of them.
@@ -518,7 +568,8 @@ fn block_changes(
                     world,
                     pos: at,
                     old_state,
-                    new_state
+                    new_state,
+                    source: at
                 }
             );
         }
@@ -672,8 +723,9 @@ fn block_more(
                 conv.item(e.other_item),
                 conv.items(e.item),
             );
+            let before = conv.snbt(item);
             let slot = conv.items_slot();
-            record!(
+            let r = record!(
                 h,
                 c,
                 kind,
@@ -687,7 +739,12 @@ fn block_more(
                     drops_out: slot.record()
                 }
             );
-            if let Some(list) = slot.take() {
+            if kind == s::BLOCK_DISPENSE_ARMOR {
+                let now = conv.snbt(r.item);
+                if now != before {
+                    e.item_out = Some(now.unwrap_or_else(|| "{}".to_owned()));
+                }
+            } else if let Some(list) = slot.take() {
                 e.item_out = Some(list);
             }
         }
@@ -700,7 +757,8 @@ fn block_more(
                 ev::SculkBloomEvent {
                     world,
                     pos: at,
-                    charge: int(e.value)
+                    charge: int(e.value),
+                    start: block_at(e.to.pos),
                 }
             );
             e.value = i64::from(r.charge.max(0));
@@ -883,10 +941,16 @@ fn block_items(
                     pos: at,
                     entity: u(e.entity),
                     item,
-                    raise: flag(e.flags, 1)
+                    raise: Bool::from(e.value > 0),
+                    levels: int(e.value)
                 }
             );
-            set_flag(&mut e.flags, 1, r.raise);
+            // `raise` alone says no, or one level where none was due.
+            e.value = i64::from(match (e.value > 0, r.raise != 0) {
+                (true, false) => 0,
+                (false, true) => r.levels.max(1),
+                _ => r.levels,
+            });
         }
         _ => return false,
     }

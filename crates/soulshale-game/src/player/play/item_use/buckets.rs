@@ -51,6 +51,20 @@ pub(crate) fn mob_bucket_kind(id: soulshale_data::item::ItemId) -> Option<crate:
     }
 }
 
+/// The block that takes the fluid of the bucket the player empties at `place_pos`.
+fn emptying_block(
+    ctx: &PlayContext<'_>,
+    fluid: soulshale_data::block::BlockId,
+    place_pos: BlockPos,
+    clicked: (BlockPos, Direction),
+) -> Option<BlockPos> {
+    let Some(level) = ctx.level.level() else {
+        return Some(place_pos);
+    };
+    let (player, sneaking) = (ctx.actor.entity, ctx.actor.sneaking);
+    crate::block::dispenser::emptying_target(level, player, fluid, place_pos, clicked, sneaking)
+}
+
 /// `BucketItem.use` (and `MobBucketItem`).
 pub(super) fn bucket(
     ctx: &mut PlayContext<'_>,
@@ -74,10 +88,10 @@ pub(super) fn bucket(
     }
     let sneaking = ctx.actor.sneaking;
     let (hooks, uuid, creative) = (ctx.hooks, ctx.actor.uuid, ctx.actor.creative());
-    let Some(level) = ctx.level.level_mut() else {
+    if ctx.level.level_mut().is_none() {
         return Used::Pass;
-    };
-    let clicked = level.block(pos);
+    }
+    let clicked = ctx.level.block(pos);
     let fluid = match content {
         Content::Lava => Some(blocks::LAVA),
         // `MobBucketItem` of `Fluids.EMPTY`: nothing is placed.
@@ -95,16 +109,21 @@ pub(super) fn bucket(
     } else {
         ItemStack::new(items::BUCKET.0, 1)
     };
-    if content != Content::Empty {
+    // Paper asks once a block takes the fluid, and names that one.
+    let target = match fluid {
+        Some(fluid) => emptying_block(ctx, fluid, place_pos, (pos, face)),
+        None => (content != Content::Empty).then_some(place_pos),
+    };
+    if let Some(block) = target {
         let event = BucketUse {
             hooks,
             player: uuid,
             hand,
             fill: false,
-            block: place_pos,
+            block,
             clicked: (pos, face),
         };
-        match event.fire(level, &stack, result) {
+        match event.fire(ctx.hook_world(), &stack, result) {
             Some(r) => result = r,
             None => return Used::Cancelled,
         }
@@ -114,28 +133,38 @@ pub(super) fn bucket(
     {
         // `MobBucketItem.emptyContents` without a fluid: only the empty sound.
         let sound = sound_id(mob_bucket_sound(kind));
-        level.play_block_sound(player, place_pos, sound, SOUND_NEUTRAL, 1.0, 1.0);
+        if let Some(level) = ctx.level.level_mut() {
+            level.play_block_sound(player, place_pos, sound, SOUND_NEUTRAL, 1.0, 1.0);
+        }
         true
     } else {
         fluid.is_some_and(|fluid| {
-            crate::block::dispenser::empty_bucket_contents_by(
-                level,
-                player,
-                fluid,
-                place_pos,
-                Some((pos, face)),
-                sneaking,
-                match content {
-                    Content::Mob(kind) => Some(mob_bucket_sound(kind)),
-                    _ => None,
-                },
-            )
+            ctx.lend_level(|level| {
+                level.level_mut().is_some_and(|level| {
+                    crate::block::dispenser::empty_bucket_contents_by(
+                        level,
+                        player,
+                        fluid,
+                        place_pos,
+                        Some((pos, face)),
+                        sneaking,
+                        match content {
+                            Content::Mob(kind) => Some(mob_bucket_sound(kind)),
+                            _ => None,
+                        },
+                    )
+                })
+            })
         })
     };
     if emptied {
         if let Content::Mob(kind) = content {
-            release_mob(level, kind, &stack, place_pos);
-            level.game_event_at(player, events().entity_place, place_pos);
+            ctx.lend_level(|level| {
+                if let Some(level) = level.level_mut() {
+                    release_mob(level, kind, &stack, place_pos);
+                    level.game_event_at(player, events().entity_place, place_pos);
+                }
+            });
         }
         if fluid.is_some() {
             ctx.trigger_at(TriggerKind::PLACED_BLOCK, place_pos, |state| {
@@ -147,7 +176,7 @@ pub(super) fn bucket(
         return Used::Success;
     }
     if content == Content::Empty {
-        let state = level.block(pos);
+        let state = ctx.level.block(pos);
         let mut taken = None;
         if let Some(filled) = fill_result(state, creative) {
             let event = BucketUse {
@@ -158,13 +187,17 @@ pub(super) fn bucket(
                 block: pos,
                 clicked: (pos, face),
             };
-            match event.fire(level, &stack, ItemStack::new(filled.0, 1)) {
+            match event.fire(ctx.hook_world(), &stack, ItemStack::new(filled.0, 1)) {
                 Some(r) => taken = Some(r),
                 None => return Used::Cancelled,
             }
         }
         if let Some(taken) = taken
-            && crate::block::dispenser::pickup_block(level, pos, creative).is_some()
+            && ctx.lend_level(|level| {
+                level.level_mut().is_some_and(|level| {
+                    crate::block::dispenser::pickup_block(level, pos, creative).is_some()
+                })
+            })
         {
             used_stat(ctx, stack.item);
             let sound = pickup_sound(state);
@@ -180,8 +213,12 @@ pub(super) fn bucket(
                     1.0,
                     1.0,
                 );
-                level.game_event_at(player, events().fluid_pickup, pos);
             }
+            ctx.lend_level(|level| {
+                if let Some(level) = level.level_mut() {
+                    level.game_event_at(player, events().fluid_pickup, pos);
+                }
+            });
             filled_result(ctx, hand, taken.clone());
             ctx.trigger(Event::Item(TriggerKind::FILLED_BUCKET, taken));
             return Used::Success;
@@ -262,28 +299,27 @@ struct BucketUse<'h> {
 impl BucketUse<'_> {
     /// Fires the event: `None` when a handler cancelled it, else the stack the hand holds
     /// afterwards (`result`, or what a handler put in its place).
-    fn fire(&self, level: &Level, bucket: &ItemStack, result: ItemStack) -> Option<ItemStack> {
+    fn fire(
+        &self,
+        world: crate::hooks::HookWorld<'_>,
+        bucket: &ItemStack,
+        result: ItemStack,
+    ) -> Option<ItemStack> {
         let kind = crate::hooks::EventKind::PlayerBucket;
         let (clicked, face) = self.clicked;
-        let event = crate::player::player_event(
-            self.hooks,
-            crate::hooks::HookWorld::of(level),
-            kind,
-            self.player,
-            |e| {
-                e.cause = u32::from(self.fill);
-                e.flags = u32::from(self.hand == Hand::OffHand);
-                e.pos = self.block;
-                e.from = crate::hooks::Place::at(Vec3::new(
-                    f64::from(clicked.x),
-                    f64::from(clicked.y),
-                    f64::from(clicked.z),
-                ));
-                e.extra = face_code(face);
-                e.item = crate::hooks::item_snbt(bucket);
-                e.other_item = crate::hooks::item_snbt(&result);
-            },
-        );
+        let event = crate::player::player_event(self.hooks, world, kind, self.player, |e| {
+            e.cause = u32::from(self.fill);
+            e.flags = u32::from(self.hand == Hand::OffHand);
+            e.pos = self.block;
+            e.from = crate::hooks::Place::at(Vec3::new(
+                f64::from(clicked.x),
+                f64::from(clicked.y),
+                f64::from(clicked.z),
+            ));
+            e.extra = face_code(face);
+            e.item = crate::hooks::item_snbt(bucket);
+            e.other_item = crate::hooks::item_snbt(&result);
+        });
         match event {
             None => Some(result),
             Some(e) if e.cancelled => None,

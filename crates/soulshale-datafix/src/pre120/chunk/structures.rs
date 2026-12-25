@@ -129,9 +129,10 @@ fn template_renames(start: &mut Compound) -> Fix {
     Ok(())
 }
 
-/// The piece id and template renames of a structure id of 1.13.
+/// `ChunkStructuresTemplateRenameFix.RENAMES`: the piece id and its template renames of a
+/// structure id of 1.13.
 #[allow(clippy::type_complexity, reason = "a table")]
-fn template_renames_of(
+pub(in crate::pre120) fn template_renames_of(
     structure: &str,
 ) -> Option<(&'static str, &'static [(&'static str, &'static str)])> {
     Some(match structure {
@@ -678,7 +679,7 @@ fn configured_key(key: &str, biomes: &[&str]) -> Result<String, crate::pre120::R
             .map(|(_, to)| *to);
         if let Some(mapped) = mapped {
             match matches.iter_mut().find(|(m, _)| *m == mapped) {
-                Some((_, count)) => *count += 1,
+                Some((_, count)) => *count = count.saturating_add(1),
                 None => matches.push((mapped, 1)),
             }
         }

@@ -12,17 +12,20 @@
 //! - `VEHICLE_ENTITY_COLLISION`: `entity` the vehicle, `other` the entity, `flags` the
 //!   `vehicle_collision` bits (out).
 //! - `PREPARE_RESULT`: `entity` the player, `key` the menu type, `item` the result (`item_out`).
+//! - `TRADE_RESULT_UPDATE`: `entity` the player, `key` `minecraft:merchant`, `item` the result.
 //! - `ENCHANT_PREPARE`: `entity` the player, `pos` the table, `item` the item, `value` the
 //!   bookshelves, `text` the offers as `enchantment level cost;...` (an empty enchantment for
 //!   none; a changed list goes back as the text in the same form).
 //! - `FURNACE_START_SMELT`, `CAMPFIRE_START`, `BREWING_START`: `pos`, `state`, `item` the
 //!   input, `key` the recipe, `value` the ticks (out).
-//! - `CAMPFIRE_COOK`: `pos`, `state`, `other_item` the input, `item` the result (`item_out`).
+//! - `CAMPFIRE_COOK`: `pos`, `state`, `other_item` the input, `item` the result (`item_out`),
+//!   `key` the recipe.
 //! - `BREWING_FUEL`: `pos`, `item` the fuel, `value` the power (out), `flags` 1 consume (out).
 //! - `INVENTORY_PICKUP_ITEM`: `from.pos` the hopper's centre or minecart's position, `entity`
 //!   the hopper minecart (0 for a hopper), `other` the item entity, `item` its stack.
 //! - `HOPPER_SEARCH`: `pos` the hopper, `to.pos` the block searched (out), `flags` the
 //!   `hopper_search` bits (out).
+//! - `MENU_LOCK`: `entity` the player, `pos` the block, `flags` 1 allowed, 2 notify (out).
 //! - `CRAFTER_CRAFT`: `pos`, `key` the recipe, `item` the result (`item_out`).
 //! - `INVENTORY_CREATIVE`: `entity` the player, `value` the slot, `item` the stack
 //!   (`item_out`).
@@ -136,6 +139,19 @@ pub(crate) fn fire(
             );
             take_item(e, conv, before.as_deref(), r.result);
         }
+        event::TRADE_RESULT_UPDATE => {
+            let result = conv.item(e.item);
+            record!(
+                h,
+                c,
+                event::TRADE_RESULT_UPDATE,
+                ev::ResultPrepareEvent {
+                    player: u(e.entity),
+                    menu_type: s(e.key),
+                    result
+                }
+            );
+        }
         event::ENCHANT_PREPARE => enchant_prepare(e, text, c, conv, h),
         event::FURNACE_START_SMELT | event::CAMPFIRE_START | event::BREWING_START => {
             let (state, input) = (conv.state_or(e.block_state, e.state), conv.item(e.item));
@@ -171,7 +187,8 @@ pub(crate) fn fire(
                     pos: pos(e.pos),
                     state,
                     input,
-                    result
+                    result,
+                    recipe: soulshale_abi::Str::new(e.key),
                 }
             );
             take_item(e, conv, before.as_deref(), r.result);
@@ -217,7 +234,8 @@ fn vehicle(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>
                     vehicle,
                     attacker: u(e.other),
                     damage_type: Conv::key(e.key),
-                    damage: e.amount
+                    damage: e.amount,
+                    direct: u(e.source)
                 }
             );
             if e.kind == event::VEHICLE_DAMAGE && r.damage.is_finite() {
@@ -304,6 +322,22 @@ fn containers(
                 f64::from(r.search.z),
             ];
             e.flags = r.flags;
+        }
+        event::MENU_LOCK => {
+            let world = conv.world(e.world);
+            let r = record!(
+                h,
+                c,
+                event::MENU_LOCK,
+                ev::MenuLockEvent {
+                    player: u(e.entity),
+                    world,
+                    pos: pos(e.pos),
+                    allowed: bool_of(e.flags, 1),
+                    notify: bool_of(e.flags, 2)
+                }
+            );
+            e.flags = with_bit(with_bit(0, 1, r.allowed), 2, r.notify);
         }
         event::CRAFTER_CRAFT => {
             let (world, result) = (conv.world(e.world), conv.item(e.item));

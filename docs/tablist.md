@@ -12,15 +12,17 @@ per tick.
 
 ## Install it
 
-1. Download `soulshale-<version>-mc<minecraft>-tablist.soul` from the release of your server's
-   version (it holds the plugin for every system) and put it into the server's `plugins/`
+1. Download `soulshale-<version>-mc<minecraft>-tablist.soul` from the
+   [plugin release](https://github.com/hthoene/soulshale-tablist/releases) matching your server's
+   version (through Beta.34, use the [server release](https://github.com/hthoene/soulshale/releases)).
+   Put the package for all supported systems into the server's `plugins/`
    folder. Plugins need `plugins.enabled` (on by default); on Linux the server starts
    `soulshale-gnu` for them, which the release archive holds.
 2. Restart the server. The first numbers appear 5 seconds after the start, then every
    `interval` seconds.
 
-To build it yourself: `cargo build --release -p soulshale-tablist`, then put
-`plugins/soulshale-tablist/plugin.toml` and the library (`libsoulshale_tablist.so`,
+Run `cargo build --locked --release` in the [plugin repository](https://github.com/hthoene/soulshale-tablist), then put
+`plugin.toml` and the library (`libsoulshale_tablist.so`,
 `soulshale_tablist.dll` or `libsoulshale_tablist.dylib`) into `plugins/soulshale-tablist/` of the
 server folder.
 

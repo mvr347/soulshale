@@ -11,9 +11,8 @@ use crate::syntax::{AttributeOp, ExperienceOp};
 use soulshale_command::error::CommandError;
 use soulshale_command::{Arg as ErrArg, Args};
 use soulshale_data::registry::ATTRIBUTE;
-use soulshale_game::inventory_events::PlayerHooks;
 use soulshale_game::level::Level;
-use soulshale_game::player::{PlayerData, with_player_hooks};
+use soulshale_game::player::{Discoveries, PlayerData, with_recipe_events};
 use soulshale_protocol::text::{Arg, Component};
 use soulshale_world::entity::EntityId;
 
@@ -170,13 +169,16 @@ pub fn experience(
                 add_experience(level, id, amount, levels);
             });
             true
-        } else if let Some((level, id)) = env.target_level(player) {
-            set_experience(level, id, amount, levels)
         } else {
-            on_player(env, player, move |level, id| {
-                set_experience(level, id, amount, levels);
+            let here = env.in_target(player, |level, id| {
+                set_experience(level, id, amount, levels)
             });
-            true
+            here.unwrap_or_else(|| {
+                on_player(env, player, move |level, id| {
+                    set_experience(level, id, amount, levels);
+                });
+                true
+            })
         };
         tracker.track(&player.display(env.global), i32::from(changed));
     }
@@ -224,33 +226,36 @@ pub fn recipe(
     };
     let mut tracker = Tracker::<Component>::default();
     // Bukkit's `PlayerRecipeDiscoverEvent` per recipe given.
-    let kinds = [soulshale_game::hooks::EventKind::RecipeDiscover];
     let apply = move |data: Option<&soulshale_gamedata::GameData>,
                       p: &mut PlayerData,
-                      events: Option<PlayerHooks<'_>>,
+                      found: Option<&Discoveries>,
                       refs: &[&str]| {
         if give {
-            p.unlock_recipes(data, events, refs)
+            p.unlock_recipes(data, found, refs)
         } else {
             p.lock_recipes(data, refs)
         }
     };
     for player in &players {
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let here = env.target_level(player).and_then(|(level, id)| {
-            with_player_hooks(&mut level.entities, id, &kinds, |p, ev| {
-                apply(level_data.as_deref(), p, ev, &refs)
+        let here = env.in_target(player, |level, id| {
+            let data = level_data.as_deref();
+            let given = if give { refs.clone() } else { Vec::new() };
+            with_recipe_events(level, id, data, &given, |p, found| {
+                apply(data, p, found, &refs)
             })
         });
-        let changed = if let Some(changed) = here {
+        let changed = if let Some(changed) = here.flatten() {
             changed
         } else {
             let list = ids.clone();
             let job_data = level_data.clone();
             super::items::on_player(env, player, move |level, id| {
                 let refs: Vec<&str> = list.iter().map(String::as_str).collect();
-                with_player_hooks(&mut level.entities, id, &kinds, |p, ev| {
-                    apply(job_data.as_deref(), p, ev, &refs)
+                let data = job_data.as_deref();
+                let given = if give { refs.clone() } else { Vec::new() };
+                with_recipe_events(level, id, data, &given, |p, found| {
+                    apply(data, p, found, &refs)
                 });
             });
             ids.len()

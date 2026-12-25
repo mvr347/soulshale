@@ -2,6 +2,7 @@
 //! their time, weather and game rules (as `/time`, `/weather` and `/gamerule` change them),
 //! spawn, border, explosions, ray traces and the physics queries of the movement checks.
 
+use soulshale_data::names;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,6 +17,7 @@ use soulshale_abi::{
     Aabb, BlockPos as AbiPos, Key, Location, Str, Uuid, Value, Vec3, WorldHandle, status,
 };
 use soulshale_data::registry::qualify;
+use soulshale_game::block::PlanError;
 use soulshale_game::survival::{Rule, RuleType};
 use soulshale_plugin_host::WorldCreator;
 use soulshale_plugin_host::api::{
@@ -29,9 +31,13 @@ use super::{
 use crate::PluginFrame;
 use soulshale_server_state::WorldId;
 
-/// The server's shared state while it runs.
+/// The server's shared state while it runs; `NOT_FOUND` while it starts or stops, when no
+/// world is loaded (Paper answers `null` there).
 fn global(services: &Services) -> Result<Arc<dyn PluginFrame>> {
-    services.frame.upgrade().ok_or_else(Error::wrong_phase)
+    services
+        .frame
+        .upgrade()
+        .ok_or_else(|| Error::not_found("no world is loaded"))
 }
 
 /// The world of a current handle; [`status::NOT_FOUND`] for a stale or unknown one.
@@ -43,9 +49,7 @@ fn current(global: &dyn PluginFrame, world: WorldHandle) -> Result<WorldId> {
 
 /// Whether a position is finite and inside the world's coordinate limits.
 fn valid_pos(v: Vec3) -> bool {
-    [v.x, v.y, v.z]
-        .iter()
-        .all(|c| c.is_finite() && c.abs() < 3.0e7)
+    super::bounds::valid_position([v.x, v.y, v.z])
 }
 
 /// The world a plugin's record describes, checked.
@@ -105,12 +109,12 @@ fn bounds(global: &dyn PluginFrame, kind: &str) -> (i32, u32) {
         .systems
         .packs
         .loaded()
-        .and_then(|p| p.registry("minecraft:dimension_type"))
+        .and_then(|p| p.registry(names::registry::DIMENSION_TYPE))
         .and_then(|r| r.get(kind))
         .and_then(|e| serde_json::from_str(e.json.get()).ok());
     let field = |key: &str| json.as_ref()?.get(key)?.as_i64();
     let vanilla = match kind {
-        "minecraft:the_nether" | "minecraft:the_end" => (0, 256),
+        names::dimension_type::THE_NETHER | names::dimension_type::THE_END => (0, 256),
         _ => (-64, 384),
     };
     (
@@ -164,13 +168,21 @@ impl WorldsGlobal for Services {
         let pos = |p: AbiPos| soulshale_base::BlockPos::new(p.x, p.y, p.z);
         let placed = trees
             .plan_feature(name, pos(spec.origin), spec.seed, pos(min), states)
-            .ok_or_else(|| Error::not_found("unknown feature or invalid population area"))?;
+            .map_err(|e| match e {
+                PlanError::UnknownFeature => Error::not_found("no such tree-like feature"),
+                PlanError::InvalidArea => {
+                    Error::invalid("invalid population area, or an origin outside its middle chunk")
+                }
+            })?;
         feature_blocks(placed, out);
         Ok(())
     }
 
     fn list(&self, _caller: &Caller<'_>, out: &mut dyn FnMut(&WorldHandle)) -> Result<()> {
-        let global = global(self)?;
+        // No world while the server starts or stops: an empty list, as on Paper.
+        let Some(global) = self.frame.upgrade() else {
+            return Ok(());
+        };
         for index in 0..global.parts().world.dimensions.len() {
             if let Some(handle) = u32::try_from(index)
                 .ok()
@@ -207,6 +219,9 @@ impl WorldsGlobal for Services {
         }
         if folder.is_some() {
             flags |= world_flag::EXTRA;
+        }
+        if dims.is_flat(id) {
+            flags |= world_flag::FLAT;
         }
         let (min_y, height) = bounds(&*global, kind);
         // A plugin's dimension (not `minecraft:`) lives in the default world's dimension folder,
@@ -251,6 +266,7 @@ impl WorldsGlobal for Services {
             height,
             dimension_type: Str::new(kind),
             dimension_dir: Str::new(&dimension_dir),
+            uid: Uuid::from_u128(dims.uid(id)),
         });
         Ok(())
     }
@@ -259,14 +275,24 @@ impl WorldsGlobal for Services {
         let global = global(self)?;
         let dims = &global.parts().world.dimensions;
         let qualified = qualify(name);
-        let id = (0..dims.len())
-            .filter_map(|i| u16::try_from(i).ok().map(WorldId))
+        let ids = || (0..dims.len()).filter_map(|i| u16::try_from(i).ok().map(WorldId));
+        let id = ids()
             .find(|&id| {
                 dims.name(id) == Some(&*qualified)
                     || dims.folder(id).is_some_and(|f| f == name)
                     || (dims.folder(id).is_none()
                         && name == self.level_name
-                        && dims.name(id) == Some("minecraft:overworld"))
+                        && dims.name(id) == Some(names::dimension::OVERWORLD))
+            })
+            // Bukkit's names of the default world's Nether and End; a world really called so
+            // came first.
+            .or_else(|| {
+                let dimension = match name.strip_prefix(&*self.level_name)? {
+                    "_nether" => names::dimension::THE_NETHER,
+                    "_the_end" => names::dimension::THE_END,
+                    _ => return None,
+                };
+                ids().find(|&id| dims.folder(id).is_none() && dims.name(id) == Some(dimension))
             })
             .ok_or_else(|| Error::not_found(format!("no world {name}")))?;
         handle_of(&*global, u32::from(id.0)).ok_or_else(|| Error::not_found("no such world"))
@@ -318,8 +344,8 @@ impl WorldsGlobal for Services {
 
     fn weather(&self, _caller: &Caller<'_>, world: WorldHandle) -> Result<WeatherInfo> {
         let global = global(self)?;
-        current(&*global, world)?;
-        let data = global.parts().world.level.weather().clone();
+        let id = current(&*global, world)?;
+        let data = global.parts().world.values(id).weather().clone();
         let kind = match (data.raining, data.thundering) {
             (true, true) => weather::THUNDER,
             (true, false) => weather::RAIN,
@@ -347,14 +373,15 @@ impl WorldsGlobal for Services {
             return Err(Error::invalid("unknown weather or negative duration"));
         }
         let global = global(self)?;
-        current(&*global, world)?;
-        Ok(set_weather(&*global, kind, duration_ticks)?)
+        let id = current(&*global, world)?;
+        Ok(set_weather(&*global, id, kind, duration_ticks)?)
     }
 
     fn game_rule(&self, _caller: &Caller<'_>, world: WorldHandle, rule: &str) -> Result<String> {
         let global = global(self)?;
-        current(&*global, world)?;
-        game_rule(&*global, rule).ok_or_else(|| Error::not_found(format!("no game rule {rule}")))
+        let id = current(&*global, world)?;
+        game_rule(&*global, id, rule)
+            .ok_or_else(|| Error::not_found(format!("no game rule {rule}")))
     }
 
     fn set_game_rule(
@@ -365,8 +392,8 @@ impl WorldsGlobal for Services {
         value: &str,
     ) -> Result<()> {
         let global = global(self)?;
-        current(&*global, world)?;
-        Ok(set_game_rule(&*global, &self.live()?, rule, value)?)
+        let id = current(&*global, world)?;
+        Ok(set_game_rule(&*global, &self.live()?, id, rule, value)?)
     }
 
     fn view_distance(&self, _caller: &Caller<'_>, world: WorldHandle) -> Result<i32> {
@@ -385,7 +412,9 @@ impl WorldsGlobal for Services {
         let id = current(&*global, world)?;
         let distance = distance_of(distance)?;
         distances(&*global, id)?;
-        if !global.run_in_world(id, move |w| w.set_rule_view_distance(distance)) {
+        if !building(&*global, id)
+            && !global.run_in_world(id, move |w| w.set_rule_view_distance(distance))
+        {
             return Err(Error::wrong_phase());
         }
         global
@@ -412,7 +441,9 @@ impl WorldsGlobal for Services {
         let id = current(&*global, world)?;
         let distance = distance_of(distance)?;
         distances(&*global, id)?;
-        if !global.run_in_world(id, move |w| w.set_rule_simulation_distance(distance)) {
+        if !building(&*global, id)
+            && !global.run_in_world(id, move |w| w.set_rule_simulation_distance(distance))
+        {
             return Err(Error::wrong_phase());
         }
         global
@@ -448,14 +479,21 @@ impl WorldsGlobal for Services {
     }
 }
 
-/// The view and simulation distance of a loaded world.
+/// Whether the server still builds world `id` (`WORLD_INIT`): it takes the distances published
+/// for it when the handlers are done.
+fn building(global: &dyn PluginFrame, id: WorldId) -> bool {
+    let dimensions = &global.parts().world.dimensions;
+    dimensions.building_spawn(id).is_some() && !dimensions.is_loaded(id)
+}
+
+/// The view and simulation distance of a world that is loaded or built.
 fn distances(global: &dyn PluginFrame, id: WorldId) -> Result<(u8, u8)> {
     global
         .parts()
         .world
         .dimensions
         .distances(id)
-        .filter(|_| global.parts().world.dimensions.is_loaded(id))
+        .filter(|_| global.parts().world.dimensions.is_loaded(id) || building(global, id))
         .ok_or_else(|| Error::not_found("the world is not loaded"))
 }
 
@@ -472,7 +510,7 @@ fn distance_of(distance: i32) -> Result<u8> {
 fn area(b: Aabb) -> Result<[f64; 6]> {
     let a = [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z];
     let max = f64::from(query_limits::MAX_EXTENT);
-    let valid = a.iter().all(|v| v.is_finite() && v.abs() < 3.0e7)
+    let valid = super::bounds::valid_corners(&a)
         && (0..3).all(|i| a[i] <= a[i + 3] && a[i + 3] - a[i] <= max);
     valid
         .then_some(a)
@@ -580,8 +618,15 @@ fn collide_move(w: &impl ReadWorld, q: &MoveQuery) -> Result<MoveResult> {
 fn spawn(
     w: &(impl ReadWorld + Owned),
     server: Option<&soulshale_server_state::level::SpawnReader>,
+    own: Option<&soulshale_game::level::OwnSpawn>,
 ) -> Result<Location> {
-    let spawn = block_spawn::spawn(w.level()?, server).ok_or_else(Error::wrong_owner)?;
+    let spawn = match (w.level(), own) {
+        (Ok(level), _) => block_spawn::spawn(level, server),
+        // A view without the level (an entity's event) reads the spawn the level shares.
+        (Err(_), Some(own)) => own.get().or_else(|| server?.read()),
+        (Err(e), None) => return Err(e.into()),
+    }
+    .ok_or_else(Error::wrong_owner)?;
     let [x, y, z] = spawn.pos;
     Ok(Location {
         world: w.handle(),
@@ -593,7 +638,7 @@ fn spawn(
 
 impl WorldsRead for PluginWorld<'_> {
     fn spawn(&self, _world: WorldHandle) -> Result<Location> {
-        spawn(self, Some(self.1.parts().world.level.spawn_reader()))
+        spawn(self, Some(self.1.parts().world.level.spawn_reader()), None)
     }
 
     fn border(&self, _world: WorldHandle) -> Result<BorderInfo> {
@@ -639,11 +684,11 @@ impl WorldsRead for PluginWorld<'_> {
     }
 
     fn spawn_flags(&self, _world: WorldHandle) -> Result<u32> {
-        Ok(self.0.mobs().spawn_flags())
+        Ok(self.0.ports()?.mobs().spawn_flags())
     }
 
     fn bonus_chest(&self, _world: WorldHandle) -> Result<bool> {
-        Ok(self.0.mobs().bonus_chest())
+        Ok(self.0.ports()?.mobs().bonus_chest())
     }
 
     fn dragon_fight(&self, _world: WorldHandle) -> Result<DragonFightInfo> {
@@ -656,21 +701,20 @@ impl WorldsRead for PluginWorld<'_> {
 
     fn prop(&self, _world: WorldHandle, prop: u32) -> Result<Value> {
         if prop == world_prop::HARDCORE {
-            return Ok(super::world_queries::hardcore(self));
+            return super::world_queries::hardcore(self);
         }
         if prop == world_prop::DIFFICULTY {
             return Ok(super::entity_gaps::int(i64::from(
-                self.1.parts().world.level.difficulty().id(),
+                self.0.level().values.difficulty().id(),
             )));
         }
-        if let Some(flag) =
-            super::world_props::weather_flag(&self.1.parts().world.level.weather(), prop)
+        if let Some(flag) = super::world_props::weather_flag(&self.0.level().values.weather(), prop)
         {
             return Ok(flag);
         }
         if prop == world_prop::MAX_TNT_PER_TICK {
             return Ok(super::world_props::tnt_limit(
-                self.0.mobs().max_tnt_per_tick(),
+                self.0.ports()?.mobs().max_tnt_per_tick(),
             ));
         }
         super::world_props::get(self, prop)
@@ -688,17 +732,17 @@ impl WorldsRead for PluginWorld<'_> {
         occupancy: u32,
         out: &mut dyn FnMut(&PoiHit),
     ) -> Result<()> {
-        super::world_queries::poi(self.0.level(), center, radius, occupancy, out)
+        super::world_queries::poi(self.0.entities(), center, radius, occupancy, out)
     }
 
     fn clock(&self, _world: WorldHandle, clock: Key) -> Result<ClockInfo> {
-        super::world_queries::clock(self.1, clock)
+        super::world_queries::clock(&self.0.level().values, clock)
     }
 }
 
 impl WorldsRead for LevelView<'_> {
     fn spawn(&self, _world: WorldHandle) -> Result<Location> {
-        spawn(self, self.spawn)
+        spawn(self, self.spawn, self.own_spawn)
     }
 
     fn border(&self, _world: WorldHandle) -> Result<BorderInfo> {
@@ -775,7 +819,7 @@ impl WorldsRead for LevelView<'_> {
         occupancy: u32,
         out: &mut dyn FnMut(&PoiHit),
     ) -> Result<()> {
-        super::world_queries::poi(self.level()?, center, radius, occupancy, out)
+        super::world_queries::poi(self.entities()?, center, radius, occupancy, out)
     }
 
     /// The clocks are the server's, which a view while the world ticks does not reach.
@@ -834,7 +878,7 @@ impl WorldsWrite for PluginWorld<'_> {
                 "the spawn is not finite or outside the world",
             ));
         }
-        block_spawn::set_spawn(self, [to.pos.x, to.pos.y, to.pos.z], to.yaw, to.pitch);
+        block_spawn::set_spawn(self, [to.pos.x, to.pos.y, to.pos.z], to.yaw, to.pitch)?;
         Ok(())
     }
 
@@ -876,28 +920,7 @@ impl WorldsWrite for PluginWorld<'_> {
     }
 
     fn strike_lightning(&mut self, _world: WorldHandle, pos: Vec3, flags: u32) -> Result<Uuid> {
-        if !valid_pos(pos) || flags & !lightning_flag::VISUAL_ONLY != 0 {
-            return Err(Error::invalid("invalid lightning strike"));
-        }
-        let level = self.0.level_mut();
-        let at = soulshale_base::Vec3::new(pos.x, pos.y, pos.z);
-        let visual = flags & lightning_flag::VISUAL_ONLY != 0;
-        if !soulshale_game::lightning::may_strike(
-            level,
-            at,
-            visual,
-            soulshale_abi::events::lightning_cause::CUSTOM,
-        ) {
-            return Err(Error::new(status::ERROR, "a plugin cancelled the strike"));
-        }
-        let bolt =
-            soulshale_game::lightning::spawn(level, at, flags & lightning_flag::VISUAL_ONLY != 0);
-        level
-            .entities
-            .store
-            .get(bolt)
-            .map(|e| Uuid::from_u128(e.uuid()))
-            .ok_or_else(|| Error::new(status::ERROR, "the bolt was not spawned"))
+        strike_lightning(self.0.level_mut(), pos, flags, None)
     }
 
     fn place_feature(
@@ -908,11 +931,10 @@ impl WorldsWrite for PluginWorld<'_> {
     ) -> Result<()> {
         let known = feature_flag::SEEDED | feature_flag::CAPTURE;
         let o = spec.origin;
+        super::bounds::valid_block(o)?;
         let level = self.0.level_mut();
         if (spec.size as usize) < size_of::<FeatureSpec>()
             || spec.flags & !known != 0
-            || o.x.unsigned_abs() >= 30_000_000
-            || o.z.unsigned_abs() >= 30_000_000
             || o.y < level.min_y()
             || o.y > level.max_y()
         {
@@ -973,11 +995,11 @@ impl WorldsWrite for PluginWorld<'_> {
     }
 
     fn set_clock(&mut self, _world: WorldHandle, clock: Key, info: &ClockInfo) -> Result<()> {
-        super::world_queries::set_clock(self.1, clock, info)
+        super::world_queries::set_clock(self.1, self.0.id(), clock, info)
     }
 
     fn structure_at(&mut self, _world: WorldHandle, pos: AbiPos, structure: &str) -> Result<bool> {
-        super::world_queries::structure_at(self, pos, structure)
+        super::world_queries::structure_at(self.0.level(), pos, structure)
     }
 }
 
@@ -989,21 +1011,49 @@ impl WorldsWrite for LevelView<'_> {
         forced: bool,
     ) -> Result<Location> {
         // Validation can load chunks, but is not a block write by the plugin.
-        let level = self
-            .play
-            .as_deref_mut()
-            .and_then(|play| play.level_mut())
-            .ok_or_else(Error::wrong_owner)?;
-        super::world_props::respawn_position(level, world, at, forced)
+        if let Some(level) = self.play_mut().and_then(|play| play.level_mut()) {
+            return super::world_props::respawn_position(level, world, at, forced);
+        }
+        let level = self.level().map_err(Error::code)?;
+        super::world_props::respawn_position_loaded(level, world, at, forced)
+    }
+
+    /// The rod search reads the level; the search around (without `rod_only`) may draw from
+    /// the level's random, which needs the world.
+    fn lightning_target(
+        &mut self,
+        _world: WorldHandle,
+        pos: AbiPos,
+        rod_only: bool,
+    ) -> Result<Value> {
+        if !rod_only {
+            return Err(Error::wrong_owner());
+        }
+        let level = self.level().map_err(Error::code)?;
+        Ok(super::world_props::lightning_rod(level, pos))
+    }
+
+    fn structure_at(&mut self, _world: WorldHandle, pos: AbiPos, structure: &str) -> Result<bool> {
+        super::world_queries::structure_at(self.level().map_err(Error::code)?, pos, structure)
+    }
+
+    fn locate_structure(
+        &mut self,
+        _world: WorldHandle,
+        from: AbiPos,
+        structure: &str,
+        radius: i32,
+        skip_known: bool,
+    ) -> Result<StructureHit> {
+        let tags = self.tags.ok_or_else(Error::wrong_owner)?.current();
+        let level = self.level().map_err(Error::code)?;
+        world_extras::locate_structure_in(level, &tags, from, structure, radius, skip_known)
     }
 
     fn set_prop(&mut self, _world: WorldHandle, prop: u32, value: &Value) -> Result<()> {
-        match self.weather() {
-            Some(weather) if matches!(prop, world_prop::RAINING | world_prop::THUNDERING) => {
-                let mut data = weather
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                super::world_props::set_weather_flag(&mut data, prop, value)
+        match self.values() {
+            Some(values) if matches!(prop, world_prop::RAINING | world_prop::THUNDERING) => {
+                super::world_props::set_weather_flag(&mut values.weather(), prop, value)
             }
             _ => Err(Error::wrong_owner()),
         }
@@ -1023,7 +1073,7 @@ impl WorldsWrite for LevelView<'_> {
     }
 }
 
-// --- Time, weather and game rules (server-wide) -------------------------------------------
+// --- Time, weather and game rules of a world -----------------------------------------------
 
 /// The default clock of a world (`getDefaultClock`).
 fn world_clock(global: &dyn PluginFrame, world: u32) -> Option<usize> {
@@ -1037,15 +1087,13 @@ fn world_clock(global: &dyn PluginFrame, world: u32) -> Option<usize> {
 /// The total ticks of a world's default clock; 0 for a world whose dimension type has none
 /// (`Level.getDefaultClockTime`: the Nether, the End).
 pub(super) fn world_time(global: &dyn PluginFrame, world: u32) -> Option<i64> {
-    global
-        .parts()
-        .world
-        .dimensions
-        .name(WorldId(u16::try_from(world).ok()?))?;
+    let parts = global.parts();
+    let id = WorldId(u16::try_from(world).ok()?);
+    parts.world.dimensions.name(id)?;
     let Some(clock) = world_clock(global, world) else {
         return Some(0);
     };
-    Some(global.parts().world.level.clocks().total_ticks(clock))
+    Some(parts.world.values(id).clocks().total_ticks(clock))
 }
 
 /// `/time set` on a world's default clock.
@@ -1055,19 +1103,21 @@ pub(super) fn set_world_time(
     time: i64,
 ) -> std::result::Result<(), i32> {
     let clock = world_clock(global, world).ok_or(status::NOT_FOUND)?;
-    global
-        .parts()
+    let world = WorldId(u16::try_from(world).map_err(|_| status::NOT_FOUND)?);
+    let parts = global.parts();
+    parts
         .world
-        .level
+        .values(world)
         .clocks()
         .set_total_ticks(clock, time);
-    soulshale_command_exec::clock_changed(&global.parts(), clock);
+    soulshale_command_exec::clock_changed(&parts, world, clock);
     Ok(())
 }
 
 /// `/weather`.
 pub(super) fn set_weather(
     global: &dyn PluginFrame,
+    world: WorldId,
     kind: u32,
     duration: i32,
 ) -> std::result::Result<(), i32> {
@@ -1078,7 +1128,12 @@ pub(super) fn set_weather(
         weather::THUNDER => Weather::Thunder,
         _ => return Err(status::INVALID_ARGUMENT),
     };
-    soulshale_command_exec::set_weather(&global.parts(), kind, (duration >= 0).then_some(duration));
+    soulshale_command_exec::set_weather(
+        &global.parts(),
+        world,
+        kind,
+        (duration >= 0).then_some(duration),
+    );
     Ok(())
 }
 
@@ -1088,15 +1143,16 @@ fn rule(name: &str) -> Option<Rule> {
 }
 
 /// `/gamerule <rule>`.
-pub(super) fn game_rule(global: &dyn PluginFrame, name: &str) -> Option<String> {
+pub(super) fn game_rule(global: &dyn PluginFrame, world: WorldId, name: &str) -> Option<String> {
     let rule = rule(name)?;
-    Some(rule.serialize(global.parts().world.level.rules().get(rule)))
+    Some(rule.serialize(global.parts().world.values(world).rules.get(rule)))
 }
 
 /// `/gamerule <rule> <value>`.
 pub(super) fn set_game_rule(
     global: &dyn PluginFrame,
     frame: &std::sync::Arc<dyn crate::PluginFrame>,
+    world: WorldId,
     name: &str,
     value: &str,
 ) -> std::result::Result<(), i32> {
@@ -1113,7 +1169,40 @@ pub(super) fn set_game_rule(
             .filter(|v| (min..=max).contains(v))
             .ok_or(status::INVALID_ARGUMENT)?,
     };
-    global.parts().world.level.rules_mut().set(rule, value);
-    soulshale_command_exec::on_game_rule_changed(&global.parts(), &**frame, rule, value);
+    global.parts().world.values(world).rules.set(rule, value);
+    soulshale_command_exec::on_game_rule_changed(&global.parts(), &**frame, world, rule, value);
     Ok(())
+}
+
+/// `World.strikeLightning` (`strikeLightningEffect` with [`lightning_flag::VISUAL_ONLY`]): the
+/// bolt's UUID, `uuid` when a queued strike gave it out already. A strike a plugin cancels
+/// adds no bolt but answers one, as Paper returns the bolt it did not add.
+pub(super) fn strike_lightning(
+    level: &mut soulshale_game::level::Level,
+    pos: Vec3,
+    flags: u32,
+    uuid: Option<u128>,
+) -> Result<Uuid> {
+    if !valid_pos(pos) || flags & !lightning_flag::VISUAL_ONLY != 0 {
+        return Err(Error::invalid("invalid lightning strike"));
+    }
+    let at = soulshale_base::Vec3::new(pos.x, pos.y, pos.z);
+    let visual = flags & lightning_flag::VISUAL_ONLY != 0;
+    let strike = soulshale_game::lightning::Bolt {
+        uuid,
+        ..soulshale_game::lightning::Bolt::of(
+            visual,
+            soulshale_abi::events::lightning_cause::CUSTOM,
+        )
+    };
+    let bolt = match soulshale_game::lightning::strike_at(level, at, strike) {
+        Ok(bolt) => bolt,
+        Err(refused) => return Ok(Uuid::from_u128(refused)),
+    };
+    level
+        .entities
+        .store
+        .get(bolt)
+        .map(|e| Uuid::from_u128(e.uuid()))
+        .ok_or_else(|| Error::new(status::ERROR, "the bolt was not spawned"))
 }

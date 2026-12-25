@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use super::{Server, command_limits, lent};
+use soulshale_plugin_host::SwitchReply;
+
+use super::{Server, lent};
 use crate::commands::plugin_manager::{Reply, reload_summary};
 
 /// The running reload: who to answer.
@@ -49,8 +51,19 @@ impl Server {
         }
     }
 
-    /// Per tick after the plugins' global tasks: ends a reload whose loading is done, then
-    /// adds the commands plugins registered late.
+    /// Turns a native plugin off ([`soulshale_plugin_host::PluginHost::turn_off`]).
+    pub(crate) fn turn_plugin_off(
+        &mut self,
+        id: &str,
+        reply: SwitchReply,
+    ) -> Result<Option<String>, String> {
+        let plugins = self.global.plugin.plugins.clone();
+        plugins.turn_off(id, &mut lent::LentWorlds::new(self), reply)
+    }
+
+    /// Per tick after the plugins' global tasks: ends a reload whose loading is done, goes on
+    /// with the plugins that are being turned on or off, then adds the commands plugins
+    /// registered late.
     pub(super) fn plugin_reload_tick(&mut self) {
         if self.plugin_reload.is_some() {
             let global = Arc::clone(&self.global);
@@ -71,7 +84,10 @@ impl Server {
                 }
             }
         }
-        // A removed child plugin's commands leave the tree (`hosting.remove_child`).
+        let global = Arc::clone(&self.global);
+        let plugins = &global.plugin.plugins;
+        plugins.finish_switches(&mut lent::LentWorlds::new(self));
+        // The commands of a plugin that was removed or turned off leave the tree.
         if self.global.plugin.plugins.take_commands_rebuild() {
             self.rebuild_commands();
         }
@@ -81,12 +97,10 @@ impl Server {
     /// Builds the command tree anew (the restarted plugin's old commands leave it) and sends
     /// it to every player.
     fn rebuild_commands(&self) {
-        let mut commands =
-            crate::commands::build_dispatcher(command_limits(&self.config), &self.config);
-        crate::plugins::command_tree::register(
-            &mut commands,
+        let commands = super::builder::command_tree(
+            &self.config,
             &self.global.plugin.plugins.command_trees(),
-            soulshale_command_exec::syntax::CommandId::Plugin,
+            &self.global.systems.blocked,
         );
         *self
             .global
@@ -95,7 +109,11 @@ impl Server {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(commands);
         for player in self.global.roster.players.snapshot() {
-            crate::commands::permissions_changed(&self.global.parts(), &*self.frame, player.uuid.0);
+            crate::commands::listed_permissions_changed(
+                &self.global.parts(),
+                &*self.frame,
+                &player,
+            );
         }
     }
 }

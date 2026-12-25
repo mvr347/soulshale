@@ -15,6 +15,7 @@ pub mod ai;
 pub mod anger;
 
 use crate::actions::{Game, LightningActions};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
@@ -507,7 +508,7 @@ fn on_receive_vibration(
             ents,
             env,
             id,
-            "minecraft:entity.warden.tendril_clicks",
+            names::sound_event::ENTITY_WARDEN_TENDRIL_CLICKS,
             5.0,
             pitch,
         );
@@ -842,7 +843,7 @@ pub fn after_hurt(ents: &mut Entities, env: &mut Env<'_>, target: EntityId, sour
 pub fn death_loot(m: &mut MobData, killed_by_player: bool) -> Vec<crate::item::ItemStack> {
     let _ = (m, killed_by_player);
     soulshale_data::registry::ITEM
-        .id("minecraft:sculk_catalyst")
+        .id(names::item::SCULK_CATALYST)
         .map(|id| vec![crate::item::ItemStack::new(id, 1)])
         .unwrap_or_default()
 }
@@ -868,10 +869,15 @@ pub fn save(s: &State, out: &mut Compound) {
 pub fn load(s: &mut State, tag: &Compound) {
     if let Some(Tag::Compound(a)) = tag.get("anger") {
         s.anger.load(a);
+    } else {
+        s.anger = AngerManagement::default();
     }
     if let Some(Tag::Compound(l)) = tag.get("listener") {
         s.vibration = VibrationData::load(l, |_| None);
         s.vibration_uuids = crate::block::sculk_vibration::LoadedUuids::of(l);
+    } else {
+        s.vibration = VibrationData::default();
+        s.vibration_uuids = None;
     }
 }
 
@@ -980,6 +986,8 @@ fn spawn_emerging(level: &mut Level, pos: BlockPos) -> bool {
         || crate::mob::physics::contains_any_liquid(level, &aabb)
         || !crate::mob::physics::no_collision(&level.view(), &aabb, &mut scratch)
     {
+        // The rejected warden was created all the same: its entity id is taken.
+        let _ = level.network_ids().next();
         return false;
     }
     let uuid = crate::seeds::new_uuid(&level.seeds);

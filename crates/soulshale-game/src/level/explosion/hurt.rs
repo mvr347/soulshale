@@ -1,6 +1,7 @@
 //! Entity damage and knockback of explosions, with the exposure raycasts.
 
 use crate::actions::{DecorationActions, Game, ItemEntityActions, MobActions, MobBoss};
+use soulshale_data::names;
 
 use super::super::Level;
 use super::{ExplosionHurt, ExplosionStyle, Shapes};
@@ -24,6 +25,25 @@ struct Blast {
     player_wind_charge: bool,
 }
 
+impl Blast {
+    /// `amount` damage to `target` (through the dragon part `part`), for the mob system.
+    fn hurt(&self, target: EntityId, amount: f32, part: Option<usize>) -> ExplosionHurt {
+        ExplosionHurt {
+            target,
+            amount,
+            source: self.source,
+            indirect: self.indirect,
+            center: self.center,
+            blocklike: self.destroys && !self.wind,
+            wind: self.wind,
+            bad_respawn_point: self.style.bad_respawn_point,
+            block: None,
+            damage: self.style.damage,
+            part,
+        }
+    }
+}
+
 /// An entity in range of an explosion: its kind, position, box and scaled distance.
 #[derive(Clone, Copy)]
 struct Target {
@@ -36,7 +56,9 @@ struct Target {
 
 impl Level {
     /// `hurtEntities`: queues the damage of the living entities in range and pushes the
-    /// entities away; players get their knockback with the explosion packet instead.
+    /// entities away; players get their knockback with the explosion packet instead. Entities
+    /// made after `spared` are left alone.
+    #[allow(clippy::too_many_arguments, reason = "Vanilla's explosion parameters")]
     pub(super) fn hurt_entities(
         &mut self,
         source: Option<EntityId>,
@@ -45,6 +67,7 @@ impl Level {
         radius: f32,
         style: ExplosionStyle,
         destroys: bool,
+        spared: Option<soulshale_world::entity::NetworkId>,
     ) -> Vec<(EntityId, EntityId, Vec3)> {
         let mut hit_players: Vec<(EntityId, EntityId, Vec3)> = Vec::new();
         let source_kind = source
@@ -71,6 +94,10 @@ impl Level {
                 found.push(id);
             }
         });
+        if let Some(last) = spared {
+            let store = &self.entities.store;
+            found.retain(|&id| store.get(id).is_none_or(|e| !e.network_id().is_after(last)));
+        }
         // `Level.getEntities` adds the dragon parts in the area last (`dragonParts()`).
         let mut parts = Vec::new();
         if style.damages_entities {
@@ -114,18 +141,9 @@ impl Level {
             }
             let pow = (1.0 - dist) * f64::from(self.exposure(&mut shapes, center, bb));
             let amount = ((pow * pow + pow) / 2.0 * 7.0 * f64::from(double_radius) + 1.0) as f32;
-            self.output.explosion_hurts.push(ExplosionHurt {
-                target: dragon,
-                amount,
-                source,
-                indirect,
-                center,
-                blocklike: destroys && !wind,
-                wind,
-                bad_respawn_point: style.bad_respawn_point,
-                damage: style.damage,
-                part: Some(i),
-            });
+            self.output
+                .explosion_hurts
+                .push(blast.hurt(dragon, amount, Some(i)));
         }
         self.explosion_scratch.states = shapes.states;
         hit_players
@@ -141,13 +159,10 @@ impl Level {
         hit_players: &mut Vec<(EntityId, EntityId, Vec3)>,
     ) {
         let Blast {
-            source,
             indirect,
             center,
             double_radius,
             style,
-            destroys,
-            wind,
             ..
         } = *blast;
         let Some(entity) = self.entities.store.get(id) else {
@@ -191,13 +206,23 @@ impl Level {
             && !indirect
                 .and_then(|i| self.entities.player(i))
                 .is_some_and(|p| p.game_mode == soulshale_config::GameMode::Creative);
-        if kind == entity_ids::ITEM
-            && style.damages_entities
-            && !mob_spared
-            && !invulnerable
-            && self.hurt_item(blast, shapes, &target, &mut seen)
-        {
-            return;
+        if kind == entity_ids::ITEM && style.damages_entities && !mob_spared && !invulnerable {
+            // Plugins see the damage where the mob system applies it, in the order of the
+            // entities.
+            if self
+                .hooks_for(crate::hooks::EventKind::EntityDamage)
+                .is_some()
+            {
+                let exposure = *seen.get_or_insert_with(|| self.exposure(shapes, center, aabb));
+                let pow = (1.0 - dist) * f64::from(exposure);
+                let amount =
+                    ((pow * pow + pow) / 2.0 * 7.0 * f64::from(double_radius) + 1.0) as f32;
+                self.output
+                    .explosion_hurts
+                    .push(blast.hurt(id, amount, None));
+            } else if self.hurt_item(blast, shapes, &target, &mut seen) {
+                return;
+            }
         }
         if kind == entity_ids::EXPERIENCE_ORB
             && style.damages_entities
@@ -210,6 +235,8 @@ impl Level {
         let mob = self.entities.mob(id);
         let eye = match mob {
             Some(mob) => Game::eye_height(mob),
+            // `getEyeY()`: a player's from its pose (crouching 1.27).
+            None if player.is_some() => crate::player_size::player_eye_height(&self.entities, id),
             None => f64::from(kind.info().eye_height),
         };
         let origin = if kind == entity_ids::TNT {
@@ -232,18 +259,9 @@ impl Level {
             let double_radius = f64::from(double_radius);
             let pow = (1.0 - dist) * exposure;
             let amount = ((pow * pow + pow) / 2.0 * 7.0 * double_radius + 1.0) as f32;
-            self.output.explosion_hurts.push(ExplosionHurt {
-                target: id,
-                amount,
-                source,
-                indirect,
-                center,
-                blocklike: destroys && !wind,
-                wind,
-                bad_respawn_point: style.bad_respawn_point,
-                damage: style.damage,
-                part: None,
-            });
+            self.output
+                .explosion_hurts
+                .push(blast.hurt(id, amount, None));
         }
         if decor || Game::is_decor_kind(kind) {
             // Block-attached entities break when pushed; displays and markers do not move.
@@ -251,7 +269,7 @@ impl Level {
         }
         // `EXPLOSION_KNOCKBACK_RESISTANCE` of any living entity, with its equipment (Blast
         // Protection).
-        let name = "minecraft:explosion_knockback_resistance";
+        let name = names::attribute::EXPLOSION_KNOCKBACK_RESISTANCE;
         let resistance = match mob {
             Some(m) => Game::attribute(
                 self.game_data(),
@@ -330,7 +348,9 @@ impl Level {
         let destroyed = self.entities.item_mut(id).is_some_and(|d| {
             // `ItemStack.canBeHurtBy`: the nether star resists explosions
             // (`damage_resistant` with `#is_explosion`).
-            if crate::item::damage_resistant(&d.stack) == Some("minecraft:is_explosion") {
+            if crate::item::damage_resistant(&d.stack)
+                == Some(soulshale_data::tags::damage_type::IS_EXPLOSION.name())
+            {
                 return false;
             }
             let health = (f32::from(d.health) - amount) as i16;
@@ -338,7 +358,8 @@ impl Level {
             health <= 0
         });
         if self.entities.item(id).is_some_and(|d| {
-            crate::item::damage_resistant(&d.stack) != Some("minecraft:is_explosion")
+            crate::item::damage_resistant(&d.stack)
+                != Some(soulshale_data::tags::damage_type::IS_EXPLOSION.name())
         }) {
             // `gameEvent(ENTITY_DAMAGE, source.getEntity())`.
             self.game_event(
@@ -357,7 +378,7 @@ impl Level {
             for stack in contents {
                 crate::block::drops::spawn_item_moving(self, pos, stack, None, 0, None);
             }
-            self.entities.despawn(id);
+            self.despawn_for(id, crate::gameplay_actions::remove_cause::DEATH);
             return true;
         }
         false
@@ -390,7 +411,7 @@ impl Level {
             health <= 0
         });
         if destroyed {
-            self.entities.despawn(id);
+            self.despawn_for(id, crate::gameplay_actions::remove_cause::DEATH);
             return true;
         }
         false

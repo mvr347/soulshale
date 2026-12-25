@@ -82,11 +82,17 @@ Worlds and chunks from Minecraft 1.20 on are upgraded when they load. A world la
 older version (1.12 to 1.19) is upgraded once at start; with `storage.upgrade-old-worlds = false`
 it is refused instead, and nothing in it is changed (see
 [Worlds of older Minecraft versions](#worlds-of-older-minecraft-versions)). A newer world can
-still hold single chunks that no version since 1.20 has loaded. Such a chunk is refused when
-it would load: the log names the chunk, the world folder and the dimension, and the chunk stays
-unloaded. It is never generated again and never saved, so its data on disk stays as it is.
-Players see a gap there, and new chunks right next to it are not generated. For both cases,
-stop the server, open the world once with the matching Vanilla server
+still hold single chunks that nobody has visited since before 1.20. They are upgraded when they
+load, with their animals and everything in them, like in Vanilla.
+
+A few of them cannot be upgraded: chunks from before Minecraft 1.12, chunks with blocks or
+entities of a mod, and all chunks from before 1.20 while `storage.upgrade-old-worlds` is off.
+Such a chunk stays unloaded, and the log names the chunk, the world folder and the reason. It is
+never generated again and never saved, so its data on disk stays as it is. Players see a gap
+there. New chunks up to 8 chunks away from it are not generated, so old chunks beside it or at the
+edge of the explored area near it can stay unloaded too; nothing in them is changed either.
+
+For chunks from before 1.12, stop the server, open the world once with the matching Vanilla server
 (`java -jar server.jar --forceUpgrade`), and start Soulshale again.
 
 ## Worlds of older Minecraft versions
@@ -116,6 +122,12 @@ and the player data. It runs once, at the first start with the old world:
   region files are upgraded at the same time).
 - Not upgraded: statistics and advancements (they are kept), and [extra worlds](#extra-worlds);
   upgrade those once with Vanilla `--forceUpgrade`.
+
+The overworld of these versions before 1.18 ended at Y 0. When such a chunk loads for the first
+time, the server builds the part below it (Y -64 to -1) as Vanilla does: stone layers, caves, ores
+and structures that lie completely below Y 0. The old bedrock floor becomes deepslate. Everything
+above, with its chests, signs, animals and villagers, stays as it is. The same happens in a world
+that Vanilla upgraded with `--forceUpgrade`.
 
 Every night, worlds of every version from 1.12 to 1.19 are upgraded once by Vanilla and once by
 Soulshale and compared block by block, with block entities, entities and their items. The switch
@@ -155,6 +167,7 @@ world, so a server folder moves between Soulshale and Paper 26 as it is:
 | `data/` | Its other saved data (raids, chunk tickets, ...). |
 | `level.dat` | Soulshale's: its name and its [stored generator choice](#world-generators); Paper and Vanilla ignore it. |
 | `session.lock` | Held while it is loaded. |
+| `soulshale-unfinished-world` | Only while the world is being created, until all its files are safely on the disk. If the power fails in that moment, the next start creates what is missing of the new world again. |
 
 `level.dat` and the world settings are written as soon as the world is created, so plugins that
 check the folder (Multiverse-Core) see a world also when the server stopped before its first
@@ -174,9 +187,10 @@ dimension keys in its files, the one of its environment is used.
 
 Its dimension key is `minecraft:<name in lower case>` (for `/execute in`, `/tp` and data
 packs), and its rules come from `[worlds."minecraft:<name>"]` like those of any dimension.
-Time, weather, game rules, difficulty and the player data are the server's, as Vanilla shares
-them between its dimensions: one player data file per player, as Bukkit keeps it. Without
-extra worlds nothing changes.
+The player data is the server's: one file per player, as Bukkit keeps it. Time, weather, game
+rules and difficulty are shared or the world's own, see
+[Game rules, weather, time and difficulty](#game-rules-weather-time-and-difficulty). Without extra
+worlds nothing changes.
 
 Extra worlds are declared in `soulshale.toml` and loaded at startup (the first start in a Paper
 or Spigot folder declares that server's worlds, see [Moving from Paper or Spigot](migration.md)):
@@ -198,9 +212,11 @@ Plugins create, load and unload extra worlds while the server runs (`Server::cre
 `load_world`, `unload_world`; events `on_world_load` and `on_world_unload`) and move players
 between worlds (`Server::move_player`). A world loads in the next global phase (the server
 thread waits for its spawn area, like Bukkit's `createWorld`); unloading saves it, releases its
-folder and frees its memory, and is refused while players are in it. A plugin that deletes an
-unloaded world (Multiverse's `/mv delete`) removes its folder. Each world ticks on its
-own thread with `performance.tick.parallel-dimensions`, like every dimension.
+folder and frees its memory, and is refused while players are in it. Unloading without saving
+drops the changes of loaded chunks, finishes the writes already under way and then never touches
+the folder again. A plugin that deletes an unloaded world (Multiverse's `/mv delete`) removes its
+folder. Each world ticks on its own thread with `performance.tick.parallel-dimensions`, like
+every dimension.
 
 **Portals and respawns** work as on Spigot: a nether portal in an extra world leads to the
 default world's Nether (from a world of the `nether` environment to the Overworld), an end
@@ -209,6 +225,49 @@ point a portal elsewhere, also into another world (`on_entity_portal`, Multivers
 style). Beds and respawn anchors in an extra world make it the player's respawn world;
 without a respawn point players respawn at the default world's spawn, which is also where new
 players join.
+
+## Game rules, weather, time and difficulty
+
+In Vanilla all worlds share these. On Paper each world has its own, and Java plugins expect that.
+Soulshale can do both, with one option in `soulshale.toml`:
+
+```toml
+[worlds]
+separate-values = "auto"   # "auto", true or false
+separate-time = "auto"     # false: own rules, weather and difficulty, but the time is shared
+```
+
+| `separate-values` | What happens |
+|---|---|
+| `"auto"` (default) | All worlds share the values, as in Vanilla. As soon as there are Java plugins (Paper or Spigot plugins in `plugins/`), each world has its own. |
+| `true` | Each world has its own, with or without plugins. |
+| `false` | All worlds share the values, also with Java plugins. |
+
+**When each world has its own values**, a command changes the world it runs in: for a player the
+world they are in, for the console the main world. Use `/execute in` to reach another world:
+
+```
+gamerule keep_inventory true
+execute in minecraft:the_nether run gamerule keep_inventory true
+execute in minecraft:the_nether run difficulty hard
+execute in minecraft:lobby run weather clear
+```
+
+This applies to `/gamerule`, `/weather`, `/time`, `/difficulty` and `/setworldspawn`. The world a
+player dies in decides whether the player keeps the inventory (`keep_inventory`), not the world of
+the respawn. `/setworldspawn` still sets the place where players without a bed respawn. The game
+time (`/time query gametime`), hardcore, the difficulty lock and `/schedule` stay the server's.
+`difficulty` in `server.properties` is the difficulty of new worlds.
+
+**Nothing changes for players at the switch.** The first time the worlds become separate, each one
+starts with a copy of the values used until then. If a world still had other values in its files
+(for example from an earlier time on Paper), the log names them with the command that sets them
+again, and the old files are kept in the world's folder in `data/soulshale/values_before_<game time>/`.
+If Paper was the last server that used the folder and there are Java plugins, each world keeps its
+values from Paper.
+
+With `"auto"` the worlds stay separate when the last Java plugin is removed later. Set `false` to
+share the values again: all worlds then use those of the main world.
 
 ## World generators
 
@@ -286,22 +345,69 @@ at the start) stops the start.
 - **Disk work** (reading and writing files) runs on its own IO threads (`storage.io-threads`),
   compression on the shared worker pool. `storage.max-pending-writes` bounds the memory of
   saves waiting for a slow disk.
+- With both built-in stores, the server saves inventories, chunks, block entities and
+  loose items together for Anvil and VWR. After a crash it can roll back to the last complete
+  group. Keep `<level>/soulshale/transfer.redo` with the world and all its dimensions until
+  recovery finishes. Startup and offline export replay this file under the session lock.
+  If recovery reports an error, keep the journal, correct the disk problem or restore a
+  consistent backup. Use the server backup command for a running world.
+  Each group holds every item exactly as it was at its point in time. Positions and timers of
+  entities and block entities whose items did not change may be up to about a second older
+  (`storage.journal-cut`).
 - **Small files** (`level.dat`, player data, `data/`) are written to a temporary file, synced
   and renamed over the old one; `level.dat_old` and `<uuid>.dat_old` keep the previous version
   as in Vanilla.
-- `save-all flush`, `stop`, Ctrl+C and SIGTERM save every world completely before the server
-  exits. `session.lock` keeps a second server from opening the same world.
-- **Full disk or read-only file system:** chunks that cannot be written stay in memory, the
-  server keeps running and logs the error, and every save tries them again until the disk takes
-  them. Records written before stay intact.
+- `save-all` and backups wait up to 10 seconds while a player or an entity is on its way between two
+  worlds, so that both worlds are saved together. If that is not enough, the answer names the
+  reason.
+- `stop`, Ctrl+C and SIGTERM save every world completely before the server exits.
+  `save-all flush` does the same while the server keeps running: it answers `Saved the game` once
+  everything changed before it, with its light, is on the disk. `session.lock` keeps a second
+  server from opening the same world.
+- **Something cannot be written** (a full disk, a read-only folder, one broken file): everything
+  else is saved. What is missing stays in memory, the server keeps running and tries it again
+  until it works. The console says at once what is not saved, since when and what you can do, and
+  repeats it after 1, 5, 15, 30 and 60 minutes and then every hour. Records written before stay
+  intact.
+  - `stop` waits up to 30 seconds for it. If something is still not saved then, the console lists
+    it and the server ends with exit code 1.
+  - A record whose file cannot be written waits in `soulshale/transfer.redo` and is written at
+    the next start.
+- **After a crash** of a world (an error in the middle of a tick), that world is not saved again:
+  parts of it may be missing at that moment. It keeps its last save. All other worlds and the
+  players go back to that same save, so that no item is lost or there twice. This also happens
+  with the world format `anvil`. The console names the world that is not saved. Beta.37 and older
+  could save the crashed world with parts missing.
 - **Damaged files** are never saved over without a copy: an unreadable chunk, entity or POI
-  record goes to `<dimension>/unreadable/` before the chunk is generated again (a chunk from
-  before 1.20 is not generated again at all, see [above](#worlds-from-before-120)), a damaged
+  record goes to `<dimension>/unreadable/` before the chunk is generated again (an old chunk that
+  cannot be upgraded is not generated again at all, see [above](#worlds-from-before-120)), a damaged
   own-format region file is kept as `<file>.damaged-<time>`, and a damaged `level.dat`, player,
   statistics, advancements or saved data file as `<file>.corrupted-<hash>`.
-- **Oversized records:** a chunk, entity or player record above 100 MiB uncompressed is not
-  written (it could not be read back); the last saved version stays on disk, the chunk stays in
-  memory and the server logs an error at every attempt.
+- **Large records:** a chunk, its entities or a player may take up to 1 GiB uncompressed.
+  - Above 100 MiB the server reads a record only if the machine has the memory for it. If not, the
+    record stays on disk as it is and the console says how much memory is missing.
+  - Above 1 GiB the largest containers, entities or items go to files of their own in
+    `<dimension>/set-aside/` or `<level>/players/set-aside/` (gzip-compressed NBT), and the
+    console names them. Everything else is saved in its usual place.
+  - The server puts them back where they were as soon as the chunk or player loads again. So keep
+    both folders with the world, also when you copy or move it; backups contain them.
+  - Files that Beta.37 or older put there are not read on their own: the save does not say where
+    they belong.
+  - Older Soulshale versions (up to Beta.36) cannot read a record above 100 MiB. They leave it
+    alone and read the rest of the world.
+- **Which server a world belongs to:** `soulshale/transfer.redo` can hold changes for worlds
+  outside the world folder (extra worlds in folders of their own, or the Nether and the End in the
+  `spigot` layout). The server only makes them if it wrote the file itself. It knows this by an id
+  that is the same in `.soulshale-server-id` (in the server folder) and
+  `<level>/soulshale/server-id`.
+  - Copy or move the whole server folder, including `.soulshale-server-id`, and there is nothing
+    to do.
+  - If you copy only a world folder whose server did not stop cleanly, the start stops when the
+    file would change another world. The message names the file. Delete it if the world comes from
+    somewhere else. If it is your own server's, copy the id as the message says and start again.
+  - A world that was stopped cleanly has no such changes and starts everywhere.
+  - Beta.37 and older have no such ids. The first start of a newer version writes them. If the older
+    version was killed and left changes for other worlds, that start stops once with this message.
 - **Symbolic links** inside a world folder are refused at start, like in Vanilla: saves would
   write through them to places outside the world. The world folder itself may be a link.
 
@@ -324,9 +430,11 @@ covers and how much disk space they take (see [Commands](commands.md)):
   goes in a spiral from the center and, once a ring of the spiral takes longer than chunks stay
   loaded, region by region (32 × 32 chunks) around it, so the neighbours a chunk needs are
   still in memory.
-- Chunks that exist are skipped from the region index without loading them; a stopped
-  pregeneration (`pause`, `cancel`, a restart) costs nothing to start again. In Anvil worlds
-  every stored chunk counts as generated, since their index keeps no generation status.
+- Finished chunks are skipped without loading them, so a stopped pregeneration (`pause`,
+  `cancel`, a restart) is quick to start again. Chunks saved half finished, as they lie around
+  every explored area, are finished. Anvil files keep the generation status only inside each
+  chunk, so there the server reads it from the chunk first; the default format has it in its
+  index.
 - It uses the spare capacity of the server at full speed and admits no new chunks while ticks
   get slow, so players online do not lag. Its progress survives restarts.
 - Every generated chunk takes disk space: about 5 KiB in the overworld in the default format,
@@ -343,7 +451,9 @@ covers and how much disk space they take (see [Commands](commands.md)):
 Players who explore leave behind many chunks they only flew or rode past. The first-party
 plugin `soulshale-trim` (`/trim`) removes such chunks to save disk space; when someone comes
 back, they are generated again from the world seed, the same as before. It is not part of the
-server: put its package (`<release>-trim.soul` of a release) into `plugins/`. The plugin never
+server. Put `soulshale-<version>-mc<minecraft>-trim.soul` from the matching
+[plugin release](https://github.com/hthoene/soulshale-trim/releases) into `plugins/`.
+Through Beta.34 use the [server release](https://github.com/hthoene/soulshale/releases). The plugin never
 touches a world file itself: it asks the server (plugin interface `soulshale.trim`), which
 judges, stores and removes the chunks. A chunk is only removed when its stored data shows
 nothing of players:
@@ -386,7 +496,8 @@ trimmed: they may not generate removed chunks the same way again.
   meanwhile; then the region files are rewritten without the removed chunks, into a new file
   that replaces the old one only when it is complete, so a crash leaves the old or the new
   file. Its progress survives restarts.
-- `/trim undo` puts the chunks of the newest trim back where no chunk was generated meanwhile.
+- `/trim undo` puts the chunks of the newest trim back where no chunk was generated meanwhile, each
+  chunk once.
   The undo store is kept for `keep-days` days (14) or until `/trim purge`.
 - The trim refuses to start when the disk has too little free space for the undo store. Before
   the first trim of a world a named backup `pre-trim` is made when backups are set up
@@ -406,6 +517,12 @@ never wait. Region files are read while no chunk is written into them, so every 
 backup is complete. `/soulshale backup [<name>]` makes one at once; a backup with a name is
 never deleted by `backup.keep`, which limits the number of the others (the oldest go first).
 
+The interval counts from the newest backup without a name, also while the server is off or asleep;
+before the first one it counts from the first start with an interval (kept in
+`cache/backup.json`). An overdue backup is made at the start, so a server that is restarted often
+or runs only for short times gets its backups too. An empty server that is paused backs up only if
+someone used its worlds since the last backup, and a sleeping one wakes up for that backup.
+
 **Formats** (`backup.format`):
 
 - `"incremental"` (default): each backup is a small manifest `<level>-<date>_<time>[-<name>].manifest`
@@ -424,11 +541,34 @@ what it added to the folder, and the header the size of the whole folder.
 
 **Restoring.** A running world is never overwritten. `/soulshale backup restore <backup>`
 (`latest`, a time stamp such as `2026-12-05_15-00-00`, or a backup's name) shows the folders it
-replaces and asks for a confirmation; once confirmed, the restore is applied at the next start
-(`restore-pending.txt` in the server folder), after the world is locked and before it is read:
-the folders are backed up first as the named backup `before-restore`, then emptied and filled
-from the backup. `/soulshale backup restore cancel` drops a scheduled restore. From the command
-line, with the server stopped:
+replaces and asks for a confirmation. Once confirmed, the restore is scheduled in
+`restore-pending.txt` in the server folder, and `backup.keep` does not delete that backup
+meanwhile. `/soulshale backup restore cancel` drops the scheduled restore.
+
+At the next start the server locks the world, and before it reads the world it does this:
+
+```mermaid
+flowchart TD
+    A[Read the whole backup] --> B{Every file there and undamaged,<br>enough disk space?}
+    B -- no --> C[Nothing is changed,<br>the start stops with the reason]
+    B -- yes --> D[Back up the current worlds as before-restore]
+    D --> E[Mark the folders with restore-unfinished.txt]
+    E --> F[Empty and fill the folders]
+    F --> G[Remove the marks, start the server]
+```
+
+- **Something is wrong with the backup:** delete `restore-pending.txt` to start without restoring, or
+  restore another backup.
+- **The restore was interrupted** (a power failure, a full disk): the next start does it again, with
+  the same backup. `before-restore` stays as it was made.
+- **`restore-unfinished.txt` is in the world folder, but no restore is scheduled** (it was cancelled,
+  or the folder was copied): the world is incomplete, and the server does not start with it. Restore a
+  backup, for example `before-restore`. Do not just delete the file: the server would open the
+  incomplete world and generate what is missing.
+
+Beta.37 and older restore without these checks and marks.
+
+From the command line, with the server stopped:
 
 ```sh
 soulshale backup list

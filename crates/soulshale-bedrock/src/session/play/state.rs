@@ -10,6 +10,7 @@ use soulshale_protocol::packets::play::serverbound::{self as psb};
 
 impl Session {
     pub(crate) fn java_health(&mut self, h: &pcb::SetHealth) {
+        self.block_uses.full = h.food >= 20;
         let own = self.own_runtime();
         let health = h.health.clamp(0.0, 1024.0);
         let food = f32_of(f64::from(h.food.clamp(0, 20)));
@@ -219,6 +220,7 @@ impl Session {
                 );
             }
             7 => {
+                self.storm_level(|w| w.rain_level = e.param);
                 let (event, data) = if e.param > 0.0 {
                     (level_event::START_RAIN, level(e.param))
                 } else {
@@ -227,6 +229,7 @@ impl Session {
                 self.send(id::LEVEL_EVENT, &bp::level_event(event, pos, data));
             }
             8 => {
+                self.storm_level(|w| w.thunder_level = e.param);
                 let (event, data) = if e.param > 0.0 {
                     (level_event::START_THUNDER, level(e.param))
                 } else {
@@ -267,7 +270,7 @@ impl Session {
 
     /// A Java sound event at the own player.
     fn own_sound(&mut self, java: &str, volume: f32, pitch: f32) {
-        let Some(name) = crate::data::sound_name(java) else {
+        let Some(name) = crate::data::sound_name(java, self.version) else {
             return;
         };
         let Some(w) = &self.world else {
@@ -353,6 +356,7 @@ impl Session {
         self.clear_heads();
         self.pistons.clear();
         self.predictions.clear();
+        self.fuses.clear();
         self.combat_world_reset();
         let Some(w) = &mut self.world else {
             return;
@@ -364,8 +368,10 @@ impl Session {
             .map(|(&id, _)| id)
             .collect();
         w.entities.clear();
+        w.skins.retain(|u, _| w.listed.contains(u));
+        w.rain_level = 0.0;
+        w.thunder_level = 0.0;
         w.lecterns.clear();
-        w.cracking.clear();
         w.passengers.clear();
         w.vehicle = None;
         w.predicted_vehicle = None;
@@ -384,9 +390,11 @@ impl Session {
         if w.dead || w.me.pose == entity::POSE_DYING {
             // The new Java player stands; Java does not send the default pose.
             w.me.pose = 0;
+            w.sprinting = false;
         }
         w.dead = false;
         w.breaking = None;
+        self.mining_reset(changed);
         self.equipment.clear();
         for e in ids {
             self.send(id::REMOVE_ACTOR, &bp::remove_actor(uid(e)));

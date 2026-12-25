@@ -4,12 +4,69 @@
 use super::*;
 
 impl ServerWorld {
-    /// Commit the live data file of an online player in this world.
-    pub(crate) fn save_player_data(&self, global: &Global, uuid: u128) -> std::io::Result<bool> {
+    /// Paper's `Player.saveData`: commit the live data file of an online player in this world.
+    /// While this world shares unsaved changes with another one (a traveller, a remote menu)
+    /// only a joint save is consistent: the live state goes into the joint save this requests
+    /// (also with automatic saving off), as Paper's call does not fail there.
+    pub(crate) fn save_player_data(
+        &mut self,
+        global: &Global,
+        uuid: u128,
+    ) -> std::io::Result<bool> {
         let Some(id) = self.level.entities.player_by_uuid(uuid) else {
             return Ok(false);
         };
-        self.players.save_data_now(&self.level, global, id)
+        let journal = global.world.level.writer().journal();
+        if let Some(j) = journal
+            && j.independent(self.id.0).is_err()
+        {
+            self.players.stage_reload(&self.level, global, id)?;
+            j.request_explicit();
+            return Ok(true);
+        }
+        match self.players.save_data_now(&self.level, global, id) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if !self.local_cut(global) {
+                    self.players.stage_reload(&self.level, global, id)?;
+                    if let Some(j) = journal {
+                        j.request_explicit();
+                    }
+                    return Ok(true);
+                }
+                global
+                    .world
+                    .level
+                    .writer()
+                    .publish_local(self.id.0, self.dimension.clone())?;
+                self.players.store.player_saved(uuid);
+                Ok(true)
+            }
+            result => result,
+        }
+    }
+
+    fn check_save_owner(&self, global: &Global) -> std::io::Result<()> {
+        if let Some(j) = global.world.level.writer().journal() {
+            j.independent(self.id.0)?;
+        }
+        Ok(())
+    }
+
+    /// Whether this world's players and regions form a consistent cut of their own now.
+    fn local_cut(&mut self, global: &Global) -> bool {
+        global.world.level.writer().journal().is_some()
+            && !self.in_transit()
+            && self.capture_group(global)
+    }
+
+    fn commit_local(&mut self, global: &Global) -> std::io::Result<()> {
+        let writer = global.world.level.writer();
+        if !self.local_cut(global) {
+            return Err(std::io::Error::other(
+                "incomplete player and world snapshot",
+            ));
+        }
+        writer.publish_local(self.id.0, self.dimension.clone())
     }
 
     pub(crate) fn restore_saved(
@@ -19,44 +76,32 @@ impl ServerWorld {
         stack: soulshale_game::item::ItemStack,
         receipt: u128,
     ) -> std::io::Result<bool> {
-        self.players
-            .restore_saved(&mut self.level, global, player, stack, receipt)
+        self.check_save_owner(global)?;
+        match self
+            .players
+            .restore_saved(&mut self.level, global, player, stack.clone(), receipt)
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Commit the pre-deposit state first. No staged write ever contains
+                // the proposed deposit or its receipt.
+                self.commit_local(global)?;
+                self.players
+                    .restore_saved(&mut self.level, global, player, stack, receipt)
+            }
+            result => result,
+        }
     }
 
     /// Paper's `Player.loadData` on an online player of this world: its saved data over the
-    /// live state ([`WorldPlayers::reload_player`]). A saved position other than the live one
-    /// moves the player there in this world as the server corrects a client that is
-    /// elsewhere (a teleport of cause `UNKNOWN`, with its event). `false` for a player that is
-    /// not in this world.
+    /// live state ([`WorldPlayers::reload_player`]). `false` for a player that is not in this
+    /// world.
     ///
     /// [`WorldPlayers::reload_player`]: crate::players::WorldPlayers::reload_player
-    pub(crate) fn reload_player(
-        &mut self,
-        global: &Global,
-        frame: &std::sync::Arc<crate::frame::Frame>,
-        uuid: u128,
-    ) -> std::io::Result<bool> {
+    pub(crate) fn reload_player(&mut self, global: &Global, uuid: u128) -> std::io::Result<bool> {
         let Some(id) = self.level.entities.player_by_uuid(uuid) else {
             return Ok(false);
         };
-        let Some((pos, y_rot, x_rot)) = self.players.reload_player(&mut self.level, global, id)?
-        else {
-            return Ok(true);
-        };
-        if let Some(target) = crate::commands::local_target(&self.level.entities, self.id, id) {
-            let cause = soulshale_abi::events::teleport_cause::UNKNOWN;
-            let _ = crate::commands::exec::teleport_local(
-                &mut self.level,
-                &global.parts(),
-                &**frame,
-                &target,
-                pos,
-                0,
-                y_rot,
-                x_rot,
-                cause,
-            );
-        }
+        self.players.reload_player(&mut self.level, global, id)?;
         Ok(true)
     }
 
@@ -141,42 +186,6 @@ impl ServerWorld {
         self.level.chunks.set_urgent(&areas);
     }
 
-    /// `performance.chunks.warm-spawn`: from now on the chunks around the world spawn stay
-    /// loaded below full (no ticks, no live entities; generated first in new terrain), so a
-    /// joining player there only waits for them to become full. Called by the server after
-    /// the start; the area follows the world spawn.
-    pub(crate) fn warm_spawn(&mut self) {
-        self.warm_spawn.0 = true;
-        self.update_warm_spawn();
-    }
-
-    /// Places, moves or removes the tickets of [`ServerWorld::warm_spawn`].
-    pub(super) fn update_warm_spawn(&mut self) {
-        let wanted =
-            (self.warm_spawn.0 && self.rules.chunks.warm_spawn).then(|| self.spawn_chunk(None));
-        let current = self.warm_spawn.1.as_ref().map(|(center, _)| *center);
-        if wanted == current {
-            return;
-        }
-        let chunks = &mut self.level.chunks;
-        if let Some((_, tickets)) = self.warm_spawn.1.take() {
-            for ticket in tickets {
-                chunks.remove_ticket(ticket);
-            }
-        }
-        self.warm_spawn.1 = wanted.map(|center| {
-            let r = WARM_SPAWN_RADIUS;
-            let tickets = (-r..=r)
-                .flat_map(|dz| (-r..=r).map(move |dx| (dx, dz)))
-                .map(|(dx, dz)| {
-                    let pos = ChunkPos::new(center.x.wrapping_add(dx), center.z.wrapping_add(dz));
-                    chunks.add_ticket_deferred(pos, MAX_TICKET_LEVEL)
-                })
-                .collect();
-            (center, tickets)
-        });
-    }
-
     /// Drops the prepared spawn tickets whose connection ended [`PREPARED_SPAWN_TIMEOUT`]
     /// ticks ago.
     pub(super) fn expire_prepared_spawns(&mut self, now: u64) {
@@ -241,13 +250,66 @@ impl ServerWorld {
                     "Your spawn area cannot be read. Please contact the server administrator.",
                 ));
                 if let Some(entry) = global.roster.players.remove(uuid) {
-                    crate::plugins::connection_close(&**frame, &entry);
+                    crate::plugins::holding(global, self, || {
+                        crate::plugins::connection_close(&**frame, &entry, None);
+                    });
                 }
             } else {
                 self.place_player(global, frame, arrival);
             }
             self.level.chunks.remove_ticket(ticket);
         }
+    }
+
+    /// `placeNewPlayer` of a player a plugin places itself (`soulshale.fakeplayers`): its
+    /// spawn chunks load now, as `getChunk` does, and it is placed before this returns. The
+    /// arrival comes back when the chunks cannot be loaded.
+    pub(crate) fn place_now(
+        &mut self,
+        global: &Global,
+        arrival: crate::players::Arrival,
+    ) -> Result<(), Box<crate::players::Arrival>> {
+        let at = arrival.saved.as_ref().map(|saved| saved.pos).or_else(|| {
+            arrival
+                .spawn_at
+                .as_ref()
+                .map(|at| [at.pos.x, at.pos.y, at.pos.z])
+        });
+        let center = self.spawn_chunk(at);
+        let radius = i32::from(PREPARE_CHUNK_RADIUS);
+        let area = || {
+            (-radius..=radius).flat_map(move |dz| {
+                (-radius..=radius).map(move |dx| ChunkPos::new(center.x + dx, center.z + dz))
+            })
+        };
+        for pos in area() {
+            self.level.load_chunk(pos);
+        }
+        if !global.systems.game.advancements_ready()
+            || !area().all(|pos| self.level.chunks.is_full(pos))
+        {
+            return Err(Box::new(arrival));
+        }
+        let frame = std::sync::Arc::clone(&self.frame);
+        self.place_player(global, &frame, arrival);
+        Ok(())
+    }
+
+    /// `PlayerList.remove` of a player a plugin placed itself: it quits at once (quit event,
+    /// saved, out of the player list). False when it is not in this world.
+    pub(crate) fn remove_now(&mut self, global: &Global, uuid: u128) -> bool {
+        let Some(id) = self.level.entities.player_by_uuid(uuid) else {
+            return false;
+        };
+        if let Some(player) = self.level.entities.player(id) {
+            player.connection.sink.close();
+        }
+        let frame = std::sync::Arc::clone(&self.frame);
+        self.players
+            .leave(&mut self.level, global, &frame, id, None);
+        // `PlayerList.remove`: out of the player list and the tab lists at once.
+        self.close_left(global, &frame);
+        true
     }
 
     /// `PrepareSpawnTask.Ready.spawn`: places a player whose spawn chunks are ready.
@@ -266,6 +328,11 @@ impl ServerWorld {
             .and_then(|saved| saved.other.get("RootVehicle"))
             .and_then(soulshale_nbt::Tag::as_compound)
             .cloned();
+        let menu = arrival
+            .saved
+            .as_ref()
+            .and_then(|saved| saved.other.get("soulshale:menu_items"))
+            .cloned();
         let saved_pearls = arrival
             .saved
             .as_ref()
@@ -276,17 +343,16 @@ impl ServerWorld {
         // (`PlayerSpawnFinder.findSpawn`).
         let fresh = (arrival.saved.is_none() && arrival.spawn_at.is_none()).then(|| {
             let (spawn, _) = effective_spawn(&self.level, self.players.level.spawn);
-            let radius = global
-                .world
+            let radius = self
                 .level
-                .rules()
+                .values
+                .rules
                 .get(soulshale_game::survival::Rule::RESPAWN_RADIUS);
             soulshale_game::survival::find_spawn(
                 &mut self.level,
                 soulshale_base::BlockPos::containing(spawn.x, spawn.y, spawn.z),
                 radius,
-                crate::players::game_mode_by_id(global.world.level.default_game_type())
-                    == Some(soulshale_config::GameMode::Adventure),
+                crate::players::game_mode_by_id(global.world.level.default_game_type()),
             )
         });
         self.players.join(
@@ -299,6 +365,9 @@ impl ServerWorld {
             &weather,
             &state,
         );
+        if let Some(soulshale_nbt::Tag::List(items)) = menu {
+            self.recover_menu(uuid, &items);
+        }
         // `PrepareSpawnTask`: the player rides back in.
         if let Some(vehicle) = vehicle
             && let Some(id) = self.level.entities.player_by_uuid(uuid)
@@ -309,10 +378,18 @@ impl ServerWorld {
         self.load_pearls(global, &std::sync::Arc::clone(&self.frame), pearls);
         let plugins = global.plugin.plugins.clone();
         if plugins.wants(soulshale_abi::events::event::PLAYER_JOIN) {
+            if self.players.in_joint() {
+                // The join event gets every world: the server runs it next.
+                self.players
+                    .queue_joint(crate::players::JointInput::Join { uuid, name, back });
+                return;
+            }
             let message = crate::players::joined_message(global, &name, uuid);
             let message = crate::plugins::player_message(&**frame, message, |json| {
                 plugins.player_join(
-                    &mut crate::plugins::PluginWorld(self, &**frame),
+                    soulshale_plugin_host::EventWorlds::Own(Some(
+                        &mut crate::plugins::PluginWorld(self, &**frame),
+                    )),
                     uuid,
                     &name,
                     json,
@@ -321,8 +398,14 @@ impl ServerWorld {
             if let Some(message) = message.filter(|_| !back) {
                 global.roster.players.broadcast_system(message, false, None);
             }
+            crate::players::send_player_list(global, frame, uuid);
         }
-        // After the join listeners (they may move the player).
+        self.send_joined_chunks(uuid);
+    }
+
+    /// The first chunks of a joined player still in this world, after the join listeners
+    /// (they may move the player).
+    pub(crate) fn send_joined_chunks(&mut self, uuid: u128) {
         if let Some(id) = self.level.entities.player_by_uuid(uuid) {
             WorldPlayers::send_first_chunks(
                 &mut self.level.entities,
@@ -331,6 +414,35 @@ impl ServerWorld {
                     .packets
                     .source(&self.level.chunks, &self.level.block_entities),
                 &self.rules.chunks,
+            );
+        }
+    }
+
+    fn recover_menu(&mut self, uuid: u128, items: &soulshale_nbt::List) {
+        let entities = &mut self.level.entities;
+        let Some(id) = entities.player_by_uuid(uuid) else {
+            return;
+        };
+        let Some(pos) = entities.store.get(id).map(|e| e.pos()) else {
+            return;
+        };
+        let Some(player) = entities.player_mut(id) else {
+            return;
+        };
+        let mut drops = Vec::new();
+        for tag in items.0.iter().filter_map(soulshale_nbt::Tag::as_compound) {
+            let stack = soulshale_game::inventory::stack_from_nbt(tag);
+            player.inventory.place_back_unsent(stack, false, &mut drops);
+        }
+        soulshale_game::player::send_inventory(entities, id);
+        for drop in drops {
+            soulshale_game::block::spawn_item(
+                &mut self.level,
+                pos,
+                drop.stack,
+                soulshale_base::Vec3::default(),
+                40,
+                None,
             );
         }
     }

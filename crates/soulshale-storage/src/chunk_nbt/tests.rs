@@ -2,7 +2,8 @@ use super::*;
 
 /// Chunks written by Vanilla 26.4: a full chunk with block entities and ticks, a full chunk
 /// with an all-zero block light array (a 26.3 chunk upgraded by Vanilla) and a proto chunk
-/// (`terrain`) with noise biomes.
+/// (`terrain`) with noise biomes. They are read as data of the current version: the only
+/// later fix (26.4.1) drops their already primed heightmaps.
 const GOLDEN: [((i32, i32), &[u8]); 3] = [
     (
         (-32, -24),
@@ -37,6 +38,14 @@ const GOLDEN_26_3: [((i32, i32), &[u8]); 3] = [
 
 pub(crate) fn golden() -> Vec<(ChunkPos, Vec<u8>, Compound)> {
     decode_golden(&GOLDEN)
+        .into_iter()
+        .map(|(pos, _, mut root)| {
+            root.insert("DataVersion", soulshale_data::version::DATA_VERSION);
+            let mut bytes = Vec::new();
+            soulshale_nbt::write::write_named("", &root, &mut bytes).unwrap();
+            (pos, bytes, root)
+        })
+        .collect()
 }
 
 pub(crate) fn golden_26_3() -> Vec<(ChunkPos, Vec<u8>, Compound)> {
@@ -226,6 +235,53 @@ fn chunks_of_26_3_keep_noise_biomes_until_zoomed() {
     }
 }
 
+/// A chunk whose overworld ended at Y 0 waits at the status `empty` until its depth is built:
+/// both formats keep the steps it has to run, and the end of them drops the tag.
+#[test]
+fn chunks_without_depth_keep_their_steps() {
+    use crate::own_codec::{DEFAULT_LEVEL, OwnCodec};
+    use soulshale_chunk::store::ChunkCodec as _;
+    let chunks = golden();
+    let codec = codec(&chunks);
+    let (pos, _, root) = &chunks[0];
+    let steps = ["structure_starts", "biomes", "terrain", "features"];
+    let retrogen = Compound::new()
+        .with("target_status", "minecraft:features")
+        .with("has_below_zero_retrogen", true)
+        .with("missing_bedrock", Tag::LongArray(vec![1 << 7, 0, 0, 1]))
+        .with(
+            "statuses_to_rerun",
+            List(steps.map(|s| Tag::from(format!("minecraft:{s}"))).to_vec()),
+        );
+    let mut root = root.clone();
+    root.insert("status", "minecraft:empty");
+    root.insert("retrogen", retrogen.clone());
+    let chunk = codec.read(*pos, &root).unwrap();
+    assert_eq!(chunk.status, ChunkStatus::Empty);
+    let steps = chunk.retrogen.as_ref().unwrap();
+    assert_eq!(steps.target, ChunkStatus::Features);
+    assert!(steps.has_bedrock_hole(7, 0) && !steps.has_bedrock_hole(8, 0));
+    let written = codec.write(&chunk).unwrap();
+    assert_eq!(written.get("status"), Some(&Tag::from("minecraft:empty")));
+    assert_eq!(written.get("retrogen"), Some(&Tag::Compound(retrogen)));
+    let own = OwnCodec::new(codec.info(), DEFAULT_LEVEL);
+    let (meta, record) = own.encode(&chunk).unwrap();
+    let back = own.decode(*pos, &meta, &record).unwrap().value;
+    assert_eq!(
+        (back.status, &back.retrogen),
+        (chunk.status, &chunk.retrogen)
+    );
+    assert_eq!(codec.write(&back).unwrap(), written);
+
+    let mut done = chunk;
+    done.reach(ChunkStatus::Features);
+    let written = codec.write(&done).unwrap();
+    assert_eq!(written.get("retrogen"), None);
+    let (meta, record) = own.encode(&done).unwrap();
+    let back = own.decode(*pos, &meta, &record).unwrap().value;
+    assert_eq!(back.extra, codec.read(*pos, &written).unwrap().extra);
+}
+
 /// The biome retrogen of a chunk reads a neighbour's noise biomes also once that neighbour
 /// was zoomed itself or became full: Vanilla zooms every such chunk before a neighbour can be
 /// full, so it never reads their biomes per block instead.
@@ -399,4 +455,60 @@ fn real_world_poi_round_trip() {
         }
     }
     assert!(count > 0, "no POI records in the test world");
+}
+
+/// The status read without decoding a chunk is the one decoding gives, for finished and started
+/// chunks of this version and an older one. A chunk upgraded but not finished yet, as this
+/// server saves it, is only at `noise_biomes`.
+#[test]
+fn stored_status_is_the_decoded_status() {
+    use soulshale_chunk::store::{ChunkCodec as _, RecordMeta};
+    let (current, old) = (golden(), golden_26_3());
+    let all: Vec<_> = current.iter().chain(&old).cloned().collect();
+    let nbt_codec = codec(&all);
+    let anvil = crate::AnvilCodec::new(nbt_codec.info(), crate::Compression::None);
+    let status = |pos: ChunkPos, root: &Compound| {
+        let mut record = vec![crate::Compression::None.id()];
+        soulshale_nbt::write::write_named("", root, &mut record).unwrap();
+        let meta = RecordMeta::default();
+        let decoded = anvil.decode(pos, &meta, &record).unwrap();
+        let status = anvil.stored_status(pos, &meta, &record).unwrap();
+        assert_eq!(status, decoded.stored_status(), "{pos:?}");
+        let direct = stored_status(&record[1..]);
+        assert!(direct.is_none_or(|direct| direct == status), "{pos:?}");
+        (status, decoded, direct.is_some())
+    };
+    for (pos, _, root) in &current {
+        for stored in ChunkStatus::ALL {
+            let mut root = root.clone();
+            root.insert("status", stored.name());
+            let (status, _, direct) = status(*pos, &root);
+            assert_eq!((status, direct), (stored, true), "{pos:?}");
+        }
+        for name in ["minecraft:surface", "minecraft:carvers"] {
+            let mut root = root.clone();
+            root.insert("status", name);
+            assert_eq!(status(*pos, &root).0, ChunkStatus::Biomes);
+        }
+    }
+    for (pos, _, root) in &old {
+        let (stored, decoded, direct) = status(*pos, root);
+        assert_eq!(stored, decoded.value.status);
+        assert_eq!(direct, stored == ChunkStatus::Full, "{pos:?}");
+        let upgraded = nbt_codec.write(&decoded.value).unwrap();
+        assert_eq!(status(*pos, &upgraded).0, ChunkStatus::Biomes);
+    }
+    // Records of a version that cannot be loaded fail like they do on load.
+    for version in [OLDEST_DATA_VERSION - 1, DATA_VERSION + 1] {
+        let mut root = current[0].2.clone();
+        root.insert("DataVersion", version);
+        let mut record = vec![crate::Compression::None.id()];
+        soulshale_nbt::write::write_named("", &root, &mut record).unwrap();
+        let meta = RecordMeta::default();
+        let error = anvil
+            .stored_status(current[0].0, &meta, &record)
+            .unwrap_err();
+        let load = anvil.decode(current[0].0, &meta, &record).unwrap_err();
+        assert_eq!(error.to_string(), load.to_string());
+    }
 }

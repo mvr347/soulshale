@@ -2,18 +2,17 @@ use super::*;
 use crate::rule::{AntiXrayMode, GeneratorEngine};
 use crate::{Profile, RuleSet};
 
-/// Only `performance` (and `crowd`, which builds on it) gives up the tick-exact redstone
-/// wire: `balanced` and `spigot` keep Vanilla's update order.
+/// Every profile keeps the tick-exact redstone wire: Alternate Current changes what piston
+/// doors, comparator circuits and update-order races end in, so it is opt-in only.
 #[test]
 fn redstone_wire_by_profile() {
     for profile in Profile::ALL {
-        let expected = if matches!(profile, Profile::Performance | Profile::Crowd) {
-            RedstoneImplementation::AlternateCurrent
-        } else {
-            RedstoneImplementation::Vanilla
-        };
         let rules = ServerRules::for_profile(profile);
-        assert_eq!(rules.redstone.implementation, expected, "{profile}");
+        assert_eq!(
+            rules.redstone.implementation,
+            RedstoneImplementation::Vanilla,
+            "{profile}"
+        );
     }
 }
 
@@ -82,14 +81,25 @@ fn performance_falls_back_to_paper() {
         performance.spawning.creature_interval,
         vanilla.spawning.creature_interval
     );
-    // `performance` sets its own.
+    // No profile changes the mob caps (farms must keep their rates).
     assert_eq!(balanced.spawning.monster_cap, VanillaOr::Vanilla);
-    assert_eq!(performance.spawning.monster_cap, VanillaOr::Value(50));
-    assert!(balanced.region_threading.enabled && performance.region_threading.enabled);
-    assert!(!vanilla.region_threading.enabled);
+    let caps = |s: &SpawningRules| {
+        [
+            s.monster_cap,
+            s.creature_cap,
+            s.ambient_cap,
+            s.axolotls_cap,
+            s.underground_water_creature_cap,
+            s.water_creature_cap,
+            s.water_ambient_cap,
+        ]
+    };
+    assert_eq!(caps(&performance.spawning), [VanillaOr::Vanilla; 7]);
+    assert!(balanced.parallel_chunk_ticks.enabled && performance.parallel_chunk_ticks.enabled);
+    assert!(!vanilla.parallel_chunk_ticks.enabled);
     assert!(
         !WorldRules::for_profile(Profile::Spigot)
-            .region_threading
+            .parallel_chunk_ticks
             .enabled
     );
     // `crowd` builds on `performance`, so on `balanced` as well.
@@ -99,10 +109,10 @@ fn performance_falls_back_to_paper() {
     assert_eq!(crowd.distances, performance.distances);
 }
 
-/// The spawn intervals and the simulation distance deviate only in `performance`.
+/// The spawn intervals are Vanilla's in every profile.
 #[test]
-fn spawn_intervals_and_simulation_distance_by_profile() {
-    for profile in [Profile::Vanilla, Profile::Balanced] {
+fn spawn_intervals_by_profile() {
+    for profile in [Profile::Vanilla, Profile::Balanced, Profile::Performance] {
         let rules = WorldRules::for_profile(profile);
         let s = &rules.spawning;
         assert_eq!(
@@ -118,17 +128,37 @@ fn spawn_intervals_and_simulation_distance_by_profile() {
             [1, 400, 1, 1, 1, 1, 1],
             "{profile}"
         );
-        assert_eq!(rules.distances.simulation_distance, VanillaOr::Vanilla);
     }
-    let rules = WorldRules::for_profile(Profile::Performance);
-    assert_eq!(rules.spawning.ambient_interval, 20);
-    assert_eq!(rules.spawning.water_ambient_interval, 10);
-    assert_eq!(rules.distances.simulation_distance, VanillaOr::Value(8));
+}
+
+/// Farms, redstone and chunk loaders keep ticking as far as in Vanilla: every profile takes the
+/// simulation distance of server.properties, and the overload regulator lowers it only in
+/// `spigot` (on weak hardware, where it is turned on).
+#[test]
+fn simulation_distance_is_vanillas_in_every_profile() {
+    for profile in Profile::ALL {
+        let rules = WorldRules::for_profile(profile);
+        assert_eq!(
+            rules.distances.simulation_distance,
+            VanillaOr::Vanilla,
+            "{profile}"
+        );
+        let lowered = profile == Profile::Spigot;
+        assert_eq!(
+            rules.overload.min_simulation_distance,
+            if lowered {
+                DisabledOr::Value(5)
+            } else {
+                DisabledOr::Disabled
+            },
+            "{profile}"
+        );
+    }
 }
 
 /// `balanced` runs the overload regulator with its farm-safe steps only (#799): no slower spawn
-/// rounds, no paused wake-ups, no lower simulation distance; `performance` keeps all steps and
-/// `vanilla` has no regulator.
+/// rounds, no paused wake-ups, no lower simulation distance; `performance` also slows spawn
+/// rounds and pauses wake-ups, and `vanilla` has no regulator.
 #[test]
 fn balanced_overload_steps_are_farm_safe() {
     let (vanilla, balanced, performance) = (
@@ -152,10 +182,6 @@ fn balanced_overload_steps_are_farm_safe() {
     );
     assert_eq!(performance.overload.spawn_interval_scale, 4);
     assert!(performance.overload.pause_wake_ups);
-    assert_eq!(
-        performance.overload.min_simulation_distance,
-        DisabledOr::Value(5)
-    );
 }
 
 /// Keys of removed rules (now Vanilla game rules or `server.properties` keys) are ignored with
@@ -194,4 +220,114 @@ fn locator_bar_interval_by_profile() {
     assert_eq!(interval(Profile::Balanced), 5);
     assert_eq!(interval(Profile::Performance), 5);
     assert_eq!(interval(Profile::Crowd), 10);
+}
+
+/// `bedrock.attack-indicator`: the action bar by default, the three names in any case, an
+/// unknown value refused.
+#[test]
+fn bedrock_attack_indicator_is_parsed() {
+    use crate::{AttackIndicator, Config, EnvOverrides, ServerProperties};
+    let config = |text: &str| {
+        Config::from_parts(
+            ServerProperties::default(),
+            text.parse().unwrap(),
+            &EnvOverrides::from_vars([]),
+        )
+    };
+    let indicator = |value: &str| {
+        config(&format!("[bedrock]\nattack-indicator = \"{value}\"\n"))
+            .map(|c| c.server.bedrock.attack_indicator)
+    };
+    assert_eq!(
+        config("").unwrap().server.bedrock.attack_indicator,
+        AttackIndicator::ActionBar
+    );
+    assert_eq!(indicator("actionbar").unwrap(), AttackIndicator::ActionBar);
+    assert_eq!(indicator("Title").unwrap(), AttackIndicator::Title);
+    assert_eq!(indicator("off").unwrap(), AttackIndicator::Off);
+    assert!(indicator("subtitle").is_err());
+}
+
+/// Logs get shared: no error about a configuration shows what the file or a variable holds,
+/// be it a broken line, a value of the wrong type, an unknown word or a number out of range.
+#[test]
+fn errors_never_show_the_content() {
+    use crate::{Config, EnvOverrides, ServerProperties, WorldRules, env_name};
+    const SECRET: &str = "hunter2";
+    const NUMBER: i64 = -98_765_432_109;
+    fn check<R: RuleSet>(shows: &dyn Fn(&str) -> bool) -> usize {
+        let mut refused = 0;
+        let mut rules = R::for_profile(Profile::Vanilla);
+        for rule in R::RULES {
+            for value in [
+                toml::Value::String(SECRET.to_owned()),
+                toml::Value::Integer(NUMBER),
+                toml::Value::Float(-98_765_432_109.5),
+                toml::Value::Array(vec![toml::Value::Integer(NUMBER)]),
+            ] {
+                if let Err(e) = rules.set(rule.key, &value) {
+                    assert!(!shows(&e), "{}: {e}", rule.key);
+                    refused += 1;
+                }
+            }
+        }
+        refused
+    }
+    let shows = |e: &str| e.to_ascii_lowercase().contains("hunter2") || e.contains("98765432109");
+    assert!(check::<ServerRules>(&shows) > 100);
+    assert!(check::<WorldRules>(&shows) > 100);
+
+    let dir = std::env::temp_dir().join(format!("soulshale-config-secret-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let load = |line: &str| {
+        std::fs::write(
+            dir.join("soulshale.toml"),
+            format!("profile = \"vanilla\"\n{line}\n"),
+        )
+        .unwrap();
+        Config::load(&dir).expect_err(line).to_string()
+    };
+    for line in [
+        "[proxy]\nvelocity-secret = hunter2",
+        "[proxy]\nvelocity-secret = -98765432109",
+        "[proxy]\nonline-mode = \"hunter2\"",
+        "worlds = \"hunter2\"",
+        "extra-worlds = \"hunter2\"",
+        "schedule = \"hunter2\"",
+        "[extra-worlds.a]\nseed = [\"hunter2\"]",
+        "[extra-worlds.a]\nenvironment = \"hunter2\"",
+        "[extra-worlds.a]\ngenerator = \"hunter2\"",
+        "[extra-worlds.a]\ngenerator = \"plugin:hunter2/\"",
+        "[generation]\ngenerator = \"hunter2\"",
+        "[schedule]\ntimezone = [\"hunter2\"]",
+        "[schedule]\ncountdown = [\"hunter2\"]",
+        "[schedule]\ncountdown = [-98765432109]",
+        "[schedule.tasks.a]\ntype = \"hunter2\"\nwhen = \"hourly\"",
+        "[schedule.tasks.a]\ntype = \"backup\"\nwhen = \"hunter2\"",
+        "[schedule.tasks.a]\ntype = \"backup\"\nwhen = \"daily hunter2\"",
+        "[schedule.tasks.a]\ntype = \"backup\"\nwhen = \"every hunter2\"",
+        "[schedule.tasks.a]\ntype = \"backup\"\nwhen = \"cron hunter2\"",
+        "[schedule.tasks.a]\ntype = \"backup\"\nwhen = \"cron hunter2 1 * * *\"",
+        "[schedule.tasks.a]\ntype = \"backup\"\nwhen = \"cron */hunter2 1 * * *\"",
+    ] {
+        let e = load(line);
+        assert!(!shows(&e), "{line}: {e}");
+        assert!(e.contains("soulshale.toml"), "{line}: {e}");
+    }
+    let e = load("[proxy]\nvelocity-secret = hunter2");
+    assert!(e.contains("line 3, column 19"), "{e}");
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let vars = [(env_name("proxy.online-mode"), SECRET.to_owned())];
+    let table = toml::Table::new();
+    let e = Config::from_parts(
+        ServerProperties::default(),
+        table,
+        &EnvOverrides::from_vars(vars),
+    )
+    .expect_err("no boolean");
+    assert!(
+        !shows(&e) && e.contains("SOULSHALE_PROXY__ONLINE_MODE"),
+        "{e}"
+    );
 }

@@ -2,6 +2,7 @@
 //! protection.
 
 use soulshale_base::BlockPos;
+use soulshale_data::names;
 use soulshale_world::entity::EntityId;
 
 pub use crate::state::level::settings::{
@@ -16,6 +17,7 @@ impl Default for StructureSearchSettings {
             trade_maps_find_discovered: false,
             loot_maps_find_discovered: None,
             dolphin_treasure: true,
+            in_background: false,
         }
     }
 }
@@ -90,7 +92,13 @@ impl VoidDamage {
     /// `min_y`, `None` above the threshold (`LivingEntity.onBelowWorld` from
     /// `Entity.checkBelowWorld`).
     pub fn damage_at(&self, y: f64, min_y: i32) -> Option<f32> {
-        (self.enabled && y < f64::from(min_y) + self.offset).then_some(self.amount)
+        self.reaches(y, min_y).then_some(self.amount)
+    }
+
+    /// `Entity.checkBelowWorld`: whether an entity at height `y` is lost to the void of a world
+    /// whose lowest block is `min_y`.
+    pub fn reaches(&self, y: f64, min_y: i32) -> bool {
+        self.enabled && y < f64::from(min_y) + self.offset
     }
 }
 
@@ -112,6 +120,7 @@ impl SpawnProtection {
 impl Default for LevelSettings {
     fn default() -> Self {
         LevelSettings {
+            uid: 0,
             max_block_ticks: 65536,
             max_fluid_ticks: 65536,
             max_chained_neighbor_updates: 1_000_000,
@@ -138,6 +147,7 @@ impl Default for LevelSettings {
             snow_golem_melts: false,
             cloud_height: Some(192.33),
             portal_dimension: true,
+            end_stem: false,
             exploits: ExploitSettings::default(),
             item_obfuscation: crate::item_obfuscation::ItemObfuscation::default(),
             writing: WritingSettings::default(),
@@ -145,6 +155,10 @@ impl Default for LevelSettings {
             hopper_transfer_cooldown: 8,
             hopper_check_cooldown: 1,
             hopper_sleep: true,
+            hidden_below: None,
+            report_partial_pickups: false,
+            invulnerable_heal_exhaustion: true,
+            dismount_releases_sneak: false,
             xp_merge_radius: 0.5,
             dragon_arena_in_background: false,
             peaceful: false,
@@ -163,7 +177,7 @@ impl Default for LevelSettings {
             bed_rule: crate::block::bed::BedRule::can_sleep_when_dark(),
             straw_bed_rule: crate::block::bed::BedRule::destroy_on_leave(),
             respawn_anchor_works: false,
-            dimension: "minecraft:overworld".to_owned(),
+            dimension: names::dimension::OVERWORLD.to_owned(),
         }
     }
 }

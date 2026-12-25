@@ -5,6 +5,24 @@ use crate::prelude::*;
 decl! {
     types {}
     consts {
+        /// Since 1.61. When the clients show an item flying to the player that picks it up
+        /// ([`PickupEvent::animation`]).
+        pub mod pickup_animation: u32 {
+            /// When the player takes it, not when the event is cancelled.
+            WITH_PICKUP = 0,
+            /// Also when the event is cancelled: the clients then hide the item, which stays.
+            ALWAYS = 1,
+            /// Never: a taken item just disappears.
+            NEVER = 2,
+        }
+        /// Since 1.59. What the water of a breaking potion does to an entity besides hurting it
+        /// (bits of [`PotionSplashEvent::water`]).
+        pub mod potion_water: u32 {
+            /// It puts out the burning entity.
+            EXTINGUISH = 1,
+            /// It gives the axolotl air.
+            REHYDRATE = 2,
+        }
         /// Why an entity spawns ([`EntitySpawnEvent::reason`]): Vanilla's `EntitySpawnReason`
         /// from 1 on.
         pub mod spawn_reason: u32 {
@@ -143,6 +161,15 @@ decl! {
             /// A block ([`CombustEvent::pos`]): fire, lava, campfires, magma-like blocks.
             BLOCK = 2,
         }
+        /// Since 1.73. What an explosion does to its blocks ([`ExplosionBlocksEvent::effect`]).
+        pub mod explosion_effect: u32 {
+            /// It destroys them; all drop.
+            DESTROY = 0,
+            /// It destroys them; each drops with a chance.
+            DESTROY_WITH_DECAY = 1,
+            /// It triggers doors, buttons, levers, bells and candles, as a wind charge does.
+            TRIGGER = 2,
+        }
     }
     structs {
         /// `ENTITY_DAMAGE`.
@@ -161,13 +188,45 @@ decl! {
             pub amount: f32,
             /// The entity responsible (the shooter of a projectile; [`Uuid::NIL`] for none).
             pub attacker: Uuid,
-            /// The entity that hit directly (the projectile; [`Uuid::NIL`] for none).
+            /// The entity that hit directly (the projectile, since 1.68 also the lightning bolt of
+            /// any victim and the ender pearl; [`Uuid::NIL`] for none).
             pub direct: Uuid,
             /// Since 1.21. The damage protection of the entity's enchanted equipment against
             /// this damage (`EnchantmentHelper.getDamageProtection`, before the cap of 20); 0
             /// for none or damage that bypasses enchantments. Chance conditions of an
             /// enchantment's effect count as met.
             pub protection: f32,
+            /// Since 1.41. The entity's armour (`getArmorValue`) when the event fires: what
+            /// the server reduces the damage with after the event unless the damage type
+            /// bypasses armour. 0 for an entity without armour.
+            pub armor: f32,
+            /// Since 1.41. Its armour toughness (`ARMOR_TOUGHNESS`) when the event fires.
+            pub toughness: f32,
+            /// Since 1.41. The amplifier of its Resistance effect, -1 for none.
+            pub resistance: i32,
+            /// Since 1.41. Its absorption (`getAbsorptionAmount`), which takes the damage left
+            /// before its health.
+            pub absorption: f32,
+            /// Since 1.41. It wears something on its head: damage of `#damages_helmet` is cut
+            /// to three quarters (Bukkit's `HARD_HAT` modifier).
+            pub helmet: Bool,
+            /// Since 1.57. The damage of the last hit while its cool-down keeps this one from
+            /// dealing it again (`invulnerableTime`; Bukkit's `INVULNERABILITY_REDUCTION`
+            /// modifier): only what is above it counts. 0 outside the cool-down and for
+            /// damage that bypasses it.
+            pub last_hurt: f32,
+            /// Since 1.70. Whether a block deals the damage (`source`): a cactus, a berry bush,
+            /// magma, fire, lava, a campfire, pointed dripstone, a conduit, or a bed or respawn
+            /// anchor that exploded.
+            pub has_source: Bool,
+            /// Since 1.70. That block.
+            pub source: BlockPos,
+            /// Since 1.70. Its state; what it was for a bed or respawn anchor, which is gone.
+            /// [`block_state::NONE`] without a block or when unknown.
+            pub source_state: BlockState,
+            /// Since 1.73. The type of `direct`, which can be gone, as an end crystal is;
+            /// [`key::NONE`] for none.
+            pub direct_kind: Key,
         }
         /// `ENTITY_DEATH`.
         pub struct EntityDeathEvent {
@@ -183,6 +242,44 @@ decl! {
             pub damage_type: Key,
             /// The entity responsible ([`Uuid::NIL`] for none).
             pub killer: Uuid,
+        }
+        /// Since 1.50. `ENTITY_DYING`: before anything of the death happens. The handlers run with
+        /// the entity still in the world and what it carries still on it; it loses that after the
+        /// event, whatever they put there.
+        pub struct EntityDyingEvent {
+            /// Header; cancellable: it lives on with `revive_health`.
+            pub header: EventHeader,
+            /// The world.
+            pub world: WorldHandle,
+            /// The entity.
+            pub entity: Uuid,
+            /// Its type.
+            pub kind: Key,
+            /// The entity responsible ([`Uuid::NIL`] for none).
+            pub killer: Uuid,
+            /// The damage type that kills it.
+            pub damage_type: Key,
+            /// What it drops.
+            pub drops: Items<ItemStack>,
+            /// Replaces the drops (none for no drops).
+            pub drops_out: *const ItemsOut,
+            /// The experience it drops; changeable.
+            pub experience: i32,
+            /// The sound of the death; changeable, [`key::NONE`](crate::key::NONE)
+            /// for none.
+            pub sound: Key,
+            /// Its category, one of
+            /// [`sound_source`](crate::players::sound_source); changeable.
+            pub sound_source: u32,
+            /// Its volume; changeable.
+            pub sound_volume: f32,
+            /// Its pitch; changeable.
+            pub sound_pitch: f32,
+            /// Whether it plays; changeable.
+            pub play_sound: Bool,
+            /// The health it lives on with when a handler cancels the event (its maximum health);
+            /// changeable.
+            pub revive_health: f64,
         }
         /// `ENTITY_SPAWN`.
         pub struct EntitySpawnEvent {
@@ -245,7 +342,9 @@ decl! {
             pub source_state: BlockState,
             /// The centre.
             pub center: Vec3,
-            /// The radius; changeable.
+            /// The radius; changeable. Since 1.67 0 for the blocks an ender dragon flies
+            /// through: they drop nothing but what is in them. With a radius set here each drops
+            /// with a chance of 1 / radius; more blocks do not go.
             pub radius: f32,
             /// Flags from [`worlds::explode_flag`]; changeable.
             pub flags: u32,
@@ -254,6 +353,34 @@ decl! {
             /// One byte per entry of `blocks`, 1 at the start: a handler sets an entry to 0 to
             /// keep that block.
             pub destroy: ItemsMut<u8>,
+        }
+        /// `EXPLOSION_BLOCKS`. Since 1.73.
+        pub struct ExplosionBlocksEvent {
+            /// Header; cancellable: every block stays and no fire starts.
+            pub header: EventHeader,
+            /// The world.
+            pub world: WorldHandle,
+            /// Its source entity, [`Uuid::NIL`] for none. It can be gone, as an end crystal is.
+            pub source: Uuid,
+            /// The type of the source entity; [`key::NONE`] for none.
+            pub source_kind: Key,
+            /// Without a source entity the block that exploded (a bed or respawn anchor), else the
+            /// block at the centre.
+            pub source_pos: BlockPos,
+            /// The state of the bed or respawn anchor that exploded, else [`block_state::NONE`].
+            pub source_state: BlockState,
+            /// The centre; for an ender dragon its position.
+            pub center: Vec3,
+            /// One of [`explosion_effect`].
+            pub effect: u32,
+            /// The chance of each block to drop its loot, 0 to 1; changeable. For an ender dragon
+            /// 0: then only what is in the blocks drops.
+            pub drop_chance: f32,
+            /// The blocks (not air) it reaches.
+            pub blocks: Items<BlockPos>,
+            /// Per block: 1 leaves it to the explosion; a handler sets 0 to keep the block out of
+            /// it. With every entry 0 no fire starts either.
+            pub destroy: ItemsMut<Bool>,
         }
         /// `ENTITY_PICKUP_ITEM`.
         pub struct PickupEvent {
@@ -267,6 +394,25 @@ decl! {
             pub item: ItemStack,
             /// How many it takes.
             pub count: u32,
+            /// Since 1.61. One of [`pickup_animation`]; changeable, read for a player only.
+            pub animation: u32,
+        }
+        /// `PLAYER_PICKUP_ATTEMPT`. Since 1.64.
+        pub struct PickupAttemptEvent {
+            /// Header; cancellable.
+            pub header: EventHeader,
+            /// The player.
+            pub player: Uuid,
+            /// The item entity (its stack: `entities.item`).
+            pub item_entity: Uuid,
+            /// How many items the stack has.
+            pub amount: u32,
+            /// How many of them fit into the inventory: 0, or more where the item belongs to
+            /// somebody else.
+            pub fits: u32,
+            /// One of [`pickup_animation`]; changeable: `ALWAYS` shows the item flying to the
+            /// player when the event is cancelled.
+            pub animation: u32,
         }
         /// `ENTITY_TAME`.
         pub struct TameEvent {
@@ -445,7 +591,8 @@ decl! {
         }
         /// `ENTITY_SHOOT_BOW`. Since 1.3.
         pub struct ShootBowEvent {
-            /// Header; cancellable: no projectile, the ammunition stays.
+            /// Header; cancellable: no projectile and no wear of the weapon, the ammunition is used
+            /// up (a crossbow with all it had loaded). Before 1.49 it stayed.
             pub header: EventHeader,
             /// The shooter.
             pub shooter: Uuid,
@@ -455,14 +602,34 @@ decl! {
             pub bow: ItemStack,
             /// The ammunition shot.
             pub consumable: ItemStack,
-            /// The projectile (not in the world yet).
+            /// The projectile (not in the world yet). Since 1.49 handlers read and write it like
+            /// any entity, and it is changeable: another entity's UUID (or [`Uuid::NIL`]) takes
+            /// its place. It does not fly then, but the shot counts: the ammunition is used up
+            /// and the weapon wears.
             pub projectile: Uuid,
             /// Its type.
             pub projectile_kind: Key,
             /// The hand holding the bow ([`hand`]).
             pub hand: u32,
-            /// The force: a bow's draw (0 to 1), a crossbow's projectile speed.
+            /// The force: a bow's draw (0 to 1), a crossbow's projectile speed. Before 1.48 a
+            /// bow's was the arrow's speed: three times the draw of a player, 1.6 of a mob.
             pub force: f32,
+        }
+        /// `ENTITY_LOAD_CROSSBOW`. Since 1.52.
+        pub struct LoadCrossbowEvent {
+            /// Header; cancellable: the crossbow stays empty and nothing is used up.
+            pub header: EventHeader,
+            /// Who loads it.
+            pub entity: Uuid,
+            /// Its type.
+            pub kind: Key,
+            /// The crossbow, not loaded yet.
+            pub crossbow: ItemStack,
+            /// The hand holding it ([`hand`]).
+            pub hand: u32,
+            /// Whether the load uses up the arrow or rocket; changeable. A projectile that cost
+            /// nothing cannot be picked up, except in creative mode.
+            pub consume: Bool,
         }
         /// `ENTITY_CHANGE_BLOCK`. Since 1.3.
         pub struct ChangeBlockEvent {
@@ -492,6 +659,17 @@ decl! {
             /// Their intensities (0 to 1) in the order of `entities`; changeable (0 leaves the
             /// entity out).
             pub intensities: ItemsMut<f64>,
+            /// Since 1.59. The entity the potion hit ([`Uuid::NIL`] for a block or none).
+            pub hit: Uuid,
+            /// Since 1.59. The block the potion hit.
+            pub pos: BlockPos,
+            /// Since 1.59. Its state ([`block_state::NONE`] when the potion hit no block).
+            pub state: BlockState,
+            /// Since 1.59. The face hit, one of [`face`].
+            pub face: u32,
+            /// Since 1.59. `POTION_WATER_SPLASH`: bits of [`potion_water`] in the order of
+            /// `entities`; changeable. Empty for the other kinds.
+            pub water: ItemsMut<u32>,
         }
         /// Since 1.8. A slot of an [`EquipmentChangeEvent`].
         pub struct EquipmentChange {

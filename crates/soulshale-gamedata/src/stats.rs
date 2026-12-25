@@ -11,6 +11,7 @@
     clippy::as_conversions
 )]
 
+use soulshale_data::names;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -60,7 +61,7 @@ impl StatType {
     pub fn name(self) -> &'static str {
         registry::STAT_TYPE
             .name(self.id())
-            .unwrap_or("minecraft:custom")
+            .unwrap_or(names::stat_type::CUSTOM)
     }
 
     /// The registry of the values (`StatType.getRegistry`).
@@ -89,6 +90,14 @@ pub struct Stat {
     pub value: u16,
 }
 
+/// Appends an id with its `:` as `.`, as [`Stat::name`] has it.
+fn push_dotted(out: &mut String, id: &str) {
+    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+    out.push_str(namespace);
+    out.push('.');
+    out.push_str(path);
+}
+
 /// `Identifier.bySeparator(s, '.')`: the first `.` separates the namespace.
 fn by_separator(s: &str) -> String {
     let (ns, path) = s.split_once('.').unwrap_or(("", s));
@@ -106,12 +115,6 @@ impl Stat {
     #[inline]
     pub const fn custom(value: u16) -> Stat {
         Stat::of(StatType::Custom, value)
-    }
-
-    /// A `minecraft:custom` statistic by its name, e.g. `minecraft:eat_cake_slice`.
-    #[inline]
-    pub fn custom_named(name: &str) -> Stat {
-        Stat::custom(StatType::Custom.registry().id(name).unwrap_or(0))
     }
 
     /// `Stat.buildName`: `minecraft.custom:minecraft.jump`.
@@ -312,6 +315,18 @@ impl StatsCounter {
         self.scores.push((stat, ScoreChange::Add(count)));
     }
 
+    /// [`StatsCounter::award`] of an increase Vanilla awards before `later`, which was awarded
+    /// already: the plugins see it first while `later` has not fired yet.
+    pub fn award_before(&mut self, later: Stat, stat: Stat, count: i32) {
+        self.award(stat, count);
+        let mut fresh = self.scores.iter().skip(self.fired);
+        if let Some(at) = fresh.position(|&(s, _)| s == later)
+            && let Some(award) = self.scores.pop()
+        {
+            self.scores.insert(self.fired.saturating_add(at), award);
+        }
+    }
+
     /// A plugin's `setStatistic`: the value, and the scores of its criterion to it.
     #[inline]
     pub fn set_by_plugin(&mut self, stat: Stat, value: i32) {
@@ -487,6 +502,23 @@ impl StatsCounter {
         out
     }
 
+    /// Writes every statistic as the members of a JSON object, by its criterion name
+    /// ([`Stat::name`]), in no particular order.
+    pub fn write_members(&self, out: &mut String) {
+        let mut first = true;
+        for (stat, value) in &self.values {
+            let Some(name) = stat.kind.registry().name(stat.value) else {
+                continue;
+            };
+            out.push_str(if first { "\"" } else { ",\"" });
+            first = false;
+            push_dotted(out, stat.kind.name());
+            out.push(':');
+            push_dotted(out, name);
+            let _ = write!(out, "\":{value}");
+        }
+    }
+
     /// Reads a statistics file (`parse`); entries of unknown types or values are left out.
     pub fn from_json(text: &str) -> Result<StatsCounter, String> {
         let root: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
@@ -612,6 +644,29 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_award_fires_first() {
+        let killed_by = Stat::of(StatType::KilledBy, 0);
+        let mut stats = StatsCounter::default();
+        stats.award(custom::DEATHS, 1);
+        stats.reset(custom::TIME_SINCE_DEATH);
+        stats.award_before(custom::DEATHS, killed_by, 1);
+        let mut fired = Vec::new();
+        let mut events = stats.prepare_new(true).unwrap();
+        events.fire_with(|stat, new, old| {
+            fired.push((stat, new, old));
+            false
+        });
+        assert_eq!(fired, [(killed_by, 1, 0), (custom::DEATHS, 1, 0)]);
+        stats.apply_new(events);
+        // A death that fired before keeps its place.
+        stats.award_before(custom::DEATHS, killed_by, 1);
+        assert_eq!(
+            stats.take_score_changes()[3],
+            (killed_by, ScoreChange::Add(1))
+        );
+    }
+
+    #[test]
     fn award_saturates_and_round_trips() {
         let mut stats = StatsCounter::default();
         stats.set(custom::JUMP, i32::MAX - 1);
@@ -627,6 +682,11 @@ mod tests {
         let back = StatsCounter::from_json(&json).unwrap();
         assert_eq!(back.get(custom::JUMP), i32::MAX);
         assert_eq!(back.get(custom::PLAY_TIME), 20);
+        let mut members = String::new();
+        stats.write_members(&mut members);
+        let members: serde_json::Value = serde_json::from_str(&format!("{{{members}}}")).unwrap();
+        assert_eq!(members.as_object().unwrap().len(), 3);
+        assert_eq!(members[custom::PLAY_TIME.name()], 20);
         let packet = stats.award_packet();
         assert_eq!(packet.stats.len(), 3);
         let got = &stats.award_packet().stats;

@@ -6,10 +6,13 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+mod harm;
+
 use soulshale_base::math::floor;
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::block::{BlockState, flags as block_flags};
+use soulshale_data::names;
 
 use soulshale_world::entity::EntityId;
 
@@ -23,6 +26,14 @@ pub const NEVER_PICK_UP: i16 = 32767;
 pub const UNLIMITED_LIFETIME: i16 = -32768;
 
 pub use crate::state::item_entity::ItemData;
+pub use harm::{DamageVeto, damage_veto, hurt_by};
+
+/// One successful player pickup, including the stack for the thrower's advancement.
+#[derive(Debug)]
+pub struct Pickup {
+    pub amount: i32,
+    pub thrown: Option<(u128, ItemStack)>,
+}
 
 impl ItemData {
     /// A new item entity's data.
@@ -35,7 +46,7 @@ impl ItemData {
         random: i64,
     ) -> ItemData {
         ItemData {
-            stack,
+            stack: crate::state::cut::Tracked::new(stack),
             age: 0,
             pickup_delay,
             thrower,
@@ -54,6 +65,48 @@ impl ItemData {
             ground_no_blocks: false,
             custom_name: None,
         }
+    }
+
+    /// Transfer an eligible stack after the pickup event. Vanilla only reports a pickup
+    /// when `Inventory.add` consumed the stack, even if it filled some slots on the way.
+    /// Without `slot_hooks` the caller checks the changed inventory itself (where plugins
+    /// listen to its slot changes, after the pickup).
+    pub fn pick_up(
+        &mut self,
+        player: &mut crate::state::PlayerData,
+        report_partial: bool,
+        slot_hooks: Option<crate::inventory_events::PlayerHooks<'_>>,
+    ) -> Option<Pickup> {
+        use crate::stats::{Stat, StatType};
+
+        let infinite = player.game_mode == soulshale_config::GameMode::Creative;
+        let count = self.stack.count;
+        let kind = self.stack.item;
+        let before = self.thrower.map(|t| (t, self.stack.clone()));
+        let consumed = player.inventory.add(None, &mut self.stack, infinite);
+        let amount = count - self.stack.count;
+        if amount == 0 {
+            return None;
+        }
+        if slot_hooks.is_some() {
+            player
+                .advancements
+                .check_inventory(&player.inventory, slot_hooks);
+        }
+        if !consumed && !report_partial {
+            return None;
+        }
+        player
+            .stats
+            .award(Stat::of(StatType::PickedUp, kind), amount);
+        // `onItemPickup` sees the remainder, or the original stack after removal.
+        let thrown = before.map(|(thrower, mut stack)| {
+            if !self.stack.is_empty() {
+                stack.count = self.stack.count;
+            }
+            (thrower, stack)
+        });
+        Some(Pickup { amount, thrown })
     }
 
     /// Draws from the item's own random.
@@ -100,10 +153,15 @@ pub struct FireWorld<'a> {
     /// Whether a block has an `entityInside` behaviour of its own (pressure plates, tripwire,
     /// big dripleaves, ...): [`burn_effects`] runs it.
     pub reacts: &'a dyn Fn(BlockState) -> bool,
-    /// Paper's `EntityInsideBlockEvent` of the item, where a plugin listens
-    /// ([`crate::gameplay_actions::item_inside_veto`]).
-    pub veto: Option<&'a dyn Fn(&crate::survival::inside::Cell) -> bool>,
+    /// Paper's `EntityInsideBlockEvent` of the item at its current place and motion, where a
+    /// plugin listens ([`crate::gameplay_actions::item_inside_veto`]).
+    pub veto: Option<&'a InsideVeto<'a>>,
+    /// The plugins' damage event of the item, where one listens ([`damage_veto`]).
+    pub harm: Option<&'a DamageVeto<'a>>,
 }
+
+/// Whether plugins let the item at `pos` moving by `motion` into `cell` ([`FireWorld::veto`]).
+pub type InsideVeto<'a> = dyn Fn(Vec3, Vec3, &crate::survival::inside::Cell) -> bool + 'a;
 
 impl std::fmt::Debug for FireWorld<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -217,11 +275,25 @@ fn water_splash(data: &mut ItemData, pos: Vec3, v: Vec3) -> Splash {
 }
 
 /// `ItemEntity.hurtServer`: damage the stack does not resist (`canBeHurtBy`) wears the health
-/// down.
-fn hurt(data: &mut ItemData, types: &DamageTypes, kind: DamageKind, damage: f32, burn: &mut Burn) {
-    if burn.invulnerable || burn.destroyed || !item::can_be_hurt_by(&data.stack, types, kind) {
+/// down, as far as plugins let it ([`FireWorld::harm`]). `at` is the item's place and motion.
+fn hurt(
+    data: &mut ItemData,
+    world: &FireWorld<'_>,
+    at: (Vec3, Vec3),
+    (kind, damage, block): (DamageKind, f32, Option<BlockPos>),
+    burn: &mut Burn,
+) {
+    let resists = !item::can_be_hurt_by(&data.stack, world.types, kind);
+    if burn.invulnerable || burn.destroyed || resists {
         return;
     }
+    let damage = match world.harm {
+        None => damage,
+        Some(harm) => match harm(at, kind, damage, block) {
+            Some(damage) if damage > 0.0 => damage,
+            _ => return,
+        },
+    };
     let health = (f32::from(data.health) - damage) as i16;
     data.health = health;
     burn.hurts = burn.hurts.saturating_add(1);
@@ -235,7 +307,13 @@ fn fire_immune(data: &ItemData, types: &DamageTypes) -> bool {
 
 /// The fire part of `Entity.baseTick` for an item, before it moves: a burning item takes one
 /// fire damage every second outside lava (`isInLava`).
-fn base_tick_fire(data: &mut ItemData, in_lava: bool, world: &FireWorld<'_>, burn: &mut Burn) {
+fn base_tick_fire(
+    data: &mut ItemData,
+    in_lava: bool,
+    world: &FireWorld<'_>,
+    at: (Vec3, Vec3),
+    burn: &mut Burn,
+) {
     if data.fire_ticks <= 0 {
         return;
     }
@@ -244,7 +322,7 @@ fn base_tick_fire(data: &mut ItemData, in_lava: bool, world: &FireWorld<'_>, bur
         return;
     }
     if data.fire_ticks % 20 == 0 && !in_lava {
-        hurt(data, world.types, world.types.on_fire, 1.0, burn);
+        hurt(data, world, at, (world.types.on_fire, 1.0, None), burn);
     }
     data.fire_ticks -= 1;
 }
@@ -266,18 +344,23 @@ fn inside_blocks_fire(
         width: 0.25,
         height: 0.25,
     };
-    let mut cacti = 0_u8;
+    let mut cacti = Vec::new();
     let mut reacting = 0;
+    let motion = *v;
+    let veto = world
+        .veto
+        .map(|veto| move |cell: &crate::survival::inside::Cell| veto(pos, motion, cell));
     let inside = crate::survival::blocks::inside_walk(
         world.blocks,
         world.facts,
         (dims, data.fall_distance > 2.5),
         &[movement],
         None,
-        world.veto,
+        veto.as_ref()
+            .map(|v| v as &dyn Fn(&crate::survival::inside::Cell) -> bool),
         |cell| {
             if cell.state.block() == soulshale_data::block::ids::CACTUS {
-                cacti = cacti.saturating_add(1);
+                cacti.push(cell.pos);
             } else if cell.state.block() == soulshale_data::block::ids::BUBBLE_COLUMN {
                 if cell.in_block && cell.precise {
                     bubble_column(data, cell, world, burn, v);
@@ -303,8 +386,9 @@ fn inside_blocks_fire(
         },
     );
     // `CactusBlock.entityInside`: one point of damage per cactus touched.
-    for _ in 0..cacti {
-        hurt(data, world.types, world.types.cactus, 1.0, burn);
+    for cactus in cacti {
+        let source = (world.types.cactus, 1.0, Some(cactus));
+        hurt(data, world, (pos, motion), source, burn);
     }
     if inside.cobweb {
         // `WebBlock.entityInside`.
@@ -336,7 +420,8 @@ fn inside_blocks_fire(
                 }
             }
             for _ in 0..step.fire_blocks.max(1) {
-                hurt(data, world.types, world.types.in_fire, damage, burn);
+                let source = (world.types.in_fire, damage, step.fire_pos);
+                hurt(data, world, (pos, motion), source, burn);
             }
         }
         if step.lava_blocks > 0 && !immune {
@@ -344,7 +429,8 @@ fn inside_blocks_fire(
             data.fire_ticks = data.fire_ticks.max(300);
             for _ in 0..step.lava_blocks {
                 let before = burn.hurts;
-                hurt(data, world.types, world.types.lava, 4.0, burn);
+                let source = (world.types.lava, 4.0, step.lava_pos);
+                hurt(data, world, (pos, motion), source, burn);
                 // `shouldPlayLavaHurtSound`: every tenth tick, and when the item is destroyed.
                 if burn.hurts > before && (data.health <= 0 || data.tick_count.is_multiple_of(10)) {
                     burn.lava_sounds.push(2.0 + data.next_float() * 0.4);
@@ -419,8 +505,8 @@ fn splash_effects(level: &mut crate::state::Level, id: EntityId, splash: Splash)
         pos.x,
         pos.y,
         pos.z,
-        crate::block::sound_id("minecraft:entity.generic.splash"),
-        crate::output::SOUND_NEUTRAL,
+        crate::block::sound_id(names::sound_event::ENTITY_GENERIC_SPLASH),
+        crate::output::SOUND_AMBIENT,
         splash.volume,
         splash.pitch,
     );
@@ -458,6 +544,7 @@ pub fn burn_effects(level: &mut crate::state::Level, id: EntityId, burn: &Burn) 
     snow_particles(level, pos, &burn.snowflakes);
     if let Some(snow) = burn.melt_snow
         && level.settings.mob_griefing
+        && crate::hook_events::change_block_in(level, id, snow, BlockState::AIR)
     {
         level.destroy_block(snow, false, None);
     }
@@ -490,7 +577,7 @@ pub fn burn_effects(level: &mut crate::state::Level, id: EntityId, burn: &Burn) 
             pos.x,
             pos.y,
             pos.z,
-            crate::block::sound_id("minecraft:entity.generic.burn"),
+            crate::block::sound_id(names::sound_event::ENTITY_GENERIC_BURN),
             crate::output::SOUND_NEUTRAL,
             0.4,
             pitch,
@@ -502,7 +589,7 @@ pub fn burn_effects(level: &mut crate::state::Level, id: EntityId, burn: &Burn) 
             pos.x,
             pos.y,
             pos.z,
-            crate::block::sound_id("minecraft:entity.generic.extinguish_fire"),
+            crate::block::sound_id(names::sound_event::ENTITY_GENERIC_EXTINGUISH_FIRE),
             crate::output::SOUND_NEUTRAL,
             0.7,
             pitch,
@@ -551,9 +638,7 @@ pub fn burn_effects(level: &mut crate::state::Level, id: EntityId, burn: &Burn) 
         for stack in contents {
             crate::block::drops::spawn_item_moving(level, pos, stack, None, 0, None);
         }
-        level
-            .entities
-            .despawn_for(id, crate::gameplay_actions::remove_cause::DEATH);
+        level.despawn_for(id, crate::gameplay_actions::remove_cause::DEATH);
     }
 }
 
@@ -809,6 +894,8 @@ pub struct TickInput {
     pub network_id: i32,
     /// Lowest block y of the world.
     pub min_y: i32,
+    /// The world's void (Paper's settings).
+    pub void: crate::level::VoidDamage,
     /// Ticks until an item despawns (`LIFETIME`, 6000 in Vanilla).
     pub lifetime: i16,
     /// The dimension's `fast_lava` attribute: lava pushes three times as hard.
@@ -830,7 +917,7 @@ pub(crate) fn block_speed_factor(
     let state = block.state(BlockPos::containing(pos.x, pos.y, pos.z));
     let here = state.block().info().speed_factor;
     let name = state.block().name();
-    if here != 1.0 || name == "minecraft:water" || name == "minecraft:bubble_column" {
+    if here != 1.0 || name == names::block::WATER || name == names::block::BUBBLE_COLUMN {
         return here;
     }
     let below = on_pos(block, pos, supporting, below_offset);
@@ -849,7 +936,12 @@ fn check_supporting_block(
         pos: data.supporting,
         no_blocks: data.ground_no_blocks,
     };
-    s.check(block, on_ground, &body_at(pos), pos, Some(movement));
+    let snow = if data.fall_distance > 2.5 {
+        crate::mob::physics::SnowCollision::Falling
+    } else {
+        crate::mob::physics::SnowCollision::None
+    };
+    s.check(block, on_ground, &body_at(pos), pos, Some(movement), snow);
     data.supporting = s.pos;
     data.ground_no_blocks = s.no_blocks;
 }
@@ -1049,7 +1141,7 @@ pub fn tick(
         on_ground: input.on_ground,
         ..Ticked::default()
     };
-    if data.stack.is_empty() || input.pos.y < f64::from(input.min_y) - 64.0 {
+    if data.stack.is_empty() || input.void.reaches(input.pos.y, input.min_y) {
         out.discard = true;
         return out;
     }
@@ -1064,7 +1156,8 @@ pub fn tick(
     let (_, splash) =
         update_fluid_interaction(data, touched, first_tick, input.fast_lava, old, &mut v);
     burn.splash_before = splash;
-    base_tick_fire(data, !first_tick && contact.in_lava(), fire, burn);
+    let in_lava = !first_tick && contact.in_lava();
+    base_tick_fire(data, in_lava, fire, (old, v), burn);
     if burn.destroyed {
         return out;
     }

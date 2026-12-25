@@ -10,6 +10,7 @@ use crate::structure::{PieceBase, StructurePiece, make_bounding_box};
 use crate::template::BoundingBox;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, ChunkPos, Direction};
+use soulshale_data::names;
 use soulshale_nbt::Compound;
 use std::sync::Arc;
 
@@ -30,7 +31,7 @@ impl MonumentBuilding {
         direction: Direction,
     ) -> Self {
         let mut base = PieceBase::new(
-            "minecraft:omb",
+            names::worldgen::structure_piece::OMB,
             0,
             make_bounding_box(west, 39, north, direction, 58, 23, 58),
         );
@@ -849,7 +850,7 @@ impl StructurePiece for MonumentBuilding {
     }
 
     fn post_process(
-        &mut self,
+        &self,
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &mut BoundingBox,
         chunk_pos: ChunkPos,
@@ -917,7 +918,7 @@ impl StructurePiece for MonumentBuilding {
                 generate_water_box(self, level, chunk_bb, -i, i * 2, 58 + i, 57 + i, 23, 58 + i);
             }
         }
-        for child in &mut self.children {
+        for child in &self.children {
             if child.bounding_box().intersects(chunk_bb) {
                 child.post_process(ctx, chunk_bb, chunk_pos, reference);
             }

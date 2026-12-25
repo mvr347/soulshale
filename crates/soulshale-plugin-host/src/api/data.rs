@@ -21,6 +21,7 @@ soulshale_abi::soulshale_data!(crate::api::generate::host_interface {
     global DataGlobal, read DataRead, write DataWrite, host DataHost;
 });
 
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::PoisonError;
 
@@ -37,9 +38,14 @@ impl Plugin {
     /// does not exist.
     pub(crate) fn config_load(&self, defaults: &str) -> Result<()> {
         let path = self.data_dir.join("config.toml");
-        if !path.exists()
+        let exists = if self.parent.is_some() {
+            soulshale_platform::fs::symlink_metadata(&path).is_ok()
+        } else {
+            path.exists()
+        };
+        if !exists
             && !defaults.is_empty()
-            && let Err(e) = soulshale_platform::fs::write(&path, defaults)
+            && let Err(e) = self.config_write(&path, defaults)
         {
             log::error!("[{}] Cannot write {}: {e}", self.id(), path.display());
             return Err(Error::new(
@@ -47,7 +53,7 @@ impl Plugin {
                 format!("cannot write the config: {e}"),
             ));
         }
-        match read_config(&path) {
+        match read_config(&path, self.parent.is_some()) {
             Ok(table) => {
                 *self.config.lock().unwrap_or_else(PoisonError::into_inner) = Some(table);
                 Ok(())
@@ -80,8 +86,7 @@ impl Plugin {
     /// Sets a dotted key of the loaded config to a value given in TOML.
     pub(crate) fn config_set(&self, key: &str, value: &str) -> Result<()> {
         // A TOML value parses as the value of a one-key document.
-        let value = format!("v = {value}")
-            .parse::<toml::Table>()
+        let value = soulshale_toml::parse(&format!("v = {value}"))
             .ok()
             .and_then(|mut doc| doc.remove("v"))
             .ok_or_else(|| Error::invalid("the value is no TOML value"))?;
@@ -108,6 +113,24 @@ impl Plugin {
         Ok(())
     }
 
+    /// Writes a config file. A child plugin writes to its folder itself: there a new file
+    /// takes the place of whatever has the name, so a link is not followed.
+    fn config_write(&self, path: &Path, text: &str) -> std::io::Result<()> {
+        use soulshale_platform::fs;
+        if self.parent.is_none() {
+            return fs::write(path, text);
+        }
+        let new = path.with_extension("toml.new");
+        let _ = fs::remove_file(&new);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&new)?;
+        file.write_all(text.as_bytes())?;
+        drop(file);
+        fs::rename(&new, path)
+    }
+
     /// Writes the loaded config to `config.toml`.
     pub(crate) fn config_save(&self) -> Result<()> {
         let text = {
@@ -118,16 +141,22 @@ impl Plugin {
             toml::to_string_pretty(table).map_err(|e| Error::new(status::ERROR, e.to_string()))?
         };
         let path = self.data_dir.join("config.toml");
-        soulshale_platform::fs::write(&path, text).map_err(|e| {
+        self.config_write(&path, &text).map_err(|e| {
             log::error!("[{}] Cannot write {}: {e}", self.id(), path.display());
             Error::new(status::ERROR, format!("cannot write the config: {e}"))
         })
     }
 }
 
-fn read_config(path: &Path) -> std::result::Result<toml::Table, String> {
+/// Reads a config; `plain`: only a file that is no link.
+fn read_config(path: &Path, plain: bool) -> std::result::Result<toml::Table, String> {
     use std::io::Read as _;
-    let file = match soulshale_platform::fs::File::open(path) {
+    let file = if plain {
+        soulshale_platform::fs::open_plain(path)
+    } else {
+        soulshale_platform::fs::File::open(path)
+    };
+    let file = match file {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(toml::Table::new()),
         Err(e) => return Err(e.to_string()),
@@ -136,7 +165,7 @@ fn read_config(path: &Path) -> std::result::Result<toml::Table, String> {
     file.take(MAX_CONFIG)
         .read_to_string(&mut text)
         .map_err(|e| e.to_string())?;
-    text.parse().map_err(|e: toml::de::Error| e.to_string())
+    soulshale_toml::parse(&text)
 }
 
 /// The error of a config value of another type.
@@ -210,6 +239,7 @@ impl DataHost for HostCall<'_> {
     }
 
     fn key(&self, name: &str) -> Result<Key> {
+        crate::quota::key(self.plugin, name)?;
         keys::intern(name)
     }
 
@@ -219,6 +249,10 @@ impl DataHost for HostCall<'_> {
 
     fn modify_registry(&self, spec: &RegistryModifierSpec) -> Result<()> {
         self.inner.add_registry_modifier(self.plugin, spec)
+    }
+
+    fn defer_data_pack(&self, name: &str) -> Result<()> {
+        self.inner.defer_data_pack(self.plugin, name)
     }
 
     fn game(&self, out: &mut dyn FnMut(&GameInfo)) -> Result<()> {

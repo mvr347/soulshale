@@ -5,16 +5,21 @@
 #   pinned server's `--forceUpgrade` of a copy without its chunk tickets (`run/world/`). Releases
 #   before 1.20 move the spawn to 0, 0 and get the fixtures of `scripts/reference-worlds/`
 #   (signs, books, banners, beds, containers, items, entities, nether and end from 1.14 on);
-#   `<release>-debug` is that release's debug world (every block state);
-# - SOULSHALE_COMPARE_* (soulshale-worldgen vanilla_world_compare) and SOULSHALE_LIGHT_*
-#   (soulshale-light vanilla_world_light): four worlds the pinned server generated from the same
-#   seed, with the compared area and one ring around it fully generated and never ticked. Vanilla
-#   decorates and lights neighbouring chunks in a run-dependent order, so the tests compare only
-#   what all four agree on;
+#   `<release>-debug` is that release's debug world (every block state). For the releases of
+#   LOADED_RELEASES, `loaded/world/` is a copy of `run/world/` whose old chunks the pinned server
+#   loaded and saved, never ticked (soulshale old_worlds: the same on a real Soulshale server);
+# - SOULSHALE_COMPARE_* (soulshale-worldgen vanilla_world_compare): four worlds the pinned server
+#   generated from the same seed, with the compared area and one ring around it fully generated and
+#   never ticked. Vanilla decorates neighbouring chunks in a run-dependent order, so the test
+#   compares only what all four agree on;
+# - SOULSHALE_LIGHT_* (soulshale-light vanilla_world_light): a copy of the first of these worlds
+#   whose light the pinned server computed again from the finished blocks (`--eraseCache`). The
+#   light of the generation itself depends on the run: a block a neighbour places while the chunk's
+#   light is being initialised is missing in it;
 # - SOULSHALE_STORED_LIGHT_* (soulshale-light stored_world_light): a fresh Soulshale world
 #   for the full run, built with Cargo and checked against a relight of its stored blocks.
-# Usage: scripts/reference-worlds.sh [out dir, default target/reference-worlds] [generated] (with
-# `generated`: only the Vanilla worlds of the pinned server). Existing Vanilla worlds
+# Usage: scripts/reference-worlds.sh [out dir, default target/reference-worlds] [light] (with
+# `light`: only the world of the light test). Existing Vanilla worlds
 # are kept (delete the folder to make them again). Needs curl, python3 and Java 25
 # (SOULSHALE_JAVA_HOME, JAVA_HOME or java on PATH).
 set -euo pipefail
@@ -26,7 +31,10 @@ out=$(cd "${1:-target/reference-worlds}" && pwd -P)
 # `storage.upgrade-old-worlds`) and from 1.20 on (OLDEST_DATA_VERSION) one before the item
 # components (1.20.5), one before text components in NBT (1.21.5), and the last 1.21.
 OLD_RELEASES=(1.12.2 1.12.2-debug 1.13.2 1.14.4 1.15.2 1.16.5 1.17.1 1.18.2 1.19.4 1.20.4 1.21.4 1.21.10)
-[ "${2:-}" = generated ] && OLD_RELEASES=()
+# One before the flattening, the last without entity files and the last without the depth below Y 0.
+LOADED_RELEASES=(1.12.2 1.16.5 1.17.1)
+GENERATED=(a b c d)
+[ "${2:-}" = light ] && OLD_RELEASES=() && LOADED_RELEASES=() && GENERATED=(a)
 SEED=20261211
 # Chunks compared by the worldgen and light tests; away from the spawn, which ticks before the
 # game can be frozen.
@@ -165,13 +173,40 @@ $(forceload -4 -4 3 3)"
     properties >"$dir/run/server.properties"
     echo "reference worlds: $pinned_id upgrades the $release world (--forceUpgrade)" >&2
     run_server "$out/jars/$pinned_id" "$dir/run" "" --forceUpgrade
+    # The old records of 1.12 in a world that is current already, upgraded one by one like when
+    # they load: without the legacy structure files, which only the upgrade of the world reads.
+    if [[ $entry = 1.12* ]]; then
+        mkdir -p "$dir/load"
+        cp -a "$dir/run/world" "$dir/run/server.properties" "$dir/load"
+        for place in .:overworld DIM-1:the_nether DIM1:the_end; do
+            [ -d "$dir/original/${place%:*}/region" ] || continue
+            rm -rf "$dir/load/world/dimensions/minecraft/${place#*:}/region"
+            cp -a "$dir/original/${place%:*}/region" "$dir/load/world/dimensions/minecraft/${place#*:}/"
+        done
+        echo "reference worlds: $pinned_id upgrades the records of $release alone" >&2
+        run_server "$out/jars/$pinned_id" "$dir/load" "" --forceUpgrade
+    fi
     rm -rf "$dir/old"
+    touch "$dir/done"
+done
+
+for release in "${LOADED_RELEASES[@]}"; do
+    dir=$out/datafix/$release/loaded
+    [ -f "$dir/done" ] && continue
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    cp -a "$out/datafix/$release/run/world" "$dir/world"
+    properties >"$dir/server.properties"
+    echo "reference worlds: $pinned_id loads the old chunks of $release" >&2
+    run_server "$out/jars/$pinned_id" "$dir" "tick freeze
+$(for dimension in overworld the_nether the_end; do
+        forceload -4 -4 3 3 | sed "s/^/execute in minecraft:$dimension run /"
+    done)"
     touch "$dir/done"
 done
 
 # Frozen before the area loads: no block, fluid or random tick changes the generated chunks.
 x0=$((AREA[0] - 1)) z0=$((AREA[1] - 1)) x1=$((AREA[2] + 1)) z1=$((AREA[3] + 1))
-GENERATED=(a b c d)
 for name in "${GENERATED[@]}"; do
     dir=$out/generated/$name
     [ -f "$dir/done" ] && continue
@@ -185,19 +220,34 @@ $(forceload $x0 $z0 $x1 $z1)"
     touch "$dir/done"
 done
 
+# The chunk tickets are removed so that nothing loads before the game is frozen.
+relit=$out/generated/relit
+if [ ! -f "$relit/done" ]; then
+    rm -rf "$relit"
+    mkdir -p "$relit"
+    cp -a "$out/generated/a/world" "$relit/world"
+    rm -f "$relit"/world/dimensions/*/*/data/minecraft/chunk_tickets.dat
+    properties >"$relit/server.properties"
+    echo "reference worlds: $pinned_id lights world a again" >&2
+    run_server "$out/jars/$pinned_id" "$relit" "tick freeze
+$(forceload $x0 $z0 $x1 $z1)" --forceUpgrade --eraseCache
+    touch "$relit/done"
+fi
+
 area=$(IFS=,; echo "${AREA[*]}")
 overworld=world/dimensions/minecraft/overworld
 [ ${#datafix[@]} -eq 0 ] || echo "SOULSHALE_DATAFIX_REFERENCE=$(IFS=:; echo "${datafix[*]}")"
-echo "SOULSHALE_COMPARE_WORLD=$out/generated/a/$overworld"
-agree=$(for name in "${GENERATED[@]:1}"; do printf '%s' "${sep:-}$out/generated/$name/$overworld"; sep=:; done)
-echo "SOULSHALE_COMPARE_AGREE=$agree"
-echo "SOULSHALE_COMPARE_SEED=$SEED"
-echo "SOULSHALE_COMPARE_AREA=$area"
-echo "SOULSHALE_LIGHT_WORLD=$out/generated/a/$overworld"
+if [ "${2:-}" != light ]; then
+    echo "SOULSHALE_COMPARE_WORLD=$out/generated/a/$overworld"
+    agree=$(for name in "${GENERATED[@]:1}"; do printf '%s' "${sep:-}$out/generated/$name/$overworld"; sep=:; done)
+    echo "SOULSHALE_COMPARE_AGREE=$agree"
+    echo "SOULSHALE_COMPARE_SEED=$SEED"
+    echo "SOULSHALE_COMPARE_AREA=$area"
+fi
+echo "SOULSHALE_LIGHT_WORLD=$relit/$overworld"
 echo "SOULSHALE_LIGHT_AREA=$area"
-echo "SOULSHALE_LIGHT_AGREE=$agree"
 
-if [ "${2:-}" != generated ]; then
+if [ "${2:-}" != light ]; then
     cargo build --locked -p soulshale --all-features >&2
     binary=$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd -P)/soulshale
     cargo xtask light-check --binary "$binary" --radius 144 --prepare "$out/stored-light.env" >&2

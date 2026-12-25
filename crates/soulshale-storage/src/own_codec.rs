@@ -21,6 +21,7 @@
     reason = "fixed-width fields of a file format: each length, index or hash is bounded to its field (or cut to it on purpose)"
 )]
 
+use soulshale_data::names;
 use std::io;
 use std::sync::Arc;
 
@@ -36,7 +37,7 @@ use soulshale_chunk::{
 };
 use soulshale_data::version::DATA_VERSION;
 
-use crate::compression::{zstd_compress, zstd_decompress};
+use crate::compression::{LARGE_RECORD, index_len, large_fits, zstd_compress, zstd_decompress};
 use crate::upgrade::{IdRemap, Upgrades};
 
 /// Version of the record layout.
@@ -192,7 +193,7 @@ impl OwnCodec {
                 .info
                 .biomes
                 .get(usize::from(id))
-                .map_or("minecraft:plains", String::as_str);
+                .map_or(names::worldgen::biome::PLAINS, String::as_str);
             out.extend_from_slice(&id.to_le_bytes());
             out.extend_from_slice(&(name.len() as u16).to_le_bytes());
             out.extend_from_slice(name.as_bytes());
@@ -252,7 +253,7 @@ impl OwnCodec {
         }
         let meta = RecordMeta {
             data_version: DATA_VERSION as u32,
-            raw_len: u32::try_from(out.len()).unwrap_or(u32::MAX),
+            raw_len: index_len(out.len()),
             checksum: 0,
             status: chunk.status as u8,
             flags: flags & !(FLAG_EXTRA | FLAG_BIOME_RETROGEN),
@@ -315,13 +316,13 @@ impl OwnCodec {
         let mut stored: [Option<Heightmap>; 6] = Default::default();
         for kind in HeightmapKind::ALL {
             if mask & 1 << kind.id() != 0 {
-                let raw = r.take(words * 8)?;
+                let raw = r.take(words.saturating_mul(8))?;
                 stored[usize::from(kind.id())] =
                     Heightmap::from_raw(info.height, raw.as_chunks::<8>().0);
             }
         }
 
-        let extra = if flags & FLAG_EXTRA != 0 {
+        let mut extra = if flags & FLAG_EXTRA != 0 {
             let len = r.u32()? as usize;
             Some(Arc::from(r.take(len)?))
         } else {
@@ -340,27 +341,9 @@ impl OwnCodec {
         let light = read_light(&mut r, pos, count)?;
         let chunk = Chunk::from_stored(min_section, sections, light, stored);
 
-        let entities = r.u32()? as usize;
-        let mut block_entities = Vec::with_capacity(entities.min(4096));
-        for _ in 0..entities {
-            let at = r.pos()?;
-            if crate::chunk_nbt::in_chunk(pos, at) != at {
-                return Err(invalid(pos, "block entity belongs to another chunk"));
-            }
-            let kind = r.u16()?;
-            let len = r.u32()? as usize;
-            let kind = (kind != NO_KIND).then_some(kind);
-            block_entities.push(BlockEntityData {
-                pos: at,
-                kind: match ids {
-                    None => kind,
-                    Some(ids) => kind.and_then(|kind| ids.block_entity_type(kind)),
-                },
-                nbt: Arc::from(r.take(len)?),
-            });
-        }
+        let block_entities = read_block_entities(&mut r, pos, ids)?;
         let ticks = read_saved_ticks(&mut r, ids)?;
-        if (entities != 0) != (flags & FLAG_BLOCK_ENTITIES != 0)
+        if block_entities.is_empty() == (flags & FLAG_BLOCK_ENTITIES != 0)
             || (ids.is_none()
                 && ticks.iter().any(|list| !list.is_empty()) != (flags & FLAG_TICKS != 0))
         {
@@ -381,6 +364,13 @@ impl OwnCodec {
             .as_deref()
             .and_then(crate::chunk_nbt::old_generation_in_extra)
             .map(Arc::new);
+        let upgrade_pending = extra
+            .as_deref()
+            .is_some_and(crate::chunk_nbt::upgrade_data_in_extra);
+        // Chunks of today's height never had one.
+        let retrogen = (status < ChunkStatus::Full || blending.is_some())
+            .then(|| crate::chunk_nbt::retrogen::take_from_extra(&mut extra, status))
+            .flatten();
         let mut chunk = ProtoChunk {
             pos,
             status,
@@ -398,9 +388,12 @@ impl OwnCodec {
             generation: None,
             noise_biomes: noise_biomes.map(Arc::from),
             retrogen_noise_biomes: None,
+            plugin_writes: soulshale_chunk::slots::PluginWrites::default(),
             biome_retrogen,
+            retrogen,
             block_entities_pending: status < ChunkStatus::Full || biome_retrogen,
             blending,
+            upgrade_pending,
         };
         if version < 3 && status > ChunkStatus::Biomes {
             // Until the world zooms them with the noise biomes around, the chunk's own.
@@ -480,7 +473,7 @@ fn read_sections(
             }
             bits::words_for(BlockStates::ENTRIES, bits)
         };
-        let data = r.take(words * 8)?.as_chunks::<8>().0;
+        let data = r.take(words.saturating_mul(8))?.as_chunks::<8>().0;
         let biomes = if version >= 3 {
             biome_ids.read::<BlockBiomes>(r)?
         } else {
@@ -540,7 +533,8 @@ fn read_noise_biomes(
 #[inline]
 fn read_light(r: &mut Reader<'_>, pos: ChunkPos, count: usize) -> io::Result<ChunkLight> {
     let mut light = ChunkLight::new(count);
-    for layer in 0..2 * (count + 2) {
+    let layers = count.saturating_add(2);
+    for layer in 0..layers.saturating_mul(2) {
         let value = match r.u8()? {
             LIGHT_ABSENT => LightNibbles::Absent,
             LIGHT_UNIFORM => match r.u8()? {
@@ -553,13 +547,50 @@ fn read_light(r: &mut Reader<'_>, pos: ChunkPos, count: usize) -> io::Result<Chu
             }
             _ => return Err(invalid(pos, "unknown light layer")),
         };
-        if layer < count + 2 {
+        if layer < layers {
             light.sky_mut()[layer] = value;
         } else {
-            light.block_mut()[layer - count - 2] = value;
+            light.block_mut()[layer.saturating_sub(layers)] = value;
         }
     }
     Ok(light)
+}
+
+/// The block entities of a record, their types mapped to the current ids.
+#[inline]
+fn read_block_entities(
+    r: &mut Reader<'_>,
+    pos: ChunkPos,
+    ids: Option<&IdRemap>,
+) -> io::Result<Vec<BlockEntityData>> {
+    let entities = r.u32()? as usize;
+    let mut block_entities = Vec::with_capacity(entities.min(4096));
+    for _ in 0..entities {
+        let at = r.pos()?;
+        if crate::chunk_nbt::in_chunk(pos, at) != at {
+            return Err(invalid(pos, "block entity belongs to another chunk"));
+        }
+        let kind = r.u16()?;
+        let len = r.u32()? as usize;
+        let kind = (kind != NO_KIND).then_some(kind);
+        let nbt = r.take(len)?;
+        if len > LARGE_RECORD {
+            // It is read as a tree once its chunk goes live: checked before that.
+            let mut budget = soulshale_nbt::Budget::record(len);
+            soulshale_nbt::read::skip_network(nbt, &mut budget)
+                .map_err(|e| invalid(pos, format!("block entity: {e:?}")))?;
+            large_fits(usize::try_from(budget.usage() / 2).unwrap_or(usize::MAX))?;
+        }
+        block_entities.push(BlockEntityData {
+            pos: at,
+            kind: match ids {
+                None => kind,
+                Some(ids) => kind.and_then(|kind| ids.block_entity_type(kind)),
+            },
+            nbt: Arc::from(nbt),
+        });
+    }
+    Ok(block_entities)
 }
 
 /// The block and fluid ticks of a record, mapped to the current ids.
@@ -644,13 +675,13 @@ fn remap_section(
     for &state in &states {
         index_of.entry(state).or_insert_with(|| {
             packed.push(state);
-            packed.len() as u32 - 1
+            (packed.len() as u32).saturating_sub(1)
         });
     }
     if packed.len() == 1 {
         return Ok(Section::from_parts(0, &packed, &[], biomes));
     }
-    let needed = (packed.len() as u32 - 1).bit_width() as u8;
+    let needed = (packed.len() as u32).saturating_sub(1).bit_width() as u8;
     let (bits, packed) = match BlockStates::indirect_bits(needed) {
         Some(bits) => (bits, packed),
         None => (BlockStates::global_bits(), Vec::new()),
@@ -716,7 +747,7 @@ fn read_biomes<S: Strategy>(
                 default_biome
             }));
         }
-        let data = r.take(bits::words_for(S::ENTRIES, bits) * 8)?;
+        let data = r.take(bits::words_for(S::ENTRIES, bits).saturating_mul(8))?;
         let data = data.as_chunks::<8>().0;
         if !unnamed.is_empty() {
             let mut used = vec![false; len as usize];
@@ -736,7 +767,7 @@ fn read_biomes<S: Strategy>(
         return Err(invalid(pos, "invalid biome bits"));
     }
     let data: &[Word] = r
-        .take(bits::words_for(S::ENTRIES, bits) * 8)?
+        .take(bits::words_for(S::ENTRIES, bits).saturating_mul(8))?
         .as_chunks::<8>()
         .0;
     if identity && bits == S::global_bits() {
@@ -833,7 +864,7 @@ fn stream_root(
     let nbt = zstd_decompress(record).map_err(|e| invalid(pos, e))?;
     let root = crate::read_root(pos, &nbt)?;
     // Converted NBT streams in V1 only carried the raw length.
-    if nbt.len() != meta.raw_len as usize
+    if index_len(nbt.len()) != meta.raw_len
         || meta.flags != 0
         || (meta.data_version == 0 && meta.status != 0)
         || (meta.data_version != 0
@@ -854,7 +885,7 @@ impl ChunkCodec for OwnCodec {
         record: &[u8],
     ) -> io::Result<Decoded<ProtoChunk>> {
         let raw = zstd_decompress(record).map_err(|e| invalid(pos, e))?;
-        if raw.len() != meta.raw_len as usize
+        if index_len(raw.len()) != meta.raw_len
             || raw.len() < 7
             || raw[1] != meta.status
             || raw[2] & 7 != meta.flags
@@ -902,7 +933,7 @@ impl ChunkCodec for OwnCodec {
             .map_err(|e| invalid(chunk.pos, format!("{e:?}")))?;
         let meta = RecordMeta {
             data_version: DATA_VERSION as u32,
-            raw_len: u32::try_from(nbt.len()).unwrap_or(u32::MAX),
+            raw_len: index_len(nbt.len()),
             checksum: 0,
             status: RecordMeta::STATUS_UNKNOWN,
             flags: 0,
@@ -929,7 +960,7 @@ impl ChunkCodec for OwnCodec {
             .map_err(|e| invalid(chunk.pos, format!("{e:?}")))?;
         let meta = RecordMeta {
             data_version: DATA_VERSION as u32,
-            raw_len: u32::try_from(nbt.len()).unwrap_or(u32::MAX),
+            raw_len: index_len(nbt.len()),
             checksum: 0,
             status: RecordMeta::STATUS_UNKNOWN,
             flags: 0,
@@ -1021,7 +1052,7 @@ pub(crate) mod tests {
         chunk.entities = (0..5)
             .map(|i| {
                 let mut entity = soulshale_nbt::Compound::new();
-                entity.insert("id", "minecraft:pig");
+                entity.insert("id", soulshale_data::names::entity_type::PIG);
                 entity.insert("Age", i);
                 let mut nbt = Vec::new();
                 soulshale_nbt::write::write_network_compound(&entity, &mut nbt).unwrap();
@@ -1135,7 +1166,11 @@ pub(crate) mod tests {
             crate::upgrade::IdRemap::parse(DATA_VERSION_26_3, &table_with_26_3_fluids()).unwrap();
         let own = own.with_upgrades(Upgrades::new(vec![remap]));
         let back = own.decode_raw(*pos, &raw).unwrap();
-        let [water, lava] = ["minecraft:water", "minecraft:lava"].map(|n| FLUID.id(n).unwrap());
+        let [water, lava] = [
+            soulshale_data::names::fluid::WATER,
+            soulshale_data::names::fluid::LAVA,
+        ]
+        .map(|n| FLUID.id(n).unwrap());
         let upgraded: Vec<_> = [water, water, lava, lava]
             .into_iter()
             .zip(&chunk.fluid_ticks)

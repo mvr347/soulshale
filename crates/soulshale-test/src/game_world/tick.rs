@@ -55,7 +55,8 @@ impl GameWorld {
         {
             let id = match step {
                 soulshale_game::riding::Walk::Tick { id, .. } => id,
-                soulshale_game::riding::Walk::StopRiding(id) => {
+                soulshale_game::riding::Walk::StopRiding(id)
+                | soulshale_game::riding::Walk::SneakOff(id) => {
                     self.with_env(|_, ents, env, _| {
                         soulshale_game::riding::stop_riding(ents, env, id);
                     });
@@ -112,6 +113,15 @@ impl GameWorld {
                 continue;
             }
             if kind == ids::PLAYER {
+                // `ServerLevel` ticks no removed player (dead for 20 ticks, in the credits).
+                if self
+                    .level
+                    .entities
+                    .player(id)
+                    .is_some_and(|p| p.survival.removed || p.survival.portal.won_game)
+                {
+                    continue;
+                }
                 if let Some(p) = self.level.entities.player_mut(id) {
                     p.connection.movement.tick_client_load_timeout();
                 }
@@ -135,8 +145,8 @@ impl GameWorld {
             soulshale_game::mob::tick_leashes(level, ents, env, &mut discarded);
             discarded
         });
-        for d in discarded {
-            self.level.entities.despawn(d);
+        for (id, cause) in discarded {
+            self.level.entities.despawn_for(id, cause);
         }
         // No chunk tickets or other worlds here: every chunk of the scenario is forced.
         for request in std::mem::take(&mut self.mobs.travel) {
@@ -162,6 +172,11 @@ impl GameWorld {
             self.portal_travel_now();
             return;
         }
+        let settings = soulshale_server::ItemSettings {
+            lifetime: ITEM_LIFETIME,
+            merge_radius: 0.5,
+            idle_interval: 1,
+        };
         let burn = {
             let raining = |pos| level.is_raining_at(pos);
             soulshale_server::tick_item(
@@ -169,11 +184,7 @@ impl GameWorld {
                 level,
                 id,
                 MIN_Y,
-                soulshale_server::ItemSettings {
-                    lifetime: ITEM_LIFETIME,
-                    merge_radius: 0.5,
-                    idle_interval: 1,
-                },
+                settings,
                 &mut self.item_scratch,
                 &soulshale_game::item_entity::FireWorld {
                     blocks: &ChunkBlocks(&level.chunks, &level.block_entities),
@@ -182,12 +193,17 @@ impl GameWorld {
                     raining_at: &raining,
                     reacts: &|s| level.has_entity_inside(s),
                     veto: None,
+                    harm: None,
                 },
             )
         };
         level.entities = ents;
         if !burn.is_none() {
             soulshale_game::item_entity::burn_effects(level, id, &burn);
+            let mut ents = level.lend_entities();
+            soulshale_server::finish_item(&mut ents, level, settings, &mut self.item_scratch);
+            level.return_entities(ents);
+            level.post_dismounts();
         }
         self.enter_portals(id);
     }
@@ -214,9 +230,8 @@ impl GameWorld {
         {
             return;
         }
-        if !self
-            .level
-            .is_block_ticking(BlockPos::containing(pos.x, pos.y, pos.z).chunk())
+        let chunk = BlockPos::containing(pos.x, pos.y, pos.z).chunk();
+        if !self.level.chunks.in_entity_ticking_range(chunk) || !self.level.is_block_ticking(chunk)
         {
             return;
         }
@@ -383,7 +398,7 @@ impl GameWorld {
                     hurt.aim(ents);
                     let mut source = match (hurt.source, hurt.indirect) {
                         _ if hurt.bad_respawn_point => {
-                            DamageSource::of(env.types.bad_respawn_point)
+                            DamageSource::of_exploded(env.types.bad_respawn_point, hurt.block)
                         }
                         // An enchantment's `explode` with a damage type: from the user or the centre.
                         _ if hurt.damage.is_some() => {
@@ -560,6 +575,7 @@ impl GameWorld {
                     }
                 }
                 survival::server_step_solids(ents, id, &mut solids);
+                survival::note_vehicle_movement(ents, id);
                 let result = {
                     let Some((mut entity, data)) = ents.player_entity_mut(id) else {
                         continue;
@@ -583,21 +599,17 @@ impl GameWorld {
                         // `ItemEntity.playerTouch`, as for the client players.
                         if let Some(item) = ents.item_mut(p) {
                             let target_ok = item.target.is_none_or(|t| Some(t) == uuid);
-                            if item.pickup_delay != 0 || !target_ok || item.stack.is_empty() {
+                            if item.pickup_delay > 0 || !target_ok || item.stack.is_empty() {
                                 continue;
                             }
-                            let infinite = data.game_mode == soulshale_config::GameMode::Creative;
-                            let before = item.thrower.map(|t| (t, item.stack.clone()));
-                            if data.inventory.add(None, &mut item.stack, infinite) {
-                                let rest = item.stack.clone();
-                                if let Some((thrower, stack)) = before {
-                                    thrown.push((
-                                        thrower,
-                                        if rest.is_empty() { stack } else { rest.clone() },
-                                    ));
-                                }
-                                if rest.is_empty() {
+                            if let Some(pickup) =
+                                item.pick_up(data, level.settings.report_partial_pickups, None)
+                            {
+                                thrown.extend(pickup.thrown);
+                                if item.stack.is_empty() {
                                     ents.despawn(p);
+                                } else if let Some(mut e) = ents.store.get_mut(p) {
+                                    e.mark_data_dirty();
                                 }
                             }
                             continue;
@@ -616,10 +628,11 @@ impl GameWorld {
                         mob::item_picked_up(level.game_data(), ents, id, thrower, &stack);
                     }
                 });
+                let riptide = ents.plugin_riptide(id);
                 let Some((mut entity, data)) = ents.player_entity_mut(id) else {
                     continue;
                 };
-                survival::do_tick_end(&mut entity, data, env, result);
+                survival::do_tick_end(&mut entity, data, env, result, riptide);
                 soulshale_game::player::apply_pending_teleports(ents, env, id);
             }
             soulshale_game::spear::tick_players(level, ents, env, cx);

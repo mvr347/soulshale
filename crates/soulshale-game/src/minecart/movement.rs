@@ -534,7 +534,7 @@ pub(super) fn natural_slowdown(c: &mut Cart<'_, '_>, movement: Vec3) -> Vec3 {
     match m.kind {
         MinecartKind::Chest | MinecartKind::Hopper => {
             let mut keep = 0.98_f32;
-            if m.loot_table.is_none() {
+            if crate::state::block::loot::Loot::unrolled_of(&m.loot).is_none() {
                 let emptiness = 15 - super::container_signal(m);
                 let e = emptiness as f32;
                 keep += e * 0.001;
@@ -633,21 +633,26 @@ fn collide(c: &mut Cart<'_, '_>, aabb: Aabb, delta: Vec3) -> Vec3 {
     boxes.clear();
     let area = aabb.expand_towards(delta.x, delta.y, delta.z);
     let view = c.level.view();
-    if c.ents.minecart_improvements {
+    let ignoring;
+    let blocks: &dyn physics::Blocks = if c.ents.minecart_improvements {
         // `MinecartCollisionContext`: the block under the rail and the one a slope climbs onto
         // do not collide.
-        let ignore = super::improved::collision_ignored(c.level, c.pos());
-        physics::colliders(
-            &Ignoring {
-                inner: &view,
-                ignore,
-            },
-            &area,
-            &mut boxes,
-        );
+        ignoring = Ignoring {
+            inner: &view,
+            ignore: super::improved::collision_ignored(c.level, c.pos()),
+        };
+        &ignoring
     } else {
-        physics::colliders(&view, &area, &mut boxes);
-    }
+        &view
+    };
+    physics::colliders_for(
+        blocks,
+        &area,
+        &mut boxes,
+        None,
+        physics::SnowCollision::None,
+        Some(aabb.min_y),
+    );
     physics::border_boxes(&c.level.border, &aabb, &area, &mut boxes);
     let size = (area.max_x - area.min_x + area.max_y - area.min_y + area.max_z - area.min_z) / 3.0;
     if size >= 1.0e-7 {
@@ -864,6 +869,7 @@ pub(super) fn move_cart(
         }
         c.set_velocity(after);
     }
+    step_events(c, new_pos, movement, below);
     // `getBlockSpeedFactor`: 1 on rails.
     let here_pos = BlockPos::containing(new_pos.x, new_pos.y, new_pos.z);
     let here = c.level.block(here_pos);
@@ -881,6 +887,33 @@ pub(super) fn move_cart(
         let effect_state = c.level.block(effect_pos);
         check_fall(c, p.y - pos.y, water_visited, effect_state);
     }
+}
+
+/// The step and swim events of a move ([`crate::mob::steps`]), not while the minecart rides
+/// something.
+#[inline]
+fn step_events(c: &mut Cart<'_, '_>, pos: Vec3, movement: Vec3, on_ground: bool) {
+    if c.ents.vehicle_of(c.id).is_some() {
+        return;
+    }
+    let Some(aabb) = c.ents.store.get(c.id).map(|e| e.aabb()) else {
+        return;
+    };
+    let (mut steps, on_rails, in_water) = {
+        let m = c.data();
+        (m.steps, m.on_rails, m.in_water)
+    };
+    let moved = crate::mob::steps::Moved {
+        id: c.id,
+        pos,
+        aabb,
+        movement,
+        on_ground,
+        on_rails,
+        in_water,
+    };
+    crate::mob::steps::movement_emission(c.level, c.env, &mut steps, &moved);
+    c.data_mut().steps = steps;
 }
 
 /// 26.4 `updateFallDistanceAndCheckFallDamage(y, onGround, effectState, effectPos)`: the height
@@ -1017,66 +1050,18 @@ pub(super) fn apply_effects_along(c: &mut Cart<'_, '_>, movements: &[Movement]) 
     crate::block::plate::for_each_inside(c.level, dims, movements, |pos| {
         actions.push(WorldAction::EntityInside(pos, id));
     });
-    // `BubbleColumnBlock.entityInside` (precise cells): the drag, the particles at the top,
-    // the fall distance reset inside the column.
-    let mut columns = [None; 4];
-    let mut count = 0;
-    let mut water_visited = false;
-    let mut hazards = Vec::new();
-    let mut stuck = None;
-    let velocity = c.velocity();
-    {
-        let view = c.level.view();
-        let facts = c.env.facts;
-        crate::survival::inside::Walker {
-            blocks: &view,
-            facts: Some(facts),
-            dims,
-            fast_fall: false,
-        }
-        .walk(movements, |cell| {
-            if cell.in_fluid && facts.is_water(cell.state.fluid_state()) {
-                water_visited = true;
-            }
-            if cell.in_fluid && facts.is_lava(cell.state.fluid_state()) {
-                hazards.push((c.env.types.lava, 4.0));
-            }
-            if cell.in_block
-                && let Some(damage) = facts.fire_damage(cell.state)
-            {
-                hazards.push((c.env.types.in_fire, damage));
-            }
-            if cell.in_block
-                && let Some(scale) = crate::block::falling::stuck_multiplier(cell.state.block())
-            {
-                stuck = Some(scale);
-                if cell.state.is(block_ids::POWDER_SNOW) && (velocity.x != 0.0 || velocity.z != 0.0)
-                {
-                    crate::block::contact::snowflakes(
-                        c.env.random,
-                        &mut c.cx.actions,
-                        pos,
-                        cell.pos.y,
-                    );
-                }
-            }
-            let column = cell.precise && cell.state.is(block_ids::BUBBLE_COLUMN);
-            if cell.in_block
-                && (column || cell.state.is(block_ids::HONEY_BLOCK))
-                && let Some(slot) = columns.get_mut(count)
-            {
-                *slot = Some((cell.pos, cell.state));
-                count += 1;
-            }
-            true
-        });
-    }
-    if let Some(scale) = stuck {
+    let fast_fall = c.data().fall_distance > 2.5;
+    let touched = super::inside::walk(c.level, c.ents, c.env, c.cx, id, movements, fast_fall);
+    let Some(touched) = touched else {
+        return false;
+    };
+    let water_visited = touched.water_visited();
+    if let Some(scale) = touched.stuck {
         let data = c.data_mut();
         data.stuck = scale;
         data.fall_distance = 0.0;
     }
-    for (pos, state) in columns.into_iter().flatten() {
+    for &(pos, state) in &touched.movers {
         if state.is(block_ids::HONEY_BLOCK) {
             // `HoneyBlock.entityInside`: the slide down its side, then `maybeDoSlideEffects`.
             if crate::block::contact::vehicle_honey_inside(c.ents, c.env, c.id, pos) {
@@ -1084,6 +1069,8 @@ pub(super) fn apply_effects_along(c: &mut Cart<'_, '_>, movements: &[Movement]) 
             }
             continue;
         }
+        // `BubbleColumnBlock.entityInside` (precise cells): the drag, the particles at the
+        // top, the fall distance reset inside the column.
         let above = c.level.block(BlockPos::new(pos.x, pos.y + 1, pos.z));
         let v = c.velocity();
         let (top, y) = crate::block::bubble::drag(above, state, v.y);
@@ -1094,13 +1081,8 @@ pub(super) fn apply_effects_along(c: &mut Cart<'_, '_>, movements: &[Movement]) 
             c.data_mut().fall_distance = 0.0;
         }
     }
-    // Lava and fire hurt once per visited cell, independently of AbstractMinecart.tick.
-    for (kind, amount) in hazards {
-        let source = super::DamageSource::of(kind);
-        super::hurt(c.ents, c.env, c.cx, id, source, amount);
-        if c.cx.discarded.contains(&id) {
-            return water_visited;
-        }
+    if !super::inside::apply(c.level, c.ents, c.env, c.cx, id, &touched) {
+        return water_visited;
     }
     let y = movements.iter().map(|m| m.to.y - m.from.y).sum();
     check_fall(c, y, water_visited, on_state);
@@ -1298,6 +1280,33 @@ pub fn push_by(ents: &mut Entities, cart: EntityId, other: EntityId) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minecart_moves_past_a_scaffolding_post_at_ground_level() {
+        for improved in [false, true] {
+            let mut level = crate::level::tests::flat_level();
+            level.entities.minecart_improvements = improved;
+            level.set_block_and_update(
+                BlockPos::new(12, -60, 10),
+                block_ids::SCAFFOLDING
+                    .default_state()
+                    .set(soulshale_data::block::property::DISTANCE, 0),
+            );
+            let nbt = soulshale_nbt::snbt::parse_compound(
+                r#"{id:"minecraft:minecart",UUID:[I;0,0,0,1],Pos:[12.75d,-60.0d,11.125d],
+                    Motion:[-0.25d,0.0d,0.0d]}"#,
+            )
+            .expect("snbt");
+            assert!(level.load_entity(nbt));
+            let id = level.entities.store.by_uuid(1).expect("cart id");
+            crate::mob::brain::tests::with_tick(&mut level, id, 0, |t| {
+                crate::minecart::tick(t.level, t.ents, t.env, t.cx, t.id);
+            });
+            let cart = level.entities.store.get(id).expect("cart");
+            assert_eq!(cart.pos().x.to_bits(), 12.5_f64.to_bits());
+            assert!(cart.velocity().x < 0.0);
+        }
+    }
 
     #[test]
     fn exits_of_slopes_go_down_on_the_low_side() {

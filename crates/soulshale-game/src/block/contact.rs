@@ -2,6 +2,7 @@
 //! `FarmlandBlock.fallOn` trampling.
 
 use crate::actions::{Game, PlayerActions};
+use soulshale_data::names;
 
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_block::StateExt;
@@ -37,7 +38,9 @@ pub(super) fn lily_pad_entity_inside(
     pos: BlockPos,
     entity: EntityId,
 ) {
-    if level.entities.boat(entity).is_some() {
+    if level.entities.boat(entity).is_some()
+        && crate::hook_events::break_block_in(level, entity, pos)
+    {
         level.destroy_block(pos, true, Some(entity));
     }
 }
@@ -48,7 +51,10 @@ pub fn step_on(level: &mut Level, pos: BlockPos, entity: EntityId) {
     let state = level.block(pos);
     if is_redstone_ore(state.block()) {
         // `RedStoneOreBlock.stepOn`.
-        super::weather::redstone_ore_interact(level, state, pos);
+        if !physical_cancelled(level, pos, entity) {
+            let state = level.block(pos);
+            super::weather::redstone_ore_interact(level, state, pos, entity);
+        }
     } else if state.is(ids::BRITTLE_ICE) {
         super::weather::brittle_ice_step_on(level, pos, entity);
     } else {
@@ -152,7 +158,7 @@ pub fn honey_effect(
             env.out,
             None,
             pos,
-            "minecraft:block.honey_block.slide",
+            names::sound_event::BLOCK_HONEY_BLOCK_SLIDE,
             soulshale_protocol::packets::play::clientbound::SoundSource::Neutral,
             1.0,
             1.0,
@@ -270,7 +276,8 @@ pub fn can_trample(width: f32, height: f32) -> bool {
 
 /// Bukkit's `PlayerInteractEvent` `PHYSICAL` of a player, its `EntityInteractEvent` of any
 /// other entity: whether a plugin cancelled the step of `entity` on the block at `pos`
-/// (pressure plates, tripwire, farmland).
+/// (pressure plates, tripwire, farmland, turtle eggs, redstone ore, sculk, dripleaves; an arrow
+/// in a button).
 pub fn physical_cancelled(level: &Level, pos: BlockPos, entity: EntityId) -> bool {
     if level.entities.player(entity).is_none() {
         return !crate::gameplay_actions::allowed_in(
@@ -291,14 +298,16 @@ pub fn physical_cancelled(level: &Level, pos: BlockPos, entity: EntityId) -> boo
         .position(|&d| d == soulshale_base::Direction::Up)
         .and_then(|i| u32::try_from(i).ok())
         .unwrap_or(1);
-    !hooks.player_interact(
+    let click = hooks.player_interact(
         crate::hooks::HookWorld::of(level),
         uuid,
         crate::hooks::codes::interact::PHYSICAL,
         crate::hooks::codes::hand::MAIN,
         &crate::item::ItemStack::EMPTY,
         Some((pos, up, level.block(pos), None)),
-    )
+        crate::hooks::Click::default(),
+    );
+    click.refuses_block()
 }
 
 /// `FarmlandBlock.turnToBaseBlock(source, state, level, pos)`: dirt, entities on it pushed up
@@ -410,8 +419,10 @@ pub fn push_entities_up_from(level: &mut Level, gap: Aabb) {
             }
             continue;
         }
+        // `Entity.teleportTo` → `snapTo`: the old position moves along.
         let p = e.as_ref().pos();
         e.set_pos(soulshale_base::Vec3::new(p.x, p.y + 1.0 + offset, p.z));
+        e.set_old_pos();
     }
 }
 

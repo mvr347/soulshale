@@ -25,8 +25,8 @@ use soulshale_datagen::{cache, vanilla};
 
 use crate::Result;
 
-/// The versions of a default run: a representative set of the older ones (#462) and the
-/// server's own as the baseline.
+/// The older versions of a default run: a representative set (#462). The run adds the server's
+/// own (the pinned `data/vanilla/version.toml`) as the baseline.
 pub(crate) const DEFAULT_VERSIONS: &[&str] = &[
     "1.20.1", "1.20.2", "1.20.4", "1.20.6", "1.21.1", "1.21.4", "1.21.5", "1.21.8", "26.1.2",
     "26.2", "26.3", "26.4",
@@ -126,7 +126,13 @@ fn parse(args: &[&str]) -> Result<Options> {
 
 /// `cargo xtask multiversion real-clients [options]`.
 pub fn run(root: &Path, args: &[&str]) -> Result<()> {
-    let o = parse(args)?;
+    let mut o = parse(args)?;
+    if !args.contains(&"--versions") {
+        let current_id = cache::current_pin(root)?.id;
+        if !o.versions.contains(&current_id) {
+            o.versions.push(current_id);
+        }
+    }
     for tool in ["Xvfb", "xdotool"] {
         if Command::new("which")
             .arg(tool)
@@ -236,16 +242,8 @@ pub(crate) fn soulshale_binary(
     let binary = if let Some(b) = binary {
         b.to_owned()
     } else {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-        crate::devenv::run(Command::new(&cargo).current_dir(root).args([
-            "build",
-            "--locked",
-            "--profile",
-            profile,
-            "-p",
-            "soulshale",
-        ]))?;
-        crate::target_dir(root).join(profile).join("soulshale")
+        crate::devenv::build_programs(root, profile, &["-p", "soulshale"], &["soulshale"])?
+            .join("soulshale")
     };
     std::fs::canonicalize(&binary).map_err(|e| format!("{}: {e}", binary.display()))
 }
@@ -874,12 +872,15 @@ impl Session {
     }
 
     /// Error lines of the client log (the benign ones of an offline client left out) and the
-    /// warnings worth a look.
+    /// warnings worth a look: those from connecting to the server on (before, the client starts
+    /// up on its own; its title screen music races the sound engine's start, for one).
     fn client_log_lines(&self) -> (Vec<String>, Vec<String>) {
         let log = self.client_log();
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
+        let mut connected = false;
         for line in log.lines() {
+            connected |= line.contains("/INFO]: Connecting to ");
             if BENIGN.iter().any(|b| line.contains(b)) {
                 continue;
             }
@@ -891,7 +892,7 @@ impl Session {
                 || line.contains("Exception") && !line.starts_with('\t') && !line.contains("/WARN]")
             {
                 errors.push(line.to_owned());
-            } else if line.contains("/WARN]") && !warnings.contains(&line.to_owned()) {
+            } else if connected && line.contains("/WARN]") && !warnings.contains(&line.to_owned()) {
                 warnings.push(line.to_owned());
             }
         }

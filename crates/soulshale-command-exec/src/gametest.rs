@@ -13,6 +13,7 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use soulshale_data::names;
 use soulshale_platform::time::Instant;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,7 +23,7 @@ use soulshale_base::{Aabb, BlockPos};
 use soulshale_data::registry::qualify;
 
 use soulshale_game::block::test_instance::{self, Action, BlockBox, TestShape, action};
-use soulshale_game::level::Level;
+use soulshale_game::level::{Level, WorldValues};
 use soulshale_game::survival::{Difficulty, Rule};
 use soulshale_protocol::packets::play::clientbound::{SystemChat, TestInstanceBlockStatus};
 use soulshale_protocol::text::{Arg, Color, Component, NamedColor};
@@ -30,6 +31,7 @@ use soulshale_worldgen::template::transform::Rotation;
 
 use super::Env;
 use super::source::{CommandSource, SourceKind};
+use super::survival::clock_changed;
 use crate::Parts;
 use crate::WorldId;
 use crate::player_list::Uuid;
@@ -84,8 +86,8 @@ enum WeatherType {
 }
 
 impl WeatherType {
-    fn apply(self, global: &Parts<'_>) {
-        let mut data = global.world.level.weather();
+    fn apply(self, values: &WorldValues) {
+        let mut data = values.weather();
         match self {
             WeatherType::Clear => data.set(100_000, 0, false, false),
             WeatherType::Rain => data.set(0, 100_000, true, false),
@@ -205,7 +207,7 @@ impl Registry {
         let Some(packs) = global.systems.packs.loaded() else {
             return out;
         };
-        if let Some(reg) = packs.registry("minecraft:test_environment") {
+        if let Some(reg) = packs.registry(names::registry::TEST_ENVIRONMENT) {
             for e in reg.entries() {
                 match serde_json::from_str::<Value>(e.json.get())
                     .ok()
@@ -218,7 +220,7 @@ impl Registry {
                 }
             }
         }
-        if let Some(reg) = packs.registry("minecraft:test_instance") {
+        if let Some(reg) = packs.registry(names::registry::TEST_INSTANCE) {
             for e in reg.entries() {
                 match serde_json::from_str::<Value>(e.json.get())
                     .ok()
@@ -249,31 +251,33 @@ fn parse_env(v: &Value) -> Option<EnvDef> {
             .map(|s| qualify(s).into_owned())
     };
     Some(match &*kind {
-        "minecraft:all_of" => EnvDef::AllOf(
+        names::test_environment_definition_type::ALL_OF => EnvDef::AllOf(
             v.get("definitions")?
                 .as_array()?
                 .iter()
                 .map(parse_env_ref)
                 .collect::<Option<Vec<_>>>()?,
         ),
-        "minecraft:clock_time" => EnvDef::ClockTime {
+        names::test_environment_definition_type::CLOCK_TIME => EnvDef::ClockTime {
             clock: string("clock")?,
             time: i32::try_from(v.get("time")?.as_i64()?)
                 .ok()
                 .filter(|t| *t >= 0)?,
         },
-        "minecraft:difficulty" => EnvDef::Difficulty(match v.get("difficulty")?.as_str()? {
-            "peaceful" => Difficulty::Peaceful,
-            "easy" => Difficulty::Easy,
-            "normal" => Difficulty::Normal,
-            "hard" => Difficulty::Hard,
-            _ => return None,
-        }),
-        "minecraft:function" => EnvDef::Function {
+        names::test_environment_definition_type::DIFFICULTY => {
+            EnvDef::Difficulty(match v.get("difficulty")?.as_str()? {
+                "peaceful" => Difficulty::Peaceful,
+                "easy" => Difficulty::Easy,
+                "normal" => Difficulty::Normal,
+                "hard" => Difficulty::Hard,
+                _ => return None,
+            })
+        }
+        names::test_environment_definition_type::FUNCTION => EnvDef::Function {
             setup: string("setup"),
             teardown: string("teardown"),
         },
-        "minecraft:game_rules" => EnvDef::GameRules(
+        names::test_environment_definition_type::GAME_RULES => EnvDef::GameRules(
             v.get("rules")?
                 .as_object()?
                 .iter()
@@ -287,13 +291,15 @@ fn parse_env(v: &Value) -> Option<EnvDef> {
                 })
                 .collect::<Option<Vec<_>>>()?,
         ),
-        "minecraft:timeline_attributes" => EnvDef::Timelines,
-        "minecraft:weather" => EnvDef::Weather(match v.get("weather")?.as_str()? {
-            "clear" => WeatherType::Clear,
-            "rain" => WeatherType::Rain,
-            "thunder" => WeatherType::Thunder,
-            _ => return None,
-        }),
+        names::test_environment_definition_type::TIMELINE_ATTRIBUTES => EnvDef::Timelines,
+        names::test_environment_definition_type::WEATHER => {
+            EnvDef::Weather(match v.get("weather")?.as_str()? {
+                "clear" => WeatherType::Clear,
+                "rain" => WeatherType::Rain,
+                "thunder" => WeatherType::Thunder,
+                _ => return None,
+            })
+        }
         _ => return None,
     })
 }
@@ -301,8 +307,10 @@ fn parse_env(v: &Value) -> Option<EnvDef> {
 fn parse_test(id: &str, v: &Value) -> Option<TestDef> {
     let kind = qualify(v.get("type")?.as_str()?);
     let function = match &*kind {
-        "minecraft:function" => Some(qualify(v.get("function")?.as_str()?).into_owned()),
-        "minecraft:block_based" => None,
+        names::test_environment_definition_type::FUNCTION => {
+            Some(qualify(v.get("function")?.as_str()?).into_owned())
+        }
+        names::test_instance_type::BLOCK_BASED => None,
         _ => return None,
     };
     let int = |name: &str, default: Option<i64>| -> Option<i32> {
@@ -318,7 +326,7 @@ fn parse_test(id: &str, v: &Value) -> Option<TestDef> {
         function,
         environment: parse_env_ref(v.get("environment")?)?,
         dimension: v.get("dimension").and_then(Value::as_str).map_or_else(
-            || "minecraft:overworld".to_owned(),
+            || names::dimension::OVERWORLD.to_owned(),
             |d| qualify(d).into_owned(),
         ),
         structure: qualify(v.get("structure")?.as_str()?).into_owned(),
@@ -749,7 +757,8 @@ fn server_source(global: &Parts<'_>, frame: &dyn crate::CommandFrame) -> Command
 // --- Environments ----------------------------------------------------------------------------
 
 fn activate(def: &EnvDef, registry: &Registry, step: &mut Step<'_, '_>) -> Activation {
-    let global = step.env.global;
+    let (global, world) = (step.env.global, step.env.world);
+    let values = global.world.values(world);
     match def {
         EnvDef::AllOf(list) => Activation::AllOf(
             list.iter()
@@ -760,22 +769,22 @@ fn activate(def: &EnvDef, registry: &Registry, step: &mut Step<'_, '_>) -> Activ
                 .collect(),
         ),
         EnvDef::ClockTime { clock, time } => {
-            let mut clocks = global.world.level.clocks();
+            let mut clocks = values.clocks();
             let Some(index) = clocks.index(clock) else {
                 return Activation::None;
             };
             let previous = clocks.total_ticks(index);
             clocks.set_total_ticks(index, i64::from(*time));
             drop(clocks);
-            clock_changed(global, index);
+            clock_changed(global, world, index);
             Activation::Clock {
                 clock: index,
                 previous,
             }
         }
         EnvDef::Difficulty(d) => {
-            let previous = global.world.level.difficulty();
-            set_difficulty(global, *d);
+            let previous = values.difficulty();
+            set_difficulty(global, world, *d);
             Activation::Difficulty(previous)
         }
         EnvDef::Function { setup, teardown } => {
@@ -791,18 +800,18 @@ fn activate(def: &EnvDef, registry: &Registry, step: &mut Step<'_, '_>) -> Activ
                     Rule::by_name(name.strip_prefix("minecraft:").unwrap_or(name)).map(|r| (r, *v))
                 })
                 .collect();
-            let previous = {
-                let current = global.world.level.rules();
-                rules.iter().map(|(r, _)| (*r, current.get(*r))).collect()
-            };
-            set_rules(global, step.env.frame, &rules);
+            let previous = rules
+                .iter()
+                .map(|(r, _)| (*r, values.rules.get(*r)))
+                .collect();
+            set_rules(global, world, step.env.frame, &rules);
             Activation::Rules(previous)
         }
         // Environment attribute timelines are not modelled.
         EnvDef::Timelines => Activation::None,
         EnvDef::Weather(w) => {
             let previous = {
-                let data = global.world.level.weather();
+                let data = values.weather();
                 if data.thundering {
                     WeatherType::Thunder
                 } else if data.raining {
@@ -811,14 +820,15 @@ fn activate(def: &EnvDef, registry: &Registry, step: &mut Step<'_, '_>) -> Activ
                     WeatherType::Clear
                 }
             };
-            w.apply(global);
+            w.apply(values);
             Activation::Weather(previous)
         }
     }
 }
 
 fn teardown(activation: Activation, step: &mut Step<'_, '_>) {
-    let global = step.env.global;
+    let (global, world) = (step.env.global, step.env.world);
+    let values = global.world.values(world);
     match activation {
         Activation::AllOf(list) => {
             for a in list.into_iter().rev() {
@@ -826,50 +836,42 @@ fn teardown(activation: Activation, step: &mut Step<'_, '_>) {
             }
         }
         Activation::Clock { clock, previous } => {
-            global.world.level.clocks().set_total_ticks(clock, previous);
-            clock_changed(global, clock);
+            values.clocks().set_total_ticks(clock, previous);
+            clock_changed(global, world, clock);
         }
-        Activation::Difficulty(d) => set_difficulty(global, d),
+        Activation::Difficulty(d) => set_difficulty(global, world, d),
         Activation::Function(f) => {
             if let Some(f) = f {
                 step.deferred.functions.push(f);
             }
         }
-        Activation::Rules(rules) => set_rules(global, step.env.frame, &rules),
+        Activation::Rules(rules) => set_rules(global, world, step.env.frame, &rules),
         Activation::None => {}
-        Activation::Weather(w) => w.apply(global),
+        Activation::Weather(w) => w.apply(values),
     }
 }
 
-fn clock_changed(global: &Parts<'_>, clock: usize) {
-    crate::world_sync::broadcast_time(
-        global,
-        &crate::world_sync::clock_update(&global.world.level, clock),
-    );
-}
-
 /// `MinecraftServer.setDifficulty(difficulty, true)`.
-fn set_difficulty(global: &Parts<'_>, difficulty: Difficulty) {
-    global.world.level.set_difficulty(difficulty);
-    global.roster.players.broadcast(
-        &crate::world_sync::change_difficulty(&global.world.level),
-        None,
-    );
+fn set_difficulty(global: &Parts<'_>, world: WorldId, difficulty: Difficulty) {
+    let values = global.world.values(world);
+    global.world.level.set_difficulty(values, difficulty);
+    crate::world_sync::broadcast_difficulty(global, world);
 }
 
 /// `GameRules.setAll(map, server)` with the rules' change callbacks.
-fn set_rules(global: &Parts<'_>, frame: &dyn crate::CommandFrame, rules: &[(Rule, i32)]) {
+fn set_rules(
+    global: &Parts<'_>,
+    world: WorldId,
+    frame: &dyn crate::CommandFrame,
+    rules: &[(Rule, i32)],
+) {
+    let current = &global.world.values(world).rules;
     for &(rule, value) in rules {
-        let changed = {
-            let mut current = global.world.level.rules_mut();
-            let changed = current.get(rule) != value;
-            current.set(rule, value);
-            changed
-        };
-        if !changed {
+        if current.get(rule) == value {
             continue;
         }
-        super::survival::on_game_rule_changed(global, frame, rule, value);
+        current.set(rule, value);
+        super::survival::on_game_rule_changed(global, frame, world, rule, value);
     }
 }
 

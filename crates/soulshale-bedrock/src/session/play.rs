@@ -9,13 +9,16 @@ use soulshale_protocol::packets::play::clientbound::{self as pcb, GameMode};
 use soulshale_protocol::packets::play::serverbound::{self as psb, DigAction, Hand};
 use soulshale_protocol::types::BlockPos;
 
+use super::item_use::Click;
 use super::{EYE, Entity, Session, f3, rid, uid};
 use crate::data::{Blocks, WATERLOGGED};
-use crate::entity::shared;
+use crate::entity::{pet, shared};
 use crate::num::f32_of;
 
 mod entities;
 mod entity_events;
+pub(super) mod fuse;
+mod mob_properties;
 mod other;
 mod state;
 
@@ -127,6 +130,7 @@ impl Session {
                         self.dig_breaking(DigAction::StartDestroyBlock, a.pos, a.face);
                     } else {
                         self.dig(DigAction::StartDestroyBlock, a.pos, a.face);
+                        self.dig_started(a.pos);
                     }
                 }
                 action::CONTINUE_DESTROY_BLOCK | action::CRACK_BREAK => {
@@ -138,12 +142,14 @@ impl Session {
                             w.breaking = Some(a.pos);
                         }
                         self.dig(DigAction::StartDestroyBlock, a.pos, a.face);
+                        self.dig_started(a.pos);
                     }
                 }
                 action::ABORT_BREAK => {
                     if let Some(w) = &mut self.world {
                         w.breaking = None;
                     }
+                    self.dig_stopped();
                     if !creative {
                         self.dig(DigAction::AbortDestroyBlock, a.pos, a.face);
                     }
@@ -159,6 +165,10 @@ impl Session {
                         }
                     } else {
                         self.dig_breaking(DigAction::StopDestroyBlock, a.pos, a.face);
+                        if let Some(ticks) = self.dig_finished(a.pos) {
+                            let deadline = self.mining.clock.wrapping_add(ticks);
+                            self.predictions.late(a.pos, deadline);
+                        }
                     }
                 }
                 _ => {}
@@ -176,6 +186,8 @@ impl Session {
                 hotbar,
                 click,
                 block,
+                repeat,
+                held,
             } => {
                 if action == 2 {
                     self.predictions.reported(pos, block);
@@ -183,7 +195,6 @@ impl Session {
                 if let Ok(h) = u8::try_from(hotbar) {
                     self.select_hotbar(h);
                 }
-                let (yaw, pitch) = self.world.as_ref().map_or((0.0, 0.0), |w| (w.yaw, w.pitch));
                 let frame = self
                     .world
                     .as_ref()
@@ -203,31 +214,14 @@ impl Session {
                     0 if (0..6).contains(&face) => {
                         self.interacted = true;
                         self.note_use(super::container::Used::Block(pos));
-                        let sequence = self.next_sequence();
-                        let click = click.map(|c| c.clamp(0.0, 1.0));
-                        self.java_send(&psb::UseItemOn {
-                            hand: Hand::MainHand,
-                            pos: java_pos(pos),
-                            face,
-                            cursor_x: click[0],
-                            cursor_y: click[1],
-                            cursor_z: click[2],
-                            inside: false,
-                            world_border_hit: false,
-                            sequence,
-                        });
-                        self.offhand_after_block_use(sequence, pos, face, click);
+                        let at = click.map(|c| c.clamp(0.0, 1.0));
+                        self.use_on_block(Click { pos, face, at }, repeat, &held);
                     }
                     0 | 1 => {
                         self.interacted = true;
-                        let sequence = self.next_sequence();
-                        self.java_send(&psb::UseItem {
-                            hand: Hand::MainHand,
-                            sequence,
-                            y_rot: yaw,
-                            x_rot: pitch,
-                        });
-                        self.offhand_after_use(yaw, pitch);
+                        if !self.click_done() {
+                            self.use_in_air(repeat, &held);
+                        }
                     }
                     2 => {
                         let creative = self
@@ -269,9 +263,7 @@ impl Session {
             }
             // Action 1 (consume) only says the client finished eating or drinking: the Java
             // server finishes on its own, and a release would cancel it.
-            Transaction::Release { action: 0 } => {
-                self.dig(DigAction::ReleaseUseItem, [0; 3], 0);
-            }
+            Transaction::Release { action: 0 } => self.release_use(),
             Transaction::Release { .. } => {}
             Transaction::Other => {}
         }
@@ -378,7 +370,11 @@ impl Session {
                 self.try_stab();
             }
             self.java_send(&psb::Punch);
-            self.reset_attack_strength();
+            // The Java client's attack strength starts again on swings at nothing, not on
+            // mining swings (attacks reset it themselves).
+            if missed {
+                self.reset_attack_strength();
+            }
         }
         self.interacted = false;
     }
@@ -481,31 +477,6 @@ impl Session {
         }
     }
 
-    pub(super) fn java_block_destruction(&mut self, d: &pcb::BlockDestruction) {
-        let pos = block_center(d.pos);
-        if d.progress <= 9 {
-            let known = self
-                .world
-                .as_mut()
-                .is_some_and(|w| w.cracking.insert(d.id, d.progress).is_some());
-            if !known {
-                // Bedrock animates on its own: about one second for a full crack.
-                self.send(
-                    id::LEVEL_EVENT,
-                    &bp::level_event(level_event::START_BLOCK_CRACKING, pos, 65_535 / 20),
-                );
-            }
-        } else {
-            if let Some(w) = &mut self.world {
-                w.cracking.remove(&d.id);
-            }
-            self.send(
-                id::LEVEL_EVENT,
-                &bp::level_event(level_event::STOP_BLOCK_CRACKING, pos, 0),
-            );
-        }
-    }
-
     pub(super) fn java_level_event(&mut self, e: &pcb::LevelEvent) {
         // 2001: a block was destroyed (particles and sound of the state in `data`).
         if e.event == 2001 {
@@ -543,7 +514,9 @@ impl Session {
                 &bp::play_sound(&name, pos, 4.0, 1.0, self.version),
             );
             if self.records.len() < 64 {
-                self.records.insert([e.pos.x, e.pos.y, e.pos.z], name);
+                let jukebox = [e.pos.x, e.pos.y, e.pos.z];
+                self.records.insert(jukebox, name);
+                self.parrots_dance(jukebox);
             }
         } else if e.event == 1011
             && let Some(name) = self.records.remove(&[e.pos.x, e.pos.y, e.pos.z])
@@ -562,7 +535,7 @@ impl Session {
         let Ok(s) = pcb::SoundDirect::decode(&mut r) else {
             return false;
         };
-        if let Some(name) = crate::data::sound_name(s.sound.as_str()) {
+        if let Some(name) = crate::data::sound_name(s.sound.as_str(), self.version) {
             let pos = [s.x, s.y, s.z].map(|v| f32_of(f64::from(v) / 8.0));
             self.send(
                 id::PLAY_SOUND,
@@ -578,18 +551,40 @@ impl Session {
             .and_then(|i| {
                 soulshale_data::registry::Registry::by_name("minecraft:sound_event")?.name(i)
             })
-            .and_then(crate::data::sound_name)
+            .and_then(|s| crate::data::sound_name(s, self.version))
         else {
             return;
         };
-        let pos = [s.x, s.y, s.z].map(|v| f32_of(f64::from(v) / 8.0));
+        let pos = [s.x, s.y, s.z].map(|v| f64::from(v) / 8.0);
+        if self.animation_plays(name, pos) {
+            return;
+        }
         self.send(
             id::PLAY_SOUND,
-            &bp::play_sound(name, pos, s.volume, s.pitch, self.version),
+            &bp::play_sound(name, f3(pos), s.volume, s.pitch, self.version),
         );
     }
 
+    /// Whether the Bedrock client plays a mob's sound at `pos` itself: the animations of the
+    /// mob contain it.
+    fn animation_plays(&self, sound: &str, pos: [f64; 3]) -> bool {
+        let Some(mob) = crate::looks::animated(sound) else {
+            return false;
+        };
+        self.world.as_ref().is_some_and(|w| {
+            w.entities.values().any(|e| {
+                java_type_name(e.java_type).strip_prefix("minecraft:") == Some(mob)
+                    && e.pos.iter().zip(pos).all(|(a, b)| (a - b).abs() < 1.0)
+            })
+        })
+    }
+
     // ---- Java -> Bedrock: entities ------------------------------------------------------
+}
+
+/// The look of an entity ([`crate::looks`]), if it is a mob.
+fn look_of(e: &Entity, java_name: &str) -> Option<crate::looks::Look> {
+    crate::looks::of(java_name).map(|m| m.look(&e.look, e.baby))
 }
 
 /// The Java name of an entity type id ("" when unknown).
@@ -647,13 +642,16 @@ pub(super) fn own_actor_flags(e: &Entity) -> i64 {
 
 fn actor_flags(e: &Entity, player: bool, tnt: bool) -> i64 {
     let mut fl = base_flags(e.flags, player);
+    if !player && let Some(l) = look_of(e, java_type_name(e.java_type)) {
+        fl |= l.flags;
+    }
     for (on, flag) in [
         (e.baby, meta::FLAG_BABY),
         (tnt, meta::FLAG_IGNITED),
         (e.saddled, meta::FLAG_SADDLED),
-        (e.wool & 0x10 != 0, meta::FLAG_SHEARED),
         (e.riding, meta::FLAG_RIDING),
-        (e.tamed, meta::FLAG_TAMED),
+        (e.tamed || e.tame & pet::TAME != 0, meta::FLAG_TAMED),
+        (e.tame & pet::SITTING != 0, meta::FLAG_SITTING),
         (e.chested, meta::FLAG_CHESTED),
         (e.leashed, meta::FLAG_LEASHED),
     ] {
@@ -684,5 +682,5 @@ fn base_flags(java: u8, player: bool) -> i64 {
     f
 }
 
-/// Per-entity Java equipment (mainhand, offhand, feet, legs, chest, head, body).
-pub(super) type Equipment = FxHashMap<i32, [ItemStack; 7]>;
+/// Per-entity Java equipment (mainhand, offhand, feet, legs, chest, head, body, saddle).
+pub(super) type Equipment = FxHashMap<i32, [ItemStack; 8]>;

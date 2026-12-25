@@ -9,6 +9,7 @@
 
 use soulshale_base::BlockPos;
 use soulshale_base::random::RandomSource;
+use soulshale_data::names;
 use soulshale_nbt::Compound;
 use soulshale_world::entity::EntityId;
 
@@ -291,7 +292,11 @@ pub fn attackables_sensor(t: &mut Tick<'_, '_>) {
 
 /// `finalizeSpawn`: a common variant (bucket spawns keep theirs); the third of a group is a
 /// baby.
-pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+pub fn finalize_spawn(
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+    random: &mut crate::mob::fam::SpawnRandom,
+) {
     if ctx.reason == super::SpawnReason::Bucket {
         return;
     }
@@ -299,12 +304,12 @@ pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
     let (a, b) = if let crate::mob::fam::GroupData::Axolotl(a, b) = ctx.group {
         (a, b)
     } else {
-        let a = m.random.next_int_bounded(4);
-        let b = m.random.next_int_bounded(4);
+        let a = random.next_int_bounded(4);
+        let b = random.next_int_bounded(4);
         ctx.group = crate::mob::fam::GroupData::Axolotl(a, b);
         (a, b)
     };
-    state_mut(m).variant = if m.random.next_int_bounded(2) == 0 {
+    state_mut(m).variant = if random.next_int_bounded(2) == 0 {
         a
     } else {
         b
@@ -371,7 +376,7 @@ fn dry_out(t: &mut Tick<'_, '_>) {
         t.mob().air = pre - 1;
         if t.mob_ref().air <= -20 {
             t.mob().air = 0;
-            let kind = t.env.types.named("minecraft:dry_out");
+            let kind = t.env.types.dry_out;
             let id = t.id;
             crate::mob::combat::hurt(
                 t.level,
@@ -419,7 +424,7 @@ pub fn after_hurt(_t: &mut Tick<'_, '_>, _cause: Option<EntityId>, _amount: f32)
 pub fn after_attack(t: &mut Tick<'_, '_>, _target: EntityId) {
     super::sound_at(
         t,
-        "minecraft:entity.axolotl.attack",
+        names::sound_event::ENTITY_AXOLOTL_ATTACK,
         crate::mob::kinds::Kind::Axolotl.sound_source(),
         1.0,
         1.0,
@@ -429,9 +434,9 @@ pub fn after_attack(t: &mut Tick<'_, '_>, _target: EntityId) {
 /// The ambient sound in or out of water (none while playing dead).
 pub fn ambient_sound(m: &MobData) -> &'static str {
     if m.fluids.in_water() {
-        "minecraft:entity.axolotl.idle_water"
+        names::sound_event::ENTITY_AXOLOTL_IDLE_WATER
     } else {
-        "minecraft:entity.axolotl.idle_air"
+        names::sound_event::ENTITY_AXOLOTL_IDLE_AIR
     }
 }
 
@@ -466,16 +471,16 @@ pub fn bucket_or_feed(ix: &mut Interact<'_, '_>) -> Interaction {
     }
     let name = crate::item::item_id(ix.stack).name();
     let alive = ix.ents.mob(ix.target).is_some_and(MobData::is_alive);
-    if name == "minecraft:water_bucket" && alive {
+    if name == names::item::WATER_BUCKET && alive {
         let (bucket, sound) = if kind == crate::mob::Kind::Axolotl {
             (
-                "minecraft:axolotl_bucket",
-                "minecraft:item.bucket.fill_axolotl",
+                names::item::AXOLOTL_BUCKET,
+                names::sound_event::ITEM_BUCKET_FILL_AXOLOTL,
             )
         } else {
             (
-                "minecraft:tadpole_bucket",
-                "minecraft:item.bucket.fill_tadpole",
+                names::item::TADPOLE_BUCKET,
+                names::sound_event::ITEM_BUCKET_FILL_TADPOLE,
             )
         };
         let flags = ix
@@ -509,8 +514,9 @@ pub fn bucket_or_feed(ix: &mut Interact<'_, '_>) -> Interaction {
         }
         crate::mob::animal::filled_bucket(ix.ents, ix.player, &stack);
         crate::mob::animal::fill_held_unlimited(ix.ents, ix.env, ix.player, ix.hand, stack);
+        crate::mob::tame::drop_leash(ix.ents, ix.env, ix.target, true);
         if let Some(m) = ix.ents.mob_mut(ix.target) {
-            m.removed = true;
+            m.remove_for(crate::gameplay_actions::remove_cause::PICKUP);
         }
         ix.cx.discarded.push(ix.target);
         return Interaction::Success;
@@ -531,8 +537,8 @@ fn bucket_stack(
     let (mut stack, mut data) = crate::mob::fam::bucket_default(m, flags, item);
     let s = state(m);
     if m.kind == crate::mob::Kind::Axolotl {
-        if let Some(id) =
-            soulshale_data::registry::DATA_COMPONENT_TYPE.id("minecraft:axolotl/variant")
+        if let Some(id) = soulshale_data::registry::DATA_COMPONENT_TYPE
+            .id(names::data_component_type::AXOLOTL_VARIANT)
         {
             let mut v = Vec::new();
             soulshale_protocol::codec::write_varint(&mut v, s.variant);

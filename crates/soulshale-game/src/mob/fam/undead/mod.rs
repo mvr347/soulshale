@@ -258,10 +258,12 @@ pub fn convert_to(
         ..rot
     };
     let uuid = crate::seeds::new_uuid(&t.level.seeds);
-    if !t.ents.transforming(t.id, kind.type_id(), uuid, reason) {
+    // Paper makes the new mob before the event and adds it after: it is not added yet.
+    let id = crate::mob::spawn(t.ents, t.level.network_ids(), uuid, pos, rot, new);
+    if !t.ents.transforming_into(t.id, id, reason) {
+        t.ents.despawn_unspawned(id);
         return None;
     }
-    let id = crate::mob::spawn(t.ents, t.level.network_ids(), uuid, pos, rot, new);
     let old_uuid = t.core().uuid();
     if !t.spawned(id, crate::hooks::codes::spawn_reason::CONVERSION, old_uuid) {
         return None;
@@ -271,7 +273,7 @@ pub fn convert_to(
     }
     crate::mob::conversion::finish(t, id, flags);
     let m = t.mob();
-    m.removed = true;
+    m.remove_for(crate::gameplay_actions::remove_cause::TRANSFORMATION);
     Some(id)
 }
 
@@ -417,12 +419,12 @@ impl FamilyHooks for Hooks {
         true
     }
 
+    fn remove_when_far_away_mob(m: &MobData, _dist_sqr: f64) -> bool {
+        m.kind != Kind::ZombieVillager || zombies::zombie_villager_removes_when_far(m)
+    }
+
     fn requires_custom_persistence(m: &MobData) -> bool {
-        match m.kind {
-            Kind::ZombieVillager => !zombies::zombie_villager_removes_when_far(m),
-            Kind::SulfurCube => cubes::sulfur_persistent(m),
-            _ => false,
-        }
+        m.kind == Kind::SulfurCube && cubes::sulfur_persistent(m)
     }
 
     fn malus(kind: Kind) -> &'static MalusTable {
@@ -532,9 +534,10 @@ impl FamilyHooks for Hooks {
         data: Option<&soulshale_gamedata::GameData>,
         m: &mut MobData,
         ctx: &mut SpawnContext<'_>,
+        random: &mut crate::mob::fam::SpawnRandom,
     ) {
         let kind = m.kind;
-        by_group!(kind, finalize_spawn(data, m, ctx), ());
+        by_group!(kind, finalize_spawn(data, m, ctx, random), ());
     }
 
     fn before_tick(t: &mut Tick<'_, '_>) {

@@ -41,6 +41,18 @@ impl Entry {
         }
     }
 
+    /// The entry of a build whose `load` fails.
+    #[cfg(test)]
+    pub(crate) fn failing() -> Entry {
+        extern "C" fn fails(_root: *const abi::HostRoot, _plugin: abi::PluginId) -> Status {
+            abi::status::ERROR
+        }
+        Entry {
+            load: fails,
+            ..Entry::child(0)
+        }
+    }
+
     /// Whether the plugin runs `enable` and `disable` on the exclusive owner (every world).
     pub(crate) fn exclusive_lifecycle(&self) -> bool {
         self.flags & plugin_flag::EXCLUSIVE_LIFECYCLE != 0
@@ -85,6 +97,17 @@ pub(crate) fn open(
     // SAFETY: the symbol has an entry type of the ABI by contract; checked by its results below.
     let entry: abi::EntryFn = unsafe { lib.symbol(abi::ENTRY_SYMBOL.as_bytes()) }
         .ok_or_else(|| format!("{} exports no {}", library.display(), abi::ENTRY_SYMBOL))?;
+    let entry = check(entry, manifest, data_version)?;
+    lib.keep();
+    Ok(entry)
+}
+
+/// Reads and validates the plugin info `entry` gives.
+pub(crate) fn check(
+    entry: abi::EntryFn,
+    manifest: &Manifest,
+    data_version: i32,
+) -> Result<Entry, String> {
     // SAFETY: the entry returns a pointer to static plugin info, or null.
     let info = unsafe { entry() };
     if info.is_null() {
@@ -108,16 +131,14 @@ pub(crate) fn open(
         manifest,
         data_version,
     )?;
-    let entry = Entry {
+    Ok(Entry {
         flags: info.flags,
         load: info.load,
         enable: info.enable,
         disable: info.disable,
         save_state: info.save_state,
         restore_state: info.restore_state,
-    };
-    lib.keep();
-    Ok(entry)
+    })
 }
 
 fn check_size<T>(size: usize) -> Result<(), String> {

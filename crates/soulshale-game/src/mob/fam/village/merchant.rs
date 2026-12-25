@@ -13,6 +13,7 @@
 )]
 
 use crate::actions::{ExperienceOrbActions, Game, MenuActions};
+use soulshale_data::names;
 
 use soulshale_base::Vec3;
 use soulshale_base::random::{LegacyRandom, RandomSource};
@@ -39,7 +40,7 @@ const LEVEL_XP: [i32; 5] = [0, 10, 70, 150, 250];
 
 /// `addAdditionalSaveData` of `AbstractVillager`: `Offers` and the inventory.
 pub fn save(m: &Merchant, out: &mut Compound) {
-    if let Some(offers) = &m.offers {
+    if let Some(offers) = &*m.offers {
         out.insert(
             "Offers",
             soulshale_gamedata::trading::nbt::offers_to_nbt(offers),
@@ -56,13 +57,13 @@ pub fn save(m: &Merchant, out: &mut Compound) {
 
 /// `readAdditionalSaveData` of `AbstractVillager`.
 pub fn load(m: &mut Merchant, tag: &Compound) {
-    m.offers = match tag.get("Offers") {
+    *m.offers = match tag.get("Offers") {
         Some(Tag::Compound(c)) => Some(soulshale_gamedata::trading::nbt::offers_from_nbt(c)),
         _ => None,
     };
     if let Some(Tag::List(list)) = tag.get("Inventory") {
         // `fromItemList`: cleared, then each stack added.
-        m.inventory = Default::default();
+        m.inventory = crate::state::cut::Tracked::default();
         for c in list.0.iter().filter_map(Tag::as_compound) {
             let stack = soulshale_item::item_nbt::stack_from_nbt(c);
             add_item(m, stack);
@@ -79,7 +80,7 @@ fn slot_max(stack: &ItemStack) -> i32 {
 
 /// `SimpleContainer.addItem`: the rest that did not fit.
 pub fn add_item(m: &mut Merchant, stack: ItemStack) -> ItemStack {
-    container_add(&mut m.inventory, stack)
+    container_add(&mut *m.inventory, stack)
 }
 
 /// `SimpleContainer.addItem` of the container `slots`: the rest that did not fit.
@@ -120,27 +121,34 @@ pub fn can_add_item(m: &Merchant, stack: &ItemStack) -> bool {
 
 /// The trade sets the merchant's offers come from (`updateTrades`).
 fn trade_sets(m: &MobData) -> Vec<String> {
+    trade_sets_at(m, state(m).villager.level)
+}
+
+/// [`trade_sets`] of a villager of the level `lvl`.
+fn trade_sets_at(m: &MobData, lvl: i32) -> Vec<String> {
     // `WanderingTrader.updateTrades`.
     if m.kind == Kind::WanderingTrader {
         return vec![
-            "minecraft:wandering_trader/buying".into(),
-            "minecraft:wandering_trader/uncommon".into(),
-            "minecraft:wandering_trader/common".into(),
+            names::trade_set::WANDERING_TRADER_BUYING.into(),
+            names::trade_set::WANDERING_TRADER_UNCOMMON.into(),
+            names::trade_set::WANDERING_TRADER_COMMON.into(),
         ];
     }
     let v = &state(m).villager;
     let profession = soulshale_data::registry::VILLAGER_PROFESSION
         .name(v.profession)
-        .unwrap_or("minecraft:none");
+        .unwrap_or(names::villager_profession::NONE);
     let path = profession.strip_prefix("minecraft:").unwrap_or(profession);
-    if matches!(path, "none" | "nitwit") || !(1..=5).contains(&v.level) {
+    if matches!(path, "none" | "nitwit") || !(1..=5).contains(&lvl) {
         Vec::new()
     } else {
-        vec![format!("minecraft:{path}/level_{}", v.level)]
+        vec![format!("minecraft:{path}/level_{lvl}")]
     }
 }
 
-/// `addOffersFromTradeSet(level, offers, set)` for the merchant `m` at `pos`.
+/// `addOffersFromTradeSet(level, offers, set)` for the merchant `m` at `pos`. With `ahead` no
+/// offer is made: the structure searches of all trades the set may give start.
+#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 fn add_offers_from_set(
     level: &Level,
     m: &MobData,
@@ -149,6 +157,7 @@ fn add_offers_from_set(
     key: &str,
     offers: &mut MerchantOffers,
     random: &mut LegacyRandom,
+    ahead: bool,
 ) {
     static TYPES: std::sync::OnceLock<crate::state::damage::DamageTypes> =
         std::sync::OnceLock::new();
@@ -182,29 +191,14 @@ fn add_offers_from_set(
     let in_tag = |item: u16, tag: &str| data.item_in_tag(item, tag);
     let holder_set = |registry: &str, entry: &str| data.holder_set(registry, entry);
     // `exploration_map` of the cartographer's map trades, from the merchant's position.
-    let generation = level.generation.clone();
-    let maps = level.maps_shared();
-    let refs = std::sync::Arc::clone(level.structure_refs());
-    let (min_y, height) = (level.min_y(), level.max_y() - level.min_y() + 1);
-    let sea_level = generation.as_ref().map_or(63, |g| g.terrain().sea_level());
-    let searches = level.settings.structure_searches;
-    let hooks = level.hooks_for(crate::hooks::EventKind::StructuresLocate);
+    let search =
+        crate::map::search::MapSearch::of(level, Some(crate::map::search::Asker::Entity(id)), true);
     let explore = |request: &crate::loot::ExplorationMap, origin: Vec3| {
-        if !searches.treasure_maps {
+        if ahead {
+            search.prepared(request, origin);
             return None;
         }
-        crate::map::exploration_map(
-            generation.as_ref()?,
-            maps.as_deref()?,
-            min_y,
-            height,
-            sea_level,
-            request,
-            origin,
-            &refs,
-            searches.skip_known(request.skip_existing_chunks, true),
-            hooks.clone(),
-        )
+        search.map(request, origin)
     };
     let ctx = crate::loot::LootContext {
         origin: Some(pos),
@@ -217,6 +211,18 @@ fn add_offers_from_set(
         entity: Some(&entity),
         ..crate::loot::LootContext::empty()
     };
+    if ahead {
+        let mut eval = crate::loot::LootEval {
+            tables: &data.loot,
+            ctx: &ctx,
+            rng: &mut random.clone(),
+            additional_cost_allowed: true,
+        };
+        for trade in set.trades.iter().filter_map(|&t| data.trades.trade(t)) {
+            let _ = trade.offer(level.game_data(), &mut eval, &holder_set);
+        }
+        return;
+    }
     let mut add = |rng: &mut dyn crate::loot::LootRandom| {
         let mut eval = crate::loot::LootEval {
             tables: &data.loot,
@@ -249,8 +255,26 @@ fn add_trades(
     };
     for key in trade_sets(m) {
         let start = offers.0.len();
-        add_offers_from_set(level, m, id, pos, &key, offers, random);
+        add_offers_from_set(level, m, id, pos, &key, offers, random, false);
         acquire_trades(level, ents, id, offers, start);
+    }
+}
+
+/// Starts the structure searches of the maps the villager `id` may offer at its next level, so
+/// that they have ended when it gets there in the middle of a trade.
+fn search_next_level(level: &Level, ents: &Entities, id: EntityId, random: &mut LegacyRandom) {
+    if !crate::map::search::in_background(level) {
+        return;
+    }
+    let (Some(pos), Some(m)) = (ents.store.get(id).map(|e| e.pos()), ents.mob(id)) else {
+        return;
+    };
+    if m.kind != Kind::Villager {
+        return;
+    }
+    let mut none = MerchantOffers::default();
+    for key in trade_sets_at(m, state(m).villager.level.saturating_add(1)) {
+        add_offers_from_set(level, m, id, pos, &key, &mut none, random, true);
     }
 }
 
@@ -376,7 +400,7 @@ pub(crate) fn ensure_offers_in(
     if let Some(m) = ents.mob_mut(id) {
         let villager = m.kind == Kind::Villager;
         let s = state_mut(m);
-        s.merchant.offers = Some(offers);
+        *s.merchant.offers = Some(offers);
         // `Villager.updateTrades`: the special prices of a trading player.
         if villager && s.merchant.trading_player.is_some() {
             update_special_prices(m);
@@ -399,8 +423,8 @@ pub fn offers_in_level(level: &mut Level, id: EntityId) -> Option<&MerchantOffer
 
 /// The offers of a villager or wandering trader as it holds them (none before its first
 /// trade); `None` for another entity.
-pub fn offers_of(level: &Level, id: EntityId) -> Option<Option<&MerchantOffers>> {
-    let m = level.entities.mob(id)?;
+pub fn offers_of(entities: &Entities, id: EntityId) -> Option<Option<&MerchantOffers>> {
+    let m = entities.mob(id)?;
     matches!(m.kind, Kind::Villager | Kind::WanderingTrader)
         .then(|| state(m).merchant.offers.as_ref())
 }
@@ -417,7 +441,7 @@ pub fn set_offers_in_level(level: &mut Level, id: EntityId, offers: MerchantOffe
         return false;
     };
     let s = state_mut(m);
-    s.merchant.offers = Some(offers);
+    *s.merchant.offers = Some(offers);
     if let Some(player) = s.merchant.trading_player
         && let Some(p) = ents.player_mut(player)
         && let Some(menu) = p.inventory.container.as_deref_mut()
@@ -628,7 +652,7 @@ pub fn update_trades(t: &mut Tick<'_, '_>) {
         .take()
         .unwrap_or_default();
     add_trades(t.level, t.ents, id, pos, &mut offers, t.env.random);
-    state_mut(t.mob()).merchant.offers = Some(offers);
+    *state_mut(t.mob()).merchant.offers = Some(offers);
     update_prices_in_tick(t);
 }
 
@@ -692,10 +716,10 @@ fn sound_in_level(level: &mut Level, id: EntityId, sound: &str) {
 /// `getTradeUpdatedSound(valid)`.
 fn trade_updated_sound(kind: Kind, valid: bool) -> &'static str {
     match (kind, valid) {
-        (Kind::WanderingTrader, true) => "minecraft:entity.wandering_trader.yes",
-        (Kind::WanderingTrader, false) => "minecraft:entity.wandering_trader.no",
-        (_, true) => "minecraft:entity.villager.yes",
-        (_, false) => "minecraft:entity.villager.no",
+        (Kind::WanderingTrader, true) => names::sound_event::ENTITY_WANDERING_TRADER_YES,
+        (Kind::WanderingTrader, false) => names::sound_event::ENTITY_WANDERING_TRADER_NO,
+        (_, true) => names::sound_event::ENTITY_VILLAGER_YES,
+        (_, false) => names::sound_event::ENTITY_VILLAGER_NO,
     }
 }
 
@@ -778,9 +802,10 @@ pub fn notify_trade_in_level(
         let mut ents = std::mem::take(&mut level.entities);
         let mut random = level.lend_random();
         add_trades(level, &ents, id, pos, &mut offers, &mut random);
+        search_next_level(level, &ents, id, &mut random);
         level.restore_random(random);
         if let Some(m) = ents.mob_mut(id) {
-            state_mut(m).merchant.offers = Some(offers);
+            *state_mut(m).merchant.offers = Some(offers);
             resend = update_special_prices(m);
             crate::effect::living::add_to_mob(
                 level.game_data(),
@@ -810,6 +835,14 @@ fn pop_orb(level: &mut Level, pos: Vec3, value: i32, cause: crate::output::OrbCa
             Game::experience_orb_spawn(&seeds, entities, level, network_ids, pos, Vec3::ZERO, value)
         });
     });
+}
+
+/// The orb of a trade with a plugin's merchant (`MinecraftMerchant.processTrade`), at the
+/// `player` who trades.
+pub(crate) fn pop_own_orb(level: &mut Level, pos: Vec3, value: i32, player: u128) {
+    let reason = crate::hooks::codes::xp_orb_reason::VILLAGER_TRADE;
+    let cause = crate::output::orb_cause(reason, 0, player);
+    pop_orb(level, pos, value, cause);
 }
 
 /// The cause of a trade's orbs: the merchant and its trading player.
@@ -848,7 +881,7 @@ pub fn set_unhappy(ents: &mut Entities, env: &mut Env<'_>, id: EntityId) {
     if let Some(m) = ents.mob_mut(id) {
         state_mut(m).merchant.unhappy_counter = 40;
     }
-    crate::mob::combat::mob_sound(ents, env, id, "minecraft:entity.villager.no");
+    crate::mob::combat::mob_sound(ents, env, id, names::sound_event::ENTITY_VILLAGER_NO);
 }
 
 /// `Villager.mobInteract` / `WanderingTrader.mobInteract`: opens the trading screen.
@@ -911,6 +944,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
     }
     update_special_prices(m);
     let title = title(m);
+    search_next_level(ix.level, ix.ents, target, ix.env.random);
     let pos = ix
         .ents
         .store
@@ -1016,10 +1050,10 @@ pub fn ambient_sound(m: &MobData) -> &'static str {
     let trading =
         state(m).merchant.trading_player.is_some() || state(m).merchant.remote_trade.is_some();
     match (m.kind, trading) {
-        (Kind::WanderingTrader, true) => "minecraft:entity.wandering_trader.trade",
-        (Kind::WanderingTrader, false) => "minecraft:entity.wandering_trader.ambient",
-        (_, true) => "minecraft:entity.villager.trade",
-        (_, false) => "minecraft:entity.villager.ambient",
+        (Kind::WanderingTrader, true) => names::sound_event::ENTITY_WANDERING_TRADER_TRADE,
+        (Kind::WanderingTrader, false) => names::sound_event::ENTITY_WANDERING_TRADER_AMBIENT,
+        (_, true) => names::sound_event::ENTITY_VILLAGER_TRADE,
+        (_, false) => names::sound_event::ENTITY_VILLAGER_AMBIENT,
     }
 }
 

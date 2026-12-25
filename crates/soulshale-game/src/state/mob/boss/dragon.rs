@@ -23,6 +23,8 @@ pub struct State {
     pub o_flap_time: f32,
     pub in_wall: bool,
     pub death_time: i32,
+    /// The experience of its death when plugins were asked about it.
+    pub death_experience: Option<i32>,
     pub y_rot_a: f32,
     pub nearest_crystal: Option<EntityId>,
     /// `fightOrigin`.
@@ -38,12 +40,15 @@ pub struct State {
     /// Health before the current hit, for the sitting damage.
     pub(crate) health_before: f32,
 }
+
+/// The fight state names entities, positions and numbers, never stacks.
+impl crate::state::cut::CutState for State {}
 pub(crate) mod crystal {
     use soulshale_base::BlockPos;
     use soulshale_world::entity::EntityId;
 
     /// The kind data of an `end_crystal`.
-    #[derive(Clone, Debug, PartialEq)]
+    #[derive(Clone, Debug, PartialEq, soulshale_macros::CutTracked)]
     pub struct Crystal {
         /// `DATA_BEAM_TARGET`.
         pub beam_target: Option<BlockPos>,
@@ -58,7 +63,7 @@ pub(crate) mod crystal {
     }
 
     /// The kind data of a `dragon_fireball`.
-    #[derive(Clone, Debug, Default, PartialEq)]
+    #[derive(Clone, Debug, Default, PartialEq, soulshale_macros::CutTracked)]
     pub struct Fireball {
         pub owner: Option<EntityId>,
         pub owner_uuid: Option<u128>,
@@ -69,6 +74,10 @@ pub(crate) mod crystal {
         /// `hasBeenShot`.
         pub has_been_shot: bool,
         pub tick_count: i32,
+        /// The fluid contact of the last `baseTick`.
+        pub fluids: crate::state::motion::FluidTracking,
+        /// The state of its own random (`Entity.random`).
+        pub random_state: i64,
     }
 }
 

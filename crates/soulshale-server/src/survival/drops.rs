@@ -6,6 +6,7 @@ use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_game::entities::Entities;
 use soulshale_game::level::Level;
 use soulshale_game::survival::Effect;
+use soulshale_world::entity::EntityId;
 
 use crate::global::Global;
 
@@ -24,10 +25,9 @@ pub(super) fn spawn_drops(
 ) {
     for effect in effects {
         if let Effect::PearlsVanish(uuid) = *effect
-            && global
-                .world
-                .level
-                .rules()
+            && level
+                .map_or_else(|| global.world.level.values(), |level| &level.values)
+                .rules
                 .bool(soulshale_game::survival::Rule::ENDER_PEARLS_VANISH_ON_DEATH)
         {
             for index in global.world.dimensions.worlds().map(|w| w.0) {
@@ -35,6 +35,15 @@ pub(super) fn spawn_drops(
                     world.discard_pearls_of(uuid);
                 });
             }
+        }
+        if let Effect::RocketElsewhere(rocket) = effect
+            && let Some(world) = global
+                .roster
+                .players
+                .world_of(crate::player_list::Uuid(rocket.player))
+        {
+            let rocket = **rocket;
+            frame.run_in_world(world, move |w| w.rocket_from_elsewhere(rocket));
         }
         award_experience(seeds, effect, entities, level, network_ids, random);
         if let Effect::SpawnMob {
@@ -104,9 +113,8 @@ pub(super) fn spawn_drops(
                 ),
             );
             if let Some(dropper) = *dropper
-                && !drop_event(entities, level, *uuid, dropper, stack)
+                && !drop_event(entities, level, (id, *uuid), dropper, stack)
             {
-                entities.despawn_unspawned(id);
                 continue;
             }
             entities.spawned(level, id, soulshale_abi::events::spawn_reason::DEFAULT, 0);
@@ -122,17 +130,19 @@ pub(super) fn spawn_drops(
             soulshale_game::gameplay_events::fire_player_stats(level, entities, id);
         }
     }
-    // Where Paper's tracker sends the motion: after the deaths.
-    for effect in effects {
-        if let Effect::DyingVelocity { player, velocity } = *effect {
-            soulshale_game::survival::dying_velocity(entities, player, velocity);
-        }
-    }
-    // Then the dead player's `broadcastChanges`: the slots its drops emptied
-    // (`PlayerInventorySlotChangeEvent`), before its equipment check.
+    // The dead player's `broadcastChanges` (`ServerPlayer.tick`): the slots its drops emptied
+    // (`PlayerInventorySlotChangeEvent`).
     for effect in effects {
         if let Effect::DeathStats(id) = *effect {
             soulshale_game::player::sync_inventory(entities, id);
+        }
+    }
+    // Then where Paper's tracker sends the motion (`ServerEntity.sendChanges` after the entity
+    // ticks), before the equipment check of `doTick`: a death from a packet or a plugin's call
+    // shows the slots first on Paper.
+    for effect in effects {
+        if let Effect::DyingVelocity { player, velocity } = *effect {
+            soulshale_game::survival::dying_velocity(entities, player, velocity);
         }
     }
 }
@@ -163,16 +173,21 @@ pub(super) fn award_experience(
     }
 }
 
-/// Bukkit's `EntityDropItemEvent` of the item entity `uuid` (made, not yet in the world) that `dropper` drops: whether it may
-/// join the world. Without a listener one check.
+/// Bukkit's `EntityDropItemEvent` of the item entity `item` (made, not yet in the world) that
+/// `dropper` drops, a player's `PlayerDropItemEvent`: whether it may join the world, else it is
+/// gone again. Without a listener one check.
 fn drop_event(
-    entities: &Entities,
+    entities: &mut Entities,
     level: Option<&Level>,
-    uuid: u128,
+    (id, uuid): (EntityId, u128),
     dropper: (u128, soulshale_data::entity::EntityTypeId),
     stack: &soulshale_game::item::ItemStack,
 ) -> bool {
-    let Some(hooks) = entities.hooks_for(soulshale_game::hooks::EventKind::EntityDropItem) else {
+    use soulshale_game::hooks::EventKind;
+    if dropper.1 == soulshale_data::entity::ids::PLAYER {
+        return player_drop_event(entities, level, (id, uuid), dropper.0, stack);
+    }
+    let Some(hooks) = entities.hooks_for(EventKind::EntityDropItem) else {
         return true;
     };
     let world = soulshale_game::hooks::HookWorld {
@@ -180,12 +195,40 @@ fn drop_event(
         entities: Some(entities),
         player: None,
         attributes: None,
+        held: None,
     };
-    soulshale_game::hook_events::entity_drop_item(
-        &*hooks,
-        world,
-        dropper,
-        uuid,
-        soulshale_game::item::item_id(stack),
-    )
+    let item = soulshale_game::item::item_id(stack);
+    let falls = soulshale_game::hook_events::entity_drop_item(&*hooks, world, dropper, uuid, item);
+    if !falls {
+        entities.despawn_unspawned(id);
+    }
+    falls
+}
+
+/// [`drop_event`] of the player `player`: a cancelled drop goes back into its inventory.
+fn player_drop_event(
+    entities: &mut Entities,
+    level: Option<&Level>,
+    (id, uuid): (EntityId, u128),
+    player: u128,
+    stack: &soulshale_game::item::ItemStack,
+) -> bool {
+    use soulshale_game::player::{Dropped, after_drop_event, drop_event, take_back_drop};
+    let Some(hooks) = entities.hooks_for(soulshale_game::hooks::EventKind::PlayerDropItem) else {
+        return true;
+    };
+    let mut ev = drop_event(player, uuid, stack);
+    hooks.event_entities(level, entities, &mut ev);
+    match after_drop_event(entities, id, uuid, ev.cancelled) {
+        Dropped::Falls(_) => true,
+        Dropped::Back(stack) => {
+            if let Some(id) = crate::commands::find_uuid(entities, player)
+                && let Some(p) = entities.player_mut(id)
+            {
+                take_back_drop(&mut p.inventory, stack, false);
+            }
+            false
+        }
+        Dropped::Gone => false,
+    }
 }

@@ -20,6 +20,8 @@ use crate::state::level::block_entity::BlockEntity;
 use crate::update;
 
 #[cfg(test)]
+mod loot_tests;
+#[cfg(test)]
 mod plugin_write_tests;
 mod sleep;
 
@@ -32,8 +34,7 @@ impl Default for Hopper {
             custom_name: None,
             cooldown_time: -1,
             ticked_game_time: 0,
-            loot_table: None,
-            loot_seed: 0,
+            loot: None,
             lock: None,
             sleep: sleep::Sleep::default(),
         }
@@ -180,7 +181,9 @@ fn transfer_with(
 ) -> bool {
     let mut changed = false;
     // `isEmpty` unpacks the hopper's loot table.
-    super::chest_loot::unpack(level, pos, None);
+    if !super::chest_loot::unpack_when_ready(level, pos) {
+        return false;
+    }
     let empty = hopper_items(level, pos).is_none_or(|items| items.iter().all(ItemStack::is_empty));
     if !empty {
         changed = eject_items(level, pos, state);
@@ -211,11 +214,16 @@ fn eject_items(level: &mut Level, pos: BlockPos, state: BlockState) -> bool {
     let Some(target) = search_event(level, pos, front, true, target) else {
         return false;
     };
+    if !ContainerRef::Block(pos).is_present(level) {
+        return false;
+    }
     let face = facing.opposite();
     // `isFullContainer`.
     let mut full = true;
     for slot in target.slots_for_face(level, face) {
-        target.unpack(level, slot);
+        if !target.unpack_when_ready(level, slot) {
+            return false;
+        }
         let s = target.get(level, slot);
         if s.is_empty() || s.count < item::max_stack_size(&s) {
             full = false;
@@ -231,18 +239,21 @@ fn eject_items(level: &mut Level, pos: BlockPos, state: BlockState) -> bool {
         if stack.is_empty() {
             continue;
         }
-        let one = stack.with_count(1);
         let writes = level.plugin_writes();
-        if !move_allowed(level, source, target, &one, None)
-            || !unchanged_by_plugins(level, writes, (source, slot, &stack), target)
-        {
+        let Some(moved) = move_event(level, source, target, &stack, None, true) else {
+            wait_after_cancel(level, source);
+            return false;
+        };
+        if !unchanged_by_plugins(level, writes, (source, slot, &stack), target) {
             return false;
         }
         // The item leaves the hopper first (`removeItem`: the hopper `setChanged`s), and
         // comes back when the target takes nothing.
         source.remove_one_notifying(level, slot);
-        let rest = add_item(level, Some(source), target, one, Some(face));
-        if rest.is_empty() {
+        let count = moved.count;
+        let rest = add_item(level, Some(source), target, moved, Some(face));
+        if rest.count < count || rest.is_empty() {
+            give_back(level, source, slot, &stack, &rest);
             target.set_changed(level);
             return true;
         }
@@ -253,19 +264,89 @@ fn eject_items(level: &mut Level, pos: BlockPos, state: BlockState) -> bool {
     false
 }
 
-/// Whether plugins let a hopper (or the hopper minecart `minecart`) move one item of `stack`
-/// from `from` into `to` (`INVENTORY_MOVE_ITEM`, Bukkit's `InventoryMoveItemEvent`). `true`
-/// when no plugin listens. Droppers ask it as well. The level is lent writable to the
-/// handlers: the caller checks [`unchanged_by_plugins`] before it goes on.
-pub(super) fn move_allowed(
+/// The rest of a pull out of a composter that plugins were asked about, with `moved` for the
+/// bone meal `stack`: whether something moved. As on Paper the composter empties once the
+/// hopper took the item, so bone meal that finds no room stays in it (Vanilla loses it); so does
+/// the bone meal of a larger stack of a plugin that fitted only in part.
+fn take_bone_meal(
+    level: &mut Level,
+    composter: ContainerRef,
+    hopper: ContainerRef,
+    stack: &ItemStack,
+    moved: ItemStack,
+) -> bool {
+    let count = moved.count;
+    let rest = add_item(level, Some(composter), hopper, moved, None);
+    if rest.count == count && !rest.is_empty() {
+        return false;
+    }
+    if rest.is_empty() || !rest.same_item_same_components(stack) {
+        composter.set_changed(level);
+    }
+    true
+}
+
+/// A hopper whose move plugins cancelled tries again after the transfer cooldown, as on Paper
+/// (a hopper minecart in the next tick).
+fn wait_after_cancel(level: &mut Level, hopper: ContainerRef) {
+    let wait = level.settings.hopper_transfer_cooldown;
+    if let ContainerRef::Block(pos) = hopper
+        && let Some(BlockEntity::Hopper(h)) = level.block_entities.get_mut_unchanged(pos)
+    {
+        h.cooldown_time = wait;
+    }
+}
+
+/// After a move took one item of `stack` out of `slot` and placed something: a changed stack
+/// ([`move_event`]) of the same item that fitted only in part leaves its `rest` in the slot.
+/// The rest of another item goes nowhere (a slot never gains items it did not hold).
+fn give_back(
+    level: &mut Level,
+    source: ContainerRef,
+    slot: usize,
+    stack: &ItemStack,
+    rest: &ItemStack,
+) {
+    if rest.is_empty() || !rest.same_item_same_components(stack) {
+        return;
+    }
+    let count = (stack.count - 1).saturating_add(rest.count);
+    source.set(
+        level,
+        slot,
+        stack.with_count(count.min(item::max_stack_size(stack))),
+    );
+}
+
+/// Asks plugins about a hopper (or the hopper minecart `minecart`) moving one item of `stack`
+/// from `from` into `to` (`INVENTORY_MOVE_ITEM`, Bukkit's `InventoryMoveItemEvent`): the stack
+/// to put into `to`, which the handlers may change, or `None` when they cancelled the move.
+/// Droppers ask it as well. `pushes`: `from` moves it, not `to`. The level is lent writable to
+/// the handlers: the caller checks [`unchanged_by_plugins`] before it goes on.
+pub(super) fn move_event(
     level: &mut Level,
     from: ContainerRef,
     to: ContainerRef,
     stack: &ItemStack,
     minecart: Option<soulshale_world::entity::EntityId>,
-) -> bool {
+    pushes: bool,
+) -> Option<ItemStack> {
+    let (moved, cancelled) = ask_move(level, from, to, stack.with_count(1), minecart, pushes);
+    (!cancelled).then_some(moved)
+}
+
+/// [`move_event`] about the whole stack `moved`: what the handlers left of it, and whether they
+/// cancelled the move.
+pub(super) fn ask_move(
+    level: &mut Level,
+    from: ContainerRef,
+    to: ContainerRef,
+    moved: ItemStack,
+    minecart: Option<soulshale_world::entity::EntityId>,
+    pushes: bool,
+) -> (ItemStack, bool) {
     let Some(hooks) = level.hooks_for(EventKind::InventoryMoveItem) else {
-        return true;
+        return (moved, false);
     };
     let at = |c: ContainerRef| match c {
         ContainerRef::Block(p) | ContainerRef::Double(p, _) | ContainerRef::Composter(p, _) => {
@@ -283,14 +364,16 @@ pub(super) fn move_allowed(
         entity: minecart
             .and_then(|id| level.entities.store.get(id))
             .map_or(0, |e| e.uuid()),
-        item: crate::hooks::item_snbt(&stack.with_count(1)),
+        item: crate::hooks::item_snbt(&moved),
+        value: i64::from(pushes),
         ..crate::hooks::Event::new(EventKind::InventoryMoveItem)
     };
     hooks.event_level(&mut crate::hooks::LentLevel::of(level), &mut ev);
-    !ev.cancelled
+    let changed = ev.item_out.as_deref().and_then(crate::hooks::parse_item);
+    (changed.unwrap_or(moved), ev.cancelled)
 }
 
-/// After [`move_allowed`]: whether the move may go on with what it read before the event.
+/// After [`move_event`]: whether the move may go on with what it read before the event.
 /// When plugins wrote the world in it (`writes` was [`Level::plugin_writes`] before), both
 /// containers must still be there and the source slot must still hold `stack` exactly (the
 /// copy the move puts back when the target takes nothing); else the move does nothing this
@@ -305,9 +388,10 @@ pub(super) fn unchanged_by_plugins(
         || from.is_present(level) && to.is_present(level) && from.get(level, slot) == *stack
 }
 
-/// Bukkit's `HopperInventorySearchEvent` after the hopper block at `hopper` looked for its
+/// Bukkit's `HopperInventorySearchEvent` after the hopper in the block `hopper` looked for its
 /// source (or `destination`) container at `search` and found `found`: the container to use,
-/// as plugins redirect or clear it. `found` when no plugin listens.
+/// as plugins redirect or clear it. `found` when no plugin listens. The level is lent writable
+/// to the handlers: the caller checks that its hopper is still there.
 fn search_event(
     level: &mut Level,
     hopper: BlockPos,
@@ -318,10 +402,9 @@ fn search_event(
     let Some(hooks) = level.hooks_for(EventKind::HopperSearch) else {
         return found;
     };
-    let world = crate::hooks::HookWorld::of(level);
     let (at, keep) = inventory_events::hopper_search(
         &*hooks,
-        world,
+        level,
         hopper,
         search,
         destination,
@@ -330,7 +413,8 @@ fn search_event(
     if !keep {
         return None;
     }
-    if at == search && found.is_some() {
+    // A handler may have replaced the container.
+    if at == search && found.is_some_and(|c| c.is_present(level)) {
         return found;
     }
     ContainerRef::at_point(level, center(at))
@@ -366,12 +450,19 @@ fn suck(level: &mut Level, me: ContainerRef, point: Vec3, grid_aligned: bool) ->
     let above_point = Vec3::new(point.x, point.y + 1.0, point.z);
     let above = BlockPos::containing(above_point.x, above_point.y, above_point.z);
     let mut source = ContainerRef::at_point(level, above_point);
-    if let ContainerRef::Block(hopper) = me {
+    if level.hooks_for(EventKind::HopperSearch).is_some() {
+        let hopper = BlockPos::containing(point.x, point.y, point.z);
         source = search_event(level, hopper, above, false, source);
+        // A handler may have removed the hopper, which then takes nothing.
+        if !me.is_present(level) {
+            return false;
+        }
     }
     if let Some(source) = source {
         for slot in source.slots_for_face(level, Direction::Down) {
-            source.unpack(level, slot);
+            if !source.unpack_when_ready(level, slot) {
+                return false;
+            }
             let stack = source.get(level, slot);
             if stack.is_empty() || !source.can_take(level, slot, &stack, Direction::Down) {
                 continue;
@@ -386,28 +477,40 @@ fn suck(level: &mut Level, me: ContainerRef, point: Vec3, grid_aligned: bool) ->
                 _ => None,
             };
             let writes = level.plugin_writes();
-            if !move_allowed(level, source, me, &stack, minecart)
-                || !unchanged_by_plugins(level, writes, (source, slot, &stack), me)
-            {
+            let Some(moved) = move_event(level, source, me, &stack, minecart, false) else {
+                wait_after_cancel(level, me);
                 return false;
+            };
+            if !unchanged_by_plugins(level, writes, (source, slot, &stack), me) {
+                return false;
+            }
+            let count = moved.count;
+            if matches!(source, ContainerRef::Composter(..))
+                && level.wants_hook(EventKind::InventoryMoveItem)
+            {
+                if take_bone_meal(level, source, me, &stack, moved) {
+                    return true;
+                }
+                continue;
             }
             // `tryTakeInItemFromSlot`: the item leaves the source first (its block entity
             // `setChanged`s), and comes back when the hopper takes nothing.
-            let original = stack.clone();
             if source.remove_one_notifying(level, slot) {
-                let rest = add_item(level, Some(source), me, stack.with_count(1), None);
-                if rest.is_empty() {
+                let rest = add_item(level, Some(source), me, moved, None);
+                if rest.count < count || rest.is_empty() {
+                    give_back(level, source, slot, &stack, &rest);
                     source.set_changed(level);
                     return true;
                 }
                 if let Some(s) = source.get_mut(level, slot) {
-                    *s = original;
+                    *s = stack;
                 }
                 continue;
             }
-            let rest = add_item(level, Some(source), me, stack.with_count(1), None);
-            if rest.is_empty() {
+            let rest = add_item(level, Some(source), me, moved, None);
+            if rest.count < count || rest.is_empty() {
                 source.remove_one(level, slot);
+                give_back(level, source, slot, &stack, &rest);
                 source.set_changed(level);
                 return true;
             }
@@ -444,37 +547,73 @@ pub fn add_item_entity(
     into: ContainerRef,
     id: soulshale_world::entity::EntityId,
 ) -> bool {
-    let Some(stack) = level.entities.item(id).map(|d| d.stack.clone()) else {
+    let taken = take_item_entity(level, into, id);
+    if !taken {
+        // The hopper may go on to the next item: what the handlers put into it is there by then.
+        level.plugin_safe_point();
+    }
+    taken
+}
+
+fn take_item_entity(
+    level: &mut Level,
+    into: ContainerRef,
+    id: soulshale_world::entity::EntityId,
+) -> bool {
+    let held = |level: &Level| {
+        let stack = level.entities.item(id).map(|d| d.stack.clone());
+        stack.filter(|s| !s.is_empty())
+    };
+    let Some(mut stack) = held(level) else {
         return false;
     };
-    if stack.is_empty() || !pickup_allowed(level, into, id, &stack) {
+    if level.removal_waits(id) {
         return false;
     }
+    if let Some(hooks) = level.hooks_for(EventKind::InventoryPickupItem) {
+        if !pickup_allowed(level, &*hooks, into, id, &stack) {
+            return false;
+        }
+        if !level.removal_waits(id) {
+            // No handler removed the item, so nothing of what they wrote is a copy of it.
+            level.plugin_safe_point();
+        }
+        // What the handlers left of both: the copy from before the event is never taken.
+        match held(level) {
+            Some(left) if into.is_present(level) => stack = left,
+            _ => return false,
+        }
+    }
+    let count = stack.count;
     let rest = add_item(level, None, into, stack, None);
     if rest.is_empty() {
         if let Some(data) = level.entities.item_mut(id) {
-            data.stack = ItemStack::EMPTY;
+            *data.stack = ItemStack::EMPTY;
         }
-        level.entities.despawn(id);
+        level.despawn_for(id, crate::gameplay_actions::remove_cause::PICKUP);
         return true;
     }
-    if let Some(data) = level.entities.item_mut(id) {
-        data.stack = rest;
+    if rest.count < count
+        && let Some(data) = level.entities.item_mut(id)
+    {
+        *data.stack = rest;
+        if let Some(mut entity) = level.entities.store.get_mut(id) {
+            entity.mark_data_dirty();
+        }
     }
     false
 }
 
 /// Whether plugins let the hopper or hopper minecart `into` pick up the item entity `id`
-/// holding `stack` (Bukkit's `InventoryPickupItemEvent`). `true` when no plugin listens.
+/// holding `stack` (Bukkit's `InventoryPickupItemEvent`). The level is lent writable to the
+/// handlers, entities included: the caller reads the item and the container again.
 fn pickup_allowed(
-    level: &Level,
+    level: &mut Level,
+    hooks: &dyn crate::hooks::GameHooks,
     into: ContainerRef,
     id: soulshale_world::entity::EntityId,
     stack: &ItemStack,
 ) -> bool {
-    let Some(hooks) = level.hooks_for(EventKind::InventoryPickupItem) else {
-        return true;
-    };
     let store = &level.entities.store;
     let (at, minecart) = match into {
         ContainerRef::Block(p) | ContainerRef::Double(p, _) | ContainerRef::Composter(p, _) => {
@@ -485,8 +624,8 @@ fn pickup_allowed(
             .map_or((Vec3::default(), 0), |e| (e.pos(), e.uuid())),
     };
     let item = store.get(id).map_or(0, |e| e.uuid());
-    let world = crate::hooks::HookWorld::of(level);
-    inventory_events::container_pickup(&*hooks, world, at, minecart, item, stack)
+    let mut lent = crate::hooks::LentLevel::with_entities(level);
+    inventory_events::container_pickup(hooks, &mut lent, at, minecart, item, stack)
 }
 
 /// `HopperBlockEntity.addItem(from, container, stack, face)`: what does not fit.
@@ -518,16 +657,14 @@ fn try_move_in_item(
     mut stack: ItemStack,
     slot: usize,
 ) -> ItemStack {
-    into.unpack(level, slot);
-    if !into.can_place(level, slot, &stack) {
+    if !into.unpack_when_ready(level, slot) || !into.can_place(level, slot, &stack) {
         return stack;
     }
     let current = into.get(level, slot);
     let was_empty = into.is_empty_unpacking(level);
     let mut success = false;
     if current.is_empty() {
-        into.set(level, slot, std::mem::take(&mut stack));
-        success = true;
+        success = into.set_when_ready(level, slot, &mut stack);
     } else if current.count <= item::max_stack_size(&current)
         && current.same_item_same_components(&stack)
     {

@@ -2,11 +2,13 @@
 //! records that ownership after the last deletion, including through compaction.
 
 use super::{IoPool, RegionStore, StoreSettings};
-use crate::{AnvilCodec, Compression, KeepUnreadable, OwnCodec, WorldFormat, upgrade::Upgrades};
+use crate::{
+    AnvilCodec, Compression, KeepUnreadable, OldChunks, OwnCodec, WorldFormat, upgrade::Upgrades,
+};
 use soulshale_base::{ChunkPos, hash::FxHashMap};
 use soulshale_chunk::store::{ChunkStoreProvider, DimensionId};
 use soulshale_chunk::{
-    ProtoChunk,
+    ChunkStatus, ProtoChunk,
     slots::WorldInfo,
     store::{ChunkCodec, ChunkStore, Decoded, RecordMeta},
 };
@@ -186,6 +188,26 @@ impl RegionStoreProvider {
         level: i32,
         upgrades: Arc<Upgrades>,
     ) -> io::Result<StoragePair> {
+        self.paired_with_writer(
+            world,
+            compression,
+            level,
+            upgrades,
+            OldChunks::default(),
+            None,
+        )
+    }
+
+    /// Connect both built-in stores to the same recovery journal.
+    pub fn paired_with_writer(
+        &self,
+        world: &WorldInfo,
+        compression: Compression,
+        level: i32,
+        upgrades: Arc<Upgrades>,
+        old_chunks: OldChunks,
+        writer: Option<&crate::writer::FileWriter>,
+    ) -> io::Result<StoragePair> {
         let routes = if self.format == WorldFormat::Soulshale {
             Routes::scan(&world.dir, true)?
         } else {
@@ -193,16 +215,20 @@ impl RegionStoreProvider {
         };
         let mixed = self.format == WorldFormat::Soulshale && !routes.anvil.is_empty();
         let routes = mixed.then(|| Arc::new(routes));
-        let store = RegionStore::with_routes(
+        let mut store = RegionStore::with_routes(
             world.dir.clone(),
             self.format,
             self.settings,
             self.pool.clone(),
             routes.clone(),
         );
+        if let Some(writer) = writer {
+            store.staging =
+                crate::journal::Staging::new(store.clone(), writer, &world.dir, &world.dimension)?;
+        }
         let dir = world.dir.join("unreadable");
         let blocked = Arc::clone(&store.inner.blocked);
-        let anvil = || AnvilCodec::new(world, compression);
+        let anvil = || AnvilCodec::new(world, compression).with_old_chunks(old_chunks);
         let own = || OwnCodec::new(world, level).with_upgrades(upgrades);
         let codec: Arc<dyn ChunkCodec> = match (routes, self.format) {
             (Some(routes), _) => Arc::new(
@@ -245,6 +271,10 @@ impl MixedCodec {
     }
 }
 
+#[deny(
+    clippy::missing_trait_methods,
+    reason = "a wrapper: a default here would hide the inner one's answer"
+)]
 impl ChunkCodec for MixedCodec {
     fn decode(
         &self,
@@ -253,6 +283,14 @@ impl ChunkCodec for MixedCodec {
         record: &[u8],
     ) -> io::Result<Decoded<ProtoChunk>> {
         self.at(pos)?.decode(pos, meta, record)
+    }
+    fn stored_status(
+        &self,
+        pos: ChunkPos,
+        meta: &RecordMeta,
+        record: &[u8],
+    ) -> io::Result<ChunkStatus> {
+        self.at(pos)?.stored_status(pos, meta, record)
     }
     fn encode(&self, chunk: &ProtoChunk) -> io::Result<(RecordMeta, Arc<[u8]>)> {
         self.at(chunk.pos)?.encode(chunk)

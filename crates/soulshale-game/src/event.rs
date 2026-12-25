@@ -2,17 +2,107 @@
 
 use soulshale_base::BlockPos;
 use soulshale_data::block::BlockState;
+use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_protocol::text::Component;
 mod kinds;
 pub use kinds::EventKind;
 
+/// The sound of a death, which hooks may change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeathSound {
+    /// The sound event; empty for none.
+    pub name: String,
+    /// Its category.
+    pub source: SoundSource,
+    /// Its volume.
+    pub volume: f32,
+    /// Its pitch.
+    pub pitch: f32,
+    /// Whether it plays.
+    pub plays: bool,
+}
+
+impl DeathSound {
+    /// Whether it is heard: it plays and is a sound event of the registry.
+    pub fn audible(&self) -> bool {
+        self.plays
+            && soulshale_data::registry::SOUND_EVENT
+                .id(&self.name)
+                .is_some()
+    }
+}
+
+/// What becomes of a dead player's level and experience at its respawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LevelFate {
+    /// They stay with the inventory.
+    #[default]
+    WithInventory,
+    /// They stay (Bukkit's `setKeepLevel`).
+    Keep,
+    /// The player starts with these.
+    Reset {
+        /// The level.
+        level: i32,
+        /// The total experience.
+        total: i32,
+        /// Points given on top of both.
+        points: i32,
+    },
+}
+
 /// What a player's death does that hooks may change.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Death {
+    /// The player lives on: nothing of the death happens.
+    pub cancelled: bool,
     /// The death message; `None` shows none.
     pub message: Option<Component>,
-    /// The player keeps its inventory and experience.
+    /// The death message where the game rule shows none.
+    pub hidden_message: Option<Component>,
+    /// The text of the death screen in place of the death message.
+    pub screen_message: Option<Component>,
+    /// The player keeps its inventory (and its experience, see `levels`).
     pub keep_inventory: bool,
+    /// What becomes of its level and experience.
+    pub levels: LevelFate,
+    /// What drops, for the hooks to read; empty while none listens.
+    pub drops: Vec<crate::item::ItemStack>,
+    /// Out: the stacks that drop in place of the inventory's.
+    pub drops_out: Option<Vec<crate::item::ItemStack>>,
+    /// The experience that drops, for the hooks to read.
+    pub experience: i32,
+    /// Out: the experience that drops in its place.
+    pub experience_out: Option<i32>,
+    /// The sound of the death.
+    pub sound: DeathSound,
+    /// The health of a player that lives on.
+    pub revive_health: f64,
+}
+
+/// The death of a mob or armor stand, before anything of it happens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dying {
+    /// It lives on.
+    pub cancelled: bool,
+    /// The entity.
+    pub entity: u128,
+    /// Its type, e.g. `minecraft:zombie`.
+    pub entity_type: &'static str,
+    /// The entity responsible (0 for none).
+    pub killer: u128,
+    /// The damage type that kills it.
+    pub damage_type: String,
+    /// What it drops; a hook may replace it.
+    pub drops: Vec<crate::item::ItemStack>,
+    /// Whether a hook replaced the drops.
+    pub drops_changed: bool,
+    /// The experience it drops.
+    pub experience: i32,
+    /// The sound of the death.
+    pub sound: DeathSound,
+    /// The health it lives on with when cancelled.
+    pub revive_health: f64,
 }
 
 /// A place in a world for [`Event::from`] and [`Event::to`].
@@ -125,6 +215,34 @@ pub fn parse_positions(text: &str) -> impl Iterator<Item = BlockPos> + '_ {
     })
 }
 
+/// A block that is about to change ([`Event::blocks`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlannedBlock {
+    /// Where.
+    pub pos: BlockPos,
+    /// The state it gets; a handler may change it ([`Self::set_state`]).
+    pub state: BlockState,
+    /// Whether it changes; a handler sets `false` to leave it as it is.
+    pub keep: bool,
+}
+
+impl PlannedBlock {
+    /// The block at `pos` gets `state`.
+    pub fn new(pos: BlockPos, state: BlockState) -> Self {
+        Self {
+            pos,
+            state,
+            keep: true,
+        }
+    }
+
+    /// Takes the state id a handler gave; one that does not exist changes nothing.
+    pub fn set_state(&mut self, id: u32) {
+        let state = u16::try_from(id).map(BlockState);
+        self.state = state.ok().filter(|s| s.is_valid()).unwrap_or(self.state);
+    }
+}
+
 /// A plugin event of a kind without its own hook method ([`EventKind`]).
 /// The hook site fills what the kind documents; after [`crate::hooks::GameHooks::event`] the fields hold the
 /// handlers' changes (`cancelled`, `to`, `amount`, `value`, `extra`, `flags`, `item_out`,
@@ -182,6 +300,9 @@ pub struct Event {
     pub text_out: Option<NewText>,
     /// A list of entities (UUIDs), for the kinds about many.
     pub entities: Vec<u128>,
+    /// The blocks about to change, for the kinds whose handlers decide about single ones. A
+    /// handler changes the entries, never the list.
+    pub blocks: Vec<PlannedBlock>,
 }
 
 impl Event {
@@ -213,6 +334,7 @@ impl Event {
             item_out: None,
             text_out: None,
             entities: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 }
@@ -350,6 +472,10 @@ pub struct GoalAction {
     pub target: u128,
 }
 
+/// The most events of one batch ([`crate::hooks::GameHooks::physics_batch`]): the neighbours of
+/// the seven positions a changed redstone wire updates.
+pub const MAX_PHYSICS_BATCH: usize = 7 * 6;
+
 /// One `BLOCK_PHYSICS` event of a batch ([`crate::hooks::GameHooks::physics_batch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysicsEntry {
@@ -357,6 +483,8 @@ pub struct PhysicsEntry {
     pub pos: BlockPos,
     /// Its state.
     pub state: BlockState,
+    /// The block that changed next to it.
+    pub source: BlockPos,
     /// Out: a plugin cancelled it (the block keeps its state).
     pub cancelled: bool,
 }

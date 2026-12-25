@@ -10,6 +10,7 @@
 )]
 
 use crate::actions::{ArmorStand, ExperienceOrbActions, Game, RaidActions, SpearActions};
+use soulshale_data::names;
 
 use soulshale_base::Vec3;
 use soulshale_protocol::SharedPacket;
@@ -20,45 +21,39 @@ use soulshale_world::entity::{EntityFlags, EntityId};
 use super::MobContext;
 use super::combat::{self, entity_source};
 use crate::item::{self, EquipmentSlot, ItemStack};
+use crate::loot::EnchantWorld;
 use crate::state::Entities;
 use crate::state::Level;
 use crate::state::damage::DamageSource;
 use crate::state::player::connection::AttackPose;
 use crate::survival::player::{self, Env};
 use crate::survival::{Effect, play_sound};
-use soulshale_gamedata::enchant::EnchantContext;
 use soulshale_gamedata::enchant::Enchantments;
 use soulshale_gamedata::enchant::Party;
+use soulshale_gamedata::enchant::{ContextEntities, EnchantContext};
 use soulshale_gamedata::predicate::{EntityFacts, EntityTags, SourceFacts};
 
 mod teams;
 
-pub use teams::{can_harm_player, is_allied, team_of, teams_allow_damage};
+pub use teams::{
+    can_harm_player, can_harm_player_elsewhere, is_allied, team_of, teams_allow_damage,
+};
 mod wear;
 pub(crate) use wear::hurt_inventory_item;
 use wear::hurt_mob_equipment;
 
 mod enchant_effects;
 mod mace;
+mod player_hit;
 pub use enchant_effects::*;
 pub use mace::*;
+pub use player_hit::{PlayerHit, attackers, step_player_hurt};
 
 /// Entity type tags when no data packs are loaded.
 /// The loaded game data with the enchantments and entity tags (empty without data packs).
 pub fn combat_data(data: Option<&soulshale_gamedata::GameData>) -> &soulshale_gamedata::GameData {
     static EMPTY: std::sync::OnceLock<soulshale_gamedata::GameData> = std::sync::OnceLock::new();
     data.unwrap_or_else(|| EMPTY.get_or_init(Default::default))
-}
-
-/// The wire id of a game mode (`GameType.getId`).
-pub(crate) fn game_mode_id(mode: soulshale_config::GameMode) -> i32 {
-    use soulshale_config::GameMode;
-    match mode {
-        GameMode::Survival => 0,
-        GameMode::Creative => 1,
-        GameMode::Adventure => 2,
-        GameMode::Spectator => 3,
-    }
 }
 
 /// The facts predicates test of a living entity.
@@ -72,7 +67,7 @@ pub fn facts(
     let sheep = ents
         .mob(id)
         .filter(|m| m.kind == super::Kind::Sheep)
-        .map(|m| (crate::mob::fam::classic::sheep(m).color & 15, m.sheared));
+        .map(|m| (crate::mob::fam::classic::sheep(m).color & 15, *m.sheared));
     let (on_fire, baby) = if let Some(m) = ents.mob(id) {
         (m.is_on_fire(), m.baby)
     } else if let Some(p) = ents.player(id) {
@@ -90,7 +85,8 @@ pub fn facts(
         on_ground: flags.contains(EntityFlags::ON_GROUND),
         smelts_loot: ents.player(id).is_some_and(|p| {
             data.is_some_and(|d| {
-                d.enchantment_level(p.inventory.selected_item(), "minecraft:fire_aspect") > 0
+                d.enchantment_level(p.inventory.selected_item(), names::enchantment::FIRE_ASPECT)
+                    > 0
             })
         }),
         sheep_color: sheep.map(|s| s.0),
@@ -105,13 +101,12 @@ pub fn facts(
                 )
             })
             .and_then(|m| u8::try_from(m.variant).ok()),
-        // Creative flight is the client's: only gliding counts.
-        flying: flags.contains(EntityFlags::FALL_FLYING),
+        flying: flags.contains(EntityFlags::FALL_FLYING)
+            || ents.player(id).is_some_and(|p| p.survival.flying),
         fall_distance: ents.player(id).map_or_else(
             || ents.mob(id).map_or(0.0, |m| m.fall_distance),
             |p| p.survival.fall_distance,
         ),
-        can_see_sky: false,
         fishing_hook: None,
         vehicle: ents
             .vehicle_of(id)
@@ -151,27 +146,32 @@ pub fn facts(
             || ents.mob(id).is_some_and(|m| m.fluids.in_water()),
             |p| p.survival.fluids.in_water(),
         ),
-        player: ents
-            .player(id)
-            .map(|p| (game_mode_id(p.game_mode), p.survival.food.food_level)),
+        player: ents.player(id).map(|p| {
+            (
+                crate::state::player::facts::game_mode_id(p.game_mode),
+                p.survival.food.food_level,
+            )
+        }),
         tick_count: ents.player(id).map_or_else(
             || ents.mob(id).map_or(0, |m| m.tick_count),
             |p| p.survival.tick_count,
         ),
         movement: Game::known_movement(ents, id),
-        movement_block: None,
+        pos: Some(e.pos()),
+        supporting: ents.supporting(id),
     })
 }
 
 /// `Enchantment.damageContext(victim, source)`.
 pub fn damage_context<'a>(
+    world: &'a EnchantWorld<'a>,
     data: Option<&soulshale_gamedata::GameData>,
-    ents: &Entities,
     types: &'a crate::state::damage::DamageTypes,
     tags: &'a dyn EntityTags,
     victim: EntityId,
     source: &DamageSource,
 ) -> EnchantContext<'a> {
+    let EnchantWorld { level, ents } = *world;
     let attacker = source.cause.and_then(|c| facts(data, ents, c));
     let direct = source.direct.and_then(|c| facts(data, ents, c));
     let attacking_player = source
@@ -187,16 +187,61 @@ pub fn damage_context<'a>(
         attacking_player,
         source: Some(SourceFacts {
             kind: source.kind,
-            is_direct: source.cause.is_some() && source.cause == source.direct,
+            is_direct: source.is_direct(),
             direct,
             cause: attacker,
         }),
-        raining: false,
-        thundering: false,
-        location: None,
+        raining: level.is_some_and(Level::is_raining),
+        thundering: level.is_some_and(Level::is_thundering),
+        location: origin(level, ents, victim),
+        entities: ContextEntities {
+            this: Some(victim),
+            attacker: source.cause,
+            direct_attacker: source.direct,
+            world: Some(world),
+        },
         enchantment_active: None,
         block_state: None,
     }
+}
+
+/// `Enchantment.entityContext(entity, position)`: the entity `id` alone, at its position.
+pub fn entity_context<'a>(
+    world: &'a EnchantWorld<'a>,
+    data: Option<&soulshale_gamedata::GameData>,
+    types: &'a crate::state::damage::DamageTypes,
+    tags: &'a dyn EntityTags,
+    id: EntityId,
+) -> EnchantContext<'a> {
+    let EnchantWorld { level, ents } = *world;
+    EnchantContext {
+        types,
+        tags,
+        this: facts(data, ents, id),
+        attacker: None,
+        direct_attacker: None,
+        attacking_player: None,
+        source: None,
+        raining: level.is_some_and(Level::is_raining),
+        thundering: level.is_some_and(Level::is_thundering),
+        location: origin(level, ents, id),
+        entities: ContextEntities {
+            this: Some(id),
+            world: Some(world),
+            ..ContextEntities::default()
+        },
+        enchantment_active: None,
+        block_state: None,
+    }
+}
+
+/// The origin of an enchantment context: the entity's position in its level.
+fn origin<'a>(
+    level: Option<&'a Level>,
+    ents: &Entities,
+    id: EntityId,
+) -> Option<(Vec3, &'a dyn soulshale_gamedata::enchant::LocationWorld)> {
+    Some((ents.store.get(id)?.pos(), level?))
 }
 
 /// A player's attribute value from the base, the modifiers of its equipment and those of
@@ -228,6 +273,19 @@ pub fn player_data_attribute(
     survival_attribute(&p.survival, name, base, min, max)
 }
 
+/// `Player.getLuck()`: the `luck` attribute.
+pub fn luck(s: &crate::survival::Survival) -> f32 {
+    survival_attribute(s, names::mob_effect::LUCK, 0.0, -1024.0, 1024.0) as f32
+}
+
+/// [`luck`] of a player of the world, also while it acts; 0 without its data.
+pub fn player_luck(ents: &Entities, player: EntityId) -> f32 {
+    let acting = || (ents.acting.as_deref()?.find(|a| a.entity == player)).map(|a| &a.survival);
+    (ents.player(player).map(|p| &p.survival))
+        .or_else(acting)
+        .map_or(0.0, luck)
+}
+
 fn survival_attribute(
     s: &crate::survival::Survival,
     name: &str,
@@ -250,7 +308,14 @@ fn survival_attribute(
 
 /// `getCurrentItemAttackStrengthDelay`: ticks until a full-strength attack.
 pub fn attack_strength_delay(ents: &Entities, player: EntityId) -> f32 {
-    let speed = player_attribute(ents, player, "minecraft:attack_speed", 4.0, 0.0, 1024.0);
+    let speed = player_attribute(
+        ents,
+        player,
+        names::attribute::ATTACK_SPEED,
+        4.0,
+        0.0,
+        1024.0,
+    );
 
     (1.0 / speed * 20.0) as f32
 }
@@ -265,7 +330,7 @@ pub fn attack_strength_scale(ents: &Entities, player: EntityId, a: f32) -> f32 {
 
 /// Attack strength while a player is handling its own packets outside the entity store.
 pub fn survival_attack_strength(s: &crate::survival::Survival, a: f32) -> f32 {
-    let speed = survival_attribute(s, "minecraft:attack_speed", 4.0, 0.0, 1024.0);
+    let speed = survival_attribute(s, names::attribute::ATTACK_SPEED, 4.0, 0.0, 1024.0);
     let delay = (1.0 / speed * 20.0) as f32;
     ((s.attack_ticker as f32 + a) / delay).clamp(0.0, 1.0)
 }
@@ -397,7 +462,7 @@ pub(crate) fn deflect_projectile(
         return false;
     }
     if let Some(pos) = ents.store.get(player).map(|e| e.pos()) {
-        player_sound(env, pos, "minecraft:entity.player.attack.nodamage");
+        player_sound(env, pos, names::sound_event::ENTITY_PLAYER_ATTACK_NODAMAGE);
     }
     true
 }
@@ -467,10 +532,17 @@ fn prepare_attack(
     let combat = combat_data(env.data);
     let (enchants, tags): (&Enchantments, &dyn EntityTags) = (&combat.enchants, combat);
 
-    let base = player_attribute(ents, attacker, "minecraft:attack_damage", 1.0, 0.0, 2048.0);
+    let base = player_attribute(
+        ents,
+        attacker,
+        names::attribute::ATTACK_DAMAGE,
+        1.0,
+        0.0,
+        2048.0,
+    );
     let mut base_damage = spin.as_ref().map_or(base as f32, |s| s.0);
     // `ItemStack.getDamageSource`: the stack's `damage_type`, else `getItemDamageSource` (a
-    // smash attack is `mace` damage), else `player_attack`.
+    // smash attack is `mace_smash` damage), else `player_attack`.
     let smash = can_smash_attack(ents, attacker, &weapon);
     let kind = if let Some(kind) = item::damage_type(&weapon)
         .as_deref()
@@ -478,7 +550,7 @@ fn prepare_attack(
     {
         kind
     } else if smash {
-        env.types.named("minecraft:mace")
+        env.types.mace_smash
     } else {
         env.types.player_attack
     };
@@ -488,7 +560,8 @@ fn prepare_attack(
         item::weapon(&weapon).map_or(0.0, |w| w.disable_blocking_for_seconds);
     let scale = attack_strength_scale(ents, attacker, 0.5);
     let enchanted = {
-        let ecx = damage_context(env.data, ents, env.types, tags, target, &source);
+        let world = crate::loot::EnchantWorld::new(env.level, ents);
+        let ecx = damage_context(&world, env.data, env.types, tags, target, &source);
         enchants.modify_damage(env.data, &weapon, &ecx, env.random, base_damage)
     };
     let magic_boost = scale * (enchanted - base_damage);
@@ -555,20 +628,8 @@ pub fn post_piercing_attack(
     let combat = combat_data(env.data);
     let (enchants, tags): (&Enchantments, &dyn EntityTags) = (&combat.enchants, combat);
     let effects = {
-        let ecx = EnchantContext {
-            types: env.types,
-            tags,
-            this: facts(env.data, ents, user),
-            attacker: None,
-            direct_attacker: None,
-            attacking_player: None,
-            source: None,
-            raining: false,
-            thundering: false,
-            location: None,
-            enchantment_active: None,
-            block_state: None,
-        };
+        let world = EnchantWorld::new(Some(level), ents);
+        let ecx = entity_context(&world, env.data, env.types, tags, user);
         enchants.post_piercing_attack_effects(env.data, &weapon, &ecx, env.random)
     };
     for (effect, ench_level) in effects {
@@ -637,7 +698,11 @@ fn prepare_hit(
     let on_ground = flags.contains(EntityFlags::ON_GROUND);
     let knockback_attack = sprinting && full;
     if knockback_attack {
-        player_sound(env, ppos, "minecraft:entity.player.attack.knockback");
+        player_sound(
+            env,
+            ppos,
+            names::sound_event::ENTITY_PLAYER_ATTACK_KNOCKBACK,
+        );
     }
     base_damage += mace_bonus(ents, env, attacker, target, &weapon, &source, fall_distance);
     let passenger = ents.vehicle_of(attacker).is_some();
@@ -659,8 +724,14 @@ fn prepare_hit(
     // counts, a sprinting full strength hit is a knockback attack).
     let sweep = full && !crit && !knockback_attack && on_ground && {
         let known = Game::known_movement(ents, attacker);
-        let speed =
-            player_attribute(ents, attacker, "minecraft:movement_speed", 0.1, 0.0, 1024.0) as f32;
+        let speed = player_attribute(
+            ents,
+            attacker,
+            names::attribute::MOVEMENT_SPEED,
+            0.1,
+            0.0,
+            1024.0,
+        ) as f32;
         let max = f64::from(speed) * 2.5;
         known.x * known.x + known.z * known.z < max * max
             && level
@@ -749,13 +820,21 @@ fn finish_hit(
     let combat = combat_data(env.data);
     let (enchants, tags): (&Enchantments, &dyn EntityTags) = (&combat.enchants, combat);
     if !hurt {
-        player_sound(env, ppos, "minecraft:entity.player.attack.nodamage");
+        player_sound(env, ppos, names::sound_event::ENTITY_PLAYER_ATTACK_NODAMAGE);
         return;
     }
     // `getKnockback`: the attack knockback attribute through the enchantments, halved.
-    let kb_base = player_attribute(ents, attacker, "minecraft:attack_knockback", 0.0, 0.0, 5.0);
+    let kb_base = player_attribute(
+        ents,
+        attacker,
+        names::attribute::ATTACK_KNOCKBACK,
+        0.0,
+        0.0,
+        5.0,
+    );
     let kb = {
-        let ecx = damage_context(env.data, ents, env.types, tags, target, &source);
+        let world = crate::loot::EnchantWorld::new(env.level, ents);
+        let ecx = damage_context(&world, env.data, env.types, tags, target, &source);
         enchants.modify_knockback(env.data, weapon, &ecx, env.random, kb_base as f32) / 2.0
     };
     let kb = kb + if knockback_attack { 0.5 } else { 0.0 };
@@ -776,7 +855,7 @@ fn finish_hit(
     }
     let network_id = ents.store.get(target).map_or(0, |e| e.network_id().0);
     if crit {
-        player_sound(env, ppos, "minecraft:entity.player.attack.crit");
+        player_sound(env, ppos, names::sound_event::ENTITY_PLAYER_ATTACK_CRIT);
         animate(env, target, network_id, CRITICAL_HIT);
     }
     if !crit && !sweep {
@@ -784,9 +863,9 @@ fn finish_hit(
             env,
             ppos,
             if full {
-                "minecraft:entity.player.attack.strong"
+                names::sound_event::ENTITY_PLAYER_ATTACK_STRONG
             } else {
-                "minecraft:entity.player.attack.weak"
+                names::sound_event::ENTITY_PLAYER_ATTACK_WEAK
             },
         );
     }
@@ -846,7 +925,7 @@ pub(crate) fn damage_stats_and_hearts(
             let (pos, height) = (e.pos(), f64::from(e.dims().height));
             let count = (f64::from(damage) * 0.5) as i32;
             cx.send_particles(
-                crate::level::particles::simple("minecraft:damage_indicator"),
+                crate::level::particles::simple(names::particle_type::DAMAGE_INDICATOR),
                 Vec3::new(pos.x, pos.y + height * 0.5, pos.z),
                 count,
                 Vec3::new(0.1, 0.0, 0.1),
@@ -889,7 +968,14 @@ pub(crate) fn knockback_resistance(ents: &Entities, id: EntityId) -> f64 {
     if let Some(m) = ents.mob(id) {
         return m.attrs.knockback_resistance;
     }
-    player_attribute(ents, id, "minecraft:knockback_resistance", 0.0, 0.0, 1.0)
+    player_attribute(
+        ents,
+        id,
+        names::attribute::KNOCKBACK_RESISTANCE,
+        0.0,
+        0.0,
+        1.0,
+    )
 }
 
 /// `Entity.push(x, y, z)` of an entity that is not living (`needsSync`); wind charges keep
@@ -989,11 +1075,11 @@ fn sweep_attack(
         return;
     };
     let y_rot = ents.store.get(attacker).map_or(0.0, |e| e.rot().y_rot);
-    player_sound(env, ppos, "minecraft:entity.player.attack.sweep");
+    player_sound(env, ppos, names::sound_event::ENTITY_PLAYER_ATTACK_SWEEP);
     let ratio = player_attribute(
         ents,
         attacker,
-        "minecraft:sweeping_damage_ratio",
+        names::attribute::SWEEPING_DAMAGE_RATIO,
         0.0,
         0.0,
         1.0,
@@ -1033,7 +1119,8 @@ fn sweep_attack(
             continue;
         }
         let damage = {
-            let ecx = damage_context(env.data, ents, env.types, tags, id, source);
+            let world = crate::loot::EnchantWorld::new(env.level, ents);
+            let ecx = damage_context(&world, env.data, env.types, tags, id, source);
             enchants.modify_damage(env.data, &weapon, &ecx, env.random, sweep_damage) * scale
         };
         if combat::hurt(level, ents, env, cx, id, *source, damage) {
@@ -1058,7 +1145,7 @@ fn sweep_attack(
         .get(attacker)
         .map_or(0.0, |e| f64::from(e.dims().height));
     cx.send_particles(
-        crate::level::particles::simple("minecraft:sweep_attack"),
+        crate::level::particles::simple(names::particle_type::SWEEP_ATTACK),
         Vec3::new(ppos.x + dx, ppos.y + height * 0.5, ppos.z + dz),
         0,
         Vec3::new(dx, 0.0, dz),
@@ -1084,8 +1171,8 @@ pub fn post_attack(
     // `runIterationOnEquipment` of the victim (`EquipmentSlot` order).
     for (slot, stack) in equipment(ents, victim) {
         let effects = {
-            let mut ecx = damage_context(env.data, ents, env.types, tags, victim, source);
-            with_world(&mut ecx, level, ents, victim, source);
+            let world = crate::loot::EnchantWorld::new(env.level, ents);
+            let ecx = damage_context(&world, env.data, env.types, tags, victim, source);
             enchants.post_attack_effects(
                 env.data,
                 &stack,
@@ -1122,8 +1209,8 @@ pub fn post_attack(
         return;
     };
     let effects = {
-        let mut ecx = damage_context(env.data, ents, env.types, tags, victim, source);
-        with_world(&mut ecx, level, ents, victim, source);
+        let world = crate::loot::EnchantWorld::new(env.level, ents);
+        let ecx = damage_context(&world, env.data, env.types, tags, victim, source);
         enchants.post_attack_effects(
             env.data,
             weapon,
@@ -1152,37 +1239,11 @@ pub fn post_attack(
 /// The burst sounds of the `explode` effects as static names.
 pub(crate) fn static_sound(sound: &str) -> &'static str {
     match sound {
-        "minecraft:entity.wind_charge.wind_burst" => "minecraft:entity.wind_charge.wind_burst",
-        "minecraft:entity.generic.explode" => "minecraft:entity.generic.explode",
-        _ => "minecraft:entity.wind_charge.wind_burst",
-    }
-}
-
-/// The world facts of an enchantment context: the weather and whether the entities of the
-/// context see the sky.
-pub fn with_world(
-    ecx: &mut soulshale_gamedata::enchant::EnchantContext<'_>,
-    level: &Level,
-    ents: &Entities,
-    victim: EntityId,
-    source: &DamageSource,
-) {
-    ecx.raining = level.is_raining();
-    ecx.thundering = level.is_thundering();
-    let sky = |id: Option<EntityId>| {
-        id.and_then(|i| ents.store.get(i)).is_some_and(|e| {
-            let p = e.pos();
-            super::can_see_sky(level, soulshale_base::BlockPos::containing(p.x, p.y, p.z))
-        })
-    };
-    if let Some(f) = ecx.this.as_mut() {
-        f.can_see_sky = sky(Some(victim));
-    }
-    if let Some(f) = ecx.attacker.as_mut() {
-        f.can_see_sky = sky(source.cause);
-    }
-    if let Some(f) = ecx.direct_attacker.as_mut() {
-        f.can_see_sky = sky(source.direct);
+        names::sound_event::ENTITY_WIND_CHARGE_WIND_BURST => {
+            names::sound_event::ENTITY_WIND_CHARGE_WIND_BURST
+        }
+        names::sound_event::ENTITY_GENERIC_EXPLODE => names::sound_event::ENTITY_GENERIC_EXPLODE,
+        _ => names::sound_event::ENTITY_WIND_CHARGE_WIND_BURST,
     }
 }
 
@@ -1228,33 +1289,31 @@ pub(crate) fn inventory_slot(selected: usize, index: usize) -> EquipmentSlot {
     }
 }
 
-/// The armour effectiveness of the damage source's weapon (`DamageSource.getWeaponItem`, the
-/// held item of a player that hits directly) for `CombatRules.getDamageAfterAbsorb`
-/// (`EnchantmentHelper.modifyArmorEffectiveness`: Breach); `None` when its enchantments do
+/// The armour effectiveness of the damage source's weapon (`DamageSource.getWeaponItem`) for
+/// `CombatRules.getDamageAfterAbsorb` (`EnchantmentHelper.modifyArmorEffectiveness`: Breach); `None` when its enchantments do
 /// not change it.
 pub fn armor_effectiveness<'t>(
     seeds: &'t crate::seeds::Seeds,
     data: Option<&'t soulshale_gamedata::GameData>,
+    level: Option<&'t Level>,
     ents: &Entities,
     types: &'t crate::state::damage::DamageTypes,
     victim: EntityId,
     source: &DamageSource,
 ) -> Option<Box<dyn Fn(f32) -> f32 + 't>> {
-    let weapon = source
-        .direct
-        .and_then(|d| ents.player(d))?
-        .inventory
-        .selected_item()
-        .clone();
+    let weapon = player_hit::weapon_item(ents, source)?;
     let combat = combat_data(data);
     let (enchants, tags): (&Enchantments, &dyn EntityTags) = (&combat.enchants, combat);
     if !enchants
-        .of(&weapon)
+        .of(weapon)
         .any(|(e, _)| !e.armor_effectiveness.is_empty())
     {
         return None;
     }
-    let ecx = damage_context(data, ents, types, tags, victim, source);
+    let weapon = weapon.clone();
+    let world = EnchantWorld::new(level, ents);
+    let ecx = damage_context(&world, data, types, tags, victim, source);
+    let answers = enchants.armor_effectiveness_answers(&weapon, &ecx);
     let facts = (
         ecx.this,
         ecx.attacker,
@@ -1262,6 +1321,9 @@ pub fn armor_effectiveness<'t>(
         ecx.attacking_player,
         ecx.source,
     );
+    let (raining, thundering, entities) = (ecx.raining, ecx.thundering, ecx.entities);
+    let ids = (entities.this, entities.attacker, entities.direct_attacker);
+    let location = origin(level, ents, victim);
     Some(Box::new(move |fraction| {
         let (this, attacker, direct_attacker, attacking_player, source) = facts;
         let ecx = soulshale_gamedata::enchant::EnchantContext {
@@ -1272,9 +1334,15 @@ pub fn armor_effectiveness<'t>(
             direct_attacker,
             attacking_player,
             source,
-            raining: false,
-            thundering: false,
-            location: None,
+            raining,
+            thundering,
+            location,
+            entities: ContextEntities {
+                this: ids.0,
+                attacker: ids.1,
+                direct_attacker: ids.2,
+                world: Some(&answers),
+            },
             enchantment_active: None,
             block_state: None,
         };
@@ -1300,7 +1368,7 @@ pub fn ignite(
             e.mark_data_dirty();
         }
     } else if ents.player(id).is_some() {
-        let burning = player_attribute(ents, id, "minecraft:burning_time", 1.0, 0.0, 1024.0);
+        let burning = player_attribute(ents, id, names::attribute::BURNING_TIME, 1.0, 0.0, 1024.0);
         let ticks = burning_ticks(ticks, burning);
         if let Some(p) = ents.player_mut(id) {
             if p.survival.fire_ticks < ticks {
@@ -1324,7 +1392,8 @@ pub fn ignite_mob(
     m: &mut crate::state::MobData,
     ticks: i32,
 ) -> bool {
-    let burning = super::equipment::attribute(data, m, "minecraft:burning_time", 1.0, 0.0, 1024.0);
+    let burning =
+        super::equipment::attribute(data, m, names::attribute::BURNING_TIME, 1.0, 0.0, 1024.0);
     let ticks = burning_ticks(ticks, burning);
     if m.fire_ticks < ticks {
         m.fire_ticks = ticks;

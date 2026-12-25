@@ -5,6 +5,7 @@
 //! strider's movement ([`crate::mob::physics::collide_for`]).
 
 use crate::actions::{Game, RidingActions};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
@@ -84,13 +85,13 @@ pub(super) fn finalize_spawn(
     data: Option<&soulshale_gamedata::GameData>,
     m: &mut MobData,
     ctx: &mut SpawnContext<'_>,
+    random: &mut crate::mob::fam::SpawnRandom,
 ) {
     if m.baby {
         return;
     }
     // `level.isSpawningMonsters()`.
-    if m.random.next_int_bounded(30) == 0 && ctx.level.is_none_or(|l| l.settings.spawning_monsters)
-    {
+    if random.next_int_bounded(30) == 0 && ctx.level.is_none_or(|l| l.settings.spawning_monsters) {
         let seed = crate::seeds::new_entity_seed(&ctx.seeds);
         let mut rider = MobData::new(Kind::ZombifiedPiglin, seed);
         let mut inner = SpawnContext {
@@ -100,20 +101,20 @@ pub(super) fn finalize_spawn(
             ride: None,
             ..*ctx
         };
-        kinds::finalize_spawn(data, &mut rider, &mut inner, &mut m.random);
+        kinds::finalize_spawn_with(data, &mut rider, &mut inner, random);
         rider.equipment.set(
             EquipmentSlot::MainHand,
-            equipment::stack("minecraft:warped_fungus_on_a_stick"),
+            equipment::stack(names::item::WARPED_FUNGUS_ON_A_STICK),
         );
         m.equipment
-            .set(EquipmentSlot::Saddle, equipment::stack("minecraft:saddle"));
+            .set(EquipmentSlot::Saddle, equipment::stack(names::item::SADDLE));
         m.equipment.set_guaranteed_drop(EquipmentSlot::Saddle);
         ctx.extra.push(ExtraMob {
             mob: rider,
             offset: Vec3::ZERO,
             relation: Relation::RidesIt,
         });
-    } else if m.random.next_int_bounded(10) == 0 {
+    } else if random.next_int_bounded(10) == 0 {
         let seed = crate::seeds::new_entity_seed(&ctx.seeds);
         let mut rider = MobData::new(Kind::Strider, seed);
         rider.age = crate::mob::age_lock::baby_start_age(rider.kind);
@@ -125,7 +126,7 @@ pub(super) fn finalize_spawn(
             ride: None,
             ..*ctx
         };
-        kinds::finalize_spawn(data, &mut rider, &mut inner, &mut m.random);
+        kinds::finalize_spawn_with(data, &mut rider, &mut inner, random);
         ctx.extra.push(ExtraMob {
             mob: rider,
             offset: Vec3::ZERO,
@@ -151,11 +152,16 @@ fn set_suffocating(t: &mut Tick<'_, '_>, on: bool) {
 pub(super) fn before_tick(t: &mut Tick<'_, '_>) {
     let id = t.id;
     if is_tempted(t.mob_ref()) && t.mob().random.next_int_bounded(140) == 0 {
-        combat::mob_sound(t.ents, t.env, id, "minecraft:entity.strider.happy");
+        combat::mob_sound(t.ents, t.env, id, names::sound_event::ENTITY_STRIDER_HAPPY);
     } else if crate::mob::animal::is_panicking(t.mob_ref())
         && t.mob().random.next_int_bounded(60) == 0
     {
-        combat::mob_sound(t.ents, t.env, id, "minecraft:entity.strider.retreat");
+        combat::mob_sound(
+            t.ents,
+            t.env,
+            id,
+            names::sound_event::ENTITY_STRIDER_RETREAT,
+        );
     }
     if t.mob_ref().no_ai {
         return;
@@ -222,7 +228,7 @@ pub(super) fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
                 ix.ents,
                 ix.env,
                 ix.target,
-                "minecraft:entity.strider.eat",
+                names::sound_event::ENTITY_STRIDER_EAT,
                 soulshale_protocol::packets::play::clientbound::SoundSource::Neutral,
                 pitch,
             );
@@ -233,25 +239,18 @@ pub(super) fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
     let Some(m) = ix.ents.mob(ix.target) else {
         return Interaction::Pass;
     };
-    if crate::item::item_id(ix.stack).name() == "minecraft:saddle"
+    if crate::item::item_id(ix.stack).name() == names::item::SADDLE
         && m.is_alive()
         && !m.baby
         && !saddled
     {
         if let Some(m) = ix.ents.mob_mut(ix.target) {
-            m.equipment
-                .set(EquipmentSlot::Saddle, ix.stack.with_count(1));
+            let saddle = ix.stack.with_count(1);
+            let equipped = crate::equip::mob_set_slot(m, EquipmentSlot::Saddle, saddle);
             m.equipment.set_guaranteed_drop(EquipmentSlot::Saddle);
+            equipped.emit_to(ix.ents, ix.env.out, ix.target);
         }
         use_item(ix.ents, ix.player, ix.hand);
-        crate::mob::animal::sound_at(
-            ix.ents,
-            ix.env,
-            ix.target,
-            "minecraft:entity.strider.saddle",
-            soulshale_protocol::packets::play::clientbound::SoundSource::Neutral,
-            1.0,
-        );
         broadcast_equipment(ix);
         return Interaction::Success;
     }

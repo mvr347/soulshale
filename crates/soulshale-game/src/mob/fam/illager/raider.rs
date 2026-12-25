@@ -3,6 +3,7 @@
 //! `LookAtPlayerGoal` for mobs) and the vindicator.
 
 use crate::actions::{Game, MenuActions, RaidActions};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
@@ -71,6 +72,7 @@ pub fn finalize_spawn(
     data: Option<&soulshale_gamedata::GameData>,
     m: &mut MobData,
     ctx: &mut SpawnContext<'_>,
+    random: &mut crate::mob::fam::SpawnRandom,
 ) {
     let kind = m.kind;
     st_mut(m).can_join_raid = kind != Kind::Witch || ctx.reason != SpawnReason::Natural;
@@ -78,7 +80,7 @@ pub fn finalize_spawn(
     if !matches!(
         ctx.reason,
         SpawnReason::Patrol | SpawnReason::Event | SpawnReason::Structure
-    ) && m.random.next_float() < 0.06
+    ) && random.next_float() < 0.06
         && can_be_leader
     {
         st_mut(m).patrol_leader = true;
@@ -108,7 +110,7 @@ const OMINOUS_BANNER_LAYERS: [(&str, i32); 8] = [
 /// patterns the loaded registry lacks are left out) hidden from the tooltip, named "Ominous
 /// Banner", uncommon.
 pub fn ominous_banner(game_data: Option<&soulshale_gamedata::GameData>) -> ItemStack {
-    let mut s = equipment::stack("minecraft:white_banner");
+    let mut s = equipment::stack(names::item::WHITE_BANNER);
     if s.is_empty() {
         return s;
     }
@@ -126,8 +128,8 @@ pub fn ominous_banner(game_data: Option<&soulshale_gamedata::GameData>) -> ItemS
         }
     }
     if let (Some(display), Some(hidden)) = (
-        reg.id("minecraft:tooltip_display"),
-        reg.id("minecraft:banner_patterns"),
+        reg.id(names::data_component_type::TOOLTIP_DISPLAY),
+        reg.id(names::data_component_type::BANNER_PATTERNS),
     ) {
         // `TooltipDisplay.DEFAULT.withHidden(BANNER_PATTERNS, true)`: split lines, shown
         // tooltip, one hidden component.
@@ -139,12 +141,12 @@ pub fn ominous_banner(game_data: Option<&soulshale_gamedata::GameData>) -> ItemS
     let mut name = Compound::new();
     name.insert("translate", "block.minecraft.ominous_banner");
     if let (Some(id), Some(value)) = (
-        reg.id("minecraft:item_name"),
+        reg.id(names::data_component_type::ITEM_NAME),
         super::super::super::nbt::tag_component(&Tag::Compound(name)),
     ) {
         s.set_component(id, value);
     }
-    if let Some(id) = reg.id("minecraft:rarity") {
+    if let Some(id) = reg.id(names::data_component_type::RARITY) {
         s.set_component(id, Box::new([1u8]));
     }
     s
@@ -219,16 +221,17 @@ pub fn finalize_vindicator(
     data: Option<&soulshale_gamedata::GameData>,
     m: &mut MobData,
     ctx: &mut SpawnContext<'_>,
+    random: &mut crate::mob::fam::SpawnRandom,
 ) {
     m.nav.can_open_doors = true;
     // `populateDefaultEquipmentSlots`: raiders of a raid get their axe from the raid buffs.
     if st(m).raid.is_none() {
         m.equipment.set(
             EquipmentSlot::MainHand,
-            equipment::stack("minecraft:iron_axe"),
+            equipment::stack(names::item::IRON_AXE),
         );
     }
-    equipment::populate_default_enchantments(data, m, ctx.special_multiplier);
+    equipment::populate_default_enchantments(data, m, ctx.special_multiplier, random);
 }
 
 // --- LongDistancePatrolGoal ------------------------------------------------------------------
@@ -348,7 +351,7 @@ pub fn hold_ground_can_use(t: &mut Tick<'_, '_>) -> bool {
     let by_player = m
         .last_hurt_by_mob
         .is_some_and(|by| t.ents.player(by).is_some());
-    st(m).raid.is_none() && st(m).patrolling && m.target.is_some() && !m.aggressive && !by_player
+    st(m).raid.is_none() && st(m).patrolling && t.target().is_some() && !m.aggressive && !by_player
 }
 
 /// The raiders within 8 blocks (`getNearbyEntities(Raider.class, shoutTargeting, ...)`).
@@ -504,23 +507,11 @@ fn alert_others(t: &mut Tick<'_, '_>, by: EntityId) {
         if id == t.id {
             continue;
         }
-        let alerted = t.ents.mob(id).is_some_and(|m| {
-            m.kind == kind
-                && m.target.is_none()
-                && m.is_alive()
-                && !(is_illager(kind) && by_illager)
-        });
-        if alerted
-            && crate::mob::goals::target_event(
-                t.ents,
-                id,
-                None,
-                Some(by),
-                crate::hooks::codes::target_reason::RETALIATE,
-            )
-            && let Some(m) = t.ents.mob_mut(id)
-        {
-            m.target = Some(by);
+        let alerted = t.ents.mob(id).is_some_and(|m| m.kind == kind)
+            && !goals::has_target(t.ents, t.env.difficulty, id)
+            && !(is_illager(kind) && by_illager);
+        if alerted {
+            crate::mob::goals::alert_other(t, id, by);
         }
     }
     t.cx.ids = ids;
@@ -699,6 +690,11 @@ pub fn pick_up_item(t: &mut Tick<'_, '_>, item: EntityId) -> bool {
         .and_then(|id| t.ents.raids.get(id))
         .is_some_and(|r| r.leader(wave).is_some());
     if active && !has_leader && is_ominous_banner(level_data, &stack) {
+        if equipment::pickup_event(t, item, true) != equipment::PickupAnswer::Take
+            || t.ents.item(item).is_none_or(|d| *d.stack != stack)
+        {
+            return false;
+        }
         let current = t.mob_ref().equipment.get(EquipmentSlot::Head).clone();
         let chance = t.mob_ref().equipment.drop_chance(EquipmentSlot::Head);
         if !current.is_empty() && (t.mob().random.next_float() - 0.1).max(0.0) < chance {
@@ -716,10 +712,10 @@ pub fn pick_up_item(t: &mut Tick<'_, '_>, item: EntityId) -> bool {
                 stack: current,
             });
         }
-        t.mob().equipment.set(EquipmentSlot::Head, stack.clone());
+        crate::equip::tick_set_item_slot(t, EquipmentSlot::Head, stack.clone());
         equipment::take(t, item, stack.count);
         if !t.cx.discarded.contains(&item) {
-            t.cx.discarded.push(item);
+            t.cx.discard_for(item, crate::gameplay_actions::remove_cause::PICKUP);
         }
         let me = t.id;
         if let Some(raid) = raid_id.and_then(|id| t.ents.raids.get_mut(id)) {
@@ -728,8 +724,9 @@ pub fn pick_up_item(t: &mut Tick<'_, '_>, item: EntityId) -> bool {
         }
         // `Raid.setLeader`: the banner and its drop chance.
         let banner = ominous_banner(level_data);
-        t.mob().equipment.set(EquipmentSlot::Head, banner);
+        crate::equip::tick_set_item_slot(t, EquipmentSlot::Head, banner);
         t.mob().equipment.set_drop_chance(EquipmentSlot::Head, 2.0);
+        equipment::broadcast(t);
         st_mut(t.mob()).patrol_leader = true;
         st_mut(t.mob()).patrolling = true;
         return true;
@@ -743,12 +740,7 @@ pub fn pick_up_item(t: &mut Tick<'_, '_>, item: EntityId) -> bool {
     } else {
         equipment::PickupRules::default()
     };
-    let equipped = equipment::equip_item_if_possible(t, &stack, &rules);
-    if equipped.is_empty() {
-        return false;
-    }
-    equipment::take(t, item, equipped.count);
-    true
+    equipment::pick_up_item(t, item, &rules)
 }
 
 /// `ObtainRaidLeaderBannerGoal.cannotPickUpBanner`.
@@ -1031,12 +1023,12 @@ pub fn celebration_can_use(t: &mut Tick<'_, '_>) -> bool {
 /// `Raider.getCelebrateSound`.
 fn celebrate_sound(kind: Kind) -> &'static str {
     match kind {
-        Kind::Pillager => "minecraft:entity.pillager.celebrate",
-        Kind::Vindicator => "minecraft:entity.vindicator.celebrate",
-        Kind::Evoker => "minecraft:entity.evoker.celebrate",
-        Kind::Illusioner => "minecraft:entity.illusioner.ambient",
-        Kind::Witch => "minecraft:entity.witch.celebrate",
-        _ => "minecraft:entity.ravager.celebrate",
+        Kind::Pillager => names::sound_event::ENTITY_PILLAGER_CELEBRATE,
+        Kind::Vindicator => names::sound_event::ENTITY_VINDICATOR_CELEBRATE,
+        Kind::Evoker => names::sound_event::ENTITY_EVOKER_CELEBRATE,
+        Kind::Illusioner => names::sound_event::ENTITY_ILLUSIONER_AMBIENT,
+        Kind::Witch => names::sound_event::ENTITY_WITCH_CELEBRATE,
+        _ => names::sound_event::ENTITY_RAVAGER_CELEBRATE,
     }
 }
 

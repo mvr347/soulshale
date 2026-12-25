@@ -1,6 +1,7 @@
 //! Nether fossils (`NetherFossilStructure`, `NetherFossilPieces`).
 
 use soulshale_base::jcast;
+use soulshale_data::names;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -25,20 +26,20 @@ use soulshale_block::SupportType;
 
 /// `NetherFossilPieces.FOSSILS`.
 const FOSSILS: [&str; 14] = [
-    "minecraft:nether_fossils/fossil_1",
-    "minecraft:nether_fossils/fossil_2",
-    "minecraft:nether_fossils/fossil_3",
-    "minecraft:nether_fossils/fossil_4",
-    "minecraft:nether_fossils/fossil_5",
-    "minecraft:nether_fossils/fossil_6",
-    "minecraft:nether_fossils/fossil_7",
-    "minecraft:nether_fossils/fossil_8",
-    "minecraft:nether_fossils/fossil_9",
-    "minecraft:nether_fossils/fossil_10",
-    "minecraft:nether_fossils/fossil_11",
-    "minecraft:nether_fossils/fossil_12",
-    "minecraft:nether_fossils/fossil_13",
-    "minecraft:nether_fossils/fossil_14",
+    names::structure::NETHER_FOSSILS_FOSSIL_1,
+    names::structure::NETHER_FOSSILS_FOSSIL_2,
+    names::structure::NETHER_FOSSILS_FOSSIL_3,
+    names::structure::NETHER_FOSSILS_FOSSIL_4,
+    names::structure::NETHER_FOSSILS_FOSSIL_5,
+    names::structure::NETHER_FOSSILS_FOSSIL_6,
+    names::structure::NETHER_FOSSILS_FOSSIL_7,
+    names::structure::NETHER_FOSSILS_FOSSIL_8,
+    names::structure::NETHER_FOSSILS_FOSSIL_9,
+    names::structure::NETHER_FOSSILS_FOSSIL_10,
+    names::structure::NETHER_FOSSILS_FOSSIL_11,
+    names::structure::NETHER_FOSSILS_FOSSIL_12,
+    names::structure::NETHER_FOSSILS_FOSSIL_13,
+    names::structure::NETHER_FOSSILS_FOSSIL_14,
 ];
 
 /// `BlockIgnoreProcessor.STRUCTURE_AND_AIR`.
@@ -123,7 +124,7 @@ impl NetherFossilPiece {
         };
         Self {
             template: TemplatePiece::new(
-                "minecraft:nefos",
+                names::worldgen::structure_piece::NEFOS,
                 0,
                 name.to_owned(),
                 template,
@@ -161,7 +162,7 @@ impl StructurePiece for NetherFossilPiece {
     }
 
     fn post_process(
-        &mut self,
+        &self,
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &mut BoundingBox,
         _chunk_pos: ChunkPos,
@@ -173,8 +174,13 @@ impl StructurePiece for NetherFossilPiece {
             .bounding_box(&t.settings.place_settings(), t.template_position);
         // Vanilla grows the chunk box it was given (`chunkBB.encapsulate(fossilBB)`).
         chunk_bb.encapsulate(&fossil_bb);
-        self.template
-            .place(ctx, chunk_bb, reference, |_, _, _, _| {});
+        self.template.place(
+            ctx,
+            chunk_bb,
+            self.template.template_position,
+            reference,
+            |_, _, _, _| {},
+        );
         // `placeDriedGhast`.
         let center = fossil_bb.center();
         let mut random = LegacyRandom::new(ctx.level.seed())

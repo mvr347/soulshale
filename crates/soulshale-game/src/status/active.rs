@@ -12,10 +12,11 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
-use soulshale_nbt::Tag;
+use soulshale_data::names;
+use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::EntityId;
 
-use super::attribute::Attribute;
+use super::attribute::{Attribute, Modifier};
 use super::instance::{self, EffectInstance};
 use super::{MobEffect, Particle};
 pub use crate::gameplay_actions::{EffectChange, EffectVerdict, effect_action, effect_cause};
@@ -96,6 +97,7 @@ pub trait EffectHost {
 
 pub use crate::state::effect::active::{ActiveEffects, EffectEvent};
 use crate::state::effect::active::{ModCount, SyncedDigest};
+use crate::state::mob::entity_nbt::NbtAttributes;
 
 impl PartialEq for SyncedDigest {
     fn eq(&self, _: &SyncedDigest) -> bool {
@@ -375,6 +377,27 @@ impl ActiveEffects {
         (!self.list.is_empty()).then(|| instance::list_to_nbt(self.list.iter()))
     }
 
+    /// Adds the modifiers of the active effects to the `attributes` list of `out`: Vanilla's are
+    /// permanent, and it does not add them again for the effects it loads. `base` is the
+    /// entity's base value, `None` for an attribute it does not have.
+    pub fn save_modifiers(&self, out: &mut Compound, base: impl Fn(Attribute) -> Option<f64>) {
+        let mut given = NbtAttributes::default();
+        for e in &self.list {
+            let factor = f64::from(e.amplifier()) + 1.0;
+            for t in e.effect.info().modifiers {
+                if let Some(base) = base(t.attribute) {
+                    given.entry(t.attribute, base).modifiers.push(Modifier {
+                        attribute: t.attribute,
+                        id: t.id.into(),
+                        amount: t.amount * factor,
+                        operation: t.operation,
+                    });
+                }
+            }
+        }
+        given.save(out);
+    }
+
     /// `update_mob_effect` events for every active effect (joining, respawning in another
     /// dimension, a rider mounting).
     pub fn resend_all(&mut self) {
@@ -398,7 +421,7 @@ impl ActiveEffects {
             let info = e.effect.info();
             match info.particle {
                 Particle::EntityEffect => {
-                    write_varint(out, particle_id("minecraft:entity_effect"));
+                    write_varint(out, particle_id(names::particle_type::ENTITY_EFFECT));
                     // `ColorParticleOption`: ARGB with alpha 38 when ambient.
                     let alpha: u32 = if e.ambient { 38 } else { 255 };
                     let rgb = u32::from_ne_bytes(info.color.to_ne_bytes()) & 0x00FF_FFFF;

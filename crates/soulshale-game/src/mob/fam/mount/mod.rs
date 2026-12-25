@@ -18,6 +18,7 @@ pub mod wind;
 
 use soulshale_base::random::LegacyRandom;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{Dimensions, EntityId};
@@ -101,9 +102,14 @@ fn load_ageable(m: &mut MobData, tag: &Compound, can_be_baby: bool) {
 
 /// `AgeableMob.finalizeSpawn` with `AgeableMobGroupData(babyChance)`: later members of a
 /// group spawn as babies by chance.
-fn finalize_ageable(m: &mut MobData, ctx: &SpawnContext<'_>, baby_chance: f32) {
+fn finalize_ageable(
+    m: &mut MobData,
+    ctx: &SpawnContext<'_>,
+    baby_chance: f32,
+    random: &mut crate::mob::fam::SpawnRandom,
+) {
     use soulshale_base::random::RandomSource;
-    if ctx.group_index > 0 && m.random.next_float() <= baby_chance {
+    if ctx.group_index > 0 && random.next_float() <= baby_chance {
         m.age = crate::mob::age_lock::baby_start_age(m.kind);
         m.baby = true;
     }
@@ -111,7 +117,7 @@ fn finalize_ageable(m: &mut MobData, ctx: &SpawnContext<'_>, baby_chance: f32) {
 
 /// The game time of a spawn (0 without a level).
 fn spawn_time(ctx: &SpawnContext<'_>) -> i64 {
-    ctx.level.map_or(0, Level::game_time)
+    ctx.game_time()
 }
 
 /// `Animal`'s pathfinding malus: burning blocks are avoided.
@@ -250,8 +256,8 @@ impl FamilyHooks for Hooks {
 
     fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         match m.kind {
-            Kind::Camel => "minecraft:entity.camel.hurt",
-            Kind::CamelHusk => "minecraft:entity.camel_husk.hurt",
+            Kind::Camel => names::sound_event::ENTITY_CAMEL_HURT,
+            Kind::CamelHusk => names::sound_event::ENTITY_CAMEL_HUSK_HURT,
             Kind::HappyGhast => ghast::hurt_sound(m),
             Kind::Nautilus | Kind::ZombieNautilus => nautilus::sound(m, "hurt"),
             Kind::CopperGolem => copper_golem::sound(m, "hurt"),
@@ -262,8 +268,8 @@ impl FamilyHooks for Hooks {
 
     fn death_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         match m.kind {
-            Kind::Camel => "minecraft:entity.camel.death",
-            Kind::CamelHusk => "minecraft:entity.camel_husk.death",
+            Kind::Camel => names::sound_event::ENTITY_CAMEL_DEATH,
+            Kind::CamelHusk => names::sound_event::ENTITY_CAMEL_HUSK_DEATH,
             Kind::HappyGhast => ghast::death_sound(m),
             Kind::Nautilus | Kind::ZombieNautilus => nautilus::sound(m, "death"),
             Kind::CopperGolem => copper_golem::sound(m, "death"),
@@ -368,19 +374,20 @@ impl FamilyHooks for Hooks {
         game_data: Option<&soulshale_gamedata::GameData>,
         m: &mut MobData,
         ctx: &mut SpawnContext<'_>,
+        random: &mut crate::mob::fam::SpawnRandom,
     ) {
         match m.kind {
             Kind::Camel => {
                 camel::finalize(m, ctx);
-                finalize_ageable(m, ctx, 0.2);
+                finalize_ageable(m, ctx, 0.2, random);
             }
             Kind::CamelHusk => camel::finalize(m, ctx),
-            Kind::HappyGhast => finalize_ageable(m, ctx, 0.05),
+            Kind::HappyGhast => finalize_ageable(m, ctx, 0.05, random),
             Kind::Nautilus => {
-                nautilus::finalize(game_data, m, ctx);
-                finalize_ageable(m, ctx, 0.05);
+                nautilus::finalize(game_data, m, ctx, random);
+                finalize_ageable(m, ctx, 0.05, random);
             }
-            Kind::ZombieNautilus => nautilus::finalize(game_data, m, ctx),
+            Kind::ZombieNautilus => nautilus::finalize(game_data, m, ctx, random),
             Kind::CopperGolem => copper_golem::finalize(m),
             _ => {}
         }
@@ -471,7 +478,7 @@ impl FamilyHooks for Hooks {
 
     fn on_fall_damage(t: &mut Tick<'_, '_>, distance: f64) {
         if t.mob_ref().kind == Kind::Breeze && distance > 3.0 {
-            crate::mob::kinds::play_sound(t, "minecraft:entity.breeze.land", 1.0, 1.0);
+            crate::mob::kinds::play_sound(t, names::sound_event::ENTITY_BREEZE_LAND, 1.0, 1.0);
         }
     }
 
@@ -504,12 +511,6 @@ impl FamilyHooks for Hooks {
             Kind::Nautilus | Kind::ZombieNautilus => nautilus::after_hurt(h),
             Kind::CopperGolem => copper_golem::after_hurt(h),
             _ => {}
-        }
-    }
-
-    fn on_die(h: &mut Hurt<'_, '_>) {
-        if h.ents.mob(h.target).is_some_and(|m| m.kind == Kind::Allay) {
-            allay::on_die(h);
         }
     }
 
@@ -554,9 +555,10 @@ impl FamilyHooks for Hooks {
     }
 
     fn pick_up_items(t: &mut Tick<'_, '_>) {
-        // The others never pick up loot.
         if t.mob_ref().kind == Kind::Allay {
             allay::pick_up_items(t);
+        } else {
+            crate::mob::equipment::pick_up_any(t);
         }
     }
 

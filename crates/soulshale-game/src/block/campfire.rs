@@ -5,11 +5,11 @@ use crate::hooks::EventKind;
 use soulshale_base::BlockPos;
 use soulshale_data::block::property::LIT;
 use soulshale_data::block::{BlockId, BlockState};
+use soulshale_data::names;
 use soulshale_nbt::{Compound, Tag};
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, UseContext};
 use crate::game_events::events;
-use crate::hooks::HookWorld;
 use crate::inventory_events;
 use crate::item::ItemStack;
 use crate::output::GameEventContext;
@@ -85,7 +85,7 @@ fn read_ints(nbt: &Compound, key: &str, target: &mut [i32; 4]) {
 
 /// Whether a block is a campfire (`#campfires` with `lit` and `waterlogged`).
 pub fn is_campfire(block: BlockId) -> bool {
-    super::decor::block_entity_type(block) == "minecraft:campfire"
+    super::decor::block_entity_type(block) == names::block_entity_type::CAMPFIRE
 }
 
 /// Fills the campfire behaviours.
@@ -135,20 +135,23 @@ fn cook_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
             continue;
         }
         let input = stack.clone();
-        let result = recipes(level.game_data())
-            .and_then(|r| {
-                r.recipes
-                    .cooking_for(CookingKind::Campfire, &input)
-                    .map(|r| r.result.clone())
-            })
-            .unwrap_or_else(|| input.clone());
+        let (result, recipe) = recipes(level.game_data())
+            .and_then(|r| r.recipes.cooking_for(CookingKind::Campfire, &input))
+            .map_or_else(
+                || (input.clone(), String::new()),
+                |r| {
+                    let recipe = hooks.as_ref().map(|_| r.id.clone());
+                    (r.result.clone(), recipe.unwrap_or_default())
+                },
+            );
         // Bukkit's `BlockCookEvent`: a cancelled item stays in its slot, plugins may change
         // the result.
         let result = match &hooks {
             None => result,
             Some(hooks) => {
-                let world = HookWorld::of(level);
-                match inventory_events::campfire_cook(&**hooks, world, pos, state, &input, result) {
+                let at = (pos, state);
+                match inventory_events::campfire_cook(&**hooks, level, at, &input, &recipe, result)
+                {
                     Some(result) => result,
                     None => continue,
                 }
@@ -156,8 +159,12 @@ fn cook_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
         };
         if let Some(BlockEntity::Campfire(c)) = level.block_entity_mut(pos)
             && let Some(target) = c.items.get_mut(slot)
+            && target.same_item_same_components(&input)
         {
             *target = ItemStack::EMPTY;
+        } else {
+            // A handler took or replaced the food: nothing is left to cook.
+            continue;
         }
         super::container::drop_item_stack(level, pos, result);
         level.block_entity_changed(pos);
@@ -241,7 +248,7 @@ pub fn place_food(
     let Some(recipe) = data.recipes.cooking_for(CookingKind::Campfire, stack) else {
         return false;
     };
-    let mut time = recipe.cooking_time;
+    let (mut time, recipe) = (recipe.cooking_time, recipe.id.clone());
     let state = level.block(pos);
     // Bukkit's `CampfireStartEvent` once a free slot is found: plugins may change the cook
     // time.
@@ -251,12 +258,12 @@ pub fn place_food(
     {
         time = inventory_events::cook_start(
             &*hooks,
-            HookWorld::of(level),
+            level,
             EventKind::CampfireStart,
             pos,
             state,
             &stack.with_count(1),
-            &recipe.id,
+            &recipe,
             time,
         );
     }

@@ -15,10 +15,13 @@ use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::block::property::{BOTTOM, DISTANCE, LEVEL};
 use soulshale_data::block::{BlockState, CollisionGrid, Shape, flags, ids};
 use soulshale_data::fluid::FluidState;
+use soulshale_data::names;
 
 use crate::state::level::fluid_shapes::FluidShapes;
 
 use crate::state::level::border::WorldBorder;
+
+mod far;
 
 /// `Shapes.EPSILON`.
 const EPSILON: f64 = 1.0e-7;
@@ -266,6 +269,9 @@ pub enum SnowCollision {
 /// `PowderSnowBlock.FALLING_COLLISION_SHAPE` top: `0.9F`.
 const SNOW_FALLING_TOP: f64 = 0.899_999_976_158_142_1;
 
+/// `PowderSnowBlock.FALLING_COLLISION_SHAPE`.
+const SNOW_FALLING_SHAPE: Shape = &[[0.0, 0.0, 0.0, 1.0, SNOW_FALLING_TOP, 1.0]];
+
 /// `getLiquidCollisionShape` of the mobs that stand on lava (`Strider`): the lower half of a
 /// lava source.
 const LAVA_STABLE_TOP: f64 = 0.5;
@@ -294,18 +300,8 @@ pub fn block_boxes_for(
 }
 
 /// `findSupportingBlock(entity, box)`: of the blocks whose collision boxes (for an entity with
-/// its feet at `bottom`) meet `area`, the one whose centre is nearest to `at`, the greater
-/// position on a tie.
-pub fn supporting_block(
-    blocks: &dyn Blocks,
-    area: &Aabb,
-    at: Vec3,
-    bottom: f64,
-) -> Option<BlockPos> {
-    supporting_block_in_context(blocks, area, at, bottom, None, SnowCollision::None)
-}
-
-/// [`supporting_block`] with the lava and powder snow collisions of the entity's context.
+/// its feet at `bottom`, with the lava and powder snow collisions of its context) meet `area`,
+/// the one whose centre is nearest to `at`, the greater position on a tie.
 pub fn supporting_block_in_context(
     blocks: &dyn Blocks,
     area: &Aabb,
@@ -419,27 +415,29 @@ fn scan_slabs(
     each: &mut impl FnMut(BlockPos, Aabb, Option<GridAt>),
 ) {
     let cells = |lo: i32, hi: i32| i64::from(hi) - i64::from(lo) + 1;
-    let (ly, lz) = (cells(read_min.y, read_max.y), cells(read_min.z, read_max.z));
-    if cells(read_min.x, read_max.x) <= 0 || ly <= 0 || lz <= 0 {
+    let (lx, ly) = (cells(read_min.x, read_max.x), cells(read_min.y, read_max.y));
+    if lx <= 0 || ly <= 0 || cells(read_min.z, read_max.z) <= 0 {
         return;
     }
     let cap = i64::try_from(BOX_READ_SLAB).unwrap_or(i64::MAX);
-    let (step_x, step_z, step_y) = if ly.saturating_mul(lz) <= cap {
-        ((cap / (ly * lz)).max(1), lz, ly)
-    } else if ly <= cap {
-        (1, (cap / ly).max(1), ly)
+    // Slabs of whole Y rows of X, whole Z planes or several of them: in `Cursor3D`'s order
+    // one after the other (Z, then Y, then X).
+    let (step_z, step_y, step_x) = if lx.saturating_mul(ly) <= cap {
+        ((cap / (lx * ly)).max(1), ly, lx)
+    } else if lx <= cap {
+        (1, (cap / lx).max(1), lx)
     } else {
         (1, 1, cap)
     };
-    let mut x0 = i64::from(read_min.x);
-    while x0 <= i64::from(read_max.x) {
-        let x1 = (x0 + step_x - 1).min(i64::from(read_max.x));
-        let mut z0 = i64::from(read_min.z);
-        while z0 <= i64::from(read_max.z) {
-            let z1 = (z0 + step_z - 1).min(i64::from(read_max.z));
-            let mut y0 = i64::from(read_min.y);
-            while y0 <= i64::from(read_max.y) {
-                let y1 = (y0 + step_y - 1).min(i64::from(read_max.y));
+    let mut z0 = i64::from(read_min.z);
+    while z0 <= i64::from(read_max.z) {
+        let z1 = (z0 + step_z - 1).min(i64::from(read_max.z));
+        let mut y0 = i64::from(read_min.y);
+        while y0 <= i64::from(read_max.y) {
+            let y1 = (y0 + step_y - 1).min(i64::from(read_max.y));
+            let mut x0 = i64::from(read_min.x);
+            while x0 <= i64::from(read_max.x) {
+                let x1 = (x0 + step_x - 1).min(i64::from(read_max.x));
                 let (Ok(ax), Ok(bx), Ok(ay), Ok(by), Ok(az), Ok(bz)) = (
                     i32::try_from(x0),
                     i32::try_from(x1),
@@ -454,11 +452,11 @@ fn scan_slabs(
                     usize::try_from((x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1)).unwrap_or(0);
                 let (min, max) = (BlockPos::new(ax, ay, az), BlockPos::new(bx, by, bz));
                 scan_box(blocks, scan, min, max, volume, each);
-                y0 = y1 + 1;
+                x0 = x1 + 1;
             }
-            z0 = z1 + 1;
+            y0 = y1 + 1;
         }
-        x0 = x1 + 1;
+        z0 = z1 + 1;
     }
 }
 
@@ -485,7 +483,7 @@ fn scan_box(
         min: [min_x, min_y, min_z],
         max: [max_x, max_y, max_z],
     } = *scan;
-    // The box's states in one read, in the loops' order.
+    // The box's states in one read.
     let mut inline = [BlockState::AIR; BOX_READ_INLINE];
     let mut spilled = Vec::new();
     let states: &mut [BlockState] = if volume <= BOX_READ_INLINE {
@@ -495,13 +493,21 @@ fn scan_box(
         &mut spilled
     };
     blocks.states_in(read_min, read_max, states);
-    let mut states = states.iter().copied();
-    for x in read_min.x..=read_max.x {
-        for z in read_min.z..=read_max.z {
-            for y in read_min.y..=read_max.y {
-                let Some(state) = states.next() else {
+    // `states_in` reads in X, Z, Y order; `BlockCollisions` (`Cursor3D`) visits Z, then Y,
+    // then X (X fastest). The order matters: `Shapes.collide` stops at a distance below its
+    // epsilon before the next shape.
+    let len = |lo: i32, hi: i32| usize::try_from(hi - lo + 1).unwrap_or(0);
+    let (ny, nz) = (len(read_min.y, read_max.y), len(read_min.z, read_max.z));
+    // Index `(x * nz + z) * ny + y`: a row of X steps by `nz * ny`.
+    let stride_x = nz * ny;
+    for (zi, z) in (read_min.z..=read_max.z).enumerate() {
+        for (yi, y) in (read_min.y..=read_max.y).enumerate() {
+            let mut at = zi * ny + yi;
+            for x in read_min.x..=read_max.x {
+                let Some(&state) = states.get(at) else {
                     return;
                 };
+                at += stride_x;
                 let edges = i32::from(x == min_x || x == max_x)
                     + i32::from(y == min_y || y == max_y)
                     + i32::from(z == min_z || z == max_z);
@@ -921,6 +927,7 @@ pub fn collide_in_context(
 
 /// [`collide_in_context`] with the boxes of the entities the mover collides with
 /// (`getEntityCollisions`), in the movement and in the step up.
+/// A move of more than 32 blocks at once does not step up ([`far`]).
 #[allow(
     clippy::too_many_arguments,
     reason = "the Vanilla method's inputs, passed as plain values"
@@ -939,16 +946,26 @@ pub fn collide_with_entities(
 ) -> Vec3 {
     let lava_bottom = on_lava.then_some(aabb.min_y);
     let entity_bottom = entity.then_some(aabb.min_y);
-    let step = if movement.length_sqr() == 0.0 {
+    let length = movement.length_sqr();
+    if length > far::WHOLE_BOX_SQR {
+        let context = far::Context {
+            lava_bottom,
+            snow,
+            entity_bottom,
+        };
+        return far::collide(blocks, aabb, movement, &context, solid, scratch);
+    }
+    let step = if length == 0.0 {
         movement
     } else {
         scratch.clear();
         scratch.extend(solid.iter().map(|&b| Collider::from(b)));
         let area = aabb.expand_towards(movement.x, movement.y, movement.z);
-        colliders_for(blocks, &area, scratch, lava_bottom, snow, entity_bottom);
+        // `collectColliders`: the entities, the world border, then the blocks.
         if let Some(border) = blocks.border() {
             border_boxes(border, &aabb, &area, scratch);
         }
+        colliders_for(blocks, &area, scratch, lava_bottom, snow, entity_bottom);
         collide_with_shapes(movement, aabb, scratch)
     };
     let x_collision = movement.x != step.x;
@@ -967,10 +984,10 @@ pub fn collide_with_entities(
         }
         scratch.clear();
         scratch.extend(solid.iter().map(|&b| Collider::from(b)));
-        colliders_for(blocks, &area, scratch, lava_bottom, snow, entity_bottom);
         if let Some(border) = blocks.border() {
             border_boxes(border, &aabb, &area, scratch);
         }
+        colliders_for(blocks, &area, scratch, lava_bottom, snow, entity_bottom);
         // `(float)movementStep.y`.
         let skip = step.y as f32;
         let mut candidates: Vec<f32> = Vec::with_capacity(4);
@@ -1081,43 +1098,41 @@ pub fn no_collision_in_context(
     blocks: &dyn Blocks,
     aabb: &Aabb,
     bottom: f64,
+    snow: SnowCollision,
     scratch: &mut Vec<Aabb>,
 ) -> bool {
     scratch.clear();
-    block_boxes_for(
-        blocks,
-        aabb,
-        scratch,
-        None,
-        SnowCollision::None,
-        Some(bottom),
-    );
+    block_boxes_for(blocks, aabb, scratch, None, snow, Some(bottom));
     no_box_overlaps(aabb, scratch)
 }
 
 fn no_box_overlaps(aabb: &Aabb, scratch: &[Aabb]) -> bool {
-    // `block_boxes` keeps boxes that intersect; `noCollision` ignores touching faces.
+    // `BlockCollisions` tests a full block (`Shapes.block()`) with the exact `AABB.intersects`
+    // and any other shape with `joinIsNotEmpty`, which ignores less than its epsilon.
+    let full = |min: f64, max: f64| max - min == 1.0 && min.floor() == min;
     !scratch.iter().any(|b| {
-        b.max_x - EPSILON > aabb.min_x
+        let inside = b.max_x - EPSILON > aabb.min_x
             && b.min_x + EPSILON < aabb.max_x
             && b.max_y - EPSILON > aabb.min_y
             && b.min_y + EPSILON < aabb.max_y
             && b.max_z - EPSILON > aabb.min_z
-            && b.min_z + EPSILON < aabb.max_z
+            && b.min_z + EPSILON < aabb.max_z;
+        inside
+            || (b.intersects(aabb)
+                && full(b.min_x, b.max_x)
+                && full(b.min_y, b.max_y)
+                && full(b.min_z, b.max_z))
     })
 }
 
-/// `containsAnyLiquid(box)`.
+/// `containsAnyLiquid(box)`: `findBlocksIn(box)`, the blocks from the minimum to the maximum
+/// corner, both included (a box ending exactly on a block face reaches into that block).
 pub fn contains_any_liquid(blocks: &dyn Blocks, aabb: &Aabb) -> bool {
     let (x0, y0, z0) = (floor(aabb.min_x), floor(aabb.min_y), floor(aabb.min_z));
-    let (x1, y1, z1) = (
-        soulshale_base::math::ceil(aabb.max_x),
-        soulshale_base::math::ceil(aabb.max_y),
-        soulshale_base::math::ceil(aabb.max_z),
-    );
-    for x in x0..x1 {
-        for y in y0..y1 {
-            for z in z0..z1 {
+    let (x1, y1, z1) = (floor(aabb.max_x), floor(aabb.max_y), floor(aabb.max_z));
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
                 if !blocks
                     .state(BlockPos::new(x, y, z))
                     .fluid_state()
@@ -1197,7 +1212,31 @@ pub fn clip(blocks: &dyn Blocks, from: Vec3, to: Vec3) -> Option<(BlockPos, Vec3
 /// `LivingEntity.hasLineOfSight`): collision shapes from its `EntityCollisionContext`, so the
 /// bottom plate of an unstable scaffolding stops it ([`context_shape`]).
 pub fn clip_as(blocks: &dyn Blocks, from: Vec3, to: Vec3, bottom: f64) -> Option<(BlockPos, Vec3)> {
-    clip_with(blocks, from, to, Fluids::None, Shapes::Entity(bottom))
+    clip_with(
+        blocks,
+        from,
+        to,
+        Fluids::None,
+        Shapes::Entity(bottom, false),
+    )
+}
+
+/// [`clip_as`] for a projectile at `from` (`getHitResultOnMoveVector`, the clip context holds
+/// the projectile): with `falling` (`fallDistance > 2.5`) powder snow stops it at the top of
+/// its falling shape (`PowderSnowBlock.getCollisionShape`).
+pub fn clip_projectile(
+    blocks: &dyn Blocks,
+    from: Vec3,
+    to: Vec3,
+    falling: bool,
+) -> Option<(BlockPos, Vec3)> {
+    clip_with(
+        blocks,
+        from,
+        to,
+        Fluids::None,
+        Shapes::Entity(from.y, falling),
+    )
 }
 
 /// `Level.clip` with `ClipContext.Block.VISUAL` and `Fluid.NONE`: glass, iron bars, powder
@@ -1245,8 +1284,9 @@ pub fn clip_outline_fluids(blocks: &dyn Blocks, from: Vec3, to: Vec3) -> Option<
 #[derive(Clone, Copy, PartialEq)]
 enum Shapes {
     Collider,
-    /// The collision shapes for an entity with its feet at this height.
-    Entity(f64),
+    /// The collision shapes for an entity with its feet at this height, falling fast enough
+    /// for powder snow to hold it.
+    Entity(f64, bool),
     Visual,
     Outline,
     /// A full block for `#fall_damage_resetting`, else nothing.
@@ -1291,7 +1331,10 @@ fn clip_with(
                 state.collision_shape(),
                 collision_offset(state, pos.x, pos.z),
             ),
-            Shapes::Entity(bottom) => (
+            Shapes::Entity(_, true) if state.block() == ids::POWDER_SNOW => {
+                (SNOW_FALLING_SHAPE, (0.0, 0.0))
+            }
+            Shapes::Entity(bottom, _) => (
                 context_shape(state, f64::from(pos.y), Some(bottom)),
                 collision_offset(state, pos.x, pos.z),
             ),
@@ -1385,28 +1428,28 @@ fn clip_with(
 #[cfg(test)]
 mod tests;
 
-fn fluid_ids(names: [&str; 2]) -> [u16; 2] {
-    names.map(|n| soulshale_data::registry::FLUID.id(n).unwrap_or(u16::MAX))
+fn fluid_id(name: &str) -> u16 {
+    soulshale_data::registry::FLUID.id(name).unwrap_or(u16::MAX)
 }
 
 /// Whether a block holds water (`FluidTags.WATER`).
 pub fn is_water(state: BlockState) -> bool {
-    static IDS: std::sync::OnceLock<[u16; 2]> = std::sync::OnceLock::new();
+    static ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
     let f = state.fluid_state();
-    !f.is_empty()
-        && IDS
-            .get_or_init(|| fluid_ids(["minecraft:water", "minecraft:flowing_water"]))
-            .contains(&f.info().fluid)
+    !f.is_empty() && f.info().fluid == *ID.get_or_init(|| fluid_id(names::fluid::WATER))
+}
+
+/// Whether a block holds a water source (`isSourceOfType(FluidTags.WATER)`).
+#[inline]
+pub fn is_water_source(state: BlockState) -> bool {
+    state.fluid_state().info().source && is_water(state)
 }
 
 /// Whether a block holds lava (`FluidTags.LAVA`).
 pub fn is_lava(state: BlockState) -> bool {
-    static IDS: std::sync::OnceLock<[u16; 2]> = std::sync::OnceLock::new();
+    static ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
     let f = state.fluid_state();
-    !f.is_empty()
-        && IDS
-            .get_or_init(|| fluid_ids(["minecraft:lava", "minecraft:flowing_lava"]))
-            .contains(&f.info().fluid)
+    !f.is_empty() && f.info().fluid == *ID.get_or_init(|| fluid_id(names::fluid::LAVA))
 }
 
 /// `Mth.DEG_TO_RAD` (`(float) (Math.PI / 180.0)`): Vanilla turns float degrees into radians

@@ -49,7 +49,7 @@ impl Conn {
                 .play(profile.clone(), info, login_overridden, transferred)
                 .await?;
             // The client does not send its information again.
-            info = self.configure(info, true).await?;
+            info = self.configure(&profile, Some(info), true).await?;
             transferred = false;
         }
     }
@@ -66,6 +66,7 @@ impl Conn {
         self.enter(State::Play, None);
         if self.joined.is_none() {
             self.shared.in_play.fetch_add(1, Ordering::AcqRel);
+            self.ending = Some(self.shared.ending.enter());
         }
         self.joined = Some((Instant::now(), profile.name.clone()));
         self.joined_with = Some(Box::new((profile.clone(), client_info.clone())));
@@ -102,6 +103,13 @@ impl Conn {
             g.joined();
         }
         let mut seq: u64 = 0;
+        // What the client said about the plugins' packs before: their event needs the player.
+        for (id, action) in self.packs.take_answers() {
+            seq = seq.wrapping_add(1);
+            let packet =
+                ServerboundPlay::ResourcePack(play::serverbound::ResourcePack { id, action });
+            self.queue(&tx, &session, Inbound { seq, packet }).await?;
+        }
         loop {
             let Some(packet) = self
                 .recv_or_released(ServerboundPlay::decode, Some(&tx))
@@ -112,7 +120,6 @@ impl Conn {
             if self.out.is_closed() {
                 return Err(End::Closed(None));
             }
-            self.rate(packet.cost())?;
             if session.has_ended() {
                 // `shouldHandleMessage` after `switchToConfig`: only the acknowledgement; the
                 // world took the player out already.
@@ -138,11 +145,16 @@ impl Conn {
                         .send(&play::clientbound::PongResponse { time: p.time });
                 }
                 ServerboundPlay::Unhandled { .. } => {}
+                ServerboundPlay::CustomPayload(p)
+                    if p.channel.as_str() == soulshale_protocol::packets::common::MOD_LIST =>
+                {
+                    self.details.append_mods(&p.data.0)?;
+                }
                 packet => {
                     // Resource pack statuses are answered here; the world still gets them
                     // for the plugins' resource pack events.
                     if let ServerboundPlay::ResourcePack(p) = &packet {
-                        self.resource_pack_answer(p.action)?;
+                        self.resource_pack_answer(p.id, p.action)?;
                     }
                     seq = seq.wrapping_add(1);
                     self.queue(&tx, &session, Inbound { seq, packet }).await?;

@@ -4,6 +4,7 @@
 use serde_json::{Map, Value};
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::BlockState;
+use soulshale_data::names;
 use soulshale_data::registry::{MINECRAFT, qualify, split_identifier};
 
 use super::predicate::{
@@ -451,6 +452,8 @@ pub struct TriggerContext<'a> {
     pub world: &'a dyn World,
     pub player: &'a EntityView<'a>,
     pub inventory: &'a PlayerInventory,
+    /// The hooks and the view of the events the awards fire.
+    pub events: super::AwardEvents<'a>,
     /// Occupied, full and empty inventory slots, counted once.
     counts: std::cell::OnceCell<[u32; 3]>,
 }
@@ -466,8 +469,16 @@ impl<'a> TriggerContext<'a> {
             world,
             player,
             inventory,
+            events: None,
             counts: std::cell::OnceCell::new(),
         }
+    }
+
+    /// With the hooks and view of the events its awards fire.
+    #[must_use]
+    pub fn with_events(mut self, events: super::AwardEvents<'a>) -> Self {
+        self.events = events;
+        self
     }
 
     /// `InventoryChangeTrigger.trigger`'s slot counts.
@@ -500,6 +511,7 @@ impl<'a> TriggerContext<'a> {
             player: self.player,
             inventory: self.inventory,
             counts: self.counts.clone(),
+            events: self.events,
         }
     }
 }
@@ -553,6 +565,9 @@ impl World for BlockAt<'_> {
     }
     fn looking_at(&self) -> Option<&EntityView<'static>> {
         self.world.looking_at()
+    }
+    fn team_of(&self, holder: &str) -> Option<String> {
+        self.world.team_of(holder)
     }
     fn loot_condition(
         &self,
@@ -613,6 +628,9 @@ impl World for WithProgress<'_> {
     }
     fn looking_at(&self) -> Option<&EntityView<'static>> {
         self.world.looking_at()
+    }
+    fn team_of(&self, holder: &str) -> Option<String> {
+        self.world.team_of(holder)
     }
     fn loot_condition(
         &self,
@@ -748,7 +766,7 @@ impl Conditions {
                 Event::EnterBlock(s) | Event::SlideDownBlock(s),
             ) => block_matches(blocks.as_ref(), state.as_ref(), *s, world),
             (Data::Recipes { recipes, .. }, Event::RecipeUnlocked(id)) => {
-                recipes.contains("minecraft:recipe", id, world)
+                recipes.contains(names::registry::RECIPE, id, world)
             }
             (
                 Data::Recipes {
@@ -757,7 +775,7 @@ impl Conditions {
                 },
                 Event::RecipeCrafted(id, used) | Event::CrafterRecipeCrafted(id, used),
             ) => {
-                recipes.contains("minecraft:recipe", id, world)
+                recipes.contains(names::registry::RECIPE, id, world)
                     && ingredients_match(ingredients, used)
             }
             (Data::Dimension { from, to }, Event::ChangedDimension(f, t)) => {
@@ -793,7 +811,7 @@ impl Conditions {
                     && potions.as_ref().is_none_or(|set| {
                         potion
                             .as_ref()
-                            .is_some_and(|p| set.contains("minecraft:potion", p, world))
+                            .is_some_and(|p| set.contains(names::item::POTION, p, world))
                     })
             }
             (Data::Bounds(levels), Event::ConstructBeacon(n)) => levels.matches(f64::from(*n)),
@@ -976,7 +994,7 @@ impl Conditions {
                 signal.matches(f64::from(*strength)) && entity(projectile, Some(p))
             }
             (Data::Loot(tables), Event::GenerateLoot(id)) => {
-                tables.contains("minecraft:loot_table", id, world)
+                tables.contains(names::registry::LOOT_TABLE, id, world)
             }
             (
                 Data::Lightning {

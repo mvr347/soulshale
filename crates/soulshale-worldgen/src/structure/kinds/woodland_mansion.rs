@@ -2,12 +2,11 @@
 //! (`MansionGrid`, `SimpleGrid`), the placement of walls, roofs, corridors and rooms
 //! (`MansionPiecePlacer`) and the template pieces with their chests and mobs.
 //!
-//! Mobs (evokers, vindicators, allays) are entities: only the random draws of their creation
-//! and `finalizeSpawn` are made, and the data marker they stand on is cleared as Vanilla does
-//! once the mob exists (assuming a difficulty other than peaceful and below hard, where
-//! `getSpecialMultiplier()` is 0).
+//! Mobs (evokers, vindicators, allays) are entities; the data marker they stand on is cleared as
+//! Vanilla does once the mob exists (assuming a difficulty other than peaceful).
 
 use soulshale_base::jcast;
+use soulshale_data::names;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -43,7 +42,7 @@ mod placer;
 pub use placer::*;
 
 /// `BuiltInLootTables.WOODLAND_MANSION`.
-const LOOT_TABLE: &str = "minecraft:chests/woodland_mansion";
+const LOOT_TABLE: &str = names::loot_table::CHESTS_WOODLAND_MANSION;
 
 /// Every template of `woodland_mansion/`.
 const TEMPLATES: [&str; 73] = [
@@ -182,7 +181,7 @@ impl StructureType for WoodlandMansionStructure {
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &BoundingBox,
         _chunk_pos: ChunkPos,
-        pieces: &mut [Box<dyn StructurePiece>],
+        pieces: &[Box<dyn StructurePiece>],
     ) {
         let Some(bounding_box) = create_bounding_box(pieces) else {
             return;
@@ -754,7 +753,7 @@ impl WoodlandMansionPiece {
         };
         Self {
             template: TemplatePiece::new(
-                "minecraft:wmp",
+                names::worldgen::structure_piece::WMP,
                 0,
                 name.to_owned(),
                 template,
@@ -794,17 +793,22 @@ impl StructurePiece for WoodlandMansionPiece {
     }
 
     fn post_process(
-        &mut self,
+        &self,
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &mut BoundingBox,
         _chunk_pos: ChunkPos,
         reference: BlockPos,
     ) {
         let rotation = self.template.settings.rotation;
-        self.template
-            .place(ctx, chunk_bb, reference, |marker, pos, ctx, chunk_bb| {
+        self.template.place(
+            ctx,
+            chunk_bb,
+            self.template.template_position,
+            reference,
+            |marker, pos, ctx, chunk_bb| {
                 handle_data_marker(rotation, marker, pos, ctx, chunk_bb);
-            });
+            },
+        );
     }
 }
 
@@ -839,10 +843,10 @@ fn handle_data_marker(
         return;
     }
     let (kind, count) = match marker {
-        "Mage" => ("minecraft:evoker", 1),
-        "Warrior" => ("minecraft:vindicator", 1),
+        "Mage" => (names::entity_type::EVOKER, 1),
+        "Warrior" => (names::entity_type::VINDICATOR, 1),
         "Group of Allays" => (
-            "minecraft:allay",
+            names::entity_type::ALLAY,
             ctx.level.random().next_int_bounded(3) + 1,
         ),
         _ => return,
@@ -856,18 +860,16 @@ fn handle_data_marker(
         f64::from(pos.z) + 0.5,
     );
     for _ in 0..count {
-        let random = ctx.level.random();
-        mob_finalize_spawn(random);
-        if marker == "Warrior" {
-            // `Vindicator.finalizeSpawn`: `populateDefaultEquipmentEnchantments` rolls for the
-            // main hand axe (`nextFloat() < 0.25 * specialMultiplier`); the armour slots are
-            // empty and roll nothing. The special multiplier is 0 below an effective difficulty
-            // of 2 (always on easy, where the goldens are recorded); the enchanting that may
-            // follow on harder difficulties is not ported.
-            random.next_float();
+        if !ctx.level.has_structure_mobs() {
+            let random = ctx.level.random();
+            mob_finalize_spawn(random);
+            if marker == "Warrior" {
+                // `Vindicator.finalizeSpawn` rolls for enchanting the axe.
+                random.next_float();
+            }
         }
         let mob = entity_tag(kind, x, y, z).with("PersistenceRequired", true);
-        ctx.level.add_fresh_entity(mob);
+        ctx.level.add_entity(mob, true);
         ctx.level.set_block(pos, BlockState::AIR, 2);
     }
 }

@@ -7,6 +7,7 @@ use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction};
 use soulshale_data::block::property::{COPPER_GOLEM_POSE, FACING};
 use soulshale_data::block::values::CopperGolemPose;
+use soulshale_data::names;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::EntityId;
@@ -136,15 +137,15 @@ pub fn init(m: &mut MobData) {
 /// The sounds by oxidation (`CopperGolemOxidationLevels`).
 pub fn sound(m: &MobData, what: &str) -> &'static str {
     match (golem(m).weather, what) {
-        (Weather::Weathered, "hurt") => "minecraft:entity.copper_golem_weathered.hurt",
-        (Weather::Weathered, "death") => "minecraft:entity.copper_golem_weathered.death",
-        (Weather::Weathered, _) => "minecraft:entity.copper_golem_weathered.step",
-        (Weather::Oxidized, "hurt") => "minecraft:entity.copper_golem_oxidized.hurt",
-        (Weather::Oxidized, "death") => "minecraft:entity.copper_golem_oxidized.death",
-        (Weather::Oxidized, _) => "minecraft:entity.copper_golem_oxidized.step",
-        (_, "hurt") => "minecraft:entity.copper_golem.hurt",
-        (_, "death") => "minecraft:entity.copper_golem.death",
-        _ => "minecraft:entity.copper_golem.step",
+        (Weather::Weathered, "hurt") => names::sound_event::ENTITY_COPPER_GOLEM_WEATHERED_HURT,
+        (Weather::Weathered, "death") => names::sound_event::ENTITY_COPPER_GOLEM_WEATHERED_DEATH,
+        (Weather::Weathered, _) => names::sound_event::ENTITY_COPPER_GOLEM_WEATHERED_STEP,
+        (Weather::Oxidized, "hurt") => names::sound_event::ENTITY_COPPER_GOLEM_OXIDIZED_HURT,
+        (Weather::Oxidized, "death") => names::sound_event::ENTITY_COPPER_GOLEM_OXIDIZED_DEATH,
+        (Weather::Oxidized, _) => names::sound_event::ENTITY_COPPER_GOLEM_OXIDIZED_STEP,
+        (_, "hurt") => names::sound_event::ENTITY_COPPER_GOLEM_HURT,
+        (_, "death") => names::sound_event::ENTITY_COPPER_GOLEM_DEATH,
+        _ => names::sound_event::ENTITY_COPPER_GOLEM_STEP,
     }
 }
 
@@ -202,7 +203,8 @@ fn can_turn_to_statue(t: &mut Tick<'_, '_>) -> bool {
 /// name; the golem is gone.
 fn turn_to_statue(t: &mut Tick<'_, '_>) {
     let pos = t.block_pos();
-    let Some(block) = soulshale_data::registry::BLOCK.id("minecraft:oxidized_copper_golem_statue")
+    let Some(block) =
+        soulshale_data::registry::BLOCK.id(names::block::OXIDIZED_COPPER_GOLEM_STATUE)
     else {
         return;
     };
@@ -216,21 +218,23 @@ fn turn_to_statue(t: &mut Tick<'_, '_>) {
     if let Some(s) = state.with(FACING, facing) {
         state = s;
     }
+    if !t.may_change_block(pos, state) {
+        return;
+    }
     t.cx.actions
         .push(WorldAction::SetBlock(pos, state, crate::level::update::ALL));
     let name = t.mob_ref().custom_name.clone();
     t.cx.actions.push(WorldAction::StatueName(pos, name));
     // `dropPreservedEquipment`.
-    let pos_v = t.pos();
     for slot in crate::mob::equipment::SLOTS {
         let m = t.mob();
         if m.equipment.drop_chance(slot) > 1.0 && !m.equipment.get(slot).is_empty() {
-            let stack = std::mem::take(&mut m.equipment.items[usize::from(slot.ordinal())]);
+            let (stack, equipped) = crate::equip::mob_swap_slot(m, slot, ItemStack::default());
+            equipped.emit_to(t.ents, t.env.out, t.id);
             crate::mob::equipment::spawn_at_location(t, stack, 0.0);
         }
     }
-    let _ = pos_v;
-    super::make_sound(t, "minecraft:entity.copper_golem_become_statue");
+    super::make_sound(t, names::sound_event::ENTITY_COPPER_GOLEM_BECOME_STATUE);
     let m = t.mob();
     m.removed = true;
     m.dead = true;
@@ -276,8 +280,8 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
     if ix.stack.is_empty() && !held.is_empty() {
         let player_pos = ix.ents.store.get(ix.player).map_or(pos, |e| e.pos());
         if let Some(m) = ix.ents.mob_mut(ix.target) {
-            m.equipment
-                .set(EquipmentSlot::MainHand, ItemStack::default());
+            crate::equip::mob_set_slot(m, EquipmentSlot::MainHand, ItemStack::default())
+                .emit_to(ix.ents, ix.env.out, ix.target);
         }
         // `detectEquipmentUpdates`.
         if let Some(e) = crate::mob::equipment::tracking_update(ix.ents, ix.target) {
@@ -301,7 +305,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
             .is_some_and(|d| d.tags.item(ix.stack.item, tag))
     };
     let block = soulshale_base::BlockPos::containing(pos.x, pos.y, pos.z);
-    if name == "minecraft:shears"
+    if name == names::item::SHEARS
         && ready_for_shearing(ix.level.game_data(), m)
         && crate::gameplay_actions::shear_ok(ix)
     {
@@ -316,9 +320,9 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         animal::hurt_held(ix.ents, ix.env, ix.player, ix.hand, 1);
         return Interaction::Success;
     }
-    if name == "minecraft:honeycomb" && g.next_weathering_tick != WAXED {
+    if name == names::item::HONEYCOMB && g.next_weathering_tick != WAXED {
         level_event(ix, 3003, block);
-        block_sound(ix, block, "minecraft:item.honeycomb.wax_on");
+        block_sound(ix, block, names::sound_event::ITEM_HONEYCOMB_WAX_ON);
         if let Some(m) = ix.ents.mob_mut(ix.target) {
             golem_mut(m).next_weathering_tick = WAXED;
         }
@@ -332,7 +336,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
             ix.ents,
             None,
             ix.target,
-            "minecraft:item.axe.scrape",
+            names::sound_event::ITEM_AXE_SCRAPE,
             SoundSource::Neutral,
             1.0,
             1.0,
@@ -351,7 +355,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
             ix.ents,
             None,
             ix.target,
-            "minecraft:item.axe.scrape",
+            names::sound_event::ITEM_AXE_SCRAPE,
             SoundSource::Neutral,
             1.0,
             1.0,
@@ -384,17 +388,17 @@ pub(crate) fn shear(
         ents,
         None,
         target,
-        "minecraft:entity.copper_golem.shear",
+        names::sound_event::ENTITY_COPPER_GOLEM_SHEAR,
         source,
         1.0,
         1.0,
     );
-    let antenna = ents
-        .mob_mut(target)
-        .map(|m| {
-            std::mem::take(&mut m.equipment.items[usize::from(EquipmentSlot::Saddle.ordinal())])
-        })
-        .unwrap_or_default();
+    let Some(m) = ents.mob_mut(target) else {
+        return;
+    };
+    let (antenna, equipped) =
+        crate::equip::mob_swap_slot(m, EquipmentSlot::Saddle, ItemStack::default());
+    equipped.emit_to(ents, env.out, target);
     // `detectEquipmentUpdates`.
     if let Some(e) = crate::mob::equipment::tracking_update(ents, target) {
         env.out.push(e);

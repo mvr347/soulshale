@@ -361,7 +361,7 @@ fn run(
 }
 
 /// Starts what the configuration asks of the log: `log-ips=false` leaves IP addresses out,
-/// `logging.file` writes `logs/latest.log`. The configuration, if it is valid.
+/// `logging.file` writes `logs/latest.log`, `logging.keep-days` deletes old archives. The configuration, if it is valid.
 fn start_logging(dir: &Path) -> Option<soulshale_config::Config> {
     // An invalid configuration is reported by the server start; the file stays on then.
     let config = soulshale_config::Config::peek(dir).ok();
@@ -369,7 +369,10 @@ fn start_logging(dir: &Path) -> Option<soulshale_config::Config> {
         logger::hide_ips();
     }
     if config.as_ref().is_none_or(|c| c.server.logging.file) {
-        logger::start_file(dir);
+        logger::start_file(
+            dir,
+            config.as_ref().map_or(0, |c| c.server.logging.keep_days),
+        );
         // A fatal crash (also a Windows access violation or stack overflow) ends the process
         // before the writer gets its line: the crash handler appends it itself.
         soulshale_plugin_host::crash::log_fatal_to(&dir.join("logs").join("latest.log"));
@@ -434,10 +437,14 @@ impl Signals {
     }
 }
 
-/// `Soulshale <version> (Minecraft <id>, <commit>)`.
+/// `Soulshale <version> (Minecraft <id>, <commit>)`, for a development build with its tag
+/// after the commit (`SOULSHALE_DEV_BUILD`).
 fn version() -> String {
+    let dev = option_env!("SOULSHALE_DEV_BUILD")
+        .map(|tag| format!(", {tag}"))
+        .unwrap_or_default();
     format!(
-        "Soulshale {} (Minecraft {}, {})",
+        "Soulshale {} (Minecraft {}, {}{dev})",
         env!("CARGO_PKG_VERSION"),
         soulshale_data::version::VERSION_ID,
         env!("SOULSHALE_COMMIT")

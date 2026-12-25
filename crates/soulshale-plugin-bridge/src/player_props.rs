@@ -78,7 +78,7 @@ pub(super) fn env<'a>(
         world,
         level,
         global,
-        others: Vec::new(),
+        others: soulshale_command_exec::OtherLevels::none(),
     }
 }
 
@@ -191,6 +191,7 @@ fn set_player_weather(w: &mut PluginWorld<'_>, id: EntityId, value: f64) -> Resu
         1 => Some(false),
         _ => Some(true),
     };
+    let joined = w.0.ports()?.join_weather();
     let uuid =
         w.0.entities()
             .store
@@ -209,8 +210,8 @@ fn set_player_weather(w: &mut PluginWorld<'_>, id: EntityId, value: f64) -> Resu
     {
         let packets = match weather {
             Some(downfall) => w.1.own_weather(downfall),
-            None if w.0.join_weather().is_empty() => w.1.own_weather(false),
-            None => w.0.join_weather(),
+            None if joined.is_empty() => w.1.own_weather(false),
+            None => joined,
         };
         for packet in &packets {
             sink.send(packet);
@@ -241,25 +242,33 @@ pub(super) fn player_set(
             return Ok(());
         }
         prop::MAX_HEALTH => return Err(status::INVALID_ARGUMENT),
-        prop::PLAYER_WALK_SPEED => {
-            // CraftBukkit's `setWalkSpeed`: the walking speed is the movement speed base too.
-            let speed = float(value, -1.0..=1.0)?;
-            let entities = w.0.entities_mut();
-            let p = entities.player_mut(id).ok_or(status::NOT_FOUND)?;
-            p.survival.abilities.walking_speed = speed;
-            soulshale_game::player::send_abilities(p.connection.sink.as_ref(), &p.survival);
-            return soulshale_game::effect::attribute_map::set_base(
-                entities,
-                id,
-                soulshale_game::effect::attribute::Attribute::MOVEMENT_SPEED,
-                f64::from(speed),
-                false,
-            )
-            .map_err(|_| status::ERROR);
-        }
         _ => {}
     }
     set_live_player(w.0.entities_mut(), id, key, value)
+}
+
+/// Whether [`set_live_player`] sets the property from the player's own data; the others need
+/// its whole world (game mode, time, weather, death) or are entity properties.
+pub(super) fn live_player_key(key: u32) -> bool {
+    matches!(
+        key,
+        prop::HEALTH
+            | prop::PLAYER_FOOD
+            | prop::PLAYER_SATURATION
+            | prop::PLAYER_EXHAUSTION
+            | prop::PLAYER_XP_LEVEL
+            | prop::PLAYER_XP_PROGRESS
+            | prop::PLAYER_XP_TOTAL
+            | prop::PLAYER_FLYING
+            | prop::PLAYER_MAY_FLY
+            | prop::PLAYER_FLY_SPEED
+            | prop::PLAYER_WALK_SPEED
+            | prop::PLAYER_SELECTED_SLOT
+            | prop::AIR
+            | prop::FIRE_TICKS
+            | prop::PLAYER_SLEEPING_IGNORED
+            | prop::NO_DAMAGE_TICKS
+    )
 }
 
 pub(super) fn set_live_player(
@@ -301,6 +310,20 @@ pub(super) fn set_live_player(
             s.abilities.flying_speed = float(value, -1.0..=1.0)?;
             soulshale_game::player::send_abilities(p.connection.sink.as_ref(), s);
         }
+        prop::PLAYER_WALK_SPEED => {
+            // CraftBukkit's `setWalkSpeed`: the walking speed is the movement speed base too.
+            let speed = float(value, -1.0..=1.0)?;
+            s.abilities.walking_speed = speed;
+            soulshale_game::player::send_abilities(p.connection.sink.as_ref(), s);
+            return soulshale_game::effect::attribute_map::set_base(
+                entities,
+                id,
+                soulshale_game::effect::attribute::Attribute::MOVEMENT_SPEED,
+                f64::from(speed),
+                false,
+            )
+            .map_err(|_| status::ERROR);
+        }
         prop::PLAYER_SELECTED_SLOT => {
             let slot = whole(value, 0..=8)?;
             p.inventory.selected = usize::try_from(slot).map_err(|_| status::INVALID_ARGUMENT)?;
@@ -325,6 +348,22 @@ pub(super) fn set_live_player(
 
 /// Updates shared by whole-world and synchronous play callbacks. Returns whether the
 /// entity tracker must send updated metadata. Death needs the whole player's death path.
+/// Whether [`set_survival`] sets `key`.
+pub(super) fn survival_key(key: u32) -> bool {
+    matches!(
+        key,
+        prop::HEALTH
+            | prop::PLAYER_FOOD
+            | prop::PLAYER_SATURATION
+            | prop::PLAYER_EXHAUSTION
+            | prop::PLAYER_XP_LEVEL
+            | prop::PLAYER_XP_PROGRESS
+            | prop::PLAYER_XP_TOTAL
+            | prop::PLAYER_DEATH_SCORE
+            | prop::PLAYER_EXP_COOLDOWN
+    )
+}
+
 pub(super) fn set_survival(
     s: &mut soulshale_game::survival::Survival,
     key: u32,
@@ -355,21 +394,72 @@ pub(super) fn set_survival(
         }
         // CraftBukkit's `setTotalExperience`: the total alone (the score on the death screen).
         prop::PLAYER_XP_TOTAL => s.xp.total = whole(value, 0..=i32::MAX)?,
+        prop::PLAYER_DEATH_SCORE => s.score = whole(value, i32::MIN..=i32::MAX)?,
+        prop::PLAYER_EXP_COOLDOWN => s.take_xp_delay = whole(value, 0..=i32::MAX)?,
         _ => return Err(status::WRONG_OWNER),
     }
     Ok(false)
 }
 
-/// `/gamemode` on one player of this world, with the plugins' change event: `ERROR` when a
-/// plugin refused the change.
-fn set_game_mode(w: &mut PluginWorld<'_>, id: EntityId, value: f64) -> Result<()> {
-    let mode = match u32::try_from(whole(value, 0..=3)?) {
+fn game_mode_of(value: f64) -> Result<GameMode> {
+    Ok(match u32::try_from(whole(value, 0..=3)?) {
         Ok(game_mode::SURVIVAL) => GameMode::Survival,
         Ok(game_mode::CREATIVE) => GameMode::Creative,
         Ok(game_mode::ADVENTURE) => GameMode::Adventure,
         Ok(game_mode::SPECTATOR) => GameMode::Spectator,
         _ => return Err(status::INVALID_ARGUMENT),
-    };
+    })
+}
+
+/// [`set_game_mode`] of the player whose own event `w` is, at once on its lent data.
+/// `WRONG_OWNER` for what needs the player in its world: other events, and a spectator that
+/// leaves its vehicle or stops using an item.
+pub(super) fn set_acting_game_mode(
+    w: &mut super::LevelView<'_>,
+    player: u128,
+    value: f64,
+) -> Result<()> {
+    let mode = game_mode_of(value)?;
+    let frame = w
+        .packet_frame
+        .filter(|_| {
+            w.play()
+                .is_some_and(soulshale_game::hooks::LentPlay::sets_game_mode)
+        })
+        .ok_or(status::WRONG_OWNER)?;
+    let lent = w.lent_attributes(player).ok_or(status::WRONG_OWNER)?;
+    let from = lent.game_mode;
+    if from == mode {
+        return Ok(());
+    }
+    let using = lent.survival.using_item.is_some();
+    let entities = w.entities()?;
+    let id = player_id(entities, player)?;
+    if mode == GameMode::Spectator && (using || entities.vehicle_of(id).is_some()) {
+        return Err(status::WRONG_OWNER);
+    }
+    if !super::game_mode_change(frame, Some(w), player, from, mode) {
+        return Err(status::ERROR);
+    }
+    let parts = frame.parts();
+    let (sink, _) = parts
+        .roster
+        .players
+        .connection(crate::player_list::Uuid(player))
+        .ok_or(status::NOT_FOUND)?;
+    let broadcast = &mut || exec::broadcast_game_mode(&parts, player, mode);
+    let play = w.play_mut().ok_or(status::WRONG_OWNER)?;
+    if play.set_game_mode(mode, &*sink, broadcast) {
+        Ok(())
+    } else {
+        Err(status::WRONG_OWNER)
+    }
+}
+
+/// `/gamemode` on one player of this world, with the plugins' change event: `ERROR` when a
+/// plugin refused the change.
+fn set_game_mode(w: &mut PluginWorld<'_>, id: EntityId, value: f64) -> Result<()> {
+    let mode = game_mode_of(value)?;
     let target = soulshale_command_exec::local_target(w.0.entities(), w.0.id(), id)
         .ok_or(status::NOT_FOUND)?;
     if target.game_mode == mode {

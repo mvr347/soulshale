@@ -22,6 +22,8 @@ pub trait Files {
     /// Makes `options` create a file only its owner may read and write, where the target has
     /// such permissions.
     fn owner_only(options: &mut OpenOptions);
+    /// Makes `options` open a symbolic link itself or fail, where the target has such a flag.
+    fn no_follow(options: &mut OpenOptions);
     /// Lets only the owner into the folder `path`, where the target has such permissions.
     fn restrict_dir(path: &Path) -> io::Result<()>;
     /// Whether every user of the machine may read the file of `metadata`.
@@ -32,8 +34,12 @@ pub trait Files {
     fn copy_owner(like: &Metadata, file: &Path);
     /// Bytes free on the disk of the existing path `path`, where the target tells.
     fn free_space(path: &Path) -> Option<u64>;
+    /// Waits for the exclusive lock of `file`.
+    fn lock(file: &File) -> io::Result<()>;
     /// Takes the exclusive lock of `file` for this process without waiting.
     fn try_lock(file: &File) -> Result<(), TryLockError>;
+    /// Releases the lock of `file` at once.
+    fn unlock(file: &File) -> io::Result<()>;
     /// The archive whose files the target serves as the read-only folder `dir`, where it has
     /// such folders ([`folder_archive`]).
     fn folder_archive(_dir: &Path) -> Option<PathBuf> {
@@ -61,6 +67,23 @@ pub fn owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
     options
 }
 
+/// Opens the file `path` for reading unless it is a symbolic link (or no plain file): for a
+/// folder somebody else writes to.
+pub fn open_plain(path: &Path) -> io::Result<File> {
+    let refused = || io::Error::new(io::ErrorKind::InvalidInput, "it is a link or no plain file");
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(refused());
+    }
+    let mut options = OpenOptions::new();
+    <Current as Files>::no_follow(options.read(true));
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(refused())
+    }
+}
+
 /// Lets only the owner into the folder `path` (mode 700 on Unix).
 pub fn restrict_dir(path: &Path) -> io::Result<()> {
     <Current as Files>::restrict_dir(path)
@@ -84,10 +107,21 @@ pub fn copy_owner(like: &Metadata, file: &Path) {
     <Current as Files>::copy_owner(like, file);
 }
 
+/// Waits for the exclusive lock of `file` where the host allows shared folders.
+pub fn lock(file: &File) -> io::Result<()> {
+    <Current as Files>::lock(file)
+}
+
 /// Takes the exclusive lock of `file` for this process without waiting (`session.lock`). Where
 /// the target has no file locks, the host gives the folder to one server and this succeeds.
 pub fn try_lock(file: &File) -> Result<(), TryLockError> {
     <Current as Files>::try_lock(file)
+}
+
+/// Releases the lock of `file` at once. Closing the file alone keeps it locked as long as a
+/// child process that is just starting still has its copy of the open file.
+pub fn unlock(file: &File) -> io::Result<()> {
+    <Current as Files>::unlock(file)
 }
 
 /// Where the target serves folders straight from a ZIP archive of stored (uncompressed) entries:

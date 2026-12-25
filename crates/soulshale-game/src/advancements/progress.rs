@@ -16,6 +16,9 @@ use super::Advancements;
 use super::trigger::{Event, TRIGGERS, TriggerContext, TriggerKind};
 use crate::inventory::PlayerInventory;
 use crate::item::ItemStack;
+use crate::state::advancements::progress::Listeners;
+use crate::state::menu::container::ContainerMenu;
+use crate::state::menu::container::kind::MenuKind;
 
 /// `VISIBILITY_DEPTH`: how many ancestors decide the visibility of an unfinished advancement.
 const VISIBILITY_DEPTH: usize = 2;
@@ -48,7 +51,10 @@ pub enum Grant {
     Revoke,
 }
 
-pub use crate::state::advancements::progress::{GrantFn, GrantGate, PlayerAdvancements};
+use crate::state::advancements::progress::Paused;
+pub use crate::state::advancements::progress::{
+    AwardEvents, AwardWorld, Completed, DoneFn, DoneGate, GrantFn, GrantGate, PlayerAdvancements,
+};
 
 impl std::fmt::Debug for GrantGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -56,25 +62,66 @@ impl std::fmt::Debug for GrantGate {
     }
 }
 
+impl std::fmt::Debug for DoneGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DoneGate")
+    }
+}
+
 impl PlayerAdvancements {
     /// `load`: the progress file (if any), then the listeners of everything unfinished.
     pub fn load(set: Arc<Advancements>, json: Option<&str>) -> PlayerAdvancements {
-        let mut me = PlayerAdvancements {
-            visible: vec![false; set.len()],
+        let mut me = Self::load_unshared(set, json);
+        let fresh = me
+            .set
+            .fresh_listeners
+            .get_or_init(|| Self::load_unshared(Arc::clone(&me.set), None).listeners);
+        // Thousands of criteria per player: the triggers nothing changed for are shared.
+        for (mine, fresh) in me.listeners.iter_mut().zip(fresh) {
+            let own = Arc::try_unwrap(std::mem::take(&mut mine.shared))
+                .unwrap_or_else(|shared| (*shared).clone());
+            *mine = Listeners::rebased(own, &fresh.shared);
+        }
+        me
+    }
+
+    /// Moves the progress out; what stays here has none and listens to nothing.
+    pub(crate) fn take(&mut self) -> PlayerAdvancements {
+        let empty = PlayerAdvancements::none(Arc::clone(&self.set));
+        std::mem::replace(self, empty)
+    }
+
+    /// No progress, no listeners.
+    fn none(set: Arc<Advancements>) -> PlayerAdvancements {
+        PlayerAdvancements {
             set,
             progress: FxHashMap::default(),
+            visible: Vec::new(),
             changed: BTreeSet::new(),
             roots_to_update: BTreeSet::new(),
             first_packet: true,
             selected_tab: None,
-            listeners: vec![BTreeSet::new(); TRIGGERS.len()],
-            listener_peak: vec![0; TRIGGERS.len()],
+            listeners: Vec::new(),
+            listener_peak: Vec::new(),
             events: Vec::new(),
             completed: Vec::new(),
             seen_inventory: Vec::new(),
+            seen_menu: None,
             combat: Vec::new(),
             explosion_cause: None,
             grant_gate: None,
+            done_gate: None,
+            paused: Vec::new(),
+        }
+    }
+
+    /// [`load`](Self::load) with listeners of the player's own.
+    fn load_unshared(set: Arc<Advancements>, json: Option<&str>) -> PlayerAdvancements {
+        let mut me = PlayerAdvancements {
+            visible: vec![false; set.len()],
+            listeners: (0..TRIGGERS.len()).map(|_| Listeners::default()).collect(),
+            listener_peak: vec![0; TRIGGERS.len()],
+            ..PlayerAdvancements::none(set)
         };
         if let Some(json) = json {
             me.apply_json(json);
@@ -181,6 +228,37 @@ impl PlayerAdvancements {
         out
     }
 
+    /// Writes the obtained criteria as the members of a JSON object, in no particular order: an
+    /// object per advancement with progress, its criteria with when they were obtained (epoch
+    /// milliseconds).
+    pub fn write_members(&self, out: &mut String) {
+        let mut comma = "";
+        for (&index, times) in &self.progress {
+            let Some(a) = self.set.get(index) else {
+                continue;
+            };
+            let mut obtained = a.criteria.iter().zip(times.iter());
+            let mut obtained = std::iter::from_fn(|| {
+                obtained.find_map(|(c, time)| Some((c.name.as_str(), (*time)?)))
+            });
+            let Some(mut next) = obtained.next() else {
+                continue;
+            };
+            let _ = write!(out, "{comma}\"{}\":{{", a.id);
+            comma = ",";
+            loop {
+                push_json_string(out, next.0);
+                let _ = write!(out, ":{}", next.1);
+                let Some(more) = obtained.next() else {
+                    break;
+                };
+                out.push(',');
+                next = more;
+            }
+            out.push('}');
+        }
+    }
+
     /// The advancements.
     pub fn advancements(&self) -> &Arc<Advancements> {
         &self.set
@@ -237,13 +315,18 @@ impl PlayerAdvancements {
     /// `award`: grants a criterion; returns whether it changed. A completed advancement is
     /// queued for its rewards and announcement ([`take_completed`](Self::take_completed)).
     pub fn award(&mut self, index: u32, criterion: u16) -> bool {
+        self.award_in(index, criterion, None)
+    }
+
+    /// [`Self::award`] whose events fire through `events`.
+    pub fn award_in(&mut self, index: u32, criterion: u16, events: AwardEvents<'_>) -> bool {
         let was_done = self.is_done(index);
         let mut result = self.set_time(index, criterion, Some(now_millis()));
         if result
             && let Some(gate) = &self.grant_gate
             && let Some(a) = self.set.get(index)
             && let Some(c) = a.criteria.get(usize::from(criterion))
-            && !(gate.0)(&a.id, &c.name)
+            && !(gate.0)(events, &a.id, &c.name)
         {
             // Paper's `revokeProgress` of a cancelled grant.
             self.set_time(index, criterion, None);
@@ -253,7 +336,13 @@ impl PlayerAdvancements {
             self.unregister_listeners(index);
             self.changed.insert(index);
             if !was_done && self.is_done(index) {
-                self.completed.push(index);
+                // `award`: the advancement is done right after its criterion.
+                let announced = self
+                    .done_gate
+                    .as_ref()
+                    .zip(self.set.get(index))
+                    .map(|(gate, a)| (gate.0)(events, a));
+                self.completed.push((index, announced));
             }
         }
         if !was_done && self.is_done(index) {
@@ -279,6 +368,11 @@ impl PlayerAdvancements {
     /// `AdvancementCommands.Action.perform`: grants the remaining or revokes the completed
     /// criteria; whether the advancement was not done (grant) or had progress (revoke).
     pub fn perform(&mut self, action: Grant, index: u32) -> bool {
+        self.perform_in(action, index, None)
+    }
+
+    /// [`Self::perform`] whose award events fire through `events`.
+    pub fn perform_in(&mut self, action: Grant, index: u32, events: AwardEvents<'_>) -> bool {
         let count = self.set.get(index).map_or(0, |a| a.criteria.len());
         let criteria = (0..count).filter_map(|c| u16::try_from(c).ok());
         match action {
@@ -288,7 +382,7 @@ impl PlayerAdvancements {
                 }
                 for c in criteria {
                     if !self.criterion_done(index, c) {
-                        self.award(index, c);
+                        self.award_in(index, c, events);
                     }
                 }
                 true
@@ -314,6 +408,15 @@ impl PlayerAdvancements {
 
     /// The completed advancements whose rewards and announcements are due.
     pub fn take_completed(&mut self) -> Vec<u32> {
+        self.take_completed_announced()
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// [`take_completed`](Self::take_completed) with the announcements the [`DoneGate`]
+    /// decided at the completions.
+    pub fn take_completed_announced(&mut self) -> Vec<Completed> {
         std::mem::take(&mut self.completed)
     }
 
@@ -355,7 +458,7 @@ impl PlayerAdvancements {
             if (done || self.criterion_done(index, c))
                 && let Some(l) = self.listeners.get_mut(kind)
             {
-                l.remove(&(index, c));
+                l.remove((index, c));
                 // `removeListener` drops the emptied map; the next one starts small.
                 if l.is_empty()
                     && let Some(peak) = self.listener_peak.get_mut(kind)
@@ -411,44 +514,163 @@ impl PlayerAdvancements {
         inventory: &PlayerInventory,
         events: Option<crate::inventory_events::PlayerHooks<'_>>,
     ) {
-        let slots = inventory
-            .items
-            .iter()
-            .chain(inventory.armor.iter())
-            .chain(std::iter::once(&inventory.offhand));
+        if let Some((hooks, uuid, world)) = events {
+            let mut changes = self.inventory_changes(inventory);
+            let world = world.with_player(uuid, inventory);
+            fire_slot_changes(hooks, world, uuid, inventory, &mut changes);
+            self.inventory_changed(inventory, &changes);
+            return;
+        }
         self.seen_inventory.resize(SLOTS, ItemStack::EMPTY);
+        let opened = self.see_menu(inventory);
+        let silent = opened
+            && inventory
+                .container
+                .as_deref()
+                .is_some_and(broadcasts_when_built);
         let listens = self.listens(TriggerKind::INVENTORY_CHANGED);
-        for (index, (seen, now)) in self.seen_inventory.iter_mut().zip(slots).enumerate() {
+        let hidden = if hides_inventory(inventory) {
+            MAIN_SLOTS
+        } else {
+            0
+        };
+        let compared = self.seen_inventory.iter_mut().zip(slots(inventory));
+        for (index, (seen, now)) in compared.enumerate().skip(hidden) {
+            // A menu that opens shows its listener every filled slot of the inventory anew.
+            if opened && index < MAIN_SLOTS && (listens || silent) {
+                *seen = if silent {
+                    now.clone()
+                } else {
+                    ItemStack::EMPTY
+                };
+            }
             if !crate::item::matches(seen, now) {
-                let old = std::mem::replace(seen, now.clone());
-                let advance = events.is_none_or(|(hooks, uuid)| {
-                    let slot = crate::inventory::menu_slot_of(index)
-                        .and_then(|s| i32::try_from(s).ok())
-                        .unwrap_or(-1);
-                    let kind = crate::hooks::EventKind::InventorySlotChange;
-                    crate::inventory_events::slot_change(hooks, kind, uuid, slot, &old, now)
-                });
-                if listens && advance {
+                *seen = now.clone();
+                if listens {
                     self.events.push(Event::InventoryChanged(now.clone()));
                 }
             }
         }
     }
 
-    /// Whether events wait for [`process`](Self::process).
-    pub fn has_events(&self) -> bool {
-        !self.events.is_empty()
+    /// The first half of [`Self::check_inventory`]: the slots that changed since the last
+    /// call, in the inventory menu's slot order, for their events ([`fire_slot_changes`]) and
+    /// then [`Self::inventory_changed`]. A menu opened since then reports every filled slot it
+    /// shows as new (`ServerPlayer.initMenu` adds the listener to a menu whose `lastSlots` are
+    /// empty), except the menus that broadcast before the listener is added.
+    pub fn inventory_changes(&mut self, inventory: &PlayerInventory) -> Vec<SlotChange> {
+        self.seen_inventory.resize(SLOTS, ItemStack::EMPTY);
+        let opened = self.see_menu(inventory);
+        let hidden = hides_inventory(inventory);
+        let silent = opened
+            && inventory
+                .container
+                .as_deref()
+                .is_some_and(broadcasts_when_built);
+        let mut changes = Vec::new();
+        for index in menu_order() {
+            let shown = index < MAIN_SLOTS;
+            if shown && hidden {
+                continue;
+            }
+            let (Some(seen), Some(now)) = (
+                self.seen_inventory.get_mut(index),
+                stack_at(inventory, index),
+            ) else {
+                continue;
+            };
+            if shown && opened {
+                *seen = if silent {
+                    now.clone()
+                } else {
+                    ItemStack::EMPTY
+                };
+            }
+            if !crate::item::matches(seen, now) {
+                let old = std::mem::replace(seen, now.clone());
+                changes.push(SlotChange {
+                    index,
+                    old,
+                    advance: true,
+                });
+            }
+        }
+        changes
     }
 
-    /// Evaluates the queued events, then `extra`.
+    /// Notes the menu `inventory` shows now: whether it opened since the last call.
+    fn see_menu(&mut self, inventory: &PlayerInventory) -> bool {
+        let id = inventory.container.as_ref().map(|m| m.state.container_id);
+        std::mem::replace(&mut self.seen_menu, id) != id && id.is_some()
+    }
+
+    /// The second half of [`Self::check_inventory`]: `inventory_changed` of each change its
+    /// event left in.
+    pub fn inventory_changed(&mut self, inventory: &PlayerInventory, changes: &[SlotChange]) {
+        if changes.is_empty() || !self.listens(TriggerKind::INVENTORY_CHANGED) {
+            return;
+        }
+        for change in changes.iter().filter(|c| c.advance) {
+            if let Some(now) = stack_at(inventory, change.index) {
+                self.events.push(Event::InventoryChanged(now.clone()));
+            }
+        }
+    }
+
+    /// Whether events wait for [`process`](Self::process), also those after a completion.
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty() || !self.paused.is_empty()
+    }
+
+    /// Evaluates the queued events, then `extra`. Stops right after an award that completes
+    /// an advancement: Vanilla's `award` grants its rewards there, before the next criterion,
+    /// so the caller gives them ([`take_completed_announced`](Self::take_completed_announced))
+    /// and calls again for the rest. Events queued meanwhile (by the rewards) run first, as
+    /// Vanilla's triggers run inside the rewards.
     pub fn process(
         &mut self,
         game_data: Option<&soulshale_gamedata::GameData>,
         extra: impl IntoIterator<Item = Event>,
         ctx: &TriggerContext<'_>,
     ) {
-        for event in std::mem::take(&mut self.events).into_iter().chain(extra) {
-            self.fire(game_data, &event, ctx);
+        let mut fresh = std::mem::take(&mut self.events);
+        fresh.extend(extra);
+        if !fresh.is_empty() {
+            self.paused.push(Paused {
+                awards: Vec::new().into_iter(),
+                events: fresh.into_iter(),
+            });
+        }
+        while let Some(mut rest) = self.paused.pop() {
+            while let Some((a, c)) = rest.awards.next() {
+                if self.award_completes(a, c, ctx.events) {
+                    self.pause(rest);
+                    return;
+                }
+            }
+            while let Some(event) = rest.events.next() {
+                rest.awards = self.matched(game_data, &event, ctx).into_iter();
+                while let Some((a, c)) = rest.awards.next() {
+                    if self.award_completes(a, c, ctx.events) {
+                        self.pause(rest);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`award`](Self::award); whether it completed the advancement.
+    fn award_completes(&mut self, index: u32, criterion: u16, events: AwardEvents<'_>) -> bool {
+        let before = self.completed.len();
+        self.award_in(index, criterion, events);
+        self.completed.len() > before
+    }
+
+    /// Keeps what [`process`](Self::process) has left after a completion.
+    fn pause(&mut self, rest: Paused) {
+        if rest.awards.len() > 0 || rest.events.len() > 0 {
+            self.paused.push(rest);
         }
     }
 
@@ -459,11 +681,24 @@ impl PlayerAdvancements {
         event: &Event,
         ctx: &TriggerContext<'_>,
     ) {
+        for (a, c) in self.matched(data, event, ctx) {
+            self.award_in(a, c, ctx.events);
+        }
+    }
+
+    /// The listening criteria the event meets, in the order `trigger` awards them: all are
+    /// matched before the first award.
+    fn matched(
+        &self,
+        data: Option<&soulshale_gamedata::GameData>,
+        event: &Event,
+        ctx: &TriggerContext<'_>,
+    ) -> Vec<(u32, u16)> {
         let Some(listeners) = self.listeners.get(event.kind().index()) else {
-            return;
+            return Vec::new();
         };
         if listeners.is_empty() {
-            return;
+            return Vec::new();
         }
         let set = Arc::clone(&self.set);
         // The player predicates read this progress as it is before the awards.
@@ -474,7 +709,6 @@ impl PlayerAdvancements {
         let ctx = ctx.with_world(&world);
         let mut matched: Vec<(u32, u16)> = listeners
             .iter()
-            .copied()
             .filter(|&(a, c)| {
                 set.get(a)
                     .and_then(|a| a.criteria.get(usize::from(c)))
@@ -499,9 +733,7 @@ impl PlayerAdvancements {
                 })
             });
         }
-        for (a, c) in matched {
-            self.award(a, c);
-        }
+        matched
     }
 
     /// `evaluateVisibility` of the tree under `index`; returns whether it or a descendant is
@@ -660,6 +892,108 @@ impl soulshale_gamedata::advancements::predicate::AdvancementProgress for Player
     }
 }
 
+/// The inventory's slots in the order [`PlayerAdvancements::check_inventory`] compares them.
+fn slots(inventory: &PlayerInventory) -> impl Iterator<Item = &ItemStack> {
+    inventory
+        .items
+        .iter()
+        .chain(inventory.armor.iter())
+        .chain(std::iter::once(&inventory.offhand))
+}
+
+/// The main inventory's slots, the ones an open menu shows below its own.
+const MAIN_SLOTS: usize = 36;
+/// The first of them, the hotbar.
+const HOTBAR_SLOTS: usize = 9;
+
+/// The indices of [`slots`] in the inventory menu's slot order: the armour from the helmet
+/// down, the storage rows, the hotbar, the off hand.
+fn menu_order() -> impl Iterator<Item = usize> {
+    (MAIN_SLOTS..SLOTS - 1)
+        .rev()
+        .chain(HOTBAR_SLOTS..MAIN_SLOTS)
+        .chain(0..HOTBAR_SLOTS)
+        .chain(std::iter::once(SLOTS - 1))
+}
+
+/// The stack at an index of [`slots`].
+fn stack_at(inventory: &PlayerInventory, index: usize) -> Option<&ItemStack> {
+    match index.checked_sub(MAIN_SLOTS) {
+        None => inventory.items.get(index),
+        Some(armor) if armor < inventory.armor.len() => inventory.armor.get(armor),
+        Some(_) => (index == SLOTS - 1).then_some(&inventory.offhand),
+    }
+}
+
+/// Whether the open menu has no slots of the player's inventory (the lectern's): the listener
+/// hears of their changes once it closed.
+fn hides_inventory(inventory: &PlayerInventory) -> bool {
+    inventory
+        .container
+        .as_ref()
+        .is_some_and(|m| m.kind == MenuKind::Lectern)
+}
+
+/// Whether the menu calls `broadcastChanges` before `initMenu` adds the player's listener
+/// (the constructor of the crafter's menu, the result computed for the empty inputs of the
+/// others): the listener never hears of the slots filled by then.
+fn broadcasts_when_built(menu: &ContainerMenu) -> bool {
+    match menu.kind {
+        MenuKind::Anvil
+        | MenuKind::Stonecutter
+        | MenuKind::Smithing
+        | MenuKind::Grindstone
+        | MenuKind::CartographyTable => true,
+        // A plugin container shown as one is a plain menu.
+        MenuKind::Crafter => menu.shared.is_none(),
+        _ => false,
+    }
+}
+
+/// A slot of the inventory that changed since the last check
+/// ([`PlayerAdvancements::inventory_changes`]).
+#[derive(Clone, Debug)]
+pub struct SlotChange {
+    /// The slot in [`PlayerAdvancements::check_inventory`]'s order.
+    index: usize,
+    /// The stack before.
+    old: ItemStack,
+    /// Whether it triggers `inventory_changed` (its event may leave it out).
+    advance: bool,
+}
+
+/// Paper's `PlayerInventorySlotChangeEvent` of each of `changes` (the inventory now: `inventory`)
+/// of the player `uuid`, its handlers reading `world`: whether each still advances.
+pub fn fire_slot_changes(
+    hooks: &dyn crate::hooks::GameHooks,
+    world: crate::hooks::HookWorld<'_>,
+    uuid: u128,
+    inventory: &PlayerInventory,
+    changes: &mut [SlotChange],
+) {
+    let kind = crate::hooks::EventKind::InventorySlotChange;
+    for change in changes {
+        let Some(now) = stack_at(inventory, change.index) else {
+            continue;
+        };
+        let slot = crate::inventory::menu_slot_of(change.index)
+            .and_then(|s| i32::try_from(s).ok())
+            .unwrap_or(-1);
+        change.advance =
+            crate::inventory_events::slot_change(hooks, world, kind, uuid, slot, &change.old, now);
+    }
+}
+/// Appends a JSON string; a name without characters to escape as it is.
+fn push_json_string(out: &mut String, s: &str) {
+    if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    } else {
+        let _ = write!(out, "{}", serde_json::Value::from(s));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -703,6 +1037,29 @@ mod tests {
     }
 
     #[test]
+    fn players_without_progress_share_listeners_until_one_awards() {
+        let set = set();
+        let root = set.index("minecraft:root").unwrap();
+        let mut a = PlayerAdvancements::load(Arc::clone(&set), None);
+        let b = PlayerAdvancements::load(Arc::clone(&set), None);
+        let tick = TriggerKind::TICK.index();
+        assert!(Arc::ptr_eq(
+            &a.listeners.get(tick).unwrap().shared,
+            &b.listeners.get(tick).unwrap().shared
+        ));
+        assert!(a.award(root, 0));
+        assert!(!a.listens(TriggerKind::TICK) && b.listens(TriggerKind::TICK));
+        let json = a.to_json();
+        let back = PlayerAdvancements::load(Arc::clone(&set), Some(&json));
+        assert!(!back.listens(TriggerKind::TICK));
+        let impossible = TriggerKind::IMPOSSIBLE.index();
+        assert!(Arc::ptr_eq(
+            &back.listeners.get(impossible).unwrap().shared,
+            &b.listeners.get(impossible).unwrap().shared
+        ));
+    }
+
+    #[test]
     fn award_visibility_and_save() {
         let set = set();
         let root = set.index("minecraft:root").unwrap();
@@ -727,6 +1084,13 @@ mod tests {
         // A hidden advancement stays hidden until it is done.
         let packet = p.flush(false).unwrap();
         assert!(packet.added.is_empty() && packet.progress.len() == 1);
+        let mut members = String::new();
+        p.write_members(&mut members);
+        let members: serde_json::Value = serde_json::from_str(&format!("{{{members}}}")).unwrap();
+        assert_eq!(members.as_object().unwrap().len(), 2);
+        let obtained = |path| members.pointer(path).and_then(serde_json::Value::as_i64);
+        assert_eq!(obtained("/minecraft:root/x"), p.criterion_time(root, 0));
+        assert!(obtained("/minecraft:child/b").is_some());
         let json = p.to_json();
         let back = PlayerAdvancements::load(Arc::clone(&set), Some(&json));
         assert!(back.is_done(root) && back.is_done(child) && !back.is_done(secret));
@@ -744,6 +1108,121 @@ mod tests {
                 .tab
                 .is_none()
         );
+    }
+
+    /// Paper's done event fires right after the criterion that completes an advancement
+    /// (`PlayerAdvancements.award`), once per completion; each completion is due for its
+    /// rewards once, with the announcement the event decided.
+    #[test]
+    fn done_follows_its_completing_criterion_once() {
+        let set = set();
+        let root = set.index("minecraft:root").unwrap();
+        let child = set.index("minecraft:child").unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mut p = PlayerAdvancements::load(Arc::clone(&set), None);
+        let grants = Arc::clone(&log);
+        p.grant_gate = Some(GrantGate(Arc::new(move |_, a: &str, c: &str| {
+            grants.lock().unwrap().push(format!("grant {a} {c}"));
+            true
+        })));
+        let dones = Arc::clone(&log);
+        p.done_gate = Some(DoneGate(Arc::new(move |_, a| {
+            dones.lock().unwrap().push(format!("done {}", a.id));
+            Some(soulshale_protocol::text::Component::text(a.id.clone()))
+        })));
+        assert!(p.award(root, 0));
+        assert!(!p.award(root, 0));
+        assert!(p.perform(Grant::Grant, child));
+        assert!(!p.perform(Grant::Grant, child));
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "grant minecraft:root x",
+                "done minecraft:root",
+                "grant minecraft:child a",
+                "grant minecraft:child b",
+                "done minecraft:child",
+            ]
+        );
+        let due = p.take_completed_announced();
+        assert_eq!(
+            due,
+            [
+                (
+                    root,
+                    Some(Some(soulshale_protocol::text::Component::text(
+                        "minecraft:root"
+                    )))
+                ),
+                (
+                    child,
+                    Some(Some(soulshale_protocol::text::Component::text(
+                        "minecraft:child"
+                    )))
+                ),
+            ]
+        );
+        assert_eq!(p.take_completed_announced(), []);
+        // Without a gate the completion leaves the event to the rewards.
+        let mut q = PlayerAdvancements::load(set, None);
+        assert!(q.award(root, 0));
+        assert_eq!(q.take_completed_announced(), [(root, None)]);
+    }
+
+    /// `trigger` matches every listener of an event first, then `award` grants each and the
+    /// rewards of a completion right after it: `process` stops there for them, and the
+    /// triggers the rewards fire run before the rest (each completion due once).
+    #[test]
+    fn process_stops_after_each_completion_for_its_rewards() {
+        struct Nowhere;
+        impl soulshale_gamedata::advancements::predicate::World for Nowhere {
+            fn dimension(&self) -> &'static str {
+                "minecraft:overworld"
+            }
+            fn block(
+                &self,
+                _: soulshale_base::BlockPos,
+            ) -> Option<soulshale_data::block::BlockState> {
+                None
+            }
+            fn biome(&self, _: soulshale_base::BlockPos) -> Option<String> {
+                None
+            }
+            fn in_tag(&self, _: &str, _: &str, _: &str) -> bool {
+                false
+            }
+        }
+        let mut files = BTreeMap::new();
+        let one =
+            |trigger: &str| format!("{{\"criteria\": {{\"x\": {{\"trigger\": \"{trigger}\"}}}}}}");
+        files.insert("minecraft:a".to_owned(), one("minecraft:tick"));
+        files.insert("minecraft:b".to_owned(), one("minecraft:tick"));
+        files.insert("minecraft:c".to_owned(), one("minecraft:inventory_changed"));
+        let set = Arc::new(Advancements::load(&files));
+        let [a, b, c] =
+            ["minecraft:a", "minecraft:b", "minecraft:c"].map(|id| set.index(id).unwrap());
+        let mut p = PlayerAdvancements::load(Arc::clone(&set), None);
+        let inventory = PlayerInventory::default();
+        let view = soulshale_gamedata::advancements::predicate::EntityView::new(
+            "minecraft:player",
+            soulshale_base::Vec3::ZERO,
+        );
+        let ctx = TriggerContext::new(&Nowhere, &view, &inventory);
+        p.trigger(Event::Tick);
+        p.process(None, [], &ctx);
+        let first = p.take_completed();
+        assert!(first == [a] || first == [b], "{first:?}");
+        assert!(p.has_events());
+        // A reward's trigger (an unlocked recipe, an item given) runs before the event's rest.
+        p.trigger(Event::InventoryChanged(ItemStack::EMPTY));
+        p.process(None, [], &ctx);
+        assert_eq!(p.take_completed(), [c]);
+        p.process(None, [], &ctx);
+        let second = p.take_completed();
+        assert_eq!(second, [if first == [a] { b } else { a }]);
+        assert!(!p.has_events());
+        p.process(None, [], &ctx);
+        assert_eq!(p.take_completed(), Vec::<u32>::new());
     }
 
     /// Counts the `INVENTORY_SLOT_CHANGE` events plugins would see.
@@ -768,14 +1247,14 @@ mod tests {
         let mut inventory = PlayerInventory::default();
         let hooks = SlotChanges::default();
         let count = || hooks.0.load(std::sync::atomic::Ordering::Relaxed);
-        p.check_inventory(&inventory, Some((&hooks, 1)));
+        p.check_inventory(&inventory, Some((&hooks, 1, crate::hooks::HookWorld::NONE)));
         let before = count();
         inventory.items[0] = crate::item::ItemStack::new(1, 1);
         // `broadcast_changes` within the plugin's call.
-        p.check_inventory(&inventory, Some((&hooks, 1)));
+        p.check_inventory(&inventory, Some((&hooks, 1, crate::hooks::HookWorld::NONE)));
         assert_eq!(count(), before + 1);
         // The player's tick.
-        p.check_inventory(&inventory, Some((&hooks, 1)));
+        p.check_inventory(&inventory, Some((&hooks, 1, crate::hooks::HookWorld::NONE)));
         assert_eq!(count(), before + 1);
     }
 }

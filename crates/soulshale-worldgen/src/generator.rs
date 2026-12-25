@@ -12,6 +12,7 @@
 //! a batch and complete batches asynchronously on its own threads.
 
 use soulshale_base::jcast;
+use soulshale_data::names;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -38,9 +39,10 @@ use crate::random::WorldgenRandom;
 use crate::random_state::RandomState;
 use crate::settings::NoiseGeneratorSettings;
 use crate::spawn_finder::{SpawnTarget, find_spawn_chunk};
+use crate::structure::rings::SearchControl;
 use crate::structure::{
     Beardifier, GenerationContext, LevelHeight, NeighbourStarts, ReferencedStarts, StructureId,
-    StructurePlacement, StructureRegistry, StructureStart, StructureState,
+    StructureRegistry, StructureStart, StructureState,
 };
 use crate::template::StructureTemplateManager;
 use crate::volume::DensityVolume;
@@ -49,7 +51,10 @@ mod column;
 mod flat;
 mod memo;
 mod neighbours;
-mod regions;
+pub mod regions;
+mod retrogen;
+#[cfg(test)]
+mod shared_cache_tests;
 pub use column::NoiseColumn;
 pub use flat::FlatSettings;
 use flat::FlatTerrain;
@@ -203,6 +208,8 @@ pub struct TerrainGenerator {
     uncarvable: BlockSet,
     /// The blocks world blending reads.
     blend_blocks: crate::blending::BlendBlocks,
+    /// `BiomeTags.GENERATED_IN_BELOW_ZERO_RETROGEN`.
+    below_zero_biomes: Vec<BiomeId>,
     /// The blending data of the old chunks around the chunks generated.
     old_chunks: crate::blending::OldChunkCache,
     features: FeatureSet,
@@ -217,6 +224,8 @@ pub struct TerrainGenerator {
     /// A plugin's biome source instead of `biome_source` beyond the chunks' own biomes
     /// (structures, carvers, `/locate biome`).
     custom_biomes: OnceLock<Arc<dyn soulshale_chunk::slots::CustomBiomes>>,
+    /// Ends its ring searches when the world stops.
+    search_control: Arc<SearchControl>,
     /// The layers of a flat generator (`FlatLevelSource`); `None` for the noise generator.
     flat: Option<FlatTerrain>,
 }
@@ -274,8 +283,8 @@ impl TerrainGenerator {
         // generation depth 384, origin chunk 0, 0, no mobs at generation. The rest (no noise,
         // no aquifers, no surface) is never sampled.
         let mut json: Value = packs
-            .registry("minecraft:worldgen/noise_settings")
-            .and_then(|r| r.get("minecraft:overworld"))
+            .registry(names::registry::WORLDGEN_NOISE_SETTINGS)
+            .and_then(|r| r.get(names::worldgen::noise_settings::OVERWORLD))
             .and_then(|e| serde_json::from_str(e.json.get()).ok())
             .ok_or_else(|| Error::new("flat generator: no overworld noise settings"))?;
         if let Some(router) = json.get_mut("noise_router").and_then(Value::as_object_mut) {
@@ -294,16 +303,17 @@ impl TerrainGenerator {
             );
             object.insert(
                 "material_rule".into(),
-                serde_json::json!({"type": "minecraft:block", "result_state": "minecraft:air"}),
+                serde_json::json!({"type": names::worldgen::material_rule_type::BLOCK, "result_state": names::block::AIR}),
             );
         }
         let settings = NoiseGeneratorSettings::from_json(
             &json,
             &mut crate::density::DensityParser::new(packs),
         )?;
-        let biome_source = serde_json::json!({"type": "minecraft:fixed", "biome": flat.biome});
+        let biome_source =
+            serde_json::json!({"type": names::worldgen::biome_source::FIXED, "biome": flat.biome});
         let dimension = DimensionSpec {
-            noise_settings: "minecraft:overworld",
+            noise_settings: names::worldgen::noise_settings::OVERWORLD,
             biome_source: &biome_source,
             min_y,
             height,
@@ -330,7 +340,7 @@ impl TerrainGenerator {
             .map(|b| carvers.ids(&b.carvers))
             .collect::<Result<Vec<_>, Error>>()?;
 
-        let mut compiler = DensityCompiler::new(&random_state);
+        let mut compiler = DensityCompiler::new(&random_state).replacing(&settings.replaced);
         let router = &settings.router;
         let climate = ClimateSampler {
             temperature: compiler.compile(&router.temperature),
@@ -386,7 +396,7 @@ impl TerrainGenerator {
                 lakes: flat.lakes,
                 decoration: flat.features
                     && (!flat.layers.iter().all(|s| s.is_air())
-                        || biomes.get(*biome).name == "minecraft:the_void"),
+                        || biomes.get(*biome).name == names::worldgen::biome::THE_VOID),
                 fill_layers: flat
                     .layers
                     .iter()
@@ -419,7 +429,7 @@ impl TerrainGenerator {
         if let Some(names) = flat.and_then(|f| f.structure_overrides.as_ref()) {
             structures.restrict_possible_sets(
                 names,
-                packs.tags("minecraft:worldgen/structure_set"),
+                packs.tags(names::registry::WORLDGEN_STRUCTURE_SET),
                 &biome_source.possible_biomes(),
             );
         }
@@ -441,7 +451,6 @@ impl TerrainGenerator {
             surface_levels: Arc::default(),
             material,
             biome_manager: BiomeManager::for_world_seed(seed),
-            biomes,
             biome_source,
             carvers,
             carver_plans: CarverPlans::default(),
@@ -462,16 +471,19 @@ impl TerrainGenerator {
             verify_count: AtomicU32::new(0),
             biome_carvers,
             carver_climates: ClimateCache::new(),
-            uncarvable: BlockSet::from_tag(packs, "minecraft:uncarvable"),
+            uncarvable: BlockSet::from_tag(packs, soulshale_data::tags::block::UNCARVABLE.name()),
             blend_blocks: crate::blending::BlendBlocks::new(packs),
+            below_zero_biomes: retrogen::below_zero_biomes(packs, &biomes),
+            biomes,
             old_chunks: crate::blending::OldChunkCache::default(),
             features,
             structures,
             templates,
-            dirt: block("minecraft:dirt")?,
+            dirt: block(names::block::DIRT)?,
             spawn_target,
             origin: OnceLock::new(),
             custom_biomes: OnceLock::new(),
+            search_control: Arc::default(),
             random_state,
             flat: flat_terrain,
         })
@@ -491,13 +503,16 @@ impl TerrainGenerator {
     /// `getOrigin(randomState)`: the chunk `NoiseSpawnFinder` picks for the settings'
     /// `spawn_target`, or chunk 0, 0 without one.
     pub fn origin(&self) -> ChunkPos {
-        *self.origin.get_or_init(|| {
-            if self.spawn_target.is_empty() {
-                ChunkPos::new(0, 0)
-            } else {
-                find_spawn_chunk(&self.program, &self.spawn_target)
-            }
-        })
+        if let Some(&origin) = self.origin.get() {
+            return origin;
+        }
+        // Not in the initialisation: others would wait for this thread's search.
+        let origin = if self.spawn_target.is_empty() {
+            ChunkPos::new(0, 0)
+        } else {
+            find_spawn_chunk(&self.program, &self.spawn_target)
+        };
+        *self.origin.get_or_init(|| origin)
     }
 
     /// The world seed.
@@ -527,7 +542,8 @@ impl TerrainGenerator {
 
     /// A new, empty chunk with the level's height (`ProtoChunk` at status `empty`).
     pub fn new_chunk(&self, pos: ChunkPos) -> ProtoChunk {
-        let plains = self.biomes.id_of("minecraft:plains").unwrap_or(0);
+        let plains = names::worldgen::biome::PLAINS;
+        let plains = self.biomes.id_of(plains).unwrap_or(0);
         ProtoChunk::new(pos, self.level_min_y, self.level_height, plains)
     }
 
@@ -656,11 +672,7 @@ impl TerrainGenerator {
         let seed = state.level_seed();
         for &set_id in state.possible_structure_sets() {
             let set = self.structures.set(set_id);
-            if set
-                .structures
-                .iter()
-                .any(|(id, _)| chunk.start_for_structure(*id).is_some())
-            {
+            if set.structures.iter().any(|(id, _)| chunk.has_start(*id)) {
                 continue;
             }
             if !set.placement.is_structure_chunk(&state, pos.x, pos.z) {
@@ -978,7 +990,7 @@ impl TerrainGenerator {
             return;
         }
         let mut scratch = self.terrain_scratch.take_or(TerrainScratch::default);
-        scratch.ctx.share_corners(Some(Arc::clone(&self.corners)));
+        scratch.ctx.share_corners(self.corners_for(batch));
         for job in batch {
             let check = (self.verify_every > 0
                 && self
@@ -1013,7 +1025,7 @@ impl TerrainGenerator {
             for job in batch {
                 self.upscale_biomes(&mut job.chunk, &job.neighbours);
                 if steps.any() {
-                    flat.build(&mut job.chunk);
+                    flat.place_layers(&mut job.chunk);
                 }
                 for step in [
                     TerrainStep::Noise,
@@ -1022,11 +1034,12 @@ impl TerrainGenerator {
                 ] {
                     hook(step, &mut job.chunk);
                 }
+                job.chunk.finish_terrain();
             }
             return;
         }
         let mut scratch = self.terrain_scratch.take_or(TerrainScratch::default);
-        scratch.ctx.share_corners(Some(Arc::clone(&self.corners)));
+        scratch.ctx.share_corners(self.corners_for(batch));
         for job in batch {
             scratch.ctx.reset();
             self.bind_beardifier(&mut scratch.ctx, job.chunk.pos(), &job.structures);
@@ -1085,20 +1098,6 @@ impl TerrainGenerator {
         self.corners.clear();
         self.material.release_scratch();
         self.carver_plans.clear();
-    }
-
-    /// `ChunkGeneratorStructureState.ensureStructuresGenerated`: computes the ring positions of
-    /// every concentric placement the generator can place (strongholds) now, so the first
-    /// structure starts do not wait for them. Vanilla starts this when the level loads.
-    pub fn prepare_structures(&self) {
-        let state = StructureState::new(self);
-        for &set in self.structures.possible_sets() {
-            if let StructurePlacement::ConcentricRings { rings, .. } =
-                &self.structures.set(set).placement
-            {
-                state.prepare_ring_positions(rings);
-            }
-        }
     }
 
     /// `Beardifier.forStructuresInChunk(structureManager, chunkPos)` bound to the context.
@@ -1163,7 +1162,7 @@ impl TerrainGenerator {
         };
         // `NoiseSettings.clampToHeightAccessor`.
         let min_y = self.settings.min_y.max(chunk.min_y());
-        let height = (self.settings.min_y + self.settings.height).min(chunk.max_y() + 1) - min_y;
+        let height = (self.settings.min_y + self.settings.height).min(chunk.terrain_top()) - min_y;
         if height <= 0 {
             return;
         }
@@ -1250,10 +1249,11 @@ impl TerrainGenerator {
         if let Some((_, hook)) = hook.as_mut() {
             hook(TerrainStep::Surface, chunk);
         }
-        chunk.finish_terrain();
         if let Some((_, hook)) = hook.as_mut() {
             hook(TerrainStep::Carvers, chunk);
         }
+        // Vanilla takes the heightmaps once the whole terrain is built, carvers included.
+        chunk.finish_terrain();
         observe(TerrainStep::Carvers, chunk, dense);
         // The blocks stay dense until the chunk is full, if the pool has room.
         chunk.end_terrain(dense, &self.dense_pool);

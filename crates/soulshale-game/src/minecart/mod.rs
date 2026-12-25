@@ -12,9 +12,12 @@
 
 pub(crate) mod hooks;
 mod improved;
+pub(crate) mod inside;
 mod movement;
 
 use crate::actions::{Game, VehicleActions};
+use crate::state::block::loot::Loot;
+use soulshale_data::names;
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Direction, Vec3};
@@ -166,12 +169,14 @@ impl MinecartData {
             in_lava: false,
             fluid_tracked: false,
             fall_distance: 0.0,
+            steps: crate::state::motion::StepDistance::default(),
+            fire_ticks: 0,
             stuck: Vec3::ZERO,
             custom_name: None,
             tick_count: 0,
             random: LegacyRandom::new(seed),
-            items: vec![ItemStack::EMPTY; kind.container_size()],
-            loot_table: None,
+            items: crate::state::cut::Tracked::new(vec![ItemStack::EMPTY; kind.container_size()]),
+            loot: None.into(),
             enabled: true,
             consumed_item: false,
             fuel: 0,
@@ -183,7 +188,7 @@ impl MinecartData {
             ignited_by: None,
             command: crate::block::technical::command_block::BaseCommandBlock::default(),
             last_activated: 0,
-            extra: Compound::new(),
+            extra: crate::state::cut::Tracked::new(Compound::new()),
             spawner: (kind == MinecartKind::Spawner).then(Box::default),
             lerp_steps: Vec::new(),
         }
@@ -220,6 +225,7 @@ pub fn spawn(
     let network_id = new.network_id.0;
     let id = ents.spawn_with(new, |kinds, id| kinds.minecarts.push(id, data));
     ents.by_network_id.insert(network_id, id);
+    crate::gameplay_actions::added_to_world(ents, id);
     id
 }
 
@@ -253,13 +259,35 @@ impl Entities {
             .map(|b| b.items.as_slice())
     }
 
-    /// `LootTable` and `LootTableSeed` of a container entity that still has its loot to roll.
+    /// The loot of a container entity, `None` for another entity.
     #[inline]
-    pub fn container_loot_mut(&mut self, id: EntityId) -> Option<&mut Option<(String, i64)>> {
-        if self.minecart(id).is_some() {
-            return self.minecart_mut(id).map(|m| &mut m.loot_table);
+    pub fn container_loot(&self, id: EntityId) -> Option<Option<&Loot>> {
+        if let Some(m) = self.minecart(id) {
+            return (m.kind.container_size() > 0).then_some(m.loot.as_deref());
         }
-        self.boat_mut(id).map(|b| &mut b.loot_table)
+        self.boat(id)
+            .filter(|b| b.kind.chest)
+            .map(|b| b.loot.as_deref())
+    }
+
+    /// The loot of a container entity, mutably.
+    #[inline]
+    pub fn container_loot_mut(&mut self, id: EntityId) -> Option<&mut Option<Box<Loot>>> {
+        if self.minecart(id).is_some() {
+            return self
+                .minecart_mut(id)
+                .filter(|m| m.kind.container_size() > 0)
+                .map(|m| &mut *m.loot);
+        }
+        self.boat_mut(id)
+            .filter(|b| b.kind.chest)
+            .map(|b| &mut *b.loot)
+    }
+
+    /// Takes the loot table a container entity still has to roll out of it, with its seed.
+    pub(crate) fn take_container_loot(&mut self, id: EntityId) -> Option<(String, i64)> {
+        self.container_loot(id)??.unrolled()?;
+        self.container_loot_mut(id)?.as_deref_mut()?.take()
     }
 
     /// The slots of a container entity, mutably.
@@ -307,30 +335,35 @@ pub fn tick(
     }
     // `checkBelowWorld`.
     let y = ents.store.get(id).map_or(0.0, |e| e.pos().y);
-    if y < f64::from(env.min_y - 64) {
+    if env.void_damage.reaches(y, env.min_y) {
         // `onBelowWorld` → `discard`: `AbstractMinecartContainer.remove(DISCARDED)` drops the
         // contents, every slot (empty ones draw their position too).
         if let Some(m) = ents.minecart_mut(id)
-            && m.loot_table.is_none()
+            && Loot::unrolled_of(&m.loot).is_none()
             && !m.items.is_empty()
         {
             let items = std::mem::take(&mut m.items);
             let pos = ents.store.get(id).map_or(Vec3::ZERO, |e| e.pos());
             drop_contents(env, pos, &items);
         }
+        cx.discard_causes
+            .insert(id, crate::gameplay_actions::remove_cause::OUT_OF_WORLD);
         discard(cx, id);
         return;
     }
     movement::tick(level, ents, env, cx, id);
     hooks::update_and_move(level, ents, env, id, from);
-    if cx.discarded.contains(&id) {
-        return;
-    }
+    // A minecart destroyed on its way still finishes its tick in lava (the burn sound).
     update_fluids(level, ents, env, id);
     if ents.minecart(id).is_some_and(|m| m.in_lava) {
-        // `lavaIgnite` (minecarts never burn: they do not tick fire), `lavaHurt`.
-        let source = DamageSource::of(env.types.lava);
-        hurt(ents, env, cx, id, source, 4.0);
+        // `lavaIgnite` (the fire stays: minecarts do not tick it down), `lavaHurt`.
+        if let Some(m) = ents.minecart_mut(id) {
+            crate::entity_fire::ignite(&mut m.fire_ticks, crate::entity_fire::Ignite::Lava);
+        }
+        inside::lava_hurt(ents, env, cx, id);
+    }
+    if cx.discarded.contains(&id) {
+        return;
     }
     if let Some(m) = ents.minecart_mut(id) {
         m.first_tick = false;
@@ -381,18 +414,9 @@ fn update_fluids(level: &Level, ents: &mut Entities, env: &mut Env<'_>, id: Enti
     if let Some(mut e) = ents.store.get_mut(id) {
         e.set_velocity(pushed);
     }
-    if let Some((volume, pitch)) = splash {
-        crate::output::play_sound(
-            env.out,
-            None,
-            pos,
-            "minecraft:entity.generic.splash",
-            SoundSource::Neutral,
-            volume,
-            pitch,
-            crate::output::sound_seed(env.seeds),
-        );
-        crate::output::game_event(env.out, crate::game_events::events().splash, pos, Some(id));
+    if let Some(splash) = splash {
+        let source = SoundSource::Neutral;
+        crate::mob::living::splash_effects(env.out, env.seeds, id, pos, source, splash);
     }
 }
 
@@ -515,6 +539,7 @@ pub(crate) fn explode(
     let Some(pos) = ents.store.get(id).map(|e| e.pos()) else {
         return;
     };
+    let fire = ents.incendiary(id).unwrap_or(false);
     let Some(m) = ents.minecart_mut(id) else {
         return;
     };
@@ -532,8 +557,7 @@ pub(crate) fn explode(
         };
         let ignited_by = m.ignited_by;
         // Bukkit's `ExplosionPrimeEvent`: cancelled, the minecart stays.
-        let Some((radius, fire)) =
-            crate::gameplay_actions::explosion_prime(ents, id, radius, false)
+        let Some((radius, fire)) = crate::gameplay_actions::explosion_prime(ents, id, radius, fire)
         else {
             return;
         };
@@ -547,6 +571,8 @@ pub(crate) fn explode(
                 resistance,
                 fire,
             }));
+        cx.discard_causes
+            .insert(id, crate::gameplay_actions::remove_cause::EXPLODE);
         discard(cx, id);
     } else if m.fuse > -1 {
         discard(cx, id);
@@ -581,7 +607,7 @@ fn prime_fuse(ents: &mut Entities, env: &mut Env<'_>, id: EntityId, cause: Optio
         env.out,
         None,
         pos,
-        "minecraft:entity.tnt.primed",
+        names::sound_event::ENTITY_TNT_PRIMED,
         SoundSource::Blocks,
         1.0,
         1.0,
@@ -706,7 +732,7 @@ pub fn hurt(
     damage_game_event(ents, cx, id, source.cause);
     // Bukkit's `VehicleDestroyEvent`: cancelled, it stays with the most damage that does not
     // break it at once.
-    if (destroy || creative) && !hooks::destroy(ents, env, id, &source) {
+    if (destroy || creative) && !hooks::destroy(ents, env, id, &source, amount) {
         if let Some(m) = ents.minecart_mut(id) {
             m.damage = 40.0;
         }
@@ -717,10 +743,12 @@ pub fn hurt(
     } else if creative {
         // `discard` → `remove(DISCARDED)`: a container minecart drops its contents.
         let pos = ents.store.get(id).map(|e| e.pos());
-        let taken = ents
-            .minecart_mut(id)
-            .map(|m| (std::mem::take(&mut m.items), m.loot_table.take()));
-        crate::riding::eject_passengers_of_removed(ents, env, id);
+        let taken = ents.minecart_mut(id).map(|m| {
+            (
+                std::mem::take(&mut m.items),
+                m.loot.as_deref_mut().and_then(Loot::take),
+            )
+        });
         discard_killed(cx, id);
         if let (Some(pos), Some((items, loot))) = (pos, taken)
             && !items.is_empty()
@@ -795,14 +823,14 @@ fn destroy_minecart(
         }
     }
     let items = std::mem::take(&mut m.items);
-    let loot = m.loot_table.take();
+    let loot = m.loot.as_deref_mut().and_then(Loot::take);
     // `chestVehicleDestroyed`: a player breaking a container minecart angers piglins.
     let anger = matches!(m.kind, MinecartKind::Chest | MinecartKind::Hopper)
         && env.rules.bool(Rule::ENTITY_DROPS)
         && by_player.is_some();
     let drop = m.kind.drop_item();
     let name = m.custom_name.clone();
-    crate::riding::eject_passengers_of_removed(ents, env, id);
+    cx.killed.push(id);
     discard_killed(cx, id);
     let mut stack = ItemStack::new(drop.0, 1);
     if let Some(n) = name {
@@ -839,16 +867,39 @@ fn destroy_minecart(
 /// (`getItem` → `unpackChestVehicleLootTable(null)`) and drops the contents; with entity
 /// drops the vehicle's item follows.
 pub fn destroy_with_loot(level: &mut Level, d: LootVehicleDrop) {
-    let mut items = vec![ItemStack::EMPTY; d.slots];
-    crate::block::chest_loot::fill(level, &d.table, d.seed, d.pos, 0.0, None, &mut items);
-    let base = BlockPos::containing(d.pos.x, d.pos.y, d.pos.z);
-    for stack in items {
-        crate::block::container::drop_item_stack(level, base, stack);
-    }
+    let items = vec![ItemStack::EMPTY; d.slots];
+    crate::block::chest_loot::drop_removed(level, d.pos, items, Some((d.table, d.seed)));
     if d.entity_drops
         && let Some(stack) = d.drop
     {
         crate::block::drops::spawn_item_moving(level, d.pos, stack, None, 10, None);
+    }
+}
+
+impl Entities {
+    /// Empties a container entity and forgets its loot table, so that its removal drops nothing.
+    pub fn discard_contents(&mut self, id: EntityId) {
+        self.take_container_loot(id);
+        if let Some(slots) = self.container_items_mut(id) {
+            slots.fill(ItemStack::EMPTY);
+        }
+    }
+
+    /// `remove(KILLED)` or `remove(DISCARDED)` of a container entity, before it goes: takes
+    /// its contents out of it; [`Level::post_dismounts`] drops them.
+    pub(crate) fn spill_contents(&mut self, id: EntityId) {
+        let Some(at) = self.store.get(id).map(|e| e.pos()) else {
+            return;
+        };
+        let loot = self.take_container_loot(id);
+        let Some(slots) = self.container_items_mut(id) else {
+            return;
+        };
+        let items: Vec<_> = slots.iter_mut().map(std::mem::take).collect();
+        if loot.is_some() || items.iter().any(|s| !s.is_empty()) {
+            self.left_behind
+                .push(crate::state::entities::LeftBehind::Contents { at, items, loot });
+        }
     }
 }
 
@@ -919,7 +970,7 @@ pub(crate) fn drop_contents(env: &mut Env<'_>, pos: Vec3, items: &[ItemStack]) {
 pub fn menu_request(
     ents: &Entities,
     id: EntityId,
-    player: EntityId,
+    player: Option<EntityId>,
 ) -> Option<crate::state::menu::container::MenuRequest> {
     use crate::state::menu::container::MenuRequest;
     use crate::state::menu::container::Storage;
@@ -951,7 +1002,7 @@ pub fn menu_request(
         );
     let p = e.pos();
     Some(MenuRequest {
-        player: Some(player),
+        player,
         menu,
         storage: Storage::Entity(id),
         title,
@@ -1037,7 +1088,7 @@ pub fn open_container(
     player: EntityId,
     target: EntityId,
 ) {
-    if let Some(request) = menu_request(ents, target, player) {
+    if let Some(request) = menu_request(ents, target, Some(player)) {
         cx.menus.push(request);
     }
 }
@@ -1069,7 +1120,7 @@ pub fn use_item_on(
         f64::from(pos.y) + 0.0625 + offset,
         f64::from(pos.z) + 0.5,
     );
-    let mut data = MinecartData::new(kind, crate::output::sound_seed(&level.seeds));
+    let mut data = MinecartData::new(kind, crate::seeds::new_entity_seed(&level.seeds));
     data.custom_name = stack
         .component(soulshale_protocol::components::ids::CUSTOM_NAME)
         .map(Into::into);
@@ -1106,16 +1157,13 @@ pub fn use_item_on(
     true
 }
 
-/// `MinecartDispenseItemBehavior.execute`: a dispenser puts a minecart onto the rail in front
-/// of it (or one below the block in front), one of `stack` used up. Returns whether there was
-/// a rail for it; a minecart the plugins cancel uses nothing up.
-pub fn dispense(
-    level: &mut Level,
-    kind: MinecartKind,
+/// Where `MinecartDispenseItemBehavior.execute` puts a minecart: on the rail in front of the
+/// dispenser or one below the block in front; `None` without a rail.
+pub fn dispense_place(
+    level: &Level,
     dispenser: BlockPos,
     facing: soulshale_base::Direction,
-    stack: &mut ItemStack,
-) -> bool {
+) -> Option<Vec3> {
     use soulshale_base::Direction;
     let [fx, fy, fz] = facing.normal();
     let x = f64::from(dispenser.x) + 0.5 + f64::from(fx) * 1.125;
@@ -1132,7 +1180,7 @@ pub fn dispense(
     } else {
         let below_state = level.block(front.below());
         if !front_state.is_air() || !crate::block::is_rail(below_state.block()) {
-            return false;
+            return None;
         }
         if facing != Direction::Down && crate::block::rail::RailShape::of(below_state).is_slope() {
             -0.4
@@ -1140,8 +1188,13 @@ pub fn dispense(
             -0.9
         }
     };
-    let at = Vec3::new(x, y + offset, z);
-    let mut data = MinecartData::new(kind, crate::output::sound_seed(&level.seeds));
+    Some(Vec3::new(x, y + offset, z))
+}
+
+/// `MinecartDispenseItemBehavior.execute`: a dispenser puts a minecart at `at`
+/// ([`dispense_place`]), one of `stack` used up; a minecart the plugins cancel uses nothing up.
+pub fn dispense(level: &mut Level, kind: MinecartKind, at: Vec3, stack: &mut ItemStack) {
+    let mut data = MinecartData::new(kind, crate::seeds::new_entity_seed(&level.seeds));
     data.custom_name = stack
         .component(soulshale_protocol::components::ids::CUSTOM_NAME)
         .map(Into::into);
@@ -1163,7 +1216,6 @@ pub fn dispense(
     if level.spawned(id, crate::hooks::codes::spawn_reason::DISPENSER, 0) {
         stack.shrink(1);
     }
-    true
 }
 
 /// `getPassengerAttachmentPoint`: villagers and wandering traders sit lower.

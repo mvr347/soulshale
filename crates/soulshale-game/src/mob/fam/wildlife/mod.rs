@@ -21,6 +21,7 @@ pub(crate) mod turtle;
 mod tests;
 
 use crate::actions::{FireworkActions, FishingActions, Game};
+use soulshale_data::names;
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
@@ -90,7 +91,7 @@ impl State {
         lay_egg_counter: 0,
         going_home: false,
         suffocating: false,
-        pumpkin: true,
+        pumpkin: crate::state::cut::Tracked::new(true),
         player_created: false,
         attack_animation: 0,
         offer_flower: 0,
@@ -330,8 +331,14 @@ impl FamilyHooks for Hooks {
         ) || is_fish(kind)
     }
 
+    /// `AbstractFish.removeWhenFarAway`: a named fish stays, but still counts for the mob caps.
+    fn remove_when_far_away_mob(m: &MobData, _dist_sqr: f64) -> bool {
+        Self::remove_when_far_away(m.kind)
+            && !(is_fish(m.kind) && (st(m).from_bucket || m.custom_name.is_some()))
+    }
+
     fn requires_custom_persistence(m: &MobData) -> bool {
-        is_fish(m.kind) && (st(m).from_bucket || m.custom_name.is_some())
+        is_fish(m.kind) && st(m).from_bucket
     }
 
     fn malus(kind: Kind) -> &'static MalusTable {
@@ -385,21 +392,21 @@ impl FamilyHooks for Hooks {
         let s = st(m);
         match m.kind {
             Kind::Pufferfish | Kind::IronGolem | Kind::Bee => None,
-            Kind::Mooshroom => Some("minecraft:entity.cow.ambient"),
+            Kind::Mooshroom => Some(names::sound_event::ENTITY_COW_AMBIENT),
             Kind::Dolphin => Some(if m.fluids.in_water() {
-                "minecraft:entity.dolphin.ambient_water"
+                names::sound_event::ENTITY_DOLPHIN_AMBIENT_WATER
             } else {
-                "minecraft:entity.dolphin.ambient"
+                names::sound_event::ENTITY_DOLPHIN_AMBIENT
             }),
             Kind::Turtle => (!m.fluids.in_water() && !m.baby && m.vertical_collision)
-                .then_some("minecraft:entity.turtle.ambient_land"),
+                .then_some(names::sound_event::ENTITY_TURTLE_AMBIENT_LAND),
             Kind::Strider => (!crate::mob::animal::is_panicking(m) && !strider::is_tempted(m))
-                .then_some("minecraft:entity.strider.ambient"),
+                .then_some(names::sound_event::ENTITY_STRIDER_AMBIENT),
             // `Bat.getAmbientSound`: a resting bat squeaks one time in four.
             Kind::Bat => {
                 let resting = s.resting;
                 (!resting || m.random.next_int_bounded(4) == 0)
-                    .then_some("minecraft:entity.bat.ambient")
+                    .then_some(names::sound_event::ENTITY_BAT_AMBIENT)
             }
             _ => Some(m.kind.default_sound(DefaultSound::Ambient)),
         }
@@ -407,18 +414,18 @@ impl FamilyHooks for Hooks {
 
     fn hurt_sound(_data: Option<&GameData>, m: &MobData) -> &'static str {
         match m.kind {
-            Kind::Pufferfish => "minecraft:entity.puffer_fish.hurt",
-            Kind::Mooshroom => "minecraft:entity.cow.hurt",
-            Kind::Turtle if m.baby => "minecraft:entity.turtle.hurt_baby",
+            Kind::Pufferfish => names::sound_event::ENTITY_PUFFER_FISH_HURT,
+            Kind::Mooshroom => names::sound_event::ENTITY_COW_HURT,
+            Kind::Turtle if m.baby => names::sound_event::ENTITY_TURTLE_HURT_BABY,
             _ => m.kind.default_sound(DefaultSound::Hurt),
         }
     }
 
     fn death_sound(_data: Option<&GameData>, m: &MobData) -> &'static str {
         match m.kind {
-            Kind::Pufferfish => "minecraft:entity.puffer_fish.death",
-            Kind::Mooshroom => "minecraft:entity.cow.death",
-            Kind::Turtle if m.baby => "minecraft:entity.turtle.death_baby",
+            Kind::Pufferfish => names::sound_event::ENTITY_PUFFER_FISH_DEATH,
+            Kind::Mooshroom => names::sound_event::ENTITY_COW_DEATH,
+            Kind::Turtle if m.baby => names::sound_event::ENTITY_TURTLE_DEATH_BABY,
             _ => m.kind.default_sound(DefaultSound::Death),
         }
     }
@@ -629,20 +636,25 @@ impl FamilyHooks for Hooks {
         fish::finalize_spawn_own(m);
     }
 
-    fn finalize_spawn(data: Option<&GameData>, m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+    fn finalize_spawn(
+        data: Option<&GameData>,
+        m: &mut MobData,
+        ctx: &mut SpawnContext<'_>,
+        random: &mut crate::mob::fam::SpawnRandom,
+    ) {
         match m.kind {
-            k if is_fish(k) => fish::finalize_spawn(m, ctx),
-            Kind::Squid | Kind::GlowSquid => ageable_group_baby(m, ctx, 0.05),
+            k if is_fish(k) => fish::finalize_spawn(m, ctx, random),
+            Kind::Squid | Kind::GlowSquid => ageable_group_baby(m, ctx, 0.05, random),
             Kind::Dolphin => {
                 m.air = 4800;
-                ageable_group_baby(m, ctx, 0.1);
+                ageable_group_baby(m, ctx, 0.1, random);
             }
             Kind::Turtle => {
                 st_mut(m).home_pos = ctx.pos;
-                ageable_group_baby(m, ctx, 0.05);
+                ageable_group_baby(m, ctx, 0.05, random);
             }
-            Kind::Strider => strider::finalize_spawn(data, m, ctx),
-            Kind::Bee | Kind::Mooshroom => ageable_group_baby(m, ctx, 0.05),
+            Kind::Strider => strider::finalize_spawn(data, m, ctx, random),
+            Kind::Bee | Kind::Mooshroom => ageable_group_baby(m, ctx, 0.05, random),
             _ => {}
         }
         st_mut(m).was_baby = m.baby;
@@ -780,7 +792,12 @@ impl FamilyHooks for Hooks {
             Kind::Dolphin => {
                 let r = crate::mob::combat::base_mob_attack(t.level.game_data(), t, target);
                 if r {
-                    crate::mob::kinds::play_sound(t, "minecraft:entity.dolphin.attack", 1.0, 1.0);
+                    crate::mob::kinds::play_sound(
+                        t,
+                        names::sound_event::ENTITY_DOLPHIN_ATTACK,
+                        1.0,
+                        1.0,
+                    );
                 }
                 Some(r)
             }
@@ -840,7 +857,7 @@ impl FamilyHooks for Hooks {
             }
             Kind::Turtle => {
                 // `Turtle.thunderHit`: the strike kills it.
-                let source = DamageSource::of(h.env.types.lightning_bolt);
+                let source = h.source;
                 crate::mob::combat::hurt(h.level, h.ents, h.env, h.cx, h.target, source, f32::MAX);
                 true
             }
@@ -920,7 +937,7 @@ impl FamilyHooks for Hooks {
                 w.int(18, if m.boosting { m.boost_total } else { 0 }, 0);
                 w.boolean(19, s.suffocating, false);
             }
-            Kind::SnowGolem => w.byte(16, if s.pumpkin { 16 } else { 0 }, 16),
+            Kind::SnowGolem => w.byte(16, if *s.pumpkin { 16 } else { 0 }, 16),
             Kind::IronGolem => w.byte(16, u8::from(s.player_created), 0),
             Kind::Bat => w.byte(16, u8::from(s.resting), 0),
             _ => {}
@@ -948,7 +965,7 @@ impl FamilyHooks for Hooks {
                 out.insert("has_egg", s.has_egg);
             }
             Kind::Mooshroom => mooshroom::save(m, out),
-            Kind::SnowGolem => out.insert("Pumpkin", s.pumpkin),
+            Kind::SnowGolem => out.insert("Pumpkin", *s.pumpkin),
             Kind::IronGolem => {
                 out.insert("PlayerCreated", s.player_created);
                 crate::mob::common::save_anger(m, out);
@@ -980,7 +997,7 @@ impl FamilyHooks for Hooks {
                 s.has_egg = tag.get_bool_or("has_egg", false);
             }
             Kind::Mooshroom => mooshroom::load(m, tag),
-            Kind::SnowGolem => st_mut(m).pumpkin = tag.get_bool_or("Pumpkin", true),
+            Kind::SnowGolem => *st_mut(m).pumpkin = tag.get_bool_or("Pumpkin", true),
             Kind::IronGolem => {
                 st_mut(m).player_created = tag.get_bool_or("PlayerCreated", false);
                 crate::mob::common::load_anger(m, tag, 0);
@@ -995,6 +1012,8 @@ impl FamilyHooks for Hooks {
     fn pick_up_items(t: &mut Tick<'_, '_>) {
         if t.mob_ref().kind == Kind::Dolphin {
             dolphin::pick_up_items(t);
+        } else {
+            crate::mob::equipment::pick_up_any(t);
         }
     }
 
@@ -1236,8 +1255,13 @@ impl FamilyHooks for Hooks {
 
 /// `AgeableMob.finalizeSpawn` with `AgeableMobGroupData(babyChance)`: later members of a group
 /// may be babies.
-pub(crate) fn ageable_group_baby(m: &mut MobData, ctx: &SpawnContext<'_>, chance: f32) {
-    if ctx.group_index > 0 && m.random.next_float() <= chance {
+pub(crate) fn ageable_group_baby(
+    m: &mut MobData,
+    ctx: &SpawnContext<'_>,
+    chance: f32,
+    random: &mut crate::mob::fam::SpawnRandom,
+) {
+    if ctx.group_index > 0 && random.next_float() <= chance {
         m.age = crate::mob::age_lock::baby_start_age(m.kind);
         m.baby = true;
     }

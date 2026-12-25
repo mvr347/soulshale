@@ -2,6 +2,7 @@
 //! equipment, resource packs, its player list entry, books and sign editors) and its item
 //! cooldowns.
 
+use soulshale_data::names;
 use std::sync::Arc;
 
 use soulshale_abi::players::{
@@ -14,9 +15,8 @@ use soulshale_game::level::BlockEntity;
 use soulshale_plugin_host::Text;
 use soulshale_plugin_host::api::{Error, Result};
 use soulshale_protocol::packets::play::clientbound::{
-    BlockEntityData, BlockUpdate, OpenBook, OpenSignEditor, PlayerInfoRemove, PlayerInfoUpdate,
-    ResourcePackPop, ResourcePackPush, SectionBlocksUpdate, SetEquipment, SetPlayerInventory,
-    info_action,
+    BlockEntityData, BlockUpdate, OpenBook, OpenSignEditor, PlayerInfoUpdate, ResourcePackPop,
+    ResourcePackPush, SectionBlocksUpdate, SetEquipment, SetPlayerInventory, info_action,
 };
 use soulshale_protocol::packets::play::serverbound::Hand;
 use soulshale_protocol::text::Component;
@@ -125,9 +125,9 @@ pub(super) fn send_sign(s: &Services, player: u128, pos: AbiPos, spec: &SignSpec
     soulshale_nbt::write::write_network_compound(&nbt, &mut bytes)
         .map_err(|_| Error::invalid("the sign's text is too large"))?;
     let kind = if spec.flags & sign_flag::HANGING != 0 {
-        "minecraft:hanging_sign"
+        names::block_entity_type::HANGING_SIGN
     } else {
-        "minecraft:sign"
+        names::block_entity_type::SIGN
     };
     let kind = soulshale_data::registry::BLOCK_ENTITY_TYPE
         .id(kind)
@@ -180,12 +180,7 @@ pub(super) fn push_resource_pack(
         return Err(Error::invalid("the resource pack record is too small"));
     }
     let (url, hash) = (field_str(pack, pack.url)?, field_str(pack, pack.hash)?);
-    if url.is_empty() || url.len() > 32767 {
-        return Err(Error::invalid("the URL is empty or too long"));
-    }
-    if !hash.is_empty() && (hash.len() != 40 || !hash.bytes().all(|b| b.is_ascii_hexdigit())) {
-        return Err(Error::invalid("the hash is no SHA-1 in hexadecimal digits"));
-    }
+    soulshale_plugin_host::check_resource_pack(url, hash).map_err(Error::invalid)?;
     let prompt = if pack.prompt.text.len == 0 {
         None
     } else {
@@ -274,33 +269,6 @@ pub(super) fn set_list_entry(
     Ok(())
 }
 
-/// `setEntityHidden` of a player also takes it off the viewer's tab list (Paper's
-/// `hidePlayer`), or puts it back.
-pub(super) fn set_player_listed(w: &PluginWorld<'_>, viewer: u128, other: u128, hidden: bool) {
-    if viewer == other {
-        return;
-    }
-    let Some((sink, entry)) =
-        w.1.parts()
-            .roster
-            .players
-            .set_hidden(Uuid(viewer), other, hidden)
-    else {
-        return;
-    };
-    match (hidden, entry) {
-        (true, Some(_)) => {
-            sink.send(&PlayerInfoRemove {
-                ids: vec![WireUuid(other)],
-            });
-        }
-        (false, Some(entry)) => {
-            sink.send(&soulshale_game::player::player_info_add([&entry]));
-        }
-        _ => {}
-    }
-}
-
 /// The ticks left of a player's item cooldown group.
 pub(super) fn cooldown(w: &impl ReadWorld, player: u128, group: &str) -> Result<i32> {
     let entities = w.entities()?;
@@ -346,7 +314,7 @@ pub(super) fn set_cooldown(
 pub(super) fn open_book(w: &mut PluginWorld<'_>, player: u128, book: Handle) -> Result<()> {
     let mut stack = w.1.plugin().item_stacks.get(book)?;
     let kind = soulshale_game::item::item_id(&stack).name();
-    if kind != "minecraft:written_book" && kind != "minecraft:writable_book" {
+    if kind != names::item::WRITTEN_BOOK && kind != names::item::WRITABLE_BOOK {
         return Err(Error::invalid("the stack is no book"));
     }
     let world = w.0.id();
@@ -402,15 +370,14 @@ pub(super) fn open_sign(
         _ => false,
     };
     let state = level.block(at);
-    let sink = Arc::clone(
-        &level
-            .entities
-            .player(id)
-            .ok_or_else(|| Error::not_found("no such player"))?
-            .connection
-            .sink,
-    );
+    let connection = &mut level
+        .entities
+        .player_mut(id)
+        .ok_or_else(|| Error::not_found("no such player"))?
+        .connection;
+    let sink = Arc::clone(&connection.sink);
     if real {
+        connection.play.sign_editor = Some(at);
         sink.send(&BlockUpdate {
             pos: wire(pos),
             state: i32::from(state.0),

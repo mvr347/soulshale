@@ -11,6 +11,7 @@ use soulshale_base::random::{DecorationRandom, LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, ChunkPos, Direction};
 use soulshale_data::block::property::{EAST, NORTH, SOUTH, WEST};
 use soulshale_data::block::{BlockState, ids};
+use soulshale_data::names;
 use soulshale_nbt::{Compound, Tag};
 
 use super::legacy::{PieceWeight, place_spawner};
@@ -28,7 +29,7 @@ use crate::template::BoundingBox;
 /// `MAX_DEPTH`.
 const MAX_DEPTH: i32 = 30;
 /// `BuiltInLootTables.NETHER_BRIDGE`.
-const LOOT: &str = "minecraft:chests/nether_bridge";
+const LOOT: &str = names::loot_table::CHESTS_NETHER_BRIDGE;
 
 /// `NetherFortressStructure`.
 #[derive(Debug)]
@@ -271,7 +272,7 @@ impl Generator<'_> {
                 self.child_left(piece, 3, 8, false);
                 self.child_right(piece, 3, 8, false);
             }
-            FortressKind::BridgeEndFiller { .. } | FortressKind::MonsterThrone { .. } => {}
+            FortressKind::BridgeEndFiller { .. } | FortressKind::MonsterThrone => {}
             FortressKind::BridgeStraight => self.child_forward(piece, 1, 3, false),
             FortressKind::CastleCorridorStairs | FortressKind::CastleSmallCorridor => {
                 self.child_forward(piece, 1, 0, true);
@@ -332,16 +333,7 @@ fn create_piece(
         PieceClass::BridgeCrossing => (-8, -3, 19, 10, 19, FortressKind::BridgeCrossing),
         PieceClass::RoomCrossing => (-2, 0, 7, 9, 7, FortressKind::RoomCrossing),
         PieceClass::StairsRoom => (-2, 0, 7, 11, 7, FortressKind::StairsRoom),
-        PieceClass::MonsterThrone => (
-            -2,
-            0,
-            7,
-            8,
-            9,
-            FortressKind::MonsterThrone {
-                has_placed_spawner: false,
-            },
-        ),
+        PieceClass::MonsterThrone => (-2, 0, 7, 8, 9, FortressKind::MonsterThrone),
         PieceClass::CastleEntrance => (-5, -3, 13, 14, 13, FortressKind::CastleEntrance),
         PieceClass::CastleSmallCorridor => (-1, 0, 5, 7, 5, FortressKind::CastleSmallCorridor),
         PieceClass::CastleSmallCorridorCrossing => {
@@ -432,15 +424,17 @@ pub enum FortressKind {
     /// `CastleSmallCorridorCrossingPiece` (`minecraft:nescsc`).
     CastleSmallCorridorCrossing,
     /// `CastleSmallCorridorLeftTurnPiece` (`minecraft:nesclt`).
+    /// `is_needing_chest` as generated; a placed chest is [`ONCE`].
     CastleSmallCorridorLeftTurn { is_needing_chest: bool },
     /// `CastleSmallCorridorPiece` (`minecraft:nesc`).
     CastleSmallCorridor,
     /// `CastleSmallCorridorRightTurnPiece` (`minecraft:nescrt`).
+    /// `is_needing_chest` as generated; a placed chest is [`ONCE`].
     CastleSmallCorridorRightTurn { is_needing_chest: bool },
     /// `CastleStalkRoom` (`minecraft:necsr`): nether wart.
     CastleStalkRoom,
     /// `MonsterThrone` (`minecraft:nemt`): the blaze spawner.
-    MonsterThrone { has_placed_spawner: bool },
+    MonsterThrone,
     /// `RoomCrossing` (`minecraft:nerc`).
     RoomCrossing,
     /// `StairsRoom` (`minecraft:nesr`).
@@ -451,23 +445,26 @@ impl FortressKind {
     /// The `StructurePieceType` id.
     fn piece_type(self) -> &'static str {
         match self {
-            Self::BridgeCrossing => "minecraft:nebcr",
-            Self::BridgeEndFiller { .. } => "minecraft:nebef",
-            Self::BridgeStraight => "minecraft:nebs",
-            Self::CastleCorridorStairs => "minecraft:neccs",
-            Self::CastleCorridorTBalcony => "minecraft:nectb",
-            Self::CastleEntrance => "minecraft:nece",
-            Self::CastleSmallCorridorCrossing => "minecraft:nescsc",
-            Self::CastleSmallCorridorLeftTurn { .. } => "minecraft:nesclt",
-            Self::CastleSmallCorridor => "minecraft:nesc",
-            Self::CastleSmallCorridorRightTurn { .. } => "minecraft:nescrt",
-            Self::CastleStalkRoom => "minecraft:necsr",
-            Self::MonsterThrone { .. } => "minecraft:nemt",
-            Self::RoomCrossing => "minecraft:nerc",
-            Self::StairsRoom => "minecraft:nesr",
+            Self::BridgeCrossing => names::worldgen::structure_piece::NEBCR,
+            Self::BridgeEndFiller { .. } => names::worldgen::structure_piece::NEBEF,
+            Self::BridgeStraight => names::worldgen::structure_piece::NEBS,
+            Self::CastleCorridorStairs => names::worldgen::structure_piece::NECCS,
+            Self::CastleCorridorTBalcony => names::worldgen::structure_piece::NECTB,
+            Self::CastleEntrance => names::worldgen::structure_piece::NECE,
+            Self::CastleSmallCorridorCrossing => names::worldgen::structure_piece::NESCSC,
+            Self::CastleSmallCorridorLeftTurn { .. } => names::worldgen::structure_piece::NESCLT,
+            Self::CastleSmallCorridor => names::worldgen::structure_piece::NESC,
+            Self::CastleSmallCorridorRightTurn { .. } => names::worldgen::structure_piece::NESCRT,
+            Self::CastleStalkRoom => names::worldgen::structure_piece::NECSR,
+            Self::MonsterThrone => names::worldgen::structure_piece::NEMT,
+            Self::RoomCrossing => names::worldgen::structure_piece::NERC,
+            Self::StairsRoom => names::worldgen::structure_piece::NESR,
         }
     }
 }
+
+/// The chest or spawner a piece places once, in its [`PieceBase::placed`].
+const ONCE: u8 = 1;
 
 /// A fortress piece (`NetherFortressPieces.NetherBridgePiece` and its subclasses).
 #[derive(Clone, Debug)]
@@ -958,16 +955,15 @@ impl FortressPiece {
         });
     }
 
-    /// `CastleSmallCorridorLeftTurnPiece.postProcess` (`left`) and the right turn; returns
-    /// the new `isNeedingChest`.
+    /// `CastleSmallCorridorLeftTurnPiece.postProcess` (`left`) and the right turn.
     fn post_process_turn(
         &self,
         level: &mut WorldGenRegion<'_>,
         bb: &BoundingBox,
         random: &mut DecorationRandom,
         left: bool,
-        mut needs_chest: bool,
-    ) -> bool {
+        needs_chest: bool,
+    ) {
         let b = bricks();
         let we = ids::NETHER_BRICK_FENCE
             .default_state()
@@ -996,21 +992,17 @@ impl FortressPiece {
                 piece.fill(level, bb, 3, 3, 4, 3, 4, 4, we);
             }
             let chest_x = if left { 3 } else { 1 };
-            if needs_chest && bb.is_inside(piece.world_pos(chest_x, 2, 3)) {
-                needs_chest = false;
+            if needs_chest
+                && bb.is_inside(piece.world_pos(chest_x, 2, 3))
+                && piece.base.placed.set_done(ONCE)
+            {
                 piece.create_chest(level, bb, random, chest_x, 2, 3, LOOT);
             }
         });
-        needs_chest
     }
 
-    /// `MonsterThrone.postProcess`; returns the new `hasPlacedSpawner`.
-    fn post_process_monster_throne(
-        &self,
-        level: &mut WorldGenRegion<'_>,
-        bb: &BoundingBox,
-        mut has_placed_spawner: bool,
-    ) -> bool {
+    /// `MonsterThrone.postProcess`.
+    fn post_process_monster_throne(&self, level: &mut WorldGenRegion<'_>, bb: &BoundingBox) {
         let b = bricks();
         self.fill(level, bb, 0, 2, 0, 6, 7, 7, BlockState::AIR);
         self.fill(level, bb, 1, 0, 0, 5, 1, 7, b);
@@ -1089,19 +1081,15 @@ impl FortressPiece {
         self.place_block(level, e, 2, 8, 8, bb);
         self.place_block(level, we, 3, 8, 8, bb);
         self.place_block(level, w, 4, 8, 8, bb);
-        if !has_placed_spawner {
-            let pos = self.world_pos(3, 5, 5);
-            if bb.is_inside(pos) {
-                has_placed_spawner = true;
-                place_spawner(level, pos, "minecraft:blaze");
-            }
+        let pos = self.world_pos(3, 5, 5);
+        if bb.is_inside(pos) && self.base.placed.set_done(ONCE) {
+            place_spawner(level, pos, names::entity_type::BLAZE);
         }
         for x in 0..=6 {
             for z in 0..=6 {
                 self.brick_column(level, bb, x, z);
             }
         }
-        has_placed_spawner
     }
 
     fn post_process_room_crossing(&self, level: &mut WorldGenRegion<'_>, bb: &BoundingBox) {
@@ -1198,10 +1186,12 @@ impl StructurePiece for FortressPiece {
             FortressKind::BridgeEndFiller { self_seed } => tag.insert("Seed", Tag::Int(self_seed)),
             FortressKind::CastleSmallCorridorLeftTurn { is_needing_chest }
             | FortressKind::CastleSmallCorridorRightTurn { is_needing_chest } => {
-                tag.insert("Chest", Tag::Byte(i8::from(is_needing_chest)));
+                let needs = is_needing_chest && !self.base.placed.is_done(ONCE);
+                tag.insert("Chest", Tag::Byte(i8::from(needs)));
             }
-            FortressKind::MonsterThrone { has_placed_spawner } => {
-                tag.insert("Mob", Tag::Byte(i8::from(has_placed_spawner)));
+            FortressKind::MonsterThrone => {
+                let placed = self.base.placed.is_done(ONCE);
+                tag.insert("Mob", Tag::Byte(i8::from(placed)));
             }
             _ => {}
         }
@@ -1209,7 +1199,7 @@ impl StructurePiece for FortressPiece {
     }
 
     fn post_process(
-        &mut self,
+        &self,
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &mut BoundingBox,
         _chunk_pos: ChunkPos,
@@ -1231,24 +1221,13 @@ impl StructurePiece for FortressPiece {
             }
             FortressKind::CastleSmallCorridor => self.post_process_small_corridor(level, bb),
             FortressKind::CastleSmallCorridorLeftTurn { is_needing_chest } => {
-                let needs = self.post_process_turn(level, bb, ctx.random, true, is_needing_chest);
-                self.kind = FortressKind::CastleSmallCorridorLeftTurn {
-                    is_needing_chest: needs,
-                };
+                self.post_process_turn(level, bb, ctx.random, true, is_needing_chest);
             }
             FortressKind::CastleSmallCorridorRightTurn { is_needing_chest } => {
-                let needs = self.post_process_turn(level, bb, ctx.random, false, is_needing_chest);
-                self.kind = FortressKind::CastleSmallCorridorRightTurn {
-                    is_needing_chest: needs,
-                };
+                self.post_process_turn(level, bb, ctx.random, false, is_needing_chest);
             }
             FortressKind::CastleStalkRoom => self.post_process_stalk_room(level, bb),
-            FortressKind::MonsterThrone { has_placed_spawner } => {
-                let placed = self.post_process_monster_throne(level, bb, has_placed_spawner);
-                self.kind = FortressKind::MonsterThrone {
-                    has_placed_spawner: placed,
-                };
-            }
+            FortressKind::MonsterThrone => self.post_process_monster_throne(level, bb),
             FortressKind::RoomCrossing => self.post_process_room_crossing(level, bb),
             FortressKind::StairsRoom => self.post_process_stairs_room(level, bb),
         }

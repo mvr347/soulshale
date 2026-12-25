@@ -3,20 +3,13 @@
 
 use soulshale_abi::chunks::{ChunkData, StructureRef};
 use soulshale_abi::{BlockPos as AbiPos, WorldHandle, status};
+use soulshale_chunk::LightNibbles;
 use soulshale_plugin_host::api::{
     Caller, ChunksGlobal, ChunksRead, ChunksWrite, Error, Result, chunks as host_chunks,
 };
 
+use super::bounds::valid_chunk;
 use super::{LevelView, PluginWorld, ReadWorld, Services, chunk_batch, chunk_state};
-
-/// Whether chunk coordinates are inside the world's coordinate limits.
-fn valid_chunk(x: i32, z: i32) -> Result<()> {
-    if x.unsigned_abs() < 1_875_000 && z.unsigned_abs() < 1_875_000 {
-        Ok(())
-    } else {
-        Err(Error::invalid("the chunk is outside the world"))
-    }
-}
 
 /// A loaded chunk of a level; [`status::NOT_LOADED`] otherwise.
 fn loaded_chunk(
@@ -58,25 +51,91 @@ fn structures(
     Ok(())
 }
 
-/// The sky and block light of a loaded chunk, section by section as `DataLayer`s.
+/// The sky and block light of a loaded chunk, section by section as `DataLayer`s: the levels of
+/// [`Level::light`](soulshale_game::level::Level::light), a layer at a time.
 fn light(level: &soulshale_game::level::Level, x: i32, z: i32) -> Result<Vec<u8>> {
-    let chunk = loaded_chunk(level, x, z)?;
-    let sections = chunk.chunk.sections().len();
-    let min_y = chunk.chunk.min_section().saturating_mul(16);
-    let mut out = vec![0u8; sections * 2048 * 2];
-    let (sky, block) = out.split_at_mut(sections * 2048);
-    let int = |v: usize| i32::try_from(v).unwrap_or(0);
-    for index in 0..sections * 4096 {
-        // `y << 8 | z << 4 | x` over all sections: y counts from the chunk's bottom.
-        let (lx, lz, y) = (index & 15, (index >> 4) & 15, index >> 8);
-        let pos = soulshale_base::BlockPos::new(x * 16 + int(lx), min_y + int(y), z * 16 + int(lz));
-        let (sky_light, block_light) = level.light(pos);
-        let shift = (index & 1) * 4;
-        let byte = index >> 1;
-        sky[byte] |= u8::try_from(sky_light.clamp(0, 15)).unwrap_or(0) << shift;
-        block[byte] |= u8::try_from(block_light.clamp(0, 15)).unwrap_or(0) << shift;
+    const LAYER: usize = soulshale_chunk::light::NIBBLE_BYTES;
+    let chunk = &loaded_chunk(level, x, z)?.chunk;
+    let mut out = vec![0u8; chunk.section_count() * LAYER * 2];
+    let (sky, block) = out.split_at_mut(chunk.section_count() * LAYER);
+    let copy = |layer: &LightNibbles, out: &mut [u8]| match layer {
+        LightNibbles::Absent => {}
+        LightNibbles::Uniform(level) => out.fill(level * 17),
+        LightNibbles::Data(data) => out.copy_from_slice(&data[..]),
+    };
+    let light = chunk.light();
+    let layers = std::iter::zip(
+        sky.as_chunks_mut::<LAYER>().0,
+        block.as_chunks_mut::<LAYER>().0,
+    );
+    // The light starts a section below the blocks.
+    for (index, (sky, block)) in (1..).zip(layers) {
+        if let Some(layer) = light.block().get(index) {
+            copy(layer, block);
+        }
+        if level.settings.has_sky_light {
+            match light.sky().get(index) {
+                Some(LightNibbles::Absent) | None => {
+                    let above = light.sky().get(index + 1..).unwrap_or_default();
+                    copy(&LightNibbles::sky_below(above), sky);
+                }
+                Some(layer) => copy(layer, sky),
+            }
+        }
     }
     Ok(out)
+}
+
+/// The chunk part of a loaded chunk's packet, as [`Level`](soulshale_game::level::Level) has
+/// it now: nothing hidden, nothing trimmed.
+fn packet_data(level: &soulshale_game::level::Level, x: i32, z: i32) -> Result<Vec<u8>> {
+    use soulshale_game::level::{add_stored_chunk_tags, chunk_tags_wire, live_chunk_tags};
+    let proto = loaded_chunk(level, x, z)?;
+    let pos = soulshale_base::ChunkPos::new(x, z);
+    let mut tags = live_chunk_tags(&level.chunks, &level.block_entities, pos);
+    add_stored_chunk_tags(&mut tags, proto);
+    let mut out = Vec::new();
+    soulshale_chunk::packet::encode_chunk_data(
+        &mut out,
+        &proto.chunk,
+        proto.chunk.sections(),
+        &chunk_tags_wire(&tags),
+        0,
+    );
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soulshale_base::{BlockPos, ChunkPos};
+
+    /// The layers hold what [`Level::light`](soulshale_game::level::Level::light) reads.
+    #[test]
+    fn light_layers_are_the_levels_of_each_block() {
+        let mut level = super::super::test_level::flat_level();
+        let pos = ChunkPos::new(0, 0);
+        level.chunks.modify_chunk(pos, |proto| {
+            let light = proto.chunk.light_mut();
+            light.sky_mut()[3].set(5, 0, 6, 9);
+            light.sky_mut()[5] = LightNibbles::Uniform(7);
+            light.sky_mut()[4] = LightNibbles::Absent;
+            light.block_mut()[2].set(1, 2, 3, 12);
+        });
+        let layers = light(&level, 0, 0).unwrap();
+        let min = level.chunks.chunk(pos).unwrap().chunk.min_section() * 16;
+        let half = layers.len() / 2;
+        for index in 0..half * 2 {
+            let int = |v: usize| i32::try_from(v).unwrap();
+            let at = BlockPos::new(
+                int(index & 15),
+                min + int(index >> 8),
+                int((index >> 4) & 15),
+            );
+            let get = |from: usize| i32::from(layers[from + index / 2] >> ((index & 1) * 4) & 15);
+            assert_eq!((get(0), get(half)), level.light(at), "{at:?}");
+        }
+    }
 }
 
 /// `CHUNKS_SAVED`: the chunks the world handed to storage with changed blocks since its last
@@ -107,6 +166,27 @@ impl ChunksGlobal for Services {
         capture
             .nbt()?
             .ok_or_else(|| Error::not_found("the chunk was never generated"))
+    }
+
+    fn capture_read(&self, caller: &Caller<'_>, capture: u64, data: &mut ChunkData) -> Result<()> {
+        if data.flags != 0 {
+            return Err(Error::invalid("a capture is read without flags"));
+        }
+        let capture = host_chunks::held_capture(caller.number(), capture)
+            .ok_or_else(|| Error::not_found("no such chunk capture of the plugin"))?;
+        let read = |read: &mut host_chunks::ChunkRead<'_>| {
+            capture
+                .read(read, caller.may_wait())
+                .map_err(|code| match code {
+                    status::NOT_FOUND => Error::not_found("the chunk was never generated"),
+                    status::WRONG_OWNER => {
+                        Error::new(code, "a stored chunk is not read inside a callback")
+                    }
+                    code => code.into(),
+                })
+        };
+        // SAFETY: the record comes from the plugin's call, its pointers valid for it.
+        unsafe { host_chunks::read_batch(data, read) }
     }
 }
 
@@ -150,6 +230,10 @@ macro_rules! chunks_read {
                 light(self.level()?, x, z)
             }
 
+            fn packet_data(&self, _world: WorldHandle, x: i32, z: i32) -> Result<Vec<u8>> {
+                packet_data(self.level()?, x, z)
+            }
+
             fn loaded(&self, _world: WorldHandle, out: &mut dyn FnMut(&i64)) -> Result<()> {
                 self.level()?
                     .chunks
@@ -168,7 +252,7 @@ impl ChunksWrite for PluginWorld<'_> {
         valid_chunk(x, z)?;
         let pos = soulshale_base::ChunkPos::new(x, z);
         let level = self.0.level_mut();
-        level.load_chunk(pos);
+        level.load_chunk_for_plugin(pos);
         if level.chunks.is_full(pos) {
             Ok(())
         } else {
@@ -234,10 +318,9 @@ impl ChunksWrite for PluginWorld<'_> {
 
     fn set_ticket(&mut self, _world: WorldHandle, x: i32, z: i32, held: bool) -> Result<()> {
         valid_chunk(x, z)?;
-        // The ticket is the calling plugin's: the one whose callback runs on this thread.
-        let plugin = soulshale_plugin_host::crash::current_plugin()
-            .ok_or_else(|| Error::new(status::WRONG_PHASE, "no plugin call"))?;
-        chunk_state::chunk_ticket(self, &plugin, x, z, held);
+        let plugin =
+            soulshale_plugin_host::api::calling_plugin_id().ok_or_else(Error::wrong_phase)?;
+        chunk_state::chunk_ticket(self, &plugin, x, z, held)?;
         Ok(())
     }
 
@@ -257,6 +340,12 @@ impl ChunksWrite for PluginWorld<'_> {
 /// A read-only view writes nothing but reads chunks that are loaded: block
 /// entities in a chunk's load event.
 impl ChunksWrite for LevelView<'_> {
+    /// Checked at once, the ticket is taken at the end of the step.
+    fn set_ticket(&mut self, _world: WorldHandle, x: i32, z: i32, _held: bool) -> Result<()> {
+        valid_chunk(x, z)?;
+        Err(Error::wrong_owner())
+    }
+
     fn read(&mut self, _world: WorldHandle, data: &mut ChunkData) -> Result<()> {
         // SAFETY: the record comes from the plugin's call, its pointers valid for it.
         unsafe { host_chunks::read_batch(data, |read| Ok(chunk_batch::read_loaded(self, read)?)) }

@@ -3,8 +3,9 @@
 //! event is only built when an unfinished criterion of the player listens for its type.
 
 use crate::actions::{
-    Game, LightningActions, MobActions, MobIllager, MobNbt, MobUndead, RaidActions, SpearActions,
+    Game, LightningActions, MobActions, MobIllager, MobUndead, RaidActions, SpearActions,
 };
+use soulshale_data::names;
 
 use std::borrow::Cow;
 
@@ -46,21 +47,34 @@ pub fn snapshot(
     ents: &Entities,
     id: EntityId,
 ) -> Option<Snapshot> {
-    let mut view = base(data, ents, id)?;
+    snapshot_with(data, ents, id, true)
+}
+
+/// [`snapshot`]; without `saved` the views leave out the saved data (`nbt` and the
+/// component values), for predicates that do not read it
+/// (`EntityPredicate::reads_saved_data`).
+pub fn snapshot_with(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &Entities,
+    id: EntityId,
+    saved: bool,
+) -> Option<Snapshot> {
+    let base = |id| base_inner(data, ents, id, true, saved);
+    let mut view = base(id)?;
     if let Some(vehicle) = ents.vehicle_of(id)
-        && let Some(mut v) = base(data, ents, vehicle)
+        && let Some(mut v) = base(vehicle)
     {
         v.passengers = ents
             .passengers_of(vehicle)
             .iter()
-            .filter_map(|&p| base(data, ents, p))
+            .filter_map(|&p| base(p))
             .collect();
         view.vehicle = Some(Box::new(v));
     }
     view.passengers = ents
         .passengers_of(id)
         .iter()
-        .filter_map(|&p| base(data, ents, p))
+        .filter_map(|&p| base(p))
         .collect();
     Some(Box::new(view))
 }
@@ -103,50 +117,31 @@ const VIEW_SLOTS: [EquipmentSlot; 7] = [
     EquipmentSlot::OffHand,
 ];
 
-/// Mobs whose `variant` save field is an exact entity component (`<type>/variant`).
-fn has_variant_component(kind: Kind) -> bool {
-    matches!(
-        kind,
-        Kind::Cat
-            | Kind::Wolf
-            | Kind::Frog
-            | Kind::Pig
-            | Kind::Cow
-            | Kind::Chicken
-            | Kind::Nautilus
-            | Kind::ZombieNautilus
-    )
-}
-
 /// The view of a mob's target (without its own target, vehicle or passengers).
 fn target_view(
     data: Option<&soulshale_gamedata::GameData>,
     ents: &Entities,
     id: EntityId,
+    saved: bool,
 ) -> Option<Box<EntityView<'static>>> {
-    base_inner(data, ents, id, false).map(Box::new)
+    base_inner(data, ents, id, false, saved).map(Box::new)
 }
 
-/// The view of one entity without vehicle and passengers.
-fn base(
-    data: Option<&soulshale_gamedata::GameData>,
-    ents: &Entities,
-    id: EntityId,
-) -> Option<EntityView<'static>> {
-    base_inner(data, ents, id, true)
-}
-
-/// [`base`]; `with_target` follows a mob's target one level.
+/// The view of one entity without vehicle and passengers; `with_target` follows a mob's
+/// target one level, `saved` adds the saved data ([`snapshot_with`]).
 fn base_inner(
     data: Option<&soulshale_gamedata::GameData>,
     ents: &Entities,
     id: EntityId,
     with_target: bool,
+    saved: bool,
 ) -> Option<EntityView<'static>> {
     let e = ents.store.get(id)?;
     let flags = e.flags();
     let mut v = EntityView::new(e.kind().name(), e.pos());
+    v.uuid = e.uuid();
     v.on_ground = flags.contains(EntityFlags::ON_GROUND);
+    v.supporting = ents.supporting(id);
     v.on_fire = flags.contains(EntityFlags::ON_FIRE);
     v.crouching = e.pose() == Pose::Crouching;
     v.sprinting = flags.contains(EntityFlags::SPRINTING);
@@ -159,30 +154,24 @@ fn base_inner(
                 .hit_entities
                 .iter()
                 .filter(|&&h| Game::lightning_alive(ents, h))
-                .filter_map(|&h| base_inner(data, ents, h, false))
+                .filter_map(|&h| base_inner(data, ents, h, false, saved))
                 .collect();
         }
     }
     v.tags = ents.tags_of(id).to_vec();
-    let nbt = crate::entity_nbt::save_full(data, ents, id);
-    if let Some(villager) = nbt
-        .as_ref()
-        .and_then(|n| n.get("VillagerData"))
-        .and_then(|d| match d {
-            soulshale_nbt::Tag::Compound(c) => c.get("type").and_then(soulshale_nbt::Tag::as_str),
-            _ => None,
-        })
-    {
-        v.components
-            .push(("minecraft:villager/variant", villager.to_owned()));
-    }
+    let nbt = saved
+        .then(|| crate::entity_nbt::save_full(data, ents, id))
+        .flatten();
     v.nbt = nbt.map(Box::new);
     let m = Game::known_movement(ents, id);
     v.movement = soulshale_base::Vec3::new(m.x * 20.0, m.y * 20.0, m.z * 20.0);
     if let Some(b) = ents.missile(id).and_then(|d| d.bobber.as_deref()) {
         v.open_water = Some(b.open_water);
     }
-    v.living = matches!(v.kind, "minecraft:armor_stand" | "minecraft:mannequin");
+    v.living = matches!(
+        v.kind,
+        names::entity_type::ARMOR_STAND | names::entity_type::MANNEQUIN
+    );
     if let Some(m) = ents.mob(id) {
         v.living = true;
         v.in_water = m.fluids.in_water();
@@ -190,7 +179,7 @@ fn base_inner(
         v.fall_distance = m.fall_distance;
         v.tick_count = m.tick_count;
         if m.kind == Kind::Sheep {
-            v.sheared = Some(m.sheared);
+            v.sheared = Some(*m.sheared);
         }
         if matches!(m.kind, Kind::Slime | Kind::MagmaCube | Kind::SulfurCube) {
             v.cube_size = Some(Game::size(m));
@@ -209,27 +198,15 @@ fn base_inner(
             v.raider = Some((has_raid, captain));
         }
         if with_target {
-            v.target = m.target.and_then(|t| target_view(data, ents, t));
+            v.target = m.target.and_then(|t| target_view(data, ents, t, saved));
         }
         v.on_fire = m.is_on_fire();
         for (slot, s) in v.equipment.iter_mut().zip(VIEW_SLOTS) {
             *slot = Cow::Owned(m.equipment.get(s).clone());
         }
         v.effects = effects_of(ents, id);
-        if has_variant_component(m.kind) {
-            let tag = Game::save_mob(data, &e, m);
-            if let Some(variant) = tag.get("variant").and_then(soulshale_nbt::Tag::as_str) {
-                let name: &'static str = match m.kind {
-                    Kind::Cat => "minecraft:cat/variant",
-                    Kind::Wolf => "minecraft:wolf/variant",
-                    Kind::Frog => "minecraft:frog/variant",
-                    Kind::Pig => "minecraft:pig/variant",
-                    Kind::Cow => "minecraft:cow/variant",
-                    Kind::Chicken => "minecraft:chicken/variant",
-                    _ => "minecraft:zombie_nautilus/variant",
-                };
-                v.components.push((name, variant.to_owned()));
-            }
+        if saved {
+            v.components = Game::class_components(ents, id);
         }
     } else if let Some(p) = ents.player(id) {
         let inv = &p.inventory;
@@ -244,6 +221,7 @@ fn base_inner(
             Cow::Owned(inv.offhand.clone()),
         ];
         v.living = true;
+        v.profile_name = Some(Cow::Owned(p.profile.name.clone()));
         v.flying = p.survival.flying;
         v.on_fire = p.survival.fire_ticks > 0;
         v.in_water = p.survival.fluids.in_water();
@@ -276,7 +254,7 @@ pub fn damage_view(
         tags: t.tags,
         direct: source.direct.and_then(|d| snapshot(data, ents, d)),
         cause: source.cause.and_then(|c| snapshot(data, ents, c)),
-        is_direct: source.cause == source.direct,
+        is_direct: source.is_direct(),
         position: source.position,
     }
 }
@@ -299,7 +277,7 @@ pub fn damage_event(
     })
 }
 
-pub use crate::state::advancements::view::PendingCombat;
+pub use crate::state::advancements::view::{PendingCombat, RemoteAward, RemoteKill};
 
 /// Fires the triggers of a player's [`PendingCombat`] with the entities as they are now.
 pub fn resolve_combat(
@@ -313,8 +291,11 @@ pub fn resolve_combat(
         _ => return,
     };
     let is_player = |ents: &Entities, id: EntityId| ents.player(id).is_some();
+    let mut remote = Vec::new();
     for p in pending {
         match p {
+            // Its killer's world takes it ([`take_remote_kills`]).
+            PendingCombat::DiedElsewhere { .. } => remote.push(p),
             PendingCombat::EffectsChanged { source } => {
                 fire(ents, player, TriggerKind::EFFECTS_CHANGED, |ents| {
                     Event::EffectsChanged(snapshot(data, ents, source))
@@ -341,6 +322,20 @@ pub fn resolve_combat(
                     if let Some(p) = ents.player_mut(cause) {
                         p.advancements.trigger(event);
                     }
+                } else if let Some(r) = source.remote.filter(|_| source.cause.is_none())
+                    && let Some(victim) = snapshot(data, ents, player)
+                {
+                    // The owner of a projectile in another world: its world fires it.
+                    let event = Event::PlayerHurtEntity(
+                        victim,
+                        damage_event(data, ents, types, &source, damage, damage, blocked),
+                    );
+                    ents.remote_awards.push(RemoteAward::Trigger {
+                        player: r.uuid,
+                        world: r.world,
+                        kind: TriggerKind::PLAYER_HURT_ENTITY,
+                        event: Box::new(event),
+                    });
                 }
             }
             PendingCombat::Died { source, killer } => {
@@ -374,6 +369,105 @@ pub fn resolve_combat(
                 }
             }
         }
+    }
+    if !remote.is_empty()
+        && let Some(p) = ents.player_mut(player)
+    {
+        p.advancements.combat.append(&mut remote);
+    }
+}
+
+/// Takes the deaths of `player` whose kill credit is in another world, with its view as it is
+/// now (after [`resolve_combat`], at the end of the tick that killed it).
+pub fn take_remote_kills(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    types: &DamageTypes,
+    player: EntityId,
+) -> Vec<RemoteKill> {
+    let Some(p) = ents.player_mut(player) else {
+        return Vec::new();
+    };
+    if !p
+        .advancements
+        .combat
+        .iter()
+        .any(|c| matches!(c, PendingCombat::DiedElsewhere { .. }))
+    {
+        return Vec::new();
+    }
+    let mut kills = Vec::new();
+    p.advancements.combat.retain(|c| match *c {
+        PendingCombat::DiedElsewhere {
+            source,
+            killer,
+            world,
+        } => {
+            kills.push((source, killer, world));
+            false
+        }
+        _ => true,
+    });
+    let (Some(e), Some(p)) = (ents.store.get(player), ents.player(player)) else {
+        return Vec::new();
+    };
+    let (uuid, name) = (e.uuid(), p.profile.name.clone());
+    let victim_listens = listens(ents, player, TriggerKind::ENTITY_KILLED_PLAYER);
+    kills
+        .into_iter()
+        .map(|(source, killer, world)| RemoteKill {
+            killer,
+            world,
+            victim: uuid,
+            victim_name: name.clone(),
+            victim_kind: soulshale_data::entity::ids::PLAYER,
+            victim_view: snapshot(data, ents, player),
+            damage: damage_view(data, ents, types, &source),
+            victim_listens,
+        })
+        .collect()
+}
+
+/// The killer's part of a [`RemoteKill`] in its world (`ServerPlayer.awardKillScore`'s
+/// `PLAYER_KILLED_ENTITY`): the killer's view for the victim's `ENTITY_KILLED_PLAYER`
+/// ([`killed_by_remote`]) when it listens.
+pub fn award_remote_kill(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    killer: EntityId,
+    kill: &RemoteKill,
+) -> Option<Snapshot> {
+    if listens(ents, killer, TriggerKind::PLAYER_KILLED_ENTITY)
+        && let Some(victim) = kill.victim_view.clone()
+    {
+        let event = Event::Killed(
+            TriggerKind::PLAYER_KILLED_ENTITY,
+            victim,
+            Box::new(kill.damage.clone()),
+        );
+        if let Some(p) = ents.player_mut(killer) {
+            p.advancements.trigger(event);
+        }
+    }
+    kill.victim_listens
+        .then(|| snapshot(data, ents, killer))
+        .flatten()
+}
+
+/// `Entity.awardKillScore`'s `ENTITY_KILLED_PLAYER` of the victim `player` with the view of its
+/// killer from another world ([`award_remote_kill`]).
+pub fn killed_by_remote(
+    ents: &mut Entities,
+    player: EntityId,
+    killer: Snapshot,
+    damage: DamageView,
+) {
+    if let Some(p) = ents.player_mut(player) {
+        p.advancements.trigger(Event::Killed(
+            TriggerKind::ENTITY_KILLED_PLAYER,
+            killer,
+            Box::new(damage),
+        ));
     }
 }
 
@@ -428,16 +522,18 @@ fn eye_height(
 /// enters within 100 blocks (`ProjectileUtil.getEntityHitResult` from its eyes without a
 /// margin, spectators left out), if the player has a line of sight to it
 /// (`LivingEntity.hasLineOfSight`: no block collision between the eyes within 128 blocks).
+/// `entities` are the level's (they may be taken out of it).
 pub fn looked_at(
     level: &crate::state::Level,
+    entities: &Entities,
     player: EntityId,
     spectator: &dyn Fn(EntityId) -> bool,
 ) -> Option<EntityId> {
     use soulshale_base::Vec3;
-    let store = &level.entities.store;
+    let store = &entities.store;
     let e = store.get(player)?;
     let p = e.pos();
-    let eye = Vec3::new(p.x, p.y + eye_height(&level.entities, player, &e), p.z);
+    let eye = Vec3::new(p.x, p.y + eye_height(entities, player, &e), p.z);
     let rot = e.rot();
     let view = Game::mob_view_vector(rot.x_rot, rot.y_rot);
     let to = Vec3::new(
@@ -465,7 +561,7 @@ pub fn looked_at(
     let (target, _) = nearest?;
     let t = store.get(target)?;
     let tp = t.pos();
-    let target_eye = Vec3::new(tp.x, tp.y + eye_height(&level.entities, target, &t), tp.z);
+    let target_eye = Vec3::new(tp.x, tp.y + eye_height(entities, target, &t), tp.z);
     let sees = target_eye.distance_to_sqr(eye).sqrt() <= 128.0
         && crate::physics::clip(level, eye, target_eye).is_none();
     sees.then_some(target)

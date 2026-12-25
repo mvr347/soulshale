@@ -3,7 +3,7 @@
 use soulshale_base::Vec3;
 use soulshale_data::block::BlockState;
 use soulshale_protocol::SharedPacket;
-use soulshale_protocol::packets::play::clientbound::{Sound, SoundEvent, SoundSource};
+use soulshale_protocol::packets::play::clientbound::{DamageEvent, Sound, SoundEvent, SoundSource};
 use soulshale_protocol::text::Component;
 use soulshale_world::entity::EntityId;
 use std::sync::Arc;
@@ -60,6 +60,14 @@ pub enum Effect {
         with_self: bool,
         packet: Arc<SharedPacket>,
     },
+    /// A hit's `damage_event` (`broadcastDamageEvent`) as an [`Effect::Tracking`] at the same
+    /// place in the order: encoded at the delivery, and only when someone receives it. The
+    /// fields are the hit's.
+    Damage {
+        entity: EntityId,
+        with_self: bool,
+        packet: DamageEvent,
+    },
     /// [`Effect::Tracking`] of an entity that leaves the world before the delivery (the break
     /// particles of a thrown item right before its discard): to the players that track it at
     /// `pos`.
@@ -77,7 +85,7 @@ pub enum Effect {
         packet: Arc<SharedPacket>,
     },
     /// A system message to every player of the server.
-    Broadcast(Component),
+    Broadcast(Box<Component>),
     /// `ServerPlayer.die`'s scoreboard part: the death message for the players the victim's
     /// team allows, the death count and the kill scores of the killer (`getKillCredit`).
     Died {
@@ -88,7 +96,7 @@ pub enum Effect {
         /// The killer's type when the killer may be gone before the effect is delivered (a
         /// creeper that exploded): `ENTITY_KILLED_BY`.
         killer_kind: Option<soulshale_data::entity::EntityTypeId>,
-        message: Option<Component>,
+        message: Option<Box<Component>>,
     },
     /// To one player.
     To {
@@ -97,7 +105,8 @@ pub enum Effect {
     },
     /// A new item entity (a dropped stack): its UUID, position, motion, yaw, pickup delay and
     /// the state of its own random. `dropper` is the entity that drops it on its own (its
-    /// UUID and type; Bukkit's `EntityDropItemEvent`), `None` for other drops.
+    /// UUID and type; Bukkit's `EntityDropItemEvent`, a living player's `PlayerDropItemEvent`),
+    /// `None` for other drops.
     DropItem {
         dropper: Option<(u128, soulshale_data::entity::EntityTypeId)>,
         uuid: u128,
@@ -151,6 +160,30 @@ pub enum Effect {
     /// fired after the death's drops and statistics, where Paper's tracker sends the motion:
     /// the velocity the event shows.
     DyingVelocity { player: EntityId, velocity: Vec3 },
+    /// A rocket attached to a player that went to another world boosts or hurts it there.
+    RocketElsewhere(Box<RocketElsewhere>),
+}
+
+/// What a rocket here does to the player it is attached to in another world: the player's
+/// world applies it between its ticks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RocketElsewhere {
+    /// The player's UUID, network id and `Presence::lives`.
+    pub player: u128,
+    pub network_id: i32,
+    pub lives: u32,
+    /// `None`: the boost of a gliding player; else the explosion damage.
+    pub hurt: Option<RocketHurt>,
+}
+
+/// The direct damage of `dealExplosionDamage` to the attached player in another world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RocketHurt {
+    pub amount: f32,
+    /// The rocket's position (the source position).
+    pub pos: Vec3,
+    /// The rocket's owner (`getOwner()` finds it in any dimension).
+    pub owner: Option<u128>,
 }
 
 /// Queues `gameEvent(event, pos, Context.of(source))`.

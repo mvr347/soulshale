@@ -4,15 +4,15 @@
 use crate::Shared;
 use crate::auth::{AuthResult, is_valid_player_name};
 use crate::connections::{Holds, LoginProfile};
-use crate::limits::{ByteBudget, ConnectionGuard, RateLimiter, admit_bytes, operator_exempt};
+use crate::limits::{ByteBudget, ConnectionGuard, RateLimiter, admit, admit_bytes, within_rate};
 use crate::outbound::{Out, Outbound};
-use crate::player::{Injected, Latency, LoginAnswer, LoginCheck};
+use crate::player::{Injected, Latency};
 use crate::velocity;
 
 mod forwarded;
 use soulshale_platform::time::{Duration, UNIX_EPOCH};
 use soulshale_protocol::frame::{FrameDecoder, Limits};
-use soulshale_protocol::packets::common::{ClientInfo, ResourcePackAction};
+use soulshale_protocol::packets::common::ClientInfo;
 use soulshale_protocol::packets::handshake::Intent;
 use soulshale_protocol::packets::{configuration as cfg, login, play, status};
 use soulshale_protocol::sets::{
@@ -124,6 +124,8 @@ struct KeepAlive {
 
 pub(crate) struct Conn {
     shared: Arc<Shared>,
+    /// Held from entering play until the connection has ended ([`crate::ending`]).
+    ending: Option<crate::ending::Guard>,
     addr: SocketAddr,
     source: Source,
     out: Outbound,
@@ -137,9 +139,15 @@ pub(crate) struct Conn {
     vouched: Option<GameProfile>,
     /// What a Soulshale proxy in front vouched for about the player (with the secret).
     standing: Option<velocity::Standing>,
+    /// The client's own protocol number, as a Soulshale proxy in front told it.
+    client_version: Option<i32>,
+    /// The resource packs of the configuration.
+    packs: resource_pack::Packs,
     guard: Option<ConnectionGuard>,
     /// An in-process client that takes all chunks at once (Vanilla's `memoryConnection`).
     memory: bool,
+    /// A Java client: not a Bedrock player's connection.
+    pub(crate) java: bool,
     /// Translates the packets of a client of an older version (multi-version layer).
     adapter: Option<soulshale_multiversion::ServerboundHalf>,
     /// Wakes the read loop when the adapter answered a packet in the client's place.
@@ -175,12 +183,16 @@ mod playing;
 
 mod handshake_tap;
 mod ping;
+mod resource_pack;
 use ping::status_hook;
+use resource_pack::{Ready, in_time};
 mod hybrid;
 mod legacy_login;
+mod verdict;
 #[cfg(test)]
 use handshake_tap::handshake_protocol;
 use handshake_tap::tap_handshake;
+use verdict::login_answer;
 
 /// The packet tap's verdict on a received body: one load and branch without listeners.
 #[inline]
@@ -210,8 +222,18 @@ macro_rules! deliver {
         match $conn.out.inbound(tap, || {
             tap_in(tap, $conn.peer, $conn.state, body, &config.multiversion)
         }) {
-            Verdict::Pass => return Ok(Some($decode(body)?)),
-            Verdict::Replace(replaced) => return Ok(Some($decode(&replaced)?)),
+            Verdict::Pass => {
+                if let Err(bucket) = admit(&mut $conn.rate, &$conn.details, $play, body) {
+                    return Err($conn.over_rate(bucket));
+                }
+                return Ok(Some($decode(body)?));
+            }
+            Verdict::Replace(replaced) => {
+                if let Err(bucket) = admit(&mut $conn.rate, &$conn.details, $play, &replaced) {
+                    return Err($conn.over_rate(bucket));
+                }
+                return Ok(Some($decode(&replaced)?));
+            }
             Verdict::Drop => playing::note_drop($play, body),
         }
     }};
@@ -257,12 +279,14 @@ const LAST_PACKETS_ON_CLOSE: usize = 24;
 const SUMMARY_KINDS: usize = 4;
 
 impl Conn {
+    /// A connection from a socket; its handshake has to arrive until `deadline`.
     pub(crate) fn tcp(
         shared: Arc<Shared>,
         addr: SocketAddr,
         read: soulshale_platform::net::tcp::OwnedReadHalf,
         out: Outbound,
         guard: ConnectionGuard,
+        deadline: Option<Instant>,
     ) -> Self {
         let mut decoder = Box::new(FrameDecoder::new());
         // Legacy forwarding and plugins that read the handshake (Floodgate) carry data in its
@@ -275,7 +299,9 @@ impl Conn {
             decoder,
             buf: vec![0; 8192].into_boxed_slice(),
         };
-        Self::new(shared, addr, source, out, None, Some(guard))
+        let mut conn = Self::new(shared, addr, source, out, None, Some(guard));
+        conn.deadline = deadline;
+        conn
     }
 
     pub(crate) fn virtual_(
@@ -336,8 +362,11 @@ impl Conn {
             },
             vouched,
             standing: None,
+            client_version: None,
+            packs: resource_pack::Packs::default(),
             guard,
             memory: false,
+            java: true,
             adapter: None,
             adapter_wake: None,
             packet_rate: PacketRate {
@@ -360,6 +389,7 @@ impl Conn {
             adopted: None,
             session: None,
             sessions: 0,
+            ending: None,
         }
     }
 
@@ -377,6 +407,7 @@ impl Conn {
             injector,
             Arc::clone(&self.holds),
             Arc::clone(&self.login_profile),
+            Arc::clone(&self.details),
         );
         let cleanup = crate::connections::Cleanup {
             connections,
@@ -422,10 +453,22 @@ impl Conn {
             }
         }
         self.out.close();
-        if self.joined.is_some()
-            && !socket_failed
-            && let Source::Tcp { read, .. } = self.source
-        {
+        let drain = match self.source {
+            Source::Tcp { read, .. } if self.joined.is_some() && !socket_failed => Some(read),
+            _ => None,
+        };
+        if let Some(ending) = self.ending.take() {
+            let out = self.out;
+            tokio::spawn(async move {
+                let drained = async {
+                    if let Some(read) = drain {
+                        crate::outbound::drain(read).await;
+                    }
+                };
+                tokio::join!(drained, out.written());
+                drop(ending);
+            });
+        } else if let Some(read) = drain {
             tokio::spawn(crate::outbound::drain(read));
         }
     }
@@ -547,7 +590,8 @@ impl Conn {
         }
     }
 
-    /// [`Conn::recv`], or `None` when the last configuration hold was released meanwhile.
+    /// [`Conn::recv`], or `None` when the last configuration hold was released or a wait for
+    /// resource packs ended ([`resource_pack::Packs::ready`]) meanwhile.
     async fn recv_or_released<T>(
         &mut self,
         decode: fn(&[u8]) -> soulshale_protocol::Result<T>,
@@ -626,7 +670,7 @@ impl Conn {
     }
 
     /// Receives and decodes the next packet, handling timeouts and keepalives while waiting;
-    /// `None` when the last configuration hold was released.
+    /// `None` when the last configuration hold was released or a wait for resource packs ended.
     async fn recv_packet<T>(
         &mut self,
         decode: fn(&[u8]) -> soulshale_protocol::Result<T>,
@@ -636,6 +680,8 @@ impl Conn {
             // Packets a plugin fed in: validated and counted like the client's own.
             if let Some((body, skip_listeners)) = self.injected.as_ref().and_then(|i| i.take()) {
                 if skip_listeners {
+                    admit(&mut self.rate, &self.details, play, &body)
+                        .map_err(|bucket| self.over_rate(bucket))?;
                     return Ok(Some(decode(&body)?));
                 }
                 deliver!(self, decode, play, &body);
@@ -710,6 +756,7 @@ impl Conn {
                 () = injected_ready(self.injected.as_deref()) => {}
                 () = adapter_ready(self.adapter_wake.as_deref()) => {}
                 () = released(&self.holds) => return Ok(None),
+                () = self.packs.due() => return Ok(None),
                 () = evicted(self.guard.as_ref()) => return Err(End::Timeout),
                 () = handover::detaching(&mut self.detach) => return Err(End::Detach),
             }
@@ -797,18 +844,17 @@ impl Conn {
         }
     }
 
-    fn rate(&mut self, cost: (soulshale_protocol::Bucket, u16)) -> Result<()> {
-        if (operator_exempt(cost.0) && self.details.rate_exempt()) || self.rate.take(cost.0, cost.1)
-        {
-            Ok(())
-        } else {
-            log::warn!(
-                "{} exceeded the packet rate limit of {:?} packets",
-                self.who(),
-                cost.0
-            );
-            Err(exceeded_rate())
-        }
+    fn rate(&mut self, cost: (Bucket, u16)) -> Result<()> {
+        within_rate(&mut self.rate, &self.details, cost).map_err(|bucket| self.over_rate(bucket))
+    }
+
+    /// The end of a connection beyond the limit of `bucket`.
+    fn over_rate(&self, bucket: Bucket) -> End {
+        log::warn!(
+            "{} exceeded the packet rate limit of {bucket:?} packets",
+            self.who()
+        );
+        exceeded_rate()
     }
 
     async fn drive(&mut self) -> Result<()> {
@@ -867,14 +913,15 @@ impl Conn {
                 }
                 let config = &self.shared.config;
                 let legacy =
-                    crate::bungee::accept(config, &hs.host, self.addr.ip()).map_err(|text| {
-                        log::warn!("{}: {text} (BungeeCord forwarding)", self.shown());
-                        kick(Component::text(text))
-                    })?;
+                    crate::bungee::accept(config, &hs.host, self.addr.ip(), self.details.via())
+                        .map_err(|text| {
+                            log::warn!("{}: {text} (BungeeCord forwarding)", self.shown());
+                            kick(Component::text(text))
+                        })?;
                 if let Some(f) = &legacy {
                     // A valid token proves a proxy, like a valid Velocity forward.
                     if config.bungeeguard_tokens.is_some() {
-                        self.shared.limiter.trust(self.addr.ip());
+                        self.trust_proxy();
                     }
                     self.addr = SocketAddr::new(f.address, self.addr.port());
                 }
@@ -882,7 +929,7 @@ impl Conn {
                 self.peer.player = profile.id.0;
                 self.peer.address = Some(self.addr);
                 self.out.control(Out::Player(profile.id.0, self.addr));
-                let client_info = self.configure(ClientInfo::default(), false).await?;
+                let client_info = self.configure(&profile, None, false).await?;
                 let transferred = hs.intent == Intent::Transfer;
                 self.play_on(profile, client_info, overridden, transferred)
                     .await
@@ -952,7 +999,9 @@ impl Conn {
             )));
         }
         let shared = Arc::clone(&self.shared);
+        let mut proxied = legacy.is_some();
         let mut threshold = self.shared.config.compression_threshold;
+        let before_key_exchange = self.before_key_exchange();
         // Set by a plugin while the hello passed the packet listeners; none after this.
         let given = self.login_profile.close();
         let profile = if let Some(profile) = self.vouched.clone() {
@@ -970,6 +1019,7 @@ impl Conn {
                 threshold = t;
             }
             self.standing = f.standing;
+            proxied = true;
             f.profile
         } else if let Some(profile) = given {
             // An identity plugin vouches for it (it checked its own data): no authentication.
@@ -982,7 +1032,7 @@ impl Conn {
         } else if shared.keys.is_some()
             && Self::verifies_name(Arc::clone(&shared), self.deadline, hello.name.clone()).await?
         {
-            self.online_login(hello.name).await?
+            self.online_login(hello.name, before_key_exchange).await?
         } else {
             log::debug!("{}: offline-mode login of {}", self.shown(), hello.name);
             GameProfile {
@@ -992,13 +1042,14 @@ impl Conn {
             }
         };
 
-        let overridden = self.verify_login(&profile).await?;
+        self.ask_client_version(proxied).await?;
+        let (overridden, profile) = self.verify_login(profile).await?;
         // 26.4: `setup_compression` only announces the threshold; both ends turn compression
         // on after `login_acknowledged` (the flag in `login_finished`).
         let compress = threshold >= 0 && self.vouched.is_none();
-        // Clients of older versions (the multi-version layer) turn compression on as soon as
-        // the threshold arrives.
-        let early = compress && self.adapter.is_some();
+        // Clients of versions before 26.4 (the multi-version layer) turn compression on as
+        // soon as the threshold arrives.
+        let early = compress && before_key_exchange;
         if compress {
             self.out.send(&login::SetupCompression { threshold });
         }
@@ -1036,11 +1087,9 @@ impl Conn {
     /// server join with the authentication digest, then encryption on both ends once the
     /// client confirmed `apply_options`.
     async fn encrypted_login(&mut self, name: String) -> Result<GameProfile> {
-        let exchange = soulshale_protocol::session::Exchange::server(
-            soulshale_protocol::PROTOCOL_VERSION,
-            true,
-        )
-        .map_err(|_| Error::Invalid("key exchange"))?;
+        // The exchange is bound to the client's protocol number (a translated 26.4 client's).
+        let exchange = soulshale_protocol::session::Exchange::server(self.client_protocol(), true)
+            .map_err(|_| Error::Invalid("key exchange"))?;
         self.out.send(&login::KeyRequest {
             salt: exchange.salt(),
             server_id: soulshale_protocol::session::SERVER_NAME.to_owned(),
@@ -1076,44 +1125,6 @@ impl Conn {
         self.out
             .control(Out::Encryption(*keys.server_to_client(), s2c));
         Ok(profile)
-    }
-
-    /// `verifyLoginAndFinishConnectionSetup`: the server thread admits or refuses the player
-    /// (`canPlayerLogin`, plugins) before `LoginFinished`, so a refusal is a login disconnect.
-    async fn verify_login(&mut self, profile: &GameProfile) -> Result<bool> {
-        let verdict = self.login_check(profile)?;
-        let verdict = match self.deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, verdict)
-                .await
-                .map_err(|_| End::Timeout)?,
-            None => verdict.await,
-        };
-        login_answer(verdict)
-    }
-
-    /// Hands the login of `profile` to the server thread; its answer arrives on the receiver.
-    fn login_check(
-        &self,
-        profile: &GameProfile,
-    ) -> Result<tokio::sync::oneshot::Receiver<LoginAnswer>> {
-        let (answer, verdict) = tokio::sync::oneshot::channel();
-        let check = LoginCheck {
-            profile: profile.clone(),
-            address: self.addr,
-            is_virtual: self.vouched.is_some(),
-            memory: self.memory,
-            proxy: self.standing,
-            connection: Arc::downgrade(&self.details),
-            answer,
-        };
-        if self.shared.logins.try_send(check).is_err() {
-            return Err(kick(Component::translatable(
-                "multiplayer.disconnect.server_full",
-                vec![],
-            )));
-        }
-        self.shared.wake_server();
-        Ok(verdict)
     }
 
     async fn authenticate(&mut self, name: String, hash: String) -> Result<GameProfile> {
@@ -1160,17 +1171,22 @@ impl Conn {
         self.out.control(Out::Adapter(Box::new(clientbound)));
     }
 
-    /// The configuration phase; `info` until the client sends its information. `again`: the
-    /// world sent the player back (`switchToConfig`); like Vanilla's `returnToWorld`, only the
+    /// The configuration phase; `info`: what the client sent before. `again`: the world sent
+    /// the player back (`switchToConfig`); like Vanilla's `returnToWorld`, only the
     /// plugins' holds run then, the client keeps what it was sent before.
-    async fn configure(&mut self, mut info: ClientInfo, again: bool) -> Result<ClientInfo> {
+    async fn configure(
+        &mut self,
+        profile: &GameProfile,
+        mut info: Option<ClientInfo>,
+        again: bool,
+    ) -> Result<ClientInfo> {
         self.enter(
             State::Configuration,
             Some(self.shared.config.configuration_timeout),
         );
         let data = self.shared.configuration();
         let mut task = if again {
-            self.next_task(Task::ResourcePack, &info)
+            self.next_task(Task::ResourcePack, profile, info.as_ref())
         } else {
             self.start_configuration(&data);
             Task::KnownPacks
@@ -1180,14 +1196,23 @@ impl Conn {
                 .recv_or_released(ServerboundConfiguration::decode, None)
                 .await?
             else {
-                if task == Task::Plugins && self.holds.is_free() {
-                    task = self.finish_configuration();
-                }
+                task = match (task, self.packs.ready.take()) {
+                    (Task::Offers, Some(Ready::Offers(offers))) => {
+                        let offers = in_time(offers, profile);
+                        self.resource_packs(offers, profile, info.as_ref())
+                    }
+                    (Task::ResourcePack, Some(Ready::Overdue)) => {
+                        self.packs_overdue()?;
+                        self.next_task(task, profile, info.as_ref())
+                    }
+                    (Task::Plugins, _) if self.holds.is_free() => self.finish_configuration(),
+                    _ => task,
+                };
                 continue;
             };
             self.rate(packet.cost())?;
             match packet {
-                ServerboundConfiguration::ClientInformation(c) => info = c.0,
+                ServerboundConfiguration::ClientInformation(c) => info = Some(c.0),
                 ServerboundConfiguration::SelectKnownPacks(p) if task == Task::KnownPacks => {
                     let registries = if p.packs == data.offered_packs {
                         &data.registries_known
@@ -1198,20 +1223,20 @@ impl Conn {
                         self.out.send_shared(r);
                     }
                     self.out.send_shared(&data.tags);
-                    task = self.next_task(Task::KnownPacks, &info);
+                    task = self.next_task(task, profile, info.as_ref());
                 }
                 ServerboundConfiguration::AcceptCodeOfConduct(_) if task == Task::CodeOfConduct => {
-                    task = self.next_task(Task::CodeOfConduct, &info);
+                    task = self.next_task(task, profile, info.as_ref());
                 }
                 ServerboundConfiguration::ResourcePack(p) => {
-                    self.resource_pack_answer(p.action)?;
-                    if task == Task::ResourcePack && is_terminal(p.action) {
-                        task = self.next_task(Task::ResourcePack, &info);
+                    if self.configuration_pack_answer(p.id, p.action)? && task == Task::ResourcePack
+                    {
+                        task = self.next_task(task, profile, info.as_ref());
                     }
                 }
                 ServerboundConfiguration::FinishConfiguration(_) if task == Task::Join => {
                     self.holds.close();
-                    return Ok(info);
+                    return Ok(info.unwrap_or_default());
                 }
                 ServerboundConfiguration::KeepAlive(k) => self.keepalive_answer(k.id)?,
                 ServerboundConfiguration::CustomPayload(p) => {
@@ -1220,6 +1245,8 @@ impl Conn {
                             soulshale_protocol::codec::Reader::new(&p.data.0).string(128)
                     {
                         self.details.set_brand(brand);
+                    } else if p.channel.as_str() == soulshale_protocol::packets::common::MOD_LIST {
+                        self.details.append_mods(&p.data.0)?;
                     }
                 }
                 // `handleCookieResponse`: the server never asks for cookies.
@@ -1261,8 +1288,9 @@ impl Conn {
     }
 
     /// Starts the configuration task after `done` and returns it: the code of conduct, the
-    /// resource pack, then joining (`finish_configuration`).
-    fn next_task(&mut self, done: Task, info: &ClientInfo) -> Task {
+    /// resource packs, then joining (`finish_configuration`).
+    fn next_task(&mut self, done: Task, profile: &GameProfile, info: Option<&ClientInfo>) -> Task {
+        let locale = info.map(|i| i.language.as_str());
         let config = &self.shared.config;
         // Clients of the multi-version layer older than 1.21.9 cannot show (or accept) it.
         let shows_conduct = self
@@ -1272,7 +1300,7 @@ impl Conn {
         if done < Task::CodeOfConduct && !config.code_of_conduct.is_empty() && shows_conduct {
             let text = config
                 .code_of_conduct
-                .get(&info.language.to_lowercase())
+                .get(&locale.unwrap_or("en_us").to_lowercase())
                 .or_else(|| config.code_of_conduct.get("en_us"))
                 .or_else(|| config.code_of_conduct.values().next())
                 .cloned()
@@ -1280,22 +1308,30 @@ impl Conn {
             self.out.send(&cfg::clientbound::CodeOfConduct { text });
             return Task::CodeOfConduct;
         }
-        if done < Task::ResourcePack
-            && let Some(pack) = &config.resource_pack
-        {
-            self.out.send(&cfg::clientbound::ResourcePackPush {
-                id: pack.id,
-                url: pack.url.clone(),
-                hash: pack.hash.clone(),
-                required: pack.required,
-                prompt: pack.prompt.clone(),
-            });
-            return Task::ResourcePack;
+        if done < Task::Offers {
+            if self.ask_plugins(profile, locale) {
+                return Task::Offers;
+            }
+            return self.resource_packs(Vec::new(), profile, info);
         }
         if !self.holds.is_free() {
             return Task::Plugins;
         }
         self.finish_configuration()
+    }
+
+    /// Sends the resource packs, the plugins' `offers` among them; the task to wait for.
+    fn resource_packs(
+        &mut self,
+        offers: Vec<crate::ResourcePackInfo>,
+        profile: &GameProfile,
+        info: Option<&ClientInfo>,
+    ) -> Task {
+        if self.send_resource_packs(offers) {
+            Task::ResourcePack
+        } else {
+            self.next_task(Task::ResourcePack, profile, info)
+        }
     }
 
     /// Sends `finish_configuration`: the client joins once it answers.
@@ -1307,24 +1343,6 @@ impl Conn {
         self.keepalive.enabled = false;
         Task::Join
     }
-
-    /// `handleResourcePackResponse`: declining a required pack kicks.
-    fn resource_pack_answer(&self, action: ResourcePackAction) -> Result<()> {
-        if action == ResourcePackAction::Declined
-            && self
-                .shared
-                .config
-                .resource_pack
-                .as_ref()
-                .is_some_and(|p| p.required)
-        {
-            return Err(kick(Component::translatable(
-                "multiplayer.requiredTexturePrompt.disconnect",
-                vec![],
-            )));
-        }
-        Ok(())
-    }
 }
 
 /// The configuration task waited for, in Vanilla's order.
@@ -1334,35 +1352,14 @@ enum Task {
     KnownPacks,
     /// `ServerCodeOfConductConfigurationTask`.
     CodeOfConduct,
+    /// The plugins offer the player resource packs.
+    Offers,
     /// `ServerResourcePackConfigurationTask`.
     ResourcePack,
     /// Plugins keep the client in configuration (Paper's configuration tasks).
     Plugins,
     /// `JoinWorldTask`: the client's `finish_configuration`.
     Join,
-}
-
-/// The server thread's answer to a login: whether it overrode its rules to admit it.
-fn login_answer(
-    verdict: std::result::Result<LoginAnswer, tokio::sync::oneshot::error::RecvError>,
-) -> Result<bool> {
-    match verdict {
-        Ok(LoginAnswer::Admit { overridden }) => Ok(overridden),
-        Ok(LoginAnswer::Refuse(reason)) => Err(End::Kick(reason)),
-        // The server dropped the check (it is stopping).
-        Err(_) => Err(kick(Component::translatable(
-            "multiplayer.disconnect.generic",
-            vec![],
-        ))),
-    }
-}
-
-/// `ServerboundResourcePackPacket.Action.isTerminal`.
-fn is_terminal(action: ResourcePackAction) -> bool {
-    !matches!(
-        action,
-        ResourcePackAction::Accepted | ResourcePackAction::Downloaded
-    )
 }
 
 /// The kick of a client that sends too much.

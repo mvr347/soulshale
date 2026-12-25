@@ -3,6 +3,7 @@
 //! overworld of a new `minecraft:flat` world.
 
 use serde_json::{Map, Value};
+use soulshale_data::names;
 use soulshale_data::registry::{HolderSetRef, split_identifier};
 use soulshale_datapack::LoadedPacks;
 
@@ -31,9 +32,7 @@ pub(super) fn parse(raw: &str) -> Result<Map<String, Value>, String> {
     }
     match serde_json::from_str::<Value>(raw) {
         Ok(Value::Object(map)) => Ok(map),
-        Ok(other) => Err(format!(
-            "generator-settings must be a JSON object, got {other}"
-        )),
+        Ok(_) => Err("generator-settings must be a JSON object".to_owned()),
         Err(e) => Err(format!("generator-settings is not valid JSON: {e}")),
     }
 }
@@ -56,13 +55,13 @@ pub(super) fn flat_generator(
     };
     let mut out = Vec::with_capacity(layers.len());
     let mut rows = 0u64;
-    for layer in layers {
+    for (i, layer) in layers.iter().enumerate() {
         match parse_layer(layer) {
             Ok((height, block)) => {
                 rows += height;
                 out.push(serde_json::json!({"height": height, "block": block}));
             }
-            Err(e) => log::error!("generator-settings: {e}"),
+            Err(e) => log::error!("generator-settings: layer {}: {e}", i + 1),
         }
     }
     if rows > Y_SIZE {
@@ -89,11 +88,14 @@ pub(super) fn flat_generator(
         .get("biome")
         .and_then(Value::as_str)
         .and_then(identifier)
-        .filter(|id| exists("minecraft:worldgen/biome", id))
-        .unwrap_or_else(|| "minecraft:plains".to_owned());
+        .filter(|id| exists(names::registry::WORLDGEN_BIOME, id))
+        .unwrap_or_else(|| names::worldgen::biome::PLAINS.to_owned());
     flat.insert("biome".to_owned(), Value::from(biome));
     let mut generator = Map::new();
-    generator.insert("type".to_owned(), Value::from("minecraft:flat"));
+    generator.insert(
+        "type".to_owned(),
+        Value::from(names::worldgen::chunk_generator::FLAT),
+    );
     generator.insert("settings".to_owned(), Value::Object(flat));
     Some(Value::Object(generator))
 }
@@ -103,18 +105,16 @@ fn parse_layer(layer: &Value) -> Result<(u64, String), String> {
     let height = layer
         .get("height")
         .and_then(number)
-        .ok_or_else(|| format!("layer without a height: {layer}"))?;
+        .ok_or_else(|| "no height".to_owned())?;
     if !(0..=Y_SIZE as i64).contains(&height) {
-        return Err(format!(
-            "Value {height} outside of range [0:{Y_SIZE}]: {layer}"
-        ));
+        return Err(format!("height outside of range [0:{Y_SIZE}]"));
     }
     let block = layer
         .get("block")
         .and_then(Value::as_str)
         .and_then(identifier)
         .filter(|id| soulshale_data::block::BlockId::by_name(id).is_some())
-        .ok_or_else(|| format!("unknown block in layer {layer}"))?;
+        .ok_or_else(|| "unknown block".to_owned())?;
     Ok((height as u64, block))
 }
 
@@ -147,7 +147,7 @@ fn flag(settings: &Map<String, Value>, name: &str) -> bool {
 /// `RegistryCodecs.holderSet(STRUCTURE_SET)` read leniently: a `#tag`, one id or a list of
 /// ids, all of them known; anything else is dropped (every structure set).
 fn structure_overrides(value: &Value, exists: &dyn Fn(&str, &str) -> bool) -> Option<Value> {
-    const REGISTRY: &str = "minecraft:worldgen/structure_set";
+    const REGISTRY: &str = names::registry::WORLDGEN_STRUCTURE_SET;
     let known = |id: &str| -> Option<String> {
         let entry = HolderSetRef::parse(id);
         let id = identifier(entry.name())?;

@@ -5,6 +5,7 @@
 use soulshale_base::{BlockPos, Direction, Vec3};
 use soulshale_config::GameMode;
 use soulshale_data::entity::ids;
+use soulshale_data::names;
 use soulshale_protocol::packets::play::serverbound::Hand;
 use soulshale_world::entity::{EntityId, NetworkIds};
 
@@ -23,20 +24,53 @@ pub fn hand_index(ents: &Entities, player: EntityId, hand: Hand) -> usize {
     }
 }
 
-/// Takes the stack out of a hand to use it with the entities; [`put_back`] returns it.
+/// The stack in a hand, to use it with the entities; [`put_back`] writes what the use left of it.
+/// It stays in the hand meanwhile, where plugins see it in the events of the use.
 pub fn take_held(ents: &mut Entities, player: EntityId, hand: Hand) -> ItemStack {
     let i = hand_index(ents, player, hand);
-    ents.player_mut(player)
-        .and_then(|p| p.inventory.get_mut(i).map(std::mem::take))
-        .unwrap_or_default()
+    let Some(p) = ents.player_mut(player) else {
+        return ItemStack::default();
+    };
+    p.inventory.start_use();
+    p.inventory.get(i).clone()
 }
 
-/// Puts a stack into a hand.
-pub fn put_back(ents: &mut Entities, player: EntityId, hand: Hand, stack: ItemStack) {
+/// Puts what a use left of the stack `before` into its hand. A stack a plugin put there meanwhile
+/// stays, unless the use turned the item into another one (`setItemInHand` of its result).
+pub fn put_back(
+    ents: &mut Entities,
+    player: EntityId,
+    hand: Hand,
+    before: &ItemStack,
+    stack: ItemStack,
+) {
     let i = hand_index(ents, player, hand);
-    if let Some(p) = ents.player_mut(player) {
+    if let Some(p) = ents.player_mut(player)
+        && (!p.inventory.is_replaced(i) || !stack.is_empty() && stack.item != before.item)
+    {
         p.inventory.set(i, stack);
     }
+}
+
+/// Runs `f`, in which `player` uses an item: what plugins write to its slots in the events of the
+/// use stays, and what the use took of the item is not there twice
+/// ([`crate::hooks::GameHooks::item_use`]).
+pub fn with_use<R>(
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    player: EntityId,
+    f: impl FnOnce(&mut Entities, &mut Env<'_>) -> R,
+) -> R {
+    use crate::hooks::{HookWorld, ItemUse};
+    let uuid = ents.store.get(player).map_or(0, |e| e.uuid());
+    env.hooks.item_use(uuid, ItemUse::Starts);
+    let r = f(ents, env);
+    let world = HookWorld {
+        level: env.hook_world.level,
+        ..HookWorld::entities(ents)
+    };
+    env.hooks.item_use(uuid, ItemUse::Ends(world));
+    r
 }
 
 /// `UseCooldown.apply`: a player's cooldown for the group of `before`.
@@ -61,8 +95,9 @@ pub fn after_use(
         let i = hand_index(ents, player, hand);
         let mut extra = None;
         if let Some(p) = ents.player_mut(player) {
+            let replaced = p.inventory.is_replaced(i);
             if let Some(s) = p.inventory.get_mut(i)
-                && (s.is_empty() || s.count < before.count)
+                && (replaced || s.is_empty() || s.count < before.count)
             {
                 if s.is_empty() {
                     *s = remainder;
@@ -134,15 +169,15 @@ fn use_held(
         return;
     }
     let i = hand_index(ents, player, hand);
-    if ents.player(player).is_none_or(|p| {
-        p.inventory.get(i).is_empty() || is_on_cooldown(ents, player, p.inventory.get(i))
-    }) {
+    let Some(before) = ents.player_mut(player).map(|p| {
+        p.inventory.start_use();
+        p.inventory.get(i).clone()
+    }) else {
+        return;
+    };
+    if before.is_empty() || is_on_cooldown(ents, player, &before) {
         return;
     }
-    let before = ents
-        .player(player)
-        .map(|p| p.inventory.get(i).clone())
-        .unwrap_or_default();
     let using_before = ents
         .player(player)
         .is_some_and(|p| p.survival.using_item.is_some());
@@ -193,7 +228,8 @@ fn use_held(
         } else {
             Used::Pass
         }
-    } else if name == "minecraft:carrot_on_a_stick" || name == "minecraft:warped_fungus_on_a_stick"
+    } else if name == names::item::CARROT_ON_A_STICK
+        || name == names::item::WARPED_FUNGUS_ON_A_STICK
     {
         // `FoodOnAStickItem.use`: `SUCCESS_SERVER` after a boost, else the use is counted and it
         // passes.
@@ -240,10 +276,10 @@ fn use_held(
             kind,
         );
         Used::Success
-    } else if name == "minecraft:wind_charge" {
+    } else if name == names::item::WIND_CHARGE {
         crate::mob::fam::mount::wind::player_throw(ents, env, network_ids, player, &mut stack);
         Used::Success
-    } else if name == "minecraft:ender_eye" {
+    } else if name == names::item::ENDER_EYE {
         crate::mob::fam::wildlife::eye_of_ender::use_item(
             level,
             ents,
@@ -253,29 +289,30 @@ fn use_held(
             hand,
             &mut stack,
         )
-    } else if name == "minecraft:firework_rocket" {
+    } else if name == names::item::FIREWORK_ROCKET {
         crate::firework::use_while_gliding(ents, env, network_ids, player, &mut stack, hand)
-    } else if name == "minecraft:fishing_rod" {
-        // The rod stays in the hand while it is used (`shouldStopFishing` looks at the hands).
-        put_back(ents, player, hand, stack.clone());
-        let used =
-            crate::fishing::use_rod(level, ents, env, cx, network_ids, player, &mut stack, hand);
-        let _ = take_held(ents, player, hand);
-        used
+    } else if name == names::item::FISHING_ROD {
+        crate::fishing::use_rod(level, ents, env, cx, network_ids, player, &mut stack, hand)
     } else if !soulshale_item::consumable::is_consumable(&stack)
         && let Some(slot) = crate::elytra::swappable_slot(&stack)
     {
-        crate::elytra::swap_with_equipment(ents, env, player, &mut stack, slot)
+        let used = crate::elytra::swap_with_equipment(ents, env, player, &mut stack, slot);
+        // The worn item goes into the hand whatever lies there now.
+        if !stack.is_empty()
+            && let Some(p) = ents.player_mut(player)
+        {
+            p.inventory.start_use();
+        }
+        used
     } else {
         // A brush only starts from `useOn` (`BrushItem` keeps `Item.use`: `PASS`).
         let brush = item::item_id(&stack) == soulshale_data::item::ids::BRUSH;
-        put_back(ents, player, hand, stack);
         if !brush {
             crate::player::using::start(ents, env, network_ids, player, hand);
         }
         return;
     };
-    put_back(ents, player, hand, stack);
+    put_back(ents, player, hand, &before, stack);
     if matches!(used, Used::Success | Used::SuccessServer) {
         after_use(ents, env, player, hand, &before);
         swing_after_use(ents, env, player, hand, used == Used::SuccessServer);
@@ -321,15 +358,15 @@ fn swing_after_use(
 /// ::projectile_launch`].
 fn launched_projectile(stack: &ItemStack) -> Option<&'static str> {
     Some(match item::item_id(stack).name() {
-        "minecraft:snowball" => "minecraft:snowball",
-        "minecraft:ice_ball" => "minecraft:ice_ball",
-        "minecraft:egg" | "minecraft:blue_egg" | "minecraft:brown_egg" => "minecraft:egg",
-        "minecraft:experience_bottle" => "minecraft:experience_bottle",
-        "minecraft:ender_pearl" => "minecraft:ender_pearl",
-        "minecraft:wind_charge" => "minecraft:wind_charge",
-        "minecraft:ender_eye" => "minecraft:eye_of_ender",
-        "minecraft:splash_potion" => "minecraft:splash_potion",
-        "minecraft:lingering_potion" => "minecraft:lingering_potion",
+        names::item::SNOWBALL => names::item::SNOWBALL,
+        names::item::ICE_BALL => names::item::ICE_BALL,
+        names::item::EGG | names::item::BLUE_EGG | names::item::BROWN_EGG => names::item::EGG,
+        names::item::EXPERIENCE_BOTTLE => names::item::EXPERIENCE_BOTTLE,
+        names::item::ENDER_PEARL => names::item::ENDER_PEARL,
+        names::item::WIND_CHARGE => names::item::WIND_CHARGE,
+        names::item::ENDER_EYE => names::entity_type::EYE_OF_ENDER,
+        names::entity_type::SPLASH_POTION => names::entity_type::SPLASH_POTION,
+        names::entity_type::LINGERING_POTION => names::entity_type::LINGERING_POTION,
         _ => return None,
     })
 }
@@ -338,9 +375,9 @@ fn launched_projectile(stack: &ItemStack) -> Option<&'static str> {
 pub fn uses_entities_on_block(stack: &ItemStack) -> bool {
     let name = item::item_id(stack).name();
     name.ends_with("_spawn_egg")
-        || name == "minecraft:lead"
+        || name == names::item::LEAD
         || name.ends_with("minecart")
-        || name == "minecraft:firework_rocket"
+        || name == names::item::FIREWORK_ROCKET
 }
 
 /// `useItemOn` with spawn eggs, leads, minecarts and rockets (`location` is the clicked point).
@@ -358,8 +395,17 @@ pub fn use_item_on(
     op: bool,
 ) {
     let mut stack = take_held(ents, player, hand);
-    if is_on_cooldown(ents, player, &stack) {
-        put_back(ents, player, hand, stack);
+    // Checked when the packet came too, but an earlier action of the tick can have changed the
+    // stack since.
+    let adventure = ents
+        .player(player)
+        .is_some_and(|p| p.game_mode == GameMode::Adventure);
+    let refused = adventure
+        && env.data.is_some_and(|data| {
+            let can_place_on = stack.component(soulshale_protocol::components::ids::CAN_PLACE_ON);
+            !super::play::item_use::adventure_allows(data, Some(level), can_place_on, pos)
+        });
+    if refused || is_on_cooldown(ents, player, &stack) {
         return;
     }
     let creative = ents
@@ -367,7 +413,7 @@ pub fn use_item_on(
         .is_some_and(|p| p.game_mode == GameMode::Creative);
     let before = stack.clone();
     // `LeadItem.useOn` is `SUCCESS_SERVER`, the others `SUCCESS`.
-    let lead = item::item_id(&stack).name() == "minecraft:lead";
+    let lead = item::item_id(&stack).name() == names::item::LEAD;
     let egg = animal::spawn_egg_type(&stack);
     let used = if let Some(kind) = egg.and_then(crate::mob::Kind::of) {
         animal::use_spawn_egg_on(
@@ -398,7 +444,7 @@ pub fn use_item_on(
         )
     } else if lead {
         tame::use_lead_on_fence(level, ents, env, player, pos)
-    } else if item::item_id(&stack).name() == "minecraft:firework_rocket" {
+    } else if item::item_id(&stack).name() == names::item::FIREWORK_ROCKET {
         crate::firework::use_on(ents, env, network_ids, player, &mut stack, face, location)
     } else {
         let placed = crate::minecart::use_item_on(
@@ -432,7 +478,7 @@ pub fn use_item_on(
     } else {
         stack.clone()
     };
-    put_back(ents, player, hand, stack);
+    put_back(ents, player, hand, &before, stack);
     if used && !before.is_empty() {
         // `ItemStack.useOn` of a successful item interaction (with
         // `applyAfterUseComponentSideEffects`), then `ITEM_USED_ON_BLOCK` and `ANY_BLOCK_USE`.
@@ -493,7 +539,7 @@ pub fn attack_entity(
     }
     if kind == Some(ids::LEASH_KNOT) {
         // `LeashFenceKnotEntity.hurtServer`: it breaks.
-        tame::break_knot(ents, env, target, &mut cx.discarded);
+        tame::break_knot(ents, env, cx, target);
         return;
     }
     // Vehicles, end crystals, projectiles and living entities (`canHarmPlayer` is the hurt's).

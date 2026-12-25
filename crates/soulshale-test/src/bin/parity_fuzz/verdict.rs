@@ -10,6 +10,70 @@ pub(super) const UNREGISTERED: &str = "(unregistered)";
 /// The summary line with the number of unregistered divergences.
 pub(super) const UNREGISTERED_LINE: &str = "Unregistered divergences:";
 
+/// Separate scoped exceptions before keeping only the smallest case per signature.
+pub(super) fn finding_key(name: &str, outcome: &super::Outcome) -> Option<String> {
+    match outcome {
+        super::Outcome::Diverges(tick, sig, _) if sig == "block" && name.starts_with("gen_") => {
+            Some(format!("block_{tick}_{name}"))
+        }
+        super::Outcome::Diverges(0, sig, diff)
+            if sig == "block"
+                && matches!(
+                    name,
+                    "session_30100_2026_11_30_10_53_50"
+                        | "session_30100_2026_12_05_12_07_08_resync1"
+                )
+                && diff.first().is_some_and(|line| generation_difference(line)) =>
+        {
+            Some("block_generation".into())
+        }
+        super::Outcome::Diverges(1, sig, diff)
+            if sig == "block"
+                && diff.first().is_some_and(|line| {
+                    let prefix = match name {
+                        "session_30100_2026_12_02_19_56_47_s1" => "tick 1 block -64,71,-81: ",
+                        "session_30100_2026_12_05_22_25_01" => "tick 1 block 215,77,-768: ",
+                        _ => return false,
+                    };
+                    line.strip_prefix(prefix)
+                        .is_some_and(leaves_distance_difference)
+                }) =>
+        {
+            Some("block_leaves".into())
+        }
+        _ => outcome.signature(),
+    }
+}
+
+fn generation_difference(line: &str) -> bool {
+    let Some((actual, expected)) = line
+        .strip_prefix("tick 0 block ")
+        .and_then(|line| line.split_once(": "))
+        .and_then(|(_, states)| states.split_once(", expected "))
+    else {
+        return false;
+    };
+    let blocks = [actual, expected].map(|state| state.split('[').next().unwrap_or_default());
+    blocks.contains(&"minecraft:leaf_litter")
+        || (blocks.contains(&"minecraft:grass_block") && blocks.contains(&"minecraft:dirt"))
+        || (blocks.contains(&"minecraft:coal_ore") && blocks.contains(&"minecraft:stone"))
+}
+
+fn leaves_distance_difference(states: &str) -> bool {
+    fn distance(state: &str) -> Option<(&str, u8, &str)> {
+        let (before, rest) = state.split_once("distance=")?;
+        let (value, after) = rest.split_at_checked(1)?;
+        Some((before, value.parse().ok()?, after))
+    }
+    let Some((actual, expected)) = states.split_once(", expected ") else {
+        return false;
+    };
+    let (Some((a, x, b)), Some((c, y, d))) = (distance(actual), distance(expected)) else {
+        return false;
+    };
+    a.contains("_leaves[") && a == c && b == d && x.abs_diff(y) == 1
+}
+
 /// Whether the found divergence `name` is registered with its cause and owner
 /// (`scenarios/divergences/<name>.toml`).
 pub(super) fn registered(name: &str) -> bool {
@@ -35,6 +99,8 @@ pub(super) struct Tally {
     pub(super) recorder_errors: u64,
     /// Replays whose players did not follow their recorded moves (`soulshale_test::follow`).
     pub(super) strays: u64,
+    /// Scenarios whose build does not do what it expects in Vanilla (`soulshale_test::expect`).
+    pub(super) build_errors: u64,
     /// Distinct divergences not registered in `scenarios/divergences/`.
     pub(super) unregistered: u64,
 }
@@ -72,6 +138,16 @@ pub(super) fn verdict(
                 "FAILED: Vanilla rejected {} generated scenario(s): their generator writes \
                  scenarios Vanilla cannot run (see the messages above)",
                 tally.generated_invalid
+            ),
+        );
+    }
+    if tally.build_errors > 0 {
+        return (
+            missing,
+            format!(
+                "FAILED: {} scenario(s) do not do in Vanilla what they expect: their builds are \
+                 broken, so they test nothing (see the messages above and function.txt)",
+                tally.build_errors
             ),
         );
     }
@@ -136,7 +212,8 @@ pub(super) fn summary_head(
     format!(
         "# Parity fuzz{}\n\n{ran} scenarios (seeds from {}, profiles {}), {} equal, {} \
          invalid (Vanilla rejected them), {} not recorded (recorder failed), {} not compared \
-         (the replay strays), {distinct} distinct divergences, {:.0} s.\n\n{} {}\n\n\
+         (the replay strays), {} not compared (the build does not work in Vanilla), {distinct} \
+         distinct divergences, {:.0} s.\n\n{} {}\n\n\
          **{verdict}**\n\n",
         if args.fluids.is_some() {
             " (fluids, #372)"
@@ -149,6 +226,7 @@ pub(super) fn summary_head(
         tally.invalid,
         tally.recorder_errors,
         tally.strays,
+        tally.build_errors,
         elapsed.as_secs_f64(),
         UNREGISTERED_LINE,
         tally.unregistered
@@ -169,6 +247,7 @@ mod tests {
             generated_invalid: 0,
             recorder_errors: 0,
             strays: 0,
+            build_errors: 0,
             unregistered: 0,
         }
     }
@@ -200,6 +279,78 @@ mod tests {
             ..tally(5, 0, 0, 0)
         };
         assert_eq!(verdict(&strays, 0, 0, true).0, 3, "a replay strays");
+        let broken = Tally {
+            build_errors: 1,
+            ..tally(4, 0, 0, 0)
+        };
+        assert_eq!(
+            verdict(&broken, 0, 0, true).0,
+            3,
+            "a build does not work in Vanilla"
+        );
+    }
+
+    #[test]
+    fn a_generated_block_failure_keeps_its_own_unregistered_finding() {
+        let found = |name, tick, sig: &str| {
+            let outcome = super::super::Outcome::Diverges(tick, sig.to_owned(), Vec::new());
+            let key = finding_key(name, &outcome).expect("divergence");
+            super::super::found_name(name, &key)
+        };
+        let cart = found("gen_vehicles_stack_tnt_minecart", 2, "block");
+        let torch = found("fuzz_20803126", 63, "block");
+        assert_ne!(cart, torch);
+        let missing = "entities missing: [EntityObs";
+        for finding in [
+            cart,
+            torch,
+            found("gen_vehicles_stack_tnt_minecart", 3, "block"),
+            found("gen_vehicles_other", 2, "block"),
+            found("fuzz_20800024", 34, missing),
+            found("session_30100_2026_12_05_12_07_08_s2", 3716, missing),
+        ] {
+            assert!(!registered(&finding), "{finding}");
+        }
+    }
+
+    #[test]
+    fn session_blocks_only_match_recorded_snapshot_differences() {
+        let known = |name, tick, block: &str| {
+            let diff = vec![format!("tick {tick} block {block}")];
+            let outcome = super::super::Outcome::Diverges(tick, "block".into(), diff);
+            let key = finding_key(name, &outcome).expect("block divergence");
+            registered(&super::super::found_name(name, &key))
+        };
+        let terrain = "session_30100_2026_11_30_10_53_50";
+        let grass = "0,64,0: minecraft:grass_block, expected minecraft:dirt";
+        let snapshot = "session_30100_2026_12_02_19_56_47_s1";
+        let leaves = "-64,71,-81: minecraft:oak_leaves[distance=2], expected minecraft:oak_leaves[distance=1]";
+        assert!(known(terrain, 0, grass));
+        assert!(known(snapshot, 1, leaves));
+        assert!(!known(terrain, 1, grass));
+        assert!(!known(snapshot, 2, leaves));
+        assert!(!known(
+            snapshot,
+            1,
+            &leaves.replace("distance=2", "distance=3")
+        ));
+        assert!(!known("session_other", 1, leaves));
+        let farm = "268,71,-435: minecraft:farmland[moisture=7], expected minecraft:dirt";
+        assert!(!known(terrain, 0, farm));
+        assert!(!known("session_30100_2026_12_05_20_16_51", 1079, farm));
+    }
+
+    #[test]
+    fn late_session_random_divergence_fails_even_when_only_reporting() {
+        let name = "session_example_p1";
+        let outcome = super::super::Outcome::Diverges(242, "level random state".into(), Vec::new());
+        let key = finding_key(name, &outcome).expect("session divergence");
+        let finding = super::super::found_name(name, &key);
+        let replay = Tally {
+            unregistered: u64::from(!registered(&finding)),
+            ..tally(0, 1, 0, 0)
+        };
+        assert_eq!(verdict(&replay, 0, 0, true).0, 1, "{finding}");
     }
 
     #[test]

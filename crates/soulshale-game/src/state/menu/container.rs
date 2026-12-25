@@ -47,6 +47,27 @@ pub struct MenuRequest {
     pub block: BlockId,
 }
 
+/// A container a player used whose loot waits for a structure search: it opens then.
+#[derive(Clone, Debug)]
+pub(crate) struct WaitingMenu {
+    pub request: MenuRequest,
+    /// The world it is in.
+    pub world: u128,
+    /// Its block entities when it was used.
+    pub opened_on: [Option<u32>; 2],
+}
+
+/// What a plugin's [`crate::menu::prepare_block`] did for the menu it opens next.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedMenu {
+    /// The caller's session: only that opening uses it.
+    pub session: u64,
+    /// The block's storage, whose lock let the player in.
+    pub storage: Storage,
+    /// A crafter's result and [`ContainerMenu::crafter_seen`] after its `CRAFT_PREPARE`.
+    pub crafter: Option<(ItemStack, Vec<ItemStack>)>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum PendingAction {
     Click(Box<PendingClick>),
@@ -106,18 +127,24 @@ pub struct ContainerMenu {
     pub recipes: Vec<usize>,
     /// The crafter grid the result display was computed for.
     pub(crate) crafter_grid: Vec<ItemStack>,
+    /// `lastSlots`: the slots as `CrafterMenu.slotChanged` heard of them last, while plugins
+    /// listen to `CRAFT_PREPARE` (else empty).
+    pub(crate) crafter_seen: Vec<ItemStack>,
     /// `player.mayBuild()` of the last button click (the lectern's take button).
     pub may_build: bool,
     /// `StonecutterMenu.lastSoundTime`.
     pub last_sound: i64,
     /// The merchant menu's state.
     pub merchant: crate::state::menu::merchant::MerchantMenu,
-    /// A furnace result was quick-moved: the following `onTake` counts nothing
-    /// (`FurnaceResultSlot.removeCount` is spent).
-    pub(crate) quick_crafted: bool,
+    /// `ResultSlot.removeCount` of a crafting table's and `FurnaceResultSlot.removeCount` of a
+    /// furnace's result.
+    pub(crate) remove_count: i32,
     /// Opened by a plugin (`menu_open`): its container slots are the menu's own (`local`)
     /// and its events carry `crate::hooks::codes::menu_flag::PLUGIN`.
     pub plugin: bool,
+    /// A plugin's grindstone or loom without a place: results give no experience and make no
+    /// sound, and the loom's patterns cannot be picked.
+    pub placeless: bool,
     /// The UUID of the player it is open for, when plugins are loaded (0 otherwise): what its
     /// plugin events name.
     pub player: u128,
@@ -210,6 +237,32 @@ pub(crate) mod kind {
             /// `inventoryColumns`.
             columns: u8,
         },
+        /// The screen of a workstation over a plugin container: slots that keep what is put in,
+        /// without the workstation's results, prices and buttons.
+        Screen(Screen),
+    }
+
+    /// The workstations of [`MenuKind::Screen`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Screen {
+        /// `crafting`.
+        Crafting,
+        /// `anvil`.
+        Anvil,
+        /// `smithing`.
+        Smithing,
+        /// `stonecutter`.
+        Stonecutter,
+        /// `enchantment`.
+        Enchantment,
+        /// `loom`.
+        Loom,
+        /// `cartography_table`.
+        CartographyTable,
+        /// `grindstone`.
+        Grindstone,
+        /// `beacon`.
+        Beacon,
     }
 }
 
@@ -243,6 +296,10 @@ pub(crate) mod plugin {
     /// A plugin container: slots that live outside any world, shown by the plugin menus of all its
     /// viewers. A click locks it while it runs, so two viewers (also in two worlds) never take the
     /// same stack; every viewer's menu takes the change over with its next tick.
-    #[derive(Debug, Default)]
-    pub struct SharedContainer(pub(crate) Mutex<SharedItems>);
+    #[derive(Debug)]
+    pub struct SharedContainer {
+        pub(crate) items: Mutex<SharedItems>,
+        /// The most items of one slot, beside the lock: a click reads it while it holds the lock.
+        pub(crate) max_stack: std::sync::atomic::AtomicU32,
+    }
 }

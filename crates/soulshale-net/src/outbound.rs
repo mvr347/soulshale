@@ -13,6 +13,7 @@ use crate::urgent::Urgent;
 mod session;
 mod tick_gate;
 pub(crate) use session::Session;
+use soulshale_base::log_limit::LogLimit;
 use soulshale_multiversion::ClientboundHalf;
 use soulshale_protocol::compress::Codec;
 use soulshale_protocol::frame::{
@@ -116,6 +117,8 @@ pub struct Outbound {
     session: Option<Arc<Session>>,
     queued: Arc<AtomicUsize>,
     max_bytes: usize,
+    /// [`crate::NetConfig::degrade_oversized_packets`].
+    degrade: bool,
     closed: Arc<AtomicBool>,
     /// The last compression threshold queued ([`NO_COMPRESSION`] = off).
     threshold: Arc<AtomicUsize>,
@@ -180,6 +183,7 @@ impl Outbound {
         max_bytes: usize,
         connection: u64,
         gate: Option<Arc<TickGate>>,
+        degrade: bool,
     ) -> (Self, OutReceiver, Arc<AtomicUsize>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let queued = Arc::new(AtomicUsize::new(0));
@@ -209,6 +213,7 @@ impl Outbound {
                 session: None,
                 queued: Arc::clone(&queued),
                 max_bytes,
+                degrade,
                 closed,
                 threshold: Arc::new(AtomicUsize::new(NO_COMPRESSION)),
                 buffers,
@@ -238,6 +243,14 @@ impl Outbound {
             Out::Batch(..) => bytes,
             _ => charge(bytes),
         };
+        let (msg, bytes) = if self.degrade && bytes >= oversized::LARGE {
+            match self.fit(msg, bytes) {
+                Some(fitting) => fitting,
+                None => return true,
+            }
+        } else {
+            (msg, bytes)
+        };
         let total = self
             .queued
             .fetch_add(bytes, Ordering::Relaxed)
@@ -258,6 +271,36 @@ impl Outbound {
             self.flushes.wake();
         }
         sent
+    }
+
+    /// `msg` of `bytes` without the large item data of entities that would fill more than half
+    /// of the outbound limit: many of them shown at once are no client that reads too slowly.
+    /// `None`: nothing is left of it.
+    fn fit(&self, msg: Out, bytes: usize) -> Option<(Out, usize)> {
+        let queued = self.queued.load(Ordering::Relaxed);
+        let room = (self.max_bytes / 2).saturating_sub(queued);
+        if bytes <= room {
+            return Some((msg, bytes));
+        }
+        let (msg, left_out) = match msg {
+            Out::Body(body) if oversized::large_items(&body) => (None, 1),
+            Out::Shared(packet) if oversized::large_items(packet.body()) => (None, 1),
+            Out::Batch(frames, threshold, mark) => {
+                match oversized::without_large(&frames, threshold, room) {
+                    Some((kept, n)) => {
+                        let bytes = kept.len();
+                        let kept = Out::Batch(kept, threshold, mark);
+                        ((bytes > 0).then_some((kept, bytes)), n)
+                    }
+                    None => (Some((Out::Batch(frames, threshold, mark), bytes)), 0),
+                }
+            }
+            msg => (Some((msg, bytes)), 0),
+        };
+        if left_out > 0 {
+            log::debug!("Left out the items of {left_out} entities: too large to send at once");
+        }
+        msg
     }
 
     /// Writes what is queued; from the first call on, the connection writes only on these
@@ -353,6 +396,12 @@ impl Outbound {
             || self.queued.load(Ordering::Relaxed) >= self.max_bytes / CONGESTED_SHARE
     }
 
+    /// The bytes queued for the connection and not written yet, and how many may be before it
+    /// is closed.
+    pub fn backlog(&self) -> (usize, usize) {
+        (self.queued_bytes(), self.max_bytes)
+    }
+
     /// Queues a shared packet.
     pub fn send_shared(&self, packet: &Arc<SharedPacket>) -> bool {
         self.push(Out::Shared(Arc::clone(packet)), packet.len())
@@ -390,6 +439,12 @@ impl Outbound {
     /// The record of the last packets written, shared with the writer.
     pub(crate) fn sent_log(&self) -> Arc<SentLog> {
         Arc::clone(&self.sent)
+    }
+
+    /// Returns once the writer has ended (after [`Outbound::close`]: it wrote what was queued,
+    /// or gave up).
+    pub(crate) async fn written(&self) {
+        self.tx.closed().await;
     }
 
     /// Whether the connection was closed (by [`Outbound::close`] or its writer ending), or
@@ -499,8 +554,12 @@ impl Drop for OutReceiver {
     }
 }
 
-/// Capacity of a writer's buffers kept after a write; larger ones are released.
+/// Capacity of a writer's framing scratch buffers kept after a write; larger ones are released.
 const IDLE_BUFFER_MAX: usize = 64 * 1024;
+/// Capacity of a writer's send buffer kept after a write; a larger one is released. A batch
+/// taken over as the send buffer ([`FrameEncoder::batch_owned`], one per tick and viewer) goes
+/// at once instead of waiting for the next batch: the next batch brings its own buffer.
+const KEPT_BUFFER: usize = 8 * 1024;
 /// A writer that wrote nothing for this long releases its buffers entirely.
 const IDLE_RELEASE: Duration = Duration::from_secs(1);
 
@@ -696,6 +755,8 @@ struct Wire {
     play: bool,
     /// [`crate::NetConfig::degrade_oversized_packets`].
     degrade: bool,
+    /// The warnings about packets this client was not sent.
+    warnings: LogLimit,
 }
 
 /// Writes `body`, or handles it as [`oversized`] when it cannot be framed. Returns false when
@@ -706,17 +767,21 @@ fn write_body(
     body: &[u8],
     play: bool,
     degrade: bool,
+    warnings: &mut LogLimit,
 ) -> bool {
     if encoder.body(body, buf).is_ok() {
         return true;
     }
-    match oversized::decide(body, play, degrade) {
+    match oversized::decide(body, play, degrade, warnings) {
         Oversized::Skip => true,
         Oversized::Close => false,
         Oversized::Split(parts) => {
             for part in &parts {
                 if encoder.body(part, buf).is_err() {
-                    log::warn!("Left out a slot of {} bytes: too large to send", part.len());
+                    warnings.warn(
+                        "Left out slots: too large to send",
+                        format_args!("Left out a slot of {} bytes: too large to send", part.len()),
+                    );
                 }
             }
             true
@@ -725,8 +790,11 @@ fn write_body(
 }
 
 /// Whether the connection stays open after a translated packet of `body` could not be framed.
-fn translated_oversized(body: &[u8], play: bool, degrade: bool) -> bool {
-    !matches!(oversized::decide(body, play, degrade), Oversized::Close)
+fn translated_oversized(body: &[u8], play: bool, degrade: bool, warnings: &mut LogLimit) -> bool {
+    !matches!(
+        oversized::decide(body, play, degrade, warnings),
+        Oversized::Close
+    )
 }
 
 /// Logs a packet the multi-version layer could not translate for the client (it is dropped).
@@ -768,6 +836,10 @@ impl Wire {
 
     /// Appends a message to the write buffer. Returns false when the connection is to close.
     fn write(&mut self, msg: Out) -> bool {
+        // A batch into an empty buffer is taken over; anything else gets the usual room.
+        if self.buf.capacity() == 0 && !matches!(msg, Out::Batch(..)) {
+            self.buf.reserve(KEPT_BUFFER);
+        }
         let Self {
             encoder,
             codec,
@@ -776,15 +848,17 @@ impl Wire {
             adapter,
             play,
             degrade,
+            warnings,
         } = self;
         let (play, degrade) = (*play, *degrade);
+        warnings.flush();
         match msg {
             Out::Body(body) | Out::Untapped(body) => match adapter.as_mut() {
                 Some(a) => {
                     let mut open = match a.translate(&body) {
                         Ok(Some(t)) => {
                             encoder.body(t, buf).is_ok()
-                                || translated_oversized(&body, play, degrade)
+                                || translated_oversized(&body, play, degrade, warnings)
                         }
                         Ok(None) => true,
                         Err(e) => {
@@ -797,14 +871,14 @@ impl Wire {
                     }
                     open
                 }
-                None => write_body(encoder, buf, &body, play, degrade),
+                None => write_body(encoder, buf, &body, play, degrade, warnings),
             },
             Out::Shared(p) => {
                 if let Some(a) = adapter.as_mut() {
                     let mut open = match a.translate_shared(&p) {
                         Some(t) => {
                             encoder.body(t, buf).is_ok()
-                                || translated_oversized(p.body(), play, degrade)
+                                || translated_oversized(p.body(), play, degrade, warnings)
                         }
                         None => true,
                     };
@@ -852,7 +926,7 @@ impl Wire {
                             encoder.frame(frame, buf);
                             true
                         }
-                        _ => write_body(encoder, buf, p.body(), play, degrade),
+                        _ => write_body(encoder, buf, p.body(), play, degrade, warnings),
                     }
                 }
             }
@@ -1027,10 +1101,11 @@ pub(crate) async fn tcp_writer(
         encoder: FrameEncoder::new(),
         codec: Codec::new(levels.base),
         auto: levels.auto.then(|| AutoLevel::new(levels.base)),
-        buf: Vec::with_capacity(8192),
+        buf: Vec::with_capacity(KEPT_BUFFER),
         adapter: None,
         play: false,
         degrade: hold.degrade,
+        warnings: LogLimit::default(),
     };
     let congested = Arc::clone(&rx.congested);
     let mut closing = Closing {
@@ -1148,9 +1223,10 @@ pub(crate) async fn tcp_writer(
             }
             wire.buf.clear();
         }
-        // Bursts (the chunks of a join) grow the buffers; give that memory back.
-        if wire.buf.capacity() > IDLE_BUFFER_MAX {
-            wire.buf = Vec::with_capacity(8192);
+        // Bursts (the chunks of a join) and taken-over batches grow the buffers; give that
+        // memory back.
+        if wire.buf.capacity() > KEPT_BUFFER {
+            wire.buf = Vec::new();
         }
         wire.encoder.trim(IDLE_BUFFER_MAX);
         rx.buffers.write.store(wire.heap_bytes(), Ordering::Relaxed);
@@ -1172,7 +1248,7 @@ pub(crate) async fn tcp_writer(
 
 /// Forwards to a virtual connection: plain packet bodies, no framing, compression or cipher.
 pub(crate) async fn virtual_writer(
-    tx: mpsc::Sender<Vec<u8>>,
+    mut tx: crate::BodySender,
     mut rx: OutReceiver,
     queued: Arc<AtomicUsize>,
     sent: Arc<SentLog>,

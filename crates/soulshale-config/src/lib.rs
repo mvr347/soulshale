@@ -30,11 +30,12 @@ pub use properties::{
     Difficulty, GameMode, PropertyInfo, PropertyKind, RegionFileCompression, ServerProperties,
 };
 pub use rule::{
-    AntiXrayMode, AutoOr, BackupFormat, ColdChunks, DisabledOr, ExtraData, FullRingShape,
-    GeneratorEngine, HardwareClass, HugePages, Kind, PluginRuntime, Profile,
-    RedstoneImplementation, RuleInfo, RuleSet, RuleValue, StorageLayout, ValueShape, ValueType,
-    VanillaOr, WorldFormat,
+    AntiXrayMode, AttackIndicator, AutoOr, BackupFormat, ColdChunks, DisabledOr, ExtraData,
+    FullRingShape, GeneratorEngine, HardwareClass, HugePages, JournalCut, Kind, PluginRuntime,
+    Profile, RedstoneImplementation, RuleInfo, RuleSet, RuleValue, StorageLayout, UpdateChannel,
+    ValueShape, ValueType, VanillaOr, WorldFormat,
 };
+pub use soulshale_toml::parse as parse_toml;
 pub use toml;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +44,7 @@ use std::path::{Path, PathBuf};
 use std::{fmt, io};
 
 use soulshale_platform::fs;
+use soulshale_toml::kind;
 
 /// File name of the Vanilla properties.
 pub const PROPERTIES_FILE: &str = "server.properties";
@@ -121,7 +123,8 @@ impl ExtraWorld {
             toml::Value::String(s) => Ok(s.clone()),
             toml::Value::Integer(i) if key == "seed" => Ok(i.to_string()),
             other => Err(format!(
-                "extra-worlds.{name}.{key}: expected a string, found {other}"
+                "extra-worlds.{name}.{key}: expected a string, found {}",
+                kind(other)
             )),
         };
         for (key, value) in section {
@@ -130,7 +133,7 @@ impl ExtraWorld {
                     let env = text(key, value)?.to_ascii_lowercase();
                     if !Self::ENVIRONMENTS.contains(&env.as_str()) {
                         return Err(format!(
-                            "extra-worlds.{name}.environment: {env:?} is none of normal, nether, the_end"
+                            "extra-worlds.{name}.environment: expected one of normal, nether, the_end"
                         ));
                     }
                     world.environment = env;
@@ -139,8 +142,8 @@ impl ExtraWorld {
                     let generator = text(key, value)?;
                     if !Self::GENERATORS.contains(&generator.as_str()) && !generator.contains(':') {
                         return Err(format!(
-                            "extra-worlds.{name}.generator: {generator:?} is none of {} and no \
-                             dimension key",
+                            "extra-worlds.{name}.generator: expected one of {} or a dimension \
+                             key",
                             Self::GENERATORS.join(", ")
                         ));
                     }
@@ -183,15 +186,16 @@ pub fn plugin_generator(value: &str) -> Option<Result<(&str, &str), String>> {
         return Some(if valid(name) {
             Ok((name, id))
         } else {
-            Err(format!(
-                "{value:?}: expected plugin:<name>[:<id>] with a name of letters, digits, _, - and ."
-            ))
+            Err(
+                "expected plugin:<name>[:<id>] with a name of letters, digits, _, - and ."
+                    .to_owned(),
+            )
         });
     }
     let rest = value.strip_prefix("bukkit:")?;
     let plugin = rest.split_once(':').map_or(rest, |(p, _)| p);
     Some(if plugin.is_empty() {
-        Err(format!("{value:?}: expected bukkit:<Plugin>[:<id>]"))
+        Err("expected bukkit:<Plugin>[:<id>]".to_owned())
     } else {
         Ok(("bukkit", rest))
     })
@@ -212,20 +216,136 @@ const RETIRED_KEYS: &[(&str, &str)] = &[
         "maintenance",
         "maintenance mode was removed: a plugin can provide one",
     ),
+    (
+        "performance.chunks.warm-spawn",
+        "the spawn area now loads on demand in every profile",
+    ),
     ("backup.skip-forks", "forks of worlds were removed"),
 ];
 
-/// Removes the [`RETIRED_KEYS`] that `text` sets from the file at `path`; returns the text
-/// without them (unchanged if it does not parse: loading reports that).
-fn drop_retired_keys(path: &Path, mut text: String) -> String {
-    let Ok(table) = text.parse::<toml::Table>() else {
+/// Tables that were renamed, `(old, new)`. A `soulshale.toml` (at the top or in a world's
+/// section) and the variables (`SOULSHALE_<OLD>__*`) may still use the old name: it is read as
+/// the new one, and the file is rewritten to the new name on the next start, with a note in the
+/// log. A key set under both names keeps the value under the new one.
+const RENAMED_TABLES: &[(&str, &str)] = &[(
+    // The mode only runs the chunk-tick phase (natural spawning, random ticks) per tile in
+    // parallel; the world keeps one owning thread.
+    "performance.region-threading",
+    "performance.parallel-chunk-ticks",
+)];
+
+/// Moves the [`RENAMED_TABLES`] of a parsed `soulshale.toml` table (the top or a world's
+/// section) to their new names.
+fn rename_tables(table: &mut toml::Table) {
+    for (old, new) in RENAMED_TABLES {
+        let (Some((parent, old)), Some((_, new))) = (old.rsplit_once('.'), new.rsplit_once('.'))
+        else {
+            continue;
+        };
+        let parent = parent
+            .split('.')
+            .try_fold(&mut *table, |t, part| t.get_mut(part)?.as_table_mut());
+        let Some(parent) = parent else { continue };
+        let Some(value) = parent.remove(old) else {
+            continue;
+        };
+        match (parent.get_mut(new), value) {
+            (Some(toml::Value::Table(target)), toml::Value::Table(source)) => {
+                for (key, value) in source {
+                    target.entry(key).or_insert(value);
+                }
+            }
+            (Some(_), _) => {}
+            (None, value) => {
+                parent.insert(new.to_owned(), value);
+            }
+        }
+    }
+}
+
+/// The variable that set the rule `key` under the former name of its table
+/// ([`RENAMED_TABLES`]); `None` for a rule outside a renamed table.
+pub(crate) fn former_env_name(key: &str) -> Option<String> {
+    RENAMED_TABLES.iter().find_map(|(old, new)| {
+        let rest = key.strip_prefix(new)?.strip_prefix('.')?;
+        Some(env_name(&format!("{old}.{rest}")))
+    })
+}
+
+/// Rewrites the [`RENAMED_TABLES`] that `text` sets in the file at `path` to their new names;
+/// returns the text (unchanged if it does not parse: loading reports that, and reads the old
+/// names as the new ones).
+fn rewrite_renamed_tables(path: &Path, mut text: String) -> String {
+    let Ok(table) = soulshale_toml::parse(&text) else {
         return text;
     };
     let worlds = table.get("worlds").and_then(toml::Value::as_table);
     let sections = std::iter::once(Vec::new()).chain(
         worlds
             .into_iter()
-            .flat_map(|w| w.keys().map(|d| vec!["worlds".to_owned(), d.clone()])),
+            .flatten()
+            .filter(|(_, section)| section.is_table())
+            .map(|(d, _)| vec!["worlds".to_owned(), d.clone()]),
+    );
+    let mut changed = false;
+    for section in sections {
+        for (old, new) in RENAMED_TABLES {
+            let (Some((parent, old_name)), Some((_, new_name))) =
+                (old.rsplit_once('.'), new.rsplit_once('.'))
+            else {
+                continue;
+            };
+            let mut parts = section.clone();
+            parts.extend(parent.split('.').map(str::to_owned));
+            let place = |name: &str| {
+                section
+                    .iter()
+                    .map(String::as_str)
+                    .chain([parent, name])
+                    .collect::<Vec<_>>()
+                    .join(".")
+            };
+            match edit::rename_in_text(&text, &parts, old_name, new_name) {
+                Ok(Some(edited)) => {
+                    text = edited;
+                    changed = true;
+                    log::info!(
+                        "{SOULSHALE_FILE}: renamed [{}] to [{}] (same settings)",
+                        place(old_name),
+                        place(new_name)
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => log::warn!(
+                    "{SOULSHALE_FILE}: cannot rename [{}] to [{}] ({e}); it is read as the new name",
+                    place(old_name),
+                    place(new_name)
+                ),
+            }
+        }
+    }
+    if changed && let Err(e) = write_private(path, &text) {
+        log::warn!(
+            "{SOULSHALE_FILE} cannot be written ({e}): it keeps the old table names, which are \
+             read as the new ones"
+        );
+    }
+    text
+}
+
+/// Removes the [`RETIRED_KEYS`] that `text` sets from the file at `path`; returns the text
+/// without them (unchanged if it does not parse: loading reports that).
+fn drop_retired_keys(path: &Path, mut text: String) -> String {
+    let Ok(table) = soulshale_toml::parse(&text) else {
+        return text;
+    };
+    let worlds = table.get("worlds").and_then(toml::Value::as_table);
+    let sections = std::iter::once(Vec::new()).chain(
+        worlds
+            .into_iter()
+            .flatten()
+            .filter(|(_, section)| section.is_table())
+            .map(|(d, _)| vec!["worlds".to_owned(), d.clone()]),
     );
     let mut changed = false;
     for section in sections {
@@ -261,7 +381,7 @@ pub const VOICE_PLUGIN: &str = "soulshale-voice";
 /// line in the log. Returns the text (unchanged if it does not parse, has no `[voice]` or the
 /// move fails, with a warning then).
 fn move_voice_section(dir: &Path, path: &Path, text: String) -> String {
-    let Ok(table) = text.parse::<toml::Table>() else {
+    let Ok(table) = soulshale_toml::parse(&text) else {
         return text;
     };
     let Some(voice) = table.get("voice").and_then(toml::Value::as_table) else {
@@ -325,7 +445,7 @@ fn note_voice_variables() {
 /// profile that replaced it, with one line in the log; returns the text (unchanged if it does not
 /// parse or sets no retired name: loading handles those).
 fn migrate_retired_profile(path: &Path, text: String) -> String {
-    let Ok(table) = text.parse::<toml::Table>() else {
+    let Ok(table) = soulshale_toml::parse(&text) else {
         return text;
     };
     let Some(old) = table.get("profile").and_then(toml::Value::as_str) else {
@@ -363,6 +483,14 @@ fn migrate_retired_profile(path: &Path, text: String) -> String {
 }
 
 impl Config {
+    /// Whether players' names belong to Minecraft accounts: checked by this server
+    /// (`online-mode`) or by the proxy that forwards them (`proxy.online-mode`).
+    pub fn players_have_accounts(&self) -> bool {
+        let proxy = &self.server.proxy;
+        let forwarding = proxy.bungeecord || !proxy.velocity_secret.is_empty();
+        self.properties.online_mode || (forwarding && proxy.online_mode)
+    }
+
     /// Loads both files from `dir`, writing `server.properties` back with all keys and creating
     /// a commented `soulshale.toml` if it is missing.
     pub fn load(dir: &Path) -> Result<Config, ConfigError> {
@@ -419,14 +547,15 @@ impl Config {
             let text = move_voice_section(dir, &toml_path, text);
             note_voice_variables();
             let text = drop_retired_keys(&toml_path, text);
+            let text = rewrite_renamed_tables(&toml_path, text);
             let text = trim_section::move_to_plugin(dir, &toml_path, text);
             migrate_retired_profile(&toml_path, text)
         } else {
             text
         };
-        let mut table: toml::Table = text.parse().map_err(|e: toml::de::Error| ConfigError {
+        let mut table = soulshale_toml::parse(&text).map_err(|message| ConfigError {
             path: toml_path.clone(),
-            message: e.to_string(),
+            message,
         })?;
         if !table.contains_key("profile") {
             // Written before a non-Vanilla default existed (#319): the server keeps Vanilla.
@@ -492,7 +621,7 @@ impl Config {
         }
         let profile = Profile::retired(name).ok_or_else(|| {
             let names: Vec<&str> = Profile::ALL.iter().map(|p| p.name()).collect();
-            format!("unknown profile {name:?} ({})", names.join(", "))
+            format!("unknown profile (there are {})", names.join(", "))
         })?;
         if from_env {
             log::warn!(
@@ -538,7 +667,12 @@ impl Config {
             Some(name) => Some(name.to_owned()),
             None => match file_profile {
                 Some(toml::Value::String(name)) => Some(name),
-                Some(other) => return Err(format!("profile: expected a string, found {other}")),
+                Some(other) => {
+                    return Err(format!(
+                        "profile: expected a string, found {}",
+                        kind(&other)
+                    ));
+                }
                 None => None,
             },
         };
@@ -554,14 +688,29 @@ impl Config {
                     _ => Err(format!("extra-worlds.{name:?}: expected a table")),
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-            Some(other) => return Err(format!("extra-worlds: expected a table, found {other}")),
+            Some(other) => {
+                return Err(format!(
+                    "extra-worlds: expected a table, found {}",
+                    kind(&other)
+                ));
+            }
             None => Vec::new(),
         };
         let schedule =
             std::sync::Arc::new(schedule::Schedule::from_toml(table.remove("schedule"))?);
+        rename_tables(&mut table);
         let world_sections = match table.remove("worlds") {
-            Some(toml::Value::Table(worlds)) => worlds,
-            Some(other) => return Err(format!("worlds: expected a table, found {other}")),
+            Some(toml::Value::Table(worlds)) => {
+                // `worlds.separate-values` and the like are server rules beside the sections.
+                let (sections, keys): (toml::Table, toml::Table) = worlds
+                    .into_iter()
+                    .partition(|(key, value)| value.is_table() || !is_worlds_rule(key));
+                if !keys.is_empty() {
+                    table.insert("worlds".to_owned(), toml::Value::Table(keys));
+                }
+                sections
+            }
+            Some(other) => return Err(format!("worlds: expected a table, found {}", kind(&other))),
             None => toml::Table::new(),
         };
 
@@ -583,9 +732,10 @@ impl Config {
         let mut worlds = BTreeMap::new();
         let mut explicit_worlds = BTreeMap::new();
         for (dimension, section) in world_sections {
-            let toml::Value::Table(section) = section else {
+            let toml::Value::Table(mut section) = section else {
                 return Err(format!("worlds.{dimension:?}: expected a table"));
             };
+            rename_tables(&mut section);
             let mut rules = world_defaults.clone();
             let mut set = BTreeSet::new();
             for (key, value) in flatten(&section) {
@@ -638,7 +788,7 @@ impl Config {
                 Some(Err(e)) => return Err(format!("{prefix}generation.generator: {e}")),
                 None => {
                     return Err(format!(
-                        "{prefix}generation.generator: {generator:?} is no plugin generator \
+                        "{prefix}generation.generator: expected a plugin generator \
                          (plugin:<name>[:<id>] or bukkit:<Plugin>[:<id>])"
                     ));
                 }
@@ -734,6 +884,13 @@ impl Config {
     }
 }
 
+/// Whether `worlds.<key>` is a server rule and not a world's section.
+fn is_worlds_rule(key: &str) -> bool {
+    ServerRules::RULES
+        .iter()
+        .any(|r| r.key.strip_prefix("worlds.") == Some(key))
+}
+
 /// Keys that were replaced by several rules: the old key sets each of them.
 const REPLACED_KEYS: &[(&str, &[&str])] = &[(
     // Split per mob category (#326); it covered monsters, ambient and water mobs.
@@ -806,7 +963,14 @@ impl EnvOverrides {
         };
         for rule in ServerRules::RULES.iter().chain(WorldRules::RULES) {
             let fixed = rule.value.ty == ValueType::Bool || !rule.value.choices.is_empty();
-            if let Some(value) = vars.get(&env_name(rule.key))
+            let name = env_name(rule.key);
+            let value = vars.get(&name).or_else(|| {
+                let former = former_env_name(rule.key)?;
+                let value = vars.get(&former)?;
+                log::info!("{former} is read as {name}, its new name: rename the variable");
+                Some(value)
+            });
+            if let Some(value) = value
                 && !(fixed && value == KEEP)
             {
                 overrides.values.insert(rule.key.to_owned(), value.clone());
@@ -822,9 +986,9 @@ impl EnvOverrides {
             let text = R::RULES
                 .iter()
                 .any(|r| r.key == key && r.value.ty == ValueType::Text);
-            let value = match raw.parse::<toml::Value>() {
-                Ok(v @ (toml::Value::String(_) | toml::Value::Array(_))) => v,
-                Ok(v) if !text => v,
+            let value = match soulshale_toml::value(raw) {
+                Some(v @ (toml::Value::String(_) | toml::Value::Array(_))) => v,
+                Some(v) if !text => v,
                 _ => toml::Value::String(raw.clone()),
             };
             rules
@@ -898,10 +1062,7 @@ pub fn set_properties(dir: &Path, values: &[(&str, String)]) -> Result<(), Confi
     ServerProperties::from_map(&map).write_to_map(&mut written);
     for (key, value) in values {
         if written.get(*key) != Some(value) {
-            return Err(ConfigError::new(
-                &path,
-                format!("invalid value for {key}: {value:?}"),
-            ));
+            return Err(ConfigError::new(&path, format!("invalid value for {key}")));
         }
     }
     edit::write_atomic(&path, &properties::render(&written)).map_err(|e| ConfigError::io(&path, &e))
@@ -958,7 +1119,7 @@ fn keep_damaged_properties(
         .filter(|(k, _)| ServerProperties::KEYS.contains(&k.as_str()))
         .filter_map(|(k, v)| {
             let new = written.get(k)?;
-            (new != v).then(|| format!("{k}={v} -> {new}"))
+            (new != v).then(|| format!("{k} (now {new})"))
         })
         .collect();
     let garbage = read.keys().any(|k| {
@@ -981,7 +1142,7 @@ fn keep_damaged_properties(
         "is damaged (lines that are no key=value settings)".to_owned()
     } else {
         format!(
-            "has invalid values, replaced by their defaults: {}",
+            "has invalid values, which were replaced: {}",
             replaced.join(", ")
         )
     };

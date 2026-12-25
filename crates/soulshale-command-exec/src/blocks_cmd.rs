@@ -4,6 +4,7 @@
 //! They work on the world the command runs on: an execution moves to its source's world first
 //! (`execute in`). `clone` between two worlds continues on the other world's thread.
 
+use soulshale_data::names;
 use std::collections::VecDeque;
 
 use crate::syntax::{CloneFilter, CloneMode, FillMode, SetBlockMode};
@@ -45,8 +46,7 @@ pub fn this_world(source: &CommandSource, env: &Env<'_>) -> Result<(), CommandEr
 
 /// The game rule `max_block_modifications`.
 pub fn max_block_modifications(env: &Env<'_>) -> i32 {
-    Rule::by_name("max_block_modifications")
-        .map_or(32768, |rule| env.global.world.level.rules().get(rule))
+    Rule::by_name("max_block_modifications").map_or(32768, |rule| env.level.values.rules.get(rule))
 }
 
 fn block_input<'a>(args: &'a Args, name: &str) -> Result<&'a BlockStateArg, CommandError> {
@@ -87,7 +87,7 @@ pub fn place(level: &mut Level, pos: BlockPos, input: &BlockStateArg, flags: u32
     let mut placed = if flags & update::KNOWN_SHAPE != 0 {
         state
     } else {
-        shared::update_from_neighbour_shapes(level, state, pos)
+        level.shape_from_neighbours(state, pos)
     };
     if placed.is_air() {
         placed = state;
@@ -100,7 +100,7 @@ pub fn place(level: &mut Level, pos: BlockPos, input: &BlockStateArg, flags: u32
             }
         }
     }
-    let mut affected = level.set_block(pos, placed, flags);
+    let mut affected = level.set_block(pos, placed, flags | update::LEND);
     if let Some(tag) = &input.nbt
         && let Some(before) = level.block_entity_nbt(pos)
     {
@@ -201,7 +201,7 @@ fn fill_blocks(
     let flags = place_flags(strict);
     // `HOLLOW_CORE`.
     let air = BlockStateArg {
-        block: "minecraft:air".to_owned(),
+        block: names::block::AIR.to_owned(),
         state: BlockState::AIR.0,
         properties: Vec::new(),
         nbt: None,
@@ -213,7 +213,8 @@ fn fill_blocks(
         for y in min.y..=max.y {
             for x in min.x..=max.x {
                 let pos = BlockPos::new(x, y, z);
-                let state = env.level.block(pos);
+                // The chunks between the two corners need not be loaded.
+                let state = env.level.block_loading(pos);
                 let passes = match (mode, filter) {
                     (FillMode::Keep, _) => state.is_air(),
                     (_, Some(pred)) => block_matches(env, pred, pos, state),
@@ -586,7 +587,7 @@ pub fn clone(
                 level,
                 global,
                 world: from_world,
-                others: Vec::new(),
+                others: crate::OtherLevels::none(),
             };
             collect(&mut env);
         });
@@ -625,7 +626,7 @@ pub fn fill_biome(
             "argument.resource.not_found",
             vec![
                 ErrArg::Str(name.clone()),
-                ErrArg::Str("minecraft:worldgen/biome".into()),
+                ErrArg::Str(names::registry::WORLDGEN_BIOME.into()),
             ],
         )
     })?;
@@ -640,7 +641,7 @@ pub fn fill_biome(
                 env.global
                     .systems
                     .game
-                    .in_tag("minecraft:worldgen/biome", tag, &b.name)
+                    .in_tag(names::registry::WORLDGEN_BIOME, tag, &b.name)
             }
         })
         .collect();

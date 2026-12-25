@@ -8,10 +8,8 @@ pub struct Container {
     pub items: Box<[ItemStack]>,
     /// `CustomName`.
     pub custom_name: Option<Component>,
-    /// `LootTable`: the loot table that fills the container when it is first opened.
-    pub loot_table: Option<String>,
-    /// `LootTableSeed`.
-    pub loot_seed: i64,
+    /// The loot table that fills the container when it is first opened.
+    pub loot: Option<Box<super::loot::Loot>>,
     /// Players that have it open (`ContainerOpenersCounter.openCount`).
     pub openers: i32,
     /// `lock` (`LockCode`).
@@ -21,6 +19,9 @@ pub struct Container {
     /// A plugin keeps the lid open (Paper's `openersCounter.opened`; not saved): it counts
     /// as one more viewer.
     pub plugin_open: bool,
+    /// A plugin's `Inventory.setMaxStackSize` (Paper's `maxStack`; not saved): the most
+    /// items of one slot instead of 99.
+    pub max_stack: Option<u32>,
 }
 
 /// `ShulkerBoxBlockEntity.AnimationStatus`.

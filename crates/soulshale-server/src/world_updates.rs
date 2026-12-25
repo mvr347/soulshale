@@ -8,9 +8,11 @@
     reason = "packed section-relative coordinates: the low byte is meant"
 )]
 
+use soulshale_data::names;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use soulshale_base::hash::FxHashMap;
+use soulshale_base::hash::{FxHashMap, FxHashSet};
 use soulshale_base::{BlockPos, ChunkPos, SectionPos};
 use soulshale_data::block::BlockState;
 use soulshale_game::entities::Entities;
@@ -18,6 +20,7 @@ use soulshale_game::level::{
     EVENT_RANGE, EventKind, Level, LevelOutput, SectionChanges, level_event_packet,
     particles_reach, sound_packet, sound_range,
 };
+use soulshale_game::player::PlayerChunks;
 use soulshale_protocol::SharedPacket;
 use soulshale_protocol::codec::{write_varint, write_varlong};
 use soulshale_protocol::ids::play::clientbound as ids;
@@ -35,8 +38,9 @@ pub(crate) struct WorldUpdates {
     ready: Changes,
     /// The states of the [`Self::ready`] positions at [`Self::chunk_source_tick`]: Vanilla's
     /// chunk holders read them there, so a block an entity or block entity changes again
-    /// later in the tick goes out with its new state only the next tick.
-    ready_states: FxHashMap<BlockPos, BlockState>,
+    /// later in the tick goes out with its new state only the next tick. In the order of the
+    /// section's positions.
+    ready_states: FxHashMap<SectionPos, Vec<BlockState>>,
     /// Light changes of chunks a neighbour's light step may still change, held back until
     /// none can ([`Self::hold_light`]).
     held: FxHashMap<ChunkPos, LightChange>,
@@ -53,6 +57,35 @@ struct ChunkUpdates {
     light: Option<(Arc<SharedPacket>, u64)>,
     /// The changed blocks per section, each followed by the data of the block entities there.
     blocks: Vec<Arc<SharedPacket>>,
+    /// The bytes of the data of block entities that changed without their block, sent after
+    /// the blocks of all chunks.
+    data_bytes: usize,
+}
+
+impl ChunkUpdates {
+    /// The bytes of the block changes and block entity data.
+    fn change_bytes(&self) -> usize {
+        let blocks: usize = self.blocks.iter().map(|packet| packet.len()).sum();
+        blocks.saturating_add(self.data_bytes)
+    }
+
+    /// The bytes of the light update.
+    fn light_bytes(&self) -> usize {
+        self.light.as_ref().map_or(0, |(packet, _)| packet.len())
+    }
+}
+
+/// Whether a player that has the chunk at `pos` gets its light update with `stamp`:
+/// `ChunkMap.isChunkOnTrackedBorder`, the client lights the chunks inside its view itself, but
+/// not the changes it got with whole chunks. A chunk packet encoded after the light change
+/// holds its light, as will one still to go out.
+fn gets_light(chunks: &PlayerChunks, pos: ChunkPos, stamp: u64) -> bool {
+    !chunks.is_pending(pos)
+        && !chunks.has_light(pos, stamp)
+        && (chunks.needs_light(pos)
+            || (-1..=1).any(|dz| {
+                (-1..=1).any(|dx| chunks.lacks_terrain(ChunkPos::new(pos.x + dx, pos.z + dz)))
+            }))
 }
 
 impl WorldUpdates {
@@ -71,10 +104,9 @@ impl WorldUpdates {
         out.before_chunks = out.order.len();
         let changed = std::mem::take(&mut out.changed);
         merge_changes(&mut self.ready, changed);
-        for changes in self.ready.values() {
-            for &pos in changes.positions() {
-                self.ready_states.insert(pos, level.block(pos));
-            }
+        for (&section, changes) in &self.ready {
+            self.ready_states
+                .insert(section, states_of(level, section, changes));
         }
     }
 
@@ -90,16 +122,22 @@ impl WorldUpdates {
     ) {
         let mut output = std::mem::take(level.output());
         let later = std::mem::replace(&mut output.changed, std::mem::take(&mut self.ready));
-        self.encode_chunks(level, &mut output);
+        self.encode_chunks(level, &mut output, |chunk| {
+            let mut players = level.entities.all_players();
+            players.any(|(_, player)| {
+                let chunks = &player.connection.chunks;
+                chunks.view().is_some() && !chunks.lacks_terrain(chunk)
+            })
+        });
         // `sendBlockUpdated` after `broadcastChangedChunks`: the block entity's data goes out
         // with its block in the next tick's broadcast.
-        output.block_entity_updates.retain(|&pos| {
-            later
-                .get(&pos.section())
-                .is_none_or(|c| !c.positions().contains(&pos))
-        });
+        output
+            .block_entity_updates
+            .retain(|&pos| later.get(&pos.section()).is_none_or(|c| !c.contains(pos)));
+        let data = self.encode_block_entities(level, &mut output);
+        self.leave_out_changes(level);
         let entities = &level.entities;
-        let targets = EventTargets::new(entities, global, frame, world);
+        let targets = EventTargets::new(entities, &level.values, (global, frame), world);
         let mut done = Sent::default();
         // Vanilla sends events when they happen: those before `broadcastChangedChunks` (the
         // players' packets, scheduled and random ticks) before the chunk holders broadcast the
@@ -114,20 +152,13 @@ impl WorldUpdates {
                 let Some(view) = chunks.view() else {
                     continue;
                 };
-                // `ChunkMap.isChunkTracked`.
-                let tracked = |pos: ChunkPos| view.contains(pos, true) && !chunks.is_pending(pos);
                 for (pos, updates) in changed.near(view, &mut near) {
-                    if !tracked(pos) {
+                    // `ChunkMap.isChunkTracked`.
+                    if chunks.lacks_terrain(pos) || chunks.skips_changes(pos) {
                         continue;
                     }
-                    // `ChunkMap.isChunkOnTrackedBorder`: the client lights the chunks inside
-                    // its view itself. A chunk packet encoded after the light change holds its
-                    // light.
                     if let Some((packet, stamp)) = &updates.light
-                        && !chunks.has_light(pos, *stamp)
-                        && (-1..=1).any(|dz| {
-                            (-1..=1).any(|dx| !tracked(ChunkPos::new(pos.x + dx, pos.z + dz)))
-                        })
+                        && gets_light(chunks, pos, *stamp)
                     {
                         player.connection.sink.send_shared(packet);
                     }
@@ -139,22 +170,14 @@ impl WorldUpdates {
             self.per_chunk.clear();
         }
         // `sendBlockUpdated` of block entities: their data to the players tracking the chunk.
-        let mut sent = std::collections::HashSet::new();
-        for pos in output.block_entity_updates.drain(..) {
-            if !sent.insert(pos) {
-                continue;
-            }
-            let Some(packet) = block_entity_data(level, pos) else {
-                continue;
-            };
-            let chunk = pos.chunk();
+        for (chunk, packet) in &data {
             for (_, player) in entities.all_players() {
                 let chunks = &player.connection.chunks;
-                if chunks
-                    .view()
-                    .is_some_and(|v| v.contains(chunk, true) && !chunks.is_pending(chunk))
+                if chunks.view().is_some()
+                    && !chunks.lacks_terrain(*chunk)
+                    && !chunks.skips_changes(*chunk)
                 {
-                    player.connection.sink.send_shared(&packet);
+                    player.connection.sink.send_shared(packet);
                 }
             }
         }
@@ -174,8 +197,88 @@ impl WorldUpdates {
             *reuse = output;
         }
         merge_changes(&mut level.output().changed, later);
+        let (chunks, held) = (&level.chunks, &self.held);
         for (_, player) in level.entities.all_players_mut() {
-            player.connection.chunks.clear_sent_light();
+            player
+                .connection
+                .chunks
+                .changes_broadcast(|pos| chunks.relight_reaches(pos) || held.contains_key(&pos));
+        }
+    }
+
+    /// The data of the block entities that changed without their block, each once, with their
+    /// chunks; it counts towards the chunks' changes.
+    fn encode_block_entities(
+        &mut self,
+        level: &Level,
+        output: &mut LevelOutput,
+    ) -> Vec<(ChunkPos, Arc<SharedPacket>)> {
+        let mut seen = FxHashSet::default();
+        let mut data = Vec::new();
+        for pos in output.block_entity_updates.drain(..) {
+            if !seen.insert(pos) {
+                continue;
+            }
+            if let Some(packet) = block_entity_data(level, pos) {
+                let updates = self.per_chunk.entry(pos.chunk()).or_default();
+                updates.data_bytes = updates.data_bytes.saturating_add(packet.len());
+                data.push((pos.chunk(), packet));
+            }
+        }
+        data
+    }
+
+    /// Chooses the changes the players get with the whole chunk instead
+    /// ([`PlayerChunks::goes_whole`]): only for connections with much queued, or while such
+    /// chunks are on their way.
+    fn leave_out_changes(&self, level: &mut Level) {
+        if self.per_chunk.is_empty() {
+            return;
+        }
+        let total: usize = self
+            .per_chunk
+            .values()
+            .map(|u| u.change_bytes().saturating_add(u.light_bytes()))
+            .sum();
+        let mut changed = None;
+        let mut near = Vec::new();
+        for (_, player) in level.entities.all_players_mut() {
+            let connection = &mut player.connection;
+            let (mut queued, limit) = connection.sink.backlog();
+            let chunks = &mut connection.chunks;
+            let Some(view) = chunks.view() else {
+                continue;
+            };
+            if queued.saturating_add(total) <= limit / 4 && !chunks.has_waiting_changes() {
+                continue;
+            }
+            let changed = changed.get_or_insert_with(|| ChangedChunks::new(&self.per_chunk));
+            for (pos, updates) in changed.near(view, &mut near) {
+                let bytes = updates.change_bytes();
+                if bytes == 0 || chunks.lacks_terrain(pos) {
+                    continue;
+                }
+                if chunks.goes_whole(pos, bytes, queued, limit) {
+                    chunks.send_whole(pos, !updates.blocks.is_empty());
+                } else {
+                    queued = queued.saturating_add(bytes);
+                }
+            }
+            // The light the client needs follows from the blocks left out.
+            for (pos, updates) in changed.near(view, &mut near) {
+                let Some((_, stamp)) = &updates.light else {
+                    continue;
+                };
+                if chunks.lacks_terrain(pos) || !gets_light(chunks, pos, *stamp) {
+                    continue;
+                }
+                let after = queued.saturating_add(updates.light_bytes());
+                if after > limit / 4 {
+                    chunks.send_whole(pos, false);
+                } else {
+                    queued = after;
+                }
+            }
         }
     }
 
@@ -209,7 +312,7 @@ impl WorldUpdates {
             ..LevelOutput::default()
         };
         out.before_chunks = 0;
-        let targets = EventTargets::new(&level.entities, global, frame, world);
+        let targets = EventTargets::new(&level.entities, &level.values, (global, frame), world);
         let mut sent = Sent::default();
         // Block events of the connection tick run with the next tick's.
         output.order.retain(|&k| k != EventKind::Block);
@@ -218,8 +321,15 @@ impl WorldUpdates {
     }
 
     /// Light updates first, then the changed blocks of each section, per chunk, each followed
-    /// by the data of its block entities (`ChunkHolder.broadcastBlockEntityIfNeeded`).
-    fn encode_chunks(&mut self, level: &Level, output: &mut LevelOutput) {
+    /// by the data of its block entities (`ChunkHolder.broadcastBlockEntityIfNeeded`). For a
+    /// section written at once `tracked` tells whether a player has its chunk; without one no
+    /// packets are made.
+    fn encode_chunks(
+        &mut self,
+        level: &Level,
+        output: &mut LevelOutput,
+        tracked: impl Fn(ChunkPos) -> bool,
+    ) {
         self.hold_light(level);
         for (pos, change) in self.light.drain(..) {
             // Kept layers that only came or went change no levels: nothing to send.
@@ -243,17 +353,17 @@ impl WorldUpdates {
                 Some((Arc::new(SharedPacket::new(body)), change.stamp));
         }
         let mut sections: Vec<_> = output.changed.drain().collect();
-        let states = std::mem::take(&mut self.ready_states);
-        // Positions added after the chunk source tick (masked blocks revealed) send their
-        // current state.
-        let state = |pos: BlockPos| {
-            states
-                .get(&pos)
-                .copied()
-                .unwrap_or_else(|| level.block(pos))
-        };
+        let mut states = std::mem::take(&mut self.ready_states);
+        if sections.is_empty() {
+            return;
+        }
+        // The states of the current section's changed blocks, by their place in it.
+        let mut by_place = Box::new([BlockState::AIR; 4096]);
         // The block entities sent with their blocks.
-        let mut inline = Vec::new();
+        let mut inline = FxHashSet::default();
+        // Sections nobody gets, and the answer for the current chunk.
+        let mut unseen = FxHashSet::default();
+        let mut asked = None;
         // By section: a chunk's sections from the bottom up.
         sections.sort_unstable_by_key(|(s, _)| (s.x, s.z, s.y));
         for (section, positions) in sections {
@@ -261,6 +371,25 @@ impl WorldUpdates {
             if !level.chunks.is_loaded_full(chunk) || positions.is_empty() {
                 continue;
             }
+            if positions.is_bulk() {
+                let seen = match asked {
+                    Some((pos, seen)) if pos == chunk => seen,
+                    _ => tracked(chunk),
+                };
+                asked = Some((chunk, seen));
+                if !seen {
+                    unseen.insert(section);
+                    continue;
+                }
+            }
+            let known = states.remove(&section).unwrap_or_default();
+            for (i, pos) in positions.positions().enumerate() {
+                // Positions added after the chunk source tick (masked blocks revealed) send
+                // their current state.
+                by_place[SectionChanges::place(pos)] =
+                    known.get(i).copied().unwrap_or_else(|| level.block(pos));
+            }
+            let state = |pos: BlockPos| by_place[SectionChanges::place(pos)];
             let order = vanilla_order(section, positions.positions());
             let blocks = &mut self.per_chunk.entry(chunk).or_default().blocks;
             blocks.push(if let [pos] = order[..] {
@@ -273,14 +402,14 @@ impl WorldUpdates {
                     && let Some(packet) = block_entity_data(level, pos)
                 {
                     blocks.push(packet);
-                    inline.push(pos);
+                    inline.insert(pos);
                 }
             }
         }
-        if !inline.is_empty() {
+        if !inline.is_empty() || !unseen.is_empty() {
             output
                 .block_entity_updates
-                .retain(|pos| !inline.contains(pos));
+                .retain(|pos| !inline.contains(pos) && !unseen.contains(&pos.section()));
         }
     }
 }
@@ -325,7 +454,7 @@ impl WorldUpdates {
 /// The changed positions of a section in the order Vanilla sends them: the iteration order of
 /// the `ShortOpenHashSet` they were added to (`ChunkHolder.blockChanged`, keys
 /// `SectionPos.sectionRelativePos`), which follows from the keys and their insertion order.
-fn vanilla_order(section: SectionPos, positions: &[BlockPos]) -> Vec<BlockPos> {
+fn vanilla_order(section: SectionPos, positions: impl Iterator<Item = BlockPos>) -> Vec<BlockPos> {
     let relative =
         |pos: &BlockPos| (((pos.x & 15) << 8) | ((pos.z & 15) << 4) | (pos.y & 15)) as u16;
     let at = |key: u16| {
@@ -356,9 +485,9 @@ fn vanilla_order(section: SectionPos, positions: &[BlockPos]) -> Vec<BlockPos> {
     let mut table = vec![0u16; array_size(16)];
     let mut size = 0;
     for pos in positions {
-        let key = relative(pos);
+        let key = relative(&pos);
         if key == 0 {
-            zero = Some(*pos);
+            zero = Some(pos);
             size += 1;
             continue;
         }
@@ -398,12 +527,38 @@ fn merge_changes(into: &mut Changes, from: Changes) {
         *into = from;
         return;
     }
-    for (section, positions) in from {
-        let list = into.entry(section).or_default();
-        for &pos in positions.positions() {
-            list.insert(pos);
+    for (section, changes) in from {
+        match into.entry(section) {
+            Entry::Vacant(entry) => {
+                entry.insert(changes);
+            }
+            Entry::Occupied(mut entry) => {
+                for pos in changes.positions() {
+                    entry.get_mut().insert(pos);
+                }
+            }
         }
     }
+}
+
+/// The states of the changed blocks of `section`, in the order of its positions.
+fn states_of(level: &Level, section: SectionPos, changes: &SectionChanges) -> Vec<BlockState> {
+    if changes.is_bulk()
+        && let Some(first) = changes.positions().next()
+        && let Some(chunk) = level.chunks.chunk(section.chunk())
+        && let Ok(index) = usize::try_from(section.y - chunk.chunk.min_section())
+        && index < chunk.chunk.section_count()
+    {
+        // One read by position keeps the chunk's ticket as a read of each block does.
+        let _ = level.block(first);
+        let mut states = [0; 4096];
+        chunk.chunk.section_blocks(index).copy_to(&mut states);
+        return changes
+            .positions()
+            .map(|pos| BlockState(states[SectionChanges::place(pos)]))
+            .collect();
+    }
+    changes.positions().map(|pos| level.block(pos)).collect()
 }
 
 /// Sends `packet` to the players within [`EVENT_RANGE`] of `pos`, except `except`.
@@ -641,10 +796,10 @@ fn explode_packet(explosion: &soulshale_game::level::ExplosionEvent) -> Arc<Shar
     }
     // `isSmall() ? EXPLOSION : EXPLOSION_EMITTER` (simple particles without options).
     let main = match (explosion.wind_sound.is_some(), explosion.small) {
-        (true, true) => "minecraft:gust_emitter_small",
-        (true, false) => "minecraft:gust_emitter_large",
-        (false, true) => "minecraft:explosion",
-        (false, false) => "minecraft:explosion_emitter",
+        (true, true) => names::particle_type::GUST_EMITTER_SMALL,
+        (true, false) => names::particle_type::GUST_EMITTER_LARGE,
+        (false, true) => names::particle_type::EXPLOSION,
+        (false, false) => names::particle_type::EXPLOSION_EMITTER,
     };
     body.push(1);
     write_varint(&mut body, particle(main));
@@ -653,7 +808,7 @@ fn explode_packet(explosion: &soulshale_game::level::ExplosionEvent) -> Arc<Shar
     let sound = SOUND_EVENT
         .id(explosion
             .wind_sound
-            .unwrap_or("minecraft:entity.generic.explode"))
+            .unwrap_or(names::sound_event::ENTITY_GENERIC_EXPLODE))
         .unwrap_or(0);
     write_varint(&mut body, i32::from(sound) + 1);
     if explosion.wind_sound.is_some() {
@@ -662,7 +817,10 @@ fn explode_packet(explosion: &soulshale_game::level::ExplosionEvent) -> Arc<Shar
     } else {
         // `DEFAULT_EXPLOSION_BLOCK_PARTICLES`: poof (0.5, 1.0) and smoke (1.0, 1.0), weight 1.
         write_varint(&mut body, 2);
-        for (name, scaling) in [("minecraft:poof", 0.5_f32), ("minecraft:smoke", 1.0_f32)] {
+        for (name, scaling) in [
+            (names::particle_type::POOF, 0.5_f32),
+            (names::particle_type::SMOKE, 1.0_f32),
+        ] {
             write_varint(&mut body, particle(name));
             body.extend_from_slice(&scaling.to_be_bytes());
             body.extend_from_slice(&1.0_f32.to_be_bytes());
@@ -702,14 +860,15 @@ struct EventTargets<'a> {
 impl<'a> EventTargets<'a> {
     fn new(
         entities: &'a Entities,
-        global: &'a crate::global::Global,
-        frame: &'a std::sync::Arc<crate::frame::Frame>,
+        values: &soulshale_game::level::WorldValues,
+        (global, frame): (
+            &'a crate::global::Global,
+            &'a std::sync::Arc<crate::frame::Frame>,
+        ),
         world: crate::world::WorldId,
     ) -> Self {
-        let global_sounds = global
-            .world
-            .level
-            .rules()
+        let global_sounds = values
+            .rules
             .bool(soulshale_game::survival::Rule::GLOBAL_SOUND_EVENTS);
         EventTargets {
             entities,
@@ -880,3 +1039,6 @@ fn send_rest_and_clear(output: &mut LevelOutput, sent: &mut Sent, targets: &Even
     output.order.clear();
     output.before_chunks = 0;
 }
+
+#[cfg(test)]
+mod tests;

@@ -12,7 +12,8 @@
 //! - [`datafix`] (the crate `soulshale-datafix`) upgrades chunks, entity chunks and player data
 //!   of older Minecraft versions (since 1.20) when they load, like Vanilla's data fixers.
 //! - [`level_dat`] reads and writes `level.dat`, [`saved_data`] the files below `data/`.
-//! - [`writer`] writes small files in the background, [`files`] makes every write atomic.
+//! - [`writer`] writes small files in the background, [`files`] makes every write atomic;
+//!   [`new_world`] creates a world without waiting for the disk.
 //! - [`health`] tells when writes fail (a full disk or quota) and when they work again.
 //! - [`backup`] archives a running world; [`trim`] removes barely visited chunks with an undo
 //!   store.
@@ -24,6 +25,8 @@
 //! (SEC-26), and errors are reported per chunk instead of panicking.
 
 #![forbid(unsafe_code)]
+// World files may come from anywhere: every calculation says what happens at the limits.
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
 pub mod backup;
 pub mod blocking;
@@ -33,14 +36,18 @@ pub mod entities;
 pub mod files;
 pub mod format;
 pub mod health;
+pub mod journal;
 pub mod layout;
 pub mod level_dat;
+pub mod new_world;
+mod old_chunks;
 pub mod old_world;
 pub mod own_codec;
 pub mod player_data;
 pub mod region;
 pub mod saved_data;
 pub mod service;
+mod set_aside;
 pub mod trim;
 pub mod unreadable;
 pub mod upgrade;
@@ -58,16 +65,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use soulshale_base::ChunkPos;
-use soulshale_chunk::ProtoChunk;
 use soulshale_chunk::slots::{ChunkCodec, Decoded, RecordMeta, WorldInfo};
+use soulshale_chunk::{ChunkStatus, ProtoChunk};
 use soulshale_data::version::DATA_VERSION;
-use soulshale_nbt::Budget;
 
 pub use crate::chunk_nbt::Codec;
 pub use crate::compression::Compression;
 pub use crate::format::WorldFormat;
 pub use crate::health::{StorageEvent, StorageHealth};
 pub use crate::layout::WorldLayout;
+pub use crate::old_chunks::OldChunks;
 pub use crate::own_codec::OwnCodec;
 pub use crate::saved_data::{read_saved_data, saved_data_path, write_saved_data};
 pub use crate::service::{IoPool, RegionStore, RegionStoreProvider, StoreSettings, StoreStats};
@@ -109,11 +116,13 @@ pub fn valid_dimension_key(key: &str) -> bool {
 /// A key as lower-case hex, a name that is safe as one path segment.
 pub(crate) fn hex_key(key: &str) -> String {
     use std::fmt::Write as _;
-    key.bytes()
-        .fold(String::with_capacity(key.len() * 2), |mut out, b| {
+    key.bytes().fold(
+        String::with_capacity(key.len().saturating_mul(2)),
+        |mut out, b| {
             let _ = write!(out, "{b:02x}");
             out
-        })
+        },
+    )
 }
 
 /// The Anvil chunk codec: a record is the compression id followed by the compressed chunk NBT,
@@ -133,6 +142,13 @@ impl AnvilCodec {
         }
     }
 
+    /// What the codec does with chunks from before 1.20 (refused by default).
+    #[must_use]
+    pub fn with_old_chunks(mut self, old_chunks: OldChunks) -> Self {
+        self.codec = self.codec.with_old_chunks(old_chunks);
+        self
+    }
+
     /// The chunk NBT codec.
     pub fn nbt(&self) -> &Codec {
         &self.codec
@@ -141,7 +157,7 @@ impl AnvilCodec {
 
 /// The root compound of uncompressed named NBT.
 pub(crate) fn read_root(pos: ChunkPos, nbt: &[u8]) -> io::Result<soulshale_nbt::Compound> {
-    soulshale_nbt::read::read_named(&mut &nbt[..], &mut Budget::record(nbt.len()))
+    soulshale_nbt::read::read_named(&mut &nbt[..], &mut compression::record_budget(nbt)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("chunk {pos:?}: {e:?}")))
 }
 
@@ -178,12 +194,12 @@ impl AnvilCodec {
         soulshale_nbt::write::write_named("", root, &mut bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
         let data = self.compression.compress(&bytes)?;
-        let mut record = Vec::with_capacity(data.len() + 1);
+        let mut record = Vec::with_capacity(data.len().saturating_add(1));
         record.push(self.compression.id());
         record.extend_from_slice(&data);
         let meta = RecordMeta {
             data_version: DATA_VERSION as u32,
-            raw_len: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+            raw_len: compression::index_len(bytes.len()),
             checksum: 0,
             status,
             flags: 0,
@@ -200,6 +216,21 @@ impl ChunkCodec for AnvilCodec {
         record: &[u8],
     ) -> io::Result<Decoded<ProtoChunk>> {
         self.codec.read_bytes(pos, &Self::read_nbt(pos, record)?)
+    }
+
+    fn stored_status(
+        &self,
+        pos: ChunkPos,
+        _: &RecordMeta,
+        record: &[u8],
+    ) -> io::Result<ChunkStatus> {
+        let nbt = Self::read_nbt(pos, record)?;
+        if let Some(status) = chunk_nbt::stored_status(&nbt) {
+            return Ok(status);
+        }
+        self.codec
+            .read_bytes(pos, &nbt)
+            .map(|chunk| chunk.stored_status())
     }
 
     fn encode(&self, chunk: &ProtoChunk) -> io::Result<(RecordMeta, Arc<[u8]>)> {

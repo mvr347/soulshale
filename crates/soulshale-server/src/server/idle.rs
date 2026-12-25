@@ -13,9 +13,10 @@ const EMPTY_RELEASE_SETTLE_TICKS: u32 = 100;
 /// Ticks after the start until a server nobody joined yet releases its memory the first time
 /// (`performance.memory.release-when-empty`): the start's world generation is over by then.
 pub(super) const START_RELEASE_TICKS: u64 = 40;
-/// Ticks after a server-list ping without a join during which an empty server does not release
-/// its memory again: clients refresh the list every few minutes, and every release would make
-/// the next ping read the advancements and build the spawn generator again.
+/// Empty ticks (paused ones too) after a server-list ping without a join during which an empty
+/// server does not release its memory again: clients refresh the list every few minutes, and
+/// every release would make the next ping read the advancements and build the spawn generator
+/// again.
 const HINT_HOLD_TICKS: u64 = 5 * 60 * 20;
 
 impl Server {
@@ -30,6 +31,8 @@ impl Server {
     /// Paper, which does not tick during a reload). Console commands and global tasks run.
     pub(super) fn held_tick(&mut self, started: u64, joins: bool) {
         self.global_pre_phase();
+        self.run_console_lines();
+        self.input_and_plugin_tasks(false);
         // Scheduled tasks run while paused too (a nightly backup of an empty server).
         crate::operator::schedule::tick(self);
         self.tick_updates();
@@ -37,6 +40,7 @@ impl Server {
             // A restart scheduled while paused (an update of an empty server) still happens;
             // the empty ticks go on counting while the game time stands.
             crate::operator::restart::tick(self, self.empty_ticks);
+            self.tick_backups(true);
             self.joins_this_tick = 0;
             self.accept_joins();
         }
@@ -46,7 +50,9 @@ impl Server {
     /// Ends a tick that ran no world.
     pub(super) fn leave_held_tick(&mut self, started: u64) {
         let clock = self.global.ticking.clock;
+        self.global.ticking.tick_left.tick_ended(clock.now());
         self.step_save_rounds();
+        self.commit_transfers(false);
         if self.global.diagnostics.stats.profiler.is_active() {
             // A profile ends while paused too; the held ticks run no world.
             let spent = Duration::from_nanos(clock.now().saturating_sub(started));
@@ -71,7 +77,9 @@ impl Server {
         for id in self.loaded_worlds() {
             self.run_in_world(
                 id,
-                Box::new(move |w: &mut ServerWorld| w.step_save_round(left)),
+                Box::new(move |w: &mut ServerWorld| {
+                    w.step_save_round(left, &soulshale_game::level::inline_fork);
+                }),
             );
         }
     }
@@ -91,6 +99,7 @@ impl Server {
             self.empty_ticks += 1;
         } else {
             self.empty_ticks = 0;
+            self.worlds_used();
         }
     }
 
@@ -101,6 +110,7 @@ impl Server {
     pub(super) fn release_memory_when_empty(&mut self) {
         if self.empty_ticks == 0 {
             self.memory_settle_ticks = 0;
+            self.last_join_hint = None;
             self.budget.huge_pages().set_idle(false);
             return;
         }
@@ -120,17 +130,20 @@ impl Server {
         if !after_start && !self.empty_ticks.is_multiple_of(u64::from(seconds) * 20) {
             return;
         }
+        // Before the release, so what it frees is not filled up to huge pages again; also while
+        // pings hold the release back, as nothing a join needs depends on them.
+        self.budget.huge_pages().set_idle(true);
+        // Counted in empty ticks: the tick count stands while the server is paused, so a ping
+        // just before the pause would hold the release back for the whole pause.
         if self
             .last_join_hint
-            .is_some_and(|hint| self.tick_count.saturating_sub(hint) < HINT_HOLD_TICKS)
+            .is_some_and(|hint| self.empty_ticks.saturating_sub(hint) < HINT_HOLD_TICKS)
         {
             // Someone is watching the server list: keep what a join needs instead of building
             // it again after every ping.
             return;
         }
         log::debug!("Server empty: releasing memory");
-        // Before the release, so what it frees is not filled up to huge pages again.
-        self.budget.huge_pages().set_idle(true);
         self.global.world.templates.trim();
         self.global.systems.game.release_advancements();
         self.compute.release_memory();
@@ -195,12 +208,15 @@ impl Sleep {
             log::info!("Sleep mode: off (performance.sleep.after is disabled)");
             return;
         };
+        // Plugins are turned on and off meanwhile: `sleep_when_paused` asks for them again.
+        if blocker(config, &[]).is_none() {
+            self.after = Some(u64::from(seconds) * 20);
+        }
         let plugins = global.plugin.plugins.plugins_keeping_awake();
         if let Some(why) = blocker(config, &plugins) {
             log::info!("Sleep mode: off {why}");
         } else {
             log::info!("Sleep mode: after {} without players", duration(seconds));
-            self.after = Some(u64::from(seconds) * 20);
         }
     }
 }
@@ -258,6 +274,13 @@ impl Server {
         if self.tunnel().is_some()
             || self.frame.operator.restart.plan().is_some()
             || self.global.plugin.plugins.holds_awake()
+            || blocker(
+                &self.config,
+                &self.global.plugin.plugins.plugins_keeping_awake(),
+            )
+            .is_some()
+            // Only memory holds what is not written yet.
+            || self.global.world.level.writer().health().unwritten() > 0
         {
             return;
         }
@@ -292,11 +315,15 @@ impl Server {
                 .schedule
                 .wake_at(&schedule, self.frame.operator.dir());
         }
+        handover.wake_at = [handover.wake_at, self.backup_wake_at()]
+            .into_iter()
+            .flatten()
+            .min();
         log::info!(
             "Server empty for {} seconds, going to sleep until a player joins{}",
             self.empty_ticks / 20,
             if handover.wake_at.is_some() {
-                " or a scheduled task wakes it"
+                " or a scheduled task or a due backup wakes it"
             } else {
                 ""
             }

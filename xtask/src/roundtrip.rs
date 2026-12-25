@@ -36,11 +36,12 @@ use crate::Result;
 use crate::data::copy_dir;
 use crate::golden;
 use crate::parity_worlds::free_port;
-use crate::vanilla::{download, http_json, java_tool, remove_dir, run, sha256_file};
+use crate::vanilla::{download, http_json, java_tool, remove_dir, sha256_file};
 
 mod diff;
 mod moddata;
 mod old;
+mod settle;
 use diff::{Groups, diff_worlds, render};
 
 /// The name the load bot's first player gets.
@@ -198,15 +199,12 @@ pub fn run_roundtrip(root: &Path, args: &[&str]) -> Result<()> {
     };
 
     println!("roundtrip: building soulshale and loadbot");
-    let mut build = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    build
-        .current_dir(root)
-        .args(["build", "-q", "-p", "soulshale", "-p", "loadbot"]);
-    if release {
-        build.args(["--profile", "release-fast"]);
-    }
-    run(&mut build)?;
-    let bin_dir = crate::target_dir(root).join(if release { "release-fast" } else { "debug" });
+    let bin_dir = crate::devenv::build_programs(
+        root,
+        if release { "release-fast" } else { "dev" },
+        &["-q", "-p", "soulshale", "-p", "loadbot"],
+        &["soulshale", "loadbot"],
+    )?;
 
     remove_dir(&out)?;
     std::fs::create_dir_all(out.join("cache")).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -1128,14 +1126,17 @@ fn session(
         server
             .wait_for(JOINED, Duration::from_secs(60))
             .map_err(|e| format!("{PLAYER} did not join ({e}); see bot.log and the server log"))?;
+        let joined_at = Instant::now();
+        settle::wait_generated(server, dir);
+        let rest = |secs| Duration::from_secs(secs).saturating_sub(joined_at.elapsed());
         if phase == Phase::Seed {
-            server.pause(Duration::from_secs(3));
+            server.pause(rest(3));
             for c in &player {
                 rc(server, c)?;
             }
             server.pause(Duration::from_secs(3));
         } else {
-            server.pause(Duration::from_secs(6));
+            server.pause(rest(6).max(Duration::from_secs(1)));
         }
         Ok(())
     })();

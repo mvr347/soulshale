@@ -23,6 +23,7 @@ soulshale_abi::soulshale_slots!(crate::api::generate::host_interface {
 
 use std::ffi::c_void;
 use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
 
 use soulshale_abi::status;
 
@@ -43,7 +44,21 @@ impl Inner {
         if !self.may_register(plugin) {
             return Err(Error::wrong_phase());
         }
+        self.only_at_start(plugin, what)?;
         Ok(true)
+    }
+
+    /// Refuses what the server reads once at its start to a native plugin that is turned on
+    /// while the server runs, and notes it: the plugin starts with the server instead.
+    pub(crate) fn only_at_start(&self, plugin: &Plugin, what: &str) -> Result<()> {
+        if self.is_running() && plugin.parent.is_none() && plugin.loading.load(Ordering::Acquire) {
+            let _ = plugin.needs_start.set(what.to_owned());
+            return Err(Error::new(
+                status::WRONG_PHASE,
+                format!("a {what} is only read when the server starts"),
+            ));
+        }
+        Ok(())
     }
 
     /// Fills the `chunk-generator` slot.
@@ -69,10 +84,7 @@ impl Inner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some((other, _)) = slot.as_ref() {
-            let other = self
-                .plugin(*other)
-                .map(|p| p.id().to_owned())
-                .unwrap_or_default();
+            let other = self.plugin(*other).map_or_default(|p| p.id().to_owned());
             log::error!(
                 "Slot chunk-generator is already filled by plugin {other}; plugin {} cannot replace it",
                 plugin.id()
@@ -101,10 +113,7 @@ impl Inner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some((other, _)) = slot.as_ref() {
-            let other = self
-                .plugin(*other)
-                .map(|p| p.id().to_owned())
-                .unwrap_or_default();
+            let other = self.plugin(*other).map_or_default(|p| p.id().to_owned());
             log::error!(
                 "Slot player-data is already filled by plugin {other}; plugin {} cannot replace it",
                 plugin.id()
@@ -138,10 +147,7 @@ impl Inner {
                 *kept = Shared(*spec);
                 return Ok(());
             }
-            let other = self
-                .plugin(*other)
-                .map(|p| p.id().to_owned())
-                .unwrap_or_default();
+            let other = self.plugin(*other).map_or_default(|p| p.id().to_owned());
             log::error!(
                 "Generator {name} is already registered by plugin {other}; plugin {} cannot \
                  register it too",
@@ -150,6 +156,43 @@ impl Inner {
             return Err(Error::new(status::ERROR, "the name is taken"));
         }
         named.push((name.to_owned(), plugin.local, Shared(*spec)));
+        Ok(())
+    }
+
+    /// Adds the density function type `<plugin>:<name>`.
+    pub(crate) fn add_density_function(
+        &self,
+        plugin: &Plugin,
+        name: &str,
+        spec: &DensityFunctionSpec,
+    ) -> Result<()> {
+        if !self.may_provide(plugin, &format!("density function {name}"))? {
+            return Ok(());
+        }
+        if !crate::density::valid_density_name(name) {
+            return Err(Error::invalid(format!(
+                "{name:?} is no density function name"
+            )));
+        }
+        let key = format!("{}:{name}", plugin.id());
+        let mut types = self
+            .density_functions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(kept) = types.iter_mut().find(|t| t.key == key) {
+            // A restarted plugin registers its type again: worlds that use it keep it.
+            if kept.plugin == plugin.local && self.is_restarting(plugin) {
+                kept.spec = Shared(*spec);
+                return Ok(());
+            }
+            log::error!("Density function {key} is already registered");
+            return Err(Error::new(status::ERROR, "the name is taken"));
+        }
+        types.push(crate::density::DensityType {
+            key,
+            plugin: plugin.local,
+            spec: Shared(*spec),
+        });
         Ok(())
     }
 
@@ -234,8 +277,33 @@ impl SlotsHost for HostCall<'_> {
             } else {
                 None
             },
-            populate_with_data: if size >= size_of::<GeneratorSpec>() {
+            populate_with_data: if size >= std::mem::offset_of!(GeneratorSpec, densities) {
                 spec.populate_with_data
+            } else {
+                None
+            },
+            densities: if size >= std::mem::offset_of!(GeneratorSpec, features) {
+                spec.densities
+            } else {
+                None
+            },
+            features: if size >= std::mem::offset_of!(GeneratorSpec, spawn) {
+                spec.features
+            } else {
+                None
+            },
+            spawn: if size >= std::mem::offset_of!(GeneratorSpec, feature_factors) {
+                spec.spawn
+            } else {
+                None
+            },
+            feature_factors: if size >= std::mem::offset_of!(GeneratorSpec, carvers) {
+                spec.feature_factors
+            } else {
+                None
+            },
+            carvers: if size >= size_of::<GeneratorSpec>() {
+                spec.carvers
             } else {
                 None
             },
@@ -276,10 +344,23 @@ impl SlotsHost for HostCall<'_> {
         )
     }
 
+    fn density_function(&self, spec: &DensityFunctionSpec) -> Result<()> {
+        if (spec.size as usize) < size_of::<DensityFunctionSpec>() {
+            return Err(Error::invalid("the density function spec is too small"));
+        }
+        // SAFETY: the plugin's string is valid for the call.
+        let name = unsafe { crate::api::generate::str_arg(spec.name) }?;
+        self.inner.add_density_function(self.plugin, name, spec)
+    }
+
     fn player_data(&self, spec: &PlayerDataSpec) -> Result<()> {
         if (spec.size as usize) < size_of::<PlayerDataSpec>() {
             return Err(Error::invalid("the player data spec is too small"));
         }
         self.inner.provide_player_data(self.plugin, spec)
+    }
+
+    fn mark_post_processing(&self, chunk: &GenChunk, positions: &[BlockPos]) -> Result<()> {
+        crate::generator::mark_post_processing(chunk, positions)
     }
 }

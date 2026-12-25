@@ -5,6 +5,7 @@
 //! Chest minecarts are entities and are not spawned; their random draws (rail shape, loot
 //! seed) are kept.
 
+use soulshale_data::names;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -215,7 +216,6 @@ impl Generator<'_> {
             let kind = MineshaftKind::Corridor {
                 has_rails,
                 spider_corridor,
-                has_placed_spider: false,
                 num_sections,
             };
             (bb, kind)
@@ -584,6 +584,9 @@ fn find_stairs(
     builder.find_collision_piece(&bb).is_none().then_some(bb)
 }
 
+/// `hasPlacedSpider` of a corridor, in its [`PieceBase::placed`].
+const SPIDER: u8 = 1;
+
 /// The concrete piece class and its own state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MineshaftKind {
@@ -598,8 +601,6 @@ pub enum MineshaftKind {
         has_rails: bool,
         /// `spiderCorridor`: cobwebs and a cave spider spawner.
         spider_corridor: bool,
-        /// `hasPlacedSpider`.
-        has_placed_spider: bool,
         /// `numSections`: 5 blocks each.
         num_sections: i32,
     },
@@ -618,10 +619,10 @@ impl MineshaftKind {
     /// The `StructurePieceType` id.
     fn piece_type(&self) -> &'static str {
         match self {
-            Self::Room { .. } => "minecraft:msroom",
-            Self::Corridor { .. } => "minecraft:mscorridor",
-            Self::Crossing { .. } => "minecraft:mscrossing",
-            Self::Stairs => "minecraft:msstairs",
+            Self::Room { .. } => names::worldgen::structure_piece::MSROOM,
+            Self::Corridor { .. } => names::worldgen::structure_piece::MSCORRIDOR,
+            Self::Crossing { .. } => names::worldgen::structure_piece::MSCROSSING,
+            Self::Stairs => names::worldgen::structure_piece::MSSTAIRS,
         }
     }
 }
@@ -651,7 +652,7 @@ impl MineshaftPiece {
         let max_z = north + 7 + random.next_int_bounded(6);
         let bb = BoundingBox::new(west, 50, north, max_x, max_y, max_z);
         Self {
-            base: PieceBase::new("minecraft:msroom", 0, bb),
+            base: PieceBase::new(names::worldgen::structure_piece::MSROOM, 0, bb),
             mineshaft_type,
             blocking: Arc::clone(blocking),
             kind: MineshaftKind::Room {
@@ -913,15 +914,14 @@ impl MineshaftPiece {
         level: &mut WorldGenRegion<'_>,
         random: &mut DecorationRandom,
         bb: &BoundingBox,
-    ) -> bool {
+    ) {
         let MineshaftKind::Corridor {
             has_rails,
             spider_corridor,
-            mut has_placed_spider,
             num_sections,
         } = self.kind
         else {
-            return false;
+            return;
         };
         let air = ids::CAVE_AIR.default_state();
         let length = num_sections * 5 - 1;
@@ -953,12 +953,14 @@ impl MineshaftPiece {
             if random.next_int_bounded(100) == 0 {
                 self.create_minecart_chest(level, bb, random, 0, 0, z + 1);
             }
-            if spider_corridor && !has_placed_spider {
+            if spider_corridor && !self.base.placed.is_done(SPIDER) {
                 let new_z = z - 1 + random.next_int_bounded(3);
                 let pos = self.world_pos(1, 0, new_z);
-                if bb.is_inside(pos) && self.is_interior(level, 1, 0, new_z, bb) {
-                    has_placed_spider = true;
-                    place_spawner(level, pos, "minecraft:cave_spider");
+                if bb.is_inside(pos)
+                    && self.is_interior(level, 1, 0, new_z, bb)
+                    && self.base.placed.set_done(SPIDER)
+                {
+                    place_spawner(level, pos, names::entity_type::CAVE_SPIDER);
                 }
             }
         }
@@ -987,7 +989,6 @@ impl MineshaftPiece {
                 }
             }
         }
-        has_placed_spider
     }
 
     /// `MineShaftCorridor.createChest`: a rail with a chest minecart on it. The minecart is
@@ -1022,8 +1023,8 @@ impl MineshaftPiece {
             f64::from(pos.y) + 0.5,
             f64::from(pos.z) + 0.5,
         );
-        let mut chest = entity_tag("minecraft:chest_minecart", cx, cy, cz);
-        chest.insert("LootTable", "minecraft:chests/abandoned_mineshaft");
+        let mut chest = entity_tag(names::entity_type::CHEST_MINECART, cx, cy, cz);
+        chest.insert("LootTable", names::loot_table::CHESTS_ABANDONED_MINESHAFT);
         if seed != 0 {
             chest.insert("LootTableSeed", seed);
         }
@@ -1262,12 +1263,11 @@ impl StructurePiece for MineshaftPiece {
             MineshaftKind::Corridor {
                 has_rails,
                 spider_corridor,
-                has_placed_spider,
                 num_sections,
             } => {
                 tag.insert("hr", Tag::Byte(i8::from(*has_rails)));
                 tag.insert("sc", Tag::Byte(i8::from(*spider_corridor)));
-                tag.insert("hps", Tag::Byte(i8::from(*has_placed_spider)));
+                tag.insert("hps", Tag::Byte(i8::from(self.base.placed.is_done(SPIDER))));
                 tag.insert("Num", Tag::Int(*num_sections));
             }
             MineshaftKind::Crossing {
@@ -1336,7 +1336,7 @@ impl StructurePiece for MineshaftPiece {
     }
 
     fn post_process(
-        &mut self,
+        &self,
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &mut BoundingBox,
         _chunk_pos: ChunkPos,
@@ -1351,15 +1351,7 @@ impl StructurePiece for MineshaftPiece {
             MineshaftKind::Room { .. } => self.post_process_room(level, bb),
             MineshaftKind::Crossing { .. } => self.post_process_crossing(level, bb),
             MineshaftKind::Stairs => self.post_process_stairs(level, bb),
-            MineshaftKind::Corridor { .. } => {
-                let placed = self.post_process_corridor(level, ctx.random, bb);
-                if let MineshaftKind::Corridor {
-                    has_placed_spider, ..
-                } = &mut self.kind
-                {
-                    *has_placed_spider = placed;
-                }
-            }
+            MineshaftKind::Corridor { .. } => self.post_process_corridor(level, ctx.random, bb),
         }
     }
 }

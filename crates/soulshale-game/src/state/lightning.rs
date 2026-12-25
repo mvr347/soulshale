@@ -2,7 +2,7 @@ use soulshale_base::random::LegacyRandom;
 use soulshale_world::entity::EntityId;
 
 /// The kind data of a `lightning_bolt` (`LightningBolt`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, soulshale_macros::CutTracked)]
 pub struct LightningData {
     /// Ticks of the current flash left (`life`).
     pub life: i32,
@@ -29,4 +29,27 @@ pub struct StrikeInput {
     pub spawn_mobs: bool,
     /// `getOverworldClockTime`: the overworld clock's ticks (local difficulty, moon phase).
     pub clock_time: i64,
+}
+
+/// How a bolt of [`crate::lightning::strike_at`] strikes.
+#[derive(Clone, Copy, Debug)]
+pub struct Bolt {
+    pub visual_only: bool,
+    /// From `lightning_cause`.
+    pub cause: u32,
+    /// The player who caused it.
+    pub by: Option<EntityId>,
+    /// Its UUID when that was given out before it strikes (a plugin's queued strike).
+    pub uuid: Option<u128>,
+}
+
+impl Bolt {
+    pub fn of(visual_only: bool, cause: u32) -> Self {
+        Bolt {
+            visual_only,
+            cause,
+            by: None,
+            uuid: None,
+        }
+    }
 }

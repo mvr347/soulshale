@@ -78,16 +78,43 @@ fn survival_nbt_round_trip() {
 fn keep_inventory_override_is_saved() {
     for keep in [true, false] {
         let s = Survival {
+            health: 0.0,
             keep_inventory_override: Some(keep),
+            death_levels: LevelFate::Keep,
             ..Survival::default()
         };
         let mut nbt = Compound::new();
         s.save(&mut nbt);
         assert_eq!(Survival::load(&nbt).keep_inventory_override, Some(keep));
+        assert_eq!(Survival::load(&nbt).death_levels, LevelFate::Keep);
+        // Files of earlier versions kept them for a player who lives again.
+        nbt.insert("Health", Tag::Float(20.0));
+        let lives = Survival::load(&nbt);
+        assert_eq!(lives.keep_inventory_override, None);
+        assert_eq!(lives.death_levels, LevelFate::WithInventory);
         // Respawned, the choice is gone and so is its key.
-        s.respawned(false).save(&mut nbt);
+        s.respawned(false, false).save(&mut nbt);
         assert_eq!(Survival::load(&nbt).keep_inventory_override, None);
     }
+}
+
+/// What only plugins set on a player survives a save and, as on Paper, a death.
+#[test]
+fn invulnerable_and_silent_tags_are_saved() {
+    let s = Survival {
+        invulnerable: true,
+        silent: true,
+        max_air: Some(200),
+        max_damage_cooldown: 4,
+        ..Survival::default()
+    };
+    let mut nbt = Compound::new();
+    s.save(&mut nbt);
+    let back = Survival::load(&nbt);
+    assert!(back.invulnerable && back.silent);
+    let back = s.respawned(false, false);
+    assert!(back.invulnerable && back.silent);
+    assert_eq!((back.max_air, back.max_damage_cooldown), (Some(200), 4));
 }
 
 /// A client that counts the packets it gets.
@@ -155,6 +182,80 @@ fn sprinting_player_slows_down_less_in_water() {
     assert_eq!(slow(EntityFlags::SPRINTING | EntityFlags::ON_GROUND), 0.9);
 }
 
+#[test]
+fn swimming_up_lifts_the_player_off_the_bottom_before_the_next_dig_tick() {
+    let mut level = crate::level::tests::flat_level();
+    let at = Vec3::new(0.5, -60.0, 0.5);
+    let id = crate::block::spawner_tests::add_player(&mut level, at, GameMode::Survival);
+    let water = soulshale_data::block::ids::WATER.default_state();
+    assert!(level.set_block(block_pos(at), water, crate::level::update::KNOWN_SHAPE));
+    let velocity = crate::level::mob_env::with_mob_env(&mut level, |level, ents, env, _| {
+        lend::lend_player(
+            Some(level),
+            ents,
+            env,
+            &mut None,
+            id,
+            |entity, data, env| {
+                data.survival.simulate_movement = false;
+                data.survival.fluids.water_height = 1.0;
+                entity.set_flags(
+                    EntityFlags::ON_GROUND | EntityFlags::SPRINTING | EntityFlags::SWIMMING,
+                    true,
+                );
+                let mut rot = entity.as_ref().rot();
+                rot.x_rot = -12.359_375;
+                entity.set_rot(rot);
+                entity.set_velocity(Vec3::new(0.0, -0.005, 0.0));
+                do_tick_ai(entity, data, env, TickResult::Alive, &[]);
+                assert!(!entity.as_ref().flags().contains(EntityFlags::ON_GROUND));
+                entity.as_ref().velocity().y
+            },
+        )
+    });
+    assert_eq!(velocity, Some(0.006_514_253_227_029_041));
+}
+
+/// `travelFallFlying` runs on the server for a player its client moves too: a glide into a
+/// wall at 1.5 blocks per tick stops it and hurts by `10 * lost - 3` (`fly_into_wall`).
+#[test]
+fn a_client_moved_glide_into_a_wall_hurts() {
+    let mut level = crate::level::tests::flat_level();
+    let at = Vec3::new(0.5, -55.0, 0.5);
+    let id = crate::block::spawner_tests::add_player(&mut level, at, GameMode::Survival);
+    let stone = soulshale_data::block::ids::STONE.default_state();
+    for y in [-55, -54] {
+        let wall = soulshale_base::BlockPos::new(1, y, 0);
+        assert!(level.set_block(wall, stone, crate::level::update::KNOWN_SHAPE));
+    }
+    let hurt = crate::level::mob_env::with_mob_env(&mut level, |level, ents, env, _| {
+        lend::lend_player(
+            Some(level),
+            ents,
+            env,
+            &mut None,
+            id,
+            |entity, data, env| {
+                data.survival.simulate_movement = false;
+                data.connection.movement.mark_client_loaded();
+                let elytra = crate::item::ItemStack::new(soulshale_data::item::ids::ELYTRA.0, 1);
+                data.inventory.set(38, elytra);
+                entity.set_flags(EntityFlags::ON_GROUND, false);
+                entity.set_flags(EntityFlags::FALL_FLYING, true);
+                let mut rot = entity.as_ref().rot();
+                rot.y_rot = -90.0;
+                entity.set_rot(rot);
+                entity.set_velocity(Vec3::new(1.5, 0.0, 0.0));
+                let before = data.survival.health;
+                do_tick_ai(entity, data, env, TickResult::Alive, &[]);
+                before - data.survival.health
+            },
+        )
+    });
+    let lost = hurt.unwrap();
+    assert!((lost - 12.0).abs() < 0.1, "lost {lost}");
+}
+
 /// CraftBukkit's `getPlayerTime`: a fixed time counts from the start of the day with Java's
 /// remainder, so a negative clock rounds toward zero.
 #[test]
@@ -209,4 +310,16 @@ fn the_server_step_enters_an_end_portal() {
         entered(Vec3::new(0.0, -0.3, 0.0)),
         Some((PortalKind::End, portal))
     );
+}
+
+/// Like Vanilla, a new player saves `XpSeed` 0; only loading a 0 draws a seed, a saved one stays.
+#[test]
+fn new_player_saves_xp_seed_zero_and_load_draws_one() {
+    let mut nbt = Compound::new();
+    Survival::default().save(&mut nbt);
+    assert_eq!(nbt.get("XpSeed"), Some(&Tag::Int(0)));
+    let drawn: Vec<i32> = (0..4).map(|_| Survival::load(&nbt).xp.seed).collect();
+    assert!(drawn.iter().any(|&s| s != 0), "{drawn:?}");
+    nbt.insert("XpSeed", Tag::Int(12345));
+    assert_eq!(Survival::load(&nbt).xp.seed, 12345);
 }

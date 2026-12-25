@@ -1,6 +1,7 @@
 //! The step from the start to the first tick: the chunks of the saved tickets
 //! (`prepareLevels`) and what came in meanwhile.
 
+use soulshale_data::names;
 use soulshale_platform::fs::{self, File};
 use soulshale_platform::time::Duration;
 use std::io::Write;
@@ -14,7 +15,9 @@ impl Server {
     /// the first tick, so it runs in the first tick like Vanilla's console input (a `tick
     /// freeze` then stops the game from the second tick on).
     pub(super) fn take_startup_messages(&mut self) {
-        while let Ok(msg) = self.receiver.try_recv() {
+        // Only what waits now: a task may queue the next one each time it runs.
+        let waiting: Vec<_> = std::iter::from_fn(|| self.receiver.try_recv().ok()).collect();
+        for msg in waiting {
             self.dispatch(msg);
         }
     }
@@ -30,7 +33,7 @@ pub(super) fn prepare_dimensions(worlds: &mut [ServerWorld], global: &crate::glo
             let id = world.id();
             // A world without its generator (#763) cannot search: it keeps the default spawn.
             if id == crate::world::WorldId(0)
-                || world.level().own_spawn.is_some()
+                || world.level().own_spawn.get().is_some()
                 || global.world.dimensions.folder(id).is_some()
                 || world.level().chunks.generator_failed()
             {
@@ -44,15 +47,18 @@ pub(super) fn prepare_dimensions(worlds: &mut [ServerWorld], global: &crate::glo
                 .is_some_and(|f| f.has_ceiling);
             let keys = global.world.extra_data;
             searches.push(scope.spawn(move || {
-                let pos = world.search_dimension_spawn(has_ceiling);
+                let _owned = crate::plugins::own_worlds(global, std::iter::once(&*world));
+                let pos = world.search_dimension_spawn(has_ceiling, None, false);
                 let spawn = crate::plugins::block_spawn::init_own_spawn(
                     &world.data,
                     keys,
                     dimension.clone(),
                     pos,
                 );
-                world.level_mut().own_spawn =
-                    Some(soulshale_server_state::level::spawn_place(&spawn));
+                world
+                    .level()
+                    .own_spawn
+                    .set(Some(soulshale_server_state::level::spawn_place(&spawn)));
                 (dimension, pos)
             }));
         }
@@ -66,6 +72,7 @@ pub(super) fn prepare_dimensions(worlds: &mut [ServerWorld], global: &crate::glo
             }
         }
     });
+    let _owned = crate::plugins::own_worlds(global, worlds.iter());
     prepare_levels(worlds);
 }
 
@@ -90,6 +97,10 @@ pub(super) fn prepare_levels(worlds: &mut [ServerWorld]) {
             log::info!("Loading the chunks of the saved chunk tickets: {pending} left");
             next_report += Duration::from_secs(5);
         }
+        // An owner's wait (the callers own the worlds): it declines the calls of the generators
+        // it waits for and lends what this thread holds. One per pause, so a long start reports
+        // no slow wait.
+        soulshale_handover::PollingWait::new(soulshale_handover::Wait::ChunkLoad).serve();
         soulshale_platform::thread::sleep(Duration::from_millis(5));
     }
     log::info!(
@@ -126,6 +137,8 @@ pub(super) fn initial_spawn(
     let Some(world) = worlds.first_mut() else {
         return;
     };
+    // Nobody else can lend the world yet: its generator threads' calls on it are declined.
+    let _owned = crate::plugins::own_worlds(global, std::iter::once(&*world));
     let spawn = world.search_initial_spawn(flat_height, plugin_generator);
     log::info!(
         "Spawn of the new world: {}, {}, {}",
@@ -137,7 +150,7 @@ pub(super) fn initial_spawn(
         .world
         .level
         .set_spawn(soulshale_storage::level_dat::Spawn {
-            dimension: "minecraft:overworld".to_owned(),
+            dimension: names::dimension::OVERWORLD.to_owned(),
             pos: [spawn.x, spawn.y, spawn.z],
             yaw: 0.0,
             pitch: 0.0,
@@ -153,9 +166,24 @@ pub(super) fn initial_spawn(
     }
 }
 
+/// The locked `session.lock` of a world folder; the folder is free as soon as this is dropped.
+pub(crate) struct WorldLock(pub(super) File);
+
+impl Drop for WorldLock {
+    fn drop(&mut self) {
+        // Explicitly: a child process that is just starting still has a copy of the open file.
+        if let Err(e) = fs::unlock(&self.0) {
+            log::warn!("Cannot unlock a world folder: {e}");
+        }
+    }
+}
+
 /// Locks the world folder for this process (`session.lock`, like Vanilla): a second server on
-/// the same folder fails to start instead of corrupting it.
-pub(crate) fn lock_world(level_dir: &Path) -> Result<File, StartError> {
+/// the same folder fails to start instead of corrupting it. A folder with symbolic links is
+/// refused first, as nothing may be written through them.
+pub(crate) fn lock_world(level_dir: &Path) -> Result<WorldLock, StartError> {
+    soulshale_storage::files::refuse_links(level_dir)
+        .map_err(|e| StartError::Io(format!("world \"{}\": {e}", level_dir.display())))?;
     fs::create_dir_all(level_dir).map_err(|e| StartError::io(level_dir, &e))?;
     let path = level_dir.join("session.lock");
     let mut file = File::options()
@@ -173,5 +201,5 @@ pub(crate) fn lock_world(level_dir: &Path) -> Result<File, StartError> {
     file.set_len(0)
         .and_then(|()| file.write_all("\u{2603}".as_bytes()))
         .map_err(|e| StartError::io(&path, &e))?;
-    Ok(file)
+    Ok(WorldLock(file))
 }

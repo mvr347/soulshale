@@ -1,8 +1,10 @@
 //! `StructureTemplate`: a template loaded from a data pack's `.nbt` file and its placement.
 
 use soulshale_base::jcast;
+use soulshale_base::math::wrap_degrees_f;
 use soulshale_data::block::property::ORIENTATION;
 use soulshale_data::block::values::FrontAndTop;
+use soulshale_data::names;
 use std::sync::OnceLock;
 
 use rustc_hash::FxHashSet;
@@ -116,9 +118,9 @@ impl JigsawBlockInfo {
             pos: info.pos,
             state: info.state,
             joint_type,
-            name: string("name", "minecraft:empty"),
-            pool: string("pool", "minecraft:empty"),
-            target: string("target", "minecraft:empty"),
+            name: string("name", names::fluid::EMPTY),
+            pool: string("pool", names::fluid::EMPTY),
+            target: string("target", names::fluid::EMPTY),
             placement_priority: int("placement_priority"),
             selection_priority: int("selection_priority"),
         }
@@ -319,6 +321,8 @@ pub struct StructureTemplate {
     size: BlockPos,
     /// `author`: who saved it with a structure block (not stored in the file).
     author: String,
+    /// See [`Self::too_old`].
+    too_old: Option<i64>,
 }
 
 impl Default for StructureTemplate {
@@ -328,21 +332,22 @@ impl Default for StructureTemplate {
             entities: Vec::new(),
             size: BlockPos::ZERO,
             author: "?".to_owned(),
+            too_old: None,
         }
     }
 }
 
 /// Randomizable container block entities: `placeInWorld` draws a loot table seed for them.
 pub(crate) const RANDOMIZABLE_CONTAINERS: [&str; 9] = [
-    "minecraft:chest",
-    "minecraft:trapped_chest",
-    "minecraft:dispenser",
-    "minecraft:dropper",
-    "minecraft:hopper",
-    "minecraft:shulker_box",
-    "minecraft:barrel",
-    "minecraft:decorated_pot",
-    "minecraft:crafter",
+    names::block::CHEST,
+    names::block::TRAPPED_CHEST,
+    names::block::DISPENSER,
+    names::block::DROPPER,
+    names::block::HOPPER,
+    names::block::SHULKER_BOX,
+    names::block::BARREL,
+    names::block::DECORATED_POT,
+    names::block::CRAFTER,
 ];
 
 /// `Block.isShapeFullBlock(state.getShape(level, pos))`: the outline shape is the full cube.
@@ -724,11 +729,26 @@ impl StructureTemplate {
         let mut tag = soulshale_nbt::read::read_named(&mut &data[..], &mut budget)
             .map_err(|e| Error::new(format!("invalid structure NBT: {e}")))?;
         // `readStructure`: templates of older versions (data packs) are upgraded first.
-        let version = tag.get("DataVersion").and_then(Tag::as_i64).unwrap_or(500);
+        let version = soulshale_datafix::structure_version(&tag);
         if soulshale_datafix::is_old(version) {
             soulshale_datafix::upgrade_structure_template(&mut tag);
         }
-        Ok(Self::load_filtered(&tag, outline))
+        let mut template = Self::load_filtered(&tag, outline);
+        if version < i64::from(soulshale_datafix::OLDEST_STRUCTURE_VERSION) {
+            template.too_old = Some(version);
+        }
+        Ok(template)
+    }
+
+    /// Why a template read from a file is not complete: its data version is older than the data
+    /// fixers go back. For the log.
+    pub fn too_old(&self) -> Option<String> {
+        self.too_old.map(|version| {
+            format!(
+                "was saved by a version before Minecraft 1.9 (data version {version}): its \
+                 blocks are upgraded, but items and entities in it may be missing"
+            )
+        })
     }
 
     /// Estimated heap bytes of the template (for the template cache's limit).
@@ -948,6 +968,10 @@ impl StructureTemplate {
             }
             let previous_fluid = waterlogging.then(|| level.fluid(pos));
             let state = rotate_state(mirror_state(info.state, settings.mirror), settings.rotation);
+            // `Level.setBlock` fails where the block is there already; a `WorldGenRegion`'s does not.
+            if info.nbt.is_none() && level.records_writes() && level.block(pos) == state {
+                continue;
+            }
             if info.nbt.is_some() {
                 level.set_block(pos, ids::BARRIER.default_state(), 820);
             }
@@ -975,6 +999,8 @@ impl StructureTemplate {
                 }
             }
         }
+
+        level.end_template_blocks();
 
         let mut filled = true;
         while filled && !to_fill.is_empty() {
@@ -1026,18 +1052,15 @@ impl StructureTemplate {
                 update_shape_at_edge(level, update_mode, &shape, min_x, min_y, min_z);
             }
             for &(pos, _) in &placed {
-                if !settings.known_shape && neighbours_in_region(level, pos) {
+                if !settings.known_shape {
                     let state = level.block(pos);
-                    let new_state =
-                        soulshale_block::update_from_neighbour_shapes(level, state, pos);
-                    if state != new_state {
-                        level.set_block(
-                            pos,
-                            new_state,
-                            (update_mode & !1) | crate::feature::region::flags::KNOWN_SHAPE,
-                        );
-                    }
-                    // `updateNeighborsAt` is a no-op on a `WorldGenRegion`.
+                    let new_state = if neighbours_in_region(level, pos) {
+                        soulshale_block::update_from_neighbour_shapes(level, state, pos)
+                    } else {
+                        state
+                    };
+                    let flags = (update_mode & !1) | crate::feature::region::flags::KNOWN_SHAPE;
+                    level.settle_template_block(pos, state, new_state, flags);
                 }
                 // `blockEntity.setChanged()` has no effect during generation.
             }
@@ -1049,9 +1072,9 @@ impl StructureTemplate {
     }
 
     /// `placeEntities(level, position, mirror, rotation, pivot, boundingBox, finalizeEntities)`:
-    /// the template's entities whose block position is inside the box, with their `Pos` moved
-    /// into the world (`UUID` dropped). `finalizeSpawn` of mobs (with `finalizeEntities`) is not
-    /// run, so its draws from the level's random are not made either.
+    /// the template's entities whose block position is inside the box, moved into the world and
+    /// turned with the template. They have no `UUID`: whoever adds them to a level gives them a
+    /// new one. `EntityType.create` makes the entity alone, so stored `Passengers` are left out.
     fn place_entities(
         &self,
         level: &mut WorldGenRegion<'_>,
@@ -1089,15 +1112,89 @@ impl StructureTemplate {
                 ]),
             );
             tag.remove("UUID");
+            tag.remove("Passengers");
+            turn_entity(&mut tag, mirror, rotation);
+            // `snapTo` moves a block-attached entity to the block its position is in, whatever
+            // `block_pos` said.
             if tag.get("block_pos").is_some() {
-                tag.insert(
-                    "block_pos",
-                    Tag::IntArray(vec![block_pos.x, block_pos.y, block_pos.z]),
-                );
+                let block = BlockPos::containing(pos.x, pos.y, pos.z);
+                tag.insert("block_pos", Tag::IntArray(vec![block.x, block.y, block.z]));
             }
-            level.add_fresh_entity(tag);
+            level.add_entity(tag, settings.finalize_entities);
         }
     }
+}
+
+/// `Direction.from2DDataValue` (a painting's `facing`).
+const HORIZONTAL: [Direction; 4] = [
+    Direction::South,
+    Direction::West,
+    Direction::North,
+    Direction::East,
+];
+
+/// `entity.rotate(rotation)`, then `entity.mirror(mirror)` of a template's entity in its saved
+/// data: its yaw and the side an item frame or painting faces (`HangingEntity`).
+fn turn_entity(tag: &mut Compound, mirror: Mirror, rotation: Rotation) {
+    let (y_rot, x_rot) = match tag.get("Rotation") {
+        Some(Tag::List(List(l))) if l.len() == 2 => {
+            let angle = |i: usize| jcast::d2f(l[i].as_f64().unwrap_or(0.0)) % 360.0;
+            (angle(0), angle(1))
+        }
+        _ => (0.0, 0.0),
+    };
+    let id = tag.get("id").and_then(Tag::as_str).unwrap_or_default();
+    let facing: Option<(&str, &[Direction])> = match id.strip_prefix("minecraft:").unwrap_or(id) {
+        "item_frame" | "glow_item_frame" => Some(("Facing", &Direction::ALL)),
+        "painting" => Some(("facing", &HORIZONTAL)),
+        _ => None,
+    };
+    let y_rot = if let Some((key, sides)) = facing {
+        let side = tag.get(key).and_then(Tag::as_i64).unwrap_or(0);
+        let count = i64::from(jcast::len(sides.len()));
+        let side = sides[jcast::index(jcast::l2i(side % count).abs())];
+        let turned = rotation.rotate(side);
+        let flip = mirror.rotation_for(turned);
+        let last = flip.rotate(turned);
+        if let Some(i) = sides.iter().position(|&d| d == last) {
+            tag.insert(key, Tag::Byte(jcast::i2b(jcast::len(i))));
+        }
+        // `HangingEntity.rotate`: the turned side's yaw, turned back.
+        let yaw = |d: Direction| {
+            let quarter = HORIZONTAL.iter().position(|&h| h == d).unwrap_or(0);
+            jcast::i2f(jcast::len(quarter) * 90)
+        };
+        let back = |rotation: Rotation, d: Direction| {
+            wrap_degrees_f(yaw(d))
+                + match rotation {
+                    Rotation::None => 0.0,
+                    Rotation::Clockwise90 => 270.0,
+                    Rotation::Clockwise180 => 180.0,
+                    Rotation::Counterclockwise90 => 90.0,
+                }
+        };
+        if key == "facing" {
+            // `Painting.snapTo` moves only.
+            yaw(last)
+        } else {
+            back(rotation, turned) + (back(flip, last) - yaw(last))
+        }
+    } else {
+        let angle = wrap_degrees_f(y_rot);
+        let rotated = match rotation {
+            Rotation::None => angle,
+            Rotation::Clockwise90 => angle + 90.0,
+            Rotation::Clockwise180 => angle + 180.0,
+            Rotation::Counterclockwise90 => angle + 270.0,
+        };
+        let mirrored = match mirror {
+            Mirror::None => angle,
+            Mirror::LeftRight => 180.0 - angle,
+            Mirror::FrontBack => -angle,
+        };
+        rotated + (mirrored - y_rot)
+    };
+    tag.insert("Rotation", List(vec![Tag::Float(y_rot), Tag::Float(x_rot)]));
 }
 
 /// `blockEntity.loadWithComponents(nbt)` after the `LootTableSeed` draw of randomizable

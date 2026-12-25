@@ -10,6 +10,7 @@
 )]
 
 use crate::actions::{Game, SpearActions};
+use soulshale_data::names;
 
 use soulshale_base::Vec3;
 use soulshale_data::entity::{EntityTypeId, ids};
@@ -148,14 +149,15 @@ impl MissileData {
             owner_uuid: None,
             left_owner: false,
             life: 0,
-            touching_water: false,
-            fluid_tracked: false,
+            fluids: crate::state::motion::FluidTracking::default(),
+            fall_distance: 0.0,
             has_been_shot: false,
-            item: ItemStack::default(),
+            item: crate::state::cut::Tracked::new(ItemStack::default()),
             acceleration: 0.1,
             explosion_power: 1,
             target: None,
             target_uuid: None,
+            target_lives: 0,
             ints: [0; 4],
             vec: Vec3::ZERO,
             in_ground: false,
@@ -194,10 +196,10 @@ pub fn spawn_from(
     pos: Vec3,
     velocity: Vec3,
     rot: Rotation,
-    data: MissileData,
+    mut data: MissileData,
 ) -> EntityId {
-    let uuid = crate::seeds::new_entity_uuid(&t.level.seeds);
-    spawn_owned(t, uuid, pos, velocity, rot, data)
+    data.random_state = new_projectile_random(&t.level.seeds).state();
+    spawn_shot(t, pos, velocity, rot, data)
 }
 
 /// `ProjectileUtil.computeMargin`: how much the boxes of the entities a projectile may hit
@@ -274,10 +276,11 @@ fn spawn_owned(
 /// draws the spread from its random and adds the source's known movement (its vertical part
 /// only off the ground), then it joins the world at `start`. Its random's state ends in
 /// `data.random_state`; the owner is the source. `None` when a plugin cancelled its spawn or
-/// launch (it is gone again).
+/// launch (it is gone again); `level` as in [`Entities::spawned`].
 #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub fn spawn_from_rotation(
     seeds: &crate::seeds::Seeds,
+    level: Option<&Level>,
     ents: &mut Entities,
     network_ids: &NetworkIds,
     source: EntityId,
@@ -319,7 +322,7 @@ pub fn spawn_from_rotation(
         e.set_flags(soulshale_world::entity::EntityFlags::HAS_IMPULSE, true);
     }
     // `spawnProjectile` → `addFreshEntity`: the spawn and launch events; cancelled, it is gone.
-    ents.launched(None, id, Some(source)).then_some(id)
+    ents.launched(level, id, Some(source)).then_some(id)
 }
 
 /// The direction of `shootFromRotation(xRot, yRot, yOffset)`.
@@ -388,6 +391,17 @@ pub fn tick(
     {
         d.owner = resolved;
     }
+    // `checkBelowWorld` in `baseTick`: the kinds that move first check it after their move
+    // (throwables in their own tick, before they hit).
+    let checks_first = !kind.moves_before_shot() && kind != MissileKind::Trident;
+    if checks_first && lost_below_world(level, ents, cx, id) {
+        if kind == MissileKind::FishingBobber {
+            discard_bobber(ents, id);
+        }
+        discard_removed(cx, id);
+        return;
+    }
+    let fire_from = super::missile_fire::before_tick(ents, id);
     {
         let mut t = MissileTick {
             level,
@@ -418,14 +432,67 @@ pub fn tick(
                 d.has_been_shot = true;
             }
         }
+        // Tridents and the kinds that move first call it in their `super.tick()`.
+        if !kind.moves_before_shot() && kind != MissileKind::Trident {
+            update_fluids(&mut t);
+        }
         if let Some(d) = t.data() {
             d.life += 1;
         }
         super::fam::missile_tick(&mut t, kind);
     }
-    if ents.missile(id).is_some_and(|d| d.removed) {
-        cx.discarded.push(id);
+    if !checks_first {
+        lost_below_world(level, ents, cx, id);
     }
+    if let Some(from) = fire_from {
+        super::missile_fire::tick(level, ents, env, cx, id, from);
+    }
+    if ents.missile(id).is_some_and(|d| d.removed) {
+        discard_removed(cx, id);
+    }
+}
+
+/// Removes a fishing bobber and clears the owner's `fishing`.
+pub(crate) fn discard_bobber(ents: &mut Entities, bobber: EntityId) {
+    let owner = ents.missile(bobber).and_then(|d| d.owner);
+    if let Some(m) = ents.missile_mut(bobber) {
+        m.removed = true;
+    }
+    if let Some(p) = owner.and_then(|o| ents.player_mut(o))
+        && p.survival.fishing == Some(bobber)
+    {
+        p.survival.fishing = None;
+    }
+}
+
+/// `Entity.checkBelowWorld` of a projectile that is still there: whether it is lost now.
+fn lost_below_world(level: &Level, ents: &mut Entities, cx: &mut MobContext, id: EntityId) -> bool {
+    let below = ents
+        .store
+        .get(id)
+        .is_some_and(|e| level.below_world(e.pos().y));
+    let Some(d) = ents.missile_mut(id).filter(|d| below && !d.removed) else {
+        return false;
+    };
+    d.removed = true;
+    cx.discard_causes
+        .insert(id, crate::gameplay_actions::remove_cause::OUT_OF_WORLD);
+    true
+}
+
+/// `AbstractHurtingProjectile.killIfTooHigh`: whether one at `pos` is too far above the build
+/// height.
+pub(crate) fn too_high(level: &Level, pos: Vec3) -> bool {
+    soulshale_base::math::floor(pos.y) > level.max_y() + 30
+}
+
+/// The removal of a projectile that is over: `DESPAWN` for plugins, unless what ended it noted
+/// another cause (a hit, the void).
+pub(crate) fn discard_removed(cx: &mut MobContext, id: EntityId) {
+    cx.discarded.push(id);
+    cx.discard_causes
+        .entry(id)
+        .or_insert(crate::gameplay_actions::remove_cause::DESPAWN);
 }
 
 /// `Projectile.getOwner` (`EntityReference.getEntity`): the entity `owner` while it is still
@@ -484,7 +551,7 @@ pub fn reverse(
         ents,
         None,
         deflector,
-        "minecraft:entity.breeze.deflect",
+        names::sound_event::ENTITY_BREEZE_DEFLECT,
         soulshale_protocol::packets::play::clientbound::SoundSource::Hostile,
         1.0,
         1.0,
@@ -545,7 +612,7 @@ pub fn hit_event(
 
 /// The face of the block at `pos` nearest to the point `at` on it (`Direction` 3D data value:
 /// down, up, north, south, west, east).
-fn face_at(pos: soulshale_base::BlockPos, at: Vec3) -> u32 {
+pub(crate) fn face_at(pos: soulshale_base::BlockPos, at: Vec3) -> u32 {
     let (x, y, z) = (
         at.x - f64::from(pos.x),
         at.y - f64::from(pos.y),
@@ -646,6 +713,22 @@ pub fn shoot_after_move(t: &mut MissileTick<'_, '_>) {
     }
 }
 
+/// `Entity.updateFluidInteraction` of `baseTick`, where the missile is now
+/// ([`crate::mob::projectile::flight_fluids`]).
+pub fn update_fluids(t: &mut MissileTick<'_, '_>) {
+    let Some(d) = t.ents.missile(t.id) else {
+        return;
+    };
+    let (state, pushed) = ((d.fluids, d.random_state), !d.in_ground);
+    let new =
+        crate::mob::projectile::stored_flight_fluids(t.level, t.ents, t.env, t.id, state, pushed);
+    if new != state
+        && let Some(d) = t.data()
+    {
+        (d.fluids, d.random_state) = new;
+    }
+}
+
 /// `Projectile.tick`'s first `PROJECTILE_SHOOT` (`hasBeenShot`), from the projectile with its
 /// owner as the source.
 pub fn shoot_event(out: &mut Vec<crate::output::Effect>, pos: Vec3, owner: Option<EntityId>) {
@@ -703,7 +786,7 @@ fn read(
     d.owner_uuid = tag.get_uuid("Owner");
     d.left_owner = tag.get_bool_or("LeftOwner", false);
     d.has_been_shot = tag.get_bool_or("HasBeenShot", false);
-    d.item = match tag.get("Item") {
+    *d.item = match tag.get("Item") {
         Some(Tag::Compound(c)) => crate::inventory::stack_from_nbt(c),
         _ => default_item(d.kind).map_or_else(ItemStack::default, super::equipment::stack),
     };
@@ -714,14 +797,14 @@ fn read(
 /// `EyeOfEnder`).
 fn default_item(kind: MissileKind) -> Option<&'static str> {
     Some(match kind {
-        MissileKind::Snowball => "minecraft:snowball",
-        MissileKind::IceBall => "minecraft:ice_ball",
-        MissileKind::EnderPearl => "minecraft:ender_pearl",
-        MissileKind::Egg => "minecraft:egg",
-        MissileKind::ExperienceBottle => "minecraft:experience_bottle",
-        MissileKind::EyeOfEnder => "minecraft:ender_eye",
-        MissileKind::SplashPotion => "minecraft:splash_potion",
-        MissileKind::LingeringPotion => "minecraft:lingering_potion",
+        MissileKind::Snowball => names::entity_type::SNOWBALL,
+        MissileKind::IceBall => names::entity_type::ICE_BALL,
+        MissileKind::EnderPearl => names::entity_type::ENDER_PEARL,
+        MissileKind::Egg => names::entity_type::EGG,
+        MissileKind::ExperienceBottle => names::entity_type::EXPERIENCE_BOTTLE,
+        MissileKind::EyeOfEnder => names::item::ENDER_EYE,
+        MissileKind::SplashPotion => names::entity_type::SPLASH_POTION,
+        MissileKind::LingeringPotion => names::entity_type::LINGERING_POTION,
         _ => return None,
     })
 }

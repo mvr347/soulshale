@@ -1,5 +1,6 @@
 //! Damage types: the `minecraft:damage_type` registry of the data packs and its tags.
 
+use soulshale_data::names;
 /// `DamageScaling`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scaling {
@@ -23,12 +24,12 @@ impl Effects {
     /// `DamageEffects.sound()`.
     pub fn sound(self) -> &'static str {
         match self {
-            Effects::Hurt => "minecraft:entity.player.hurt",
-            Effects::Thorns => "minecraft:enchant.thorns.hit",
-            Effects::Drowning => "minecraft:entity.player.hurt_drown",
-            Effects::Burning => "minecraft:entity.player.hurt_on_fire",
-            Effects::Poking => "minecraft:entity.player.hurt_sweet_berry_bush",
-            Effects::Freezing => "minecraft:entity.player.hurt_freeze",
+            Effects::Hurt => names::sound_event::ENTITY_PLAYER_HURT,
+            Effects::Thorns => names::sound_event::ENCHANT_THORNS_HIT,
+            Effects::Drowning => names::sound_event::ENTITY_PLAYER_HURT_DROWN,
+            Effects::Burning => names::sound_event::ENTITY_PLAYER_HURT_ON_FIRE,
+            Effects::Poking => names::sound_event::ENTITY_PLAYER_HURT_SWEET_BERRY_BUSH,
+            Effects::Freezing => names::sound_event::ENTITY_PLAYER_HURT_FREEZE,
         }
     }
 }
@@ -76,62 +77,156 @@ pub mod tag {
     pub const BURN_FROM_STEPPING: u64 = 1 << 30;
     pub const NO_ANGER: u64 = 1 << 31;
     pub const CANNOT_HURT_PERCHING_ENDER_DRAGON: u64 = 1 << 32;
+    pub const ALWAYS_HURTS_ENDER_DRAGONS: u64 = 1 << 33;
+    pub const IS_PLAYER_ATTACK: u64 = 1 << 34;
+    pub const IS_MACE_SMASH: u64 = 1 << 35;
+    pub const NO_WOLF_RETALIATION: u64 = 1 << 36;
+    pub const NO_HURT_SOUND: u64 = 1 << 37;
 
     /// Tag names and their bits.
-    pub const NAMES: [(&str, u64); 33] = [
-        ("minecraft:is_fall", IS_FALL),
-        ("minecraft:is_fire", IS_FIRE),
-        ("minecraft:is_drowning", IS_DROWNING),
-        ("minecraft:is_freezing", IS_FREEZING),
-        ("minecraft:is_lightning", IS_LIGHTNING),
+    pub const NAMES: [(&str, u64); 38] = [
+        (soulshale_data::tags::damage_type::IS_FALL.name(), IS_FALL),
+        (soulshale_data::tags::damage_type::IS_FIRE.name(), IS_FIRE),
         (
-            "minecraft:bypasses_invulnerability",
+            soulshale_data::tags::damage_type::IS_DROWNING.name(),
+            IS_DROWNING,
+        ),
+        (
+            soulshale_data::tags::damage_type::IS_FREEZING.name(),
+            IS_FREEZING,
+        ),
+        (
+            soulshale_data::tags::damage_type::IS_LIGHTNING.name(),
+            IS_LIGHTNING,
+        ),
+        (
+            soulshale_data::tags::damage_type::BYPASSES_INVULNERABILITY.name(),
             BYPASSES_INVULNERABILITY,
         ),
-        ("minecraft:bypasses_armor", BYPASSES_ARMOR),
-        ("minecraft:bypasses_cooldown", BYPASSES_COOLDOWN),
-        ("minecraft:bypasses_effects", BYPASSES_EFFECTS),
-        ("minecraft:bypasses_resistance", BYPASSES_RESISTANCE),
-        ("minecraft:bypasses_enchantments", BYPASSES_ENCHANTMENTS),
-        ("minecraft:no_impact", NO_IMPACT),
-        ("minecraft:no_knockback", NO_KNOCKBACK),
         (
-            "minecraft:always_most_significant_fall",
+            soulshale_data::tags::damage_type::BYPASSES_ARMOR.name(),
+            BYPASSES_ARMOR,
+        ),
+        (
+            soulshale_data::tags::damage_type::BYPASSES_COOLDOWN.name(),
+            BYPASSES_COOLDOWN,
+        ),
+        (
+            soulshale_data::tags::damage_type::BYPASSES_EFFECTS.name(),
+            BYPASSES_EFFECTS,
+        ),
+        (
+            soulshale_data::tags::damage_type::BYPASSES_RESISTANCE.name(),
+            BYPASSES_RESISTANCE,
+        ),
+        (
+            soulshale_data::tags::damage_type::BYPASSES_ENCHANTMENTS.name(),
+            BYPASSES_ENCHANTMENTS,
+        ),
+        (
+            soulshale_data::tags::damage_type::NO_IMPACT.name(),
+            NO_IMPACT,
+        ),
+        (
+            soulshale_data::tags::damage_type::NO_KNOCKBACK.name(),
+            NO_KNOCKBACK,
+        ),
+        (
+            soulshale_data::tags::damage_type::ALWAYS_MOST_SIGNIFICANT_FALL.name(),
             ALWAYS_MOST_SIGNIFICANT_FALL,
         ),
-        ("minecraft:damages_helmet", DAMAGES_HELMET),
-        ("minecraft:panic_causes", PANIC_CAUSES),
-        ("minecraft:is_explosion", IS_EXPLOSION),
-        ("minecraft:is_projectile", IS_PROJECTILE),
-        ("minecraft:bypasses_shield", BYPASSES_SHIELD),
         (
-            "minecraft:panic_environmental_causes",
+            soulshale_data::tags::damage_type::DAMAGES_HELMET.name(),
+            DAMAGES_HELMET,
+        ),
+        (
+            soulshale_data::tags::damage_type::PANIC_CAUSES.name(),
+            PANIC_CAUSES,
+        ),
+        (
+            soulshale_data::tags::damage_type::IS_EXPLOSION.name(),
+            IS_EXPLOSION,
+        ),
+        (
+            soulshale_data::tags::damage_type::IS_PROJECTILE.name(),
+            IS_PROJECTILE,
+        ),
+        (
+            soulshale_data::tags::damage_type::BYPASSES_SHIELD.name(),
+            BYPASSES_SHIELD,
+        ),
+        (
+            soulshale_data::tags::damage_type::PANIC_ENVIRONMENTAL_CAUSES.name(),
             PANIC_ENVIRONMENTAL_CAUSES,
         ),
-        ("minecraft:ignites_armor_stands", IGNITES_ARMOR_STANDS),
-        ("minecraft:burns_armor_stands", BURNS_ARMOR_STANDS),
-        ("minecraft:can_break_armor_stand", CAN_BREAK_ARMOR_STAND),
         (
-            "minecraft:always_kills_armor_stands",
+            soulshale_data::tags::damage_type::IGNITES_ARMOR_STANDS.name(),
+            IGNITES_ARMOR_STANDS,
+        ),
+        (
+            soulshale_data::tags::damage_type::BURNS_ARMOR_STANDS.name(),
+            BURNS_ARMOR_STANDS,
+        ),
+        (
+            soulshale_data::tags::damage_type::CAN_BREAK_ARMOR_STAND.name(),
+            CAN_BREAK_ARMOR_STAND,
+        ),
+        (
+            soulshale_data::tags::damage_type::ALWAYS_KILLS_ARMOR_STANDS.name(),
             ALWAYS_KILLS_ARMOR_STANDS,
         ),
         (
-            "minecraft:sulfur_cube_with_block_immune_to",
+            soulshale_data::tags::damage_type::SULFUR_CUBE_WITH_BLOCK_IMMUNE_TO.name(),
             SULFUR_CUBE_WITH_BLOCK_IMMUNE_TO,
         ),
-        ("minecraft:bypasses_wolf_armor", BYPASSES_WOLF_ARMOR),
-        ("minecraft:witch_resistant_to", WITCH_RESISTANT_TO),
-        ("minecraft:wither_immune_to", WITHER_IMMUNE_TO),
-        ("minecraft:avoids_guardian_thorns", AVOIDS_GUARDIAN_THORNS),
         (
-            "minecraft:always_triggers_silverfish",
+            soulshale_data::tags::damage_type::BYPASSES_WOLF_ARMOR.name(),
+            BYPASSES_WOLF_ARMOR,
+        ),
+        (
+            soulshale_data::tags::damage_type::WITCH_RESISTANT_TO.name(),
+            WITCH_RESISTANT_TO,
+        ),
+        (
+            soulshale_data::tags::damage_type::WITHER_IMMUNE_TO.name(),
+            WITHER_IMMUNE_TO,
+        ),
+        (
+            soulshale_data::tags::damage_type::AVOIDS_GUARDIAN_THORNS.name(),
+            AVOIDS_GUARDIAN_THORNS,
+        ),
+        (
+            soulshale_data::tags::damage_type::ALWAYS_TRIGGERS_SILVERFISH.name(),
             ALWAYS_TRIGGERS_SILVERFISH,
         ),
-        ("minecraft:burn_from_stepping", BURN_FROM_STEPPING),
-        ("minecraft:no_anger", NO_ANGER),
         (
-            "minecraft:cannot_hurt_perching_ender_dragon",
+            soulshale_data::tags::damage_type::BURN_FROM_STEPPING.name(),
+            BURN_FROM_STEPPING,
+        ),
+        (soulshale_data::tags::damage_type::NO_ANGER.name(), NO_ANGER),
+        (
+            soulshale_data::tags::damage_type::CANNOT_HURT_PERCHING_ENDER_DRAGON.name(),
             CANNOT_HURT_PERCHING_ENDER_DRAGON,
+        ),
+        (
+            soulshale_data::tags::damage_type::ALWAYS_HURTS_ENDER_DRAGONS.name(),
+            ALWAYS_HURTS_ENDER_DRAGONS,
+        ),
+        (
+            soulshale_data::tags::damage_type::IS_PLAYER_ATTACK.name(),
+            IS_PLAYER_ATTACK,
+        ),
+        (
+            soulshale_data::tags::damage_type::MACE_SMASH.name(),
+            IS_MACE_SMASH,
+        ),
+        (
+            soulshale_data::tags::damage_type::NO_WOLF_RETALIATION.name(),
+            NO_WOLF_RETALIATION,
+        ),
+        (
+            soulshale_data::tags::damage_type::NO_HURT_SOUND.name(),
+            NO_HURT_SOUND,
         ),
     ];
 }
@@ -155,49 +250,98 @@ pub struct DamageType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DamageKind(pub u16);
 
-/// The damage types of the server, with the ids of those the game creates itself.
-#[derive(Clone, Debug)]
-pub struct DamageTypes {
-    types: Vec<DamageType>,
-    pub in_fire: DamageKind,
-    pub lightning_bolt: DamageKind,
-    pub on_fire: DamageKind,
-    pub lava: DamageKind,
-    pub hot_floor: DamageKind,
-    pub in_wall: DamageKind,
-    pub outside_border: DamageKind,
-    pub drown: DamageKind,
-    pub starve: DamageKind,
-    pub fall: DamageKind,
-    pub stalagmite: DamageKind,
-    pub out_of_world: DamageKind,
-    pub generic: DamageKind,
-    pub generic_kill: DamageKind,
-    pub cramming: DamageKind,
-    pub mob_attack: DamageKind,
-    pub player_attack: DamageKind,
-    pub arrow: DamageKind,
-    pub explosion: DamageKind,
-    pub player_explosion: DamageKind,
-    pub magic: DamageKind,
-    pub indirect_magic: DamageKind,
-    pub wither: DamageKind,
-    pub mob_projectile: DamageKind,
-    pub sting: DamageKind,
-    pub thorns: DamageKind,
-    pub freeze: DamageKind,
-    pub wither_skull: DamageKind,
-    pub dragon_breath: DamageKind,
-    pub sonic_boom: DamageKind,
-    pub fireworks: DamageKind,
-    pub fly_into_wall: DamageKind,
-    pub cactus: DamageKind,
-    pub sweet_berry_bush: DamageKind,
-    pub campfire: DamageKind,
-    pub falling_block: DamageKind,
-    pub falling_anvil: DamageKind,
-    pub falling_stalactite: DamageKind,
-    pub bad_respawn_point: DamageKind,
+/// [`DamageTypes`] with a field for each of Vanilla's damage types. A field takes its id from
+/// the `names::damage_type` constant beside it, so an id that is no damage type (an item's or an
+/// entity's name) does not compile.
+macro_rules! built_in_kinds {
+    ($($field:ident: $name:ident,)*) => {
+        /// The damage types of the server, with the kinds of Vanilla's own types.
+        #[derive(Clone, Debug)]
+        pub struct DamageTypes {
+            types: Vec<DamageType>,
+            $(pub $field: DamageKind,)*
+        }
+
+        impl DamageTypes {
+            /// The ids of Vanilla's damage types ([`names::damage_type`]).
+            pub const VANILLA: &'static [&'static str] = &[$(names::damage_type::$name,)*];
+
+            /// The types in network id order. A Vanilla type that `types` lacks (a data pack
+            /// may filter it out, see [`DamageTypes::missing`]) acts as `generic`, without that
+            /// as the first type.
+            pub fn new(types: Vec<DamageType>) -> DamageTypes {
+                let fallback =
+                    kind_in(&types, names::damage_type::GENERIC).unwrap_or(DamageKind(0));
+                DamageTypes {
+                    $($field: kind_in(&types, names::damage_type::$name).unwrap_or(fallback),)*
+                    types,
+                }
+            }
+        }
+    };
+}
+
+built_in_kinds! {
+    in_fire: IN_FIRE,
+    campfire: CAMPFIRE,
+    lightning_bolt: LIGHTNING_BOLT,
+    on_fire: ON_FIRE,
+    lava: LAVA,
+    hot_floor: HOT_FLOOR,
+    sulfur_cube_hot: SULFUR_CUBE_HOT,
+    in_wall: IN_WALL,
+    cramming: CRAMMING,
+    drown: DROWN,
+    starve: STARVE,
+    cactus: CACTUS,
+    fall: FALL,
+    ender_pearl: ENDER_PEARL,
+    fly_into_wall: FLY_INTO_WALL,
+    out_of_world: OUT_OF_WORLD,
+    generic: GENERIC,
+    magic: MAGIC,
+    wither: WITHER,
+    dragon_breath: DRAGON_BREATH,
+    dry_out: DRY_OUT,
+    sweet_berry_bush: SWEET_BERRY_BUSH,
+    freeze: FREEZE,
+    stalagmite: STALAGMITE,
+    falling_block: FALLING_BLOCK,
+    falling_anvil: FALLING_ANVIL,
+    falling_stalactite: FALLING_STALACTITE,
+    sting: STING,
+    mob_attack: MOB_ATTACK,
+    mob_attack_no_aggro: MOB_ATTACK_NO_AGGRO,
+    player_attack: PLAYER_ATTACK,
+    spear: SPEAR,
+    arrow: ARROW,
+    trident: TRIDENT,
+    mob_projectile: MOB_PROJECTILE,
+    spit: SPIT,
+    wind_charge: WIND_CHARGE,
+    fireworks: FIREWORKS,
+    fireball: FIREBALL,
+    unattributed_fireball: UNATTRIBUTED_FIREBALL,
+    wither_skull: WITHER_SKULL,
+    thrown: THROWN,
+    indirect_magic: INDIRECT_MAGIC,
+    thorns: THORNS,
+    explosion: EXPLOSION,
+    player_explosion: PLAYER_EXPLOSION,
+    sonic_boom: SONIC_BOOM,
+    bad_respawn_point: BAD_RESPAWN_POINT,
+    outside_border: OUTSIDE_BORDER,
+    generic_kill: GENERIC_KILL,
+    mace_smash: MACE_SMASH,
+}
+
+/// The kind of the type `id` among `types`.
+fn kind_in(types: &[DamageType], id: &str) -> Option<DamageKind> {
+    types
+        .iter()
+        .position(|t| t.id == id)
+        .and_then(|i| u16::try_from(i).ok())
+        .map(DamageKind)
 }
 
 /// The built-in types of Vanilla 26.3 with their values, for servers without data packs (tests).
@@ -207,7 +351,7 @@ const BUILT_IN: &[(&str, &str, Scaling, f32, Effects, DeathMessageType, u64)] = 
     use Scaling as S;
     &[
         (
-            "minecraft:fall",
+            names::damage_type::FALL,
             "fall",
             S::WhenCausedByLivingNonPlayer,
             0.0,
@@ -216,7 +360,7 @@ const BUILT_IN: &[(&str, &str, Scaling, f32, Effects, DeathMessageType, u64)] = 
             tag::IS_FALL | tag::BYPASSES_ARMOR,
         ),
         (
-            "minecraft:generic",
+            names::damage_type::GENERIC,
             "generic",
             S::WhenCausedByLivingNonPlayer,
             0.0,
@@ -225,7 +369,7 @@ const BUILT_IN: &[(&str, &str, Scaling, f32, Effects, DeathMessageType, u64)] = 
             tag::BYPASSES_ARMOR,
         ),
         (
-            "minecraft:generic_kill",
+            names::damage_type::GENERIC_KILL,
             "genericKill",
             S::WhenCausedByLivingNonPlayer,
             0.0,
@@ -239,7 +383,7 @@ const BUILT_IN: &[(&str, &str, Scaling, f32, Effects, DeathMessageType, u64)] = 
                 | tag::BYPASSES_COOLDOWN,
         ),
         (
-            "minecraft:out_of_world",
+            names::damage_type::OUT_OF_WORLD,
             "outOfWorld",
             S::WhenCausedByLivingNonPlayer,
             0.0,
@@ -255,99 +399,49 @@ const BUILT_IN: &[(&str, &str, Scaling, f32, Effects, DeathMessageType, u64)] = 
 };
 
 impl DamageTypes {
-    /// The types in network id order. Missing well-known types map to the first entry.
-    pub fn new(types: Vec<DamageType>) -> DamageTypes {
-        let find = |id: &str| {
-            DamageKind(
-                types
-                    .iter()
-                    .position(|t| t.id == id)
-                    .and_then(|i| u16::try_from(i).ok())
-                    .unwrap_or(0),
-            )
-        };
-        DamageTypes {
-            in_fire: find("minecraft:in_fire"),
-            lightning_bolt: find("minecraft:lightning_bolt"),
-            on_fire: find("minecraft:on_fire"),
-            lava: find("minecraft:lava"),
-            hot_floor: find("minecraft:hot_floor"),
-            in_wall: find("minecraft:in_wall"),
-            outside_border: find("minecraft:outside_border"),
-            drown: find("minecraft:drown"),
-            starve: find("minecraft:starve"),
-            fall: find("minecraft:fall"),
-            stalagmite: find("minecraft:stalagmite"),
-            out_of_world: find("minecraft:out_of_world"),
-            generic: find("minecraft:generic"),
-            generic_kill: find("minecraft:generic_kill"),
-            cramming: find("minecraft:cramming"),
-            mob_attack: find("minecraft:mob_attack"),
-            player_attack: find("minecraft:player_attack"),
-            arrow: find("minecraft:arrow"),
-            explosion: find("minecraft:explosion"),
-            player_explosion: find("minecraft:player_explosion"),
-            magic: find("minecraft:magic"),
-            indirect_magic: find("minecraft:indirect_magic"),
-            wither: find("minecraft:wither"),
-            mob_projectile: find("minecraft:mob_projectile"),
-            sting: find("minecraft:sting"),
-            thorns: find("minecraft:thorns"),
-            freeze: find("minecraft:freeze"),
-            wither_skull: find("minecraft:wither_skull"),
-            dragon_breath: find("minecraft:dragon_breath"),
-            sonic_boom: find("minecraft:sonic_boom"),
-            fireworks: find("minecraft:fireworks"),
-            fly_into_wall: find("minecraft:fly_into_wall"),
-            cactus: find("minecraft:cactus"),
-            sweet_berry_bush: find("minecraft:sweet_berry_bush"),
-            campfire: find("minecraft:campfire"),
-            falling_block: find("minecraft:falling_block"),
-            falling_anvil: find("minecraft:falling_anvil"),
-            falling_stalactite: find("minecraft:falling_stalactite"),
-            bad_respawn_point: find("minecraft:bad_respawn_point"),
-            types,
-        }
-    }
-
-    /// A few built-in types, for servers without data packs.
+    /// Vanilla's types for servers without data packs (tests): those of [`BUILT_IN`] with their
+    /// values, the others with the values of `generic`.
     pub fn built_in() -> DamageTypes {
-        DamageTypes::new(
-            BUILT_IN
-                .iter()
-                .map(
-                    |&(id, msg, scaling, exhaustion, effects, dm, tags)| DamageType {
-                        id: id.to_owned(),
-                        msg_id: msg.to_owned(),
-                        scaling,
-                        exhaustion,
-                        effects,
-                        death_message_type: dm,
-                        tags: tags | armor_stand_tags(id) | perching_dragon_tags(id),
-                    },
-                )
-                .collect(),
-        )
-    }
-
-    /// The kind of a type id, e.g. `minecraft:generic`.
-    pub fn kind(&self, id: &str) -> Option<DamageKind> {
-        self.types
+        let mut types: Vec<DamageType> = BUILT_IN
             .iter()
-            .position(|t| t.id == id)
-            .and_then(|i| u16::try_from(i).ok())
-            .map(DamageKind)
+            .map(
+                |&(id, msg, scaling, exhaustion, effects, dm, tags)| DamageType {
+                    id: id.to_owned(),
+                    msg_id: msg.to_owned(),
+                    scaling,
+                    exhaustion,
+                    effects,
+                    death_message_type: dm,
+                    tags: tags | armor_stand_tags(id) | perching_dragon_tags(id),
+                },
+            )
+            .collect();
+        for id in Self::VANILLA {
+            if types.iter().all(|t| t.id != *id) {
+                types.push(DamageType {
+                    id: (*id).to_owned(),
+                    msg_id: "generic".to_owned(),
+                    scaling: Scaling::WhenCausedByLivingNonPlayer,
+                    tags: tag::BYPASSES_ARMOR | armor_stand_tags(id) | perching_dragon_tags(id),
+                    ..FALLBACK.clone()
+                });
+            }
+        }
+        DamageTypes::new(types)
     }
 
-    /// The kind of a damage type by id (`minecraft:fireball`); the first type when unknown.
-    pub fn named(&self, id: &str) -> DamageKind {
-        DamageKind(
-            self.types
-                .iter()
-                .position(|t| t.id == id)
-                .and_then(|i| u16::try_from(i).ok())
-                .unwrap_or(0),
-        )
+    /// The kind of a type id from data or a plugin, e.g. `minecraft:generic`. The game's own
+    /// types are the fields.
+    pub fn kind(&self, id: &str) -> Option<DamageKind> {
+        kind_in(&self.types, id)
+    }
+
+    /// The Vanilla types this server does not have.
+    pub fn missing(&self) -> impl Iterator<Item = &'static str> + '_ {
+        Self::VANILLA
+            .iter()
+            .copied()
+            .filter(|id| self.kind(id).is_none())
     }
 
     /// The type of a kind.
@@ -369,17 +463,17 @@ impl DamageTypes {
 /// The armor stand tags of Vanilla 26.3's built-in types.
 fn armor_stand_tags(id: &str) -> u64 {
     match id {
-        "minecraft:in_fire" | "minecraft:campfire" => tag::IGNITES_ARMOR_STANDS,
-        "minecraft:on_fire" => tag::BURNS_ARMOR_STANDS,
-        "minecraft:player_explosion"
-        | "minecraft:player_attack"
-        | "minecraft:spear"
-        | "minecraft:mace_smash" => tag::CAN_BREAK_ARMOR_STAND,
-        "minecraft:arrow"
-        | "minecraft:trident"
-        | "minecraft:fireball"
-        | "minecraft:wither_skull"
-        | "minecraft:wind_charge" => tag::ALWAYS_KILLS_ARMOR_STANDS,
+        names::damage_type::IN_FIRE | names::damage_type::CAMPFIRE => tag::IGNITES_ARMOR_STANDS,
+        names::damage_type::ON_FIRE => tag::BURNS_ARMOR_STANDS,
+        names::damage_type::PLAYER_EXPLOSION
+        | names::damage_type::PLAYER_ATTACK
+        | names::damage_type::SPEAR
+        | names::damage_type::MACE_SMASH => tag::CAN_BREAK_ARMOR_STAND,
+        names::damage_type::ARROW
+        | names::damage_type::TRIDENT
+        | names::damage_type::FIREBALL
+        | names::damage_type::WITHER_SKULL
+        | names::damage_type::WIND_CHARGE => tag::ALWAYS_KILLS_ARMOR_STANDS,
         _ => 0,
     }
 }
@@ -387,9 +481,10 @@ fn armor_stand_tags(id: &str) -> u64 {
 /// `#cannot_hurt_perching_ender_dragon` of Vanilla 26.4's built-in types.
 fn perching_dragon_tags(id: &str) -> u64 {
     match id {
-        "minecraft:arrow" | "minecraft:thrown" | "minecraft:trident" | "minecraft:wind_charge" => {
-            tag::CANNOT_HURT_PERCHING_ENDER_DRAGON
-        }
+        names::damage_type::ARROW
+        | names::damage_type::THROWN
+        | names::damage_type::TRIDENT
+        | names::damage_type::WIND_CHARGE => tag::CANNOT_HURT_PERCHING_ENDER_DRAGON,
         _ => 0,
     }
 }
@@ -403,3 +498,36 @@ static FALLBACK: DamageType = DamageType {
     death_message_type: DeathMessageType::Default,
     tags: 0,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without data packs too, no Vanilla type stands in for another.
+    #[test]
+    fn the_built_in_types_are_complete() {
+        let types = DamageTypes::built_in();
+        assert_eq!(types.missing().count(), 0);
+        assert_ne!(types.mace_smash, types.generic);
+    }
+
+    /// Every built-in tag has a bit: data that names one (advancements, loot tables) is
+    /// evaluated, not unsupported.
+    #[test]
+    fn every_built_in_tag_has_its_own_bit() {
+        type Tag = soulshale_data::tags::DamageTypeTag;
+        let mut bits = 0;
+        for (name, bit) in tag::NAMES {
+            assert!(Tag::by_name(name).is_some(), "{name}");
+            assert_eq!(bits & bit, 0, "{name}");
+            bits |= bit;
+        }
+        for tag in (0..Tag::COUNT).filter_map(Tag::from_index) {
+            assert!(
+                tag::NAMES.iter().any(|(n, _)| *n == tag.name()),
+                "{}",
+                tag.name()
+            );
+        }
+    }
+}

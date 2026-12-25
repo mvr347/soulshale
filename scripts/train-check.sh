@@ -3,7 +3,10 @@
 # Usage: scripts/train-check.sh
 #
 # The train check: what lands on dev passes everything .github/workflows/ci.yml checks, so dev
-# cannot turn red on GitHub while the landing check was green. Four lanes run in parallel, each in
+# cannot turn red on GitHub while the landing check was green. GitHub checks the same pushed commit
+# at the same time: a lane whose jobs passed there for exactly this commit is not run a second
+# time (scripts/ci-verdict.py; TRAIN_GITHUB=off runs every lane here). The other lanes, all four
+# for a commit GitHub does not check, run in parallel, each in
 # a target directory of its own beside CARGO_TARGET_DIR (default target), so no cargo waits for
 # another's lock and each stays warm from train to train:
 # - tests  (CARGO_TARGET_DIR): all tests under cargo-nextest, the doc tests, the micro
@@ -35,6 +38,22 @@ logs=$(mktemp -d) || exit 75
 trap 'rm -rf "$logs"' EXIT
 t0=$SECONDS
 
+# --- what GitHub checked ----------------------------------------------------------------------
+all_lanes='tests lint port size'
+lanes=$all_lanes
+if [ "${TRAIN_GITHUB:-on}" != off ]; then
+    lanes=$(python3 scripts/ci-verdict.py) || lanes=$all_lanes
+fi
+wanted() { [[ " $lanes " == *" $1 "* ]]; }
+# Whoever takes the finished server from the size lane's directory must not get the one of an
+# earlier commit; cargo puts it there again when it is built.
+wanted size || rm -f "$base-size/release-fast/soulshale" "$base-size/release-fast/loadbot"
+if [ -z "$lanes" ]; then
+    echo "== train check: passed, GitHub checked every lane of this commit ($((SECONDS - t0)) s)"
+    exit 0
+fi
+[ "$lanes" = "$all_lanes" ] || echo "== train check: running $lanes, GitHub passed the other lanes"
+
 # --- tools ------------------------------------------------------------------------------------
 tools() {
     local tool
@@ -48,7 +67,7 @@ tools() {
         local home
         for home in "${JAVA_HOME:-}" "$HOME/.local/jdk-25" "$(dirname "$(dirname "$(readlink -f "$(command -v java)")")" 2>/dev/null)"; do
             [ -x "$home/bin/java" ] || continue
-            "$home/bin/java" -version 2>&1 | head -n 1 | grep -qE '"(2[5-9]|[3-9][0-9])[".]' || continue
+            grep -qE '"(2[5-9]|[3-9][0-9])[".]' <<<"$("$home/bin/java" -version 2>&1 | head -n 1)" || continue
             export SOULSHALE_JAVA_HOME=$home
             break
         done
@@ -73,12 +92,23 @@ lane() {
 }
 # step <command>...: runs one command of a lane; the lane fails when any step failed (no step
 # stops the lane: every failure shows in one run). 75 stays 75 unless a check failed too.
+# A command (not a function of this script) that runs longer than TRAIN_STEP_TIMEOUT seconds
+# (default 2400) is stopped with everything it started and fails the lane: a test that hangs
+# where no harness times it (cargo test) ends the train with its name in the log instead of
+# holding every landing behind it.
+step_timeout=${TRAIN_STEP_TIMEOUT:-2400}
 step() {
-    local rc
+    local rc t=$SECONDS
     echo "== $*"
-    "$@"
+    if [ "$(type -t "$1")" = function ]; then
+        "$@"
+    else
+        timeout -k 30 "$step_timeout" "$@"
+    fi
     rc=$?
     [ $rc = 0 ] && return 0
+    [ $((SECONDS - t)) -ge "$step_timeout" ] \
+        && echo "!! step stopped after $step_timeout s (TRAIN_STEP_TIMEOUT), a test may hang: $*"
     echo "!! step failed (exit $rc): $*"
     if [ $rc = 75 ]; then
         [ "${lane_status:-0}" = 0 ] && lane_status=75
@@ -87,19 +117,21 @@ step() {
     fi
 }
 opt=(--workspace --all-features --locked --config profile.dev.opt-level=1 --no-fail-fast)
+worlds_dir() {
+    echo "$cache/reference-worlds-$(cat data/vanilla/version.toml scripts/reference-worlds.sh | sha256sum | cut -c1-16)"
+}
 worlds_ready() {
-    # The Vanilla worlds of the light test: generated once per pinned version and script.
-    local key dir
-    key=$(cat data/vanilla/version.toml scripts/reference-worlds.sh | sha256sum | cut -c1-16)
-    dir=$cache/reference-worlds-$key
+    # The Vanilla world of the light test: generated once per pinned version and script.
+    local dir
+    dir=$(worlds_dir)
     if [ ! -f "$dir.env" ]; then
         mkdir -p "$dir" || return 75
-        scripts/reference-worlds.sh "$dir" generated >"$dir.env.tmp" || { rm -f "$dir.env.tmp"; return 75; }
+        scripts/reference-worlds.sh "$dir" light >"$dir.env.tmp" || { rm -f "$dir.env.tmp"; return 75; }
         mv "$dir.env.tmp" "$dir.env"
     fi
     cp "$dir.env" "$logs/worlds.env"
 }
-light() {
+compare_light() {
     [ -f "$logs/worlds.env" ] || return 75
     (
         set -a
@@ -110,13 +142,29 @@ light() {
             -E 'binary_id(soulshale-light::vanilla_world_light)'
     )
 }
+light() {
+    local rc dir
+    compare_light
+    rc=$?
+    [ $rc = 0 ] || [ $rc = 75 ] && return $rc
+    # On a busy machine Vanilla's own relight can miss light at chunk borders, and such a kept
+    # world would fail every later check. A second one decides: a fault of the engine differs
+    # from that too, since every cell must be equal.
+    echo "light differs from the kept Vanilla world: making that world again and comparing once more"
+    dir=$(worlds_dir)
+    rm -rf "$dir" "$dir.env" "$logs/worlds.env"
+    worlds_ready || return 75
+    compare_light
+}
 tests_lane() {
     lane_status=0
     worlds_ready >"$logs/worlds.log" 2>&1 &
     local worlds=$!
     step cargo nextest run "${opt[@]}" --profile ci --no-tests=warn
     step cargo test "${opt[@]}" --doc
-    step cargo test "${opt[@]}" --benches
+    # Only the [[bench]] targets, as in ci.yml: --benches would run every library's unit tests
+    # a second time, in one process and with no time limit.
+    step cargo test "${opt[@]}" --bench '*'
     wait $worlds || { cat "$logs/worlds.log"; echo "!! the Vanilla worlds could not be generated"; }
     step light
     return $lane_status
@@ -151,16 +199,35 @@ guards() {
     return $lane_status
 }
 
-lane tests tests_lane
-lane lint lint_lane
-lane port port_lane
-lane size size_lane
+# Stopped from outside (a signal: soulshale-check's time limit, PlainBoard): the output of the
+# lanes so far still shows instead of a log that ends without a word.
+stopped() {
+    trap '' TERM INT HUP
+    local name state
+    for name in lint port size guards tests; do
+        [ -f "$logs/$name.log" ] || continue
+        state="stopped while running"
+        [ -f "$logs/$name.status" ] && state="exit $(cat "$logs/$name.status")"
+        echo
+        echo "======== lane $name ($state) ========"
+        cat "$logs/$name.log"
+    done
+    echo
+    echo "!! TRAIN CHECK STOPPED from outside after $((SECONDS - t0)) s: the lanes' output so far is above"
+    exit 75
+}
+trap stopped TERM INT HUP
+for name in $lanes; do
+    lane "$name" "${name}_lane"
+done
 for name in lint port size; do
-    wait "${pid[$name]}"
+    wanted "$name" && wait "${pid[$name]}"
 done
 # The idle-CPU and join stall guards measure CPU time and tick gaps: no build of this check
 # runs beside them (the tests may still run; they compile nothing by then).
-if [ "$(cat "$logs/size.status")" = 0 ]; then
+if ! wanted size; then
+    :
+elif [ "$(cat "$logs/size.status")" = 0 ]; then
     lane guards guards
     wait "${pid[guards]}"
 else
@@ -168,17 +235,27 @@ else
     echo "not run: the size lane failed" >"$logs/guards.log"
     start[guards]=$SECONDS
 fi
-wait "${pid[tests]}"
+wanted tests && wait "${pid[tests]}"
+# What the next trains no longer use leaves the four target directories afterwards, in the
+# background (`cargo xtask clean-stale`: old units, incremental caches and split debug info);
+# the tests lane runs no xtask command, so nothing else sweeps its directory. It removes only
+# under cargo's locks: a next train waits at most while files are deleted.
+if [ -x "$base-size/debug/xtask" ]; then
+    setsid flock -n "$base-size/.clean-stale-lock" nice -n 19 "$base-size/debug/xtask" clean-stale \
+        "$base" "$base-lint" "$base-port" "$base-size" </dev/null >/dev/null 2>&1 &
+fi
 
 status=0 infra=0
 for name in lint port size guards tests; do
+    [ -f "$logs/$name.log" ] || continue
     echo
     echo "======== lane $name ========"
     cat "$logs/$name.log"
 done
 echo
 echo "== train check: $((SECONDS - t0)) s in all (tools $t_tools s)"
-for name in tests lint port size guards; do
+for name in $lanes guards; do
+    [ "$name" = guards ] && ! wanted size && continue
     rc=$(cat "$logs/$name.status" 2>/dev/null || echo 1)
     end=$(cat "$logs/$name.end" 2>/dev/null || echo "${start[$name]}")
     printf '   %-7s %5d s  exit %s\n' "$name" $((end - start[$name])) "$rc"

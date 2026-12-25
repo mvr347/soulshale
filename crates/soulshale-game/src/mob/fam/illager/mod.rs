@@ -19,6 +19,7 @@ pub mod vex;
 pub mod witch;
 
 use crate::actions::{Game, RaidActions};
+use soulshale_data::names;
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
@@ -66,7 +67,7 @@ impl Default for State {
             heal_cooldown: 0,
             speed_before_drinking: None,
             charging_crossbow: false,
-            inventory: None,
+            inventory: crate::state::cut::Tracked::new(None),
             crossbow_sounds: crate::state::crossbow::UseFlags::default(),
             johnny: false,
             spell_ticks: 0,
@@ -75,7 +76,8 @@ impl Default for State {
             owner: None,
             owner_id: None,
             bound_origin: None,
-            life_ticks: None,
+            limited_life: false,
+            life_ticks: 0,
             vex_flags: 0,
             attack_tick: 0,
             stunned_tick: 0,
@@ -275,7 +277,7 @@ impl FamilyHooks for Hooks {
 
     fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         match m.kind {
-            Kind::Shulker if st(m).peek == 0 => "minecraft:entity.shulker.hurt_closed",
+            Kind::Shulker if st(m).peek == 0 => names::sound_event::ENTITY_SHULKER_HURT_CLOSED,
             _ => m.kind.default_sound(DefaultSound::Hurt),
         }
     }
@@ -372,28 +374,29 @@ impl FamilyHooks for Hooks {
         data: Option<&soulshale_gamedata::GameData>,
         m: &mut MobData,
         ctx: &mut SpawnContext<'_>,
+        random: &mut crate::mob::fam::SpawnRandom,
     ) {
         // Each kind's own part runs before or after `super.finalizeSpawn` like Vanilla's.
         match m.kind {
             Kind::Pillager => {
-                pillager::finalize_spawn(data, m, ctx);
-                raider::finalize_spawn(data, m, ctx);
+                pillager::finalize_spawn(data, m, ctx, random);
+                raider::finalize_spawn(data, m, ctx, random);
             }
             Kind::Vindicator => {
-                raider::finalize_spawn(data, m, ctx);
-                crate::mob::kinds::mob_spawn_part(m);
-                raider::finalize_vindicator(data, m, ctx);
+                raider::finalize_spawn(data, m, ctx, random);
+                crate::mob::kinds::mob_spawn_part(m, random);
+                raider::finalize_vindicator(data, m, ctx, random);
             }
             Kind::Illusioner => {
                 m.equipment.set(
                     EquipmentSlot::MainHand,
-                    super::super::equipment::stack("minecraft:bow"),
+                    super::super::equipment::stack(names::item::BOW),
                 );
-                raider::finalize_spawn(data, m, ctx);
+                raider::finalize_spawn(data, m, ctx, random);
             }
-            Kind::Vex => vex::finalize_spawn(data, m, ctx),
+            Kind::Vex => vex::finalize_spawn(data, m, ctx, random),
             Kind::Shulker => m.y_body_rot = 0.0,
-            kind if is_raider(kind) => raider::finalize_spawn(data, m, ctx),
+            kind if is_raider(kind) => raider::finalize_spawn(data, m, ctx, random),
             _ => {}
         }
     }
@@ -561,7 +564,7 @@ impl FamilyHooks for Hooks {
         damage
     }
 
-    fn on_die(h: &mut Hurt<'_, '_>) {
+    fn on_dying(h: &mut Hurt<'_, '_>) {
         if h.ents.mob(h.target).is_some_and(|m| is_raider(m.kind)) {
             Game::on_raider_death(h.ents, h.target, h.source.cause, h.env.out);
         }
@@ -687,7 +690,7 @@ impl FamilyHooks for Hooks {
                         let stack = soulshale_item::item_nbt::stack_from_nbt(c);
                         let _ = crate::mob::fam::village::merchant::container_add(&mut inv, stack);
                     }
-                    s.inventory = inv.iter().any(|i| !i.is_empty()).then(|| Box::new(inv));
+                    *s.inventory = inv.iter().any(|i| !i.is_empty()).then(|| Box::new(inv));
                 }
             }
             Kind::Shulker => {

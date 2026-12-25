@@ -16,6 +16,8 @@ use soulshale_protocol::text::{Arg, Component};
 use soulshale_protocol::types::{Identifier, Nbt};
 use soulshale_world::entity::EntityId;
 
+use soulshale_command_exec::world_sync;
+
 use super::{permission_level, player_source, select};
 use crate::global::Global;
 use crate::world::WorldId;
@@ -55,16 +57,18 @@ pub(crate) fn handle(
                 );
             } else if !global.world.level.difficulty_locked() {
                 // `MinecraftServer.setDifficulty(difficulty, false)`.
-                global.world.level.set_difficulty(difficulty);
-                let packet = crate::survival::change_difficulty(&global.world.level);
-                global.roster.players.broadcast(&packet, None);
+                global.world.level.set_difficulty(&level.values, difficulty);
+                world_sync::broadcast_difficulty(&parts, world);
             }
         }
         AdminRequest::LockDifficulty(locked) => {
             if gamemaster {
                 global.world.level.set_difficulty_locked(locked);
-                let packet = crate::survival::change_difficulty(&global.world.level);
-                global.roster.players.broadcast(&packet, None);
+                // Locked for the whole server; each player gets its world's difficulty with it.
+                for of in global.world.dimensions.worlds() {
+                    let packet = crate::survival::change_difficulty(&global.world, of);
+                    global.roster.players.broadcast_in(&packet, |w| w == of);
+                }
             }
         }
         AdminRequest::ChangeGameMode(raw) => {
@@ -106,8 +110,8 @@ pub(crate) fn handle(
                 let Some(value) = deserialize(rule, &value) else {
                     continue;
                 };
-                global.world.level.rules_mut().set(rule, value);
-                super::survival::on_game_rule_changed(&parts, &**frame, rule, value);
+                level.values.rules.set(rule, value);
+                super::survival::on_game_rule_changed(&parts, &**frame, world, rule, value);
                 broadcast_to_operators(global, rule, value);
             }
         }
@@ -118,7 +122,7 @@ pub(crate) fn handle(
                 );
                 return;
             }
-            let rules = global.world.level.rules().clone();
+            let rules = &level.values.rules;
             let values = RULES
                 .iter()
                 .enumerate()
@@ -174,9 +178,11 @@ pub(crate) fn handle(
                 .players
                 .set_debug_subscriptions(crate::player_list::Uuid(uuid), mask);
         }
-        AdminRequest::CustomClick { id, payload } => custom_click(global, uuid, &id, &payload),
+        AdminRequest::CustomClick { id, payload } => {
+            custom_click(level, global, world, uuid, &id, &payload);
+        }
         AdminRequest::PluginMessage { channel, data } => {
-            plugin_message(global, uuid, &channel, &data);
+            plugin_message(level, global, world, uuid, &channel, &data);
         }
         AdminRequest::CookieResponse { key, value } => cookie_response(frame, uuid, key, value),
         AdminRequest::TeleportToEntity(to) => {
@@ -223,9 +229,29 @@ fn cookie_response(
     });
 }
 
-/// A plugin message of the player `uuid`, for the plugins.
-fn plugin_message(global: &Global, uuid: u128, channel: &str, data: &[u8]) {
-    global.plugin.plugins.plugin_message(uuid, channel, data);
+/// A plugin message of the player `uuid`, for the plugins. Their handlers read the player's
+/// world like Paper's (on its owner, read-only), and other worlds' players where the server
+/// lends them.
+fn plugin_message(
+    level: &Level,
+    global: &Global,
+    world: WorldId,
+    uuid: u128,
+    channel: &str,
+    data: &[u8],
+) {
+    let plugins = &global.plugin.plugins;
+    if !plugins.wants_channel(channel) {
+        return;
+    }
+    let hooks = crate::plugins::hooks_of_world(global, world);
+    let mut view = hooks.view(soulshale_game::hooks::HookWorld::of(level));
+    plugins.plugin_message(
+        soulshale_plugin_host::EventWorlds::Own(Some(&mut view)),
+        uuid,
+        channel,
+        data,
+    );
 }
 
 /// `handleTeleportToEntityPacket`: a spectator moves to the entity with the UUID `to`, in
@@ -353,9 +379,19 @@ fn short_mode_name(mode: GameMode) -> &'static str {
     }
 }
 
-/// A dialog's custom action to the plugins, its payload as SNBT.
-fn custom_click(global: &Global, uuid: u128, id: &str, payload: &[u8]) {
-    if !global.plugin.plugins.wants_custom_click() {
+/// A dialog's custom action to the plugins, its payload as SNBT; their handlers read the
+/// player's world like a plugin message's.
+fn custom_click(
+    level: &Level,
+    global: &Global,
+    world: WorldId,
+    uuid: u128,
+    id: &str,
+    payload: &[u8],
+) {
+    let plugins = &global.plugin.plugins;
+    let callback = id.starts_with(soulshale_plugin_host::CLICK_CALLBACK_PREFIX);
+    if !callback && !plugins.wants_custom_click() {
         return;
     }
     let payload =
@@ -364,8 +400,10 @@ fn custom_click(global: &Global, uuid: u128, id: &str, payload: &[u8]) {
             .flatten()
             .map(|tag| soulshale_nbt::snbt::to_string(&tag))
             .unwrap_or_default();
-    global
-        .plugin
-        .plugins
-        .player_custom_click(uuid, id, &payload);
+    let hooks = crate::plugins::hooks_of_world(global, world);
+    let mut view = hooks.view(soulshale_game::hooks::HookWorld::of(level));
+    // A plugin's click callback (`players.click_callback`) instead of the event.
+    if !plugins.click_callback(Some(&mut view), uuid, id, &payload) {
+        plugins.player_custom_click(Some(&mut view), uuid, id, &payload);
+    }
 }

@@ -17,9 +17,11 @@
 //!
 //! An in-place conversion keeps a journal, `soulshale/convert` (#167): the target format, one
 //! line per verified file with the SHA-256 hashes of both files, and `committed`
-//! once every file is verified. A conversion that stopped (killed, disk full, an unreadable
-//! chunk) is resumed by running it again: verified files whose source did not change since are
-//! kept, conflicting copies block the conversion. A committed one is finished ([`finish_interrupted`])
+//! once every file is verified. A conversion that fails (disk full, an unreadable chunk) removes
+//! its verified files and the journal again, so the world stays in its format alone. One that
+//! was killed is resumed by running it again: verified files whose source did not change since
+//! are kept, conflicting copies block the conversion. Sources are only read; an empty Anvil
+//! file is an empty region, as in Vanilla. A committed one is finished ([`finish_interrupted`])
 //! before the world is opened. Dimension folders that are not among the converted dimensions
 //! (those of a removed data pack) stop a conversion instead of being left behind.
 
@@ -39,12 +41,12 @@ use soulshale_chunk::{
 };
 use soulshale_data::version::DATA_VERSION;
 
-use crate::compression::{Compression, zstd_compress, zstd_decompress};
+use crate::compression::{Compression, index_len, zstd_compress, zstd_decompress};
 use crate::own_codec::OwnCodec;
-use crate::region::RecordRead;
+use crate::region::{RecordRead, RegionFile};
 use crate::service::OpenFile;
 use crate::upgrade::{Upgrades, id_table_path, id_table_text};
-use crate::{AnvilCodec, files};
+use crate::{AnvilCodec, OldChunks, files};
 
 mod light;
 
@@ -582,6 +584,9 @@ pub struct ConvertSettings {
     /// Lights chunks whose stored light is not trusted when Anvil is converted to the own
     /// format ([`light`]); `None` keeps them as they are (lit when they load).
     pub light: Option<OfflineLight>,
+    /// What is done with Anvil chunks from before 1.20; one that is refused fails the
+    /// conversion.
+    pub old_chunks: OldChunks,
 }
 
 /// What a conversion did.
@@ -603,12 +608,12 @@ pub struct ConvertStats {
 
 impl ConvertStats {
     fn add(&mut self, other: ConvertStats) {
-        self.files += other.files;
-        self.chunks += other.chunks;
-        self.lit += other.lit;
-        self.records += other.records;
-        self.bytes_in += other.bytes_in;
-        self.bytes_out += other.bytes_out;
+        self.files = self.files.saturating_add(other.files);
+        self.chunks = self.chunks.saturating_add(other.chunks);
+        self.lit = self.lit.saturating_add(other.lit);
+        self.records = self.records.saturating_add(other.records);
+        self.bytes_in = self.bytes_in.saturating_add(other.bytes_in);
+        self.bytes_out = self.bytes_out.saturating_add(other.bytes_out);
     }
 }
 
@@ -670,7 +675,8 @@ pub fn convert_world(
     }
     let mut verified = journal.map(|j| j.verified).unwrap_or_default();
     let mut jobs = Vec::new();
-    let mut resumed = 0;
+    let mut resumed = 0usize;
+    let (mut kept, mut dropped) = (Vec::new(), false);
     for (index, info) in dimensions.iter().enumerate() {
         for (stream, folder) in STREAMS {
             let dir = info.dir.join(folder);
@@ -680,13 +686,18 @@ pub fn convert_world(
                     .strip_prefix(server_dir)
                     .map_err(|_| journal::conflict(&target))?;
                 if let Some((before, after)) = verified.remove(relative) {
-                    if journal::stamp(&source, region)? != before
+                    // Removed by an interrupted roll back: converted again.
+                    if !target.try_exists()? {
+                        dropped = true;
+                    } else if journal::stamp(&source, region)? != before
                         || journal::stamp(&target, region)? != after
                     {
                         return Err(journal::conflict(&target));
+                    } else {
+                        kept.push((relative.to_path_buf(), before, after));
+                        resumed = resumed.saturating_add(1);
+                        continue;
                     }
-                    resumed += 1;
-                    continue;
                 }
                 if target.try_exists()? {
                     return Err(journal::conflict(&target));
@@ -723,17 +734,23 @@ pub fn convert_world(
     };
     let journal_file = {
         let path = journal_path(level_dir);
-        if !path.try_exists()? {
-            files::write_atomic(&path, format!("to={}\n", to.name()).as_bytes(), false)?;
+        if dropped || !path.try_exists()? {
+            let mut text = format!("to={}\n", to.name());
+            for line in &kept {
+                text.push_str(&serde_json::to_string(line)?);
+                text.push('\n');
+            }
+            files::write_atomic(&path, text.as_bytes(), false)?;
             files::sync_parent(&path)?;
         }
         Mutex::new(fs::OpenOptions::new().append(true).open(&path)?)
     };
     let journal = Some((&journal_file, server_dir));
-    let stats = run_jobs(&jobs, dimensions, from, to, settings, &upgrades, journal)?;
     // The commit point: every file is verified.
-    append_journal(&journal_file, "committed")?;
+    let stats = run_jobs(&jobs, dimensions, from, to, settings, &upgrades, journal)
+        .and_then(|stats| append_journal(&journal_file, "committed").map(|()| stats));
     drop(journal_file);
+    let stats = stats.map_err(|e| journal::roll_back(server_dir, level_dir, &e))?;
     finish(
         server_dir,
         level_dir,
@@ -1017,7 +1034,8 @@ fn run_jobs(
     let codecs: Vec<Codecs> = dimensions
         .iter()
         .map(|info| Codecs {
-            anvil: AnvilCodec::new(info, settings.anvil_compression),
+            anvil: AnvilCodec::new(info, settings.anvil_compression)
+                .with_old_chunks(settings.old_chunks.clone()),
             own: OwnCodec::new(info, settings.level).with_upgrades(upgrades.clone()),
             light: settings
                 .light
@@ -1068,7 +1086,7 @@ fn run_jobs(
                         (Err(_), _) => {}
                     }
                     drop(result);
-                    let done = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    let done = done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
                     if done.is_multiple_of(64) {
                         log::info!("Converted {done} of {} region files", jobs.len());
                     }
@@ -1083,7 +1101,7 @@ fn run_jobs(
 
 /// The slots of the 4 × 4 tile whose first slot is at `tx`, `tz`.
 fn tile_slots(tx: usize, tz: usize) -> impl Iterator<Item = usize> {
-    (0..16).map(move |i| tx + i % 4 + (tz + i / 4) * 32)
+    (0..16).map(move |i| (tx | (i % 4)) | ((tz | (i / 4)) << 5))
 }
 
 /// Writes a chunk into the converted file; `expected`: the digest its record must read back as.
@@ -1119,7 +1137,7 @@ fn read_all(
 ) -> io::Result<()> {
     let mut out = Vec::with_capacity(16);
     for tile in 0..64 {
-        let (tx, tz) = ((tile % 8) * 4, (tile / 8) * 4);
+        let (tx, tz) = ((tile % 8) << 2, (tile / 8) << 2);
         let slots: Vec<usize> = tile_slots(tx, tz).collect();
         out.clear();
         let mut remaining = &slots[..];
@@ -1139,10 +1157,7 @@ fn read_all(
 }
 
 fn pos_of(region: (i32, i32), slot: usize) -> ChunkPos {
-    ChunkPos::new(
-        region.0 * 32 + jcast::len(slot & 31),
-        region.1 * 32 + jcast::len(slot / 32),
-    )
+    crate::region::chunk_at(region, slot)
 }
 
 /// Decodes a chunk record of `format`.
@@ -1241,7 +1256,14 @@ fn convert_file(
     to: WorldFormat,
     settings: &ConvertSettings,
 ) -> io::Result<ConvertStats> {
-    let Some(source) = OpenFile::open(from, &job.source, false)? else {
+    // Only read: opening an Anvil file for writing pads an empty one to its header.
+    let source = match from {
+        WorldFormat::Anvil => {
+            RegionFile::open_read_only(&job.source)?.map(|f| OpenFile::Anvil(Box::new(f)))
+        }
+        WorldFormat::Soulshale => OpenFile::open(from, &job.source, false)?,
+    };
+    let Some(source) = source else {
         return Err(journal::conflict(&job.source));
     };
     if job.target.try_exists()? {
@@ -1264,9 +1286,9 @@ fn convert_file(
         let mut band = light::Band::new(codecs, &**light, &source, &job.source, job.region);
         for row in 0..8 {
             // A tile row and the rows next to it.
-            let z = job.region.1 * 32 + row * 4;
-            band.load_rows(z - 1, z + 5)?;
-            for slot in (0..8).flat_map(|tile| tile_slots(tile * 4, jcast::index(row) * 4)) {
+            let z = pos_of(job.region, 0).z.saturating_add(row << 2);
+            band.load_rows(z.saturating_sub(1), z.saturating_add(5))?;
+            for slot in (0..8).flat_map(|tile| tile_slots(tile << 2, jcast::index(row) << 2)) {
                 let pos = pos_of(job.region, slot);
                 if let Some(chunk) = band.take(pos) {
                     write_chunk(
@@ -1277,7 +1299,7 @@ fn convert_file(
                         &chunk,
                         &mut expected[slot],
                     )?;
-                    stats.chunks += 1;
+                    stats.chunks = stats.chunks.saturating_add(1);
                 }
             }
         }
@@ -1300,7 +1322,7 @@ fn convert_file(
                     &chunk,
                     &mut expected[read.slot],
                 )?;
-                stats.chunks += 1;
+                stats.chunks = stats.chunks.saturating_add(1);
             } else {
                 if from == WorldFormat::Soulshale {
                     if job.stream == Stream::Entities {
@@ -1320,7 +1342,7 @@ fn convert_file(
                 let (meta, stored) = match to {
                     WorldFormat::Soulshale => (
                         RecordMeta {
-                            raw_len: u32::try_from(nbt.len()).unwrap_or(u32::MAX),
+                            raw_len: index_len(nbt.len()),
                             ..RecordMeta::default()
                         },
                         zstd_compress(&nbt, settings.level)?,
@@ -1332,7 +1354,7 @@ fn convert_file(
                     }
                 };
                 target.write(pos, meta, &stored).map_err(at)?;
-                stats.records += 1;
+                stats.records = stats.records.saturating_add(1);
             }
             Ok(())
         })?;
@@ -1345,13 +1367,13 @@ fn convert_file(
     // Verify: every record read back from the new file decodes to what was written.
     let target = OpenFile::open(to, &job.target, false)?
         .ok_or_else(|| io::Error::other("the new file is gone"))?;
-    let mut found = 0;
+    let mut found = 0usize;
     read_all(&target, job.region, |read| {
         let pos = pos_of(job.region, read.slot);
         let Some(record) = read.record? else {
             return Ok(());
         };
-        found += 1;
+        found = found.saturating_add(1);
         let digest = if job.stream == Stream::Chunk {
             let chunk = decode_chunk(codecs, to, pos, &read.meta, &record)?;
             chunk_digest(&codecs.own, &chunk)

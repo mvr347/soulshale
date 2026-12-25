@@ -15,6 +15,7 @@ use soulshale_base::{Aabb, BlockPos, ChunkPos, Direction, Vec3};
 use soulshale_data::block::BlockState;
 use soulshale_data::block::property::CHEST_TYPE;
 use soulshale_data::block::values::ChestType;
+use soulshale_data::names;
 
 use super::copper_golem::{GolemState, golem_mut};
 use crate::block::container::{ContainerRef, Kind as ContainerKind, kind_of};
@@ -139,7 +140,7 @@ fn has_valid_target(t: &mut Tick<'_, '_>, s: &mut Transport) -> bool {
     let unchanged = t.level.block(pos).block() == state.block()
         && matches!(t.level.block_entity(pos), Some(BlockEntity::Container(_)));
     if !(wanted_block(t, state) && unchanged)
-        || crate::block::container::chest_blocked_with(t.level, t.ents, pos)
+        || crate::block::container::chest_blocked(t.level, t.ents, pos)
     {
         return false;
     }
@@ -296,19 +297,19 @@ fn on_reached_interaction(
     let (golem_state, sound) = match reached {
         Reached::PickupItem => (
             GolemState::GettingItem,
-            "minecraft:entity.copper_golem.no_item_get",
+            names::sound_event::ENTITY_COPPER_GOLEM_NO_ITEM_GET,
         ),
         Reached::PickupNoItem => (
             GolemState::GettingNoItem,
-            "minecraft:entity.copper_golem.no_item_no_get",
+            names::sound_event::ENTITY_COPPER_GOLEM_NO_ITEM_NO_GET,
         ),
         Reached::PlaceItem => (
             GolemState::DroppingItem,
-            "minecraft:entity.copper_golem.item_drop",
+            names::sound_event::ENTITY_COPPER_GOLEM_ITEM_DROP,
         ),
         Reached::PlaceNoItem => (
             GolemState::DroppingNoItem,
-            "minecraft:entity.copper_golem.item_no_drop",
+            names::sound_event::ENTITY_COPPER_GOLEM_ITEM_NO_DROP,
         ),
     };
     if ticks == 1 {
@@ -404,14 +405,14 @@ fn target_container(t: &Tick<'_, '_>, pos: BlockPos, state: BlockState) -> Optio
             kind_of(state.block()),
             Some(ContainerKind::Chest | ContainerKind::TrappedChest)
         )
-        || crate::block::container::chest_blocked_with(level, t.ents, pos)
+        || crate::block::container::chest_blocked(level, t.ents, pos)
     {
         return None;
     }
     let Some(other) = crate::block::container::double_chest_partner(level, state, pos) else {
         return Some(ContainerRef::Block(pos));
     };
-    if crate::block::container::chest_blocked_with(level, t.ents, other) {
+    if crate::block::container::chest_blocked(level, t.ents, other) {
         return None;
     }
     Some(if state.get(CHEST_TYPE) == Some(ChestType::Right) {
@@ -599,9 +600,10 @@ fn pick_up_items(t: &mut Tick<'_, '_>, s: &mut Transport, c: ContainerRef) {
             break;
         }
     }
-    let m = t.mob();
-    m.equipment.set(EquipmentSlot::MainHand, taken);
-    m.equipment.set_guaranteed_drop(EquipmentSlot::MainHand);
+    crate::equip::tick_set_item_slot(t, EquipmentSlot::MainHand, taken);
+    t.mob()
+        .equipment
+        .set_guaranteed_drop(EquipmentSlot::MainHand);
     crate::mob::equipment::broadcast(t);
     clear_memories(t, s);
 }
@@ -611,10 +613,12 @@ fn pick_up_items(t: &mut Tick<'_, '_>, s: &mut Transport, c: ContainerRef) {
 fn put_down_item(t: &mut Tick<'_, '_>, s: &mut Transport, c: ContainerRef) {
     let mut held = t.mob_ref().equipment.get(EquipmentSlot::MainHand).clone();
     let mut changed = Vec::new();
+    let mut placed = false;
     for slot in 0..c.size(t.level) {
         let mut stack = c.get(t.level, slot);
         if stack.is_empty() {
-            changed.push((slot, std::mem::take(&mut held)));
+            changed.push((slot, held.clone()));
+            placed = true;
             break;
         }
         let max = crate::item::max_stack_size(&stack);
@@ -630,8 +634,13 @@ fn put_down_item(t: &mut Tick<'_, '_>, s: &mut Transport, c: ContainerRef) {
         }
     }
     t.cx.actions.push(WorldAction::ContainerSlots(c, changed));
-    let empty = held.is_empty();
+    let empty = placed || held.is_empty();
+    // Merging shrinks the held stack itself: `setItemSlot` with it, or with nothing once it is
+    // used up, is no change. Only a stack put into an empty slot leaves the hand (`UNEQUIP`).
     t.mob().equipment.set(EquipmentSlot::MainHand, held);
+    if placed {
+        crate::equip::tick_set_item_slot(t, EquipmentSlot::MainHand, ItemStack::default());
+    }
     crate::mob::equipment::broadcast(t);
     if empty {
         clear_memories(t, s);

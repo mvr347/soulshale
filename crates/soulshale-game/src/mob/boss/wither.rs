@@ -13,6 +13,7 @@
 )]
 
 use crate::actions::{ArmorStand, Game};
+use soulshale_data::names;
 
 use std::sync::OnceLock;
 
@@ -84,23 +85,23 @@ pub fn is_wither_friend(
     static IDS: OnceLock<Vec<u16>> = OnceLock::new();
     // Without data packs: Vanilla's tag.
     const FRIENDS: [&str; 17] = [
-        "minecraft:skeleton",
-        "minecraft:stray",
-        "minecraft:wither_skeleton",
-        "minecraft:skeleton_horse",
-        "minecraft:bogged",
-        "minecraft:parched",
-        "minecraft:zombie_horse",
-        "minecraft:camel_husk",
-        "minecraft:zombie",
-        "minecraft:zombie_villager",
-        "minecraft:zombified_piglin",
-        "minecraft:zoglin",
-        "minecraft:drowned",
-        "minecraft:husk",
-        "minecraft:zombie_nautilus",
-        "minecraft:wither",
-        "minecraft:phantom",
+        names::entity_type::SKELETON,
+        names::entity_type::STRAY,
+        names::entity_type::WITHER_SKELETON,
+        names::entity_type::SKELETON_HORSE,
+        names::entity_type::BOGGED,
+        names::entity_type::PARCHED,
+        names::entity_type::ZOMBIE_HORSE,
+        names::entity_type::CAMEL_HUSK,
+        names::entity_type::ZOMBIE,
+        names::entity_type::ZOMBIE_VILLAGER,
+        names::entity_type::ZOMBIFIED_PIGLIN,
+        names::entity_type::ZOGLIN,
+        names::entity_type::DROWNED,
+        names::entity_type::HUSK,
+        names::entity_type::ZOMBIE_NAUTILUS,
+        names::entity_type::WITHER,
+        names::entity_type::PHANTOM,
     ];
     if let Some(b) = crate::tags::entity_known(
         game_data,
@@ -277,14 +278,17 @@ pub fn check_spawn(
     let found = find_pattern(level, pos)?;
     let mut m = MobData::new(Kind::Wither, seed);
     // `CarvedPumpkinBlock.clearPatternBlocks`.
-    for x in 0..3 {
-        for y in 0..3 {
-            let p = found.block(x, y);
-            let state = level.block(p);
-            level.set_block(p, BlockState::AIR, update::CLIENTS);
-            level.level_event(None, event::BLOCK_DESTROY, p, i32::from(state.0));
+    // Plugin writes in the events of it wait: the wither already stands for all its blocks.
+    level.while_moving_items(|level| {
+        for x in 0..3 {
+            for y in 0..3 {
+                let p = found.block(x, y);
+                let state = level.block(p);
+                level.set_block(p, BlockState::AIR, update::CLIENTS);
+                level.level_event(None, event::BLOCK_DESTROY, p, i32::from(state.0));
+            }
         }
-    }
+    });
     let spawn = found.block(1, 2);
     let yaw = if matches!(found.forwards, Direction::East | Direction::West) {
         0.0
@@ -873,9 +877,18 @@ fn perform_ranged_attack(t: &mut Tick<'_, '_>, head: usize, at: Vec3, dangerous:
     let direction = (at - from).normalize();
     let rot = t.core().rot();
     let owner = t.id;
-    let uuid = crate::seeds::new_entity_uuid(&t.level.seeds);
+    let random_state = crate::mob::missile::new_projectile_random(&t.level.seeds).state();
+    let uuid = crate::seeds::new_uuid(&t.level.seeds);
     spawn_skull(
-        t.level, t.ents, owner, from, direction, rot, dangerous, uuid,
+        t.level,
+        t.ents,
+        owner,
+        from,
+        direction,
+        rot,
+        dangerous,
+        uuid,
+        random_state,
     );
 }
 
@@ -890,6 +903,7 @@ pub fn spawn_skull(
     rot: Rotation,
     dangerous: bool,
     uuid: u128,
+    random_state: i64,
 ) -> EntityId {
     let owner_uuid = ents.store.get(owner).map(|e| e.uuid());
     let mut new = NewEntity::new(
@@ -914,6 +928,8 @@ pub fn spawn_skull(
             left_owner: false,
             has_been_shot: false,
             tick_count: 0,
+            fluids: crate::state::motion::FluidTracking::default(),
+            random_state,
         })),
     );
     ents.launched(Some(level), id, Some(owner));
@@ -1194,7 +1210,7 @@ pub fn on_death(
     let Some(pos) = ents.store.get(target).map(|e| e.pos()) else {
         return;
     };
-    let Some(item) = soulshale_data::registry::ITEM.id("minecraft:nether_star") else {
+    let Some(item) = soulshale_data::registry::ITEM.id(names::item::NETHER_STAR) else {
         return;
     };
     // `spawnAtLocation`: `new ItemEntity(level, x, y, z, stack)` draws from its own random.

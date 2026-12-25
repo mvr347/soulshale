@@ -15,6 +15,7 @@
 )]
 
 use crate::actions::{Game, MobActions, MobVillage, RidingActions};
+use soulshale_data::names;
 
 use soulshale_data::block::property::{EXTENDED, OCCUPIED, PART};
 use soulshale_data::block::values::BedPart;
@@ -24,13 +25,13 @@ use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_config::GameMode;
 use soulshale_data::block::{BlockState, ids};
 use soulshale_protocol::SharedPacket;
-use soulshale_protocol::packets::play::clientbound::{Animate, SystemChat};
+use soulshale_protocol::packets::play::clientbound::{Animate, BlockUpdate, SystemChat};
 use soulshale_protocol::text::Component;
-use soulshale_world::entity::{EntityId, Pose};
+use soulshale_world::entity::{EntityFlags, EntityId, Pose};
 
 use crate::advancements::trigger::{Event, TriggerKind};
 use crate::block::bed::{self, BedRule, PlayerBlockUse};
-use crate::hooks::GameHooks;
+use crate::hooks::{GameHooks, HookWorld};
 use crate::level::{Level, SOUND_BLOCKS};
 use crate::stats::custom;
 use crate::survival::player::RespawnConfig;
@@ -138,6 +139,19 @@ pub fn run_block_uses(level: &mut Level, hooks: &dyn GameHooks) {
         match kind {
             PlayerBlockUse::Bed => use_bed(level, player, pos, hooks),
             PlayerBlockUse::AnchorSpawn => anchor_spawn(level, player, pos, hooks),
+            PlayerBlockUse::BlockUpdates(face) => {
+                if let Some(p) = level.entities.player(player) {
+                    for pos in [pos, pos.relative(face)] {
+                        if level.hides_block(pos) {
+                            continue;
+                        }
+                        p.connection.sink.send(&BlockUpdate {
+                            pos,
+                            state: i32::from(level.block(pos).0),
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -209,40 +223,40 @@ fn kick_villager_out_of_bed(level: &mut Level, pos: BlockPos) -> bool {
 
 /// The entity types of class `Monster`.
 const MONSTERS: [&str; 34] = [
-    "minecraft:blaze",
-    "minecraft:bogged",
-    "minecraft:breeze",
-    "minecraft:cave_spider",
-    "minecraft:creaking",
-    "minecraft:creeper",
-    "minecraft:drowned",
-    "minecraft:elder_guardian",
-    "minecraft:enderman",
-    "minecraft:endermite",
-    "minecraft:evoker",
-    "minecraft:giant",
-    "minecraft:guardian",
-    "minecraft:husk",
-    "minecraft:illusioner",
-    "minecraft:parched",
-    "minecraft:piglin",
-    "minecraft:piglin_brute",
-    "minecraft:pillager",
-    "minecraft:ravager",
-    "minecraft:silverfish",
-    "minecraft:skeleton",
-    "minecraft:spider",
-    "minecraft:stray",
-    "minecraft:vex",
-    "minecraft:vindicator",
-    "minecraft:warden",
-    "minecraft:witch",
-    "minecraft:wither",
-    "minecraft:wither_skeleton",
-    "minecraft:zoglin",
-    "minecraft:zombie",
-    "minecraft:zombie_villager",
-    "minecraft:zombified_piglin",
+    names::entity_type::BLAZE,
+    names::entity_type::BOGGED,
+    names::entity_type::BREEZE,
+    names::entity_type::CAVE_SPIDER,
+    names::entity_type::CREAKING,
+    names::entity_type::CREEPER,
+    names::entity_type::DROWNED,
+    names::entity_type::ELDER_GUARDIAN,
+    names::entity_type::ENDERMAN,
+    names::entity_type::ENDERMITE,
+    names::entity_type::EVOKER,
+    names::entity_type::GIANT,
+    names::entity_type::GUARDIAN,
+    names::entity_type::HUSK,
+    names::entity_type::ILLUSIONER,
+    names::entity_type::PARCHED,
+    names::entity_type::PIGLIN,
+    names::entity_type::PIGLIN_BRUTE,
+    names::entity_type::PILLAGER,
+    names::entity_type::RAVAGER,
+    names::entity_type::SILVERFISH,
+    names::entity_type::SKELETON,
+    names::entity_type::SPIDER,
+    names::entity_type::STRAY,
+    names::entity_type::VEX,
+    names::entity_type::VINDICATOR,
+    names::entity_type::WARDEN,
+    names::entity_type::WITCH,
+    names::entity_type::WITHER,
+    names::entity_type::WITHER_SKELETON,
+    names::entity_type::ZOGLIN,
+    names::entity_type::ZOMBIE,
+    names::entity_type::ZOMBIE_VILLAGER,
+    names::entity_type::ZOMBIFIED_PIGLIN,
 ];
 
 /// `Monster.isPreventingPlayerRest` of a monster within 8 blocks around (5 up and down) the
@@ -278,7 +292,7 @@ fn monsters_near(level: &Level, player: EntityId, pos: BlockPos) -> bool {
         // `ZombifiedPiglin.isPreventingPlayerRest` → `isAngryAt(player)`: angry at it, or
         // with `universal_anger` angry without a target (the player can be attacked: it is
         // in survival here).
-        found = name != "minecraft:zombified_piglin"
+        found = name != names::entity_type::ZOMBIFIED_PIGLIN
             || level.entities.mob(id).is_some_and(|m| {
                 (m.anger_target.is_some() && m.anger_target == uuid)
                     || (level.settings.universal_anger
@@ -401,7 +415,8 @@ fn start_sleep_in_bed(
     if !creative && !force && monsters_near(level, player, pos) {
         return Err(Some(Box::new(translatable("block.minecraft.bed.not_safe"))));
     }
-    if hooks.bed_enter(uuid, pos, state) && start_sleeping(level, player, pos) {
+    if hooks.bed_enter(HookWorld::of(level), uuid, pos, state) && start_sleeping(level, player, pos)
+    {
         let stat = if bed::is_straw_bed(state) {
             custom::SLEEP_IN_STRAW_BED
         } else {
@@ -446,6 +461,7 @@ fn start_sleeping(level: &mut Level, player: EntityId, pos: BlockPos) -> bool {
         e.set_pose(Pose::Sleeping);
         e.set_dims(crate::player_size::dimensions(Pose::Sleeping));
         e.set_velocity(Vec3::ZERO);
+        e.set_flags(EntityFlags::HAS_IMPULSE, true);
         e.mark_data_dirty();
     }
     if let Some(p) = level.entities.player_mut(player) {
@@ -467,9 +483,9 @@ fn sync_position(level: &mut Level, player: EntityId) {
         velocity: e.velocity(),
         y_rot: e.rot().y_rot,
         x_rot: e.rot().x_rot,
-        on_ground: flags.contains(soulshale_world::entity::EntityFlags::ON_GROUND),
+        on_ground: flags.contains(EntityFlags::ON_GROUND),
         horizontal_collision: false,
-        fall_flying: flags.contains(soulshale_world::entity::EntityFlags::FALL_FLYING),
+        fall_flying: flags.contains(EntityFlags::FALL_FLYING),
     };
     let (pos, y_rot, x_rot) = (body.pos, body.y_rot, body.x_rot);
     let Some(p) = level.entities.player_mut(player) else {
@@ -566,7 +582,7 @@ pub fn stop_sleep_in_bed(
         update_sleeping_player_list(level);
     }
     sync_position(level, player);
-    hooks.bed_leave(uuid, bed_pos, state);
+    hooks.bed_leave(HookWorld::of(level), uuid, bed_pos, state);
 }
 
 /// The sleep part of the players' ticks (`Player.tick`, `LivingEntity.tick`): the sleep
@@ -681,7 +697,7 @@ pub fn set_respawn_position(
         .respawn
         .as_ref()
         .is_some_and(|r| r.dimension == config.dimension && r.pos == config.pos);
-    if !same && !hooks.spawn_change(uuid, config.pos, state) {
+    if !same && !hooks.spawn_change(HookWorld::of(level), uuid, config.pos, state) {
         return false;
     }
     let Some(p) = level.entities.player_mut(player) else {

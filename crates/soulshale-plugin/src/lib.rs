@@ -1,5 +1,8 @@
 //! Plugin SDK for Soulshale: a safe Rust API over the plugin C ABI.
 //!
+//! Building a plugin with an AI agent? Start with
+//! [Building plugins with an AI agent](https://github.com/hthoene/soulshale/blob/dev/docs/plugins-agents.md).
+//!
 //! A plugin is a `cdylib` with a `plugin.toml` next to it. Its main type implements [`Plugin`]
 //! (or [`ConcurrentPlugin`]) and is exported with [`export_plugin!`]:
 //!
@@ -41,60 +44,120 @@
 //! - **Values**: players and entities are [`Uuid`]s, worlds [`World`] handles, types of
 //!   blocks, items and entities [`Key`]s, item stacks [`ItemStack`] handles; text is [`Text`].
 //! - **Errors**: calls return [`Result`]; a failed host call carries the host's message.
-//!   Handlers return `Result` too: an error is logged under the plugin's name, a panic
-//!   disables the plugin.
+//!   Handlers return `Result` too: an error is logged under the plugin's name. A panic in an
+//!   event handler cancels the event, any other panic disables the plugin.
+//! - **Boss bars and scoreboards**: [`bossbar`] and [`scoreboard`], global and per player.
+//! - **Other plugins**: [`calls`], functions and events plugins of every kind offer each other.
 //! - **Everything else**: [`raw`] has one function per function of the ABI.
 
+pub mod audio;
+mod block_entity;
+pub mod bossbar;
+pub mod calls;
+pub mod chunk;
+mod color;
 mod command;
+mod container;
+mod context_goal;
 mod ctx;
 mod data;
+mod data_holder;
+mod data_nbt;
+mod effects;
 mod entity;
+mod entity_view;
 mod entry;
 mod error;
 pub mod event;
+mod feature;
 mod item;
 mod key;
 mod load;
+mod map_canvas;
+mod menu;
+mod metadata;
+pub mod nbt;
 pub mod network;
+mod new_world;
+mod npc;
+mod offline;
 mod owner_local;
+pub mod packets;
 mod player;
+mod props;
 pub mod raw;
+mod recipe;
 pub mod scheduler;
+pub mod scoreboard;
 pub mod server;
+pub mod services;
 pub mod slots;
 mod text;
+pub mod translations;
 mod value;
+pub mod view;
 mod world;
 
-pub use command::{ArgType, Command, Invocation, Sender, SuggestRequest, run_console, update};
+pub use block_entity::{BannerPattern, ProfileProperty, SignSide, SkullProfile, SpawnerSettings};
+pub use color::Color;
+pub use command::{
+    ArgType, Command, Invocation, Sender, ServerCommand, SuggestRequest, TakenCommand,
+    permissions_changed, run_console, server_commands, taken_commands, update,
+};
+pub use container::Container;
+pub use context_goal::{ContextGoal, MobGoal};
 pub use ctx::{Ctx, Owner};
 pub use data::{
-    Config, block_type, data_dir, find_service, in_tag, item_type, keep_awake, plugins,
-    provide_service, registry_entries, registry_entry, registry_tags, server_rule, tag_entries,
-    withdraw_service,
+    Config, DataVersion, block_type, data_dir, find_service, in_tag, item_type, keep_awake,
+    plugins, provide_service, registry_entries, registry_entry, registry_tags, server_rule,
+    tag_entries, withdraw_service,
 };
-pub use entity::{EntityMut, Goal};
+pub use data_holder::{BlockEntityMut, DataHolder, DataType, PluginData};
+pub use effects::{Particles, Sound};
+pub use entity::{Damage, EntityMut, Goal};
+pub use entity_view::EntityView;
 pub use entry::{Concurrent, Mode, Serialized};
 pub use error::{Error, ErrorCode, Result};
 pub use event::{Event, EventKind, ItemRef};
-pub use item::ItemStack;
+pub use feature::Feature;
+pub use item::{
+    AttributeModifier, Consumable, ConsumeEffect, CustomModelData, Effect, Equippable, Food,
+    ItemMeta, ItemStack, Operation, Potion, Profile, Rarity, SlotGroup, UseAnimation,
+};
 pub use key::Key;
-pub use load::{Load, On, PermissionDefault, Priority, Subscription};
+pub use load::{Load, On, PermissionDefault, Priority, Subscription, has_handlers};
+pub use map_canvas::{MapCanvas, MapCursor};
+pub use menu::{
+    LockedSlots, Menu, MenuTarget, Offer, OpenMenu, merchant_offers, set_merchant_offers,
+};
+pub use metadata::{BlockMeta, EntityMeta};
+pub use new_world::NewWorld;
+pub use npc::{FakePlayer, Npc};
+pub use offline::{OfflinePlayer, PlayTimes};
 pub use owner_local::OwnerLocal;
-pub use player::{Menu, Player, PlayerMut};
+pub use player::{Player, PlayerMut, ServerLink};
+pub use props::{Action, BlockAction, PropValue};
+pub use recipe::{Ingredient, Recipe};
 pub use soulshale_abi as abi;
 pub use soulshale_abi::entities::prop;
 pub use soulshale_abi::size_of as record_size;
 pub use soulshale_abi::{Aabb, BlockBox, BlockPos, Location, Uuid, Vec3, WorldHandle};
-pub use text::Text;
+/// Vanilla's registry entry and tag names as typed constants (`keys::block::STONE`,
+/// `keys::tag::block::LOGS`), for [`Key::named`].
+pub use soulshale_keys as keys;
+pub use text::{
+    ClickEvent, Component, Decoration, Head, HoverEvent, NbtSource, Text, TextColor, click_callback,
+};
 pub use value::Value;
-pub use world::{BlockState, ChunkCapture, World, WorldMut};
+pub use view::{EquipmentSlot, FakeEntity, PlayerView, TabEntry};
+pub use world::{BlockState, ChunkCapture, ChunkHold, World, WorldMut};
 
 /// The usual imports of a plugin.
 pub mod prelude {
     pub use crate::{
-        ArgType, BlockPos, Command, ConcurrentPlugin, Ctx, Error, ItemStack, Key, Load, Location,
-        Menu, Owner, PermissionDefault, Player, Plugin, Priority, Result, Text, Uuid, Value, Vec3,
+        ArgType, BlockPos, Color, Command, Component, ConcurrentPlugin, Container, Ctx, DataHolder,
+        Error, ItemMeta, ItemStack, Key, Load, Location, LockedSlots, Menu, Owner,
+        PermissionDefault, Player, PlayerView, Plugin, Priority, Result, Text, Uuid, Value, Vec3,
         World, WorldHandle, event, event::Event as _, prop, scheduler, text,
     };
 }

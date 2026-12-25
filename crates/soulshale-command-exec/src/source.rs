@@ -1,6 +1,7 @@
 //! The source of a command (Vanilla's `CommandSourceStack`): who runs it, where, with which
 //! permission level, and where its feedback goes.
 
+use soulshale_data::names;
 use std::sync::Arc;
 
 use soulshale_base::Vec3;
@@ -54,23 +55,40 @@ pub struct RconOutput {
     control: Option<u8>,
     /// Its answer keeps the colours as `§` codes.
     colors: bool,
+    /// Its connection's id in [`crate::answers::Answers`]; 0 for none.
+    id: u64,
+}
+
+/// Longest answer plugins can write, in bytes.
+const MAX_ANSWER: usize = 1 << 20;
+
+/// Why a plugin's text did not get into an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerError {
+    /// No command runs there, or its answer went out.
+    Gone,
+    /// The answer is full, or the plugin holds it too often.
+    Limit,
 }
 
 impl RconOutput {
-    pub fn new(address: String) -> Self {
+    /// The output of a command of the RCON connection `id` from `address`.
+    pub fn new(address: String, id: u64) -> Self {
         Self {
             address,
+            id,
             ..Self::default()
         }
     }
 
     /// The output of a command of the control socket ([`crate::control`]), run at `level`;
     /// `colors` keeps the colours of its answer as `§` codes.
-    pub fn control(level: u8, colors: bool) -> Self {
+    pub fn control(level: u8, colors: bool, id: u64) -> Self {
         Self {
             address: "control".to_owned(),
             control: Some(level),
             colors,
+            id,
             ..Self::default()
         }
     }
@@ -82,6 +100,47 @@ impl RconOutput {
 
     pub fn address(&self) -> &str {
         &self.address
+    }
+
+    /// Its connection's id in [`crate::answers::Answers`]; 0 for none.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Appends a plugin's text (each message ends with a line break, colours are `§` codes).
+    pub(crate) fn append(&self, line: &str) -> Result<(), AnswerError> {
+        let mut text = self
+            .text
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.answered.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(AnswerError::Gone);
+        }
+        if text.len().saturating_add(line.len()) > MAX_ANSWER {
+            return Err(AnswerError::Limit);
+        }
+        if self.control.is_none() {
+            // Paper's RCON sender: the message as it is, with its codes.
+            text.push_str(line);
+            return Ok(());
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        if self.colors {
+            text.push_str(line);
+        } else {
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                if c == '§' {
+                    chars.next();
+                } else {
+                    text.push(c);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn push(&self, frame: &dyn crate::CommandFrame, message: &Component) {
@@ -172,8 +231,10 @@ pub struct SourceEntity {
     pub kind: EntityTypeId,
     /// `getScoreboardName`/`getName`: the player name, else the custom name or the type name.
     pub name: String,
-    /// Its display name.
-    pub display: Component,
+    /// `getCustomName` (no players).
+    pub custom: Option<Box<Component>>,
+    /// `getTypeName` when it is not the type's.
+    pub type_name: Option<Box<Component>>,
     /// Eye height above the feet.
     pub eye_height: f64,
 }
@@ -182,6 +243,18 @@ impl SourceEntity {
     /// Whether it is a player.
     pub fn is_player(&self) -> bool {
         self.kind == soulshale_data::entity::ids::PLAYER
+    }
+
+    /// `getDisplayName`, made when asked for.
+    pub fn display(&self, global: &crate::Parts<'_>) -> Component {
+        crate::select::entity_display(
+            global,
+            self.kind,
+            &self.name,
+            self.uuid,
+            self.custom.as_deref(),
+            self.type_name.as_deref(),
+        )
     }
 }
 
@@ -212,6 +285,9 @@ pub struct CommandSource {
     /// The server's handle and operator tools, for the suggestions of the operator commands.
     pub frame: Arc<dyn crate::CommandFrame>,
     pub kind: SourceKind,
+    /// Typed at the server console, unlike what runs as the console for someone else
+    /// (scheduled tasks, plugins).
+    pub attended: bool,
     /// The sender at creation, independent of changes by execute as, at or positioned.
     sender_location: Option<(u128, soulshale_plugin_host::Location)>,
     /// Permission level 0..=4.
@@ -228,6 +304,8 @@ pub struct CommandSource {
     pub anchor: Anchor,
     /// No feedback at all (`withSuppressedOutput`).
     pub silent: bool,
+    /// A plugin of a hosting layer's sandbox runs the line: it turns no plugins on or off.
+    pub sandboxed: bool,
     /// Gets the result of the command (`execute store`, function results).
     pub callback: Callback,
     /// Console sources of parity scenarios: the messages as `msg <network JSON>` and (by
@@ -269,14 +347,17 @@ impl soulshale_command::Source for CommandSource {
         super::items::encode_component(component, value, &self.global()).map(|_| ())
     }
 
+    /// A player gets the names it may see, all with Paper's
+    /// `paper.bypass-visibility.tab-completion`.
     fn online_player_names(&self) -> Vec<String> {
-        self.global()
-            .roster
-            .players
-            .snapshot()
-            .into_iter()
-            .map(|p| p.name)
-            .collect()
+        let global = self.global();
+        let players = &global.roster.players;
+        let bypasses = || self.has_permission_node("paper.bypass-visibility.tab-completion");
+        let shown = match self.uuid() {
+            Some(viewer) if players.hides_any() && !bypasses() => players.visible_to(Uuid(viewer)),
+            _ => players.snapshot(),
+        };
+        shown.into_iter().map(|p| p.name).collect()
     }
 
     fn has_permission_node(&self, node: &str) -> bool {
@@ -413,11 +494,11 @@ impl soulshale_command::Source for CommandSource {
         };
         let inline = json.as_ref();
         let what = match registry {
-            "minecraft:loot_table" => Validated::Table(id, inline),
-            "minecraft:predicate" => Validated::Predicate(id, inline),
-            "minecraft:item_modifier" => Validated::Modifier(id, inline),
-            "minecraft:context_int_provider" => Validated::Int(id, inline),
-            "minecraft:context_float_provider" => Validated::Float(id, inline),
+            names::registry::LOOT_TABLE => Validated::Table(id, inline),
+            names::registry::PREDICATE => Validated::Predicate(id, inline),
+            names::registry::ITEM_MODIFIER => Validated::Modifier(id, inline),
+            names::registry::CONTEXT_INT_PROVIDER => Validated::Int(id, inline),
+            names::registry::CONTEXT_FLOAT_PROVIDER => Validated::Float(id, inline),
             _ => return true,
         };
         game.loot.validates(what, set)
@@ -430,13 +511,13 @@ impl soulshale_command::Source for CommandSource {
             .clone()
             .unwrap_or_else(|| self.global().world.game());
         match registry {
-            "minecraft:loot_table" => return game.loot.contains(id),
-            "minecraft:predicate" => return game.loot.has_predicate(id),
-            "minecraft:item_modifier" => return game.loot.has_modifier(id),
-            "minecraft:context_int_provider" => return game.loot.has_int_provider(id),
-            "minecraft:context_float_provider" => return game.loot.has_float_provider(id),
-            "minecraft:slot_source" => return game.loot.slot_source(id).is_some(),
-            "minecraft:advancement" => {
+            names::registry::LOOT_TABLE => return game.loot.contains(id),
+            names::registry::PREDICATE => return game.loot.has_predicate(id),
+            names::registry::ITEM_MODIFIER => return game.loot.has_modifier(id),
+            names::registry::CONTEXT_INT_PROVIDER => return game.loot.has_int_provider(id),
+            names::registry::CONTEXT_FLOAT_PROVIDER => return game.loot.has_float_provider(id),
+            names::registry::SLOT_SOURCE => return game.loot.slot_source(id).is_some(),
+            names::registry::ADVANCEMENT => {
                 return self.advancements().index(id).is_some();
             }
             _ => {}
@@ -449,7 +530,7 @@ impl soulshale_command::Source for CommandSource {
     }
 
     fn registry_tags(&self, registry: &str) -> Vec<String> {
-        if registry == "minecraft:function" {
+        if registry == names::command_argument_type::FUNCTION {
             return self
                 .global()
                 .systems
@@ -494,7 +575,7 @@ impl soulshale_command::Source for CommandSource {
     }
 
     fn registry_entries(&self, registry: &str) -> Vec<String> {
-        if registry == "minecraft:advancement" {
+        if registry == names::registry::ADVANCEMENT {
             let set = self.advancements();
             return set.iter().map(|(_, a)| a.id.clone()).collect();
         }
@@ -564,7 +645,7 @@ impl CommandSource {
             }
             suggest::TEST_INSTANCES => {
                 builder.suggest_resource_ids(
-                    self.registry_entries("minecraft:test_instance")
+                    self.registry_entries(names::registry::TEST_INSTANCE)
                         .iter()
                         .map(String::as_str),
                 );
@@ -608,7 +689,7 @@ impl CommandSource {
             }
             suggest::TIMELINES => {
                 builder.suggest_resource_ids(
-                    self.registry_entries("minecraft:timeline")
+                    self.registry_entries(names::registry::TIMELINE)
                         .iter()
                         .map(String::as_str),
                 );
@@ -627,6 +708,10 @@ impl CommandSource {
             player,
             world: Some(u32::from(self.world.0)),
             pos: [self.pos.x, self.pos.y, self.pos.z],
+            answer: match &self.kind {
+                SourceKind::Rcon(out) => out.id(),
+                _ => 0,
+            },
         }
     }
 
@@ -660,6 +745,7 @@ impl CommandSource {
             frame,
             sender_location,
             kind,
+            attended: false,
             level,
             world,
             pos,
@@ -667,6 +753,7 @@ impl CommandSource {
             entity: entity.map(Arc::new),
             anchor: Anchor::Feet,
             silent: false,
+            sandboxed: false,
             callback: Callback::Empty,
             feedback: None,
             game: None,
@@ -717,9 +804,9 @@ impl CommandSource {
     }
 
     /// `getDisplayName`: the entity's display name, the player's, or `Server`.
-    pub fn display_name(&self) -> Component {
+    pub fn display_name(&self, global: &crate::Parts<'_>) -> Component {
         if let Some(e) = &self.entity {
-            return e.display.clone();
+            return e.display(global);
         }
         match &self.kind {
             SourceKind::Player { uuid, name, .. } => display_name(name, *uuid),
@@ -745,7 +832,7 @@ impl CommandSource {
                     .players
                     .chat_name(crate::player_list::Uuid(uuid))
             })
-            .unwrap_or_else(|| self.display_name())
+            .unwrap_or_else(|| self.display_name(global))
     }
 
     /// `getTextName`.
@@ -816,10 +903,15 @@ impl CommandSource {
         }
     }
 
+    /// The game rules of the world the command runs in.
+    fn rules<'g>(&self, global: &Parts<'g>) -> &'g soulshale_game::survival::GameRules {
+        &global.world.values(self.world).rules
+    }
+
     /// `CommandSource.acceptsSuccess`: players by `send_command_feedback`, command blocks
     /// that track their output by it too.
     fn accepts_success(&self, global: &Parts<'_>) -> bool {
-        let feedback = || global.world.level.rules().bool(Rule::SEND_COMMAND_FEEDBACK);
+        let feedback = || self.rules(global).bool(Rule::SEND_COMMAND_FEEDBACK);
         match &self.kind {
             SourceKind::Player { .. } => feedback(),
             SourceKind::Console | SourceKind::Rcon(_) => true,
@@ -835,7 +927,7 @@ impl CommandSource {
             SourceKind::Player { .. } => true,
             SourceKind::Server => false,
             SourceKind::CommandBlock(out) => {
-                out.track && global.world.level.rules().bool(Rule::COMMAND_BLOCK_OUTPUT)
+                out.track && self.rules(global).bool(Rule::COMMAND_BLOCK_OUTPUT)
             }
         }
     }
@@ -856,11 +948,11 @@ impl CommandSource {
             return;
         }
         let broadcast =
-            Component::translatable("chat.type.admin", vec![self.display_name(), message])
+            Component::translatable("chat.type.admin", vec![self.display_name(global), message])
                 .color(Color::Named(NamedColor::Gray))
                 .italic(true);
         let (feedback, log_admin) = {
-            let rules = global.world.level.rules();
+            let rules = self.rules(global);
             (
                 rules.bool(Rule::SEND_COMMAND_FEEDBACK),
                 rules.bool(Rule::LOG_ADMIN_COMMANDS),
@@ -954,7 +1046,8 @@ mod tests {
             id: None,
             kind,
             name: String::new(),
-            display: Component::text(""),
+            custom: None,
+            type_name: None,
             eye_height: 1.62,
         }
     }

@@ -14,6 +14,7 @@
 use soulshale_base::math::floor;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_world::entity::{EntityFlags, EntityId, Rotation};
 
 use super::{Goal, block_tags, item_in_tag, st, st_mut};
@@ -41,7 +42,13 @@ pub(super) fn register_goals(m: &mut MobData) {
     let g = &mut m.goals;
     g.add(0, fam(Goal::BreathAir));
     g.add(0, fam(Goal::TryFindWater));
-    g.add(1, fam(Goal::DolphinSwimToTreasure { stuck: false }));
+    g.add(
+        1,
+        fam(Goal::DolphinSwimToTreasure {
+            stuck: false,
+            searching: None,
+        }),
+    );
     g.add(
         2,
         fam(Goal::DolphinSwimWithPlayer {
@@ -107,7 +114,7 @@ pub(super) fn after_tick(t: &mut Tick<'_, '_>) {
     st_mut(t.mob()).moistness -= 1;
     t.core_mut().mark_data_dirty();
     if st(t.mob_ref()).moistness <= 0 {
-        let kind = t.env.types.named("minecraft:dry_out");
+        let kind = t.env.types.dry_out;
         let source = crate::state::damage::DamageSource::of(kind);
         living::hurt_self(t, source, 1.0);
         if !t.exists() {
@@ -149,7 +156,7 @@ pub(super) fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
             ix.ents,
             ix.env,
             ix.target,
-            "minecraft:entity.dolphin.eat",
+            names::sound_event::ENTITY_DOLPHIN_EAT,
             soulshale_protocol::packets::play::clientbound::SoundSource::Neutral,
             1.0,
         );
@@ -204,13 +211,19 @@ fn take_item(t: &mut Tick<'_, '_>, item: EntityId) -> bool {
     {
         return false;
     }
+    if equipment::pickup_event(t, item, true) != equipment::PickupAnswer::Take {
+        return false;
+    }
     let Some(stack) = t.ents.item(item).map(|d| d.stack.clone()) else {
         return false;
     };
     let count = stack.count;
-    let m = t.mob();
-    m.equipment.set(EquipmentSlot::MainHand, stack);
-    m.equipment.set_guaranteed_drop(EquipmentSlot::MainHand);
+    let held = t.mob_ref().equipment.get(EquipmentSlot::MainHand).clone();
+    equipment::spawn_at_location(t, held, 0.0);
+    crate::equip::tick_set_item_slot(t, EquipmentSlot::MainHand, stack);
+    t.mob()
+        .equipment
+        .set_guaranteed_drop(EquipmentSlot::MainHand);
     equipment::broadcast(t);
     equipment::take(t, item, count);
     true
@@ -278,9 +291,11 @@ fn drop_item(t: &mut Tick<'_, '_>) -> bool {
         pickup_delay: 40,
         stack,
     });
-    t.mob()
-        .equipment
-        .set(EquipmentSlot::MainHand, crate::item::ItemStack::default());
+    crate::equip::tick_set_item_slot(
+        t,
+        EquipmentSlot::MainHand,
+        crate::item::ItemStack::default(),
+    );
     equipment::broadcast(t);
     true
 }
@@ -451,7 +466,9 @@ fn follow_ridden_tick(
 pub(super) fn can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
     match g {
         Goal::BreathAir => t.mob_ref().air < 140,
-        Goal::TryFindWater => t.on_ground() && !is_water(t.level.block(t.block_pos())),
+        Goal::TryFindWater => {
+            t.on_ground() && !crate::physics::is_water_source(t.level.block(t.block_pos()))
+        }
         Goal::DolphinSwimToTreasure { .. } => st(t.mob_ref()).got_fish && t.mob_ref().air >= 100,
         Goal::DolphinSwimWithPlayer { player, .. } => {
             *player = swimming_player(t);
@@ -512,10 +529,10 @@ pub(super) fn can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
 /// The structures of the tag `#minecraft:dolphin_located` (`#ocean_ruin` and `#shipwreck`) of
 /// the Vanilla data pack.
 const DOLPHIN_LOCATED: &[&str] = &[
-    "minecraft:ocean_ruin_cold",
-    "minecraft:ocean_ruin_warm",
-    "minecraft:shipwreck",
-    "minecraft:shipwreck_beached",
+    names::worldgen::structure::OCEAN_RUIN_COLD,
+    names::worldgen::structure::OCEAN_RUIN_WARM,
+    names::worldgen::structure::SHIPWRECK,
+    names::worldgen::structure::SHIPWRECK_BEACHED,
 ];
 
 /// `player.addEffect(new MobEffectInstance(DOLPHINS_GRACE, 100), dolphin)`.
@@ -539,7 +556,10 @@ fn dolphins_grace(t: &mut Tick<'_, '_>, player: EntityId) {
 
 pub(super) fn can_continue(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
     match g {
-        Goal::DolphinSwimToTreasure { stuck } => {
+        Goal::DolphinSwimToTreasure { stuck, searching } => {
+            if searching.is_some() {
+                return t.mob_ref().air >= 100;
+            }
             let Some(pos) = st(t.mob_ref()).treasure_pos else {
                 return false;
             };
@@ -579,12 +599,13 @@ pub(super) fn start(t: &mut Tick<'_, '_>, g: &mut Goal) {
             let p = t.pos();
             let (x0, y0, z0) = (floor(p.x - 2.0), floor(p.y - 2.0), floor(p.z - 2.0));
             let (x1, y1, z1) = (floor(p.x + 2.0), t.block_pos().y, floor(p.z + 2.0));
+            // `BlockPos.betweenClosed`: x fastest, then y, then z.
             let mut found = None;
-            'search: for y in y0..=y1 {
-                for z in z0..=z1 {
+            'search: for z in z0..=z1 {
+                for y in y0..=y1 {
                     for x in x0..=x1 {
                         let pos = BlockPos::new(x, y, z);
-                        if is_water(t.level.block(pos)) {
+                        if crate::physics::is_water_source(t.level.block(pos)) {
                             found = Some(pos);
                             break 'search;
                         }
@@ -596,33 +617,11 @@ pub(super) fn start(t: &mut Tick<'_, '_>, g: &mut Goal) {
                 t.move_ctl().set_wanted_position(at, 1.0);
             }
         }
-        Goal::DolphinSwimToTreasure { stuck } => {
+        Goal::DolphinSwimToTreasure { stuck, searching } => {
             *stuck = false;
+            *searching = None;
             t.nav().stop();
-            // `findNearestMapStructure(#dolphin_located, pos, 50, false)`; switched off
-            // (`performance.structure-searches.dolphin-treasure-search`) as if none were found.
-            let found = t
-                .level
-                .settings
-                .structure_searches
-                .dolphin_treasure
-                .then(|| {
-                    crate::level::locate::nearest_named(
-                        t.level,
-                        crate::hooks::HookWorld::split(t.level, t.ents),
-                        DOLPHIN_LOCATED,
-                        t.block_pos(),
-                        50,
-                    )
-                })
-                .flatten();
-            if let Some(pos) = found {
-                st_mut(t.mob()).treasure_pos = Some(pos);
-                let id = t.id;
-                living::entity_event(t, id, 38);
-            } else {
-                *stuck = true;
-            }
+            search_treasure(t, stuck, searching);
         }
         Goal::DolphinSwimWithPlayer {
             player: Some(p), ..
@@ -640,7 +639,7 @@ pub(super) fn start(t: &mut Tick<'_, '_>, g: &mut Goal) {
         Goal::DolphinMoveToItem { cooldown } => {
             if let Some((_, pos)) = first_item(t) {
                 nav::move_to_entity(t, pos, 1, f64::from(1.2_f32));
-                kinds::play_sound(t, "minecraft:entity.dolphin.play", 1.0, 1.0);
+                kinds::play_sound(t, names::sound_event::ENTITY_DOLPHIN_PLAY, 1.0, 1.0);
             }
             *cooldown = 0;
         }
@@ -660,7 +659,11 @@ pub(super) fn start(t: &mut Tick<'_, '_>, g: &mut Goal) {
 
 pub(super) fn stop(t: &mut Tick<'_, '_>, g: &mut Goal) {
     match g {
-        Goal::DolphinSwimToTreasure { stuck } => {
+        Goal::DolphinSwimToTreasure { stuck, searching } => {
+            if searching.take().is_some() {
+                // It keeps its fish and searches again.
+                return;
+            }
             let p = t.pos();
             let reached = st(t.mob_ref()).treasure_pos.is_some_and(|pos| {
                 let at = BlockPos::containing(f64::from(pos.x), p.y, f64::from(pos.z));
@@ -723,7 +726,7 @@ pub(super) fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
                 *breached = is_water(t.level.block(t.block_pos()));
             }
             if *breached && !already {
-                kinds::play_sound(t, "minecraft:entity.dolphin.jump", 1.0, 1.0);
+                kinds::play_sound(t, names::sound_event::ENTITY_DOLPHIN_JUMP, 1.0, 1.0);
             }
             let v = t.velocity();
             let rot = t.core().rot();
@@ -745,7 +748,13 @@ pub(super) fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
         Goal::DolphinPlayWithItems { .. } => {
             drop_item(t);
         }
-        Goal::DolphinSwimToTreasure { stuck } => swim_to_treasure(t, stuck),
+        Goal::DolphinSwimToTreasure { stuck, searching } => {
+            if searching.is_some() {
+                search_treasure(t, stuck, searching);
+            } else {
+                swim_to_treasure(t, stuck);
+            }
+        }
         Goal::FollowRidden {
             following,
             recalc,
@@ -753,6 +762,40 @@ pub(super) fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
             ..
         } => follow_ridden_tick(t, *following, recalc, in_direction),
         _ => {}
+    }
+}
+
+/// The search of `DolphinSwimToTreasureGoal.start`: `searching` while it runs beside the tick.
+fn search_treasure(t: &mut Tick<'_, '_>, stuck: &mut bool, searching: &mut Option<BlockPos>) {
+    use crate::map::search::{Nearest, nearest};
+    // `findNearestMapStructure(#dolphin_located, pos, 50, false)`; switched off
+    // (`performance.structure-searches.dolphin-treasure-search`) as if none were found.
+    let at = searching.unwrap_or_else(|| t.block_pos());
+    let found = if t.level.settings.structure_searches.dolphin_treasure {
+        match nearest(t.level, t.id, DOLPHIN_LOCATED, at, 50) {
+            Nearest::Searching => {
+                *searching = Some(at);
+                return;
+            }
+            Nearest::Found(found) => found,
+            Nearest::InTick => crate::level::locate::nearest_named(
+                t.level,
+                crate::hooks::HookWorld::split(t.level, t.ents),
+                DOLPHIN_LOCATED,
+                at,
+                50,
+            ),
+        }
+    } else {
+        None
+    };
+    *searching = None;
+    if let Some(pos) = found {
+        st_mut(t.mob()).treasure_pos = Some(pos);
+        let id = t.id;
+        living::entity_event(t, id, 38);
+    } else {
+        *stuck = true;
     }
 }
 

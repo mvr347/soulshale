@@ -25,6 +25,10 @@ use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_data::entity::ids as entity_ids;
 use soulshale_world::entity::{EntityFlags, EntityId, NewEntity};
 
+use crate::contact_inside::Movement;
+use crate::entity_fire as fire;
+use soulshale_base::random::RandomSource;
+
 use super::{can_be_replaced, drops, fluid, is_fire};
 use crate::level_view::LevelView;
 use crate::state::Level;
@@ -356,7 +360,7 @@ pub fn tick_until_hurt(
 fn tick_move(level: &mut Level, id: EntityId) -> Option<Resume> {
     let data = level.entities.falling_block(id).cloned()?;
     if data.state.is_air() {
-        level.entities.despawn(id);
+        level.despawn_for(id, crate::gameplay_actions::remove_cause::DESPAWN);
         return None;
     }
     let time = data.time + 1;
@@ -444,6 +448,7 @@ fn tick_move(level: &mut Level, id: EntityId) -> Option<Resume> {
             new_pos,
         )];
         velocity = inside_blocks(level, id, dims, &way, velocity);
+        burn(level, id, &way);
         if !level.entities.store.contains(id) {
             return None;
         }
@@ -608,6 +613,8 @@ struct Landing {
 /// lets it fall on. Returns whether the entity was removed (with [`Landing::keep`]: would
 /// have been) and its velocity.
 fn land(level: &mut Level, id: EntityId, l: Landing) -> (bool, Vec3) {
+    // `DESPAWN` once it is a block again, `DROP` when it breaks or expires.
+    use crate::gameplay_actions::remove_cause::{DESPAWN, DROP};
     let Landing {
         mut velocity,
         from,
@@ -616,12 +623,9 @@ fn land(level: &mut Level, id: EntityId, l: Landing) -> (bool, Vec3) {
         time,
         keep,
     } = l;
-    // Bukkit's removal cause of a landed falling block: `DESPAWN`.
-    let remove = |level: &mut Level| {
+    let remove = |level: &mut Level, cause: u32| {
         if !keep {
-            level
-                .entities
-                .despawn_for(id, crate::gameplay_actions::remove_cause::DESPAWN);
+            level.despawn_for(id, cause);
         }
     };
     let Some(data) = level.entities.falling_block(id).cloned() else {
@@ -655,7 +659,7 @@ fn land(level: &mut Level, id: EntityId, l: Landing) -> (bool, Vec3) {
             if data.drop_item && level.settings.entity_drops {
                 drops::spawn_block_item(level, new_pos, block);
             }
-            remove(level);
+            remove(level, DROP);
             removed = true;
         }
     } else {
@@ -664,7 +668,7 @@ fn land(level: &mut Level, id: EntityId, l: Landing) -> (bool, Vec3) {
         if current.is(ids::MOVING_PISTON) {
             // A block moved by a piston: the entity stays for another tick.
         } else if data.cancel_drop {
-            remove(level);
+            remove(level, DESPAWN);
             removed = true;
             on_broken_after_fall(level, data.state, block_pos, new_pos, id);
         } else {
@@ -682,25 +686,28 @@ fn land(level: &mut Level, id: EntityId, l: Landing) -> (bool, Vec3) {
                 if !crate::hook_events::change_block_in(level, id, block_pos, state) {
                     // Bukkit's `EntityChangeBlockEvent` cancelled: the entity goes, no block,
                     // no drop.
-                    remove(level);
+                    if !keep {
+                        level.entities.note_remains(id, false);
+                    }
+                    remove(level, DESPAWN);
                     removed = true;
                 } else if level.set_block_and_update(block_pos, state) {
                     landed_packets(level, id, block_pos);
-                    remove(level);
+                    remove(level, DESPAWN);
                     removed = true;
                     on_land(level, block_pos, state, current);
-                    if let Some(extra) = &data.block_data {
+                    if let Some(extra) = &*data.block_data {
                         merge_block_data(level, block_pos, state, extra);
                     }
                 } else if data.drop_item && level.settings.entity_drops {
                     // A block that could not be set stays an entity unless it drops.
-                    remove(level);
+                    remove(level, DROP);
                     removed = true;
                     on_broken_after_fall(level, data.state, block_pos, new_pos, id);
                     drops::spawn_block_item(level, new_pos, block);
                 }
             } else {
-                remove(level);
+                remove(level, DROP);
                 removed = true;
                 if data.drop_item && level.settings.entity_drops {
                     on_broken_after_fall(level, data.state, block_pos, new_pos, id);
@@ -726,9 +733,7 @@ fn merge_block_data(
     let Some(mut merged) = level.block_entity_nbt(pos) else {
         return;
     };
-    for (key, tag) in extra.iter() {
-        merged.insert(key, tag.clone());
-    }
+    merged.insert_all(extra);
     level.load_block_entity_nbt(pos, &merged);
 }
 
@@ -961,7 +966,8 @@ fn collide_with_snow(
 }
 
 /// `FallingBlockEntity.tick` after placing the block: `block_update` and
-/// `add_transient_block` of the new state to the players tracking the entity, so the client
+/// `add_transient_block` of the new state to the players tracking the entity
+/// (`sendToTrackingPlayers`, so not to players beyond their view distance), so the client
 /// shows the block before the entity disappears.
 fn landed_packets(level: &mut Level, id: EntityId, pos: BlockPos) {
     use soulshale_protocol::packets::play::clientbound::{AddTransientBlock, BlockUpdate};
@@ -969,26 +975,19 @@ fn landed_packets(level: &mut Level, id: EntityId, pos: BlockPos) {
         return;
     };
     let state = i32::from(level.block(pos).0);
-    let range = f64::from(tracking_range());
-    let out = level.output();
-    out.push_nearby((
-        at,
-        range,
+    // The entity is discarded right after, before the delivery: tracked at its last place.
+    for packet in [
         soulshale_protocol::SharedPacket::of(&BlockUpdate { pos, state }),
-    ));
-    out.push_nearby((
-        at,
-        range,
         soulshale_protocol::SharedPacket::of(&AddTransientBlock { pos, state }),
-    ));
-}
-
-/// The tracking range of falling blocks in blocks (`clientTrackingRange(10)`).
-fn tracking_range() -> u32 {
-    entity_ids::FALLING_BLOCK
-        .info()
-        .tracking_range
-        .saturating_mul(16)
+    ] {
+        level
+            .tracking_effects
+            .push(crate::output::Effect::TrackingAt {
+                entity: id,
+                pos: at,
+                packet,
+            });
+    }
 }
 
 /// `FallingBlockEntity.addAdditionalSaveData`: the keys of a falling block's own data.
@@ -1000,7 +999,7 @@ pub fn save_data(d: &FallingBlockData, out: &mut soulshale_nbt::Compound) {
     out.insert("HurtEntities", d.hurt_entities);
     out.insert("FallHurtAmount", Tag::Float(d.fall_hurt_amount));
     out.insert("FallHurtMax", Tag::Int(d.fall_hurt_max));
-    if let Some(c) = &d.block_data {
+    if let Some(c) = &*d.block_data {
         out.insert("TileEntityData", Tag::Compound(c.as_ref().clone()));
     }
     out.insert("CancelDrop", d.cancel_drop);
@@ -1031,8 +1030,64 @@ pub fn load_data(
     d.fall_hurt_max = get_int(tag, "FallHurtMax").unwrap_or(40);
     d.cancel_drop = tag.get_bool_or("CancelDrop", false);
     d.fall_distance = get_double(tag, "fall_distance").unwrap_or(0.0);
-    d.block_data = match tag.get("TileEntityData") {
+    *d.block_data = match tag.get("TileEntityData") {
         Some(soulshale_nbt::Tag::Compound(c)) => Some(Box::new(c.clone())),
         _ => None,
     };
+}
+
+/// The fire of a falling block on `way`: blocks and rain act on it, but without a `baseTick`
+/// it never burns down and clients see no flame.
+fn burn(level: &mut Level, id: EntityId, way: &[Movement]) {
+    let Some(mut count) = fire::changed(&level.entities, id) else {
+        return;
+    };
+    let Some(e) = level.entities.store.get(id) else {
+        return;
+    };
+    let (pos, top, dims) = (e.pos(), e.aabb().max_y, e.dims());
+    let inside = crate::contact_blocks::inside_blocks(
+        &level.view(),
+        crate::contact_blocks::fluid_facts(),
+        dims,
+        false,
+        way,
+        |_| {},
+    );
+    let previous = count;
+    let mut out = Vec::new();
+    fire::steps(&mut count, inside.steps(), |step| {
+        out.push((step.melt_snow, step.cauldron));
+    });
+    for (snow, cauldron) in out {
+        if let Some(snow) = snow
+            && level.settings.mob_griefing
+            && crate::hook_events::change_block_in(level, id, snow, BlockState::AIR)
+        {
+            level.destroy_block(snow, false, None);
+        }
+        if let Some(cauldron) = cauldron {
+            super::cauldron::burning_inside(level, cauldron);
+        }
+    }
+    let rain = count > 0 && fire::in_rain(level, pos, top);
+    if fire::settle(&mut count, previous, rain) {
+        let pitch = {
+            let random = level.random();
+            1.6 + (random.next_float() - random.next_float()) * 0.4
+        };
+        level.play_sound(
+            None,
+            pos.x,
+            pos.y,
+            pos.z,
+            super::sound_id(soulshale_data::names::sound_event::ENTITY_GENERIC_EXTINGUISH_FIRE),
+            crate::output::SOUND_NEUTRAL,
+            0.7,
+            pitch,
+        );
+    }
+    if level.entities.store.contains(id) {
+        fire::set_ticks(&mut level.entities, id, count);
+    }
 }

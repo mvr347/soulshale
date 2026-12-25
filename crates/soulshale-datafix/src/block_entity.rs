@@ -5,6 +5,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use std::sync::LazyLock;
+
 use soulshale_data::registry::qualify;
 use soulshale_nbt::{Compound, Tag};
 
@@ -224,7 +226,7 @@ pub(super) fn step(c: &mut Compound, key: i32) {
         5002_0 if id == "minecraft:sign" || id == "minecraft:hanging_sign" => {
             c.insert("allow_op_features", true);
         }
-        _ => super::legacy::block_entity(c, key),
+        _ => {}
     }
 }
 
@@ -439,27 +441,32 @@ fn banner_layer(layer: &mut Compound) {
     layer.remove("Color");
 }
 
+/// [`TRIAL_CHAMBER_CONFIGS`], parsed once with the first trial spawner: that costs far more than a
+/// comparison. The key, the normal config and the forms the ominous one is stored in.
+static CONFIGS: LazyLock<Vec<(&str, Tag, [Tag; 3])>> = LazyLock::new(|| {
+    TRIAL_CHAMBER_CONFIGS
+        .iter()
+        .filter_map(|(key, normal, ominous)| {
+            let normal = soulshale_nbt::snbt::parse(normal).ok()?;
+            let ominous = soulshale_nbt::snbt::parse(ominous).ok()?;
+            let merged = merge(&normal, &ominous);
+            let without_defaults = remove_defaults(&merged);
+            Some((*key, normal, [ominous, merged, without_defaults]))
+        })
+        .collect()
+});
+
 /// `TrialSpawnerConfigInRegistryFix`: the configs of Vanilla's trial chambers become references
 /// into the `trial_spawner` registry.
 fn trial_spawner_registry(c: &mut Compound) {
     let (Some(normal), Some(ominous)) = (c.get("normal_config"), c.get("ominous_config")) else {
         return;
     };
-    for (key, normal_snbt, ominous_snbt) in TRIAL_CHAMBER_CONFIGS {
-        let (Ok(normal_tag), Ok(ominous_tag)) = (
-            soulshale_nbt::snbt::parse(normal_snbt),
-            soulshale_nbt::snbt::parse(ominous_snbt),
-        ) else {
-            continue;
-        };
-        if !tag_eq(normal, &normal_tag) {
-            continue;
-        }
-        let merged = merge(&normal_tag, &ominous_tag);
-        let without_defaults = remove_defaults(&merged);
-        if [ominous_tag, merged, without_defaults]
-            .iter()
-            .any(|candidate| tag_eq(ominous, candidate))
+    for (key, normal_tag, candidates) in CONFIGS.iter() {
+        if tag_eq(normal, normal_tag)
+            && candidates
+                .iter()
+                .any(|candidate| tag_eq(ominous, candidate))
         {
             c.insert("normal_config", format!("{key}/normal"));
             c.insert("ominous_config", format!("{key}/ominous"));
@@ -563,6 +570,20 @@ pub(super) fn chunk(root: &mut Compound, dimension: &str, cx: Ctx) {
             5116_0 => super::noise_biomes::chunk(root),
             5122_0 => blending_data_26_4(root, dimension),
             5123_0 => fluid_names(root, cx),
+            // `ClearLevelChunkHeightmapsFix` (26.4.1): 26.4 could save unprimed final
+            // heightmaps; without them they are primed from the blocks when the chunk loads.
+            5138_0 => {
+                if let Some(heightmaps) = compound_mut(root, "Heightmaps") {
+                    for kind in [
+                        "WORLD_SURFACE",
+                        "OCEAN_FLOOR",
+                        "MOTION_BLOCKING",
+                        "MOTION_BLOCKING_NO_LEAVES",
+                    ] {
+                        heightmaps.remove(kind);
+                    }
+                }
+            }
             _ => {}
         }
     }

@@ -5,6 +5,7 @@
 //! cargo xtask vanilla export <dir>
 //! cargo xtask version check
 //! cargo xtask version update <version> [--final [--allow-snapshot]] [--bulk] [--no-test]
+//! cargo xtask version guard (--since <rev> | --all) [--list]
 //! cargo xtask multiversion add <version>
 //! cargo xtask multiversion real-clients [--versions a,b] [--jobs N] [--port N] [--binary FILE]
 //! cargo xtask multiversion client-parity [--versions a,b] [--jobs N] [--port N] [--shard i/n]
@@ -14,6 +15,7 @@
 //! cargo xtask golden bless <scenario>...
 //! cargo xtask vectors
 //! cargo xtask place-tags
+//! cargo xtask keys
 //! cargo xtask parity fuzz [--seed N] [--count N] [--minutes N] [--adopt]
 //! cargo xtask parity replay <recording dir | port:name | port:latest>... [--ticks N]
 //! cargo xtask parity kit <dir>
@@ -38,7 +40,7 @@
 //! cargo xtask loadtest weak [--minutes <n>] [--binary <file>] [--rule <key>=<value>]... [--small] [--expect-view-distance <n>] [--hold-view-distance <n>] [--max-owned-mib <n>]
 //! cargo xtask bench all|<scenario>... [--servers <a,b>] [--publish] [--no-deploy] [--repeat <n>]
 //! cargo xtask bench list | report | publish <time|latest|results.json>
-//! cargo xtask bench gate <results.json> [--baseline <latest.json>] [--history <history.json>] [--steps <done.txt>] [--present-only | --scenarios <a,b>]
+//! cargo xtask bench gate <results.json> [--baseline <latest.json>] [--history <history.json>] [--earlier <steps.json>] [--steps <done.txt>] [--present-only | --scenarios <a,b>]
 //! cargo xtask bench commands <scenario>
 //! cargo xtask bench pins [<minecraft version>]
 //! cargo xtask lints [--since <rev> | --target <triple> -p <package>...] | affected <rev> | unsafe-count | platform-check [--where <crate dir>]
@@ -72,6 +74,7 @@ mod crate_map;
 mod data;
 mod devenv;
 mod docker;
+mod duplicates;
 mod egg;
 mod facade_check;
 mod golden;
@@ -79,12 +82,15 @@ mod host_locks;
 mod ident_check;
 mod idlecpu;
 mod joinstall;
+mod keys;
 mod layer_check;
 mod lightcheck;
 mod lints;
 mod loadtest;
 mod merge;
 mod microbench;
+mod names_check;
+mod owner_waits;
 mod parity;
 mod parity_farms;
 mod parity_fluids;
@@ -95,9 +101,12 @@ mod realclients;
 mod robustness;
 mod roundtrip;
 mod size;
+mod split_reads;
+mod toml_check;
 mod unsafe_count;
 mod vectors;
 mod version;
+mod version_guard;
 mod weak;
 mod web;
 mod web_bundle;
@@ -136,7 +145,15 @@ pub const USAGE: &str = "usage:
       change report target/version/<version>/change-report.md (protocol, packet fields,
       registries, blocks, items, entities, data pack, goldens, failing tests, affected code
       areas, hand work checklist). --final does it in this checkout instead (only for
-      releases): the real switch. --no-test skips the tests.
+      releases): the real switch, which fails while a test fails. --no-test skips the
+      workspace tests; with --final the version-dependent ones (`version guard --all`) still
+      run.
+  cargo xtask version guard (--since <rev> | --all) [--list]
+      The tests that depend on the pinned version, the data version, the data fixes and the
+      data recorded from Vanilla (golden chunks, goldens, packet vectors, divergence lists),
+      for a change since <rev> that touches any of them; nothing for any other change. A
+      changed scenario golden or divergence list runs only its scenario. --all runs every
+      such suite, --list only prints them. The quick check runs it (#1692).
   cargo xtask multiversion add <version>...
       Extract older versions (releases or snapshots, 1.20.5 and later; obfuscated jars are
       remapped with Mojang's mappings) and keep what the multi-version layer needs to translate
@@ -148,7 +165,7 @@ pub const USAGE: &str = "usage:
                                         [--binary FILE] [--profile P] [--work DIR] [--cache DIR]
       Real Minecraft Java clients against a local server built from this checkout (offline
       mode, RCON on port + 1; default port 25570): the supported older versions 1.20.1, 1.20.2,
-      1.20.4, 1.20.6, 1.21.1, 1.21.4, 1.21.5, 1.21.8, 26.1.2, 26.2, 26.3 and the current 26.4. Each
+      1.20.4, 1.20.6, 1.21.1, 1.21.4, 1.21.5, 1.21.8, 26.1.2, 26.2, 26.3, 26.4 and the server's own. Each
       client is downloaded from Mojang into <cache> (default the data cache's clients/, never
       the repository), runs in its own Xvfb display with software OpenGL and is played with
       xdotool: join, walk, break and place a block, inventory, chest, chat, /tp, nether
@@ -336,6 +353,9 @@ pub const USAGE: &str = "usage:
   cargo xtask place-tags
       Rewrite the built-in block tag lists (block ids) of
       crates/soulshale-game/src/block/place/tags.rs from the pinned version's data pack.
+  cargo xtask keys
+      Rewrite the plugin SDK's Vanilla names (crates/soulshale-keys/names.txt) from the
+      pinned version's data; names it no longer has stay, marked removed.
   cargo xtask golden bless <scenario>...|all
       Run the scenarios in Soulshale and store their traces as the expected goldens in
       crates/soulshale-test/goldens/blessed/ (intended differences, non-vanilla profiles).
@@ -378,17 +398,19 @@ pub const USAGE: &str = "usage:
       of `docker`, and check that the server starts and answers a status ping on port 30950.
   cargo xtask loadtest [--server soulshale|paper|folia|both] [--steps 50,100@<movement>,...]
                        [--movement <movement>] [--hold <s>] [--settle <s>]
-                       [--join-rate <per s>] [--chat <s>]
+                       [--join-rate <per s>] [--chat <s>] [--chat-mix]
                        [--view-distance <n>] [--release] [--no-deploy] [--no-gate]
                        [--limits 4c8g|10c8g|3c6g|2c4g|1c1g] [--rule <key>=<value>]...
                        [--fresh-players] [--fresh-world] [--binary <file>]
                        [--plugin <dir> [--plugin-set <toml line>]...]...
+                       [--bukkit <jar>]... [--layer <dir>] [--scenario plugin-writes]
       Scaling benchmark: tools/loadbot bots against soulshale@30901 (deployed from this
       checkout) and the Paper reference paper-loadtest on 30900, both offline mode on the
       benchmark server (SOULSHALE_BENCH_HOST) and only running
       during the run; the bots run there too, on the CPUs the server's profile leaves free. Steps default to 50,100,250,500,1000,2000,5000,
       each held 60 s after --settle seconds (default 0); chat is off by default (--chat sets
-      seconds between messages per bot). The server runs under the fixed hardware profile
+      seconds between messages per bot; --chat-mix makes every chat turn a chat message, `/list` or
+      a plugin message on `bench:ping` at random, e.g. for tools/input-bench). The server runs under the fixed hardware profile
       --limits (default 4c8g: 4 pinned CPUs, 8 GiB; 10c8g: 10 CPUs, 8 GiB; 1c1g: 1 CPU,
       1 GiB); every result records
       the test server's hardware and the host load, and runs on an overloaded host (load per
@@ -397,7 +419,9 @@ pub const USAGE: &str = "usage:
       must not decrease): random (walk around the spawn) or straight:<speed>[:<turn s>],
       straight flight at y 300 in a random direction per bot at <speed> blocks/s or a preset
       (walk 4.317, sprint 5.612, elytra 33.5, boat 72.7), optionally turning every <turn s>;
-      spread:<radius> (fly to a random point within the radius and stay) or still. Flying
+      spread:<radius> (fly to a random point within the radius and stay), still, or
+      worlds:<s> (a change of world between the overworld and the Nether every <s> seconds by
+      command, the load of portal travel; the bots are made op) or any other loadbot movement. Flying
       bots, like the game client, do not move into chunks they have not received.
       E.g. --steps 50,50@straight:boat:30. Steps also report chunks/s received by the bots,
       holes (missing chunks within 2 chunks of a bot), teleports (rejected moves), the
@@ -405,14 +429,26 @@ pub const USAGE: &str = "usage:
       Writes target/loadtest/<time>/{soulshale,paper}.json, report.md and chart.svg, keeps
       results of clean checkouts under /opt/soulshale/bench/results on the test server and
       fails when p95 MSPT or RSS per player of a step is more than 10 % above the median of
-      the last 5 runs on the same hardware and limits (--no-gate skips the check). --rule sets a rule of soulshale.toml for
-      the Soulshale instance of this run (e.g. performance.region-threading.enabled=true);
+      the last 5 runs with the same start mode, hardware and limits (--no-gate skips the
+      check). --rule sets a rule of soulshale.toml for
+      the Soulshale instance of this run (e.g. performance.parallel-chunk-ticks.enabled=true);
       such runs are experiments: no regression check, not kept as a baseline.
       --binary deploys that server binary instead of building one (before/after comparisons).
       --plugin installs a plugin folder on soulshale@30901 for the run and removes it
       afterwards: plugin.toml, the library it names (from the folder, or built from the
       folder's crate, e.g. tools/packet-bench) and config.toml with each --plugin-set line set (e.g. --plugin-set 'mode = \"receiver\"').
-      Runs with --plugin or --binary are not kept in the results history. --fresh-players
+      --bukkit puts a Bukkit plugin jar into the plugins directory for the run (the server
+      sets up the released Open Bukkit Layer itself; --layer installs that layer build, the
+      files of plugins/openbukkit/, instead) and removes jars, layer and plugin data afterwards.
+      --scenario plugin-writes runs the layer's write-load plugin (--bukkit <layer
+      checkout>/build/dist/plugins/WriteLoad.jar, built by its scripts/build.sh) under
+      survival bots (default steps 50,100,200): it writes from move, interact, place, break and
+      damage events, a synchronous task, and an asynchronous task and an overworld listener
+      into the Nether; failed writes are counted, not fatal. Every step records `plugin`:
+      callbacks and writes per second, the share of failed writes (with the top messages) and
+      the callback time (mean, p50, p99, ms per second), per kind and in total; MSPT has its
+      stddev (tick jitter).
+      Runs with --plugin, --bukkit or --binary are not kept in the results history. --fresh-players
       deletes the players soulshale@30901 saved, so the bots start at the spawn and not where
       an earlier run (e.g. a bench spread scenario) left them. --fresh-world deletes the
       server's world first (a new world with the shared seed for every run).
@@ -471,17 +507,30 @@ pub const USAGE: &str = "usage:
       marked unreliable like an overloaded one. Comparisons use the median of the last 3
       reliable runs as their base.
   cargo xtask ab <A> <B> [--rounds <n>] [--until <pct> [--max-rounds <n>]] [--a-rule <k=v>]...
-                 [--b-rule <k=v>]... [--host <host>] -- loadtest <args> | bench <scenario>... <args>
-                 | pregen [--workers <n,...>] [--radius <blocks,...>] [--cpus <list>|auto]
+                 [--b-rule <k=v>]... [--a-layer <dir>] [--b-layer <dir>] [--host <host>]
+                 -- loadtest <args> | bench <scenario>... <args>
+                 | pregen [--workers <n,...>] [--radius <blocks,...>] [--cpus <list>|auto] [--chunky]
+                   [--chunky-working <n,...>] [--b-layer <dir>] [--generator <name>=<file.soul>]
+                   [--trace]
                  | micro -p <package> --bench <name> [<filter>] [--rounds <n>]
       Before/after comparison of two server builds on the first free A/B machine
       (SOULSHALE_AB_HOST, SOULSHALE_NIGHTLY_HOST outside its reserved window,
       or just the machine selected by --host). A and B always run on the
       same machine; the summary names it and its noise (A/A spread). <A> and <B> are git
-      revisions (built with release-fast in the worktree target/ab/tree on the build box through
-      buildbox-run, here when the box is not available; cached per commit in target/ab/bin) or
+      revisions (built with release-fast, for a loadtest with the published allocator
+      (release-allocator), in the worktree target/ab/tree on the build box through
+      buildbox-run, here when the box is not available, or taken from soulshale-bin, the
+      machine's store of finished programs, where it exists; cached per commit in target/ab/bin) or
       server binaries. --a-rule/--b-rule add a server rule to one side only (loadtest --rule),
-      so A and B may be the same build with different rules. --until <pct> is the stopping
+      so A and B may be the same build with different rules; --a-layer/--b-layer give one side
+      an Open Bukkit Layer build (loadtest --layer, for its --bukkit plugins). A loadtest with
+      --scenario plugin-writes also compares MSPT p99, the tick jitter and the plugin's callback
+      time, writes per second and failed writes. A loadtest pair compares the RAM of the servers
+      as released: jemalloc on x86-64. Its summary shows the RSS as measured and, since every run
+      loads another amount of chunks by chance, at equal loaded chunks (analysis of covariance
+      over the runs, with its 95 % interval; give at least --rounds 3; outside the --until
+      rule). Older summaries, those without an allocator line, measured glibc's RAM: not
+      comparable. --until <pct> is the stopping
       rule: after --rounds rounds (default 2), one more round at a time until the 95 %
       confidence interval of every compared value (B vs A) is within ±<pct> % of A, at most
       --max-rounds (default 8). Waits for every machine's benchmark lock at once and holds the
@@ -511,7 +560,15 @@ pub const USAGE: &str = "usage:
       of the first five physical cores), a warm-up area, then a square of --radius blocks
       (default 1024) per --workers count (default 1,4); compares chunks/s, CPU ms per chunk and
       peak RSS; revisions are built with release and the published allocator
-      (release-allocator), so a pregen pair compares the published build.
+      (release-allocator), so a pregen pair compares the published build. --chunky also
+      pregenerates the same areas with the Bukkit plugin Chunky (Modrinth, cached; plugin chunk
+      requests through the Open Bukkit Layer the server sets up itself, so the machine needs
+      internet; its peak RSS includes the JVM); --chunky-working <n,...> adds Chunky runs with
+      that many chunks in flight (Chunky's chunky.maxWorkingCount, default 64 here);
+      --generator <name>=<file.soul> generates both sides' overworld with that native plugin's
+      generator plugin:<name>; --b-layer <dir> installs that layer build (the files of plugins/openbukkit/) for side B's
+      Chunky runs instead of the released layer; --trace adds each run's memory over time
+      (a sample a second: RSS, memory parts, loaded chunks, entities, chunk work, JVM heap).
       `micro` runs one micro bench binary (tools/microbench) of both revisions (release-fast,
       all features of the package) pinned to one thread of every physical core but the first,
       500 ms per benchmark, 6 rounds unless --rounds; compares each benchmark's median time per
@@ -537,7 +594,8 @@ pub const USAGE: &str = "usage:
       Prints the console commands of a command-built scenario (the observer's teleport first),
       to build it on a local server for profiling.
   cargo xtask bench gate <results.json> [--baseline <latest.json>] [--history <history.json>]
-                        [--steps <done.txt>] [--present-only | --scenarios <a,b>]
+                        [--earlier <steps.json>] [--steps <done.txt>]
+                        [--present-only | --scenarios <a,b>]
       Whether a finished run is normal enough to be published without review (#762): every
       scenario on every server measured, no crash or timeout (also no failed step in the
       series' done.txt), no new failure, no new failed bot logins, no overloaded host, repeated
@@ -545,8 +603,10 @@ pub const USAGE: &str = "usage:
       MSPT p95 of every step both measured) within band_percent of the published run (default
       baseline benchmarks/results/latest.json), and no Soulshale headline or MSPT more than
       regression_percent worse than the median of its last 3 runs in the history (default
-      benchmarks/results/history.json); thresholds in benchmarks/gate.toml. --present-only checks only the scenarios in the run (the 1c1g
-      runs); --scenarios only these, each of which must be in the run (a night measures a few
+      benchmarks/results/history.json); thresholds in benchmarks/gate.toml. --earlier: the
+      results of earlier steps of the series (a JSON array), whose span judges the metrics of
+      `[span]`; runs from before a change of the measuring method are never compared with runs
+      after it. --present-only checks only the scenarios in the run (the 1c1g runs); --scenarios only these, each of which must be in the run (a night measures a few
       sections of the series, #896). Prints the verdict and fails when the run is not normal.
   cargo xtask bench pins [<minecraft version>]
       Pins PaperMC, the benchmark's Paper reference, to the newest build (any channel; the
@@ -641,13 +701,15 @@ pub const USAGE: &str = "usage:
       target directory) every profile directory no build holds the lock of loses incremental
       caches not written for N hours (default 2), older incremental sessions, the least recently
       built incremental caches beyond N GiB per profile directory (default 6; the next build of
-      such a crate compiles it in full once), and build units none of whose files was read for
-      N hours (default 48). Each <dir> also loses tmp/ entries not written for N hours (default
+      such a crate compiles it in full once), build units none of whose files was read for
+      N hours (default 48), and split debug info (deps/*.dwo) no artifact of its unit names
+      any more. Each <dir> also loses tmp/ entries not written for N hours (default
       6) or beyond N GiB (default 2), and run outputs (parity-*, loadtest*, *-sweep) not written
       for N hours (default 72). Nothing written in the last 30 minutes goes. Safe while other
       builds run. --every repeats it every MIN minutes. --auto: this checkout's target directory
-      only, at most every 30 minutes, as a detached low-priority background process (result in
-      target/.clean-stale-stamp); every other xtask command starts it first
+      only, at most every 30 minutes, as a detached low-priority background process that waits
+      up to 20 minutes for a gap between builds (result in target/.clean-stale-stamp; still busy:
+      the next command tries again); every other xtask command starts it first
       (SOULSHALE_NO_AUTO_CLEAN=1 turns that off).";
 
 fn main() -> ExitCode {
@@ -666,6 +728,15 @@ fn main() -> ExitCode {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
+    let runs_servers = against_vanilla
+        || matches!(
+            args.as_slice(),
+            ["roundtrip" | "robustness", ..]
+                | ["multiversion", "real-clients" | "client-parity", ..]
+        );
+    if runs_servers && let Some(status) = devenv::through_gate(&args) {
+        return status;
+    }
     if !matches!(args.as_slice(), ["clean-stale" | "merge-driver", ..]) {
         clean::auto(&repo_root());
     }
@@ -673,6 +744,7 @@ fn main() -> ExitCode {
         ["vanilla", "update", rest @ ..] => vanilla_update(rest),
         ["version", "check"] => version::check(&repo_root()),
         ["version", "update", rest @ ..] => version::update(&repo_root(), rest),
+        ["version", "guard", rest @ ..] => version_guard::run(&repo_root(), rest),
         ["vanilla", "export", rest @ ..] => data::export(&repo_root(), rest),
         ["multiversion", "add", rest @ ..] => data::multiversion_add(&repo_root(), rest),
         ["multiversion", "real-clients", rest @ ..] => realclients::run(&repo_root(), rest),
@@ -684,6 +756,7 @@ fn main() -> ExitCode {
         ["golden", "bless", names @ ..] => golden::bless(&repo_root(), names),
         ["vectors"] => vectors::capture(&repo_root()),
         ["place-tags"] => place_tags::run(&repo_root()),
+        ["keys"] => keys::run(&repo_root()),
         ["diagnose", rest @ ..] => devenv::run(
             std::process::Command::new("python3")
                 .current_dir(repo_root())

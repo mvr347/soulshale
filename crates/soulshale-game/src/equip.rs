@@ -6,6 +6,7 @@
 
 use soulshale_base::Vec3;
 use soulshale_base::random::RandomSource;
+use soulshale_data::names;
 use soulshale_protocol::packets::play::clientbound::{SoundEvent, SoundSource};
 use soulshale_world::entity::EntityId;
 
@@ -148,21 +149,21 @@ fn mob_equip_sound(m: &MobData, slot: EquipmentSlot, e: &Equippable) -> Option<S
 /// `Saddleable.getSaddleEquipSound`, `None` for mobs that are not `Saddleable`.
 fn saddle_equip_sound(m: &MobData) -> Option<&'static str> {
     Some(match m.kind {
-        Kind::Pig => "minecraft:entity.pig.saddle",
-        Kind::Strider => "minecraft:entity.strider.saddle",
-        Kind::Camel => "minecraft:entity.camel.saddle",
-        Kind::CamelHusk => "minecraft:entity.camel_husk.saddle",
+        Kind::Pig => names::sound_event::ENTITY_PIG_SADDLE,
+        Kind::Strider => names::sound_event::ENTITY_STRIDER_SADDLE,
+        Kind::Camel => names::sound_event::ENTITY_CAMEL_SADDLE,
+        Kind::CamelHusk => names::sound_event::ENTITY_CAMEL_HUSK_SADDLE,
         Kind::Nautilus | Kind::ZombieNautilus if m.fluids.eye_in_water => {
-            "minecraft:item.nautilus_saddle_underwater_equip"
+            names::sound_event::ITEM_NAUTILUS_SADDLE_UNDERWATER_EQUIP
         }
-        Kind::Nautilus | Kind::ZombieNautilus => "minecraft:item.nautilus_saddle_equip",
+        Kind::Nautilus | Kind::ZombieNautilus => names::sound_event::ITEM_NAUTILUS_SADDLE_EQUIP,
         Kind::Horse
         | Kind::Donkey
         | Kind::Mule
         | Kind::Llama
         | Kind::TraderLlama
         | Kind::SkeletonHorse
-        | Kind::ZombieHorse => "minecraft:entity.horse.saddle",
+        | Kind::ZombieHorse => names::sound_event::ENTITY_HORSE_SADDLE,
         _ => return None,
     })
 }
@@ -218,10 +219,20 @@ impl MobEquipped {
 /// `setItemSlot(slot, stack)` of a mob: the new stack and [`mob_on_equip`], whose effects the
 /// caller emits ([`MobEquipped::emit`], [`MobEquipped::emit_to`]).
 pub fn mob_set_slot(m: &mut MobData, slot: EquipmentSlot, stack: ItemStack) -> MobEquipped {
+    mob_swap_slot(m, slot, stack).1
+}
+
+/// [`mob_set_slot`] that also hands out the stack the slot held: a stack the mob drops or
+/// gives away is moved out of the slot, never copied.
+pub fn mob_swap_slot(
+    m: &mut MobData,
+    slot: EquipmentSlot,
+    stack: ItemStack,
+) -> (ItemStack, MobEquipped) {
     let old = std::mem::take(&mut m.equipment.items[usize::from(slot.ordinal())]);
     let equipped = mob_on_equip(m, slot, &old, &stack);
     m.equipment.set(slot, stack);
-    equipped
+    (old, equipped)
 }
 
 /// `setItemSlot(slot, stack)` of a mob in a level: the new stack, the equipment packet and

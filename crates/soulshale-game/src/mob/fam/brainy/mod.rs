@@ -15,6 +15,7 @@ pub mod sniffer;
 
 use soulshale_base::random::LegacyRandom;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_nbt::Compound;
 use soulshale_world::entity::{Dimensions, EntityId};
 
@@ -170,10 +171,12 @@ pub fn convert_to(
         (c.pos(), c.velocity(), c.rot())
     };
     let uuid = crate::seeds::new_uuid(&t.level.seeds);
-    if !t.ents.transforming(t.id, kind.type_id(), uuid, reason) {
+    // Paper makes the new mob before the event and adds it after: it is not added yet.
+    let id = crate::mob::spawn(t.ents, t.level.network_ids(), uuid, pos, rot, new);
+    if !t.ents.transforming_into(t.id, id, reason) {
+        t.ents.despawn_unspawned(id);
         return None;
     }
-    let id = crate::mob::spawn(t.ents, t.level.network_ids(), uuid, pos, rot, new);
     let old_uuid = t.core().uuid();
     if !t.spawned(id, crate::hooks::codes::spawn_reason::CONVERSION, old_uuid) {
         return None;
@@ -183,7 +186,7 @@ pub fn convert_to(
     }
     crate::mob::conversion::finish(t, id, flags);
     let m = t.mob();
-    m.removed = true;
+    m.remove_for(crate::gameplay_actions::remove_cause::TRANSFORMATION);
     m.dead = true;
     Some(id)
 }
@@ -393,6 +396,15 @@ impl FamilyHooks for Hooks {
         )
     }
 
+    fn remove_when_far_away_mob(m: &MobData, _dist_sqr: f64) -> bool {
+        match m.kind {
+            // `Axolotl.removeWhenFarAway`: wild ones despawn far from players like fish and
+            // leave room in the axolotls cap.
+            Kind::Axolotl | Kind::Tadpole => !state(m).from_bucket && m.custom_name.is_none(),
+            kind => Self::remove_when_far_away(kind),
+        }
+    }
+
     fn requires_custom_persistence(m: &MobData) -> bool {
         match m.kind {
             Kind::Axolotl | Kind::Tadpole => state(m).from_bucket,
@@ -453,7 +465,7 @@ impl FamilyHooks for Hooks {
             Kind::Zoglin => Some(hoglin::zoglin_ambient_sound(m)),
             Kind::Goat => Some(goat::sound(m, "ambient")),
             Kind::Axolotl => Some(axolotl::ambient_sound(m)),
-            Kind::Frog => Some("minecraft:entity.frog.ambient"),
+            Kind::Frog => Some(names::sound_event::ENTITY_FROG_AMBIENT),
             Kind::Tadpole => None,
             Kind::Armadillo => armadillo::ambient_sound(m),
             Kind::Sniffer => sniffer::ambient_sound(m),
@@ -464,7 +476,7 @@ impl FamilyHooks for Hooks {
     fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
         match m.kind {
             Kind::Goat => goat::sound(m, "hurt"),
-            Kind::Tadpole => "minecraft:entity.tadpole.hurt",
+            Kind::Tadpole => names::sound_event::ENTITY_TADPOLE_HURT,
             Kind::Armadillo => armadillo::hurt_sound(m),
             _ => m.kind.default_sound(DefaultSound::Hurt),
         }
@@ -564,7 +576,7 @@ impl FamilyHooks for Hooks {
         let tags = crate::block::block_tags();
         match kind {
             // `checkPiglinSpawnRules`, `checkHoglinSpawnRules`.
-            Kind::Piglin | Kind::Hoglin => below.block().name() != "minecraft:nether_wart_block",
+            Kind::Piglin | Kind::Hoglin => below.block().name() != names::block::NETHER_WART_BLOCK,
             Kind::PiglinBrute | Kind::Zoglin => {
                 crate::mob::spawn::default_spawn_rules(kind, level, env, pos, random, reason)
             }
@@ -618,14 +630,15 @@ impl FamilyHooks for Hooks {
         game_data: Option<&soulshale_gamedata::GameData>,
         m: &mut MobData,
         ctx: &mut SpawnContext<'_>,
+        random: &mut crate::mob::fam::SpawnRandom,
     ) {
         match m.kind {
-            Kind::Piglin | Kind::PiglinBrute => piglin::finalize_spawn(game_data, m, ctx),
-            Kind::Hoglin | Kind::Zoglin => hoglin::finalize_spawn(m, ctx),
-            Kind::Goat => goat::finalize_spawn(m, ctx),
-            Kind::Axolotl => axolotl::finalize_spawn(m, ctx),
-            Kind::Frog => frog::finalize_spawn(game_data, m, ctx),
-            Kind::Armadillo | Kind::Sniffer => animal_group_baby(m, ctx),
+            Kind::Piglin | Kind::PiglinBrute => piglin::finalize_spawn(game_data, m, ctx, random),
+            Kind::Hoglin | Kind::Zoglin => hoglin::finalize_spawn(m, ctx, random),
+            Kind::Goat => goat::finalize_spawn(m, ctx, random),
+            Kind::Axolotl => axolotl::finalize_spawn(m, ctx, random),
+            Kind::Frog => frog::finalize_spawn(game_data, m, ctx, random),
+            Kind::Armadillo | Kind::Sniffer => animal_group_baby(m, ctx, random),
             _ => {}
         }
     }
@@ -776,16 +789,6 @@ impl FamilyHooks for Hooks {
         }
     }
 
-    fn on_die(h: &mut Hurt<'_, '_>) {
-        let Some(kind) = h.ents.mob(h.target).map(|m| m.kind) else {
-            return;
-        };
-        if kind == Kind::Piglin {
-            let mut t = hurt_tick(h);
-            piglin::drop_inventory(&mut t);
-        }
-    }
-
     fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         let Some(kind) = ix.ents.mob(ix.target).map(|m| m.kind) else {
             return Interaction::Pass;
@@ -847,13 +850,12 @@ impl FamilyHooks for Hooks {
             // `PiglinBrute.wantsToPickUp`: golden axes only.
             Kind::PiglinBrute => {
                 let rules = crate::mob::equipment::PickupRules {
-                    wants: |_, _, s| is_item(s, "minecraft:golden_axe"),
+                    wants: |_, _, s| is_item(s, names::item::GOLDEN_AXE),
                     preferred_weapon: None,
                 };
                 crate::mob::equipment::pick_up_items(t, &rules, None, (1.0, 0.0, 1.0));
             }
-            // The other brain mobs do not pick up loot.
-            _ => {}
+            _ => crate::mob::equipment::pick_up_any(t),
         }
     }
 
@@ -923,9 +925,13 @@ fn animal_bright(level: &Level, pos: BlockPos, reason: SpawnReason) -> bool {
 }
 
 /// `AgeableMob.finalizeSpawn`: later group members may be babies (5 %).
-fn animal_group_baby(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+fn animal_group_baby(
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+    random: &mut crate::mob::fam::SpawnRandom,
+) {
     use soulshale_base::random::RandomSource;
-    if ctx.group_index > 0 && m.random.next_float() <= 0.05 {
+    if ctx.group_index > 0 && random.next_float() <= 0.05 {
         m.age = crate::mob::age_lock::baby_start_age(m.kind);
         m.baby = true;
     }

@@ -7,6 +7,7 @@
 )]
 
 use crate::actions::{Game, RidingActions};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
@@ -352,16 +353,16 @@ pub fn use_on(
     if !level.spawned(id, crate::hooks::codes::spawn_reason::DEFAULT, 0) {
         return Placed::Fail;
     }
-    if in_fire(level, &aabb) {
+    if in_fire(level, &aabb).is_some() {
         // `destroyIfInFire` right away: killed by `inFire`, dropped without a cause.
         let name = level.entities.decor(id).and_then(|d| d.name.clone());
-        level.entities.despawn(id);
+        level.despawn_for(id, crate::gameplay_actions::remove_cause::DEATH);
         level.play_sound(
             None,
             entity_pos.x,
             entity_pos.y,
             entity_pos.z,
-            super::hanging::sound_id("minecraft:entity.cushion.break"),
+            super::hanging::sound_id(names::sound_event::ENTITY_CUSHION_BREAK),
             crate::output::SOUND_NEUTRAL,
             1.0,
             1.0,
@@ -378,7 +379,7 @@ pub fn use_on(
         entity_pos.x,
         entity_pos.y,
         entity_pos.z,
-        super::hanging::sound_id("minecraft:entity.cushion.place"),
+        super::hanging::sound_id(names::sound_event::ENTITY_CUSHION_PLACE),
         crate::output::SOUND_BLOCKS,
         0.75,
         0.8,
@@ -417,7 +418,14 @@ pub fn interact(
         return Interaction::Pass;
     }
     if Game::start_riding(ents, env, player, id, false) {
-        super::play_sound(ents, env, id, "minecraft:entity.cushion.sit", 1.0, 1.0);
+        super::play_sound(
+            ents,
+            env,
+            id,
+            names::sound_event::ENTITY_CUSHION_SIT,
+            1.0,
+            1.0,
+        );
         return Interaction::Success;
     }
     Interaction::Consume
@@ -425,9 +433,15 @@ pub fn interact(
 
 /// `removePassenger` of a cushion that stays: the get-up sound.
 pub fn passenger_left(ents: &Entities, env: &mut Env<'_>, id: EntityId) {
-    if ents.store.get(id).is_some_and(|e| e.kind() == ids::CUSHION) {
-        super::play_sound(ents, env, id, "minecraft:entity.cushion.get_up", 1.0, 1.0);
+    if let Some(sound) = get_up_sound(ents, id) {
+        super::play_sound(ents, env, id, sound, 1.0, 1.0);
     }
+}
+
+/// The sound of a passenger that gets up from `id`, if that is a cushion that makes sounds.
+pub(crate) fn get_up_sound(ents: &Entities, id: EntityId) -> Option<&'static str> {
+    let d = ents.decor(id).filter(|d| !d.silent)?;
+    matches!(d.data, DecorData::Cushion(_)).then_some(names::sound_event::ENTITY_CUSHION_GET_UP)
 }
 
 /// `tickAtCheckInterval`: lava and fire at the cushion destroy it.
@@ -445,7 +459,7 @@ pub fn tick_at_check_interval(
     let block = BlockPos::containing(pos.x, pos.y, pos.z);
     let fluid = level.block(block).fluid_state();
     if env.facts.is_lava(fluid) {
-        let source = DamageSource::of(env.types.lava);
+        let source = DamageSource::of_block(env.types.lava, block);
         super::hurt(level, ents, env, cx, id, &source, 0.0);
         if cx.discarded.contains(&id) {
             return;
@@ -454,25 +468,24 @@ pub fn tick_at_check_interval(
     destroy_if_in_fire(level, ents, env, cx, id, &aabb);
 }
 
-/// Whether a `#minecraft:fire` block is in the box.
-fn in_fire(level: &Level, aabb: &Aabb) -> bool {
+/// The first `#minecraft:fire` block in the box.
+fn in_fire(level: &Level, aabb: &Aabb) -> Option<BlockPos> {
     let d = next_deflated(aabb);
-    let Some(g) = level.game_data() else {
-        return false;
-    };
+    let g = level.game_data()?;
     for x in floor(d.min_x)..=floor(d.max_x) {
         for y in floor(d.min_y)..=floor(d.max_y) {
             for z in floor(d.min_z)..=floor(d.max_z) {
-                let state = level.block(BlockPos::new(x, y, z));
+                let pos = BlockPos::new(x, y, z);
+                let state = level.block(pos);
                 if g.tags
                     .block(state.block().0, soulshale_data::tags::block::FIRE)
                 {
-                    return true;
+                    return Some(pos);
                 }
             }
         }
     }
-    false
+    None
 }
 
 /// `destroyIfInFire`.
@@ -484,8 +497,8 @@ pub fn destroy_if_in_fire(
     id: EntityId,
     aabb: &Aabb,
 ) {
-    if in_fire(level, aabb) {
-        let source = DamageSource::of(env.types.in_fire);
+    if let Some(fire) = in_fire(level, aabb) {
+        let source = DamageSource::of_block(env.types.in_fire, fire);
         super::hurt(level, ents, env, cx, id, &source, 0.0);
     }
 }
@@ -496,7 +509,14 @@ pub fn drop_item(ents: &Entities, env: &mut Env<'_>, id: EntityId, caused_by: Op
         return;
     };
     let color = c.color;
-    super::play_sound(ents, env, id, "minecraft:entity.cushion.break", 1.0, 1.0);
+    super::play_sound(
+        ents,
+        env,
+        id,
+        names::sound_event::ENTITY_CUSHION_BREAK,
+        1.0,
+        1.0,
+    );
     if let Some(e) = ents.store.get(id) {
         let pos = e.pos();
         let dims = e.dims();
@@ -506,7 +526,7 @@ pub fn drop_item(ents: &Entities, env: &mut Env<'_>, id: EntityId, caused_by: Op
         ))
         .map_or(0, |b| i32::from(b.default_state().0));
         let kind = soulshale_data::registry::PARTICLE_TYPE
-            .id("minecraft:block")
+            .id(names::registry::BLOCK)
             .map_or(0, i32::from);
         let mut options = Vec::new();
         soulshale_protocol::codec::write_varint(&mut options, wool);

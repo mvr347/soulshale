@@ -20,10 +20,12 @@ use super::living::has_line_of_sight;
 use super::{MobData, Tick, kinds};
 use crate::rules::Difficulty;
 
+mod names;
 pub mod plugin;
-mod removal;
-pub use removal::vanilla_key;
+pub use names::{ALL as GOAL_CLASSES, GoalClass, class_of};
 mod alert;
+mod removal;
+pub(crate) use alert::alert_other;
 
 mod conditions;
 #[allow(
@@ -589,11 +591,35 @@ pub(super) fn distance_sqr(t: &Tick<'_, '_>, other: Vec3) -> f64 {
 
 /// `LivingEntity.canAttack(target)` and the combat part of `TargetingConditions.test`.
 pub(crate) fn can_attack(t: &Tick<'_, '_>, target: EntityId) -> bool {
+    can_attack_with_players(t, target, None)
+}
+
+pub(super) fn player_targetable(p: &crate::state::PlayerData) -> bool {
+    !p.survival.is_dead_or_dying() && !p.unseen_or_creative()
+}
+
+/// Only path recomputation can fall back to the packet phase's player state.
+pub(super) fn can_attack_with_players(
+    t: &Tick<'_, '_>,
+    target: EntityId,
+    lent_exclusions: Option<&soulshale_base::hash::FxHashSet<EntityId>>,
+) -> bool {
+    let me = (t.id, t.mob_ref());
+    mob_can_attack(t.ents, t.env.difficulty, me, target, lent_exclusions)
+}
+
+/// `Mob.canAttack` of the mob `me`, which need not be the ticking one.
+fn mob_can_attack(
+    ents: &crate::state::Entities,
+    difficulty: Difficulty,
+    (id, me): (EntityId, &super::MobData),
+    target: EntityId,
+    lent_exclusions: Option<&soulshale_base::hash::FxHashSet<EntityId>>,
+) -> bool {
     // `canBeSeenAsEnemy`: invulnerable entities are no targets.
-    if target == t.id || crate::mob::entity_nbt::is_invulnerable(t.ents, target) {
+    if target == id || crate::mob::entity_nbt::is_invulnerable(ents, target) {
         return false;
     }
-    let me = t.mob_ref();
     // `Dolphin.canAttack`: babies never attack.
     if me.kind == Kind::Dolphin && me.baby {
         return false;
@@ -603,43 +629,57 @@ pub(crate) fn can_attack(t: &Tick<'_, '_>, target: EntityId) -> bool {
         && me.owner.is_some()
         && (crate::mob::fam::companion::is_tamable(me.kind)
             || matches!(me.kind, Kind::Nautilus | Kind::ZombieNautilus))
-        && t.ents.store.get(target).map(|e| e.uuid()) == me.owner
+        && ents.store.get(target).map(|e| e.uuid()) == me.owner
     {
         return false;
     }
     // `IronGolem.canAttack`: no creepers, no players when it was built by one.
-    if me.kind == Kind::IronGolem {
-        if t.ents.mob(target).is_some_and(|o| o.kind == Kind::Creeper) {
-            return false;
-        }
-        if t.ents.player(target).is_some() && crate::mob::fam::wildlife::st(me).player_created {
-            return false;
-        }
+    if me.kind == Kind::IronGolem && ents.mob(target).is_some_and(|o| o.kind == Kind::Creeper) {
+        return false;
     }
     // `AbstractIllager.canAttack`: never a baby villager.
     if matches!(
         me.kind,
         Kind::Pillager | Kind::Vindicator | Kind::Evoker | Kind::Illusioner
-    ) && t
-        .ents
+    ) && ents
         .mob(target)
         .is_some_and(|o| o.kind == Kind::Villager && o.baby)
     {
         return false;
     }
     // `Mob.canAttack`: never a ghast.
-    if t.ents.mob(target).is_some_and(|o| o.kind == Kind::Ghast) {
+    if ents.mob(target).is_some_and(|o| o.kind == Kind::Ghast) {
         return false;
     }
-    if let Some(p) = t.ents.player(target) {
-        if t.env.difficulty == Difficulty::Peaceful {
-            return false;
-        }
-        return !p.survival.is_dead_or_dying() && !p.unseen_or_creative();
+    let player = ents.player(target).map(player_targetable).or_else(|| {
+        let excluded = lent_exclusions?;
+        ents.player_row(target)?;
+        Some(!excluded.contains(&target))
+    });
+    if let Some(targetable) = player {
+        return targetable
+            && difficulty != Difficulty::Peaceful
+            && !(me.kind == Kind::IronGolem && crate::mob::fam::wildlife::st(me).player_created);
     }
-    t.ents
-        .mob(target)
+    ents.mob(target)
         .is_some_and(|m| m.is_alive() && Game::stand_attackable(m))
+}
+
+/// Whether `Mob.getTarget()` of the mob `id` is not null: a remembered target it may not attack
+/// (dead, creative, ...) counts as none, also before the mob's own goals drop it. Player data
+/// that is lent out of the level counts as a valid target.
+pub(crate) fn has_target(
+    ents: &crate::state::Entities,
+    difficulty: Difficulty,
+    id: EntityId,
+) -> bool {
+    let Some(m) = ents.mob(id) else {
+        return false;
+    };
+    m.target.is_some_and(|target| {
+        let lent = ents.player(target).is_none() && ents.player_row(target).is_some();
+        lent || mob_can_attack(ents, difficulty, (id, m), target, None)
+    })
 }
 
 /// `TargetingConditions.test` for a player target.
@@ -892,7 +932,8 @@ pub(crate) fn set_target_why(t: &mut Tick<'_, '_>, target: Option<EntityId>, rea
     if !target_event(t.ents, t.id, old, target, reason) {
         return false;
     }
-    assign_target(t.mob(), target);
+    let had_target = t.mob_ref().kind == Kind::ZombifiedPiglin && t.target().is_some();
+    assign_target(t.mob(), had_target, target);
     if t.mob_ref().kind == Kind::Enderman {
         enderman_set_target(t, target);
     }
@@ -965,9 +1006,9 @@ pub(crate) fn closest_reason(t: &Tick<'_, '_>, found: Option<EntityId>) -> u32 {
 }
 
 /// `Mob.setTarget` with the kinds' overrides: a zombified piglin rolls its anger sound delay
-/// and alert interval when it takes its first target.
-pub(crate) fn assign_target(m: &mut super::MobData, target: Option<EntityId>) {
-    if m.kind == super::Kind::ZombifiedPiglin && m.target.is_none() && target.is_some() {
+/// and alert interval when it takes its first target (`had_target`: [`has_target`] before).
+pub(crate) fn assign_target(m: &mut super::MobData, had_target: bool, target: Option<EntityId>) {
+    if m.kind == super::Kind::ZombifiedPiglin && !had_target && target.is_some() {
         super::fam::undead::zombies::piglin_first_target(m);
     }
     m.target = target;

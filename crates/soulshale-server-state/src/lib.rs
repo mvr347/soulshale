@@ -3,6 +3,7 @@
 //! rate ([`parts::Ticking`]), with the [`WorldId`] of a world. Each part names its one owner;
 //! the server composes them with its other parts into its `Global`.
 
+use soulshale_data::names;
 pub mod access;
 pub mod clock;
 pub mod dimensions;
@@ -10,10 +11,12 @@ pub mod host;
 pub mod level;
 pub mod parts;
 pub mod player_list;
+pub mod tick_left;
 pub mod tick_rate;
+pub mod world_values;
 
 /// A world (dimension): its index in Vanilla's tick order (overworld, nether, end, others).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct WorldId(pub u16);
 
 impl WorldId {
@@ -26,7 +29,7 @@ impl WorldId {
 /// Vanilla's built-in dimensions, in tick order; every server has them, data packs add more
 /// ([`dimensions::Dimensions`]).
 pub const VANILLA_DIMENSIONS: [&str; 3] = [
-    "minecraft:overworld",
-    "minecraft:the_nether",
-    "minecraft:the_end",
+    names::dimension::OVERWORLD,
+    names::dimension::THE_NETHER,
+    names::dimension::THE_END,
 ];

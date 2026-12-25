@@ -208,7 +208,7 @@ fn shoulder(w: &mut PluginWorld<'_>, entity: u128, spec: &ActionSpec) -> Result<
                 )
                 .ok_or(status::INVALID_ARGUMENT)?;
                 tag.insert("id", soulshale_nbt::Tag::String(kind.name().into()));
-                super::entity_ops::remove_entity(w.0.entities_mut(), spec.target.to_u128())?;
+                super::entity_ops::remove_entity(w.0.level_mut(), spec.target.to_u128())?;
                 tag
             };
             let changed = !(tag.is_empty() && side.is_empty());
@@ -285,10 +285,10 @@ fn release_shoulder(
 /// the block as a dig would (`destroyBlock`).
 fn break_block(w: &mut PluginWorld<'_>, entity: u128, pos: BlockPos) -> Result<Value> {
     let level = w.0.level();
-    let id = level
-        .entities
-        .player_by_uuid(entity)
-        .ok_or(status::INVALID_ARGUMENT)?;
+    let id =
+        w.0.entities()
+            .player_by_uuid(entity)
+            .ok_or(status::INVALID_ARGUMENT)?;
     if !level.is_loaded(pos) || level.block(pos).is_air() {
         return Ok(flag(false));
     }
@@ -306,14 +306,13 @@ fn set_last_death(w: &mut PluginWorld<'_>, entity: u128, spec: &ActionSpec) -> R
         None
     } else {
         let wanted = spec.target.to_u128();
-        let name =
-            w.1.parts()
-                .world
-                .dimensions
-                .names()
-                .find(|n| super::entity_gaps::world_uuid(n) == wanted)
-                .ok_or(status::INVALID_ARGUMENT)?
-                .to_owned();
+        let dims = &w.1.parts().world.dimensions;
+        let name = dims
+            .worlds()
+            .find(|&id| dims.uid(id) == wanted)
+            .and_then(|id| dims.name(id))
+            .ok_or(status::INVALID_ARGUMENT)?
+            .to_owned();
         Some((name, pos_of(spec)))
     };
     let ents = w.0.entities_mut();
@@ -346,8 +345,7 @@ fn allay_duplicate(w: &mut PluginWorld<'_>, entity: u128) -> Result<Value> {
 fn hanging_refresh(w: &mut PluginWorld<'_>, entity: u128, check: bool) -> Result<Value> {
     use soulshale_protocol::packets::play::clientbound::{AddEntity, SetEntityData};
     use soulshale_protocol::types::{self, LpVec3, RawBytes};
-    let level = w.0.level();
-    let ents = &level.entities;
+    let (level, ents) = (w.0.level(), w.0.entities());
     let id = any_entity(ents, entity)?;
     let (data, pos) =
         soulshale_game::decoration::add_entity_packet(ents, id).ok_or(status::INVALID_ARGUMENT)?;
@@ -383,7 +381,7 @@ fn hanging_refresh(w: &mut PluginWorld<'_>, entity: u128, check: bool) -> Result
             items: RawBytes(items),
         })
     });
-    for viewer in w.0.seen_by(id) {
+    for viewer in w.0.ports()?.seen_by(id) {
         if let Some(p) = ents.player(*viewer) {
             p.connection.sink.send_shared(&add);
             if let Some(d) = &data {

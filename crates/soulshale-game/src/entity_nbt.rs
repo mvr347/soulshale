@@ -13,6 +13,7 @@
 use crate::actions::{
     BlockActions, BlockNbt, DecorationActions, Game, MobMissile, MobNbt, MobProjectile,
 };
+use soulshale_data::names;
 use soulshale_item::effect::attribute::Attribute;
 
 use soulshale_base::Vec3;
@@ -20,22 +21,15 @@ use soulshale_config::GameMode;
 use soulshale_data::entity::{EntityTypeId, ids};
 use soulshale_data::registry::qualify;
 use soulshale_nbt::{Compound, List, Tag};
-use soulshale_world::entity::{EntityFlags, EntityId};
+use soulshale_world::entity::{EntityFlags, EntityId, Rotation};
 
 use crate::state::Entities;
 use soulshale_item::effect::MobEffect;
 
 /// `NumericTag.doubleValue()`; `None` for other tags.
 pub fn number(tag: &Tag) -> Option<f64> {
-    match *tag {
-        Tag::Byte(v) => Some(f64::from(v)),
-        Tag::Short(v) => Some(f64::from(v)),
-        Tag::Int(v) => Some(f64::from(v)),
-        Tag::Long(v) => Some(v as f64),
-        Tag::Float(v) => Some(f64::from(v)),
-        Tag::Double(v) => Some(v),
-        _ => None,
-    }
+    // FloatTag.valueOf and DoubleTag.valueOf reuse positive zero for either sign.
+    tag.as_f64().map(|v| if v == 0.0 { 0.0 } else { v })
 }
 
 /// `NumericTag.longValue()`: floating point values are floored.
@@ -90,9 +84,33 @@ pub fn vec3(tag: Option<&Tag>) -> Option<Vec3> {
     numbers::<3>(tag).map(|[x, y, z]| Vec3::new(x, y, z))
 }
 
+/// `Pos` of an entity, kept within the limits of `Entity.load`.
+pub fn position(tag: &Compound) -> Option<Vec3> {
+    vec3(tag.get("Pos")).map(clamp_position)
+}
+
+/// The limits `Entity.load` keeps a position within.
+pub(crate) fn clamp_position(pos: Vec3) -> Vec3 {
+    Vec3::new(
+        pos.x.clamp(-3.000_051_2e7, 3.000_051_2e7),
+        pos.y.clamp(-2.0e7, 2.0e7),
+        pos.z.clamp(-3.000_051_2e7, 3.000_051_2e7),
+    )
+}
+
 /// `Rotation` as yaw and pitch (`Vec2.CODEC`).
 pub fn rotation(tag: Option<&Tag>) -> Option<(f32, f32)> {
     numbers::<2>(tag).map(|[y, x]| (y as f32, x as f32))
+}
+
+/// `Entity.load`: the head takes the stored yaw, then `setRot` keeps yaw and pitch `% 360`.
+pub fn loaded_rotation(tag: &Compound) -> Rotation {
+    let (y_rot, x_rot) = rotation(tag.get("Rotation")).unwrap_or_default();
+    Rotation {
+        y_rot: y_rot % 360.0,
+        x_rot: x_rot % 360.0,
+        y_head_rot: y_rot,
+    }
 }
 
 /// `Entity.load`'s motion: a component beyond 10 becomes 0.
@@ -127,6 +145,7 @@ pub fn base_keys(tag: &Compound) -> Compound {
     let mut out = Compound::new();
     let keys = FLAG_KEYS.iter().map(|(k, _)| *k).chain([
         "PortalCooldown",
+        "Fire",
         "data",
         "attributes",
         "DeathLootTable",
@@ -189,6 +208,11 @@ pub fn load_base(ents: &mut Entities, id: EntityId, tag: &Compound, complete: bo
             p.cooldown = 0;
         }
     }
+    let fire = get_int(tag, "Fire");
+    if complete || fire.is_some() {
+        // `getShortOr("Fire", 0)`.
+        crate::entity_fire::set_ticks(ents, id, i32::from(fire.unwrap_or(0) as i16));
+    }
     let mut extra = ents.extra(id).cloned().unwrap_or_default();
     match tag.get("data") {
         Some(Tag::Compound(c)) => extra.data = (!c.is_empty()).then(|| c.clone()),
@@ -238,6 +262,9 @@ pub fn save_base(ents: &Entities, id: EntityId, out: &mut Compound) {
         .and_then(|p| p.portals.get(&id))
         .map_or(0, |p| p.cooldown);
     out.insert("PortalCooldown", cooldown);
+    if let Some(fire) = crate::entity_fire::ticks(ents, id) {
+        out.insert("Fire", fire as i16);
+    }
     let extra = ents.extra(id);
     match extra.and_then(|x| x.data.clone()) {
         Some(data) => out.insert("data", data),
@@ -283,6 +310,7 @@ pub fn is_invulnerable(ents: &Entities, id: EntityId) -> bool {
         .get(id)
         .is_some_and(|e| e.flags().contains(EntityFlags::INVULNERABLE))
         || ents.mob(id).is_some_and(|m| m.invulnerable_time > 0)
+        || ents.player(id).is_some_and(|p| p.survival.invulnerable)
 }
 
 fn vec3_list(v: Vec3) -> Tag {
@@ -301,6 +329,8 @@ pub fn save_full(
     id: EntityId,
 ) -> Option<Compound> {
     let mut nbt = save_own(data, entities, id)?;
+    // Paper's `Entity.saveWithoutId`.
+    entities.save_spawn_info(id, &mut nbt);
     // `Leashable.writeLeashData`: the holder, a knot by its block.
     if let Some(h) = entities.leash_holder(id)
         && let Some(holder) = entities.store.get(h)
@@ -323,9 +353,7 @@ pub fn save_full(
             let kind = entities.store.get(p)?.kind();
             let mut c = Compound::new();
             c.insert("id", Tag::String(kind.name().to_owned()));
-            for (k, v) in save_full(data, entities, p)?.iter() {
-                c.insert(k, v.clone());
-            }
+            c.insert_all(&save_full(data, entities, p)?);
             Some(Tag::Compound(c))
         })
         .collect();
@@ -340,10 +368,10 @@ pub fn save_full(
 /// the player's own list lacks them.
 fn add_player_attributes(out: &mut Compound, kind: EntityTypeId) {
     const CREATED: [&str; 4] = [
-        "minecraft:entity_interaction_range",
-        "minecraft:movement_speed",
-        "minecraft:waypoint_transmit_range",
-        "minecraft:block_interaction_range",
+        names::attribute::ENTITY_INTERACTION_RANGE,
+        names::attribute::MOVEMENT_SPEED,
+        names::attribute::WAYPOINT_TRANSMIT_RANGE,
+        names::attribute::BLOCK_INTERACTION_RANGE,
     ];
     let mut list = match out.remove("attributes") {
         Some(Tag::List(List(l))) => l,
@@ -481,6 +509,9 @@ fn save_own(
             )),
         );
         out.insert("recipeBook", p.recipe_book.save());
+        if !entities.dimension.is_empty() {
+            out.insert("Dimension", &*entities.dimension);
+        }
         // `LivingEntity.addAdditionalSaveData`: an empty brain and the impulse grace time.
         let mut brain = Compound::new();
         brain.insert("memories", Compound::new());
@@ -577,12 +608,12 @@ pub fn abilities_nbt(
 pub fn last_hurt_by_mob_uuid(
     p: &crate::state::PlayerData,
     entities: &Entities,
-    attacker: EntityId,
+    attacker: Option<EntityId>,
 ) -> Option<u128> {
     if p.survival.last_hurt_by_mob_uuid != 0 {
         return Some(p.survival.last_hurt_by_mob_uuid);
     }
-    entities.store.get(attacker).map(|a| a.uuid())
+    entities.store.get(attacker?).map(|a| a.uuid())
 }
 /// A text component of a `custom_name` component value (network NBT) as an NBT tag.
 pub fn component_tag(encoded: &[u8]) -> Option<Tag> {
@@ -597,4 +628,42 @@ pub fn tag_component(tag: &Tag) -> Option<Box<[u8]>> {
     let mut out = Vec::new();
     soulshale_nbt::write::write_network(tag, &mut out).ok()?;
     Some(out.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_position_stays_within_the_limits_of_a_loaded_entity() {
+        let tag = Compound::new().with("Pos", vec3_list(Vec3::new(1.0e300, -1.0e9, -4.0e7)));
+        let limit = 3.000_051_2e7;
+        assert_eq!(position(&tag), Some(Vec3::new(limit, -2.0e7, -limit)));
+        let tag = Compound::new().with("Pos", vec3_list(Vec3::new(1.5, 64.0, -2.5)));
+        assert_eq!(position(&tag), Some(Vec3::new(1.5, 64.0, -2.5)));
+    }
+
+    /// The modifiers of an effect are saved while it lasts (Vanilla does not add them again on
+    /// load) and end with it, also when a Vanilla save brought them.
+    #[test]
+    fn the_modifiers_of_effects_are_saved_as_long_as_the_effect() {
+        let slowed = r#"{id:"minecraft:cow",UUID:[I;0,0,0,7],Pos:[2.5d,1.0d,0.5d],
+            active_effects:[{id:"minecraft:slowness",duration:100,amplifier:1b}],
+            attributes:[{id:"minecraft:movement_speed",base:0.2d,modifiers:[
+                {id:"minecraft:effect.slowness",amount:-0.3d,operation:"add_multiplied_total"},
+                {id:"p:kept",amount:0.0d,operation:"add_value"}]}]}"#;
+        let mut level = crate::level::tests::flat_level();
+        assert!(level.load_entity(soulshale_nbt::snbt::parse_compound(slowed).unwrap()));
+        let cow = level.entities.store.by_uuid(7).unwrap();
+        let saved = |level: &crate::state::Level| {
+            let saved = level.save_entity(cow).unwrap();
+            soulshale_nbt::snbt::to_string(saved.get("attributes").unwrap())
+        };
+        let text = saved(&level);
+        assert_eq!(text.matches("minecraft:effect.slowness").count(), 1);
+        assert!(text.contains("p:kept"));
+        level.entities.mob_mut(cow).unwrap().effects.take_all();
+        let text = saved(&level);
+        assert!(!text.contains("minecraft:effect.slowness") && text.contains("p:kept"));
+    }
 }

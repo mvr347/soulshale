@@ -31,6 +31,8 @@ use crate::loadtest::{self, Session, Target, bench_cmd, bench_json, round};
 use servers::{WORLD_SERVERS, target_of};
 
 mod chunks;
+mod earlier;
+mod first_join;
 mod gate;
 mod pins;
 pub use pins::pin_paper;
@@ -58,6 +60,7 @@ mod setups;
     reason = "re-exports the split-off items to the sibling modules"
 )]
 pub use setups::*;
+mod software;
 
 const RESULTS: &str = "benchmarks/results";
 const REMOTE_RESULTS: &str = "/opt/soulshale/bench/suite";
@@ -84,6 +87,8 @@ type Cycle = fn(i32, i32, i32, usize) -> Vec<String>;
 enum Kind {
     /// Cold start (new world), warm start, idle RSS and CPU.
     Startup,
+    /// Starts with one player trying to join from the first moment ([`first_join`]).
+    FirstJoin,
     /// Load bots in steps of (players, movement, join rate and concurrent logins).
     Players {
         steps: &'static [Step],
@@ -134,6 +139,17 @@ const SCENARIOS: &[Scenario] = &[
         kind: Kind::Startup,
     },
     Scenario {
+        name: "first-join",
+        title: "Start until the first player is in the world",
+        what: "One player tries to join from the moment the server's process starts, 5 times with \
+               a new world and 5 times after a restart of that world: seconds until the server \
+               list entry answers, until the server's own \"Done\" and until the player is in the \
+               world with the chunks around it.",
+        servers: WORLD_SERVERS,
+        headline: ("first player in a new world", "s", Better::Lower),
+        kind: Kind::FirstJoin,
+    },
+    Scenario {
         name: "redstone",
         title: "Redstone: clocks, dust lines and pistons",
         what: "93 observer clocks, each driving a 15-block redstone dust line into a sticky \
@@ -180,6 +196,19 @@ const SCENARIOS: &[Scenario] = &[
         headline: ("mean MSPT", "ms", Better::Lower),
         kind: Kind::Built {
             setup: monsters,
+            cycle: None,
+        },
+    },
+    Scenario {
+        name: "cramming",
+        title: "Entity cramming: 1 000 pigs in a 1 × 2 pit",
+        what: "1 000 pigs summoned into a closed 1 × 2 stone pit three blocks high, the \
+               max_entity_cramming game rule 0 so none die (every pig pushes and is pushed by \
+               all the others in its box each tick, collisions, tracking for one player).",
+        servers: WORLD_SERVERS,
+        headline: ("mean MSPT", "ms", Better::Lower),
+        kind: Kind::Built {
+            setup: cramming,
             cycle: None,
         },
     },
@@ -491,6 +520,8 @@ struct Ctx<'a> {
     versions: BTreeMap<String, String>,
     /// The reference servers' jars (`soulshale-bench jar`): file name, channel, version.
     jars: BTreeMap<String, Value>,
+    /// Version and commit of the deployed Soulshale (`software::read_soulshale`).
+    soulshale: Value,
     /// The test server's hardware (`loadtest::hardware`).
     hardware: Value,
     /// The hardware profile of the current server run (`soulshale-bench limit`).
@@ -635,6 +666,7 @@ fn suite(root: &Path, args: &[&str]) -> Result<()> {
         bin_dir: crate::target_dir(root).join("release-fast"),
         versions: BTreeMap::new(),
         jars: BTreeMap::new(),
+        soulshale: Value::Null,
         hardware: Value::Null,
         limits: Value::Null,
         profile,
@@ -648,8 +680,10 @@ fn suite(root: &Path, args: &[&str]) -> Result<()> {
     if probe {
         return probe_references(&mut ctx, &scenarios);
     }
-    check_references(&mut ctx, &measured(&scenarios, only_servers.as_deref()))?;
+    let servers = measured(&scenarios, only_servers.as_deref());
+    check_references(&mut ctx, &servers)?;
     prepare(&ctx, &scenarios, deploy)?;
+    software::read_soulshale(&mut ctx, &servers);
 
     let record = !dirty && std::env::var_os("SOULSHALE_DIAGNOSE").is_none();
     let out_dir = root.join("target/bench").join(&stamp);
@@ -667,7 +701,10 @@ fn suite(root: &Path, args: &[&str]) -> Result<()> {
         }
         for server in run {
             println!("== {} on {}", scenario.name, server);
-            let result = measure(&mut ctx, scenario, server, repeat);
+            let mut result = measure(&mut ctx, scenario, server, repeat);
+            if let Some(software) = software::software(&ctx, server) {
+                result["software"] = software;
+            }
             if record {
                 let _ = loadtest::store(
                     &ctx.host,
@@ -966,7 +1003,7 @@ fn pregen(ctx: &mut Ctx, target: Target) -> Result<Value> {
                 threads = ctx.limits["cpus"].as_u64().unwrap_or(4).to_string();
                 bench_cmd(&ctx.host, &["chunky", "on", &threads])?;
                 let run = (|| -> Result<(f64, f64)> {
-                    let started = bench_json(&ctx.host, &["start", "paper"])?;
+                    let started = measure::start(ctx, target, None)?;
                     if let Some(v) = started["version"].as_str() {
                         ctx.versions.insert("paper".into(), v.to_owned());
                     }
@@ -1038,7 +1075,7 @@ fn pregen_forceload(ctx: &mut Ctx, target: Target, radius: u32, reps: usize) -> 
         let profile = ctx.profile.clone();
         reset(ctx, name, &profile)?;
         let run = (|| -> Result<(f64, f64)> {
-            let started = bench_json(&ctx.host, &["start", name])?;
+            let started = measure::start(ctx, target, None)?;
             if let Some(v) = started["version"].as_str() {
                 ctx.versions.insert(name.into(), v.to_owned());
             }
@@ -1130,6 +1167,7 @@ fn headline(scenario: &Scenario, r: &Value) -> Value {
     };
     match scenario.name {
         "startup" => r["idle_rss_mib"].clone(),
+        "first-join" => r["new_world"]["in_world_s"]["median"].clone(),
         "save" => r["save_s"].clone(),
         "weak" => r["max_mspt"].clone(),
         "pregen" => r["chunks_per_s"].clone(),
@@ -1162,7 +1200,41 @@ fn headline(scenario: &Scenario, r: &Value) -> Value {
     }
 }
 
+/// The value the scatter of repeated runs and the gate's band are judged by: the headline, for
+/// `weak` the highest MSPT p99 of its steps. Its headline is one tick of 2 400, which scatters by
+/// 30 % and more while the server is as fast as before.
+fn judged(scenario: &Scenario, r: &Value) -> Value {
+    if scenario.name == "weak" {
+        highest_p99(r)
+    } else {
+        r["headline"].clone()
+    }
+}
+
+/// The highest MSPT p99 of a result's steps; the median over its quiet runs when it was repeated.
+fn highest_p99(r: &Value) -> Value {
+    if let Some(runs) = r["repeats"]["p99"].as_array() {
+        return median(runs.iter().filter_map(Value::as_f64).collect()).into();
+    }
+    r["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["mspt"]["p99"].as_f64())
+        .reduce(f64::max)
+        .into()
+}
+
+fn java_heap(profile: &str) -> &'static str {
+    if profile == "1c1g" {
+        "-Xms256M -Xmx640M"
+    } else {
+        "-Xms1G -Xmx6G"
+    }
+}
+
 fn environment(ctx: &Ctx) -> Value {
+    let heap = java_heap(&ctx.profile);
     let hw = &ctx.hardware;
     let host = if hw.is_object() {
         format!(
@@ -1182,7 +1254,7 @@ fn environment(ctx: &Ctx) -> Value {
          Ryzen 9 5950X, 10 GiB RAM, no fixed limits)"
             .to_owned()
     };
-    json!({
+    let mut env = json!({
         "host": host,
         "limits": "every server (and the proxy's backend) runs in a cgroup pinned to the first 4 CPUs of the test server with a CPU quota of 400 % and 8 GiB memory, no swap (profile 4c8g; the weak scenario: 1 CPU, 1 GiB), so numbers stay comparable when the test server gets more cores or RAM",
         "load": "host load per CPU during each server's run (mean of the 1-minute load averages at its start and end and the 5-minute one at its end); above 1 the run is marked unreliable (⚠) and not used as the base of comparisons",
@@ -1205,36 +1277,22 @@ fn environment(ctx: &Ctx) -> Value {
         "servers": {
             "soulshale": format!("Soulshale dev {}, release-fast build, rule profile vanilla (game behaviour like Vanilla)", ctx.versions.get("soulshale").map_or("", String::as_str)),
             "soulshale-paper": "the same Soulshale build with the rule profile balanced (faster than Vanilla without changes players notice: activation range, spawning and the like)",
-            "paper": format!("{}, default configuration (Paper's own optimisations on), Java 25, -Xms1G -Xmx6G", paper_build(ctx)),
-            "vanilla": format!("Mojang's server.jar {}, Java 25, -Xms1G -Xmx6G", ctx.jars.get("vanilla").and_then(|j| j["version"].as_str()).or_else(|| ctx.versions.get("vanilla").map(String::as_str)).unwrap_or("(version not recorded)")),
+            "paper": software::paper_text(ctx.jars.get("paper").unwrap_or(&Value::Null), ctx.versions.get("paper").map(String::as_str), heap),
+            "vanilla": software::vanilla_text(ctx.jars.get("vanilla").unwrap_or(&Value::Null), ctx.versions.get("vanilla").map(String::as_str), heap),
             "velocity": "Velocity 4.4.1 build 1, Java 25, -Xms512M -Xmx2G, modern forwarding",
             "soulshale-proxy": "soulshale-proxy from the same commit, modern forwarding",
         },
         "reference_jars": ctx.jars,
         "mspt": "Soulshale: every tick (tick log). Paper and Vanilla: `/tick query` every 5 s (P50/P95/P99/mean of the last 100 ticks), averaged over the window; max is the highest P99 window.",
         "noise": NOISE,
-    })
-}
-
-/// Paper's exact build as measured: version, build number, release channel and jar.
-fn paper_build(ctx: &Ctx) -> String {
-    let Some(jar) = ctx.jars.get("paper") else {
-        return format!(
-            "{} (build not recorded)",
-            ctx.versions.get("paper").map_or("PaperMC", String::as_str)
+    });
+    if ctx.profile == "1c1g" {
+        env["series"] = json!("1c1g-java-640m");
+        env["limits"] = json!(
+            "1c1g, Java heap series starting at 256 MiB and capped at 640 MiB: one CPU, 100 % quota, 1 GiB total memory per server, no swap"
         );
-    };
-    let name = jar["jar"].as_str().unwrap_or("?");
-    let version = jar["version"].as_str().unwrap_or("?");
-    let build = name
-        .strip_suffix(".jar")
-        .and_then(|n| n.rsplit_once('-'))
-        .map_or("?", |(_, b)| b);
-    let channel = jar["channel"]
-        .as_str()
-        .map(|c| format!(", {c} build"))
-        .unwrap_or_default();
-    format!("PaperMC {version} build {build} ({name}{channel})")
+    }
+    env
 }
 
 /// Sends console commands; returns `{sent, failed, errors}`.

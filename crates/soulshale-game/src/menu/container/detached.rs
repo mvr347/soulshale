@@ -77,6 +77,7 @@ impl SharedItems {
 
     pub(super) fn commit(
         &mut self,
+        level: &Level,
         slots: &[ItemStack],
         player: Option<u128>,
         swap: Option<usize>,
@@ -94,11 +95,27 @@ impl SharedItems {
                 changed = true;
             }
         }
+        if changed && let Some(hooks) = level.hooks() {
+            hooks.shared_inventory_changed();
+        }
         self.version += u64::from(changed);
     }
 }
 
 impl ContainerMenu {
+    /// The plugin container that holds the container slot `i`: the one the menu shows, or the
+    /// storage of a chest half whose block is gone.
+    pub(super) fn shared_store(&self, i: usize) -> Option<&SharedContainer> {
+        if let Some(shared) = &self.shared {
+            return Some(shared);
+        }
+        let half = usize::from(i >= 27);
+        let fallback = self.fallback.as_ref()?;
+        fallback.stores[half]
+            .as_deref()
+            .filter(|_| fallback.versions[half] != 0)
+    }
+
     /// Install independent, initially empty storage for a block session. The caller
     /// keeps the handles with the Java inventory for as long as it can be reopened.
     pub fn attach_storage(
@@ -266,6 +283,7 @@ pub(super) fn with_halves<R>(
     let (result, swap) = f(view);
     for (i, items) in &mut locked {
         items.commit(
+            view.level,
             &view.menu.local[*i * 27..*i * 27 + 27],
             action.then_some(view.menu.player),
             swap.and_then(|slot| slot.checked_sub(*i * 27)),

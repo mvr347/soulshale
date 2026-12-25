@@ -176,7 +176,7 @@ impl ScenarioWorld for GameWorld {
         // scenario scoreboard keeps their scores).
         *level.output() = LevelOutput::default();
         let _ = level.entities.take_destroyed();
-        let mut changes = Vec::new();
+        let mut changes = soulshale_world::chunks::BlockChanges::default();
         level.chunks.take_block_changes(&mut changes);
         // The light of this tick's changes is there when the next tick starts.
         level.chunks.flush_light();
@@ -434,6 +434,10 @@ impl ScenarioWorld for GameWorld {
             self.with_env(|level, ents, env, cx| {
                 mob::interact_on(level, ents, env, cx, player, target, Hand::MainHand, false);
             });
+            soulshale_game::menu::open_requests(
+                &mut self.level,
+                std::mem::take(&mut self.mobs.menus),
+            );
             self.spawn_drops();
             return Ok(());
         }
@@ -607,10 +611,13 @@ impl ScenarioWorld for GameWorld {
             soulshale_game::mob::SpecialData::ThrownPotion(Box::new(ThrownPotion {
                 owner: by,
                 owner_uuid,
-                stack,
+                stack: stack.into(),
                 left_owner: false,
                 tick_count: 0,
                 has_been_shot: false,
+                fall_distance: 0.0,
+                fluids: soulshale_game::mob::FluidTracking::default(),
+                random_state: 0,
             })),
         );
         Ok(())

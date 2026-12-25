@@ -71,11 +71,7 @@ fn whole(v: &Value) -> Result<i32> {
 /// A finite point a property takes.
 fn point(v: &Value) -> Result<GameVec3> {
     let p = GameVec3::new(v.v.x, v.v.y, v.v.z);
-    if v.tag == value_tag::VEC3
-        && [p.x, p.y, p.z]
-            .iter()
-            .all(|c| c.is_finite() && c.abs() < 3.0e7)
-    {
+    if v.tag == value_tag::VEC3 && super::bounds::valid_position([p.x, p.y, p.z]) {
         Ok(p)
     } else {
         Err(status::INVALID_ARGUMENT)
@@ -164,8 +160,8 @@ fn read(w: &impl ReadWorld, entity: u128, p: u32) -> Result<Value> {
 
 /// Sets one of this module's properties, `None` for the others; read-only ones and those the
 /// entity does not have are `INVALID_ARGUMENT`.
-pub(super) fn set(w: &mut PluginWorld<'_>, entity: u128, p: u32, v: &Value) -> Option<Result<()>> {
-    ours(p).then(|| write(w.0.entities_mut(), entity, p, v))
+pub(super) fn set(ents: &mut Entities, entity: u128, p: u32, v: &Value) -> Option<Result<()>> {
+    ours(p).then(|| write(ents, entity, p, v))
 }
 
 fn write(ents: &mut Entities, entity: u128, p: u32, v: &Value) -> Result<()> {

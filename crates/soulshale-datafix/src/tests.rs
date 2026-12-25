@@ -377,6 +377,25 @@ fn chunk_fixes_26_4() {
     );
 }
 
+/// 26.4.1 (5138): the final heightmaps of 26.4 are dropped (primed again on load), the world
+/// generation ones stay.
+#[test]
+fn chunk_heightmaps_cleared_26_4_1() {
+    let mut root = snbt(
+        r#"{DataVersion:5136,Status:"minecraft:full",
+            Heightmaps:{WORLD_SURFACE:[L;1L],OCEAN_FLOOR:[L;2L],MOTION_BLOCKING:[L;3L],
+                MOTION_BLOCKING_NO_LEAVES:[L;4L],WORLD_SURFACE_WG:[L;5L]}}"#,
+    );
+    upgrade_chunk(&mut root, "minecraft:overworld");
+    assert_same(
+        &root,
+        &format!(
+            "{{DataVersion:{DATA_VERSION},Status:\"minecraft:full\",\
+             Heightmaps:{{WORLD_SURFACE_WG:[L;5L]}}}}"
+        ),
+    );
+}
+
 /// 26.4 (5125): the default sounds of `equippable` and `consumable` are written out, set
 /// sounds stay.
 #[test]
@@ -547,4 +566,17 @@ fn old_structure_template_upgrades() {
         template.get("DataVersion").and_then(Tag::as_i64),
         Some(i64::from(DATA_VERSION))
     );
+}
+
+/// A data version near the limit of a long is a newer world, not one from before every fix.
+#[test]
+fn huge_data_version_is_no_old_world() {
+    let flags = || List(vec![Tag::from("minecraft:bundle")]);
+    let mut data = Compound::new();
+    data.insert("enabled_features", flags());
+    let before = data.clone();
+    upgrade_level(&mut data, i64::MAX / 10 + 1);
+    assert_eq!(data, before);
+    upgrade_level(&mut data, 4000);
+    assert_ne!(data, before);
 }

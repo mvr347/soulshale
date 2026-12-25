@@ -27,16 +27,28 @@ use std::marker::PhantomData;
 
 use soulshale_abi::{self as abi, EventHeader};
 
+mod chat;
+mod click;
+mod packs;
+#[rustfmt::skip]
+pub mod action;
 #[rustfmt::skip]
 mod kinds;
+#[rustfmt::skip]
+mod kinds_block;
 #[rustfmt::skip]
 mod kinds_world;
 #[rustfmt::skip]
 mod records;
+mod structures;
 
+pub use chat::{ChatRender, ChatRenderFn};
 pub use kinds::*;
+pub use kinds_block::*;
 pub use kinds_world::*;
+pub use packs::ResourcePack;
 pub use records::*;
+pub use structures::EntityChange;
 
 /// An event kind: its number and the view of its record.
 pub trait EventKind: 'static {
@@ -44,6 +56,12 @@ pub trait EventKind: 'static {
     const KIND: u32;
     /// The view handlers get.
     type Event<'a>: Event<'a>;
+
+    /// Whether a handler of this kind gets an event of [`Self::KIND`]: the kinds of
+    /// [`action`] take only the events of their action.
+    fn accepts(_event: &Self::Event<'_>) -> bool {
+        true
+    }
 }
 
 /// The typed view of an event record during its handler.
@@ -105,6 +123,26 @@ impl Lent {
     pub(crate) fn str<'a>(&self, s: abi::Str) -> &'a str {
         // SAFETY: the record is lent (`Lent::new`): its strings are valid while the view is.
         unsafe { crate::text::str(s) }
+    }
+
+    /// A number of the lent record, as the host's calls left it by now.
+    pub(crate) fn number(&self, number: *const u32) -> u32 {
+        let one = abi::Items {
+            ptr: number,
+            len: usize::from(!number.is_null()),
+        };
+        self.items(one).first().copied().unwrap_or_default()
+    }
+
+    /// Writes a number the lent record points to; nothing without one.
+    pub(crate) fn set_number(&mut self, number: *mut u32, value: u32) {
+        let one = abi::ItemsMut {
+            ptr: number,
+            len: usize::from(!number.is_null()),
+        };
+        if let Some(number) = self.items_mut(one).first_mut() {
+            *number = value;
+        }
     }
 
     /// Bytes of the lent record.

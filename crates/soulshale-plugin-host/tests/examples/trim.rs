@@ -303,7 +303,7 @@ impl ServerHost for TrimServer {
         false
     }
 
-    fn plugin_disabled(&self, _plugin: &str) {}
+    fn plugin_disabled(&self, _plugin: &str, _number: u32) {}
 
     fn is_operator(&self, _player: u128) -> bool {
         true
@@ -315,7 +315,7 @@ impl ServerHost for TrimServer {
 }
 
 /// The command key of `path` (literals and argument names) in the plugin's trees.
-fn command_key(host: &PluginHost, path: &[&str]) -> u32 {
+fn command_key(host: &PluginHost, path: &[&str]) -> u64 {
     let trees = host.command_trees();
     let root = &trees.iter().find(|t| t.root.name == path[0]).unwrap().root;
     let node = path[1..].iter().fold(root, |node: &CommandNode, name| {
@@ -353,26 +353,24 @@ fn wait_for(what: &str, mut step: impl FnMut(), mut done: impl FnMut() -> bool) 
     }
 }
 
-/// The trim plugin (`plugins/soulshale-trim`) loads through the ABI with its `/trim` command,
+/// The trim plugin (`soulshale-trim`) loads through the ABI with its `/trim` command,
 /// reaches the server's world storage once it is enabled (never during `load`, before the
 /// server is connected) and trims a world end to end: `start` scans, `confirm` removes the
 /// chunks the rules do not keep and records the finished trim in its `run.json`.
 #[test]
 fn trim_plugin_trims_through_the_server() {
-    super::build(&["soulshale-trim".to_owned()]);
+    let folder = super::build_external("trim");
     let dir = std::env::temp_dir().join(format!("soulshale-plugin-trim-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let plugins = dir.join("plugins");
-    let folder = super::root().join("plugins/soulshale-trim");
-    let library = super::target()
-        .join("debug")
-        .join(loader::library_file(&super::library_name(&folder)));
+    let library = super::built().join(loader::library_file(&super::library_name(&folder)));
     let id = super::install(&plugins, &folder, &library);
     let host = PluginHost::load(
         &plugins,
         Settings {
             enabled: true,
             skip_crashed: false,
+            required: Vec::new(),
             data_version: 1,
             ..Settings::default()
         },

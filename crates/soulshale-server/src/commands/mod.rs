@@ -9,8 +9,10 @@ mod admin_cmd;
 pub(crate) mod backup_cmd;
 pub(crate) mod config_cmd;
 mod lag_cmd;
+mod multiversion_cmd;
 mod operator;
 pub(crate) mod plugin_manager;
+pub(crate) mod plugin_switch;
 pub(crate) mod plugins_cmd;
 mod pregen_cmd;
 mod restart_cmd;
@@ -18,6 +20,7 @@ pub(crate) mod schedule_cmd;
 pub(crate) mod soulshale_cmd;
 mod soulshale_debug;
 mod tunnel_cmd;
+mod update_cmd;
 
 pub(crate) use lag_cmd::lag_finished;
 pub(crate) use operator::handle as handle_admin;

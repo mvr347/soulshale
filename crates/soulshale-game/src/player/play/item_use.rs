@@ -10,6 +10,7 @@ use soulshale_data::block::property::{AGE, CHEST_TYPE, FACING, LIT};
 use soulshale_data::block::values::ChestType;
 use soulshale_data::block::{BlockId, BlockKind, BlockState, ids as blocks};
 use soulshale_data::item::ids as items;
+use soulshale_data::names;
 use soulshale_protocol::components::ids;
 use soulshale_protocol::packets::play::serverbound::Hand;
 
@@ -80,12 +81,25 @@ pub(super) fn set_held(ctx: &mut PlayContext<'_>, hand: Hand, stack: ItemStack) 
 
 /// `itemStack.consume(1, player)` of the held stack: creative players keep it.
 fn consume_held(ctx: &mut PlayContext<'_>, hand: Hand) {
-    if ctx.actor.creative() {
-        return;
+    if !ctx.actor.creative() {
+        use_up(ctx, hand, 1);
     }
-    let mut stack = held(ctx, hand);
-    stack.shrink(1);
-    set_held(ctx, hand, stack);
+}
+
+/// Uses up `count` of the used stack: nothing when a plugin put another into the hand meanwhile.
+pub(super) fn use_up(ctx: &mut PlayContext<'_>, hand: Hand, count: i32) {
+    let i = slot_of(ctx, hand);
+    if let Some(stack) = ctx.inventory.used_mut(i) {
+        stack.shrink(count);
+    }
+}
+
+/// The inventory index of a hand.
+fn slot_of(ctx: &PlayContext<'_>, hand: Hand) -> usize {
+    match hand {
+        Hand::MainHand => ctx.inventory.selected,
+        Hand::OffHand => crate::inventory::OFFHAND,
+    }
 }
 
 /// `ItemUtils.createFilledResult(itemStack, player, filled)`: one of the held stack turns into
@@ -97,13 +111,11 @@ fn filled_result(ctx: &mut PlayContext<'_>, hand: Hand, mut filled: ItemStack) {
         }
         return;
     }
-    let mut stack = held(ctx, hand);
-    stack.shrink(1);
-    if stack.is_empty() {
+    use_up(ctx, hand, 1);
+    if held(ctx, hand).is_empty() {
         set_held(ctx, hand, filled);
         return;
     }
-    set_held(ctx, hand, stack);
     if !ctx.inventory.add(None, &mut filled, false) {
         ctx.drops.push(Drop {
             stack: filled,
@@ -289,6 +301,9 @@ fn transform(ctx: &mut PlayContext<'_>, click: Click, transformer: item::Transfo
     } else {
         target
     };
+    if !may_change(ctx, pos, updated) {
+        return Used::Cancelled;
+    }
     ctx.trigger_at(TriggerKind::ITEM_USED_ON_BLOCK, pos, |state| {
         Event::ItemUsedOnBlock(pos, state, stack.clone())
     });
@@ -314,19 +329,14 @@ fn transform(ctx: &mut PlayContext<'_>, click: Click, transformer: item::Transfo
     } else {
         hurt_and_break(ctx, click.hand, t.item_damage_per_use);
     }
+    lend_change(ctx, pos, updated, player);
     let Some(level) = ctx.level.level_mut() else {
         return Used::Success;
     };
-    level.set_block(pos, updated, update::ALL_IMMEDIATE);
     level.play_block_sound(player, pos, sound_id(&t.sound), SOUND_BLOCKS, 1.0, 1.0);
     if t.particle != 0 {
         level.level_event(player, t.particle, pos, 0);
     }
-    level.game_event_block(
-        events().block_change,
-        pos,
-        GameEventContext::with_state(player, updated),
-    );
     if t.copper_chest
         && is_copper_chest(old)
         && old.get(CHEST_TYPE).is_some_and(|v| v != ChestType::Single)
@@ -413,47 +423,83 @@ fn pop_resource_from_face(level: &mut Level, pos: BlockPos, face: Direction, sta
     );
 }
 
+/// Sets the block an item changed and tells the world, the player in it for the plugins.
+/// Bukkit's `EntityChangeBlockEvent` of the player: whether plugins let its item turn the block
+/// at `pos` into `state`.
+pub(super) fn may_change(ctx: &mut PlayContext<'_>, pos: BlockPos, state: BlockState) -> bool {
+    let Some(player) = ctx.actor.entity else {
+        return true;
+    };
+    if !crate::hook_events::wants_change_block(ctx.hooks) {
+        return true;
+    }
+    ctx.lend_level(|level| {
+        level
+            .level_mut()
+            .is_none_or(|level| crate::hook_events::change_block_in(level, player, pos, state))
+    })
+}
+
+fn lend_change(
+    ctx: &mut PlayContext<'_>,
+    pos: BlockPos,
+    state: BlockState,
+    player: Option<soulshale_world::entity::EntityId>,
+) {
+    ctx.lend_level(|level| {
+        if let Some(level) = level.level_mut() {
+            level.set_block(pos, state, update::ALL_IMMEDIATE);
+            level.game_event_block(
+                events().block_change,
+                pos,
+                GameEventContext::with_state(player, state),
+            );
+        }
+    });
+}
+
 /// `BoneMealItem.useOn`.
 fn bone_meal(ctx: &mut PlayContext<'_>, click: Click) -> Used {
+    use crate::block::GrowthCause;
+    use crate::block::bonemeal::{Fertilized, fertilize};
     let player = ctx.actor.entity;
     let at = ctx.actor.pos;
-    let mut stack = held(ctx, click.hand);
-    let Some(level) = ctx.level.level_mut() else {
-        return Used::Pass;
-    };
-    let pos = click.pos;
-    let relative = pos.relative(click.face);
-    let mut result = Used::Success;
-    let grown = if crate::block::bonemeal::fertilize(level, pos, &mut stack, ctx.actor.uuid) {
-        // `growCrop` on the server: `SUCCESS_SERVER`.
-        result = Used::SuccessServer;
-        Some(pos)
-    } else if crate::block_types::is_face_sturdy(level.block(pos), click.face)
-        && crate::block::bonemeal::grow_water_plant_from(
-            level,
-            relative,
-            Some(click.face),
-            &mut stack,
-        )
-    {
-        Some(relative)
-    } else {
-        None
-    };
-    let Some(at_pos) = grown else {
-        return Used::Pass;
-    };
-    // `causeUseVibration`: the stack's `use_effects` (an emptied stack has none).
-    if !stack.is_empty() && soulshale_item::consumable::use_vibrations(&stack) {
-        level.game_event(
-            events().item_interact_finish,
-            at,
-            GameEventContext::of(player),
-        );
+    let before = held(ctx, click.hand);
+    let mut stack = before.clone();
+    let by = GrowthCause::Player(ctx.actor.uuid);
+    let used = ctx.lend_level(|level| {
+        let level = level.level_mut()?;
+        let pos = click.pos;
+        let at_pos = match fertilize(level, pos, Some(click.face), &mut stack, by) {
+            Fertilized::No => return None,
+            Fertilized::Cancelled(at_pos) => {
+                // As on Paper, it shows although nothing grows.
+                level.level_event(None, 1505, at_pos, 15);
+                return Some(Used::Cancelled);
+            }
+            Fertilized::At(at_pos) => at_pos,
+        };
+        // `causeUseVibration`: the stack's `use_effects` (an emptied stack has none).
+        if !stack.is_empty() && soulshale_item::consumable::use_vibrations(&stack) {
+            level.game_event(
+                events().item_interact_finish,
+                at,
+                GameEventContext::of(player),
+            );
+        }
+        level.level_event(None, 1505, at_pos, 15);
+        // `growCrop` on the server: `SUCCESS_SERVER`; `growWaterPlant`: `SUCCESS`.
+        Some(if at_pos == pos {
+            Used::SuccessServer
+        } else {
+            Used::Success
+        })
+    });
+    // What the handlers of the growth put into the hand stays.
+    if held(ctx, click.hand) == before {
+        set_held(ctx, click.hand, stack);
     }
-    level.level_event(None, 1505, at_pos, 15);
-    set_held(ctx, click.hand, stack);
-    result
+    used.unwrap_or(Used::Pass)
 }
 
 /// `HoneycombItem.useOn`: waxes a copper block.
@@ -468,21 +514,17 @@ fn honeycomb(ctx: &mut PlayContext<'_>, click: Click) -> Used {
     let Some(waxed) = crate::block::dispenser::waxed(old) else {
         return Used::Pass;
     };
+    if !may_change(ctx, pos, waxed) {
+        return Used::Cancelled;
+    }
     ctx.trigger_at(TriggerKind::ITEM_USED_ON_BLOCK, pos, |state| {
         Event::ItemUsedOnBlock(pos, state, stack)
     });
-    let mut stack = held(ctx, click.hand);
-    stack.shrink(1);
-    set_held(ctx, click.hand, stack);
+    use_up(ctx, click.hand, 1);
+    lend_change(ctx, pos, waxed, player);
     let Some(level) = ctx.level.level_mut() else {
         return Used::Success;
     };
-    level.set_block(pos, waxed, update::ALL_IMMEDIATE);
-    level.game_event_block(
-        events().block_change,
-        pos,
-        GameEventContext::with_state(player, waxed),
-    );
     level.level_event(player, 3003, pos, 0);
     let sound = sound_id("item.honeycomb.wax_on");
     level.play_block_sound(player, pos, sound, SOUND_BLOCKS, 1.0, 1.0);
@@ -529,12 +571,7 @@ fn shears(ctx: &mut PlayContext<'_>, click: Click) -> Used {
     };
     let sound = sound_id("block.growing_plant.crop");
     level.play_block_sound(player, pos, sound, SOUND_BLOCKS, 1.0, 1.0);
-    level.set_block_and_update(pos, max_age);
-    level.game_event_block(
-        events().block_change,
-        pos,
-        GameEventContext::with_state(player, max_age),
-    );
+    lend_change(ctx, pos, max_age, player);
     hurt_and_break(ctx, click.hand, 1);
     Used::Success
 }
@@ -545,49 +582,50 @@ fn fire_charge(ctx: &mut PlayContext<'_>, click: Click) -> Used {
     let uuid = ctx.actor.uuid;
     let forward = crate::block::place::horizontal_direction_of(ctx.actor.y_rot);
     let lightable = super::can_light(ctx.level.block(click.pos));
-    let Some(level) = ctx.level.level_mut() else {
-        return Used::Pass;
-    };
-    // Bukkit's `BlockIgniteEvent` (`FIREBALL`): a cancelled use does nothing.
-    let target = if lightable {
-        click.pos
-    } else {
-        click.pos.relative(click.face)
-    };
-    if !crate::block::hook_events::may_ignite(
-        level,
-        target,
-        crate::hooks::codes::ignite_cause::FIREBALL,
-        uuid,
-        uuid,
-    ) {
-        return Used::Fail;
-    }
-    let used = if lightable {
-        let state = level.block(click.pos);
-        play_fire_charge_sound(level, click.pos);
-        level.set_block_and_update(click.pos, state.set(LIT, true));
-        level.game_event_at(player, events().block_change, click.pos);
-        true
-    } else {
-        let target = click.pos.relative(click.face);
-        let fire = crate::block::place::base_fire_state(Some(ctx.data), level, target);
-        let placeable = level.block(target).is_air()
-            && (level.can_survive(fire, target)
-                || crate::block::portal::lights_portal(level, target, forward));
-        if placeable {
-            play_fire_charge_sound(level, target);
-            level.set_block_and_update(target, fire);
-            level.game_event_at(player, events().block_place, target);
+    let data = ctx.data;
+    let used = ctx.lend_level(|level| {
+        let level = level.level_mut()?;
+        // Bukkit's `BlockIgniteEvent` (`FIREBALL`): a cancelled use does nothing.
+        let target = if lightable {
+            click.pos
+        } else {
+            click.pos.relative(click.face)
+        };
+        if !crate::block::hook_events::may_ignite(
+            level,
+            target,
+            crate::hooks::codes::ignite_cause::FIREBALL,
+            uuid,
+            uuid,
+        ) {
+            return Some(false);
         }
-        placeable
-    };
-    if !used {
-        return Used::Fail;
+        Some(if lightable {
+            let state = level.block(click.pos);
+            play_fire_charge_sound(level, click.pos);
+            level.set_block_and_update(click.pos, state.set(LIT, true));
+            level.game_event_at(player, events().block_change, click.pos);
+            true
+        } else {
+            let target = click.pos.relative(click.face);
+            let fire = crate::block::place::base_fire_state(Some(data), level, target);
+            let placeable = level.block(target).is_air()
+                && (level.can_survive(fire, target)
+                    || crate::block::portal::lights_portal(level, target, forward));
+            if placeable {
+                play_fire_charge_sound(level, target);
+                level.set_block_and_update(target, fire);
+                level.game_event_at(player, events().block_place, target);
+            }
+            placeable
+        })
+    });
+    match used {
+        None => return Used::Pass,
+        Some(false) => return Used::Fail,
+        Some(true) => {}
     }
-    let mut stack = held(ctx, click.hand);
-    stack.shrink(1);
-    set_held(ctx, click.hand, stack);
+    use_up(ctx, click.hand, 1);
     Used::Success
 }
 
@@ -604,7 +642,7 @@ pub(crate) fn play_fire_charge_sound(level: &mut Level, pos: BlockPos) {
 /// `PotionItem.useOn`: a water bottle turns dirt into mud.
 fn water_bottle_on_mud(ctx: &mut PlayContext<'_>, click: Click) -> Used {
     let stack = held(ctx, click.hand);
-    let water = soulshale_data::registry::POTION.id("minecraft:water");
+    let water = soulshale_data::registry::POTION.id(names::potion::WATER);
     if click.face == Direction::Down || water.is_none() || crate::recipe::potion_of(&stack) != water
     {
         return Used::Pass;
@@ -619,6 +657,12 @@ fn water_bottle_on_mud(ctx: &mut PlayContext<'_>, click: Click) -> Used {
     {
         return Used::Pass;
     }
+    if !may_change(ctx, pos, blocks::MUD.default_state()) {
+        return Used::Cancelled;
+    }
+    let Some(level) = ctx.level.level_mut() else {
+        return Used::Pass;
+    };
     let splash = sound_id("entity.generic.splash");
     level.play_block_sound(None, pos, splash, SOUND_BLOCKS, 1.0, 1.0);
     filled_result(ctx, click.hand, ItemStack::new(items::GLASS_BOTTLE.0, 1));
@@ -632,7 +676,7 @@ fn water_bottle_on_mud(ctx: &mut PlayContext<'_>, click: Click) -> Used {
         let x = f64::from(pos.x) + level.random().next_double();
         let z = f64::from(pos.z) + level.random().next_double();
         level.send_particles(
-            crate::level::particles::simple("minecraft:splash"),
+            crate::level::particles::simple(names::particle_type::SPLASH),
             Vec3::new(x, f64::from(pos.y) + 1.0, z),
             1,
             Vec3::ZERO,
@@ -875,11 +919,7 @@ fn spawn_egg_in_liquid(
         return Used::Fail;
     }
     level.game_event_at(player, events().entity_place, pos);
-    if !ctx.actor.creative() {
-        let mut left = stack.clone();
-        left.shrink(1);
-        set_held(ctx, hand, left);
-    }
+    consume_held(ctx, hand);
     used_stat(ctx, stack.item);
     Used::Success
 }
@@ -934,7 +974,14 @@ fn glass_bottle(ctx: &mut PlayContext<'_>, hand: Hand, y_rot: f32, x_rot: f32) -
         crate::effect::cloud::set_radius(&mut level.entities, cloud, radius - 0.5);
         let sound = sound_id("item.bottle.fill_dragonbreath");
         level.play_sound(None, at.x, at.y, at.z, sound, SOUND_NEUTRAL, 1.0, 1.0);
-        level.game_event(events().fluid_pickup, at, GameEventContext::of(player));
+        ctx.lend_level(|level| {
+            if let Some(level) = level.level_mut() {
+                level.game_event(events().fluid_pickup, at, GameEventContext::of(player));
+            }
+        });
+        let Some(level) = ctx.level.level_mut() else {
+            return Used::Success;
+        };
         let target = crate::advancements::view::snapshot(Some(ctx.data), &level.entities, cloud);
         let stack = held(ctx, hand);
         ctx.trigger(Event::EntityItem(
@@ -960,7 +1007,11 @@ fn glass_bottle(ctx: &mut PlayContext<'_>, hand: Hand, y_rot: f32, x_rot: f32) -
     }
     let sound = sound_id("item.bottle.fill");
     level.play_sound(player, at.x, at.y, at.z, sound, SOUND_NEUTRAL, 1.0, 1.0);
-    level.game_event_at(player, events().fluid_pickup, pos);
+    ctx.lend_level(|level| {
+        if let Some(level) = level.level_mut() {
+            level.game_event_at(player, events().fluid_pickup, pos);
+        }
+    });
     let stack = held(ctx, hand);
     used_stat(ctx, stack.item);
     filled_result(ctx, hand, crate::block::dispenser::water_potion());
@@ -1031,7 +1082,7 @@ fn swap_with_equipment_slot(ctx: &mut PlayContext<'_>, hand: Hand) -> Used {
     Used::Success
 }
 
-/// `LivingEntity.onEquipItem` of a player's armour slot ([`crate::equip`]): the equip sound
+/// `LivingEntity.onEquipItem` of a player's equipment slot ([`crate::equip`]): the equip sound
 /// of an item made for the slot, seeded by the player's random, and `equip` or `unequip`.
 pub(crate) fn on_equip_item(
     ctx: &mut PlayContext<'_>,
@@ -1055,7 +1106,7 @@ pub(crate) fn on_equip_item(
     crate::equip::player_equip_effects(level, player, at, slot, new, seed);
 }
 
-/// `onEquipItem` of the armour slots the player's menu clicks set (`ArmorSlot.setByPlayer`).
+/// `onEquipItem` from `setByPlayer` on armour slots and the offhand slot of `InventoryMenu`.
 pub(crate) fn flush_equips(ctx: &mut PlayContext<'_>) {
     if ctx.inventory.equips.is_empty() {
         return;

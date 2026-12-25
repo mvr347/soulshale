@@ -39,10 +39,10 @@ pub struct BlockFacts {
     pub(crate) causes_suffocation: Vec<bool>,
     pub(crate) climbable: Vec<bool>,
     pub(crate) trapdoor: Vec<bool>,
-    /// `minecraft:fluid` registry ids of water (still and flowing).
-    pub(crate) water: [u16; 2],
-    /// `minecraft:fluid` registry ids of lava (still and flowing).
-    pub(crate) lava: [u16; 2],
+    /// The `minecraft:fluid` registry id of water (still and flowing).
+    pub(crate) water: u16,
+    /// The `minecraft:fluid` registry id of lava (still and flowing).
+    pub(crate) lava: u16,
 }
 
 /// The effects one step of the way collected (`InsideBlockEffectApplier.StepBasedCollector`).
@@ -79,14 +79,16 @@ pub struct StepEffects {
 /// What an entity touches on its way (the effects of `checkInsideBlocks`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Inside {
-    /// `CactusBlock.entityInside`.
-    pub cactus: bool,
+    /// `CactusBlock.entityInside`: the first cactus touched.
+    pub cactus: Option<BlockPos>,
     /// `SweetBerryBushBlock.entityInside`: a bush touched, and whether one of them is grown
     /// (`age != 0`, it hurts entities that move).
     pub berry_bush: Option<bool>,
-    /// `CampfireBlock.entityInside`: the damage of the first lit campfire (soul campfires
+    /// The first grown bush touched.
+    pub grown_bush: Option<BlockPos>,
+    /// `CampfireBlock.entityInside`: the first lit campfire and its damage (soul campfires
     /// hurt twice as much).
-    pub campfire: Option<f32>,
+    pub campfire: Option<(BlockPos, f32)>,
     /// `WitherRoseBlock.entityInside`.
     pub wither_rose: bool,
     /// `EyeblossomBlock.entityInside`: an eyeblossom that attracts bees (`Bee.attractsBees`).

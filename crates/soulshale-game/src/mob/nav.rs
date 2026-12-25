@@ -10,6 +10,7 @@
 use soulshale_base::math::wrap_degrees_f;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::BlockState;
+use soulshale_data::names;
 
 use super::path::{self, Evaluator, Path, PathMob, PathType, Search};
 use super::{Tick, can_see_sky, is_water};
@@ -729,7 +730,7 @@ fn set_moved_path(t: &mut Tick<'_, '_>, path: Option<Path>, speed: f64) -> bool 
     };
     let same = {
         let nav = &mut t.mob().nav;
-        let same = nav.path.as_ref().is_some_and(|p| new.same_nodes(p));
+        let same = nav.path.as_ref().is_some_and(|p| new.same_nodes(&p.nodes));
         if !same {
             nav.path = Some(new);
             t.ents.note_pathing(t.id);
@@ -838,10 +839,10 @@ fn trim_path(t: &mut Tick<'_, '_>) {
 fn is_cauldron(state: BlockState) -> bool {
     matches!(
         state.block().name(),
-        "minecraft:cauldron"
-            | "minecraft:water_cauldron"
-            | "minecraft:lava_cauldron"
-            | "minecraft:powder_snow_cauldron"
+        names::block::CAULDRON
+            | names::block::WATER_CAULDRON
+            | names::block::LAVA_CAULDRON
+            | names::block::POWDER_SNOW_CAULDRON
     )
 }
 

@@ -9,7 +9,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
-use crate::actions::{Game, MinecartActions, RidingActions};
+use crate::actions::{Game, MinecartActions};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Vec3, math::floor};
@@ -254,7 +255,7 @@ pub fn use_on(
             at.x,
             at.y,
             at.z,
-            super::hanging::sound_id("minecraft:entity.armor_stand.place"),
+            super::hanging::sound_id(names::sound_event::ENTITY_ARMOR_STAND_PLACE),
             crate::output::SOUND_BLOCKS,
             0.75,
             0.8,
@@ -521,7 +522,7 @@ pub fn interact(
         return Interaction::Pass;
     }
     let stack = crate::mob::animal::held(ents, player, hand);
-    if is_marker(m) || crate::item::item_id(&stack).name() == "minecraft:name_tag" {
+    if is_marker(m) || crate::item::item_id(&stack).name() == names::item::NAME_TAG {
         return Interaction::Pass;
     }
     if ents
@@ -684,7 +685,7 @@ pub fn hurt(
         return false;
     }
     if is(tag::BYPASSES_INVULNERABILITY) {
-        kill(ents, env, cx, id, source);
+        ask_and_kill(ents, env, cx, id, source);
         return false;
     }
     let invisible = state(m).is_some_and(|s| s.invisible);
@@ -700,8 +701,9 @@ pub fn hurt(
         return false;
     }
     if is(tag::IS_EXPLOSION) {
-        broken_by_anything(ents, env, id);
-        kill(ents, env, cx, id, source);
+        if broken_by_anything(ents, env, id, source, Vec::new()) {
+            kill(ents, env, cx, id, source);
+        }
         return false;
     }
     let Some(m) = ents.mob(id) else {
@@ -735,7 +737,7 @@ pub fn hurt(
     if super::creative(ents, source.cause) {
         play_broken_sound(ents, env, id);
         breaking_particles(ents, env, id);
-        kill(ents, env, cx, id, source);
+        ask_and_kill(ents, env, cx, id, source);
         return true;
     }
     let time = env.game_time;
@@ -762,11 +764,45 @@ pub fn hurt(
             state_mut(m).last_hit = time;
         }
     } else {
-        broken_by_player(ents, env, id);
+        let dies = broken_by_player(ents, env, id, source);
         breaking_particles(ents, env, id);
-        kill(ents, env, cx, id, source);
+        if dies {
+            kill(ents, env, cx, id, source);
+        }
     }
     true
+}
+
+/// Asks the plugins about the stand's death with its `drops`; `None` when none listens.
+fn ask(
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    id: EntityId,
+    source: &DamageSource,
+    drops: Vec<ItemStack>,
+) -> Option<crate::hooks::Dying> {
+    use crate::mob::combat::dying;
+    ents.hooks_for(crate::hooks::EventKind::EntityDying)?;
+    let sound = dying::sound(env.data, ents, id, false)?;
+    let level = env.hook_world.level;
+    dying::ask(level, ents, env, id, source, drops, 0, sound)
+}
+
+/// `kill(level, source)`: with the plugins' event of a death without drops of its own.
+fn ask_and_kill(
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    cx: &mut MobContext,
+    id: EntityId,
+    source: &DamageSource,
+) {
+    if let Some(dying) = ask(ents, env, id, source, Vec::new()) {
+        if dying.cancelled {
+            return;
+        }
+        crate::mob::combat::dying::drop_all(ents, env, id, &dying);
+    }
+    kill(ents, env, cx, id, source);
 }
 
 /// Paper's `EntityDeathEvent` of an armor stand's kill (`ENTITY_DROPS`): its drops are
@@ -832,7 +868,6 @@ fn kill(
     if !ents.store.contains(id) || ents.store.detached(id) {
         return;
     }
-    Game::eject_passengers_of_removed(ents, env, id);
     cx.discard_causes
         .insert(id, crate::gameplay_actions::remove_cause::DEATH);
     // `kill(level, source)` keeps the source as the last damage source and posts `ENTITY_DIE`
@@ -862,8 +897,9 @@ fn cause_damage(
     };
     let health = m.health - amount;
     if health <= 0.5 {
-        broken_by_anything(ents, env, id);
-        kill(ents, env, cx, id, source);
+        if broken_by_anything(ents, env, id, source, Vec::new()) {
+            kill(ents, env, cx, id, source);
+        }
     } else {
         m.health = health;
         if let Some(mut e) = ents.store.get_mut(id) {
@@ -885,7 +921,7 @@ fn play_broken_sound(ents: &Entities, env: &mut Env<'_>, id: EntityId) {
             env.out,
             None,
             pos,
-            "minecraft:entity.armor_stand.break",
+            names::sound_event::ENTITY_ARMOR_STAND_BREAK,
             SoundSource::Neutral,
             1.0,
             1.0,
@@ -900,7 +936,7 @@ fn breaking_particles(ents: &Entities, env: &mut Env<'_>, id: EntityId) {
     };
     let (pos, dims) = (e.pos(), e.dims());
     let kind = soulshale_data::registry::PARTICLE_TYPE
-        .id("minecraft:block")
+        .id(names::registry::BLOCK)
         .map_or(0, i32::from);
     let mut options = Vec::new();
     soulshale_protocol::codec::write_varint(
@@ -949,38 +985,76 @@ fn pop_resource(env: &mut Env<'_>, pos: soulshale_base::BlockPos, stack: ItemSta
 }
 
 /// `brokenByPlayer`: the armor stand item (with its name), then [`broken_by_anything`].
-fn broken_by_player(ents: &mut Entities, env: &mut Env<'_>, id: EntityId) {
-    let Some(e) = ents.store.get(id) else {
-        return;
+fn broken_by_player(
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    id: EntityId,
+    source: &DamageSource,
+) -> bool {
+    let Some(p) = ents.store.get(id).map(|e| e.pos()) else {
+        return true;
     };
-    let p = e.pos();
     let block = soulshale_base::BlockPos::containing(p.x, p.y, p.z);
     let name = ents.mob(id).and_then(|m| m.custom_name.clone());
-    if let Some(item) = super::stack_of("minecraft:armor_stand") {
-        pop_resource(env, block, super::with_name(item, name.as_deref()));
-    }
-    broken_by_anything(ents, env, id);
+    let own = super::stack_of(names::item::ARMOR_STAND)
+        .map(|item| (block, super::with_name(item, name.as_deref())));
+    broken_by_anything(ents, env, id, source, own.into_iter().collect())
 }
 
-/// `brokenByAnything`: the break sound and the equipment above the stand.
-fn broken_by_anything(ents: &mut Entities, env: &mut Env<'_>, id: EntityId) {
+/// `brokenByAnything`: the break sound, then `drops` and the equipment above the stand. `false`
+/// when a plugin lets the stand live on with its equipment.
+fn broken_by_anything(
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    id: EntityId,
+    source: &DamageSource,
+    mut drops: Vec<(soulshale_base::BlockPos, ItemStack)>,
+) -> bool {
     play_broken_sound(ents, env, id);
     let Some(p) = ents.store.get(id).map(|e| e.pos()) else {
-        return;
+        return true;
     };
     let above = soulshale_base::BlockPos::containing(p.x, p.y, p.z).offset(0, 1, 0);
-    let Some(m) = ents.mob_mut(id) else {
-        return;
+    let Some(m) = ents.mob(id) else {
+        return true;
     };
-    let items: Vec<ItemStack> = crate::mob::equipment::SLOTS
-        .iter()
-        .map(|&s| std::mem::take(&mut m.equipment.items[usize::from(s.ordinal())]))
-        .collect();
-    for stack in items {
-        if !stack.is_empty() && !prevents_drop(env.data, &stack) {
-            pop_resource(env, above, stack);
+    drops.extend(
+        crate::mob::equipment::SLOTS
+            .iter()
+            .map(|&s| m.equipment.get(s))
+            .filter(|s| !s.is_empty() && !prevents_drop(env.data, s))
+            .map(|s| (above, s.clone())),
+    );
+    let mut added = Vec::new();
+    let shown = drops.iter().map(|(_, s)| s.clone()).collect();
+    if let Some(dying) = ask(ents, env, id, source, shown) {
+        if dying.cancelled {
+            return false;
+        }
+        if dying.drops_changed {
+            // A stack of the stand's own pops out where it would have; others at the stand.
+            let mut own = std::mem::take(&mut drops);
+            for stack in dying.drops {
+                let at = own
+                    .iter()
+                    .position(|(_, s)| s.same_item_same_components(&stack));
+                match at {
+                    Some(i) => drops.push((own.remove(i).0, stack)),
+                    None => added.push(stack),
+                }
+            }
         }
     }
+    if let Some(m) = ents.mob_mut(id) {
+        for slot in crate::mob::equipment::SLOTS {
+            m.equipment.set(slot, ItemStack::EMPTY);
+        }
+    }
+    for (at, stack) in drops {
+        pop_resource(env, at, stack);
+    }
+    crate::mob::combat::dying::spawn_at(env, p, added);
+    true
 }
 
 // --- Client data and storage -------------------------------------------------------------

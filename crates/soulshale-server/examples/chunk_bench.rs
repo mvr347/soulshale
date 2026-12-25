@@ -39,8 +39,8 @@ use std::time::{Duration, Instant};
 use soulshale_base::{BlockPos, ChunkPos};
 use soulshale_chunk::light::ChunkLight;
 use soulshale_chunk::slots::{
-    ChunkCodec, ChunkGenerator, ChunkStatus, Decoded, LightEngine, Neighbours, ProtoChunk,
-    RecordMeta, WorldInfo,
+    ChunkCodec, ChunkGenerator, ChunkStatus, CustomBiomes, Decoded, FeatureSteps, LightEngine,
+    Neighbours, ProtoChunk, RecordMeta, StructureHook, TerrainHook, TerrainSteps, WorldInfo,
 };
 use soulshale_server::{Compute, ComputePool};
 use soulshale_world::chunks::{ChunkSettings, ChunkSlots, Chunks, Executor, FULL_LEVEL};
@@ -92,6 +92,10 @@ impl Timings {
 
 struct TimedGenerator(Arc<dyn ChunkGenerator>, Arc<Timings>);
 
+#[deny(
+    clippy::missing_trait_methods,
+    reason = "a wrapper: a default here would hide the inner one's answer"
+)]
 impl ChunkGenerator for TimedGenerator {
     fn new_chunk(&self, pos: ChunkPos) -> ProtoChunk {
         self.0.new_chunk(pos)
@@ -120,13 +124,89 @@ impl ChunkGenerator for TimedGenerator {
         self.1.record(status.index(), start);
     }
 
+    fn stop(&self) {
+        self.0.stop();
+    }
+
+    fn tables_in_memory(&self) -> bool {
+        self.0.tables_in_memory()
+    }
+
+    fn jobs_in_flight(&self) -> (usize, usize) {
+        self.0.jobs_in_flight()
+    }
+
+    fn spawns_original_mobs(&self) -> bool {
+        self.0.spawns_original_mobs()
+    }
+
+    fn spawn_origin(&self) -> Option<BlockPos> {
+        self.0.spawn_origin()
+    }
+
     fn generates_groups(&self) -> bool {
         self.0.generates_groups()
+    }
+
+    fn runs_plugin_code(&self) -> bool {
+        self.0.runs_plugin_code()
+    }
+
+    fn plugins_write_blocks(&self) -> bool {
+        self.0.plugins_write_blocks()
+    }
+
+    fn failed(&self) -> bool {
+        self.0.failed()
+    }
+
+    fn generate_terrain_steps(
+        &self,
+        targets: &mut [ProtoChunk],
+        neighbours: &mut Neighbours<'_>,
+        steps: TerrainSteps,
+        hook: TerrainHook<'_>,
+    ) {
+        self.0
+            .generate_terrain_steps(targets, neighbours, steps, hook);
+    }
+
+    fn set_structure_hook(&self, hook: Arc<dyn StructureHook>) {
+        self.0.set_structure_hook(hook);
+    }
+
+    fn structure_pieces(
+        &self,
+        center: ChunkPos,
+        radius: u32,
+        targets: &[ProtoChunk],
+        neighbours: &Neighbours<'_>,
+        out: &mut Vec<(BlockPos, BlockPos)>,
+    ) {
+        self.0
+            .structure_pieces(center, radius, targets, neighbours, out);
+    }
+
+    fn set_custom_biomes(&self, biomes: Arc<dyn CustomBiomes>) {
+        self.0.set_custom_biomes(biomes);
+    }
+
+    fn generate_features_steps(
+        &self,
+        targets: &mut [ProtoChunk],
+        neighbours: &mut Neighbours<'_>,
+        steps: FeatureSteps,
+    ) {
+        self.0.generate_features_steps(targets, neighbours, steps);
     }
 }
 
 struct TimedLight(Arc<dyn LightEngine>, Arc<Timings>);
 
+#[deny(
+    clippy::missing_trait_methods,
+    reason = "a wrapper: a default here would hide the inner one's answer"
+)]
 impl LightEngine for TimedLight {
     fn initialize_light(&self, targets: &mut [ProtoChunk]) {
         let start = thread_cpu_ns();
@@ -144,6 +224,14 @@ impl LightEngine for TimedLight {
         self.0.relight(changes, area)
     }
 
+    fn relight_part(
+        &self,
+        changes: &[BlockPos],
+        area: &Neighbours<'_>,
+    ) -> Vec<(ChunkPos, ChunkLight)> {
+        self.0.relight_part(changes, area)
+    }
+
     fn changes_light(&self, old: u16, new: u16) -> bool {
         self.0.changes_light(old, new)
     }
@@ -156,6 +244,10 @@ impl LightEngine for TimedLight {
 /// Times decoding (load) and encoding (save); the store's IO runs on its own threads.
 struct TimedCodec(Arc<dyn ChunkCodec>, Arc<Timings>);
 
+#[deny(
+    clippy::missing_trait_methods,
+    reason = "a wrapper: a default here would hide the inner one's answer"
+)]
 impl ChunkCodec for TimedCodec {
     fn decode(
         &self,
@@ -169,11 +261,46 @@ impl ChunkCodec for TimedCodec {
         chunk
     }
 
+    fn stored_status(
+        &self,
+        pos: ChunkPos,
+        meta: &RecordMeta,
+        bytes: &[u8],
+    ) -> std::io::Result<ChunkStatus> {
+        self.0.stored_status(pos, meta, bytes)
+    }
+
     fn encode(&self, chunk: &ProtoChunk) -> std::io::Result<(RecordMeta, Arc<[u8]>)> {
         let start = thread_cpu_ns();
         let record = self.0.encode(chunk);
         self.1.record(SAVE, start);
         record
+    }
+
+    fn decode_entities(
+        &self,
+        pos: ChunkPos,
+        meta: &RecordMeta,
+        bytes: &[u8],
+    ) -> std::io::Result<Decoded<Vec<Arc<[u8]>>>> {
+        self.0.decode_entities(pos, meta, bytes)
+    }
+
+    fn encode_entities(&self, chunk: &ProtoChunk) -> std::io::Result<(RecordMeta, Arc<[u8]>)> {
+        self.0.encode_entities(chunk)
+    }
+
+    fn decode_poi(
+        &self,
+        pos: ChunkPos,
+        meta: &RecordMeta,
+        bytes: &[u8],
+    ) -> std::io::Result<Decoded<Option<Arc<[u8]>>>> {
+        self.0.decode_poi(pos, meta, bytes)
+    }
+
+    fn encode_poi(&self, chunk: &ProtoChunk) -> std::io::Result<(RecordMeta, Arc<[u8]>)> {
+        self.0.encode_poi(chunk)
     }
 
     fn chunks_per_job(&self) -> usize {
@@ -467,12 +594,14 @@ fn main() {
         Compute::new(Arc::new(ComputePool::new(a.threads).expect("pool")))
     };
     let executor: Arc<dyn Executor> = Arc::new(PoolExecutor(compute));
-    let generator: Arc<dyn ChunkGenerator> = Arc::new(TimedGenerator(
-        Arc::new(VanillaChunkGenerator::new(terrain, info.clone())),
-        Arc::clone(&timings),
-    ));
+    let built_in = VanillaChunkGenerator::new(terrain, info.clone());
+    let shared = built_in.shared();
+    let generator: Arc<dyn ChunkGenerator> =
+        Arc::new(TimedGenerator(Arc::new(built_in), Arc::clone(&timings)));
     let prepare = Instant::now();
     generator.prepare();
+    // The ring searches stay out of the measurement.
+    shared.finish_search();
     eprintln!("generator prepare {:?}", prepare.elapsed());
     let light: Arc<dyn LightEngine> = Arc::new(TimedLight(
         Arc::new(soulshale_light::BfsLightEngine::new(&info)),
@@ -521,6 +650,7 @@ fn main() {
     let times = run(&mut chunks, a.radius, a.group != 0, a.tick, wake);
     report("generate", &a, &chunks, &timings, times, cpu_ms() - cpu);
     if a.hash {
+        chunks.finish_updates();
         hash(&chunks, &*codec, a.radius - 1);
     }
     if a.anti_xray {
@@ -678,11 +808,10 @@ fn hash(chunks: &Chunks, codec: &dyn ChunkCodec, radius: i32) {
     let mut count = 0;
     for x in -radius..=radius {
         for z in -radius..=radius {
-            let Some(chunk) = chunks.chunk(ChunkPos::new(x, z)) else {
-                continue;
-            };
-            let mut chunk = ProtoChunk::clone(chunk);
-            chunk.chunk.pack_blocks();
+            let chunk = chunks
+                .checkpoint(ChunkPos::new(x, z))
+                .expect("full chunk in hash area")
+                .to_chunk();
             let (_, bytes) = codec.encode(&chunk).expect("encode");
             hasher.write(&bytes);
             count += 1;

@@ -1,7 +1,7 @@
 //! Golden translations of the steps below 26.2: for each step, packets whose format changed in
-//! it, from what the server (26.4) sends down to a client of the step's older version. The
-//! server's side is written from `data/vanilla/`, the expected bytes by hand from the older wire
-//! format with ids from `data/multiversion/<version>/`.
+//! it, from what the server (its pinned version) sends down to a client of the step's older
+//! version. The server's side is written from `data/vanilla/`, the expected bytes by hand from
+//! the older wire format with ids from `data/multiversion/<version>/`.
 
 #![allow(
     clippy::unwrap_used,
@@ -212,6 +212,52 @@ fn login_down_every_step() {
     }
 }
 
+/// A client before 1.20.2 has no configuration: the server's wait for the pack is answered at
+/// once, and the client gets the pack right after its login.
+#[test]
+fn resource_pack_of_the_configuration_follows_the_login_before_1_20_2() {
+    let ids = Ids::load("1.20.1");
+    let (mut s, mut c) = Accepted::all()
+        .adapter(ids.protocol, State::Configuration)
+        .expect("supported")
+        .split();
+    let configuration = &ids.new_packets["configuration"];
+    let mut pack = 7u128.to_be_bytes().to_vec();
+    let mut file = Vec::new();
+    write_str(&mut file, "https://example.com/pack.zip");
+    write_str(&mut file, "");
+    file.extend([1, 0]);
+    pack.extend(&file);
+    let push = Ids::find(&configuration["clientbound"], "resource_pack_push");
+    assert_eq!(cb(&mut c, &body(push, &pack)), None);
+    let answer = |list: &Value, status: i32| {
+        let mut b = 7u128.to_be_bytes().to_vec();
+        b.extend(varint(status));
+        body(Ids::find(list, "resource_pack"), &b)
+    };
+    assert_eq!(
+        s.pending().map(<[u8]>::to_vec),
+        Some(answer(&configuration["serverbound"], 0))
+    );
+    let finish = |list: &Value| body(Ids::find(list, "finish_configuration"), &[]);
+    assert_eq!(cb(&mut c, &finish(&configuration["clientbound"])), None);
+    assert_eq!(
+        s.pending().map(<[u8]>::to_vec),
+        Some(finish(&configuration["serverbound"]))
+    );
+    assert!(cb(&mut c, &ids.new_cb("login", &new_login())).is_some());
+    let mut after = Vec::new();
+    while let Some(b) = c.pending() {
+        after.push(b.to_vec());
+    }
+    assert_eq!(after, [ids.old_cb("resource_pack", &file)]);
+    // Its own answer names the pack.
+    assert_eq!(
+        sb(&mut s, &ids.old_sb("resource_pack", &varint(1))),
+        Some(answer(&ids.new_packets["play"]["serverbound"], 1))
+    );
+}
+
 #[test]
 fn animation_packets_down_every_supported_version() {
     for version in soulshale_multiversion::SUPPORTED {
@@ -285,6 +331,38 @@ fn step_26_1_team() {
     assert_eq!(
         cb(&mut c, &ids.new_cb("set_player_team", &new)),
         Some(ids.old_cb("set_player_team", &old))
+    );
+}
+
+/// Step 26.4 ↔ 26.4.1: `set_game_rule` names its rules by registry id; unknown rules and
+/// values longer than 26.4.1 allows are left out like 26.4 skips them.
+#[test]
+fn step_26_4_set_game_rule() {
+    let ids = Ids::load("26.4");
+    let (mut s, _) = ids.halves();
+    let mut old = varint(3);
+    for (key, value) in [
+        ("minecraft:keep_inventory", "true"),
+        ("minecraft:no_such_rule", "1"),
+        ("respawn_radius", "5"),
+    ] {
+        write_str(&mut old, key);
+        write_str(&mut old, value);
+    }
+    let mut new = varint(2);
+    write_varint(
+        &mut new,
+        ids.new_id("minecraft:game_rule", "keep_inventory"),
+    );
+    write_str(&mut new, "true");
+    write_varint(
+        &mut new,
+        ids.new_id("minecraft:game_rule", "respawn_radius"),
+    );
+    write_str(&mut new, "5");
+    assert_eq!(
+        sb(&mut s, &ids.old_sb("set_game_rule", &old)),
+        Some(ids.new_sb("set_game_rule", &new))
     );
 }
 
@@ -564,6 +642,119 @@ fn step_1_21_5_commands() {
         cb(&mut c, &ids.new_cb("change_difficulty", &[2, 1])),
         Some(ids.old_cb("change_difficulty", &[2, 1]))
     );
+}
+
+/// Split a stack, then merge it with deliberately wrong predictions for both ends.
+#[test]
+fn hashed_click_predictions_and_inventory() {
+    use soulshale_game::inventory::{ClickContext, PlayerInventory};
+    use soulshale_protocol::item::ItemStack;
+    use soulshale_protocol::sets::{ClientboundPlay, ServerboundPlay};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<ClientboundPlay>>);
+
+    impl soulshale_game::player::PacketSink for Sink {
+        fn send_body(&self, body: Vec<u8>) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .push(ClientboundPlay::decode(&body).unwrap());
+            true
+        }
+        fn send_shared(&self, packet: &Arc<soulshale_protocol::SharedPacket>) -> bool {
+            self.send_body(packet.body().to_vec())
+        }
+        fn close(&self) {}
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn latency_ms(&self) -> u32 {
+            0
+        }
+    }
+
+    for dir in ["26.3", "26.2", "26.1.2", "1.21.5"] {
+        let ids = Ids::load(dir);
+        let (mut server, _) = ids.halves();
+        let rocket = ids.new_id("minecraft:item", "firework_rocket");
+        let fireworks = ids.new_id("minecraft:data_component_type", "fireworks");
+        let mut stack = ItemStack::new(u16::try_from(rocket).unwrap(), 64);
+        stack
+            .patch_mut()
+            .set(u16::try_from(fireworks).unwrap(), vec![3, 0].into());
+        let mut inv = PlayerInventory::default();
+        inv.items[33] = stack.clone();
+        inv.send_all(&Sink::default());
+
+        for split in [true, false] {
+            let click = |item, component| {
+                let mut half = vec![1];
+                half.extend(varint(item));
+                half.extend([32, 1]);
+                half.extend(varint(component));
+                half.extend(0x6d19_3bc9_i32.to_be_bytes()); // flight duration 3
+                half.push(0);
+
+                let mut fields = vec![0, 1, 0, 33, u8::from(split), 0, 2];
+                fields.extend([0, 32, 0, 0, 33]); // empty slot 32, then the clicked slot
+                if split {
+                    fields.extend_from_slice(&half);
+                } else {
+                    // The client claims the property disappeared and it kept its half.
+                    fields.push(1);
+                    fields.extend(varint(item));
+                    fields.extend([64, 0, 1]);
+                    fields.extend(varint(component));
+                }
+                fields.extend(half);
+                fields
+            };
+            let old = click(
+                ids.old_id("minecraft:item", "firework_rocket"),
+                ids.old_id("minecraft:data_component_type", "fireworks"),
+            );
+            let translated = sb(&mut server, &ids.old_sb("container_click", &old)).unwrap();
+            assert_eq!(
+                translated,
+                ids.new_sb("container_click", &click(rocket, fireworks)),
+                "{dir}"
+            );
+            let ServerboundPlay::ContainerClick(p) = ServerboundPlay::decode(&translated).unwrap()
+            else {
+                unreachable!()
+            };
+            assert_eq!(p.state_id, inv.state_id());
+            let mut drops = Vec::new();
+            inv.click(
+                None,
+                p.slot,
+                p.button,
+                p.input,
+                ClickContext { infinite: false },
+                &mut drops,
+            );
+            inv.receive_predictions(&p.changed, &p.carried);
+            let sink = Sink::default();
+            inv.broadcast_changes(&sink);
+            let sent = sink.0.into_inner().unwrap();
+            assert!(drops.is_empty(), "{dir} dropped {drops:?}");
+            assert_eq!(inv.items.iter().filter(|s| !s.is_empty()).count(), 1);
+            if split {
+                assert_eq!(inv.items[33], stack.with_count(32));
+                assert_eq!(inv.carried(), &stack.with_count(32));
+                assert!(sent.is_empty(), "{dir}: {sent:?}");
+            } else {
+                assert_eq!(inv.items[33], stack);
+                assert!(inv.carried().is_empty());
+                assert!(matches!(sent.as_slice(),
+                    [ClientboundPlay::ContainerSetSlot(slot), ClientboundPlay::SetCursorItem(cursor)]
+                        if slot.slot == 33 && slot.item == stack && cursor.item.is_empty()
+                ));
+            }
+        }
+    }
 }
 
 /// Step 1.21.4 ↔ 1.21.5: heightmaps as NBT, palette data with its length, player chat without
@@ -1135,6 +1326,38 @@ fn container_and_book_items_down_every_step() {
             cb(&mut c, &slot(true, written(true))),
             Some(slot(false, written(false))),
             "written book for {dir}"
+        );
+    }
+}
+
+/// The carried stack and player inventory slots get the older item ids on every version that
+/// has their packets (a 26.1 client showed a carried oak log as another item).
+#[test]
+fn cursor_and_player_inventory_items_down_every_step() {
+    for dir in ALL {
+        let ids = Ids::load(dir);
+        if !Ids::has(&ids.old_packets["play"]["clientbound"], "set_cursor_item") {
+            continue;
+        }
+        let (_, mut c) = ids.halves();
+        let log = |new: bool| {
+            let id = if new {
+                ids.new_id("minecraft:item", "oak_log")
+            } else {
+                ids.old_id("minecraft:item", "oak_log")
+            };
+            [varint(5), varint(id), vec![0, 0]].concat()
+        };
+        assert_eq!(
+            cb(&mut c, &ids.new_cb("set_cursor_item", &log(true))),
+            Some(ids.old_cb("set_cursor_item", &log(false))),
+            "cursor for {dir}"
+        );
+        let slot = |new: bool| [varint(9), log(new)].concat();
+        assert_eq!(
+            cb(&mut c, &ids.new_cb("set_player_inventory", &slot(true))),
+            Some(ids.old_cb("set_player_inventory", &slot(false))),
+            "player inventory for {dir}"
         );
     }
 }

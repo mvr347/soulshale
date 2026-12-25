@@ -10,6 +10,7 @@ use soulshale_protocol::sets::ServerboundPlay;
 use soulshale_protocol::Inbound;
 
 use super::{ChatContext, Connection, EntityAction, Handled, PlayerState};
+use crate::hooks::ItemUse;
 use crate::player::movement::Kick;
 use crate::player::movement::MoveContext;
 use crate::player::play::PlayContext;
@@ -18,6 +19,9 @@ use crate::player::play::PlayContext;
 /// tick; what still waits then goes to the next tick (one player cannot make the world run
 /// all players' actions without bound).
 pub const RESUME_ROUNDS: usize = 4;
+
+/// Packets of one tick the buffer of a player's taken packets keeps after a burst.
+const TAKEN_KEEP: usize = 16;
 
 impl Connection {
     /// Handles the packets of `taken` in order ([`Connection::handle_packets`]).
@@ -36,8 +40,17 @@ impl Connection {
             return Handled::Kick(reason);
         }
         let mut rest = None;
+        let mut writes_wait = false;
         let mut packets = taken.drain(..);
         while let Some(inbound) = packets.next() {
+            // A plugin closed the menu or changed the stacks in an earlier packet's events, and
+            // that applies after the packets: what would act on the old ones comes after it, in
+            // the next tick (on Paper the plugin's change was made at once).
+            if writes_wait && !disconnected && changes_inventory(&inbound.packet) {
+                self.inbound
+                    .put_back(std::iter::once(inbound).chain(packets.by_ref()));
+                break;
+            }
             if !disconnected
                 && (self.waits_for_actions(&inbound.packet)
                     || self.movement.needs_move_effects(
@@ -63,12 +76,46 @@ impl Connection {
             play.actor.on_ground = state.body.on_ground;
             play.actor.sneaking = state.shift_key_down;
             let deferred = play.hooks.deferred_writes();
+            let mode = play.actor.game_mode;
             let dropped = play.drops.len();
             #[cfg(feature = "test-support")]
             let block_use = matches!(inbound.packet, ServerboundPlay::UseItemOn(_));
-            if let Err(Kick(reason)) = self.handle(inbound.packet, state, ctx, chat, play) {
+            let uses = matches!(
+                inbound.packet,
+                ServerboundPlay::UseItem(_) | ServerboundPlay::UseItemOn(_)
+            );
+            if uses {
+                play.hooks.item_use(play.actor.uuid, ItemUse::Starts);
+            }
+            let handled = self.handle(inbound.packet, state, ctx, chat, play);
+            if uses {
+                let ends = ItemUse::Ends(play.hook_world());
+                play.hooks.item_use(play.actor.uuid, ends);
+            }
+            if let Err(Kick(reason)) = handled {
                 return Handled::Kick(reason);
             }
+            let mode_changed = play.actor.game_mode != mode;
+            if mode_changed && let Some(connection) = &play.connection {
+                state.flying = connection.flying;
+            }
+            self.follow_action(state, play);
+            // The apply point after the packet: what plugins wrote in its events; writes to
+            // this player wait, its data is out of the level while its packets are handled.
+            let held = play.actor.uuid;
+            // The events of those writes read this player.
+            if play
+                .level
+                .level()
+                .is_some_and(crate::level::Level::plugin_safe_point_due)
+            {
+                play.lend_level(|level| {
+                    if let Some(level) = level.level_mut() {
+                        level.plugin_safe_point_holding(Some(held));
+                    }
+                });
+            }
+            writes_wait |= play.hooks.writes_wait(held);
             #[cfg(feature = "test-support")]
             if block_use {
                 self.play.direct_block_use = false;
@@ -80,8 +127,10 @@ impl Connection {
             // A plugin deferred a change in this packet's events (it could not write while
             // the packets are handled): the next packets wait for it until the next tick, so
             // they do not act on what it changed (a cancelled click paid twice).
+            // What `ctx` says of the game mode is from before the packets: a new one waits too.
             if !disconnected
-                && (play.hooks.deferred_writes() != deferred
+                && (mode_changed
+                    || play.hooks.deferred_writes() != deferred
                     || play.inventory.container.as_ref().is_some_and(|m| {
                         m.pending_action.is_some()
                             || m.remote.as_ref().is_some_and(|q| !q.is_empty())
@@ -110,12 +159,39 @@ impl Connection {
         }
     }
 
+    /// Follows what the handlers of an action did to the player, whose entity is there already:
+    /// a command it stood in the level for, then the teleports.
+    pub fn follow_action(&mut self, state: &mut PlayerState, play: &mut PlayContext<'_>) {
+        if let Some(stood) = play.stood.take() {
+            self.adopt(stood.connection);
+            if let Some(body) = stood.body {
+                state.body = body;
+            }
+            if let Some(connection) = &play.connection {
+                state.flying = connection.flying;
+            }
+        }
+        if !play.moved.is_empty() {
+            super::super::acting::apply_moves(
+                std::mem::take(&mut play.moved),
+                &mut self.movement,
+                &mut state.body,
+                self.sink.as_ref(),
+            );
+        }
+    }
+
     /// Takes this tick's packets (at most `budget`) into `taken` unless they are taken already.
     pub(super) fn take_tick(&mut self, budget: usize) {
         if self.taken_ahead.is_none() {
             self.put_back_waiting();
             self.taken.clear();
             let result = self.inbound.take_with_drops(budget, &mut self.taken);
+            // A burst (a lag spike's backlog) left a large buffer: a quiet tick releases it,
+            // so idle players do not keep a full tick budget each and a busy one keeps it.
+            if self.taken.len() <= TAKEN_KEEP && self.taken.capacity() > 2 * TAKEN_KEEP {
+                self.taken.shrink_to(TAKEN_KEEP);
+            }
             self.taken_ahead = Some(result.is_err());
             let ticks = &mut self.movement.dropped_position_ticks;
             *ticks = if result == Ok(true) {
@@ -185,22 +261,23 @@ impl Connection {
         self.waiting
     }
 
-    /// Whether `packet` has to wait until the world ran the queued entity actions: it changes
-    /// the inventory at once (drops, menus, picks, item uses), while a queued action still
-    /// acts on the stacks as they were when its packet came.
+    /// Whether `packet` needs the result of a queued action or would change its inputs.
     pub(super) fn waits_for_actions(&self, packet: &ServerboundPlay) -> bool {
         if self.entity_actions.is_empty() {
             return false;
         }
-        // A later position must not change the reach of an earlier interaction.
+        // A hit can stop sprinting before the move charges exhaustion. A later position
+        // must also not change the reach of an earlier interaction.
         if matches!(
             packet,
             ServerboundPlay::MovePlayerPos(_) | ServerboundPlay::MovePlayerPosRot(_)
         ) {
-            return self
-                .entity_actions
-                .iter()
-                .any(|a| matches!(a, EntityAction::Interact { .. }));
+            return self.entity_actions.iter().any(|a| {
+                matches!(
+                    a,
+                    EntityAction::Attack { .. } | EntityAction::Interact { .. }
+                )
+            });
         }
         changes_inventory(packet) && self.entity_actions.iter().any(EntityAction::uses_inventory)
     }
@@ -278,6 +355,52 @@ mod tests {
     use super::super::{ChatContext, Connection};
     use crate::player::ChatRequest;
     use crate::player::chat::ChatSettings;
+
+    /// The stacks a queued use sees are those of its packet, whatever hotbar slots were swapped
+    /// with the offhand since, and none is lost or doubled on the way back.
+    #[test]
+    fn a_queued_use_sees_the_hands_of_its_packet_after_any_swaps() {
+        use crate::inventory::PlayerInventory;
+        use crate::item::ItemStack;
+        use crate::player::{EntityAction, HeldAt};
+        let stack = |count| ItemStack {
+            item: 1,
+            count,
+            patch: None,
+        };
+        let mut inventory = PlayerInventory::default();
+        for (slot, count) in inventory.items.iter_mut().take(9).zip(1..) {
+            *slot = stack(count);
+        }
+        inventory.offhand = stack(10);
+        let at_packet = (inventory.items.clone(), inventory.offhand.clone());
+        let mut action = EntityAction::StartUsing(Hand::MainHand, HeldAt::new(0));
+        for slot in [0, 1, 0, 5, 5, 8, 1] {
+            inventory.selected = slot;
+            inventory.swap_hands();
+            action.hands_swapped(slot);
+        }
+        let now = (inventory.items.clone(), inventory.offhand.clone());
+        let held = action.held().expect("a use");
+        held.undo_swaps(&mut inventory);
+        assert_eq!(
+            (&inventory.items, &inventory.offhand),
+            (&at_packet.0, &at_packet.1)
+        );
+        // The use takes one item of the main hand.
+        inventory.items[0].count = 0;
+        held.redo_swaps(&mut inventory);
+        let mut expected = now;
+        for s in expected.0.iter_mut().chain([&mut expected.1]) {
+            if s.count == 1 {
+                s.count = 0;
+            }
+        }
+        assert_eq!(
+            (&inventory.items, &inventory.offhand),
+            (&expected.0, &expected.1)
+        );
+    }
 
     #[test]
     fn filtered_spectator_positions_resync_only_after_repeated_drops() {

@@ -30,7 +30,7 @@ Stop the server with the console command `stop` or Ctrl+C: both save the worlds.
 32-bit x86 (i686) requires a Pentium 4 compatible CPU with SSE2. Use Linux with
 32-bit glibc 2.28 or newer (including distributions that call the architecture
 i386), or Windows 10 / Server 2016 or newer. An actual 80386 cannot run it.
-Use the native program. The launcher jars and bundled plugin downloads cover
+Use the native program. The launcher jars and separate plugin downloads cover
 64-bit platforms only.
 
 Paper and Spigot plugins (64-bit only): put the plugin jars into plugins/ and start the server.
@@ -40,6 +40,11 @@ soulshale-gnu next to soulshale: the archive holds it, and the single program
 downloads it from its release on the first start with plugins. Without internet
 access, put soulshale-@VERSION@-mc@MC@-linux-<arch>-gnu from the release next to
 the program as soulshale-gnu (chmod +x).
+
+WebAssembly plugins (64-bit only): put the .wasm files into plugins/wasm/ and start the
+server. It installs the WebAssembly plugin layer that runs them into plugins/wasm/ (the
+plugins and your files there stay) and says every step in the log. On Linux they run on
+soulshale-gnu too.
 
 Settings: server.properties as in Vanilla, plus soulshale.toml. Every key can also
 be set as an environment variable SOULSHALE_<KEY>, e.g. SOULSHALE_SERVER_PORT=25566.
@@ -62,5 +67,6 @@ prints both). THIRD-PARTY-LICENSES lists the third-party software in the program
 with its licences (`@START@ --license --third-party` prints it). What the server
 downloads for Paper and Spigot plugins comes with its own licence files: the
 Open Bukkit Layer (GNU GPL 3.0) in plugins/openbukkit/, the Java runtime (Eclipse Temurin,
-GNU GPL 2.0 with the Classpath Exception) in its folder. Not an official Minecraft
+GNU GPL 2.0 with the Classpath Exception) in its folder; for WebAssembly plugins, the
+WebAssembly plugin layer (Apache 2.0) in plugins/wasm/. Not an official Minecraft
 product; not approved by or associated with Mojang or Microsoft.

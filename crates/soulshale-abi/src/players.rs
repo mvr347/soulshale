@@ -8,7 +8,17 @@
 use super::prelude::*;
 
 decl! {
-    types {}
+    types {
+        /// Since 1.22. Runs when a player clicks a text with the action of a click callback
+        /// ([`Players::click_callback`]); `payload` is the click's payload as SNBT, empty
+        /// without one.
+        pub type ClickCallbackFn = unsafe extern "C" fn(
+            user: *mut c_void,
+            ctx: Ctx,
+            player: Uuid,
+            payload: Str,
+        ) -> Status;
+    }
     consts {
         /// Sound categories ([`SoundSpec::source`], `stop_sound`), as `/playsound`'s sources.
         pub mod sound_source: u32 {
@@ -142,6 +152,17 @@ decl! {
             /// `saddle`.
             SADDLE = 7,
         }
+        /// Since 1.21. Bits of the `flags` of [`Players::lookup_profile`].
+        pub mod profile_flag: u32 {
+            /// Also the profile's properties with the skin (`textures`): in online mode
+            /// fetched from the session server when the server has none of the player
+            /// (Paper's `complete(true)`).
+            TEXTURES = 1,
+            /// Only what the server knows already (online players, its user cache and its
+            /// cache of earlier lookups), never a request to the services (Paper's
+            /// `completeFromCache`); allowed on every thread.
+            CACHED = 2,
+        }
     }
     structs {
         /// A chat message of a chat type ([`Players::send_chat`]). Since 1.16.
@@ -245,10 +266,32 @@ decl! {
             /// Its address (`ip:port`, an IPv6 address in brackets; behind a forwarding proxy
             /// the forwarded one).
             pub address: Str,
-            /// Since 1.8. The host and port the client connected to as its handshake named
-            /// them (`host:port`, Paper's `getVirtualHost`), empty when unknown; present when
-            /// `size` covers it.
+            /// Since 1.8. The host and port the client connected to, from its handshake
+            /// (`host:port`, e.g. `mc.example.org:25565`; the target of an `SRV` record), empty
+            /// when unknown; present when `size` covers it.
             pub virtual_host: Str,
+            /// Since 1.23. `virtual_host` with the host exactly as the client sent it, up to a
+            /// NUL: clients since 26.4 append what the player typed when it leads elsewhere
+            /// (`mc.example.org.?_o=example.org%3A25565:25565`, Paper's `getVirtualHost`);
+            /// present when `size` covers it.
+            pub handshake_host: Str,
+        }
+        /// Since 1.28. A mod a client says it has (`client_mods`). The record and its texts are
+        /// valid for the call that gets it.
+        pub struct ClientMod {
+            /// Size of this record in bytes.
+            pub size: u32,
+            /// Its id, `namespace:path`.
+            pub name: Str,
+            /// What the client told of it, by key; none for a mod with only its id.
+            pub properties: Items<ModProperty>,
+        }
+        /// Since 1.28. A property of a [`ClientMod`].
+        pub struct ModProperty {
+            /// Its name, `namespace:path`.
+            pub key: Str,
+            /// Its value.
+            pub value: Str,
         }
         /// A player's movement state as the server holds it (`state`). Fields marked
         /// "detailed" are only filled with [`player_flag::DETAILED`].
@@ -358,6 +401,24 @@ decl! {
             /// Bits of [`position_flag`].
             pub flags: u32,
         }
+        /// Since 1.22. A click callback ([`Players::click_callback`]).
+        pub struct ClickCallbackSpec {
+            /// Size of this record in bytes.
+            pub size: u32,
+            /// Runs on a click.
+            pub run: ClickCallbackFn,
+            /// Frees `user` when the callback has ended (used up, expired, or the plugin is
+            /// restarted).
+            pub drop: Option<DropFn>,
+            /// Passed to `run` and `drop`.
+            pub user: *mut c_void,
+            /// How often it runs before it ends; 0 = any number of times.
+            pub uses: u32,
+            /// Seconds after which it ends; 0 = never.
+            pub ttl_seconds: u32,
+            /// The only player whose clicks run it; nil = any player who got the text.
+            pub player: Uuid,
+        }
         /// Since 1.15. A player the server has data of (`known`).
         pub struct KnownPlayer {
             /// Size of this record in bytes.
@@ -367,6 +428,11 @@ decl! {
             /// Its name as the server's user cache, operator, whitelist or ban lists know it;
             /// empty when none does.
             pub name: Str,
+            /// Since 1.21. When the server last saw it, in milliseconds since the Unix epoch:
+            /// now for an online player, else its last login as the user cache keeps it (for a
+            /// month, Vanilla's `expiresOn`); 0 when unknown. `play_times` reads the exact
+            /// times from its saved data. Present when `size` covers it.
+            pub last_seen: i64,
         }
     }
 }
@@ -375,7 +441,7 @@ output_by_pointer!(PlayerInfo, PlayerState, PlayTimes, PlayerPosition);
 
 interface! {
     /// Online players.
-    pub interface Players = "soulshale.players" (1, 19), export soulshale_players {
+    pub interface Players = "soulshale.players" (1, 29), export soulshale_players {
         /// The online players.
         fn online(plugin: PluginId) -> Each<Uuid> [global];
         /// The UUID of an online player by name (case-insensitive); [`status::NOT_FOUND`] for
@@ -412,8 +478,10 @@ interface! {
         /// The saved data of a player (`players/data/<uuid>.dat`, or `.dat_old` when that is
         /// missing or damaged), upgraded to this version's format, after the server's queued
         /// writes of it: uncompressed NBT with a named root compound. For an online player it
-        /// is the last save, not the live state. [`status::NOT_FOUND`] when the player has
-        /// none. Reads the file on the calling thread.
+        /// is the last save, not the live state. That save may still be on its way to the file,
+        /// so a server killed now can start with the one before: `data_on_disk` tells (since
+        /// 1.29). [`status::NOT_FOUND`] when the player has none. Reads the file on the calling
+        /// thread.
         fn saved_data(plugin: PluginId, player: Uuid) -> Bytes [global];
         /// Changes the saved data of an offline player: the top-level keys of `nbt`
         /// (uncompressed, a named root compound in this version's format) replace those of the
@@ -435,8 +503,11 @@ interface! {
         /// Since 1.1. Hides an entity from the player (non-zero) or shows it again
         /// (`Player.hideEntity` / `showEntity`), in any world, also one whose
         /// [`super::entities::prop::VISIBLE_BY_DEFAULT`] is off. Kept with the player while it
-        /// is online; the entity leaves or enters the player's view with the next tick. Since
-        /// 1.4 a hidden player also leaves the viewer's player list, also when it joins later.
+        /// is online, and since 1.25 no longer than the entity: it ends when a hidden player
+        /// quits and when another entity leaves its world (unloaded and moved to another world
+        /// included). Hidden, the entity leaves the player's view at once (before 1.25 with the
+        /// next tick); shown, it enters it with the next tick. Since 1.4 a hidden player also
+        /// leaves the viewer's player list.
         fn set_entity_hidden(ctx: Ctx, player: Uuid, entity: Uuid, hidden: Bool) [write(player)];
         /// Since 1.2. Shows the player a dialog, as `/dialog show`: a registered dialog's id
         /// (e.g. `minecraft:server_links`) or an inline dialog definition as SNBT (a compound,
@@ -531,14 +602,16 @@ interface! {
         fn profile_properties(plugin: PluginId, player: Uuid) -> Str [global];
         /// Since 1.12. Reads the online player's saved data again over it (Paper's
         /// `Player.loadData`, `Entity.load` of its data file, after the server's queued writes
-        /// of it): motion, on-ground, rotation, the survival state (health, food, experience,
-        /// effects, attributes, abilities, respawn point, ...), inventory, equipment, selected
-        /// slot, ender chest, recipe book, tags and persistent data replace the live ones.
-        /// Game modes, statistics and advancements stay (they are read at the join only), the
-        /// player stays in its world; a saved position other than the live one moves the
-        /// player there as the server corrects a client that is elsewhere (a teleport of cause
-        /// `UNKNOWN` with its event). Clients learn the changes as the server's ticks send
-        /// them. Nothing changes for a player without saved data. Reads the file on the
+        /// of it): position, motion, on-ground, rotation, game modes, the survival state
+        /// (health, food, experience, effects, attributes, abilities, respawn point, ...),
+        /// inventory, equipment, selected slot, ender chest, recipe book, tags and persistent
+        /// data replace the live ones. Statistics and advancements stay (they are read at the
+        /// join only), as do open menus with the stack on the cursor, and the player stays in
+        /// its world. No teleport and no event: the client is not told of the position, so its
+        /// next move puts the player back where the client has it; one too far from the saved
+        /// position is corrected to it by the movement check. Nor is it told of the game mode;
+        /// the other changes it learns as the server's ticks send them. Nothing changes for a
+        /// player without saved data. Reads the file on the
         /// calling thread. [`status::NOT_FOUND`] for a player not in this world.
         fn load_data(ctx: Ctx, player: Uuid) [write(player)];
 
@@ -555,7 +628,9 @@ interface! {
         /// Since 1.14. Writes the online player's data file from its live state now (Paper's
         /// `Player.saveData`, `PlayerDataStorage.save`): position, rotation, game mode and
         /// what [`load_data`](Self::load_data) reads; statistics and advancements are not part
-        /// of it. Returns after the data file has been written.
+        /// of it. Returns after the data file has been written; while the player's world shares
+        /// unsaved changes with another world the state goes into the next joint save, which this
+        /// call requests.
         /// [`status::NOT_FOUND`] for a player not in this world.
         fn save_live(ctx: Ctx, player: Uuid) [write(player)];
 
@@ -585,8 +660,92 @@ interface! {
         /// moving the player. Never queues a move.
         fn move_now(ctx: Ctx, player: Uuid, to: In<Location>) [host];
         /// Since 1.19. Online players whose `VISIBLE_BY_DEFAULT` is off, before any
-        /// viewer-specific overrides. Collected in one call without world access.
+        /// viewer-specific overrides (`hidden_from` has them). Collected in one call without
+        /// world access.
         fn hidden_by_default(plugin: PluginId) -> Each<Uuid> [global];
+        /// Since 1.20. The online player's current item use hand (one of `hand`, -1 if
+        /// idle). Available in packet callbacks without borrowing the player's world.
+        fn item_use_hand(plugin: PluginId, player: Uuid) -> i32 [global];
+        /// Since 1.21. A player by name as the server knows it, without a request to the
+        /// services (Bukkit's `getOfflinePlayerIfCached`): an online player first, else the
+        /// user cache, operator, whitelist and ban lists (an exact spelling wins); one element,
+        /// also for a player without saved data. [`status::NOT_FOUND`] when none knows it.
+        fn find_known(plugin: PluginId, name: Str) -> Each<KnownPlayer> [global];
+        /// Since 1.21. Completes a profile by name, UUID or both (an empty name or the zero
+        /// UUID for none; Paper's `PlayerProfile.complete`): online players and the user cache
+        /// first; in online mode the account service resolves an unknown name and the session
+        /// server an unknown UUID and, with [`profile_flag::TEXTURES`], the skin. Found names
+        /// enter the user cache. In offline mode a name gets its offline UUID and nothing is
+        /// requested. Answers are cached (six hours, ten minutes for unknown accounts) and
+        /// requests rate-limited for the whole server. The profile is the session server's
+        /// JSON object: `{"id", "name", "properties"}` with the hyphenated UUID and
+        /// `properties` as `profile_properties` gives them, the format `set_profile` takes.
+        /// Waits for the services: call it from a background task or the plugin's own threads;
+        /// [`status::WRONG_OWNER`] from another callback unless [`profile_flag::CACHED`].
+        /// [`status::NOT_FOUND`] for an unknown account (or, cached only, one the server does
+        /// not know), [`status::LIMIT`] when rate-limited, [`status::ERROR`] when the services
+        /// do not answer, [`status::INVALID_ARGUMENT`] without name and UUID, for an invalid
+        /// player name or unknown flags.
+        fn lookup_profile(plugin: PluginId, name: Str, id: Uuid, flags: u32) -> Str [global];
+        /// Since 1.22. Registers a click callback (Paper's `ClickEvent.callback`) and writes
+        /// its id: a text whose click event is `{"action":"custom","id":"soulshale:callback/<id>"}`
+        /// (the id in decimal) runs `run` when a player clicks it, on the player's owner with a
+        /// read-only view of its world, like a `PLAYER_CUSTOM_CLICK` handler; such clicks fire
+        /// no `PLAYER_CUSTOM_CLICK`. Ids are not guessable. At most 100000 callbacks per plugin
+        /// at once ([`status::ERROR`] beyond).
+        fn click_callback(plugin: PluginId, spec: In<ClickCallbackSpec>) -> u64 [host];
+        /// Since 1.24. The online player's display name, the name chat messages show (Bukkit's
+        /// `Player.displayName`), as a JSON text component: what a plugin set with
+        /// [`Players::set_display_name`], else the player's name as plain text, without its
+        /// team's prefix, suffix and colour. The player list has its own name (`list_name`).
+        /// [`status::NOT_FOUND`] for a player that is not online.
+        fn display_name(plugin: PluginId, player: Uuid) -> Str [global];
+        /// Since 1.24. The online player's name in the player list (Bukkit's
+        /// `Player.playerListName`), as a JSON text component: what a plugin set with
+        /// [`Players::set_list_name`], else the player's name as plain text; clients then show
+        /// it in its team's format, which is not part of the answer. Independent of
+        /// `display_name`. [`status::NOT_FOUND`] for a player that is not online.
+        fn list_name(plugin: PluginId, player: Uuid) -> Str [global];
+        /// Since 1.26. Everything `statistic` and `soulshale.advancements`' `progress` tell of
+        /// the player, in one call: a JSON object of `stats` (every statistic it counted, by
+        /// its criteria name: `{"minecraft.custom:minecraft.jump": 12}`) and `advancements`
+        /// (every obtained criterion with when it was obtained, in epoch milliseconds:
+        /// `{"minecraft:story/root": {"crafting_table": 1766456000000}}`), in no particular
+        /// order. For plugins that keep or compare a player's records, e.g. when it leaves.
+        /// [`status::WRONG_PHASE`] in an event of the player's own packets, which has the
+        /// player's data out of the world.
+        fn records(ctx: Ctx, player: Uuid) -> Str [read(player)];
+        /// Since 1.27. Whether the online player `viewer` may see `entity` (Bukkit's
+        /// `Player.canSee`), whatever worlds they are in: what `set_entity_hidden` told the
+        /// viewer about it, else the entity's default
+        /// ([`super::entities::prop::VISIBLE_BY_DEFAULT`]). A player always sees itself.
+        /// Distance, the invisibility effect and spectator mode do not count. The entity, its
+        /// player list entry and the locator bar follow the same rule.
+        /// [`status::NOT_FOUND`] when the viewer is not online, and for an `entity` that is
+        /// neither an online player nor one the viewer was told about: of another entity only
+        /// its world knows the default, so read the property there.
+        fn can_see(plugin: PluginId, viewer: Uuid, entity: Uuid) -> Bool [global];
+        /// Since 1.27. Everything hidden from the online player `viewer`, in one call and in no
+        /// particular order: the online players `can_see` answers 0 for, in any world, and the
+        /// other entities `set_entity_hidden` hid from it. Entities other than players that are
+        /// only hidden by default are not among them. [`status::NOT_FOUND`] when the viewer is
+        /// not online.
+        fn hidden_from(plugin: PluginId, viewer: Uuid) -> Each<Uuid> [global];
+        /// Since 1.28. The mods the online player's client says it has (`minecraft:mod_list`),
+        /// by id: a claim of the client, not checked. No element when it sent an empty list, as
+        /// a Vanilla client does. [`status::NOT_FOUND`] when it sent no list, and for a player
+        /// that is not online.
+        fn client_mods(plugin: PluginId, player: Uuid) -> Each<ClientMod> [global];
+        /// Since 1.29. Whether the player's last save (its quit, `save_live`, `save_data`, an
+        /// autosave) is on disk, so it survives a kill of the server: 0 while it waits for its
+        /// write, also while a full disk refuses it. Answers at once and never waits. To
+        /// confirm a change, read `saved_data` first and see the change in it, then ask this
+        /// until it is 1: that state, or a newer one, is on disk then. Changes an online player
+        /// made since its last save are in neither, and the save of a player that quits is
+        /// queued before `online` stops listing it. It is about the player's data alone: chunks
+        /// are saved on their own after `/save-off`. With a `player-data` store of a plugin, 1
+        /// means that the store took the write.
+        fn data_on_disk(plugin: PluginId, player: Uuid) -> Bool [global];
     }
 }
 

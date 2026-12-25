@@ -131,7 +131,7 @@ pub(crate) struct Entry {
 }
 
 /// The saved data a live block entity keeps without using it.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Kept {
     /// `BlockEntity.components`: the item components the block entity keeps without using them
     /// (`item_name`, `lore`, `custom_data`, ...), in their saved form (`"components"`).
@@ -176,4 +176,7 @@ pub struct BlockEntities {
     /// Bumped by every mutable access to a block entity and every replacement: sleeping
     /// hoppers wake when a block entity they depend on has a newer [`Entry::changed`].
     pub(crate) change_seq: u64,
+    /// The [`Self::change_seq`] when each chunk's block entities were last written into its
+    /// stored list: a cut writes the chunks with a newer change ([`crate::level::cut`]).
+    pub(crate) written_seq: FxHashMap<ChunkPos, u64>,
 }

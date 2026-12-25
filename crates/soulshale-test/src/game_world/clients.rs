@@ -121,10 +121,26 @@ impl GameWorld {
         Ok(())
     }
 
+    /// The client players of a [`Self::client_round`].
+    fn round_clients(&self, resume: bool) -> Vec<EntityId> {
+        self.clients
+            .iter()
+            .map(|c| c.id)
+            .filter(|&id| {
+                !resume
+                    || self
+                        .level
+                        .entities
+                        .player(id)
+                        .is_some_and(|p| p.connection.waiting())
+            })
+            .collect()
+    }
+
     /// One round of [`GameWorld::handle_clients`]; `resume`: only the packets that waited.
     fn client_round(&mut self, resume: bool) -> Result<(), String> {
         use soulshale_config::{GameMode, Profile, RuleSet, WorldRules};
-        use soulshale_game::player::{ChatContext, Handled, MoveContext, PlayContext};
+        use soulshale_game::player::{ChatContext, Handled, MoveContext, PlayContext, Swing};
         use soulshale_game::survival::Rule;
         let data = self.level.game_data_arc().cloned().ok_or("no game data")?;
         // The scenario world runs the `vanilla` profile.
@@ -150,20 +166,9 @@ impl GameWorld {
             solids: None,
             resend_block: None,
         };
-        let ids: Vec<EntityId> = self
-            .clients
-            .iter()
-            .map(|c| c.id)
-            .filter(|&id| {
-                !resume
-                    || self
-                        .level
-                        .entities
-                        .player(id)
-                        .is_some_and(|p| p.connection.waiting())
-            })
-            .collect();
+        let ids = self.round_clients(resume);
         let mut players = self.level.entities.lend_players();
+        self.level.lend_path_targets(&players);
         let spectators = soulshale_base::hash::FxHashSet::default();
         let mut kicked = None;
         for &id in &ids {
@@ -187,7 +192,6 @@ impl GameWorld {
                 &player.survival,
                 &player.inventory,
                 0,
-                &self.level.chunks,
             );
             let (aabb, uuid, dims) = (entity.aabb(), entity.uuid(), entity.dims());
             let mut drops = Vec::new();
@@ -228,6 +232,8 @@ impl GameWorld {
                     stats: Some(std::cell::RefCell::new(&mut player.stats)),
                     advancements: Some(&mut player.advancements),
                     connection: None,
+                    moved: Vec::new(),
+                    stood: None,
                 };
                 let chat = ChatContext {
                     uuid,
@@ -244,7 +250,13 @@ impl GameWorld {
                         .handle_packets(&mut state, ctx, chat, &mut play, usize::MAX)
                 };
                 let actor = play.actor;
+                for (_, swing) in swings {
+                    let _ = swing.start(player);
+                }
                 for (i, drop) in drops.into_iter().enumerate() {
+                    if !drop.stack.is_empty() {
+                        let _ = Swing::Drop.start(player);
+                    }
                     soulshale_game::player::throw_item(
                         &mut world,
                         &player.connection.drop_actor(&actor, i),
@@ -264,8 +276,10 @@ impl GameWorld {
                 continue;
             };
             apply_client_state(&mut entity, player, &state, &before);
+            self.level.update_lent_path_target(id, player);
         }
         self.level.entities.restore_players(players);
+        self.level.end_path_target_loan();
         if let Some(reason) = kicked {
             return Err(format!("a client player left: {reason}"));
         }
@@ -373,6 +387,7 @@ impl GameWorld {
             return;
         };
         let mut players = self.level.entities.lend_players();
+        self.level.lend_path_targets(&players);
         let spectators = soulshale_base::hash::FxHashSet::default();
         if let Some(entity) = self.level.entities.store.get(id)
             && let Some(player) = self
@@ -388,7 +403,6 @@ impl GameWorld {
                 &player.survival,
                 &player.inventory,
                 0,
-                &self.level.chunks,
             );
             let aabb = entity.aabb();
             {
@@ -418,11 +432,14 @@ impl GameWorld {
                     stats: Some(std::cell::RefCell::new(&mut player.stats)),
                     advancements: Some(&mut player.advancements),
                     connection: None,
+                    moved: Vec::new(),
+                    stood: None,
                 };
                 player.connection.play.tick(&mut play, &NoSink);
             }
         }
         self.level.entities.restore_players(players);
+        self.level.end_path_target_loan();
     }
 
     /// The connection tick of the client players (`WorldPlayers::tick_connections`): item
@@ -462,22 +479,23 @@ impl GameWorld {
                 entities
                     .store
                     .for_each_non_player_in(&reach, |e| near.push(e));
-                let infinite = player.game_mode == soulshale_config::GameMode::Creative;
                 for item_id in near {
                     let Some(item) = entities.item_mut(item_id) else {
                         continue;
                     };
                     let target_ok = item.target.is_none_or(|t| t == uuid);
-                    if item.pickup_delay != 0 || !target_ok || item.stack.is_empty() {
+                    if item.pickup_delay > 0 || !target_ok || item.stack.is_empty() {
                         continue;
                     }
-                    let before = item.thrower.map(|t| (t, item.stack.clone()));
-                    if player.inventory.add(None, &mut item.stack, infinite) {
-                        taken.push(item_id);
-                        if let Some((thrower, mut stack)) = before {
-                            if !item.stack.is_empty() {
-                                stack = item.stack.clone();
-                            }
+                    if let Some(pickup) =
+                        item.pick_up(player, self.level.settings.report_partial_pickups, None)
+                    {
+                        if item.stack.is_empty() {
+                            taken.push(item_id);
+                        } else if let Some(mut e) = entities.store.get_mut(item_id) {
+                            e.mark_data_dirty();
+                        }
+                        if let Some((thrower, stack)) = pickup.thrown {
                             thrown.push((id, thrower, stack));
                         }
                     }
@@ -490,9 +508,7 @@ impl GameWorld {
             mob::item_picked_up(level_data.as_deref(), entities, picker, thrower, &stack);
         }
         for item_id in taken {
-            if entities.item(item_id).is_none_or(|i| i.stack.is_empty()) {
-                entities.despawn(item_id);
-            }
+            entities.despawn(item_id);
         }
         // `resetPosition` for the moves of the next tick.
         for &id in &ids {
@@ -551,7 +567,7 @@ pub(super) fn touch_orb(
         &mut player.inventory,
         &data.enchanting,
         &mut |n| random.next_int_bounded(n),
-        &mut |_, _, repair, _| Some(repair),
+        &mut |_, _, _, repair, _| Some(repair),
     ) else {
         return;
     };

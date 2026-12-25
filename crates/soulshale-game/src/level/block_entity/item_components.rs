@@ -6,6 +6,7 @@ use crate::item::ItemStack;
 use soulshale_base::BlockPos;
 use soulshale_block::StateExt;
 use soulshale_data::block::property::{COPPER_GOLEM_POSE, HONEY_LEVEL, LEVEL, TEST_BLOCK_MODE};
+use soulshale_data::names;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::components::ids as components;
 use soulshale_protocol::text::Component;
@@ -124,11 +125,8 @@ pub fn collect_component(entity: &BlockEntity, id: u16) -> Option<Box<[u8]>> {
             } else if id == components::CUSTOM_NAME {
                 encode_name(crafter.custom_name.as_ref())
             } else if id == components::CONTAINER_LOOT {
-                let table = crafter.loot_table.as_deref()?;
-                Some(crate::block::chest_loot::component(
-                    table,
-                    crafter.loot_seed,
-                ))
+                let (table, seed) = crafter.loot.as_deref()?.unrolled()?;
+                Some(crate::block::chest_loot::component(table, seed))
             } else {
                 None
             }
@@ -142,16 +140,6 @@ fn container_value(items: &[ItemStack]) -> Box<[u8]> {
     soulshale_protocol::item::encode_container_contents(items).unwrap_or_else(|| Box::new([0]))
 }
 
-/// `CompoundTag.merge`: compounds merge key by key, everything else is replaced.
-fn merge_compound(target: &mut Compound, other: &Compound) {
-    for (key, value) in other.iter() {
-        match (target.get_mut(key), value) {
-            (Some(Tag::Compound(old)), Tag::Compound(new)) => merge_compound(old, new),
-            _ => target.insert(key, value.clone()),
-        }
-    }
-}
-
 /// Whether the stack's `block_entity_data` holds `key` (`TypedEntityData.contains`).
 pub fn block_entity_data_contains(stack: &ItemStack, key: &str) -> bool {
     let Some(wire) = stack.component(components::BLOCK_ENTITY_DATA) else {
@@ -162,7 +150,7 @@ pub fn block_entity_data_contains(stack: &ItemStack, key: &str) -> bool {
         return false;
     }
     let mut rest = reader.rest();
-    let mut budget = soulshale_nbt::Budget::file();
+    let mut budget = soulshale_nbt::Budget::input(rest.len());
     matches!(
         soulshale_nbt::read::read_network(&mut rest, &mut budget),
         Ok(Some(Tag::Compound(data))) if data.get(key).is_some()
@@ -188,7 +176,7 @@ pub fn apply_block_entity_data(
         return false;
     };
     let mut rest = reader.rest();
-    let mut budget = soulshale_nbt::Budget::file();
+    let mut budget = soulshale_nbt::Budget::input(rest.len());
     let Ok(Some(Tag::Compound(data))) = soulshale_nbt::read::read_network(&mut rest, &mut budget)
     else {
         return false;
@@ -213,7 +201,7 @@ pub fn apply_block_entity_data(
         tag.remove(key);
     }
     let old = tag.clone();
-    merge_compound(&mut tag, &data);
+    tag.merge(&data);
     tag != old && level.load_block_entity_nbt(pos, &tag)
 }
 
@@ -314,8 +302,7 @@ fn apply_item_components(level: &mut Level, pos: BlockPos, stack: &ItemStack) {
                 .component(components::CONTAINER_LOOT)
                 .and_then(crate::block::chest_loot::read_component)
             {
-                crafter.loot_table = Some(table);
-                crafter.loot_seed = seed;
+                crafter.loot = crate::state::block::loot::Loot::of(table, seed);
             }
         }
         _ => {
@@ -549,7 +536,7 @@ pub fn pick_stack(level: &Level, pos: BlockPos, item: u16, include_data: bool) -
         }
         _ => {}
     }
-    if name == "minecraft:test_block" {
+    if name == names::item::TEST_BLOCK {
         // `TestBlock.getCloneItemStack`: `setModeOnStack`.
         if let Some(mode) = state.get(TEST_BLOCK_MODE) {
             stack.set_component(
@@ -557,7 +544,7 @@ pub fn pick_stack(level: &Level, pos: BlockPos, item: u16, include_data: bool) -
                 block_state_property("mode", mode.name()),
             );
         }
-    } else if name == "minecraft:light" {
+    } else if name == names::block::LIGHT {
         if let Some(l) = state.get(LEVEL) {
             stack.set_component(
                 components::BLOCK_STATE,
@@ -565,7 +552,7 @@ pub fn pick_stack(level: &Level, pos: BlockPos, item: u16, include_data: bool) -
             );
         }
     } else if include_data
-        && matches!(name, "minecraft:beehive" | "minecraft:bee_nest")
+        && matches!(name, names::block::BEEHIVE | names::block::BEE_NEST)
         && let Some(h) = state.get(HONEY_LEVEL)
     {
         stack.set_component(

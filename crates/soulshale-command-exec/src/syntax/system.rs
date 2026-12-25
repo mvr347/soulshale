@@ -2,6 +2,7 @@
 //! stopwatch, test, version, waypoint.
 
 use soulshale_command::{ArgumentType, Builder, Dispatcher, StringKind, argument, literal};
+use soulshale_data::names;
 
 use super::{
     CommandId, FetchProfileOp, RandomOp, SoulshaleOp, StopwatchOp, TestOp, WaypointOp, level,
@@ -228,7 +229,7 @@ pub(super) fn register_soulshale(d: &mut Dispatcher<CommandId>, options: super::
                                 argument(
                                     "type",
                                     ArgumentType::Resource {
-                                        registry: "minecraft:entity_type",
+                                        registry: names::registry::ENTITY_TYPE,
                                     },
                                 )
                                 .executes(run(SoulshaleOp::Entities)),
@@ -379,8 +380,8 @@ fn one_player() -> ArgumentType {
     }
 }
 
-/// The operator subcommands: `players`, `ping`, `worlds`, `restart`, `backup`, `pregen`, `dump`
-/// and `tunnel`.
+/// The operator subcommands: `players`, `ping`, `worlds`, `restart`, `update`, `backup`,
+/// `pregen`, `dump`, `tunnel` and `multiversion`.
 fn operator_nodes(root: Builder<CommandId>) -> Builder<CommandId> {
     let run = CommandId::Soulshale;
     let status = |name: &str, op: SoulshaleOp| literal(name).executes(run(op));
@@ -406,6 +407,13 @@ fn operator_nodes(root: Builder<CommandId>) -> Builder<CommandId> {
                     .then(restart_seconds(SoulshaleOp::RestartUpdate)),
             )
             .then(restart_seconds(SoulshaleOp::Restart)),
+    ))
+    .then(guarded(
+        SoulshaleOp::Update,
+        status("update", SoulshaleOp::Update)
+            .then(status("cancel", SoulshaleOp::UpdateCancel))
+            .then(status("download", SoulshaleOp::UpdateDownload))
+            .then(restart_seconds(SoulshaleOp::Update)),
     ))
     .then(guarded(
         SoulshaleOp::BackupStatus,
@@ -442,7 +450,10 @@ fn operator_nodes(root: Builder<CommandId>) -> Builder<CommandId> {
         SoulshaleOp::Tunnel,
         status("tunnel", SoulshaleOp::Tunnel)
             .then(status("status", SoulshaleOp::Tunnel))
-            .then(status("on", SoulshaleOp::TunnelOn))
+            .then(
+                status("on", SoulshaleOp::TunnelOn)
+                    .then(status("confirm", SoulshaleOp::TunnelOnConfirm)),
+            )
             .then(status("off", SoulshaleOp::TunnelOff))
             .then(
                 status("name", SoulshaleOp::TunnelName).then(
@@ -450,6 +461,16 @@ fn operator_nodes(root: Builder<CommandId>) -> Builder<CommandId> {
                         .executes(run(SoulshaleOp::TunnelName)),
                 ),
             ),
+    ))
+    .then(guarded(
+        SoulshaleOp::Multiversion,
+        status("multiversion", SoulshaleOp::Multiversion).then(
+            status("blocks", SoulshaleOp::Multiversion).then(
+                argument("version", ArgumentType::String(StringKind::SingleWord))
+                    .executes(run(SoulshaleOp::Multiversion))
+                    .then(page().executes(run(SoulshaleOp::Multiversion))),
+            ),
+        ),
     ))
 }
 
@@ -675,9 +696,9 @@ fn pregen_options(node: Builder<CommandId>, from: u8) -> Builder<CommandId> {
 /// load [<file>]]`.
 fn plugins_node() -> Builder<CommandId> {
     let run = CommandId::Soulshale;
-    let plugin = |op: SoulshaleOp| {
+    let plugin = |op: SoulshaleOp, names| {
         argument("plugin", ArgumentType::String(StringKind::GreedyPhrase))
-            .suggests(suggest::PLUGINS)
+            .suggests(names)
             .executes(run(op))
     };
     literal("plugins")
@@ -690,10 +711,10 @@ fn plugins_node() -> Builder<CommandId> {
         .then(
             literal("reload")
                 .executes(run(SoulshaleOp::PluginsReload))
-                .then(plugin(SoulshaleOp::PluginsReload)),
+                .then(plugin(SoulshaleOp::PluginsReload, suggest::PLUGINS)),
         )
-        .then(literal("enable").then(plugin(SoulshaleOp::PluginsEnable)))
-        .then(literal("disable").then(plugin(SoulshaleOp::PluginsDisable)))
+        .then(literal("enable").then(plugin(SoulshaleOp::PluginsEnable, suggest::PLUGINS_OFF)))
+        .then(literal("disable").then(plugin(SoulshaleOp::PluginsDisable, suggest::PLUGINS_ON)))
         .then(
             literal("load")
                 .executes(run(SoulshaleOp::PluginsLoad))
@@ -817,7 +838,7 @@ pub(super) fn register_test(d: &mut Dispatcher<CommandId>) {
         argument(
             "tests",
             ArgumentType::ResourceSelector {
-                registry: "minecraft:test_instance",
+                registry: names::registry::TEST_INSTANCE,
             },
         )
         .suggests(suggest::TEST_INSTANCES)

@@ -115,27 +115,40 @@ pub(super) fn set(w: &mut PluginWorld<'_>, id: EntityId, p: u32, value: f64) -> 
 }
 
 fn set_visible_by_default(w: &mut PluginWorld<'_>, id: EntityId, value: f64) -> Result<()> {
+    w.0.ports()?;
     let entities = w.0.entities_mut();
     let hidden = whole(value, 0..=1)? == 0;
     let mut e = entities.store.get_mut(id).ok_or(status::NOT_FOUND)?;
     if e.as_ref().flags().contains(EntityFlags::HIDDEN_BY_DEFAULT) == hidden {
         return Ok(());
     }
-    if e.as_ref().kind() == soulshale_data::entity::ids::PLAYER {
-        // PlayerData may be lent to an event. The roster holds the same connection.
-        let uuid = crate::player_list::Uuid(e.as_ref().uuid());
-        let (_, presence) =
-            w.1.parts()
-                .roster
-                .players
-                .presence(uuid)
-                .ok_or(status::NOT_FOUND)?;
-        presence.set_hidden_by_default(hidden);
-    }
     e.set_flags(EntityFlags::HIDDEN_BY_DEFAULT, hidden);
+    let uuid = e.as_ref().uuid();
     for (_, player) in entities.all_players_mut() {
         player.connection.movement.chunk_move = true;
     }
+    // PlayerData may be lent to an event. The roster holds the same connection. What the
+    // players were told about it goes, as `resetAndHideEntity` and `resetAndShowEntity` do.
+    let players = &w.1.parts().roster.players;
+    let own = players.presence(crate::player_list::Uuid(uuid));
+    let tab = players.change_sight(uuid, |players| {
+        if let Some((_, presence)) = &own {
+            presence.set_hidden_by_default(hidden);
+        }
+        for p in players {
+            p.presence.tell(uuid, None);
+        }
+    });
+    if hidden {
+        let world = w.0.ports_mut()?;
+        for viewer in world.viewers_now(id) {
+            world.stop_showing(viewer, id);
+        }
+        for viewer in world.seen_by(id).to_vec() {
+            world.stop_showing(viewer, id);
+        }
+    }
+    tab.send();
     Ok(())
 }
 
@@ -156,7 +169,8 @@ fn set_hurt(entities: &mut Entities, id: EntityId, p: u32, value: f64) -> Result
         let s = &mut player.survival;
         match p {
             prop::NO_DAMAGE_TICKS => s.damage_cooldown = whole(value, 0..=i32::MAX)?,
-            prop::LAST_DAMAGE => s.last_hurt = float(value, 0.0..=f32::MAX)?,
+            // Paper casts any value, Infinity and NaN included.
+            prop::LAST_DAMAGE => s.last_hurt = value as f32,
             _ => s.max_damage_cooldown = whole(value, 0..=i32::MAX)?,
         }
         return Ok(());
@@ -177,7 +191,7 @@ fn set_hurt(entities: &mut Entities, id: EntityId, p: u32, value: f64) -> Result
     let m = entities.mob_mut(id).ok_or(status::INVALID_ARGUMENT)?;
     match p {
         prop::NO_DAMAGE_TICKS => m.damage_cooldown = whole(value, 0..=i32::MAX)?,
-        _ => m.last_hurt = float(value, 0.0..=f32::MAX)?,
+        _ => m.last_hurt = value as f32,
     }
     Ok(())
 }
@@ -243,14 +257,10 @@ pub(super) fn damage(
         cause_name: cause_kind.map(soulshale_game::mob::Kind::translation_key),
         ..soulshale_game::survival::DamageSource::of(kind)
     };
-    let dimension = global
-        .parts()
-        .world
-        .dimensions
-        .name_or_overworld(w.0.id())
-        .to_owned();
+    let world = global.parts().world;
+    let dimension = world.dimensions.name_or_overworld(w.0.id());
     let (w_level, w_frame) = w.0.level_and_frame();
     Ok(soulshale_command_exec::hurt_any(
-        w_level, w_frame, &dimension, target, source, amount,
+        w_level, w_frame, dimension, target, source, amount,
     ))
 }

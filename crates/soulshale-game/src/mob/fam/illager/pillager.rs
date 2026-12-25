@@ -1,6 +1,7 @@
 //! Pillagers: crossbows (`CrossbowAttackMob`, `RangedCrossbowAttackGoal`).
 
 use crate::actions::{CrossbowActions, Game};
+use soulshale_data::names;
 
 use soulshale_base::Vec3;
 use soulshale_base::random::RandomSource;
@@ -54,10 +55,11 @@ pub fn finalize_spawn(
     data: Option<&soulshale_gamedata::GameData>,
     m: &mut MobData,
     ctx: &mut SpawnContext<'_>,
+    random: &mut crate::mob::fam::SpawnRandom,
 ) {
     m.equipment.set(
         EquipmentSlot::MainHand,
-        equipment::stack("minecraft:crossbow"),
+        equipment::stack(names::item::CROSSBOW),
     );
     // `enchantSpawnedWeapon`, then the Piercing chance.
     equipment::enchant_spawned(
@@ -66,9 +68,10 @@ pub fn finalize_spawn(
         EquipmentSlot::MainHand,
         0.25,
         ctx.special_multiplier,
+        random,
     );
-    if m.random.next_int_bounded(300) == 0 {
-        enchant_piercing(data, m, ctx.special_multiplier);
+    if random.next_int_bounded(300) == 0 {
+        enchant_piercing(data, m, ctx.special_multiplier, random);
     }
     for slot in [
         EquipmentSlot::Feet,
@@ -76,7 +79,7 @@ pub fn finalize_spawn(
         EquipmentSlot::Chest,
         EquipmentSlot::Head,
     ] {
-        equipment::enchant_spawned(data, m, slot, 0.5, ctx.special_multiplier);
+        equipment::enchant_spawned(data, m, slot, 0.5, ctx.special_multiplier, random);
     }
 }
 
@@ -85,19 +88,20 @@ fn enchant_piercing(
     game_data: Option<&soulshale_gamedata::GameData>,
     m: &mut MobData,
     special_multiplier: f32,
+    random: &mut crate::mob::fam::SpawnRandom,
 ) {
     let Some(data) = game_data else {
         return;
     };
     let mut s = m.equipment.get(EquipmentSlot::MainHand).clone();
-    if crate::item::item_id(&s).name() != "minecraft:crossbow" {
+    if crate::item::item_id(&s).name() != names::item::CROSSBOW {
         return;
     }
     data.enchanting.enchant_from_provider(
         &mut s,
-        "minecraft:pillager_spawn_crossbow",
+        names::enchantment_provider::PILLAGER_SPAWN_CROSSBOW,
         special_multiplier,
-        &mut m.random,
+        random,
     );
     m.equipment.set(EquipmentSlot::MainHand, s);
 }
@@ -107,7 +111,7 @@ fn holds_crossbow(m: &MobData) -> bool {
         .iter()
         .any(|&s| {
             let st = m.equipment.get(s);
-            !st.is_empty() && crate::item::item_id(st).name() == "minecraft:crossbow"
+            !st.is_empty() && crate::item::item_id(st).name() == names::item::CROSSBOW
         })
 }
 

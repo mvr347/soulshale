@@ -6,6 +6,7 @@ use soulshale_base::{BlockPos, Direction};
 use soulshale_block::StateExt;
 pub use soulshale_block::read_block_state;
 use soulshale_data::block::BlockState;
+use soulshale_data::names;
 use soulshale_nbt::{Compound, Tag};
 
 /// `BlockEntity.loadWithComponents`: the live block entity of `state` from its stored data.
@@ -81,10 +82,8 @@ pub(super) fn load(
         BlockEntity::Hopper(h) => {
             h.lock = crate::block::lock::load(nbt);
             h.custom_name = crate::block::container::load_name(nbt);
-            (h.loot_table, h.loot_seed) = crate::block::chest_loot::load(nbt);
-            if h.loot_table.is_none() {
-                crate::block::container::load_items(nbt, &mut h.items);
-            }
+            h.loot = crate::state::block::loot::Loot::load(nbt);
+            crate::block::container::load_items(nbt, &mut h.items);
             h.cooldown_time = int("TransferCooldown").unwrap_or(-1);
         }
         BlockEntity::EndGateway(gateway) => *gateway = crate::block::portal::Gateway::load(nbt),
@@ -132,11 +131,11 @@ pub fn save_full(
 
 pub(super) fn save(entity: &BlockEntity, state: BlockState, pos: BlockPos) -> Compound {
     let kind = if let BlockEntity::MovingPiston(_) = entity {
-        "minecraft:piston"
+        names::block_entity_type::PISTON
     } else {
         soulshale_data::registry::BLOCK_ENTITY_TYPE
             .name(state.block().info().block_entity)
-            .unwrap_or("minecraft:empty")
+            .unwrap_or(names::fluid::EMPTY)
     };
     let mut nbt = Compound::new();
     nbt.insert("id", Tag::String(kind.to_owned()));
@@ -197,7 +196,9 @@ pub(super) fn save(entity: &BlockEntity, state: BlockState, pos: BlockPos) -> Co
         BlockEntity::Hopper(h) => {
             crate::block::lock::save(&h.lock, &mut nbt);
             crate::block::container::save_name(&h.custom_name, &mut nbt);
-            if !crate::block::chest_loot::save(h.loot_table.as_deref(), h.loot_seed, &mut nbt) {
+            if crate::state::block::loot::Loot::save(h.loot.as_deref(), &mut nbt) {
+                crate::block::container::save_items(&h.items, &mut nbt);
+            } else {
                 crate::block::container::save_items_always(&h.items, &mut nbt);
             }
             nbt.insert("TransferCooldown", Tag::Int(h.cooldown_time));

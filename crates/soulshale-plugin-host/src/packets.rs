@@ -31,6 +31,7 @@ use soulshale_abi::network as net;
 use soulshale_abi::{self as abi, Status, status};
 
 use crate::context::CallCtx;
+use crate::entity_views::{EntityView, EntityViews, ViewIds};
 use crate::user::UserData;
 use crate::{Inner, PluginHost};
 
@@ -46,6 +47,32 @@ pub trait PacketProtocol: Send + Sync {
     /// packets of `wanted` to the host (an entry with id `None` means every packet of its
     /// state and stage), and no others.
     fn interest(&self, wanted: &[PacketInterest]);
+    /// A packet body (`id` + fields) of a state and direction as its value form (`decode` of
+    /// [`net`]); `Err` with a status and a message.
+    fn decode_value(
+        &self,
+        _state: u32,
+        _direction: u32,
+        _body: &[u8],
+    ) -> Result<soulshale_nbt::Compound, (Status, String)> {
+        Err((
+            status::UNSUPPORTED,
+            "packets have no value form here".into(),
+        ))
+    }
+    /// The body of packet `id` from its value form (`encode` of [`net`]).
+    fn encode_value(
+        &self,
+        _state: u32,
+        _direction: u32,
+        _id: i32,
+        _value: &soulshale_nbt::Compound,
+    ) -> Result<Vec<u8>, (Status, String)> {
+        Err((
+            status::UNSUPPORTED,
+            "packets have no value form here".into(),
+        ))
+    }
 }
 
 /// The server's [`PacketProtocol`] in [`crate::Settings`].
@@ -130,7 +157,7 @@ enum Direction {
 }
 
 /// A `VarInt` at the start of `body` and its length.
-fn varint(body: &[u8]) -> Option<(i32, usize)> {
+pub(crate) fn varint(body: &[u8]) -> Option<(i32, usize)> {
     let mut value = 0u32;
     for (i, byte) in body.iter().take(5).enumerate() {
         value |= u32::from(byte & 0x7f) << (7 * i);
@@ -168,12 +195,32 @@ struct Listener {
     run: net::PacketFn,
     /// Freed once the listener is removed and the last dispatch that saw it has finished.
     user: UserData,
+    /// The bytes a body must contain for the listener to see it ([`net::PacketSpec::filter`]),
+    /// owned by the host.
+    filter: Option<memchr::memmem::Finder<'static>>,
 }
 
 impl Listener {
     fn broadcast(&self) -> bool {
         self.flags & net::packet_listen::BROADCAST != 0
     }
+
+    /// Whether the filter lets the listener see `body`.
+    fn sees(&self, body: &[u8]) -> bool {
+        self.filter.as_ref().is_none_or(|f| f.find(body).is_some())
+    }
+}
+
+/// The filter of a listener record, copied; `None` for none (empty or a record before 1.6).
+fn filter_of(spec: &net::PacketSpec) -> Result<Option<memchr::memmem::Finder<'static>>, Status> {
+    let has_filter = (spec.size as usize)
+        >= std::mem::offset_of!(net::PacketSpec, filter) + size_of::<abi::Bytes>();
+    if !has_filter || spec.filter.len == 0 {
+        return Ok(None);
+    }
+    plugin_bytes(&spec.filter, net::network_limits::MAX_FILTER as usize)
+        .map(|bytes| Some(memchr::memmem::Finder::new(bytes).into_owned()))
+        .ok_or(status::INVALID_ARGUMENT)
 }
 
 type List = Arc<[Arc<Listener>]>;
@@ -376,10 +423,21 @@ pub(crate) struct Packets {
     ping: Option<(i32, i32)>,
     /// The transaction handlers and the transactions on their way.
     pub(crate) transactions: Transactions,
+    /// The ids of `add_entity` and `set_entity_data`; `None` without them.
+    view_ids: Option<ViewIds>,
+    /// How single viewers see real entities.
+    pub(crate) entity_views: EntityViews,
+    /// The HTTP handlers of the game port.
+    pub(crate) http: crate::http::HttpHandlers,
+    /// The plugins' translations, rendered into the texts players get.
+    pub(crate) translations: translations::Translations,
 }
 
 impl Packets {
-    pub(crate) fn new(protocol: Option<Arc<dyn PacketProtocol>>) -> Self {
+    pub(crate) fn new(
+        protocol: Option<Arc<dyn PacketProtocol>>,
+        http: Option<Arc<dyn crate::http::HttpPort>>,
+    ) -> Self {
         let id = |direction, name| {
             protocol
                 .as_ref()
@@ -387,13 +445,38 @@ impl Packets {
         };
         let ping = id(net::packet_direction::CLIENTBOUND, "ping")
             .zip(id(net::packet_direction::SERVERBOUND, "pong"));
+        let view_ids = id(net::packet_direction::CLIENTBOUND, "add_entity")
+            .zip(id(net::packet_direction::CLIENTBOUND, "set_entity_data"))
+            .map(|(add_entity, set_entity_data)| ViewIds {
+                add_entity,
+                set_entity_data,
+            });
+        let translations =
+            translations::Translations::new(protocol.as_ref().map_or(&[][..], |p| {
+                p.names(net::packet_state::PLAY, net::packet_direction::CLIENTBOUND)
+            }));
         Self {
             tables: CheckedRwLock::new("packets.tables", std::array::from_fn(|_| Arc::from([]))),
             next: AtomicU64::new(0),
             protocol,
             ping,
             transactions: Transactions::default(),
+            view_ids,
+            entity_views: EntityViews::default(),
+            http: crate::http::HttpHandlers::new(http),
+            translations,
         }
+    }
+
+    /// Removes the packet listeners, transaction and HTTP handlers of an unloaded plugin and
+    /// closes its HTTP connections.
+    pub(crate) fn forget_plugin(&self, plugin: u32) {
+        if self.translations.forget_plugin(plugin) {
+            self.republish();
+        }
+        self.remove(plugin, None);
+        self.remove_transactions(plugin, None);
+        self.http.forget_plugin(plugin);
     }
 
     /// The `ping` body of a transaction; `None` when the protocol has no `ping`.
@@ -412,6 +495,11 @@ impl Packets {
         }
         body.extend_from_slice(&id.to_be_bytes());
         Some(body)
+    }
+
+    /// The server's protocol; [`status::UNSUPPORTED`] without one.
+    pub(crate) fn protocol(&self) -> Result<&dyn PacketProtocol, Status> {
+        self.protocol.as_deref().ok_or(status::UNSUPPORTED)
     }
 
     /// The protocol version packet bodies are encoded for.
@@ -571,7 +659,40 @@ impl Packets {
                 });
             }
         }
+        // Entity views: the packets that spawn an entity or carry its data, per receiver.
+        if self.entity_views.active.load(Ordering::Acquire)
+            && let Some(ids) = self.view_ids
+        {
+            for id in [ids.add_entity, ids.set_entity_data] {
+                let interest = PacketInterest {
+                    stage: PacketStage::Receiver,
+                    state: net::packet_state::PLAY,
+                    id: Some(id),
+                };
+                if !wanted.contains(&interest) {
+                    wanted.push(interest);
+                }
+            }
+        }
+        // Plugin translations: the packets with texts, per receiver.
+        if self.translations.active() {
+            for &id in self.translations.ids() {
+                let interest = PacketInterest {
+                    stage: PacketStage::Receiver,
+                    state: net::packet_state::PLAY,
+                    id: Some(id),
+                };
+                if !wanted.contains(&interest) {
+                    wanted.push(interest);
+                }
+            }
+        }
         protocol.interest(&wanted);
+    }
+
+    /// Publishes again after the host's own interest changed.
+    pub(crate) fn republish(&self) {
+        self.publish(&self.tables.read().unwrap_or_else(PoisonError::into_inner));
     }
 
     /// Adds a transaction handler.
@@ -669,6 +790,7 @@ impl Packets {
         if !valid {
             return Err(status::INVALID_ARGUMENT);
         }
+        let filter = filter_of(spec)?;
         let mut tables = self.tables.write().unwrap_or_else(PoisonError::into_inner);
         if tables.iter().map(|t| t.len()).sum::<usize>() >= MAX_LISTENERS {
             return Err(status::ERROR);
@@ -686,6 +808,7 @@ impl Packets {
             flags: spec.flags,
             run: spec.run,
             user: UserData::contained(plugin, spec.user, spec.drop),
+            filter,
         });
         let mut list = slot.to_vec();
         // After every listener with a lower or equal priority, and among equal priorities
@@ -740,7 +863,7 @@ thread_local! {
 }
 
 /// The longest address text: an IPv6 address with a scope id and a port.
-const ADDRESS_MAX: usize = 64;
+pub(crate) const ADDRESS_MAX: usize = 64;
 
 thread_local! {
     /// The last address [`address_text`] wrote on this thread, with its text: a network thread
@@ -750,7 +873,10 @@ thread_local! {
 }
 
 /// `address` as `ip:port` in `buf`, without allocating; empty without one.
-fn address_text(address: Option<std::net::SocketAddr>, buf: &mut [u8; ADDRESS_MAX]) -> &str {
+pub(crate) fn address_text(
+    address: Option<std::net::SocketAddr>,
+    buf: &mut [u8; ADDRESS_MAX],
+) -> &str {
     use std::io::Write;
     let Some(address) = address else {
         return "";
@@ -788,11 +914,16 @@ unsafe extern "C" fn packet_set(_state: *mut c_void, body: abi::Bytes) -> Status
 
 /// The bytes of a packet body a plugin passed, `None` if empty or too long.
 fn packet_body(body: &abi::Bytes) -> Option<&[u8]> {
-    if body.ptr.is_null() || body.len == 0 || body.len > net::network_limits::MAX_BODY as usize {
+    plugin_bytes(body, net::network_limits::MAX_BODY as usize)
+}
+
+/// The bytes a plugin passed, `None` if empty or longer than `max`.
+fn plugin_bytes(bytes: &abi::Bytes, max: usize) -> Option<&[u8]> {
+    if bytes.ptr.is_null() || bytes.len == 0 || bytes.len > max {
         return None;
     }
     // SAFETY: the plugin passes bytes valid for the call.
-    Some(unsafe { body.as_slice() })
+    Some(unsafe { bytes.as_slice() })
 }
 
 /// What [`net::PacketOut::insert`] and [`net::PacketOut::transaction`] work on: the packets
@@ -960,10 +1091,13 @@ impl Inner {
             {
                 continue;
             }
+            let current = replaced.as_deref().unwrap_or(body);
+            if !listener.sees(current) {
+                continue;
+            }
             let Some(plugin) = self.plugin(listener.plugin) else {
                 continue;
             };
-            let current = replaced.as_deref().unwrap_or(body);
             let mut flags = 0;
             if broadcast {
                 flags |= net::packet_event::BROADCAST;
@@ -1010,10 +1144,45 @@ impl Inner {
                 }
             }
         }
-        match (cancelled != 0, replaced) {
-            (true, _) => Verdict::Drop,
-            (false, Some(body)) => Verdict::Replace(body),
-            (false, None) => Verdict::Pass,
+        if cancelled != 0 {
+            return Verdict::Drop;
+        }
+        if state == State::Play
+            && !broadcast
+            && self.packets.entity_views.active.load(Ordering::Acquire)
+            && let Some(ids) = self.packets.view_ids
+            && let Some(around) = &out_state.around
+        {
+            let current = replaced.as_deref().unwrap_or(body);
+            let viewed = self.packets.entity_views.apply(
+                ids,
+                peer.player,
+                current,
+                &mut around.borrow_mut().after,
+            );
+            if viewed.is_some() {
+                replaced = viewed;
+            }
+        }
+        if state == State::Play
+            && !broadcast
+            && direction == Direction::Clientbound
+            && self.packets.translations.active()
+            && let Some(protocol) = &self.packets.protocol
+        {
+            let current = replaced.as_deref().unwrap_or(body);
+            let id = packet_id(current).unwrap_or(id);
+            if let Some(rendered) =
+                self.packets
+                    .translations
+                    .apply(protocol.as_ref(), peer.player, id, current)
+            {
+                replaced = Some(rendered);
+            }
+        }
+        match replaced {
+            Some(body) => Verdict::Replace(body),
+            None => Verdict::Pass,
         }
     }
 }
@@ -1053,6 +1222,18 @@ impl PluginHost {
         }
     }
 
+    /// Whether a plugin listens to the clientbound play packet `id` sent to one player (not
+    /// as a broadcast): the server may then send it at the time the plugins' API sends it.
+    pub fn listens_clientbound_play(&self, id: i32) -> bool {
+        self.inner
+            .packets
+            .list(Direction::Clientbound, State::Play)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|l| (l.id == net::packet_id::ANY || l.id == id) && !l.broadcast())
+            })
+    }
+
     /// Runs the listeners on a serverbound packet.
     pub fn packet_serverbound(&self, peer: Peer, state: u32, id: i32, body: &[u8]) -> Verdict {
         match state_of(state) {
@@ -1067,5 +1248,61 @@ impl PluginHost {
     /// A player left: its transactions will not be answered. One load without a handler.
     pub fn player_gone(&self, player: u128) {
         self.inner.packets.transactions.forget_player(player);
+        self.inner.packets.translations.forget_player(player);
+    }
+
+    /// Sets (`Some`) or removes (`None`) how `viewer` sees the entity with network id `entity`
+    /// for `plugin` (`client.entity_view`). The caller sends the entity's data to the viewer
+    /// again afterwards: the host applies the view to it.
+    pub fn set_entity_view(
+        &self,
+        plugin: &str,
+        viewer: u128,
+        entity: i32,
+        view: Option<EntityView>,
+    ) -> Result<(), Status> {
+        let packets = &self.inner.packets;
+        if packets.view_ids.is_none() {
+            return Err(status::UNSUPPORTED);
+        }
+        if packets.entity_views.set(plugin, viewer, entity, view)? {
+            packets.republish();
+        }
+        Ok(())
+    }
+
+    /// A viewer left for good (not to reconfigure): its entity views go. One load without any.
+    pub fn forget_entity_views(&self, viewer: u128) {
+        let packets = &self.inner.packets;
+        if packets.entity_views.forget_viewer(viewer) {
+            packets.republish();
+        }
+    }
+
+    /// Entities left for good (their network ids are not used again): their views go. One
+    /// load without any view.
+    pub fn forget_viewed_entities(&self, entities: &[i32]) {
+        let packets = &self.inner.packets;
+        if packets.entity_views.forget_entities(entities) {
+            packets.republish();
+        }
+    }
+
+    /// A plugin was disabled: its entity views go; returns the viewers and entities that had
+    /// one, whose data the caller sends again. One load without any.
+    pub fn drop_entity_views(&self, plugin: &str) -> Vec<(u128, i32)> {
+        let packets = &self.inner.packets;
+        let (gone, changed) = packets.entity_views.forget_plugin(plugin);
+        if changed {
+            packets.republish();
+        }
+        gone
     }
 }
+
+#[path = "translations.rs"]
+pub(crate) mod translations;
+
+#[cfg(test)]
+#[path = "packets_tests.rs"]
+mod tests;

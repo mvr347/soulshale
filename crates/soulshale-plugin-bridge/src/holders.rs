@@ -6,9 +6,10 @@
 //! `setItem` per slot, then one `setChanged`. Every write replaces stacks with the plugin's
 //! copies; no item moves between holders, so no state between two steps can copy or lose one.
 
-use soulshale_abi::inventories::{Holder, MerchantOffer, holder};
-use soulshale_abi::{ItemStack as Handle, Uuid, item_stack};
+use soulshale_abi::inventories::{Holder, MerchantOffer, SlotContent, holder};
+use soulshale_abi::{ItemStack as Handle, Uuid, item_stack, status};
 use soulshale_game::block::{ContainerRef, container_items as block_items};
+use soulshale_game::entities::Entities;
 use soulshale_game::item::ItemStack;
 use soulshale_game::level::Level;
 use soulshale_game::menu;
@@ -17,7 +18,7 @@ use soulshale_plugin_host::api::{Error, Result};
 use soulshale_world::entity::EntityId;
 
 use super::items::Stacks;
-use super::{PluginWorld, inventories};
+use super::{PluginWorld, ReadWorld, inventories};
 use soulshale_command_exec::items::{self as slot_items, EntitySlot};
 
 /// A player's inventory as Vanilla's `Inventory` numbers it: 36 items, 4 armour, the offhand.
@@ -48,82 +49,107 @@ fn block(level: &Level, h: &Holder) -> Result<ContainerRef> {
     found.ok_or_else(|| Error::not_found("no loaded container block there"))
 }
 
+/// The lectern of a `BLOCK_ENTITY` holder, whose book is its one slot: no container for
+/// hoppers, but one for plugins.
+fn lectern(level: &Level, h: &Holder) -> Option<soulshale_base::BlockPos> {
+    let pos = at(h);
+    (h.kind == holder::BLOCK_ENTITY && soulshale_game::block::lectern_book(level, pos).is_some())
+        .then_some(pos)
+}
+
 /// What an `ENTITY` holder names: a player, or an entity with container slots.
 enum EntityHolder {
     Player(EntityId),
     Container(EntityId),
 }
 
-fn entity(level: &Level, uuid: Uuid) -> Result<EntityHolder> {
-    let id = inventories::entity(&level.entities, uuid.to_u128())?;
-    if level.entities.player(id).is_some() {
+fn entity(entities: &Entities, uuid: Uuid) -> Result<EntityHolder> {
+    let id = inventories::entity(entities, uuid.to_u128())?;
+    if entities.player(id).is_some() {
         Ok(EntityHolder::Player(id))
-    } else if level.entities.container_items(id).is_some() {
+    } else if entities.container_items(id).is_some() {
         Ok(EntityHolder::Container(id))
     } else {
         Err(Error::invalid("the entity has no inventory"))
     }
 }
 
-fn player(level: &Level, uuid: Uuid) -> Result<EntityId> {
-    level
-        .entities
+fn player(entities: &Entities, uuid: Uuid) -> Result<EntityId> {
+    entities
         .player_by_uuid(uuid.to_u128())
         .ok_or_else(|| Error::not_found("no such player in this world"))
 }
 
+/// The slots of a container entity.
+fn entity_items(entities: &Entities, id: EntityId) -> &[ItemStack] {
+    entities.container_items(id).unwrap_or_default()
+}
+
 /// The number of slots of a holder.
-pub(super) fn size(level: &Level, stacks: &Stacks, h: &Holder) -> Result<usize> {
+pub(super) fn size(w: &impl ReadWorld, stacks: &Stacks, h: &Holder) -> Result<usize> {
     Ok(match h.kind {
-        holder::ENTITY => match entity(level, h.entity)? {
-            EntityHolder::Player(_) => PLAYER_SLOTS,
-            EntityHolder::Container(id) => ContainerRef::Entity(id).size(level),
-        },
-        holder::BLOCK | holder::BLOCK_ENTITY => block(level, h)?.size(level),
+        holder::ENTITY => {
+            let entities = w.entities()?;
+            match entity(entities, h.entity)? {
+                EntityHolder::Player(_) => PLAYER_SLOTS,
+                EntityHolder::Container(id) => entity_items(entities, id).len(),
+            }
+        }
+        holder::BLOCK_ENTITY if lectern(w.level()?, h).is_some() => 1,
+        holder::BLOCK | holder::BLOCK_ENTITY => block(w.level()?, h)?.size(w.level()?),
         holder::CONTAINER => stacks.containers.get(h.container)?.size(),
-        holder::MENU => menu::open_menu_size(level, player(level, h.entity)?)
+        holder::MENU => menu::open_menu_size(w.entities()?, player(w.entities()?, h.entity)?)
             .ok_or_else(|| Error::not_found("no such player in this world"))?,
         _ => return Err(Error::invalid("unknown holder kind")),
     })
 }
 
-/// The slots `first..first + len` of a holder; [`Error::invalid`] beyond it.
-fn range(
-    level: &Level,
-    stacks: &Stacks,
-    h: &Holder,
-    first: u32,
-    len: usize,
-) -> Result<std::ops::Range<usize>> {
+/// The slots `first..first + len` of a holder with `size` slots; [`Error::invalid`] beyond it.
+fn range(size: usize, first: u32, len: usize) -> Result<std::ops::Range<usize>> {
     let first = first as usize;
     let end = first
         .checked_add(len)
-        .filter(|&end| end <= size(level, stacks, h).unwrap_or(0))
+        .filter(|&end| end <= size)
         .ok_or_else(|| Error::invalid("the slots go beyond the holder"))?;
     Ok(first..end)
 }
 
 /// Copies of the stacks of the slots `first..first + count` of a holder.
 pub(super) fn read(
-    level: &Level,
+    w: &impl ReadWorld,
     stacks: &Stacks,
     h: &Holder,
     first: u32,
     count: usize,
 ) -> Result<Vec<ItemStack>> {
     // The holder's existence first: a missing one is `NOT_FOUND`, not a range error.
-    size(level, stacks, h)?;
-    let slots = range(level, stacks, h, first, count)?;
+    let slots = range(size(w, stacks, h)?, first, count)?;
     Ok(match h.kind {
-        holder::ENTITY => match entity(level, h.entity)? {
-            EntityHolder::Player(id) => slots
-                .map(|i| slot_items::slot_get(&level.entities, id, EntitySlot::Inventory(i)))
-                .collect(),
-            EntityHolder::Container(id) => slots
-                .map(|i| ContainerRef::Entity(id).get(level, i))
-                .collect(),
-        },
-        holder::BLOCK | holder::BLOCK_ENTITY => {
+        holder::ENTITY => {
+            let entities = w.entities()?;
+            match entity(entities, h.entity)? {
+                EntityHolder::Player(id) => slots
+                    .map(|i| slot_items::slot_get(entities, id, EntitySlot::Inventory(i)))
+                    .collect(),
+                EntityHolder::Container(id) => entity_items(entities, id)
+                    .get(slots)
+                    .unwrap_or_default()
+                    .to_vec(),
+            }
+        }
+        // One block entity, its slots read at once.
+        holder::BLOCK_ENTITY => {
+            let level = w.level()?;
+            block_items(level, at(h))
+                .or_else(|| {
+                    soulshale_game::block::lectern_book(level, at(h)).map(std::slice::from_ref)
+                })
+                .and_then(|items| items.get(slots))
+                .map(<[ItemStack]>::to_vec)
+                .ok_or_else(|| Error::not_found("no loaded container block there"))?
+        }
+        holder::BLOCK => {
+            let level = w.level()?;
             let c = block(level, h)?;
             slots.map(|i| c.get(level, i)).collect()
         }
@@ -132,12 +158,74 @@ pub(super) fn read(
             slots.map(|i| shared.get(i).unwrap_or_default()).collect()
         }
         _ => {
-            let id = player(level, h.entity)?;
+            let (level, entities) = (w.level()?, w.entities()?);
+            let id = player(entities, h.entity)?;
             slots
-                .map(|i| menu::open_menu_item(level, id, i).unwrap_or_default())
+                .map(|i| menu::open_menu_item(level, entities, id, i).unwrap_or_default())
                 .collect()
         }
     })
+}
+
+/// The container of a holder, a block's or a container entity's, whose loot table `getItem` of
+/// one of `slots` would roll first.
+fn unrolled(
+    w: &impl ReadWorld,
+    h: &Holder,
+    slots: &std::ops::Range<usize>,
+) -> Result<Option<ContainerRef>> {
+    Ok(match h.kind {
+        holder::BLOCK | holder::BLOCK_ENTITY => {
+            let level = w.level()?;
+            if h.kind == holder::BLOCK_ENTITY && lectern(level, h).is_some() {
+                return Ok(None);
+            }
+            Some(block(level, h)?).filter(|c| c.read_rolls(level, slots))
+        }
+        holder::ENTITY => {
+            let entities = w.entities()?;
+            match entity(entities, h.entity)? {
+                EntityHolder::Container(id)
+                    if !slots.is_empty() && inventories::loot_waits(entities, id) =>
+                {
+                    Some(ContainerRef::Entity(id))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// `WRONG_PHASE` while Vanilla's `getItem` of the slots `first..first + len` would roll a loot
+/// table first.
+pub(super) fn rolled(w: &impl ReadWorld, h: &Holder, first: u32, len: usize) -> Result<()> {
+    let first = first as usize;
+    let slots = first..first.saturating_add(len);
+    match unrolled(w, h, &slots)? {
+        Some(_) => Err(Error::new(
+            status::WRONG_PHASE,
+            "the loot table of the container is not rolled yet",
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Rolls the loot tables [`rolled`] finds; whether there was one.
+pub(super) fn roll_loot(
+    w: &mut impl super::LevelWrite,
+    h: &Holder,
+    first: u32,
+    count: u32,
+) -> Result<bool> {
+    let first = first as usize;
+    let slots = first..first.saturating_add(count as usize);
+    let Some(c) = unrolled(w, h, &slots)? else {
+        return Ok(false);
+    };
+    w.stacks().link_inventory(w.world_id());
+    c.roll_read(w.level_mut()?, &slots);
+    Ok(true)
 }
 
 /// Hands copies of stacks to the plugin as new handles; none stays held when one fails.
@@ -163,22 +251,89 @@ pub(super) fn deliver(stacks: &Stacks, items: Vec<ItemStack>, out: &mut [Handle]
     Ok(())
 }
 
-/// Writes copies of the stacks into the slots from `first` on.
+/// Hands stacks to the plugin as slot records: a stack without component changes by item and
+/// count, any other as a new handle; none stays held when one fails.
+pub(super) fn deliver_contents(
+    stacks: &Stacks,
+    items: Vec<ItemStack>,
+    out: &mut [SlotContent],
+) -> Result<()> {
+    let mut items = items.into_iter();
+    for i in 0..out.len() {
+        let stack = items.next().unwrap_or_default();
+        let mut content = SlotContent {
+            item: 0,
+            count: 0,
+            stack: item_stack::EMPTY,
+        };
+        if !stack.is_empty() {
+            content.item = u32::from(stack.item);
+            content.count = stack.count;
+            if stack.patch().is_some() {
+                match stacks.insert(stack) {
+                    Ok(handle) => content.stack = handle,
+                    Err(e) => {
+                        for held in out.iter_mut().take(i) {
+                            let _ = stacks.release(held.stack);
+                            held.stack = item_stack::EMPTY;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if let Some(slot) = out.get_mut(i) {
+            *slot = content;
+        }
+    }
+    Ok(())
+}
+
+/// The stacks slot records name: copies of their handles' stacks, else their item and count.
+pub(super) fn content_stacks(stacks: &Stacks, contents: &[SlotContent]) -> Result<Vec<ItemStack>> {
+    contents
+        .iter()
+        .map(|c| {
+            if c.stack != item_stack::EMPTY {
+                return stacks.get(c.stack);
+            }
+            if c.item == 0 || c.count <= 0 {
+                return Ok(ItemStack::EMPTY);
+            }
+            let item = u16::try_from(c.item)
+                .ok()
+                .filter(|&id| soulshale_data::registry::ITEM.name(id).is_some())
+                .ok_or_else(|| Error::invalid("unknown item"))?;
+            Ok(ItemStack::new(item, c.count.min(MAX_NBT_COUNT)))
+        })
+        .collect()
+}
+
+/// The most items of a stack read from NBT (`item_nbt::stack_from_nbt`).
+const MAX_NBT_COUNT: i32 = 99;
+
+/// The stacks of handles, copied.
+pub(super) fn handle_stacks(stacks: &Stacks, handles: &[Handle]) -> Result<Vec<ItemStack>> {
+    handles.iter().map(|&s| stacks.get(s)).collect()
+}
+
+/// Writes the stacks into the slots from `first` on.
 pub(super) fn write(
     w: &mut PluginWorld<'_>,
     h: &Holder,
     first: u32,
-    handles: &[Handle],
+    new: Vec<ItemStack>,
 ) -> Result<()> {
+    if matches!(h.kind, holder::BLOCK | holder::BLOCK_ENTITY) {
+        return write_block(w, h, first, new);
+    }
     let stacks = &w.1.plugin().item_stacks;
-    let new = handles
-        .iter()
-        .map(|&s| stacks.get(s))
-        .collect::<Result<Vec<_>>>()?;
-    size(w.0.level(), stacks, h)?;
-    let slots = range(w.0.level(), stacks, h, first, new.len())?;
+    let slots = range(size(w, stacks, h)?, first, new.len())?;
+    if !slots.is_empty() && h.kind == holder::ENTITY {
+        w.link_inventory();
+    }
     match h.kind {
-        holder::ENTITY => match entity(w.0.level(), h.entity)? {
+        holder::ENTITY => match entity(w.0.entities(), h.entity)? {
             EntityHolder::Player(id) => {
                 let level = w.0.level_mut();
                 for (i, stack) in slots.zip(new) {
@@ -190,12 +345,13 @@ pub(super) fn write(
                 ContainerRef::Entity(id).set_slots(w.0.level_mut(), slots.start, new);
             }
         },
-        holder::BLOCK | holder::BLOCK_ENTITY => {
-            write_block(w, h, first, new)?;
-        }
         holder::CONTAINER => {
             let shared = stacks.containers.get(h.container)?;
-            for (i, stack) in slots.zip(new) {
+            for (i, mut stack) in slots.zip(new) {
+                stack.count = stack.count.min(shared.room_for(&stack));
+                if stack.is_empty() {
+                    stack = ItemStack::EMPTY;
+                }
                 shared.set(i, stack);
             }
         }
@@ -218,25 +374,63 @@ pub(super) fn write_block(
     new: Vec<ItemStack>,
 ) -> Result<()> {
     let level = w.level()?;
-    size(level, w.stacks(), h)?;
-    let slots = range(level, w.stacks(), h, first, new.len())?;
+    if let Some(pos) = lectern(level, h) {
+        range(1, first, new.len())?;
+        for book in new {
+            soulshale_game::block::set_lectern_book(w.level_mut()?, pos, book);
+        }
+        return Ok(());
+    }
     let c = block(level, h)?;
-    c.set_slots(w.level_mut()?, slots.start, new);
+    let slots = range(c.size(level), first, new.len())?;
+    if !slots.is_empty() {
+        w.stacks().link_inventory(w.world_id());
+    }
+    c.set_slots(w.container_mut(c)?, slots.start, new);
     Ok(())
 }
 
-/// The offers of a merchant holder (`ENTITY`, `MENU`).
-pub(super) fn offers(level: &Level, h: &Holder) -> Result<MerchantOffers> {
+/// The minecart, boat or chested entity `h` names, when `w` sees it.
+pub(super) fn container_entity(w: &impl ReadWorld, h: &Holder) -> Option<EntityId> {
+    match entity(w.entities().ok()?, h.entity) {
+        Ok(EntityHolder::Container(id)) => Some(id),
+        _ => None,
+    }
+}
+
+/// [`write_block`] for the slots of a [`container_entity`].
+pub(super) fn write_container(
+    w: &mut impl super::LevelWrite,
+    id: EntityId,
+    first: u32,
+    new: Vec<ItemStack>,
+) -> Result<()> {
+    let c = ContainerRef::Entity(id);
+    let slots = range(entity_items(w.entities()?, id).len(), first, new.len())?;
+    if !slots.is_empty() {
+        w.stacks().link_inventory(w.world_id());
+    }
+    c.set_slots(w.container_mut(c)?, slots.start, new);
+    Ok(())
+}
+
+/// The offers of a merchant holder (`ENTITY`, `MENU`). A merchant entity is read from the
+/// world's entities, which an event lends apart from its level (a dying villager).
+pub(super) fn offers(w: &impl ReadWorld, h: &Holder) -> Result<MerchantOffers> {
     match h.kind {
         holder::ENTITY => {
-            let id = inventories::entity(&level.entities, h.entity.to_u128())?;
-            let offers = soulshale_game::mob::offers_of(level, id)
+            let entities = w.entities()?;
+            let id = inventories::entity(entities, h.entity.to_u128())?;
+            let offers = soulshale_game::mob::offers_of(entities, id)
                 .ok_or_else(|| Error::not_found("the entity is no merchant"))?;
             Ok(offers.cloned().unwrap_or_default())
         }
-        holder::MENU => soulshale_game::menu::open_offers(level, player(level, h.entity)?)
-            .cloned()
-            .ok_or_else(|| Error::not_found("the player has no open merchant menu")),
+        holder::MENU => {
+            let entities = w.entities()?;
+            menu::open_offers(entities, player(entities, h.entity)?)
+                .cloned()
+                .ok_or_else(|| Error::not_found("the player has no open merchant menu"))
+        }
         _ => Err(Error::invalid("only entities and menus trade")),
     }
 }
@@ -338,10 +532,86 @@ pub(super) fn set_offers(
             }
         }
         holder::MENU => {
-            let id = player(level, h.entity)?;
+            let id = player(&level.entities, h.entity)?;
             menu::set_own_offers(level, id, offers)
                 .ok_or_else(|| Error::not_found("the player has no open plugin merchant"))
         }
         _ => Err(Error::invalid("only entities and menus trade")),
     }
+}
+
+/// The container block of a holder whose slot size a plugin sets: `UNSUPPORTED` for other
+/// holders and blocks without the setting.
+fn sized(level: &Level, h: &Holder) -> Result<ContainerRef> {
+    match h.kind {
+        holder::BLOCK | holder::BLOCK_ENTITY => block(level, h),
+        _ => Err(Error::unsupported()),
+    }
+}
+
+/// Bukkit's `Inventory.getMaxStackSize` of a container block or a plugin container
+/// (`holder_max_stack`).
+pub(super) fn max_stack(level: &Level, stacks: &Stacks, h: &Holder) -> Result<u32> {
+    if h.kind == holder::CONTAINER {
+        return Ok(stacks.containers.get(h.container)?.max_stack());
+    }
+    sized(level, h)?
+        .plugin_max_stack(level)
+        .ok_or_else(Error::unsupported)
+}
+
+/// Bukkit's `Inventory.setMaxStackSize` of a container block (`set_holder_max_stack`): kept
+/// in memory with its block entity; no stack changes.
+pub(super) fn set_max_stack(w: &mut impl super::LevelWrite, h: &Holder, max: u32) -> Result<()> {
+    let c = sized(w.level()?, h)?;
+    if c.set_plugin_max_stack(w.level_mut()?, max) {
+        Ok(())
+    } else {
+        Err(Error::unsupported())
+    }
+}
+
+#[test]
+fn slot_contents_carry_plain_stacks_without_handles() {
+    let stacks = Stacks::default();
+    let stone = soulshale_data::registry::ITEM
+        .id(soulshale_data::names::item::STONE)
+        .expect("stone");
+    let mut named = ItemStack::new(stone, 2);
+    named.patch_mut().set(0, vec![1].into_boxed_slice());
+    let read = vec![ItemStack::new(stone, 5), ItemStack::EMPTY, named.clone()];
+    let mut out = [SlotContent {
+        item: 7,
+        count: 7,
+        stack: item_stack::EMPTY,
+    }; 4];
+    deliver_contents(&stacks, read, &mut out).expect("delivered");
+    assert_eq!((out[0].item, out[0].count), (u32::from(stone), 5));
+    assert_eq!(out[0].stack, item_stack::EMPTY);
+    assert_eq!(
+        (out[1].item, out[1].count, out[1].stack),
+        (0, 0, item_stack::EMPTY)
+    );
+    assert_eq!(
+        (out[3].item, out[3].count, out[3].stack),
+        (0, 0, item_stack::EMPTY)
+    );
+    assert_ne!(out[2].stack, item_stack::EMPTY);
+    // Written back: the same stacks; a count beyond 99 as NBT reads it.
+    out[1] = SlotContent {
+        item: u32::from(stone),
+        count: 500,
+        stack: item_stack::EMPTY,
+    };
+    let back = content_stacks(&stacks, &out).expect("written");
+    assert_eq!(back[0], ItemStack::new(stone, 5));
+    assert_eq!(back[1], ItemStack::new(stone, 99));
+    assert_eq!(back[2], named);
+    assert!(back[3].is_empty());
+    let unknown = SlotContent {
+        item: u32::from(u16::MAX),
+        count: 1,
+        stack: item_stack::EMPTY,
+    };
+    assert!(content_stacks(&stacks, &[unknown]).is_err());
 }

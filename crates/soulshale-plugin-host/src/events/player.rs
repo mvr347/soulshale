@@ -1,14 +1,12 @@
 //! Hook points of logins, deaths, world changes, game modes and interactions.
 
-use std::cell::Cell;
-
 use soulshale_abi::events::{self as ev, event};
 use soulshale_abi::{self as abi};
 
 use super::bus::{self, record};
-use super::{InteractTarget, LoginOutcome, PlayerDeath, TextSlot, block_pos, id, uuid};
+use super::{InteractTarget, LoginOutcome, TextSlot, block_pos, id};
 use crate::PluginHost;
-use crate::api::events::convert::Conv;
+use crate::api::events::convert::{Conv, from_location};
 
 impl PluginHost {
     /// A voice chat event (`VOICE_CONNECTED`, `VOICE_DISCONNECTED`, `VOICE_SPEAK`), as the voice
@@ -52,28 +50,51 @@ impl crate::Inner {
 
 impl PluginHost {
     /// A player who authenticated is about to log in, before the server's checks
-    /// (`PLAYER_PRE_LOGIN`, Bukkit's `AsyncPlayerPreLoginEvent`). Runs on the calling login
+    /// (`PLAYER_PRE_LOGIN`, Bukkit's `AsyncPlayerPreLoginEvent`); `properties` are its
+    /// profile's properties as the session server's JSON array. Runs on the calling login
     /// thread; handlers may block. `None` when no plugin listens.
     pub fn player_pre_login(
         &self,
         player: u128,
         name: &str,
-        (address, hostname): (&str, &str),
+        (address, hostname, handshake_host): (&str, &str, &str),
+        properties: &str,
     ) -> Option<LoginOutcome> {
-        let mut event = crate::GameEvent {
-            kind: event::PLAYER_PRE_LOGIN,
-            player,
-            key: name,
-            text: address,
-            state: hostname,
-            ..crate::GameEvent::default()
-        };
-        if !self.game_event(None, &mut event) {
+        let kind = event::PLAYER_PRE_LOGIN;
+        if !self.wants(kind) {
             return None;
         }
+        let (message, profile) = (TextSlot::new(), TextSlot::new());
+        let refused = self.inner.fire_kind(
+            kind,
+            None,
+            false,
+            &mut |c: &mut bool, _: &mut Conv, h: bus::Handlers<'_>| {
+                record!(
+                    h,
+                    c,
+                    kind,
+                    ev::LoginEvent {
+                        player: id(player),
+                        name: abi::Str::new(name),
+                        address: abi::Str::new(address),
+                        reason: ev::login_reason::ALLOWED,
+                        message: abi::Str::new(""),
+                        message_out: message.out(),
+                        hostname: abi::Str::new(hostname),
+                        properties: abi::Str::new(properties),
+                        profile_out: profile.out(),
+                        handshake_host: abi::Str::new(handshake_host),
+                    }
+                );
+            },
+        );
         Some(LoginOutcome {
-            refused: event.cancelled,
-            message: event.text_out,
+            refused,
+            message: message.take(),
+            profile: profile.take().map(|t| match t {
+                super::NewText::Plain(t) | super::NewText::Json(t) => t,
+            }),
         })
     }
 
@@ -84,7 +105,7 @@ impl PluginHost {
         &self,
         player: u128,
         name: &str,
-        (address, hostname): (&str, &str),
+        (address, hostname, handshake_host): (&str, &str, &str),
         reason: u32,
         message: &str,
     ) -> Option<LoginOutcome> {
@@ -115,6 +136,9 @@ impl PluginHost {
                         message,
                         message_out: slot.out(),
                         hostname: abi::Str::new(hostname),
+                        properties: abi::Str::new(""),
+                        profile_out: std::ptr::null(),
+                        handshake_host: abi::Str::new(handshake_host),
                     }
                 );
             },
@@ -122,90 +146,8 @@ impl PluginHost {
         Some(LoginOutcome {
             refused,
             message: slot.take(),
+            profile: None,
         })
-    }
-
-    /// A player died; `message` is its death message as JSON (empty when none is shown) and
-    /// `access` its world as far as the hook site lends it. `None` when no plugin listens.
-    #[allow(clippy::too_many_arguments, reason = "one parameter per field")]
-    pub fn player_death(
-        &self,
-        access: Option<&mut dyn crate::api::World>,
-        world: u32,
-        player: u128,
-        damage_type: &str,
-        killer: Option<u128>,
-        message: &str,
-        keep_inventory: bool,
-    ) -> Option<PlayerDeath> {
-        let kind = event::PLAYER_DEATH;
-        if !self.wants(kind) {
-            return None;
-        }
-        let slot = TextSlot::display();
-        let keep = Cell::new(keep_inventory);
-        let message = abi::Str::new(message);
-        self.inner.fire_kind(
-            kind,
-            access,
-            false,
-            &mut |c: &mut bool, conv: &mut Conv, h: bus::Handlers<'_>| {
-                let r = record!(
-                    h,
-                    c,
-                    event::PLAYER_DEATH,
-                    ev::PlayerDeathEvent {
-                        world: conv.world(world),
-                        player: id(player),
-                        damage_type: Conv::key(damage_type),
-                        killer: uuid(killer),
-                        message,
-                        message_out: slot.out(),
-                        keep_inventory: u32::from(keep.get()),
-                    }
-                );
-                keep.set(r.keep_inventory != 0);
-            },
-        );
-        Some(PlayerDeath {
-            message: slot.take(),
-            keep_inventory: keep.get(),
-        })
-    }
-
-    /// A mob died; `access` is its world as far as the hook site lends it.
-    pub fn entity_death(
-        &self,
-        access: Option<&mut dyn crate::api::World>,
-        world: u32,
-        entity: u128,
-        entity_type: &str,
-        damage_type: &str,
-        killer: Option<u128>,
-    ) {
-        let kind = event::ENTITY_DEATH;
-        if !self.wants(kind) {
-            return;
-        }
-        self.inner.fire_kind(
-            kind,
-            access,
-            false,
-            &mut |c: &mut bool, conv: &mut Conv, h: bus::Handlers<'_>| {
-                record!(
-                    h,
-                    c,
-                    event::ENTITY_DEATH,
-                    ev::EntityDeathEvent {
-                        world: conv.world(world),
-                        entity: id(entity),
-                        kind: Conv::key(entity_type),
-                        damage_type: Conv::key(damage_type),
-                        killer: uuid(killer),
-                    }
-                );
-            },
-        );
     }
 
     /// A player respawned (`respawn`) or arrived from another world, now in `world` at `pos`
@@ -251,6 +193,53 @@ impl PluginHost {
                 );
             },
         );
+    }
+
+    /// Where a player respawns is decided (`PLAYER_RESPAWN_LOCATION`), in `world`, which it is
+    /// still in: the place a handler chose, `None` when none changed it. Its world is
+    /// `u32::MAX` when the handler named one that is gone. Without a handler one mask check.
+    pub fn respawn_location(
+        &self,
+        world: Option<&mut dyn crate::api::World>,
+        player: u128,
+        respawn: &super::RespawnPlace,
+    ) -> Option<crate::Location> {
+        let kind = event::PLAYER_RESPAWN_LOCATION;
+        if !self.wants(kind) {
+            return None;
+        }
+        let mut chosen = None;
+        self.inner.fire_kind(
+            kind,
+            world,
+            false,
+            &mut |c: &mut bool, conv: &mut Conv, h: bus::Handlers<'_>| {
+                let location = conv.location(respawn.location);
+                let r = record!(
+                    h,
+                    c,
+                    kind,
+                    ev::RespawnLocationEvent {
+                        player: id(player),
+                        reason: respawn.reason,
+                        bed: abi::Bool::from(respawn.bed),
+                        anchor: abi::Bool::from(respawn.anchor),
+                        missing: abi::Bool::from(respawn.missing),
+                        location,
+                    }
+                );
+                let mut to = from_location(r.location);
+                let generation = r.location.world.generation;
+                if to == respawn.location && generation == location.world.generation {
+                    return;
+                }
+                if conv.world(to.world).generation != generation {
+                    to.world = u32::MAX;
+                }
+                chosen = Some(to);
+            },
+        );
+        chosen
     }
 
     /// A player's game mode is about to change (modes from [`abi::game_mode`]). Returns
@@ -306,8 +295,9 @@ impl PluginHost {
 
     /// A player uses `item` in `hand` (from [`abi::hand`]) on a block or in the air, hits a
     /// block or the air, or steps on a block; `action` is one of [`abi::interact`]. `stack` is
-    /// the whole stack as SNBT (empty: one of `item`). Returns `false` when a plugin cancelled
-    /// it.
+    /// the whole stack as SNBT (empty: one of `item`). `refused` is whether it is cancelled and
+    /// what of it is refused ([`abi::click_part`]) before the first handler; returns both after
+    /// the last.
     #[allow(clippy::too_many_arguments, reason = "one parameter per field")]
     pub fn player_interact(
         &self,
@@ -319,49 +309,56 @@ impl PluginHost {
         item: &str,
         stack: &str,
         block: Option<InteractTarget<'_>>,
-    ) -> bool {
+        refused: (bool, u32),
+    ) -> (bool, u32) {
         let kind = event::PLAYER_INTERACT;
         if !self.wants(kind) {
-            return true;
+            return refused;
         }
+        let (cancelled, mut refused) = refused;
         let pos = block_pos(block.map_or([0; 3], |b| b.pos));
         let face = block.map_or(0, |b| b.face);
         let state = block.map_or("", |b| b.state);
         let cursor = block.and_then(|b| b.cursor);
         let [cx, cy, cz] = cursor.unwrap_or([0.0; 3]);
-        !self.inner.fire_kind(
-            kind,
-            access,
-            false,
-            &mut |c: &mut bool, conv: &mut Conv, h: bus::Handlers<'_>| {
-                let item = if stack.is_empty() {
-                    conv.item_of(item)
-                } else {
-                    conv.item(stack)
-                };
-                record!(
-                    h,
-                    c,
-                    event::PLAYER_INTERACT,
-                    ev::InteractEvent {
-                        world: conv.world(world),
-                        player: id(player),
-                        action,
-                        hand,
-                        item,
-                        pos,
-                        face,
-                        state: conv.state(state),
-                        cursor: soulshale_abi::Vec3 {
-                            x: cx,
-                            y: cy,
-                            z: cz
-                        },
-                        has_cursor: u32::from(cursor.is_some())
-                    }
-                );
-            },
-        )
+        let cancelled =
+            self.inner.fire_kind(
+                kind,
+                access,
+                cancelled,
+                &mut |c: &mut bool, conv: &mut Conv, h: bus::Handlers<'_>| {
+                    let item = if stack.is_empty() {
+                        conv.item_of(item)
+                    } else {
+                        conv.item(stack)
+                    };
+                    let record = record!(
+                        h,
+                        c,
+                        event::PLAYER_INTERACT,
+                        ev::InteractEvent {
+                            world: conv.world(world),
+                            player: id(player),
+                            action,
+                            hand,
+                            item,
+                            pos,
+                            face,
+                            state: conv.state(state),
+                            cursor: soulshale_abi::Vec3 {
+                                x: cx,
+                                y: cy,
+                                z: cz
+                            },
+                            has_cursor: u32::from(cursor.is_some()),
+                            refused: u64::from(refused),
+                        }
+                    );
+                    // The parts are the low bits.
+                    refused = u32::try_from(record.refused & u64::from(u32::MAX)).unwrap_or(0);
+                },
+            );
+        (cancelled, refused)
     }
 }
 
@@ -372,15 +369,22 @@ impl PluginHost {
     }
 
     /// A player clicked a dialog button or link with a custom action (`custom_click_action`):
-    /// `payload` is its payload as SNBT, empty without one.
-    pub fn player_custom_click(&self, player: u128, action: &str, payload: &str) {
+    /// `payload` is its payload as SNBT, empty without one; `world` is the player's world,
+    /// read-only for the handlers.
+    pub fn player_custom_click(
+        &self,
+        world: Option<&mut dyn crate::api::World>,
+        player: u128,
+        action: &str,
+        payload: &str,
+    ) {
         let kind = event::PLAYER_CUSTOM_CLICK;
         if !self.wants(kind) {
             return;
         }
         self.inner.fire_kind(
             kind,
-            None,
+            world,
             false,
             &mut |c: &mut bool, _: &mut Conv, h: bus::Handlers<'_>| {
                 record!(

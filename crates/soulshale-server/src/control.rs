@@ -141,10 +141,9 @@ impl ServerHandle {
                     true,
                     true,
                     Some(Box::new(move |saved| {
-                        reply(if saved {
-                            json!({"ok": true})
-                        } else {
-                            error("World save failed")
+                        reply(match saved {
+                            Ok(()) => json!({"ok": true}),
+                            Err(why) => error(why.to_string()),
                         });
                     })),
                 );
@@ -179,8 +178,11 @@ fn backup_name(name: &str) -> Result<Option<String>, String> {
 
 impl Server {
     fn control_run(&mut self, line: String, admin: bool, colors: bool, reply: ControlReply) {
-        let blocked = &self.config().server.commands.blocked;
-        if !admin && let Some(entry) = crate::commands::blocked_by(&line, blocked) {
+        let systems = &self.global().systems;
+        if !admin
+            && let Some(entry) =
+                crate::commands::blocked_by(&systems.commands(), &line, &systems.blocked)
+        {
             return reply(error(format!(
                 "blocked on this server (commands.blocked: {entry:?})"
             )));
@@ -194,7 +196,8 @@ impl Server {
             let feedback: Vec<&str> = text.lines().collect();
             reply(json!({"ok": true, "feedback": feedback}));
         });
-        self.run_remote_command(line, RconOutput::control(level, colors), answer);
+        let id = self.global().systems.answers.new_id();
+        self.run_remote_command(line, RconOutput::control(level, colors, id), answer);
     }
 
     /// The state with the tick figures of the last 100 ticks and what the worlds hold
@@ -259,10 +262,10 @@ impl Server {
                     .collect::<Vec<_>>(),
             ),
             "difficulty" => Value::from(crate::level::difficulty_name(
-                global.world.level.difficulty(),
+                global.world.level.values().difficulty(),
             )),
             "gamerules" => {
-                let rules = global.world.level.rules().to_nbt();
+                let rules = global.world.level.values().rules.to_nbt();
                 let map: serde_json::Map<String, Value> = rules
                     .iter()
                     .map(|(key, tag)| {

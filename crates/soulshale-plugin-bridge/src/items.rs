@@ -6,6 +6,7 @@
 //! give out until they `release` them; [`item_stack::EMPTY`] is the empty stack and needs no
 //! release.
 
+use soulshale_data::names;
 use soulshale_plugin_host::lockcheck::CheckedMutex;
 use std::cell::Cell;
 use std::sync::PoisonError;
@@ -32,13 +33,18 @@ pub const MAX_COUNT: u32 = 9900;
 /// The item stacks plugins hold, by handle.
 #[derive(Debug)]
 pub struct Stacks {
+    journal: Option<std::sync::Arc<soulshale_storage::journal::Journal>>,
     shards: [CheckedMutex<Shard>; SHARDS],
     next_shard: AtomicUsize,
     /// The containers of plugin menus (`inventories.create_container`).
     pub containers: super::inventories::Containers,
     /// The structure templates plugins hold (`structures.load`, `capture`, `find`).
     pub templates: super::structures::Templates,
+    /// The templates plugins place in parts (`structures.place_begin`).
+    pub(super) placements: super::placements::Placements,
     pub(super) drafts: super::prepared::Drafts,
+    /// The server, for the events a level's own hooks fire ([`crate::WorldHooks`]).
+    pub(super) frame: std::sync::OnceLock<std::sync::Weak<dyn super::PluginFrame>>,
 }
 
 #[derive(Debug, Default)]
@@ -55,12 +61,23 @@ struct Slot {
 
 impl Default for Stacks {
     fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl Stacks {
+    pub(super) fn new(
+        journal: Option<std::sync::Arc<soulshale_storage::journal::Journal>>,
+    ) -> Self {
         Stacks {
+            journal,
             shards: std::array::from_fn(|_| CheckedMutex::new("items.shard", Shard::default())),
             next_shard: AtomicUsize::new(0),
             containers: super::inventories::Containers::default(),
             templates: super::structures::Templates::default(),
+            placements: super::placements::Placements::default(),
             drafts: super::prepared::Drafts::default(),
+            frame: std::sync::OnceLock::new(),
         }
     }
 }
@@ -71,6 +88,16 @@ thread_local! {
 }
 
 impl Stacks {
+    // A plugin can debit and credit in separate calls, even with freshly created handles.
+    // Keep each side out of local saves from its first write through the joint cut.
+    pub(super) fn link_inventory(&self, world: u32) {
+        if let Some(journal) = &self.journal
+            && let Ok(id) = u16::try_from(world)
+        {
+            journal.link(id);
+        }
+    }
+
     fn home(&self) -> usize {
         HOME.get().unwrap_or_else(|| {
             let shard = self.next_shard.fetch_add(1, Ordering::Relaxed) % SHARDS;
@@ -173,7 +200,7 @@ fn parts(handle: Handle) -> (usize, usize, u32) {
 /// A stack from its compound as `/give` and Vanilla's codec write it (`{}` and air: the empty
 /// stack); [`status::INVALID_ARGUMENT`] for an unknown item.
 pub fn stack_of(item: &Compound) -> Result<ItemStack> {
-    if item.is_empty() || item.get("id").and_then(Tag::as_str) == Some("minecraft:air") {
+    if item.is_empty() || item.get("id").and_then(Tag::as_str) == Some(names::item::AIR) {
         return Ok(ItemStack::EMPTY);
     }
     let stack = soulshale_game::inventory::stack_from_nbt(item);
@@ -181,6 +208,22 @@ pub fn stack_of(item: &Compound) -> Result<ItemStack> {
         return Err(Error::invalid("unknown item"));
     }
     Ok(stack)
+}
+
+/// Inputs above this length are checked for values that would be dropped: a string this long
+/// has no binary form.
+const CHECKED_LEN: usize = 65_535;
+
+/// [`stack_of`] for `len` bytes of a plugin: a large item (a full container, a plugin's stored
+/// items) reads whole or fails, so that a component that does not convert never leaves an
+/// emptied container behind.
+pub(super) fn plugin_stack(item: &Compound, len: usize) -> Result<ItemStack> {
+    if len > CHECKED_LEN
+        && let Some(components) = item.get("components").and_then(Tag::as_compound)
+    {
+        strict_patch(components)?;
+    }
+    stack_of(item)
 }
 
 /// The compound of a stack (`{}` for the empty stack).
@@ -194,7 +237,7 @@ pub fn compound_of(stack: &ItemStack) -> Compound {
 
 /// The persistent data of an item as Paper stores it: `components."minecraft:custom_data"
 /// .PublicBukkitValues`.
-const CUSTOM_DATA: &str = "minecraft:custom_data";
+const CUSTOM_DATA: &str = names::data_component_type::CUSTOM_DATA;
 const PUBLIC_VALUES: &str = "PublicBukkitValues";
 
 fn item_values(item: &Compound) -> Option<&Compound> {
@@ -296,10 +339,9 @@ fn checked_count(count: u32) -> Result<i32> {
     i32::try_from(count).map_err(|_| Error::invalid("count out of range"))
 }
 
+/// A plugin's SNBT compound (empty text: an empty compound) of any length: whatever the host
+/// hands out it takes back.
 pub(super) fn snbt_compound(snbt: &str) -> Result<Compound> {
-    if snbt.len() > soulshale_abi::limits::MAX_SNBT as usize {
-        return Err(Error::invalid("the SNBT is too long"));
-    }
     if snbt.trim().is_empty() {
         return Ok(Compound::new());
     }
@@ -316,7 +358,8 @@ impl ItemsGlobal for Services {
     }
 
     fn from_snbt(&self, _caller: &Caller<'_>, snbt: &str) -> Result<Handle> {
-        self.stacks.insert(stack_of(&snbt_compound(snbt)?)?)
+        self.stacks
+            .insert(plugin_stack(&snbt_compound(snbt)?, snbt.len())?)
     }
 
     fn to_snbt(&self, _caller: &Caller<'_>, stack: Handle) -> Result<String> {
@@ -325,19 +368,12 @@ impl ItemsGlobal for Services {
     }
 
     fn from_nbt(&self, _caller: &Caller<'_>, nbt: &[u8]) -> Result<Handle> {
-        let mut input = nbt;
-        let mut budget = soulshale_nbt::Budget::network();
-        let item = soulshale_nbt::read::read_named(&mut input, &mut budget)
-            .map_err(|e| Error::invalid(format!("NBT: {e}")))?;
-        self.stacks.insert(stack_of(&item)?)
+        self.stacks
+            .insert(plugin_stack(&read_nbt(nbt)?, nbt.len())?)
     }
 
     fn to_nbt(&self, _caller: &Caller<'_>, stack: Handle) -> Result<Vec<u8>> {
-        let item = compound_of(&self.stacks.get(stack)?);
-        let mut out = Vec::new();
-        soulshale_nbt::write::write_named("", &item, &mut out)
-            .map_err(|e| Error::new(status::ERROR, format!("NBT: {e}")))?;
-        Ok(out)
+        named_nbt(&compound_of(&self.stacks.get(stack)?))
     }
 
     fn copy(&self, _caller: &Caller<'_>, stack: Handle) -> Result<Handle> {
@@ -393,9 +429,6 @@ impl ItemsGlobal for Services {
         name: &str,
         snbt: &str,
     ) -> Result<()> {
-        if snbt.len() > soulshale_abi::limits::MAX_SNBT as usize {
-            return Err(Error::invalid("the SNBT is too long"));
-        }
         let value = if snbt.trim().is_empty() {
             None
         } else {
@@ -443,9 +476,6 @@ impl ItemsGlobal for Services {
         value: &DataValue,
     ) -> Result<()> {
         let key = key_of(caller.id(), key)?;
-        if value.bytes.len > soulshale_abi::data_limits::MAX_VALUE as usize {
-            return Err(Error::invalid("the value is too long"));
-        }
         let bytes = if value.bytes.len == 0 || value.bytes.ptr.is_null() {
             &[][..]
         } else {
@@ -590,6 +620,28 @@ impl ItemsGlobal for Services {
             Ok(())
         })?
     }
+
+    fn wire_len(&self, _caller: &Caller<'_>, wire: &[u8]) -> Result<u32> {
+        let mut r = soulshale_protocol::codec::Reader::new(wire);
+        ItemStack::decode_plain(&mut r).map_err(|e| Error::invalid(format!("item stack: {e}")))?;
+        u32::try_from(wire.len() - r.remaining()).map_err(|_| Error::invalid("item stack too long"))
+    }
+
+    fn from_wire(&self, _caller: &Caller<'_>, wire: &[u8]) -> Result<Handle> {
+        let mut r = soulshale_protocol::codec::Reader::new(wire);
+        let stack = ItemStack::decode_plain(&mut r)
+            .map_err(|e| Error::invalid(format!("item stack: {e}")))?;
+        if r.remaining() != 0 {
+            return Err(Error::invalid("bytes after the item stack"));
+        }
+        self.stacks.insert(stack)
+    }
+
+    fn to_wire(&self, _caller: &Caller<'_>, stack: Handle) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        soulshale_protocol::codec::Encode::encode(&self.stacks.get(stack)?, &mut out);
+        Ok(out)
+    }
 }
 
 /// A compound as uncompressed binary NBT with an empty name.
@@ -600,10 +652,11 @@ pub(super) fn named_nbt(c: &Compound) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Uncompressed binary NBT of a plugin: a named root compound.
+/// Uncompressed binary NBT of a plugin: a named root compound. Its size alone bounds what is
+/// read: whatever the host hands out it takes back.
 pub(super) fn read_nbt(nbt: &[u8]) -> Result<Compound> {
     let mut input = nbt;
-    let mut budget = soulshale_nbt::Budget::network();
+    let mut budget = soulshale_nbt::Budget::input(nbt.len());
     soulshale_nbt::read::read_named(&mut input, &mut budget)
         .map_err(|e| Error::invalid(format!("NBT: {e}")))
 }

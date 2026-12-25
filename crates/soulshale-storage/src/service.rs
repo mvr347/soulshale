@@ -24,7 +24,6 @@
 //! still get it, and it is retried by every commit and, with a growing delay, by the store
 //! itself until it is written; the pool's [`StorageHealth`] tells when that starts and ends.
 
-use soulshale_base::jcast;
 use std::collections::BinaryHeap;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -47,6 +46,7 @@ use crate::vwr::VwrFile;
 use read_cache::ReadCache;
 
 mod blocked;
+mod commit;
 pub(crate) use blocked::{Blocked, retry};
 mod compact;
 mod mixed;
@@ -78,8 +78,6 @@ impl Default for StoreSettings {
         }
     }
 }
-
-// --- IO threads --------------------------------------------------------------------------
 
 /// The disk IO thread group, shared by every dimension. Cheap to clone; the threads end
 /// after the queued jobs once the last handle is dropped (or at [`IoPool::shutdown`]).
@@ -136,7 +134,7 @@ impl PoolQueue {
                 self.jobs.push(job);
             } else {
                 next = Some(next.map_or(at, |n: soulshale_platform::time::Instant| n.min(at)));
-                index += 1;
+                index = index.saturating_add(1);
             }
         }
         next
@@ -219,7 +217,7 @@ impl IoPool {
 
     fn push(&self, priority: Priority, work: Work) {
         let mut queue = lock(&self.inner.queue);
-        queue.seq += 1;
+        queue.seq = queue.seq.saturating_add(1);
         let seq = queue.seq;
         queue.jobs.push(Job {
             priority,
@@ -233,7 +231,7 @@ impl IoPool {
     /// Queues `work` to run at `at` (or later), in the background.
     fn push_at(&self, at: soulshale_platform::time::Instant, work: Work) {
         let mut queue = lock(&self.inner.queue);
-        queue.seq += 1;
+        queue.seq = queue.seq.saturating_add(1);
         let seq = queue.seq;
         queue.delayed.push((
             at,
@@ -354,8 +352,6 @@ fn worker_loop(pool: &PoolInner) {
     }
 }
 
-// --- Open files ---------------------------------------------------------------------------
-
 /// An open region file of either format.
 pub(crate) enum OpenFile {
     Anvil(Box<RegionFile>),
@@ -386,9 +382,9 @@ impl OpenFile {
     /// The slots that hold a record, from the header or index in memory.
     fn present(&self, base: ChunkPos) -> [u64; 16] {
         let mut bits = [0_u64; 16];
-        for z in base.z..base.z + 32 {
-            for x in base.x..base.x + 32 {
-                let pos = ChunkPos::new(x, z);
+        for dz in 0..32 {
+            for dx in 0..32 {
+                let pos = ChunkPos::new(base.x.wrapping_add(dx), base.z.wrapping_add(dz));
                 let held = match self {
                     OpenFile::Anvil(file) => file.contains(pos),
                     OpenFile::Own(file) => file.contains(pos),
@@ -447,8 +443,6 @@ impl OpenFile {
         }
     }
 }
-
-// --- The store of one dimension ----------------------------------------------------------
 
 /// A region file of a stream: (stream, region x, region z).
 type FileKey = (Stream, i32, i32);
@@ -604,6 +598,7 @@ struct StoreInner {
 /// `entities/`, `poi/`) in one world format, on the shared IO threads.
 #[derive(Clone)]
 pub struct RegionStore {
+    staging: Option<crate::journal::Staging>,
     inner: Arc<StoreInner>,
 }
 
@@ -645,6 +640,7 @@ impl RegionStore {
             })
             .collect();
         RegionStore {
+            staging: None,
             inner: Arc::new(StoreInner {
                 blocked: Arc::default(),
                 routes,
@@ -721,6 +717,7 @@ impl StoreInner {
 
     fn submit(
         self: &Arc<Self>,
+        staging: Option<&crate::journal::Staging>,
         token: Token,
         ops: Vec<StoreOp>,
         priority: Priority,
@@ -732,10 +729,22 @@ impl StoreInner {
         for (index, op) in ops.into_iter().enumerate() {
             let key = op.key();
             let fk = file_key(&key);
-            if matches!(op, StoreOp::Get(_) | StoreOp::Meta(_))
+            if (staging.is_some() || matches!(op, StoreOp::Get(_) | StoreOp::Meta(_)))
                 && let Err(e) = self.check(key.pos)
             {
+                // Only this chunk stays behind: the others are saved.
+                if matches!(op, StoreOp::Put { .. } | StoreOp::Delete(_))
+                    && let Some(chunks) = self.blocked.refuse(key.pos)
+                {
+                    let source = format!("unreadable chunks of {}", self.dir.display());
+                    self.pool.health().report(&source, chunks, Some(&e));
+                }
                 answers.push((index, StoreResult::Failed(e)));
+                continue;
+            }
+            if let Some(stage) = staging
+                && stage.submit(&op, self.format_for(fk), token, index, &batch.to)
+            {
                 continue;
             }
             let slot_index = region::slot(key.pos);
@@ -811,7 +820,10 @@ impl StoreInner {
         batch: &Arc<Batch>,
         index: usize,
     ) {
-        let seq = self.put_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = self
+            .put_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
         state.cache.take((key.stream, key.pos));
         let file = state.files.entry(fk).or_default();
         if record.is_some() {
@@ -903,13 +915,7 @@ impl StoreInner {
             self.open.fetch_add(1, Ordering::Relaxed);
         }
         let error = |e: &io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-        let base = ChunkPos::new(fk.1 * 32, fk.2 * 32);
-        let pos_of = |slot: usize| {
-            ChunkPos::new(
-                base.x + jcast::len(slot & 31),
-                base.z + jcast::len(slot / 32),
-            )
-        };
+        let pos_of = |slot: usize| region::chunk_at((fk.1, fk.2), slot);
 
         let written = self.write_batch(&mut region, open_error.as_ref(), writes, pos_of, error);
         let deferred = if let Some(OpenFile::Own(file)) = &region {
@@ -950,7 +956,7 @@ impl StoreInner {
         file.busy = false;
         file.reads.extend(deferred);
         file.missing = region.is_none() && open_error.is_none();
-        file.present = region.as_ref().map(|r| Box::new(r.present(base)));
+        file.present = region.as_ref().map(|r| Box::new(r.present(pos_of(0))));
         file.region = region;
         let failed = self.settle_writes(file, written, &mut answers);
         let mut found: FxHashMap<usize, ReadOutcome> = FxHashMap::default();
@@ -1029,10 +1035,7 @@ impl StoreInner {
                 w.2.is_some()
                     && self
                         .blocked
-                        .check(ChunkPos::new(
-                            fk.1 * 32 + jcast::len(w.0 & 31),
-                            fk.2 * 32 + jcast::len(w.0 / 32),
-                        ))
+                        .check(region::chunk_at((fk.1, fk.2), w.0))
                         .is_ok()
             });
             if create && let Some(dir) = path.parent() {
@@ -1072,7 +1075,7 @@ impl StoreInner {
                 let (tx, tz) = ((slot & 31) & !3, (slot / 32) & !3);
                 for dz in 0..4 {
                     for dx in 0..4 {
-                        let other = tx + dx + (tz + dz) * 32;
+                        let other = (tx | dx) | ((tz | dz) << 5);
                         if wanted.binary_search(&other).is_err() {
                             ahead.push(other);
                         }
@@ -1127,7 +1130,7 @@ impl StoreInner {
                 }
                 let first =
                     failed.get_or_insert_with(|| (0, io::Error::new(e.kind(), e.to_string())));
-                first.0 += 1;
+                first.0 = first.0.saturating_add(1);
                 continue;
             }
             let Some(write) = file.writes.remove(&slot) else {
@@ -1153,7 +1156,7 @@ impl StoreInner {
 
     /// Closes the least recently used idle files until a quarter of the limit is free again.
     fn evict(self: &Arc<Self>) {
-        self.evict_to(self.settings.max_open_files * 3 / 4);
+        self.evict_to(self.settings.max_open_files.saturating_mul(3) / 4);
     }
 
     /// Closes every idle file and drops the records read ahead (nobody plays in the
@@ -1188,7 +1191,7 @@ impl StoreInner {
             }
         }
         candidates.sort_unstable();
-        for (_, index, fk) in candidates.into_iter().take(open - target) {
+        for (_, index, fk) in candidates.into_iter().take(open.saturating_sub(target)) {
             let shard = &self.shards[index];
             let taken = {
                 let mut state = lock(&shard.state);
@@ -1245,126 +1248,6 @@ impl StoreInner {
                 self.pool.push(priority, Work::File(Arc::clone(self), fk));
             }
         }
-    }
-
-    /// Writes every put with a sequence number up to `upto`, then syncs the touched files.
-    fn run_commit(self: &Arc<Self>, upto: u64) -> io::Result<()> {
-        let mut first_error = None;
-        // Files whose commit failed in this round: they stay dirty for the next round.
-        let mut failed: Vec<FileKey> = Vec::new();
-        // Writes that failed before are tried once more in this round.
-        for shard in &self.shards {
-            let mut state = lock(&shard.state);
-            for file in state.files.values_mut() {
-                for write in file.writes.values_mut() {
-                    if write.failed && write.first <= upto {
-                        write.failed = false;
-                        self.backlog.fetch_add(write.len(), Ordering::Relaxed);
-                    }
-                }
-            }
-        }
-        for shard in &self.shards {
-            loop {
-                let mut state = lock(&shard.state);
-                let pending = state.files.iter().find_map(|(&fk, f)| {
-                    f.writes
-                        .values()
-                        .any(|w| w.first <= upto && !w.failed)
-                        .then_some((fk, f.busy))
-                });
-                if let Some((fk, busy)) = pending {
-                    if busy {
-                        drop(
-                            shard
-                                .idle
-                                .wait(state)
-                                .unwrap_or_else(PoisonError::into_inner),
-                        );
-                    } else {
-                        drop(state);
-                        self.run_file(fk);
-                    }
-                    continue;
-                }
-                let dirty = state
-                    .files
-                    .iter()
-                    .find(|(fk, f)| {
-                        f.dirty && (f.region.is_some() || f.busy) && !failed.contains(fk)
-                    })
-                    .map(|(&fk, f)| (fk, f.busy));
-                let Some((fk, busy)) = dirty else {
-                    break;
-                };
-                if busy {
-                    drop(
-                        shard
-                            .idle
-                            .wait(state)
-                            .unwrap_or_else(PoisonError::into_inner),
-                    );
-                    continue;
-                }
-                // `dirty` stays set until the commit is done, so a concurrent round waits.
-                #[allow(
-                    clippy::expect_used,
-                    reason = "found above under the same lock; `dirty` files are open"
-                )]
-                let file = state.files.get_mut(&fk).expect("found above");
-                file.busy = true;
-                #[allow(
-                    clippy::expect_used,
-                    reason = "found above under the same lock; `dirty` files are open"
-                )]
-                let mut region = file.region.take().expect("dirty files are open");
-                drop(state);
-                let result = region.commit(self.settings.sync);
-                let ok = result.is_ok();
-                if let Err(e) = result {
-                    log::error!("Couldn't sync {}: {e}", self.path(fk).display());
-                    first_error.get_or_insert(e);
-                    failed.push(fk);
-                }
-                let mut state = lock(&shard.state);
-                #[allow(
-                    clippy::expect_used,
-                    reason = "a busy file stays in the table until its worker clears `busy`"
-                )]
-                let file = state
-                    .files
-                    .get_mut(&fk)
-                    .expect("a busy file stays in the table");
-                file.busy = false;
-                file.dirty = !ok;
-                file.region = Some(region);
-                let requeue =
-                    (file.has_work() && file.queued.is_none()).then(|| file.best_priority());
-                if let Some(priority) = requeue {
-                    file.queued = Some(priority);
-                }
-                drop(state);
-                shard.idle.notify_all();
-                if let Some(priority) = requeue {
-                    self.pool.push(priority, Work::File(Arc::clone(self), fk));
-                }
-            }
-        }
-        let unwritten = self.unwritten();
-        if unwritten + failed.len() == 0 {
-            lock(&self.backoff).reset();
-            self.pool.health().report(&self.source(), 0, None);
-        } else {
-            self.kept(first_error.as_ref());
-        }
-        if unwritten > 0 && first_error.is_none() {
-            first_error = Some(io::Error::other(format!(
-                "{unwritten} records of {} could not be written; they stay in memory and are \
-                 written again with the next save",
-                self.dir.display()
-            )));
-        }
-        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -1441,7 +1324,8 @@ fn answer(record: Option<Record>, meta_only: bool) -> StoreResult {
 
 impl ChunkStore for RegionStore {
     fn submit(&self, token: Token, ops: Vec<StoreOp>, priority: Priority, to: CompletionTarget) {
-        self.inner.submit(token, ops, priority, to);
+        self.inner
+            .submit(self.staging.as_ref(), token, ops, priority, to);
     }
 
     fn cancel(&self, token: Token) {
@@ -1449,6 +1333,9 @@ impl ChunkStore for RegionStore {
     }
 
     fn commit(&self, round: u64, to: CompletionTarget) {
+        if let Some(stage) = &self.staging {
+            return stage.commit(round, to);
+        }
         let upto = self.inner.put_seq.load(Ordering::Relaxed);
         self.inner.pool.push(
             Priority::Background,
@@ -1462,7 +1349,10 @@ impl ChunkStore for RegionStore {
     }
 
     fn backlog(&self) -> usize {
-        self.inner.backlog.load(Ordering::Relaxed)
+        self.staging
+            .as_ref()
+            .map_or(0, crate::journal::Staging::backlog)
+            .saturating_add(self.inner.backlog.load(Ordering::Relaxed))
     }
 
     fn release_memory(&self) {

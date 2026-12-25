@@ -5,7 +5,7 @@ Crates: `soulshale-server`, `soulshale-config`, binary `soulshale`.
 ## Configuration (`soulshale-config`)
 
 - `server.properties` holds Vanilla's keys with Vanilla's meaning and defaults
-  (except `motd`: `A Soulshale Server`; a value in the file is kept). Like Vanilla,
+  (a value in the file is kept). Like Vanilla,
   the file is written back on start with every known key; unknown keys are kept.
 - `soulshale.toml` holds everything Soulshale-specific: `profile`, rule overrides and
   per-world sections `[worlds."minecraft:the_nether"]`. It is created on first start with every
@@ -39,6 +39,13 @@ Crates: `soulshale-server`, `soulshale-config`, binary `soulshale`.
   (`anticheat.anti-xray.engine-mode`) is "disabled" in every profile as well. On, the delayed
   destroy counts the real ticks since the start and is dropped (block sent again) when it does
   not complete within the dig time seen so far plus 20 ticks.
+- `anticheat.digging.delayed-break-check` (`Kind::Fix`): Vanilla checks reach, world border and
+  spawn protection only when a dig starts. On (every profile but `vanilla`), a delayed destroy
+  checks them once more before it breaks the block, and a dig does not carry into another world.
+- Anti-Xray also covers the answers to a single player: `Level::hides_block` decides from the six
+  neighbours whether a block is covered, and then no block update, support block or picked item is
+  sent, whatever the block is (an answer only for some blocks would tell which ones are hidden).
+  The client keeps what it was last sent, which after a change nearby is the real block.
 
 ## Slots (`slot.rs`)
 
@@ -101,16 +108,34 @@ the embedder's defaults through `Config::adapt_default`, values it fixes by assi
   mailbox (`soulshale_platform::thread::mailbox`): a std channel polled with `try_recv` plus an
   `Event`, so a send (the chunk wake-up from a worker, a plugin task) never takes the channel's
   waker lock that a sleeping receiver would hold. `compute/pool_tests.rs` checks that every tick-side pool call returns
-  while the workers' locks are held.
+  while the workers' locks are held. Encode jobs stage their records without a lock: the
+  staging index takes new versions through an inbox, and the writer thread alone decides which
+  records join a pending cut (`journal/stage.rs` tests this). The pools and caches of world
+  generation and light, which world threads use too (dropping a finished chunk's dense blocks,
+  running chunk jobs while they wait), are locked with `soulshale_platform::thread::lock_briefly`:
+  a tick thread that does not get the lock within some microseconds allocates or computes the
+  value itself. Jobs must agree on structure starts, so nobody can go without them: they are
+  made outside any lock and published lock-free, the first result counts, and what placing a
+  piece changes about it is a few atomics (`structure/placed.rs`). Building a released
+  generator and reading template outlines are too dear to repeat at once: a world thread waits
+  up to a second for the thread doing it (`lock_within`), then does it itself.
 - **Server thread** runs a port of Vanilla's `runServer`: 50 ms deadline per tick from the tick
   rate manager (rate, freeze, step, sprint), catch-up and "Can't keep up!" after 1 s + 20 ticks,
   pause when empty (`pause-when-empty-seconds`), and between ticks it handles messages until
-  the next deadline (Vanilla's `waitUntilNextTick`).
-- **Server tick**: G1 (console commands and global tasks, `&mut Server`) → world phase →
-  cross-world hand-offs in world order → G2 (player list, autosave).
-- **Tile region mode** (`performance.region-threading`, on in the `balanced`, `performance` and
+  the next deadline (Vanilla's `waitUntilNextTick`). Plugin tasks scheduled with
+  `task_flag::BETWEEN_TICKS` (Vanilla's `server.execute`, e.g. the layer's chunk futures) run
+  there: the scheduler sets one pending flag and sends one `ServerMsg::PluginTasks`, the server
+  drains them in its wait (worlds lent only when exclusive ones wait), and at the latest at the
+  start of the wait and before G1 when the server has no time to wait.
+- **Server tick**: G1 (global tasks, `&mut Server`) → joint input (when
+  the tick has it) → the plugins' global tasks → clocks → joins → world phase → cross-world
+  hand-offs in world order → G2 (console commands, as Vanilla's after the levels; player list,
+  autosave). The plugins' tasks keep this place
+  whether or not the tick has joint input, as Paper's scheduler runs after the packets and
+  before the time advances.
+- **Parallel chunk ticks** (`performance.parallel-chunk-ticks`, on in the `balanced`, `performance` and
   `crowd` profiles): natural spawning and random ticks of one world run per tile on the
-  compute pool; see `region-threading.md`.
+  compute pool; see `parallel-chunk-ticks.md`.
 - **Sequential mode**: the server thread ticks the worlds in Vanilla order (overworld, nether,
   end). `TickContext::in_world` runs on the other world immediately.
 - **Parallel mode** (`performance.tick.parallel-dimensions`, on in the `balanced`, `spigot` and
@@ -123,9 +148,49 @@ the embedder's defaults through `Config::adapt_default`, values it fixes by assi
 
 - Autosave every `max(100, tick rate × 300)` ticks like Vanilla, or
   `performance.autosave.interval`; worlds save between their ticks.
+- With the built-in stores, the file writer stages the latest compressed records and
+  deletions in a shared redo log. Reads see staged versions. After world save callbacks,
+  the global owner captures remaining changes between ticks, including transfers since
+  the first snapshot. Only the capture runs on the tick: the chunks are encoded on the
+  pool, and the writer's marker (`FileWriter::publish_when`) takes the records of every
+  encode job started before the cut ahead of later jobs. Until then the shared
+  `SaveFence` keeps the worlds' new encode jobs back, so no later record joins the group;
+  synchronous saves wait for it. Save rounds encode behind chunk generation; the cut brings
+  their jobs still waiting in the pool forward to its own priority, so exploring players
+  never hold up its publication. The cut serializes the block entities and entities whose
+  items, chunk membership or riding changed on the compute pool and writes them back in order;
+  record rounds before it write the rest ([journal cut](journal-cut.md)). Chunks still being
+  generated hold nothing
+  players left; the cut leaves them to a budgeted save round after it. In the half interval
+  before a cut, budgeted save rounds capture the changed full chunks first, so the cut only
+  captures what changed since; their records join the group like any earlier record. The writer syncs and
+  publishes the checksummed log before applying targets and retires it after all commits.
+  Startup repeats interrupted installs before opening storage. Backups exclude staging
+  files and share the publication lock.
+- One record that fails holds nothing else back. A target that cannot be written keeps its records
+  in the redo log, which is rewritten to hold only those; the next group takes them over and tries
+  again, later each time. A chunk that cannot be encoded is left out of the group and stays in
+  memory (`SaveFence::take_left_out`), and its world is not unloaded. `StorageHealth` tells the
+  owner per source, and shutdown ends with a failure code while something is not on disk.
+- A value set aside from a record that is too large (`set_aside`) leaves a mark with the hash of
+  its content in the record. Reading the record puts back the content of exactly that hash, so it
+  is part of the record's version and never appears twice.
+- A redo log with records outside the level folder is replayed only for the server that wrote it:
+  the server folder and the world hold the same id then (`journal::owner`), so a copied world
+  never writes into the other worlds of the server it was copied to.
+- Synchronous plugin saves can commit an independent world. While a transfer links owners,
+  `save_player_data` and `restore_saved` return `DENIED` and request a joint save. Keep
+  the source and receipt. After a successful global player save or world flush, retry the
+  call with the same receipt. The server never executes a rejected request later.
 - Shutdown (Ctrl-C, SIGTERM, `stop`): stops ticking, saves every world with flush on its
   owner thread, joins the world threads, drains the compute pool, releases `session.lock`
   (held with an OS file lock so a second server cannot open the same world).
+- After a panic the crashed world is not saved, after one of the server thread none is: the unwind
+  may have dropped what a phase had taken out of a world. With the journal all worlds and players
+  keep the last common save; without it (a plugin's store) the other worlds are saved.
+- A scheduled restore reads and checks the whole backup before it empties a folder, and marks the
+  folders until they are filled (`restore-unfinished.txt`): a start on a half restored world is
+  refused.
 - Watchdog: compares the clock with the current tick deadline. After
   `watchdog.early-warning-after` seconds it warns every `watchdog.warning-interval` seconds
   and names the busy threads with their tick phase (server thread: start, commands, joins,

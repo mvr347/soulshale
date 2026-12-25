@@ -3,8 +3,8 @@
 
 use soulshale_game::entities::Entities;
 use soulshale_game::level::Level;
+use soulshale_game::level::WorldValues;
 use soulshale_game::mob;
-use soulshale_game::survival::GameRules;
 
 use super::WorldMobs;
 use crate::global::Global;
@@ -19,7 +19,7 @@ impl WorldMobs {
         survival: &mut WorldSurvival,
         global: &Global,
         dimension: &str,
-        rules: &GameRules,
+        values: &WorldValues,
         hooks: &crate::plugins::Hooks<'_>,
     ) {
         let state = &global.world.level;
@@ -39,7 +39,7 @@ impl WorldMobs {
                     &level.seeds,
                     &mut random,
                     state,
-                    rules,
+                    values,
                     &blocks,
                     &raining,
                     dimension,
@@ -48,6 +48,8 @@ impl WorldMobs {
                     &names,
                     &teams,
                 );
+                env.level = Some(level);
+                env.hook_world.level = Some(level);
                 for (player, only_if_seen) in anger {
                     soulshale_game::mob::anger_nearby_piglins(
                         level,
@@ -99,7 +101,7 @@ pub(super) fn tick_leashes(
     survival: &mut WorldSurvival,
     global: &Global,
     dimension: &str,
-    rules: &GameRules,
+    values: &WorldValues,
     hooks: &crate::plugins::Hooks<'_>,
 ) {
     let state = &global.world.level;
@@ -115,7 +117,7 @@ pub(super) fn tick_leashes(
             &level.seeds,
             &mut random,
             state,
-            rules,
+            values,
             &blocks,
             &raining,
             dimension,
@@ -124,11 +126,13 @@ pub(super) fn tick_leashes(
             &names,
             &teams,
         );
+        env.level = Some(level);
+        env.hook_world.level = Some(level);
         // Leads of knots and loaded mobs.
         let mut discarded = Vec::new();
         mob::tick_leashes(level, ents, &mut env, &mut discarded);
-        for d in discarded {
-            ents.despawn(d);
+        for (id, cause) in discarded {
+            ents.despawn_in(Some(level), id, cause);
         }
     }
     level.restore_random(random);

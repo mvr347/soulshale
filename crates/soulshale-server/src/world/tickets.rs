@@ -5,7 +5,7 @@
 use soulshale_base::ChunkPos;
 use soulshale_base::hash::FxHashMap;
 use soulshale_config::WorldRules;
-use soulshale_world::chunks::{Chunks, MAX_FOCUS, PlayerArea, TicketId};
+use soulshale_world::chunks::{Chunks, MAX_FOCUS, TicketId};
 use soulshale_world::entity::EntityId;
 
 /// One player's step of [`super::ServerWorld::update_player_tickets`]: its load and simulation
@@ -71,18 +71,6 @@ pub(super) fn place_player_tickets(
     // The new tickets first, then the old ones: chunks in both views stay loaded.
     if let Some(old) = old {
         release_center(chunks, centers, old);
-    }
-}
-
-/// The chunks a player's load ticket keeps full (`performance.chunks.full-ring-shape`): a
-/// circle gets the ring around the client view only where a chunk is sent once its neighbours
-/// are full (`fast-view-fill` off).
-pub(crate) fn player_area(rules: &soulshale_config::ChunkRules) -> PlayerArea {
-    match rules.full_ring_shape {
-        soulshale_config::FullRingShape::Square => PlayerArea::Square,
-        soulshale_config::FullRingShape::Circle => PlayerArea::Circle {
-            rings: u8::from(!rules.fast_view_fill),
-        },
     }
 }
 
@@ -219,11 +207,10 @@ impl LoadRates {
 }
 
 /// The `spectatorsGenerateChunks` rule (`ChunkMap.skipPlayer`).
-pub(super) fn spectators_generate_chunks(global: &crate::global::Global) -> bool {
-    global
-        .world
-        .level
-        .rules()
+pub(super) fn spectators_generate_chunks(level: &soulshale_game::level::Level) -> bool {
+    level
+        .values
+        .rules
         .bool(soulshale_game::survival::Rule::SPECTATORS_GENERATE_CHUNKS)
 }
 
@@ -233,11 +220,11 @@ impl super::ServerWorld {
     /// entered another chunk has its tickets there before the next tick, and the chunks that
     /// start ticking with them run their due ticks in it (#774). Throttled tickets follow in
     /// [`super::ServerWorld::update_player_tickets`].
-    pub(super) fn move_tickets_after_packets(&mut self, global: &crate::global::Global) {
+    pub(super) fn move_tickets_after_packets(&mut self) {
         if self.load_rates.rate.is_some() {
             return;
         }
-        let spectators_generate_chunks = spectators_generate_chunks(global);
+        let spectators_generate_chunks = spectators_generate_chunks(&self.level);
         let mut moved = false;
         for (id, player) in self.level.entities.all_players() {
             let center = player.chunk_view.center;

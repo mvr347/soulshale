@@ -7,6 +7,7 @@
 )]
 
 use crate::actions::{Game, MobActions, MobMount, MobWildlife, Spawn};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
@@ -112,7 +113,7 @@ fn dried_ghast_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
     }
     level.play_entity_sound(
         id,
-        "minecraft:entity.ghastling.spawn",
+        names::sound_event::ENTITY_GHASTLING_SPAWN,
         soulshale_protocol::packets::play::clientbound::SoundSource::Blocks,
         1.0,
         1.0,
@@ -217,12 +218,21 @@ fn turtle_random_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
 /// `TurtleEggBlock.destroyEgg`: an entity stepping (`randomness` 100) or falling (3) on turtle
 /// eggs breaks one of them now and then. `can_destroy` is `canDestroyEgg`: players (outside
 /// spawn protection) and, with `mob_griefing`, living entities other than turtles and bats.
-pub fn trample_turtle_egg(level: &mut Level, pos: BlockPos, can_destroy: bool, randomness: i32) {
+/// Plugins may cancel it ([`super::contact::physical_cancelled`] of the entity `by`).
+pub fn trample_turtle_egg(
+    level: &mut Level,
+    pos: BlockPos,
+    by: EntityId,
+    can_destroy: bool,
+    randomness: i32,
+) {
     let state = level.block(pos);
     if !state.is(ids::TURTLE_EGG) || !can_destroy {
         return;
     }
-    if level.random().next_int_bounded(randomness) == 0 {
+    if level.random().next_int_bounded(randomness) == 0
+        && !super::contact::physical_cancelled(level, pos, by)
+    {
         decrease_eggs(level, pos, state);
     }
 }

@@ -1,11 +1,12 @@
 //! The survival effects of a player's moves: jumps, step sounds, climbing, fall damage and movement statistics.
 
 use crate::actions::{Game, LocationEffects, MobActions, Spawn};
+use soulshale_data::names;
 
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
 
-/// The survival effects of one accepted client move, in Vanilla's order: the jump's exhaustion,
+/// The survival effects of one client move, in Vanilla's order: the jump's exhaustion,
 /// `doCheckFallDamage`, the fall reset after moving up and `checkMovementStatistics`.
 pub fn on_move(
     entity: &mut EntityMut<'_>,
@@ -21,11 +22,6 @@ pub fn on_move(
     let crouching = flags.contains(EntityFlags::CROUCHING);
     if mv.was_on_ground && !mv.on_ground && mv.moved_upwards {
         // `ServerPlayer.jumpFromGround`.
-        let cost = if sprinting {
-            exhaustion::SPRINT_JUMP
-        } else {
-            exhaustion::JUMP
-        };
         jump_from_ground(entity, player, env, mv.from, sprinting.then_some(mv.y_rot));
         // The world lent with the jump's event ([`event_world`]).
         let me = (entity.as_ref().uuid(), entity.as_ref().rot());
@@ -33,13 +29,7 @@ pub fn on_move(
         event_world_if(env, entity, player, kind, (), |hooks, world| {
             crate::gameplay_actions::player_jump(hooks, world, me, mv.from, mv.to);
         });
-        player.stats.award(custom::JUMP, 1);
-        let reason = if sprinting {
-            crate::gameplay_events::exhaustion_reason::JUMP_SPRINT
-        } else {
-            crate::gameplay_events::exhaustion_reason::JUMP
-        };
-        cause_food_exhaustion(player, cost, reason);
+        jump_costs(player, sprinting);
     }
     if mv.stuck {
         entity.set_velocity(Vec3::ZERO);
@@ -93,26 +83,28 @@ pub fn on_move(
         let support = player.survival.supporting;
         movement_emission(entity, player, env, moving, movement, support);
     }
-    if mv.accepted {
-        check_supporting(
-            entity,
-            player,
-            env,
-            mv.on_ground,
-            mv.to,
-            Some(mv.to - mv.from),
-        );
+    // `Entity.move` ends with the block speed factor where it took the player (`noPhysics`:
+    // none).
+    if player.game_mode != GameMode::Spectator {
+        let factor = f64::from(super::travel::block_speed_factor(
+            env, player, flags, moving.to,
+        ));
+        let v = entity.as_ref().velocity();
+        entity.set_velocity(v.multiply(factor, 1.0, factor));
     }
+    // A rejected move checks the fall after teleporting back. The collision's supporting
+    // block can differ from the block under the restored position.
+    let displacement = mv.to - mv.from;
+    check_supporting(entity, player, env, mv.on_ground, mv.to, Some(displacement));
     check_fall_damage(
         entity,
         player,
         env,
-        mv.to - mv.from,
+        displacement,
         (mv.on_ground, crouching),
         mv.known_movement,
     );
     if !mv.accepted {
-        // The rejected move only checks the fall damage before the player goes back.
         return;
     }
     if mv.moved_upwards {
@@ -122,8 +114,58 @@ pub fn on_move(
     movement_statistics(player, entity, env, mv);
 }
 
-/// `LivingEntity.jumpFromGround` of a jump the client reported, from where it jumped: the jump
-/// power (`JUMP_STRENGTH` times the block's jump factor plus Jump Boost) as upward motion, a
+/// The statistic and the exhaustion of `ServerPlayer.jumpFromGround`.
+fn jump_costs(player: &mut PlayerData, sprinting: bool) {
+    use crate::gameplay_events::exhaustion_reason;
+    let (cost, reason) = if sprinting {
+        (exhaustion::SPRINT_JUMP, exhaustion_reason::JUMP_SPRINT)
+    } else {
+        (exhaustion::JUMP, exhaustion_reason::JUMP)
+    };
+    player.stats.award(custom::JUMP, 1);
+    cause_food_exhaustion(player, cost, reason);
+}
+
+/// The jumping of `LivingEntity.aiStep` for a player a plugin lets jump (`setJumping`), before its
+/// travel: up in a fluid, else off the ground with Paper's `EntityJumpEvent` and ten ticks between
+/// two jumps. Its client moves the player and hears nothing of it.
+pub(super) fn plugin_jump(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: &mut Env<'_>) {
+    // `isImmobile`.
+    let immobile = player.survival.is_dead_or_dying() || player.survival.sleeping_pos.is_some();
+    let paper = &mut player.connection.paper;
+    paper.no_jump_delay = paper.no_jump_delay.saturating_sub(1);
+    paper.jumping &= !immobile;
+    if !paper.jumping || player.survival.flying {
+        paper.no_jump_delay = 0;
+        return;
+    }
+    let on_ground = entity.as_ref().flags().contains(EntityFlags::ON_GROUND);
+    let threshold = if on_ground { 0.4 } else { 0.0 };
+    let fluids = player.survival.fluids;
+    if fluids.water_height > threshold || fluids.lava_height > threshold {
+        let v = entity.as_ref().velocity();
+        entity.set_velocity(Vec3::new(v.x, v.y + f64::from(0.04_f32), v.z));
+    } else if on_ground && paper.no_jump_delay == 0 {
+        let uuid = entity.as_ref().uuid();
+        let kind = crate::hooks::EventKind::EntityJump;
+        let may = event_world_if(env, entity, player, kind, true, |hooks, world| {
+            crate::gameplay_actions::entity_jump_of(hooks, world, uuid)
+        });
+        if !may {
+            player.connection.paper.jumping = false;
+            return;
+        }
+        let e = entity.as_ref();
+        let sprinting = e.flags().contains(EntityFlags::SPRINTING);
+        let (pos, y_rot) = (e.pos(), e.rot().y_rot);
+        jump_from_ground(entity, player, env, pos, sprinting.then_some(y_rot));
+        jump_costs(player, sprinting);
+        player.connection.paper.no_jump_delay = 10;
+    }
+}
+
+/// `LivingEntity.jumpFromGround` of a jump the client reported or a plugin asked for, from
+/// where it jumped: the jump power (`JUMP_STRENGTH` times the block's jump factor plus Jump Boost) as upward motion, a
 /// push in the facing while sprinting, and the viewers get the motion (`needsSync`). A hit
 /// in the air then keeps the jump's motion like in Vanilla.
 fn jump_from_ground(
@@ -146,7 +188,7 @@ fn jump_from_ground(
     };
     let strength = Game::player_data_attribute(
         player,
-        "minecraft:jump_strength",
+        names::attribute::JUMP_STRENGTH,
         f64::from(0.42_f32),
         0.0,
         32.0,
@@ -171,7 +213,7 @@ fn jump_from_ground(
     entity.set_flags(EntityFlags::HAS_IMPULSE, true);
 }
 
-/// [`on_move`] of the tick's accepted client moves of a player, in order. An attack of the
+/// [`on_move`] of the tick's client moves of a player, in order. An attack of the
 /// tick learns the fall distance of the moves before its packet
 /// ([`crate::player::AttackPose::fall_distance`]: a falling hit stays critical when the
 /// client lands in the same batch).
@@ -342,7 +384,7 @@ fn player_swim_sound(player: &mut PlayerData, env: &mut Env<'_>, id: EntityId, p
         env,
         id,
         pos,
-        crate::output::sound_event("minecraft:entity.player.swim"),
+        crate::output::sound_event(names::sound_event::ENTITY_PLAYER_SWIM),
         volume,
         pitch,
     );
@@ -407,7 +449,7 @@ fn player_walking_step_sound(
             env,
             id,
             pos,
-            crate::output::sound_event("minecraft:block.amethyst_block.chime"),
+            crate::output::sound_event(names::sound_event::BLOCK_AMETHYST_BLOCK_CHIME),
             volume,
             pitch,
         );
@@ -499,24 +541,26 @@ fn check_fall_damage(
                 player.survival.world_actions.push(
                     crate::state::mob::world_action::WorldAction::TrampleTurtleEgg {
                         pos: on_pos,
+                        by: entity.as_ref().id(),
                         can_destroy: true,
                         randomness: 3,
                     },
                 );
             }
+            let fell = DamageSource::of(env.types.fall);
             match env.facts.landing(on_state) {
                 Landing::Fall(multiplier) => {
-                    cause_fall_damage(entity, player, env, fall, multiplier, env.types.fall);
+                    cause_fall_damage(entity, player, env, fall, multiplier, fell);
                 }
                 Landing::Slime => {
                     // `SlimeBlock.fallOn`: a sneaking player neither bounces nor takes damage.
                     if !crouching {
-                        cause_fall_damage(entity, player, env, fall, 0.0, env.types.fall);
+                        cause_fall_damage(entity, player, env, fall, 0.0, fell);
                     }
                 }
                 Landing::Honey => {
                     let id = entity.as_ref().id();
-                    player_sound(env, id, pos, "minecraft:block.honey_block.slide");
+                    player_sound(env, id, pos, names::sound_event::BLOCK_HONEY_BLOCK_SLIDE);
                     env.out.push(Effect::Tracking {
                         entity: id,
                         with_self: true,
@@ -525,19 +569,20 @@ fn check_fall_damage(
                             event: entity_event::HONEY_SLIDE,
                         }),
                     });
-                    if cause_fall_damage(entity, player, env, fall, 0.2, env.types.fall) {
+                    if cause_fall_damage(entity, player, env, fall, 0.2, fell) {
                         // The honey block's fall sound (`soundType.getFallSound()`).
-                        let sound = crate::output::sound_event("minecraft:block.honey_block.fall");
+                        let sound =
+                            crate::output::sound_event(names::sound_event::BLOCK_HONEY_BLOCK_FALL);
                         step_sound_event(env, id, pos, sound, 0.5, 0.75);
                     }
                 }
                 Landing::Stalagmite => {
-                    let kind = env.types.stalagmite;
-                    cause_fall_damage(entity, player, env, fall + 2.5, 2.0, kind);
+                    let source = DamageSource::of_block(env.types.stalagmite, on_pos);
+                    cause_fall_damage(entity, player, env, fall + 2.5, 2.0, source);
                 }
                 Landing::Bed => {
                     let fall = fall * f64::from(1.0_f32 - 0.5);
-                    cause_fall_damage(entity, player, env, fall, 1.0, env.types.fall);
+                    cause_fall_damage(entity, player, env, fall, 1.0, fell);
                 }
                 Landing::Farmland => {
                     // `FarmlandBlock.fallOn` (spawn protection is not checked).
@@ -554,15 +599,15 @@ fn check_fall_damage(
                             );
                         }
                     }
-                    cause_fall_damage(entity, player, env, fall, 1.0, env.types.fall);
+                    cause_fall_damage(entity, player, env, fall, 1.0, fell);
                 }
                 Landing::PowderSnow => {
                     if fall >= 4.0 {
                         let id = entity.as_ref().id();
                         let sound = if fall < 7.0 {
-                            "minecraft:entity.player.small_fall"
+                            names::sound_event::ENTITY_PLAYER_SMALL_FALL
                         } else {
-                            "minecraft:entity.player.big_fall"
+                            names::sound_event::ENTITY_PLAYER_BIG_FALL
                         };
                         player_sound(env, id, pos, sound);
                     }
@@ -589,7 +634,7 @@ fn mace_landing_particles(
             f64::from(on_pos.z) + 0.5,
         );
         let count = (50.0 * player.survival.fall_distance).clamp(0.0, 200.0) as i32;
-        let mut particle = crate::level::particles::simple("minecraft:block");
+        let mut particle = crate::level::particles::simple(names::particle_type::BLOCK);
         soulshale_protocol::codec::write_varint(&mut particle.options, i32::from(on_state.0));
         let packet = crate::level::particles::packet(
             particle,
@@ -619,7 +664,9 @@ fn fall_damage_resetting_hack(
     env: &Env<'_>,
     movement: Vec3,
 ) {
-    use crate::survival::inside::{collided_along_vector, for_each_block_intersected_between};
+    use crate::survival::inside::{
+        clips_block, collided_along_vector, for_each_block_intersected_between,
+    };
     let e = entity.as_ref();
     let to = e.pos();
     let from = to - movement;
@@ -662,22 +709,6 @@ fn fall_damage_resetting_hack(
     }
 }
 
-/// `Shapes.block().clip(from, to, pos) != null`: the way from `from` to `to` starts in or
-/// passes through the block at `pos`.
-fn clips_block(pos: BlockPos, from: Vec3, to: Vec3) -> bool {
-    let diff = to - from;
-    if diff.length_sqr() < 1.0e-7 {
-        return false;
-    }
-    let (x, y, z) = (f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
-    let b = soulshale_base::Aabb::new(x, y, z, x + 1.0, y + 1.0, z + 1.0);
-    let test = from + diff * 0.001;
-    let inside = (x..x + 1.0).contains(&test.x)
-        && (y..y + 1.0).contains(&test.y)
-        && (z..z + 1.0).contains(&test.z);
-    inside || crate::clipping::aabb_clip(&b, from, to).is_some()
-}
-
 /// `ShelfMushroomBlock.bounceOn`: the bounce sound at the block below that affects the
 /// movement (`getBlockPosBelowThatAffectsMyMovement`) of an entity at `pos`.
 pub fn shelf_mushroom_bounce(seeds: &crate::seeds::Seeds, out: &mut Vec<Effect>, pos: Vec3) {
@@ -694,7 +725,7 @@ pub fn shelf_mushroom_bounce(seeds: &crate::seeds::Seeds, out: &mut Vec<Effect>,
             f64::from(below.y) + 0.5,
             f64::from(below.z) + 0.5,
         ),
-        "minecraft:block.shelf_mushroom.bounce",
+        names::sound_event::BLOCK_SHELF_MUSHROOM_BOUNCE,
         soulshale_protocol::packets::play::clientbound::SoundSource::Blocks,
         1.0,
         1.0,
@@ -722,11 +753,11 @@ pub(crate) fn passenger_fall(
     player: EntityId,
     fall_distance: f64,
     multiplier: f32,
-    kind: DamageKind,
+    source: DamageSource,
 ) {
     // The plugins' events of the hurt see the player in the world.
     super::lend_player(None, ents, env, &mut None, player, |entity, data, env| {
-        cause_fall_damage(entity, data, env, fall_distance, multiplier, kind);
+        cause_fall_damage(entity, data, env, fall_distance, multiplier, source);
     });
 }
 
@@ -737,7 +768,7 @@ fn cause_fall_damage(
     env: &mut Env<'_>,
     fall_distance: f64,
     multiplier: f32,
-    kind: DamageKind,
+    source: DamageSource,
 ) -> bool {
     if player.survival.abilities.mayfly && player.connection.paper.flying_spares_falls() {
         return false;
@@ -767,9 +798,9 @@ fn cause_fall_damage(
         let id = entity.as_ref().id();
         let pos = entity.as_ref().pos();
         let sound = if damage > 4 {
-            "minecraft:entity.player.big_fall"
+            names::sound_event::ENTITY_PLAYER_BIG_FALL
         } else {
-            "minecraft:entity.player.small_fall"
+            names::sound_event::ENTITY_PLAYER_SMALL_FALL
         };
         player_sound(env, id, pos, sound);
         // `playBlockFallSound`: the block 0.2 below the feet.
@@ -787,7 +818,7 @@ fn cause_fall_damage(
         player.survival.impulse_impact = None;
         player.survival.impulse_grace = 0;
         let amount = damage as f32;
-        hurt(entity, player, env, DamageSource::of(kind), amount);
+        hurt(entity, player, env, source, amount);
     }
     damage > 0
 }

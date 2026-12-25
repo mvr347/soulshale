@@ -11,6 +11,7 @@
 use soulshale_base::BlockPos;
 use soulshale_base::Vec3;
 use soulshale_data::block::BlockId;
+use soulshale_data::names;
 use soulshale_data::registry::qualify;
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_protocol::codec::{Encode, write_varint};
@@ -172,14 +173,19 @@ fn block_state(tag: &Tag) -> Result<u16, OptionsError> {
             .map(|b| b.default_state().0)
             .ok_or_else(|| unknown(name)),
         Tag::Compound(c) => {
+            // `id` and `properties`, or the `Name` and `Properties` of before 26.4.
+            let old = c.get("id").is_none();
             let name = c
-                .get("Name")
+                .get(if old { "Name" } else { "id" })
                 .and_then(Tag::as_str)
-                .ok_or_else(|| invalid("No key Name in MapLike".to_owned()))?;
+                .ok_or_else(|| invalid("No key id in MapLike".to_owned()))?;
             if BlockId::by_name(name).is_none() {
                 return Err(unknown(name));
             }
             let mut fixed = c.clone();
+            if let Some(properties) = c.get("properties").filter(|_| !old) {
+                fixed.insert("Properties", properties.clone());
+            }
             fixed.insert("Name", Tag::String(qualify(name).into_owned()));
             Ok(soulshale_block::read_block_state(&fixed).0)
         }
@@ -239,12 +245,12 @@ fn vibration(options: &Options<'_>, out: &mut Vec<u8>) -> Result<(), OptionsErro
         .and_then(Tag::as_str)
         .map(qualify)
         .ok_or_else(|| invalid("No key type in MapLike".to_owned()))?;
-    if kind == "minecraft:entity" {
+    if kind == names::command_argument_type::ENTITY {
         return Err(invalid(
             "Entity position sources are not allowed".to_owned(),
         ));
     }
-    if kind != "minecraft:block" {
+    if kind != names::particle_type::BLOCK {
         return Err(invalid(format!(
             "Unknown registry key in ResourceKey[minecraft:root / minecraft:position_source_type]: {kind}"
         )));
@@ -264,12 +270,30 @@ fn vibration(options: &Options<'_>, out: &mut Vec<u8>) -> Result<(), OptionsErro
     Ok(())
 }
 
+/// The particle type `id` names; the type looked up last answers again without a search, as
+/// plugins send one particle many times in a row.
+fn particle_type(id: &str) -> Option<u16> {
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(&'static str, u16)>> = const { std::cell::Cell::new(None) };
+    }
+    if let Some((name, kind)) = LAST.get()
+        && name == id
+    {
+        return Some(kind);
+    }
+    let kind = soulshale_data::registry::PARTICLE_TYPE.id(id)?;
+    if let Some(name) = soulshale_data::registry::PARTICLE_TYPE.name(kind)
+        && name == id
+    {
+        LAST.set(Some((name, kind)));
+    }
+    Some(kind)
+}
+
 /// `ParticleArgument.readParticle`: the type's map codec over the options (an empty compound
 /// when none are given), written by its stream codec.
 pub fn from_options(id: &str, given: Option<&Compound>) -> Result<Particle, OptionsError> {
-    let kind = soulshale_data::registry::PARTICLE_TYPE
-        .id(id)
-        .ok_or(OptionsError::NotFound)?;
+    let kind = particle_type(id).ok_or(OptionsError::NotFound)?;
     let empty = Compound::new();
     let o = Options {
         map: given.unwrap_or(&empty),
@@ -340,5 +364,29 @@ pub fn packet(particle: Particle, pos: Vec3, count: i32, dist: Vec3, speed: f64)
         z_max_speed: speed,
         count,
         randomization: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `BlockState.CODEC`: an id, `{id, properties}`, or `{Name, Properties}` as before 26.4.
+    #[test]
+    fn block_states_in_both_forms() {
+        let log = soulshale_data::block::ids::OAK_LOG;
+        let sideways = log.default_state().with_by_name("axis", "x").unwrap().0;
+        for (id, properties) in [("id", "properties"), ("Name", "Properties")] {
+            let mut axis = Compound::new();
+            axis.insert("axis", "x");
+            let mut state = Compound::new();
+            state.insert(id, "minecraft:oak_log");
+            assert_eq!(
+                block_state(&Tag::Compound(state.clone())).ok(),
+                Some(log.default_state().0)
+            );
+            state.insert(properties, axis);
+            assert_eq!(block_state(&Tag::Compound(state)).ok(), Some(sideways));
+        }
     }
 }

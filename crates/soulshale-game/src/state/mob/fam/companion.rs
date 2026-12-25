@@ -4,7 +4,7 @@ use soulshale_base::Vec3;
 use soulshale_world::entity::EntityId;
 
 /// The kind state of the companion mobs (in [`super::Ext::Companion`]).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, soulshale_macros::CutTracked)]
 pub struct State {
     // --- `AbstractHorse` / `AbstractChestedHorse` / `Llama` ---
     /// `DATA_ID_FLAGS` (2 tamed, 8 bred, 16 eating, 32 standing, 64 mouth open).
@@ -27,7 +27,7 @@ pub struct State {
     /// `AbstractChestedHorse.hasChest`.
     pub chest: bool,
     /// The mount inventory (`inventory`, without the equipment slots).
-    pub inventory: Vec<ItemStack>,
+    pub inventory: crate::state::cut::Tracked<Vec<ItemStack>>,
     /// `Llama.strength` (1–5).
     pub strength: i32,
     pub did_spit: bool,
@@ -59,6 +59,8 @@ pub struct State {
     pub fox_flags: u8,
     pub trusted: [Option<u128>; 2],
     pub ticks_since_eaten: i32,
+    /// The effects of the food in the mouth are running (`finishUsingItem`).
+    pub eating: bool,
     /// `crouchAmount`: grows by 0.2 a tick while crouching, up to 5 (`isFullyCrouched`).
     pub crouch_amount: f32,
     // --- Panda ---
@@ -67,6 +69,8 @@ pub struct State {
     /// `DATA_ID_FLAGS` (2 sneezing, 4 rolling, 8 sitting, 16 on back).
     pub panda_flags: u8,
     pub unhappy: i32,
+    /// `PandaBreedGoal.unhappyCooldown`.
+    pub unhappy_cooldown: i32,
     pub sneeze: i32,
     pub eat: i32,
     pub roll_counter: i32,
@@ -265,8 +269,6 @@ pub(crate) mod panda {
     pub enum Goal {
         /// `PandaPanicGoal` (environmental causes; ends when sitting).
         Panic { pos: Vec3 },
-        /// `PandaBreedGoal`'s bamboo check before the shared breed goal.
-        BreedCheck { unhappy_cooldown: i32 },
         /// `PandaAvoidGoal` (worried pandas).
         Avoid(CommonGoal),
         /// `PandaSitGoal`.

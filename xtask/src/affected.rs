@@ -4,8 +4,9 @@
 //! depends on it (normal, dev or build dependency, transitively). A changed file outside every
 //! package affects the whole workspace, unless it is one of [`NO_BUILD_INPUT`], which no build
 //! reads, or `Cargo.lock`: a lock change affects the packages whose resolved dependency graph
-//! reaches a lock entry that was added or changed ([`lock_changes`]). The quick check lints only the affected packages (`cargo xtask lints --since <rev>`);
-//! ci.yml lints the whole workspace.
+//! reaches a lock entry that was added or changed ([`lock_changes`]). The quick check skips clippy
+//! when no package is affected (`cargo xtask lints --since <rev>`); else it lints the workspace,
+//! where cargo re-checks only the affected packages.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -58,14 +59,20 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// The packages a change since `since` (committed, uncommitted or untracked) can affect, sorted;
-/// `None` for the whole workspace.
-pub fn packages(root: &Path, since: &str) -> Result<Option<Vec<String>>> {
+/// The files a change since `since` touches: committed, uncommitted or untracked.
+pub(crate) fn changed_files(root: &Path, since: &str) -> Result<Vec<String>> {
     let mut files = git(root, &["diff", "--name-only", "--no-renames", "-z", since])?;
     files.extend(git(
         root,
         &["ls-files", "-z", "--others", "--exclude-standard"],
     )?);
+    Ok(files)
+}
+
+/// The packages a change since `since` (committed, uncommitted or untracked) can affect, sorted;
+/// `None` for the whole workspace.
+pub fn packages(root: &Path, since: &str) -> Result<Option<Vec<String>>> {
+    let files = changed_files(root, since)?;
     let meta = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
         .current_dir(root)
         .args([

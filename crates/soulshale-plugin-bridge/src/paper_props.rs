@@ -82,7 +82,8 @@ fn cart_factor(c: &mut CartMods, p: u32) -> Option<&mut f64> {
 }
 
 fn living(entities: &Entities, id: EntityId) -> bool {
-    entities.mob(id).is_some() || entities.player(id).is_some()
+    // A player's row, not its data: the data is out of the level while a player acts.
+    entities.mob(id).is_some() || entities.player_row(id).is_some()
 }
 
 /// A `Mob` (no armor stand or mannequin).
@@ -92,7 +93,7 @@ fn mob(entities: &Entities, id: EntityId) -> bool {
         .is_some_and(|m| m.kind.family() != Family::Decor)
 }
 
-/// A fireball (`AbstractHurtingProjectile`) or primed TNT: Bukkit's `Explosive`.
+/// A fireball (`AbstractHurtingProjectile`), primed TNT or a TNT minecart: Bukkit's `Explosive`.
 fn explosive(entities: &Entities, id: EntityId) -> bool {
     entities.store.get(id).is_some_and(|e| {
         let k = e.kind();
@@ -103,6 +104,7 @@ fn explosive(entities: &Entities, id: EntityId) -> bool {
             || k == ids::WIND_CHARGE
             || k == ids::BREEZE_WIND_CHARGE
             || k == ids::TNT
+            || k == ids::TNT_MINECART
     })
 }
 

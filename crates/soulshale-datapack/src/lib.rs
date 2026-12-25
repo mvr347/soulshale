@@ -11,6 +11,8 @@
 //! registries (including all worldgen settings) and the tags of every registry.
 
 #![forbid(unsafe_code)]
+// Packs may come from anywhere: every calculation says what happens at the limits.
+#![cfg_attr(not(test), deny(clippy::arithmetic_side_effects))]
 
 pub mod download;
 pub mod files;
@@ -21,7 +23,9 @@ pub mod resource;
 pub mod vanilla;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use soulshale_platform::fs::{self, File};
 
 pub use loader::{
     DynamicRegistry, Entry, LoadedPacks, OpenedPack, RegistryModifier, Tags, load, load_opened,
@@ -75,4 +79,25 @@ impl std::error::Error for Error {}
 fn io_err(path: impl Into<PathBuf>) -> impl FnOnce(std::io::Error) -> Error {
     let path = path.into();
     move |e| Error::Io(path, e)
+}
+
+const COMPLETE: &str = ".complete";
+
+/// Keep the lock file outside the folder being replaced. A waiting extractor must
+/// recheck the marker before it can remove an incomplete folder.
+fn begin_extraction(cache: &Path, name: &str, dir: &Path) -> Result<Option<File>, Error> {
+    let marker = dir.join(COMPLETE);
+    if marker.try_exists().map_err(io_err(&marker))? {
+        return Ok(None);
+    }
+    fs::create_dir_all(cache).map_err(io_err(cache))?;
+    let path = cache.join(format!("{name}.lock"));
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(io_err(&path))?;
+    fs::lock(&lock).map_err(io_err(&path))?;
+    Ok((!marker.try_exists().map_err(io_err(&marker))?).then_some(lock))
 }

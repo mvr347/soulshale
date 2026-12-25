@@ -1,6 +1,7 @@
 //! Witches: drinking potions to protect themselves, throwing splash potions, resisting magic.
 
 use crate::actions::{Game, PlayerActions, RaidActions};
+use soulshale_data::names;
 
 use soulshale_base::Vec3;
 use soulshale_base::random::RandomSource;
@@ -74,12 +75,14 @@ pub fn ai_step_start(t: &mut Tick<'_, '_>) {
             let speed = s.speed_before_drinking.take();
             dirty(t);
             let held = t.mob_ref().equipment.get(EquipmentSlot::MainHand).clone();
-            t.mob()
-                .equipment
-                .set(EquipmentSlot::MainHand, crate::item::ItemStack::default());
+            crate::equip::tick_set_item_slot(
+                t,
+                EquipmentSlot::MainHand,
+                crate::item::ItemStack::default(),
+            );
             super::super::super::equipment::broadcast(t);
             if let Some(p) = potion::of_stack(&held)
-                && crate::item::item_id(&held).name() == "minecraft:potion"
+                && crate::item::item_id(&held).name() == names::item::POTION
             {
                 for e in p.effects() {
                     crate::effect::living::add_to_mob(t.level.game_data(), t.mob(), e);
@@ -128,7 +131,7 @@ pub fn ai_step_start(t: &mut Tick<'_, '_>) {
         }
         if let Some(p) = chosen {
             // `getUseDuration` of a potion: 32 ticks.
-            start_drinking(t, potion::stack("minecraft:potion", p), 32);
+            start_drinking(t, potion::stack(names::item::POTION, p), 32);
         }
     }
     if t.mob().random.next_float() < 7.5e-4 {
@@ -140,7 +143,7 @@ pub fn ai_step_start(t: &mut Tick<'_, '_>) {
 /// The start of a drink in `Witch.aiStep`: the potion in the main hand, `usingTime`, the
 /// sound and the drinking speed modifier.
 fn start_drinking(t: &mut Tick<'_, '_>, stack: crate::item::ItemStack, duration: i32) {
-    t.mob().equipment.set(EquipmentSlot::MainHand, stack);
+    crate::equip::tick_set_item_slot(t, EquipmentSlot::MainHand, stack);
     super::super::super::equipment::broadcast(t);
     let s = st_mut(t.mob());
     s.using_time = duration;
@@ -148,7 +151,7 @@ fn start_drinking(t: &mut Tick<'_, '_>, stack: crate::item::ItemStack, duration:
     dirty(t);
     if !t.mob_ref().silent {
         let pitch = 0.8 + t.mob().random.next_float() * 0.4;
-        sound(t, "minecraft:entity.witch.drink", 1.0, pitch);
+        sound(t, names::sound_event::ENTITY_WITCH_DRINK, 1.0, pitch);
     }
     // The drinking speed modifier (-0.25 `ADD_VALUE`).
     let m = t.mob();
@@ -176,9 +179,11 @@ pub fn drink(t: &mut Tick<'_, '_>, stack: crate::item::ItemStack) -> bool {
     if let Some(speed) = speed {
         t.mob().attrs.movement_speed = speed;
     }
-    t.mob()
-        .equipment
-        .set(EquipmentSlot::MainHand, crate::item::ItemStack::default());
+    crate::equip::tick_set_item_slot(
+        t,
+        EquipmentSlot::MainHand,
+        crate::item::ItemStack::default(),
+    );
     super::super::super::equipment::broadcast(t);
     dirty(t);
     true
@@ -243,7 +248,7 @@ pub fn perform_ranged_attack(t: &mut Tick<'_, '_>, target: EntityId) {
     }
     // `spawnProjectileUsingShoot(ThrownSplashPotion::new, ...)`: a thrown potion (with its
     // splash effects), its spread from its own random.
-    let stack = potion::stack("minecraft:splash_potion", chosen);
+    let stack = potion::stack(names::item::SPLASH_POTION, chosen);
     let start = Vec3::new(p.x, t.eye_y() - f64::from(0.1_f32), p.z);
     let power = if dist <= 2.0 { 0.45 } else { 0.75 };
     let mut own = missile::new_projectile_random(&t.level.seeds);
@@ -267,16 +272,19 @@ pub fn perform_ranged_attack(t: &mut Tick<'_, '_>, target: EntityId) {
             crate::effect::thrown::ThrownPotion {
                 owner: Some(owner),
                 owner_uuid: Some(owner_uuid),
-                stack,
+                stack: stack.into(),
                 left_owner: false,
                 tick_count: 0,
                 has_been_shot: false,
+                fall_distance: 0.0,
+                fluids: crate::state::motion::FluidTracking::default(),
+                random_state: own.state(),
             },
         )),
     );
     t.ents.launched(Some(t.level), potion, Some(owner));
     if !t.mob_ref().silent {
         let pitch = 0.8 + t.mob().random.next_float() * 0.4;
-        sound(t, "minecraft:entity.witch.throw", 1.0, pitch);
+        sound(t, names::sound_event::ENTITY_WITCH_THROW, 1.0, pitch);
     }
 }

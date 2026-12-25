@@ -13,6 +13,7 @@
 //! Records are read one at a time from region files opened read-only and written into new
 //! region files, so memory stays at one record per worker.
 
+use soulshale_data::names;
 use soulshale_platform::fs;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -22,14 +23,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use soulshale_base::ChunkPos;
-use soulshale_data::registry::{BLOCK, BLOCK_ENTITY_TYPE, ENTITY_TYPE};
 use soulshale_data::version::DATA_VERSION;
-use soulshale_nbt::read::Budget;
 use soulshale_nbt::{Compound, Tag};
 
 use crate::datafix::pre120::{self, ChunkContext, LegacyStructures, Refusal};
 use crate::datafix::{self, data_version};
 use crate::files;
+use crate::old_chunks::{check_chunk, check_entities, list, poi_version};
 use crate::region::RegionFile;
 
 /// Written into a copy once every file is in it; the copy may then replace the original.
@@ -139,10 +139,10 @@ fn staged(folder: &Path) -> PathBuf {
 fn backup_name(folder: &Path, version: i64) -> PathBuf {
     let base = files::with_suffix(folder, &format!("-before-upgrade-{version}"));
     let mut name = base.clone();
-    let mut n = 2;
+    let mut n = 2u32;
     while name.exists() {
         name = files::with_suffix(&base, &format!("-{n}"));
-        n += 1;
+        n = n.saturating_add(1);
     }
     name
 }
@@ -202,7 +202,11 @@ fn refusal_text(main: &Path, version: i64, refusals: &[String], count: usize) ->
         text.push_str(line);
     }
     if count > refusals.len() {
-        let _ = write!(text, "\n  … and {} more", count - refusals.len());
+        let _ = write!(
+            text,
+            "\n  … and {} more",
+            count.saturating_sub(refusals.len())
+        );
     }
     text
 }
@@ -239,9 +243,9 @@ impl Job {
         let mut structures = BTreeMap::new();
         if version < CHUNK_STRUCTURES_VERSION {
             for dimension in [
-                "minecraft:overworld",
-                "minecraft:the_nether",
-                "minecraft:the_end",
+                names::dimension::OVERWORLD,
+                names::dimension::THE_NETHER,
+                names::dimension::THE_END,
             ] {
                 let mut roots = Vec::new();
                 for (folder, id) in LegacyStructures::files(dimension) {
@@ -277,7 +281,7 @@ impl Job {
     fn generator(&self, dimension: &str) -> &str {
         self.generators
             .get(dimension)
-            .map_or("minecraft:noise", String::as_str)
+            .map_or(names::worldgen::chunk_generator::NOISE, String::as_str)
     }
 
     /// Copies `folder` into its staging copy, upgrading every record on the way.
@@ -406,9 +410,9 @@ impl Job {
             .unwrap_or("")
             .to_owned();
         let structure_file = [
-            "minecraft:overworld",
-            "minecraft:the_nether",
-            "minecraft:the_end",
+            names::dimension::OVERWORLD,
+            names::dimension::THE_NETHER,
+            names::dimension::THE_END,
         ]
         .iter()
         .flat_map(|d| LegacyStructures::files(d))
@@ -462,7 +466,7 @@ impl Job {
         let mut output = RegionFile::open(&task.dst, true)?
             .ok_or_else(|| io::Error::other(format!("{} not created", task.dst.display())))?;
         for i in 0..1024 {
-            let pos = ChunkPos::new(rx * 32 + i % 32, rz * 32 + i / 32);
+            let pos = crate::region::chunk_at((rx, rz), i);
             if !input.contains(pos) {
                 continue;
             }
@@ -483,7 +487,7 @@ impl Job {
             let root = compression.decompress(&raw).and_then(|bytes| {
                 soulshale_nbt::read::read_named(
                     &mut bytes.as_slice(),
-                    &mut Budget::record(bytes.len()),
+                    &mut crate::compression::record_budget(&bytes)?,
                 )
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))
             });
@@ -514,10 +518,7 @@ impl Job {
         root: &mut Compound,
     ) -> Result<(), Refusal> {
         let version = match task.kind {
-            Kind::Poi => root
-                .get("DataVersion")
-                .and_then(Tag::as_i64)
-                .unwrap_or(1945),
+            Kind::Poi => poi_version(root),
             _ => data_version(root),
         };
         if version > i64::from(DATA_VERSION) {
@@ -560,9 +561,9 @@ fn dimension_key(dir: &Path) -> String {
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     match parts.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] => "minecraft:overworld".to_owned(),
-        ["DIM-1"] => "minecraft:the_nether".to_owned(),
-        ["DIM1"] => "minecraft:the_end".to_owned(),
+        [] => names::dimension::OVERWORLD.to_owned(),
+        ["DIM-1"] => names::dimension::THE_NETHER.to_owned(),
+        ["DIM1"] => names::dimension::THE_END.to_owned(),
         ["dimensions", namespace, ref path @ ..] => format!("{namespace}:{}", path.join("/")),
         _ => parts.join("/"),
     }
@@ -592,67 +593,14 @@ fn generators(data: &Compound) -> BTreeMap<String, String> {
         return out;
     }
     let overworld = match data.get("generatorName").and_then(Tag::as_str) {
-        Some(name) if name.eq_ignore_ascii_case("flat") => "minecraft:flat",
-        Some(name) if name.eq_ignore_ascii_case("debug_all_block_states") => "minecraft:debug",
-        _ => "minecraft:noise",
+        Some(name) if name.eq_ignore_ascii_case("flat") => names::worldgen::chunk_generator::FLAT,
+        Some(name) if name.eq_ignore_ascii_case("debug_all_block_states") => {
+            names::worldgen::chunk_generator::DEBUG
+        }
+        _ => names::worldgen::chunk_generator::NOISE,
     };
-    out.insert("minecraft:overworld".to_owned(), overworld.to_owned());
+    out.insert(names::dimension::OVERWORLD.to_owned(), overworld.to_owned());
     out
-}
-
-fn list<'a>(c: &'a Compound, key: &str) -> &'a [Tag] {
-    match c.get(key) {
-        Some(Tag::List(list)) => &list.0,
-        _ => &[],
-    }
-}
-
-/// The name of a block state, entity or block entity id (`id`, before 26.2 `Name`).
-fn name_of<'a>(c: &'a Compound, key: &str) -> &'a str {
-    c.get(key).and_then(Tag::as_str).unwrap_or("")
-}
-
-/// Refuses a chunk of the current version with blocks, block entities or entities this server
-/// does not know: they would be lost (a modded world, or data no fix covers).
-fn check_chunk(root: &Compound) -> Result<(), Refusal> {
-    for section in list(root, "sections").iter().filter_map(Tag::as_compound) {
-        let palette = section
-            .get("block_states")
-            .and_then(Tag::as_compound)
-            .map_or(&[][..], |states| list(states, "palette"));
-        for state in palette.iter().filter_map(Tag::as_compound) {
-            let name = match name_of(state, "id") {
-                "" => name_of(state, "Name"),
-                name => name,
-            };
-            if BLOCK.id(name).is_none() {
-                return Err(Refusal(format!("unknown block {name:?}")));
-            }
-        }
-    }
-    for block_entity in list(root, "block_entities")
-        .iter()
-        .filter_map(Tag::as_compound)
-    {
-        let id = name_of(block_entity, "id");
-        // `DUMMY` marks a block entity a proto chunk creates from its block later.
-        if id != "DUMMY" && BLOCK_ENTITY_TYPE.id(id).is_none() {
-            return Err(Refusal(format!("unknown block entity {id:?}")));
-        }
-    }
-    check_entities(list(root, "entities"))
-}
-
-/// Refuses entities (with their passengers) of types this server does not know.
-fn check_entities(entities: &[Tag]) -> Result<(), Refusal> {
-    for entity in entities.iter().filter_map(Tag::as_compound) {
-        let id = name_of(entity, "id");
-        if ENTITY_TYPE.id(id).is_none() {
-            return Err(Refusal(format!("unknown entity {id:?}")));
-        }
-        check_entities(list(entity, "Passengers"))?;
-    }
-    Ok(())
 }
 
 /// A data version as an NBT int.

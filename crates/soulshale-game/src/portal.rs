@@ -19,6 +19,7 @@ use soulshale_block::{HorizontalAxis, StateExt, relative_n};
 use soulshale_chunk::HeightmapKind;
 use soulshale_data::block::property::{AXIS, FACING};
 use soulshale_data::block::{BlockState, ids};
+use soulshale_data::names;
 use soulshale_nbt::{Compound, Tag};
 
 use soulshale_data::entity::ids as entity_ids;
@@ -154,6 +155,7 @@ impl PortalState {
             process: None,
             seen_credits: data.get_bool_or("seenCredits", false),
             won_game: false,
+            departing: false,
         }
     }
 
@@ -264,26 +266,61 @@ pub fn ready(
 }
 
 /// `INSIDE_BLOCK` (Paper's `EntityInsideBlockEvent`), then `ENTITY_PORTAL_ENTER` (Bukkit's
-/// `EntityPortalEnterEvent`) of a player inside `portals`: the cancelled ones are dropped (the
-/// portal ignores the player).
+/// `EntityPortalEnterEvent`) of a player inside `portals`, once for each of its portal blocks
+/// of a kind (`each`: nether, End, gateway; empty for the first block alone): a kind whose
+/// events were all cancelled is dropped (the portal ignores the player).
 pub fn entered(
     hooks: &dyn crate::hooks::GameHooks,
     world: crate::hooks::HookWorld<'_>,
     entity: u128,
     at: Vec3,
     portals: &mut crate::survival::blocks::InsidePortals,
+    each: &[Vec<BlockPos>; 3],
 ) {
-    crate::gameplay_actions::veto_portals(hooks, world, entity, "minecraft:player", portals);
+    crate::gameplay_actions::veto_portals(
+        hooks,
+        world,
+        entity,
+        names::entity_type::PLAYER,
+        portals,
+    );
     let slot = crate::hooks::EventKind::EntityPortalEnter;
     if !hooks.wants(slot) {
         return;
     }
-    let allowed = |kind, pos: Option<BlockPos>| {
-        pos.filter(|&p| portal_event(hooks, world, slot, entity, kind, p, at))
+    let [nether, end, gateway] = each;
+    let allowed = |kind, pos: Option<BlockPos>, all: &[BlockPos]| {
+        enter_each(pos, all, |p| {
+            portal_event(hooks, world, slot, entity, kind, p, at)
+        })
     };
-    portals.nether = allowed(PortalKind::Nether, portals.nether);
-    portals.end = allowed(PortalKind::End, portals.end);
-    portals.gateway = allowed(PortalKind::Gateway, portals.gateway);
+    portals.nether = allowed(PortalKind::Nether, portals.nether, nether);
+    portals.end = allowed(PortalKind::End, portals.end, end);
+    portals.gateway = allowed(PortalKind::Gateway, portals.gateway, gateway);
+}
+
+/// `ENTITY_PORTAL_ENTER` for every portal block of a kind an entity touches (`all`, else
+/// `first` alone), as `entityInside` runs for each: the first block plugins let it enter,
+/// `None` without `first` (no such portal, or `INSIDE_BLOCK` cancelled) or when all were
+/// cancelled.
+fn enter_each(
+    first: Option<BlockPos>,
+    all: &[BlockPos],
+    mut allowed: impl FnMut(BlockPos) -> bool,
+) -> Option<BlockPos> {
+    let first = first?;
+    let all = if all.is_empty() {
+        std::slice::from_ref(&first)
+    } else {
+        all
+    };
+    let mut entered = None;
+    for &pos in all {
+        if allowed(pos) && entered.is_none() {
+            entered = Some(pos);
+        }
+    }
+    entered
 }
 
 /// [`portal_event`] for an entity of `ents`.
@@ -337,20 +374,26 @@ pub fn enter_portals(level: &Level, ents: &mut Entities, id: EntityId, taken: &m
     if inside != crate::survival::blocks::InsidePortals::default() {
         crate::gameplay_actions::veto_portals_of(level, ents, id, &mut inside);
     }
+    let enter = crate::hooks::EventKind::EntityPortalEnter;
+    let listens =
+        (inside.nether.is_some() || inside.end.is_some()) && ents.hooks_for(enter).is_some();
+    let each = |kind, first: Option<BlockPos>| {
+        if listens && first.is_some() {
+            crate::survival::blocks::portal_blocks(&LevelBlocks(level), swept, kind)
+        } else {
+            Vec::new()
+        }
+    };
     for (kind, pos) in [
         (PortalKind::Nether, inside.nether),
         (PortalKind::End, inside.end),
     ] {
+        let all = each(kind, pos);
         if let Some(pos) = pos
             && can_use_portal(ents, id)
-            && entity_portal_event(
-                level,
-                ents,
-                crate::hooks::EventKind::EntityPortalEnter,
-                id,
-                kind,
-                pos,
-            )
+            && let Some(pos) = enter_each(Some(pos), &all, |p| {
+                entity_portal_event(level, ents, enter, id, kind, p)
+            })
             && let Some(kinds) = ents.kinds_of_mut(id)
         {
             kinds
@@ -370,14 +413,7 @@ pub fn enter_portals(level: &Level, ents: &mut Entities, id: EntityId, taken: &m
         && !taken.contains(&pos);
     if !ready
         || !can_use_portal(ents, id)
-        || !entity_portal_event(
-            level,
-            ents,
-            crate::hooks::EventKind::EntityPortalEnter,
-            id,
-            PortalKind::Gateway,
-            pos,
-        )
+        || !entity_portal_event(level, ents, enter, id, PortalKind::Gateway, pos)
     {
         return;
     }
@@ -895,17 +931,68 @@ pub fn create_portal(
     axis: HorizontalAxis,
     logical_height: i32,
 ) -> Option<FoundRectangle> {
-    create_portal_by(level, origin, axis, logical_height, 0)
+    create_portal_by(level, origin, axis, logical_height, 0, None)
+}
+
+/// The blocks `PortalForcer.createPortal` sets for an exit at `corner` (with its platform when
+/// no spot hosts a frame), each once in the order of its last change, as Paper's
+/// `BlockStateListPopulator` lists them in `PortalCreateEvent`.
+fn exit_portal_blocks(
+    platform: bool,
+    corner: BlockPos,
+    direction: Direction,
+    portal: BlockState,
+) -> Vec<(BlockPos, BlockState)> {
+    let obsidian = ids::OBSIDIAN.default_state();
+    let [dx, _, dz] = direction.normal();
+    let mut out: Vec<(BlockPos, BlockState)> = Vec::with_capacity(44);
+    let mut set = |pos: BlockPos, state: BlockState| {
+        out.retain(|(p, _)| *p != pos);
+        out.push((pos, state));
+    };
+    if platform {
+        let [sx, _, sz] = clockwise(direction).normal();
+        for side in -1..2 {
+            for width in 0..2 {
+                for height in -1..3 {
+                    let state = if height < 0 {
+                        obsidian
+                    } else {
+                        BlockState::AIR
+                    };
+                    set(
+                        corner.offset(dx * width + sx * side, height, dz * width + sz * side),
+                        state,
+                    );
+                }
+            }
+        }
+    }
+    for width in -1..3 {
+        for height in -1..4 {
+            if width == -1 || width == 2 || height == -1 || height == 3 {
+                set(corner.offset(dx * width, height, dz * width), obsidian);
+            }
+        }
+    }
+    for width in 0..2 {
+        for height in 0..3 {
+            set(corner.offset(dx * width, height, dz * width), portal);
+        }
+    }
+    out
 }
 
 /// [`create_portal`] for the travel of `entity` (0 for none), which plugins may cancel
 /// (`PORTAL_CREATE`, Bukkit's `PortalCreateEvent`): then nothing is built and `None` returned.
+/// A travelling player's `inventory`, out of every world, is readable during the event.
 pub fn create_portal_by(
     level: &mut Level,
     origin: BlockPos,
     axis: HorizontalAxis,
     logical_height: i32,
     entity: u128,
+    inventory: Option<&crate::state::inventory::PlayerInventory>,
 ) -> Option<FoundRectangle> {
     let direction = axis.positive();
     let [dx, _, dz] = direction.normal();
@@ -976,12 +1063,20 @@ pub fn create_portal_by(
         )
     };
     if let Some(hooks) = level.hooks_for(crate::hooks::EventKind::PortalCreate) {
+        let portal = ids::NETHER_PORTAL.default_state().set(AXIS, axis.axis());
+        let blocks = exit_portal_blocks(found.is_none(), corner, direction, portal);
         let mut ev = crate::hooks::Event {
             pos: corner,
             entity,
+            text: crate::block::portal::blocks_text(&blocks),
             ..crate::hooks::Event::new(crate::hooks::EventKind::PortalCreate)
         };
-        hooks.event(crate::hooks::HookWorld::of(level), &mut ev);
+        let world = crate::hooks::HookWorld::of(level);
+        let world = match inventory {
+            Some(inventory) => world.with_player(entity, inventory),
+            None => world,
+        };
+        hooks.event(world, &mut ev);
         if ev.cancelled {
             return None;
         }
@@ -1165,6 +1260,23 @@ mod tests {
             8.0,
         );
         assert_eq!(far, BlockPos::new(29_999_983, 80, -29_999_984));
+    }
+
+    #[test]
+    fn created_portal_lists_every_block_in_last_change_order() {
+        let corner = BlockPos::new(10, 64, 5);
+        let portal = ids::NETHER_PORTAL.default_state();
+        let obsidian = ids::OBSIDIAN.default_state();
+        let with = exit_portal_blocks(true, corner, Direction::East, portal);
+        // 24 platform blocks + 14 frame + 6 portal, overlaps listed once at their last change.
+        assert_eq!(with.len(), 36);
+        let [sx, _, sz] = clockwise(Direction::East).normal();
+        assert_eq!(with[0], (corner.offset(-sx, -1, -sz), obsidian));
+        assert!(with[30..].iter().all(|(_, s)| *s == portal));
+        assert_eq!(with[29], (corner.offset(2, 3, 0), obsidian));
+        let without = exit_portal_blocks(false, corner, Direction::East, portal);
+        assert_eq!(without.len(), 20);
+        assert_eq!(without[0], (corner.offset(-1, -1, 0), obsidian));
     }
 
     #[test]

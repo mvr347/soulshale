@@ -9,6 +9,7 @@
 )]
 
 use crate::actions::{Game, RidingActions, SpearActions};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
@@ -20,12 +21,14 @@ use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds, NewEntity};
 
 use super::animal::Interaction;
 use super::kinds::Kind;
-use super::{MobData, Tick, nav};
+use super::{MobContext, MobData, Tick, nav};
+use crate::gameplay_actions::remove_cause;
 use crate::item::ItemStack;
 use crate::rules::Rule;
 use crate::state::Entities;
 use crate::state::Level;
 use crate::state::context::Env;
+use crate::state::damage::tag;
 use crate::survival::{Effect, play_sound};
 mod bind_leads;
 mod shear_leads;
@@ -86,21 +89,33 @@ pub fn owner_of(ents: &Entities, m: &MobData) -> Option<EntityId> {
     ents.player_by_uuid(m.owner?)
 }
 
+/// Paper's `EntityToggleSitEvent` of the ticking mob about to sit down (`on`) or stand up:
+/// whether it may.
+pub(crate) fn may_sit(t: &Tick<'_, '_>, on: bool) -> bool {
+    let world = crate::hooks::HookWorld::split(t.level, t.ents);
+    crate::gameplay_events::toggle_of(
+        t.ents,
+        world,
+        t.id,
+        crate::gameplay_events::toggle_kind::SIT,
+        on,
+    )
+}
+
+/// [`may_sit`] of the mob `id` outside its tick (hurt or used by a player).
+pub(crate) fn may_sit_in(ents: &Entities, id: EntityId, on: bool) -> bool {
+    crate::gameplay_events::toggle_of(
+        ents,
+        crate::hooks::HookWorld::entities(ents),
+        id,
+        crate::gameplay_events::toggle_kind::SIT,
+        on,
+    )
+}
+
 /// `setInSittingPose`.
 pub fn set_in_sitting_pose(t: &mut Tick<'_, '_>, on: bool) {
-    if t.mob_ref().in_sitting_pose != on {
-        // Paper's `EntityToggleSitEvent`.
-        let id = t.id;
-        let world = crate::hooks::HookWorld::split(t.level, t.ents);
-        if !crate::gameplay_events::toggle_of(
-            t.ents,
-            world,
-            id,
-            crate::gameplay_events::toggle_kind::SIT,
-            on,
-        ) {
-            return;
-        }
+    if t.mob_ref().in_sitting_pose != on && may_sit(t, on) {
         t.mob().in_sitting_pose = on;
         t.core_mut().mark_data_dirty();
     }
@@ -268,7 +283,14 @@ fn owner_hurt_info(t: &Tick<'_, '_>, by_owner: bool) -> Option<(EntityId, i32)> 
     let owner = owner_of(t.ents, t.mob_ref())?;
     let p = t.ents.player(owner)?;
     let entry = if by_owner {
-        p.survival.last_hurt_by_mob
+        // `getLastDamageSource(100)`: hurt lately, by nothing in `#no_wolf_retaliation`.
+        let (kind, at) = p.survival.last_damage?;
+        if t.game_time() - at > 100 || t.env.types.is(kind, tag::NO_WOLF_RETALIATION) {
+            return None;
+        }
+        p.survival
+            .last_hurt_by_mob
+            .and_then(|(by, at)| Some((by?, at)))
     } else {
         p.survival.last_hurt_mob
     }?;
@@ -473,7 +495,7 @@ pub fn drop_leash(ents: &mut Entities, env: &mut Env<'_>, mob: EntityId, drop_it
 /// `spawnAtLocation(level, Items.LEAD)`.
 fn spawn_lead(ents: &Entities, env: &mut Env<'_>, mob: EntityId) {
     if let Some(pos) = ents.store.get(mob).map(|e| e.pos())
-        && let Some(lead) = soulshale_data::registry::ITEM.id("minecraft:lead")
+        && let Some(lead) = soulshale_data::registry::ITEM.id(names::item::LEAD)
     {
         let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
         env.out.push(Effect::DropItem {
@@ -549,7 +571,7 @@ fn shear_equipment(
     super::animal::hurt_held(ents, env, player, hand, 1);
     let height = ents.store.get(target).map_or(0.0, |e| e.dims().height);
     if let Some(m) = ents.mob_mut(target) {
-        m.equipment.set(slot, ItemStack::default());
+        crate::equip::mob_set_slot(m, slot, ItemStack::default()).emit_to(ents, env.out, target);
     }
     let event = crate::game_events::events().shear;
     super::animal::entity_game_event(ents, env, target, event, Some(player));
@@ -654,7 +676,7 @@ pub fn leash_interact(
                     Some(player),
                 );
             }
-            entity_sound(ents, env, target, "minecraft:item.lead.tied");
+            entity_sound(ents, env, target, names::sound_event::ITEM_LEAD_TIED);
             return Interaction::Success;
         }
     }
@@ -668,13 +690,14 @@ pub fn leash_interact(
             .unwrap_or_default()
     };
     let name = crate::item::item_id(&stack).name();
-    if name == "minecraft:shears"
+    if name == names::item::SHEARS
         && shear_off_all_leash_connections(ents, env, target, Some(player))
     {
         super::animal::hurt_held(ents, env, player, hand, 1);
         return Interaction::Success;
     }
-    if name == "minecraft:shears" && !sneaking && shear_equipment(ents, env, player, target, hand) {
+    if name == names::item::SHEARS && !sneaking && shear_equipment(ents, env, player, target, hand)
+    {
         return Interaction::Success;
     }
     if !leashable {
@@ -697,11 +720,11 @@ pub fn leash_interact(
         drop_leash(ents, env, target, drops);
         let event = crate::game_events::events().entity_interact;
         super::animal::entity_game_event(ents, env, target, event, Some(player));
-        entity_sound(ents, env, target, "minecraft:item.lead.untied");
+        entity_sound(ents, env, target, names::sound_event::ITEM_LEAD_UNTIED);
         return Interaction::Success;
     }
     let held_by_player = leash_holder(ents, target).is_some_and(|h| ents.player(h).is_some());
-    if name == "minecraft:lead" && !held_by_player {
+    if name == names::item::LEAD && !held_by_player {
         let close = match (ents.store.get(target), ents.store.get(player)) {
             (Some(a), Some(b)) => a.pos().distance_to_sqr(b.pos()) <= 144.0,
             _ => false,
@@ -716,7 +739,7 @@ pub fn leash_interact(
                 drop_leash(ents, env, target, true);
             }
             set_leashed_to(ents, env, target, player);
-            entity_sound(ents, env, target, "minecraft:item.lead.tied");
+            entity_sound(ents, env, target, names::sound_event::ITEM_LEAD_TIED);
             let creative = ents
                 .player(player)
                 .is_some_and(|p| p.game_mode == GameMode::Creative);
@@ -726,7 +749,7 @@ pub fn leash_interact(
                     Hand::OffHand => crate::inventory::OFFHAND,
                 };
                 if let Some(p) = ents.player_mut(player)
-                    && let Some(s) = p.inventory.get_mut(i)
+                    && let Some(s) = p.inventory.used_mut(i)
                 {
                     s.shrink(1);
                 }
@@ -866,18 +889,18 @@ fn leashed_to_attachable_around(
 pub fn knot_interact(
     ents: &mut Entities,
     env: &mut Env<'_>,
-    discarded: &mut Vec<EntityId>,
+    cx: &mut MobContext,
     player: EntityId,
     knot: EntityId,
     hand: Hand,
     sneaking: bool,
 ) -> Interaction {
     let stack = super::animal::held(ents, player, hand);
-    if soulshale_data::registry::ITEM.name(stack.item) == Some("minecraft:shears")
+    if soulshale_data::registry::ITEM.name(stack.item) == Some(names::item::SHEARS)
         && shear_off_all_leash_connections(ents, env, knot, Some(player))
     {
         super::animal::hurt_held(ents, env, player, hand, 1);
-        discard_if_empty(ents, knot, discarded);
+        discard_if_empty(ents, knot, cx);
         return Interaction::Success;
     }
     let mine = leashed_to_attachable(ents, player, knot);
@@ -901,44 +924,44 @@ pub fn knot_interact(
         let event = crate::game_events::events().block_attach;
         crate::output::game_event(env.out, event, pos, Some(player));
     }
-    entity_sound(ents, env, knot, "minecraft:item.lead.tied");
-    discard_if_empty(ents, knot, discarded);
+    entity_sound(ents, env, knot, names::sound_event::ITEM_LEAD_TIED);
+    discard_if_empty(ents, knot, cx);
     Interaction::Success
 }
 
 /// `LeashFenceKnotEntity.notifyLeasheeRemoved`: a knot nothing is tied to goes.
-fn discard_if_empty(ents: &Entities, knot: EntityId, discarded: &mut Vec<EntityId>) {
+fn discard_if_empty(ents: &Entities, knot: EntityId, cx: &mut MobContext) {
     if !ents.all_leashes().any(|(_, h)| h == knot) {
-        discarded.push(knot);
+        cx.discard_for(knot, remove_cause::DROP);
     }
 }
 
-/// A knot is hit or its fence is gone: it goes (`kill`, `dropItem`: the untie sound). Its
-/// mobs drop their leads in their next `tickLeash` (only with `entityDrops`), see
+/// A knot is hit: it goes (`kill`, `dropItem`: the untie sound). Its mobs drop their leads in their next `tickLeash` (only with `entityDrops`), see
 /// [`tick_leashes`].
-pub fn break_knot(
-    ents: &mut Entities,
-    env: &mut Env<'_>,
-    knot: EntityId,
-    discarded: &mut Vec<EntityId>,
-) {
-    entity_sound(ents, env, knot, "minecraft:item.lead.untied");
-    discarded.push(knot);
+pub fn break_knot(ents: &mut Entities, env: &mut Env<'_>, cx: &mut MobContext, knot: EntityId) {
+    entity_sound(ents, env, knot, names::sound_event::ITEM_LEAD_UNTIED);
+    cx.discard_for(knot, remove_cause::DEATH);
 }
 
 /// `Leashable.tickLeash` of every leashed mob, and knots on fences that are gone. Runs once per
-/// world tick after the entities.
+/// world tick after the entities. `discarded` takes the knots that go, each with its removal
+/// cause.
 pub fn tick_leashes(
     level: &Level,
     ents: &mut Entities,
     env: &mut Env<'_>,
-    discarded: &mut Vec<EntityId>,
+    discarded: &mut Vec<(EntityId, u32)>,
 ) {
     if !ents.kinds.knots.is_empty() {
         // `BlockAttachedEntity.tick`: every 101st tick a knot whose fence is gone breaks
         // (`survives`, `dropItem`).
         let mut gone = Vec::new();
         for (id, k) in ents.all_knots_mut() {
+            // `checkBelowWorld`.
+            if level.below_world(f64::from(k.pos.y)) {
+                discarded.push((id, remove_cause::OUT_OF_WORLD));
+                continue;
+            }
             k.since_check += 1;
             if k.since_check > 100 {
                 k.since_check = 0;
@@ -948,7 +971,8 @@ pub fn tick_leashes(
             }
         }
         for k in gone {
-            break_knot(ents, env, k, discarded);
+            entity_sound(ents, env, k, names::sound_event::ITEM_LEAD_UNTIED);
+            discarded.push((k, remove_cause::DROP));
         }
     }
     // Holders that left the world.
@@ -980,11 +1004,11 @@ pub fn tick_leashes(
         let holders: std::collections::HashSet<EntityId> =
             ents.all_leashes().map(|(_, h)| h).collect();
         for (id, k) in ents.all_knots() {
-            if k.held && !holders.contains(&id) && !discarded.contains(&id) {
+            if k.held && !holders.contains(&id) && !discarded.iter().any(|d| d.0 == id) {
                 empty.push(id);
             }
         }
-        discarded.extend(empty);
+        discarded.extend(empty.into_iter().map(|id| (id, remove_cause::DROP)));
     }
 }
 
@@ -1215,9 +1239,12 @@ fn leash_step(
         .copied()
         .unwrap_or(0.0);
     let (snap, elastic) = leash_distances(ents, id);
-    // `whenLeashedTo`: `PathfinderMob` homes at the holder; a happy ghast holding a
-    // four-point leash shows it (`notifyLeashHolder`).
-    if let Some(m) = ents.mob_mut(id) {
+    // `whenLeashedTo`: `PathfinderMob` homes at the holder (bats, ghasts, slimes, phantoms
+    // leashed by data do not); a happy ghast holding a four-point leash shows it
+    // (`notifyLeashHolder`).
+    if let Some(m) = ents.mob_mut(id)
+        && super::is_pathfinder_mob(m.kind)
+    {
         m.restrict_center = BlockPos::containing(hpos.x, hpos.y, hpos.z);
         m.restrict_radius = elastic as i32 - 1;
     }
@@ -1233,7 +1260,7 @@ fn leash_step(
             env.out,
             None,
             hpos,
-            "minecraft:item.lead.break",
+            names::sound_event::ITEM_LEAD_BREAK,
             SoundSource::Neutral,
             1.0,
             1.0,
@@ -1309,7 +1336,8 @@ pub fn tick_leash(t: &mut Tick<'_, '_>) {
         LeashStep::Close(holder) => {
             // `PathfinderMob.closeRangeLeashBehaviour`: walk to 2 blocks from the holder.
             let kind = t.mob_ref().kind;
-            let stays = !matches!(kind, Kind::Allay | Kind::HappyGhast);
+            let stays =
+                super::is_pathfinder_mob(kind) && !matches!(kind, Kind::Allay | Kind::HappyGhast);
             if stays && !super::animal::is_panicking(t.mob_ref()) {
                 let Some(hpos) = t.ents.store.get(holder).map(|e| e.pos()) else {
                     return;
@@ -1393,3 +1421,6 @@ pub fn tick_boat_leash(level: &Level, ents: &mut Entities, env: &mut Env<'_>, id
         b.fall_distance = 1.0;
     }
 }
+
+#[cfg(test)]
+mod tests;

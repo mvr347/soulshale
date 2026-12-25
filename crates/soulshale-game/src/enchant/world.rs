@@ -7,6 +7,7 @@
 )]
 
 use crate::actions::{Game, LightningActions, SpearActions};
+use soulshale_data::names;
 
 pub use soulshale_gamedata::enchant::world::*;
 
@@ -14,6 +15,7 @@ use crate::level::explosion::{BlockInteraction, CustomExplosion, ExplosionStyle}
 use crate::state::Level;
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_chunk::HeightmapKind;
 use soulshale_data::block::BlockState;
 use soulshale_data::registry::HolderSetRef;
 use soulshale_world::entity::EntityId;
@@ -208,7 +210,7 @@ fn apply_summon(level: &mut Level, a: &EnchantAction, summon: &Summon) -> Option
         summon
             .entities
             .iter()
-            .flat_map(|e| d.holder_set("minecraft:entity_type", e))
+            .flat_map(|e| d.holder_set(names::registry::ENTITY_TYPE, e))
             .filter_map(|id| u16::try_from(id).ok())
             .filter_map(|id| soulshale_data::registry::ENTITY_TYPE.name(id))
             .map(str::to_owned)
@@ -240,21 +242,13 @@ fn apply_summon(level: &mut Level, a: &EnchantAction, summon: &Summon) -> Option
     // `snapTo(..., wrapDegrees(level.getRandom().nextFloat() * 360), 0)`.
     let yaw =
         soulshale_base::math::wrap_degrees_f(RandomSource::next_float(level.random()) * 360.0);
-    if kind == "minecraft:lightning_bolt" {
-        if !Game::may_strike(
-            level,
-            a.pos,
-            false,
-            crate::hooks::codes::lightning_cause::TRIDENT,
-        ) {
-            return None;
-        }
-        let bolt = Game::lightning_spawn(level, a.pos, false);
-        let cause = a.owner.filter(|&o| level.entities.player(o).is_some());
-        if let Some(b) = level.entities.bolt_mut(bolt) {
-            b.cause = cause;
-        }
-        return Some(bolt);
+    if kind == names::entity_type::LIGHTNING_BOLT {
+        let trident = crate::hooks::codes::lightning_cause::TRIDENT;
+        let bolt = crate::lightning::Bolt {
+            by: a.owner.filter(|&o| level.entities.player(o).is_some()),
+            ..crate::lightning::Bolt::of(false, trident)
+        };
+        return Game::strike_at(level, a.pos, bolt);
     }
     let mut nbt = soulshale_nbt::Compound::new();
     nbt.insert("id", kind.as_str());
@@ -310,7 +304,7 @@ fn apply_explode(level: &mut Level, a: &EnchantAction, e: &Explode) {
         let mut ids: Vec<u16> = level.game_data().map_or_else(Vec::new, |d| {
             entries
                 .iter()
-                .flat_map(|x| d.holder_set("minecraft:block", x))
+                .flat_map(|x| d.holder_set(names::registry::BLOCK, x))
                 .filter_map(|id| u16::try_from(id).ok())
                 .collect()
         });
@@ -457,11 +451,20 @@ impl BlockTestExt for BlockTest {
                 entries,
                 level.block(offset(pos, *o)).block().0,
             ),
-            BlockTest::MatchingFluids(o, entries) => Entry::has_fluid(
-                level.game_data(),
-                entries,
-                level.block(offset(pos, *o)).fluid_state().info().fluid,
-            ),
+            BlockTest::MatchingFluids(o, entries, state) => {
+                let fluid = level.block(offset(pos, *o)).fluid_state();
+                Entry::has_fluid(level.game_data(), entries, fluid.info().fluid)
+                    && state.iter().all(|p| p.matches(fluid))
+            }
+            BlockTest::BelowHeightmap(kind) => {
+                // Live chunks keep no generation heightmaps; they count the same blocks.
+                let kind = match kind {
+                    HeightmapKind::WorldSurfaceWg => HeightmapKind::WorldSurface,
+                    HeightmapKind::OceanFloorWg => HeightmapKind::OceanFloor,
+                    kind => *kind,
+                };
+                pos.y < level.heightmap_y(kind, pos)
+            }
             BlockTest::HasSturdyFace(o, d) => {
                 crate::block_types::is_face_sturdy(level.block(offset(pos, *o)), *d)
             }
@@ -487,7 +490,7 @@ impl BlockTestExt for BlockTest {
                     .all(|z| (min[1]..=max[1]).all(|y| t.test(level, pos.offset(x, y, z))))
             }),
             BlockTest::MatchingBiomes(entries) => {
-                const BIOME: &str = "minecraft:worldgen/biome";
+                const BIOME: &str = names::registry::WORLDGEN_BIOME;
                 let Some(name) = level
                     .climate()
                     .map(|c| c.biomes.get(level.biome(pos)).name.clone())

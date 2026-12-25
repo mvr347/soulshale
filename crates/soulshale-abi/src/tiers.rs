@@ -47,7 +47,12 @@ const CORE: &[&str] = &[
 ];
 
 /// The interfaces of [`Tier::Extension`].
-const EXTENSION: &[&str] = &["soulshale.hosting", "soulshale.bedrock", "soulshale.trim"];
+const EXTENSION: &[&str] = &[
+    "soulshale.hosting",
+    "soulshale.bedrock",
+    "soulshale.trim",
+    "soulshale.audio",
+];
 
 /// The functions of [`Tier::Extension`] in interfaces of the other tiers.
 const EXTENSION_FUNCTIONS: &[(&str, &[&str])] = &[
@@ -64,7 +69,10 @@ const EXTENSION_FUNCTIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("soulshale.data", &["server_rule"]),
-    ("soulshale.events", &["take_stages", "fire_voice"]),
+    (
+        "soulshale.events",
+        &["take_stages", "fire_voice", "set_armed"],
+    ),
     ("soulshale.players", &["client"]),
     (
         "soulshale.chunks",
@@ -72,9 +80,11 @@ const EXTENSION_FUNCTIONS: &[(&str, &[&str])] = &[
             "capture",
             "capture_nbt",
             "capture_queued",
+            "capture_read",
             "release_capture",
             "read_queued",
             "write_queued",
+            "packet_data",
         ],
     ),
 ];

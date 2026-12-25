@@ -15,7 +15,7 @@ use std::sync::{Arc, PoisonError};
 
 use soulshale_abi::{self as abi, Status, status};
 
-use crate::{GlobalWorlds, Inner, Plugin, PluginHost, Sender, context};
+use crate::{GlobalWorlds, Inner, Plugin, PluginHost, Sender};
 
 /// Name of the service a plugin that hosts plugins offers to manage them (version 1:
 /// [`ManagerTable`]). Offering it also tells the server that the plugin can be restarted.
@@ -78,6 +78,31 @@ pub(crate) struct Restart {
     running: CheckedMutex<Option<Running>>,
 }
 
+impl Restart {
+    /// The local index of the plugin that is being restarted, and for how long.
+    pub(crate) fn reloading(&self) -> Option<(u32, Duration)> {
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|r| (r.plugin.local, r.started.elapsed()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_for_test(&self, plugin: Arc<Plugin>, started: Instant) {
+        *self.running.lock().unwrap_or_else(PoisonError::into_inner) = Some(Running {
+            plugin,
+            started,
+            status: None,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn end_for_test(&self) {
+        *self.running.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 struct Running {
     plugin: Arc<Plugin>,
     started: Instant,
@@ -88,33 +113,8 @@ struct Running {
 impl Inner {
     /// Drops what a restarted plugin registered; its generators and populators stay.
     fn drop_registrations(&self, local: u32) {
-        if let Some(plugin) = self.plugin(local) {
-            crate::hang_report::remove_plugin(plugin.abi_id);
-            if let Some(server) = self.server() {
-                server.plugin_disabled(plugin.id());
-            }
-        }
-        self.events.remove_plugin(self, local);
-        self.packets.remove(local, None);
-        self.packets.remove_transactions(local, None);
-        self.tasks.drop_plugin(self, local);
-        self.services
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|s| s.plugin != local);
-        self.channels
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(p, _)| *p != local);
-        self.set_hosted(local, Vec::new());
-        let mut permission = self
-            .permission
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        if permission.as_ref().is_some_and(|p| p.plugin == local) {
-            *permission = None;
-        }
-        drop(permission);
+        self.drop_registered(local);
+        self.translations_of_restarted(local);
         self.commands.drop_plugin(local);
     }
 }
@@ -132,14 +132,23 @@ impl PluginHost {
     }
 
     fn manager_table(&self) -> Option<(u32, ManagerTable)> {
+        self.manager_named(MANAGER_SERVICE, None)
+    }
+
+    /// The manager an enabled plugin (`local`, when given) offers as the service `name`.
+    pub(crate) fn manager_named(
+        &self,
+        name: &str,
+        local: Option<u32>,
+    ) -> Option<(u32, ManagerTable)> {
         let services = self
             .inner
             .services
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let service = services
-            .iter()
-            .find(|s| s.name == MANAGER_SERVICE && s.version >= 1)?;
+        let service = services.iter().find(|s| {
+            s.name == name && s.version >= 1 && local.is_none_or(|local| s.plugin == local)
+        })?;
         let plugin = self.inner.plugin(service.plugin)?;
         if !plugin.enabled.load(Ordering::Acquire) {
             return None;
@@ -161,9 +170,19 @@ impl PluginHost {
     /// # Errors
     /// When no plugin offers the manager or it refused the request.
     pub fn manage(&self, op: u32, name: &str, sender: &Sender) -> Result<(), String> {
-        let (local, table) = self
+        let manager = self
             .manager_table()
             .ok_or("no plugin manages plugins on this server")?;
+        self.ask_manager(manager, op, name, sender)
+    }
+
+    pub(crate) fn ask_manager(
+        &self,
+        (local, table): (u32, ManagerTable),
+        op: u32,
+        name: &str,
+        sender: &Sender,
+    ) -> Result<(), String> {
         let plugin = self
             .inner
             .plugin(local)
@@ -225,13 +244,9 @@ impl PluginHost {
         }
         worlds.lend();
         inner.plugin_state(&plugin, false);
-        {
-            let mut ctx = context::CallCtx::lifecycle(worlds, &plugin);
-            log::info!("Disabling plugin {id} for a reload");
-            // SAFETY: validated entry; the context lives for the call.
-            plugin.call("disable", || unsafe { (plugin.info.disable)(ctx.as_raw()) });
-        }
-        plugin.enabled.store(false, Ordering::Release);
+        log::info!("Disabling plugin {id} for a reload");
+        plugin.call_disable(worlds);
+        plugin.stop("it is being reloaded");
         inner.drop_registrations(plugin.local);
         inner.restarting.store(plugin.local + 1, Ordering::Release);
         let host = Arc::clone(inner);
@@ -274,20 +289,11 @@ impl PluginHost {
         let id = plugin.id().to_owned();
         let loaded = running.status.unwrap_or(status::ERROR);
         let result = if loaded == status::OK {
+            plugin.set_stopped(None);
             plugin.enabled.store(true, Ordering::Release);
             worlds.lend();
-            let mut ctx = context::CallCtx::lifecycle(worlds, &plugin);
-            // SAFETY: validated entry; the context lives for the call.
-            let enabled = plugin.call("enable", || unsafe { (plugin.info.enable)(ctx.as_raw()) });
+            let enabled = inner.call_enable(&plugin, worlds);
             if enabled == status::OK {
-                log::info!(
-                    "{} plugin {} {}",
-                    crate::console::success("Enabled"),
-                    crate::console::name(&id),
-                    plugin.manifest.version
-                );
-                drop(ctx);
-                inner.plugin_state(&plugin, true);
                 Ok(())
             } else {
                 Err(format!("enabling it failed (status {enabled})"))
@@ -297,7 +303,7 @@ impl PluginHost {
         };
         if let Err(e) = &result {
             log::error!("Reloading plugin {id} failed: {e}; it is disabled");
-            plugin.enabled.store(false, Ordering::Release);
+            plugin.stop(e.clone());
             inner.drop_registrations(plugin.local);
         }
         Some(RestartDone {

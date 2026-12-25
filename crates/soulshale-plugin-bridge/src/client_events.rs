@@ -1,11 +1,12 @@
 //! The plugins' say on connections and commands (`soulshale.events` 1.3): where a joining
 //! player appears, closed connections, console and RCON commands, unknown commands.
 
+use soulshale_data::names;
 use std::borrow::Cow;
 
 use soulshale_abi::events::event;
 use soulshale_base::Vec3;
-use soulshale_plugin_host::{GameEvent, Location, NewText};
+use soulshale_plugin_host::{GameEvent, GlobalWorlds, Location, NewText};
 use soulshale_protocol::text::Component;
 
 use super::player_events::{is_empty, new_component};
@@ -49,7 +50,7 @@ pub fn spawn_location(
     let mut ev = GameEvent {
         kind: event::PLAYER_SPAWN_LOCATION,
         entity: uuid,
-        entity_type: "minecraft:player",
+        entity_type: names::entity_type::PLAYER,
         key: name,
         flags: u32::from(saved.is_none()),
         to: from,
@@ -57,7 +58,7 @@ pub fn spawn_location(
     };
     host.game_event(None, &mut ev);
     let to = ev.to;
-    if to == from || !to.pos.iter().all(|v| v.is_finite() && v.abs() < 3.0e7) {
+    if to == from || !super::bounds::valid_position(to.pos) {
         return None;
     }
     let world = u16::try_from(to.world).ok().map(WorldId)?;
@@ -85,8 +86,12 @@ pub fn spawn_location(
 }
 
 /// Paper's `PlayerConnectionCloseEvent` (`PLAYER_CONNECTION_CLOSE`): a player who joined is
-/// gone from the player list.
-pub fn connection_close(global: &dyn PluginFrame, entry: &PlayerEntry) {
+/// gone from the player list. `worlds` are the worlds the caller has lent to the handlers.
+pub fn connection_close(
+    global: &dyn PluginFrame,
+    entry: &PlayerEntry,
+    worlds: Option<&mut dyn GlobalWorlds>,
+) {
     let host = &global.plugin().plugins;
     if !host.wants(event::PLAYER_CONNECTION_CLOSE) {
         return;
@@ -94,34 +99,73 @@ pub fn connection_close(global: &dyn PluginFrame, entry: &PlayerEntry) {
     let mut ev = GameEvent {
         kind: event::PLAYER_CONNECTION_CLOSE,
         entity: entry.uuid.0,
-        entity_type: "minecraft:player",
+        entity_type: names::entity_type::PLAYER,
         key: &entry.name,
         text: &entry.ip,
         ..GameEvent::default()
     };
-    host.game_event(None, &mut ev);
+    match worlds {
+        Some(worlds) => host.menu_event(worlds, &mut ev),
+        None => host.game_event(None, &mut ev),
+    };
 }
 
 /// Bukkit's `ServerCommandEvent` and `RemoteServerCommandEvent` (`SERVER_COMMAND`): the
-/// command line that runs, `None` when a plugin cancelled it.
+/// command line that runs, `None` when a plugin cancelled it. `address` and `answer` are the
+/// RCON client's address and the id of its answer.
 pub fn server_command<'a>(
     global: &dyn PluginFrame,
     sender: u32,
-    address: &str,
+    (address, answer): (&str, u64),
     command: &'a str,
 ) -> Option<Cow<'a, str>> {
-    let host = &global.plugin().plugins;
-    if !host.wants(event::SERVER_COMMAND) {
-        return Some(Cow::Borrowed(command));
-    }
-    let mut ev = GameEvent {
+    let ev = GameEvent {
         kind: event::SERVER_COMMAND,
         cause: sender,
         key: address,
-        text: command,
+        value: answer.cast_signed(),
         ..GameEvent::default()
     };
-    host.game_event(None, &mut ev);
+    fire_server_command(global, None, ev, command)
+}
+
+/// Paper's `ServerCommandEvent` of a command block or command block minecart
+/// (`BaseCommandBlock.performCommand`; `BLOCK_COMMAND`) in `world`, whose level the handlers
+/// read: `pos` the block's corner or the minecart's position, `minecart` its UUID (0 for a
+/// block). The command line that runs, `None` when a plugin cancelled it.
+pub fn block_command<'a>(
+    global: &dyn PluginFrame,
+    world: (&mut dyn soulshale_plugin_host::api::World, WorldId),
+    (pos, minecart): ([f64; 3], u128),
+    command: &'a str,
+) -> Option<Cow<'a, str>> {
+    let (view, id) = world;
+    let ev = GameEvent {
+        kind: event::BLOCK_COMMAND,
+        entity: minecart,
+        to: Location {
+            world: u32::from(id.0),
+            pos,
+            yaw: 0.0,
+            pitch: 0.0,
+        },
+        ..GameEvent::default()
+    };
+    fire_server_command(global, Some(view), ev, command)
+}
+
+fn fire_server_command<'a: 'b, 'b>(
+    global: &dyn PluginFrame,
+    world: Option<&mut dyn soulshale_plugin_host::api::World>,
+    mut ev: GameEvent<'b>,
+    command: &'a str,
+) -> Option<Cow<'a, str>> {
+    let host = &global.plugin().plugins;
+    if !host.wants(ev.kind) {
+        return Some(Cow::Borrowed(command));
+    }
+    ev.text = command;
+    host.game_event(world, &mut ev);
     if ev.cancelled {
         return None;
     }
@@ -136,10 +180,12 @@ pub fn server_command<'a>(
 pub use soulshale_command_exec::UnknownCommand as UnknownCommandMessage;
 
 /// Bukkit's `UnknownCommandEvent` (`UNKNOWN_COMMAND`) for a command no command of the tree
-/// matched, with Vanilla's error `message`.
+/// matched, with Vanilla's error `message`; `world` is the command's world for the handlers,
+/// `answer` the id of the RCON answer its output goes to (0: none).
 pub fn unknown_command(
     global: &dyn PluginFrame,
-    player: Option<u128>,
+    world: Option<&mut dyn soulshale_plugin_host::api::World>,
+    (player, answer): (Option<u128>, u64),
     command: &str,
     message: &Component,
 ) -> UnknownCommandMessage {
@@ -151,15 +197,37 @@ pub fn unknown_command(
     let mut ev = GameEvent {
         kind: event::UNKNOWN_COMMAND,
         entity: player.unwrap_or(0),
-        entity_type: "minecraft:player",
+        entity_type: names::entity_type::PLAYER,
         key: command,
         text: &json,
+        value: answer.cast_signed(),
         ..GameEvent::default()
     };
-    host.game_event(None, &mut ev);
+    host.game_event(world, &mut ev);
     match ev.text_out {
         None => UnknownCommandMessage::Vanilla,
         Some(text) if is_empty(&text) => UnknownCommandMessage::Hidden,
         Some(text) => UnknownCommandMessage::Plugin(Box::new(new_component(&text))),
     }
+}
+
+/// Paper's `AsyncChatCommandDecorateEvent` (`COMMAND_MESSAGE`) of the `message` a command sends as
+/// the `player` it runs as; `world` is the command's world for the handlers. The message a plugin
+/// put in its place.
+pub fn command_message(
+    global: &dyn PluginFrame,
+    world: &mut dyn soulshale_plugin_host::api::World,
+    player: Option<u128>,
+    message: &Component,
+) -> Option<Component> {
+    let json = message.to_json_string();
+    let mut ev = GameEvent {
+        kind: event::COMMAND_MESSAGE,
+        entity: player.unwrap_or(0),
+        entity_type: names::entity_type::PLAYER,
+        text: &json,
+        ..GameEvent::default()
+    };
+    global.plugin().plugins.game_event(Some(world), &mut ev);
+    ev.text_out.map(|text| new_component(&text))
 }

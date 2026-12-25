@@ -23,6 +23,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use soulshale_base::ChunkPos;
 
+use crate::ChunkStatus;
 use crate::slots::{ProtoChunk, WorldInfo};
 
 /// A dimension of the server (process-local index). One store instance serves one dimension;
@@ -341,18 +342,28 @@ impl<T> Decoded<T> {
     }
 }
 
-/// The error of a chunk record that a codec refuses because it is too old to upgrade (written
-/// by a Minecraft version before the oldest one the codec upgrades). Unlike an unreadable
-/// record, its chunk is never generated again and never saved over it: the world keeps it
-/// unloaded until the world is upgraded by a Minecraft version that can.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Decoded<ProtoChunk> {
+    /// What [`ChunkCodec::stored_status`] says of the record this chunk was decoded from.
+    pub fn stored_status(&self) -> ChunkStatus {
+        if self.value.biome_retrogen && !self.upgraded {
+            self.value.status.min(ChunkStatus::Biomes)
+        } else {
+            self.value.status
+        }
+    }
+}
+
+/// The error of an old chunk record that a codec does not upgrade (from a Minecraft version it
+/// does not cover, or with content it cannot convert safely). Its chunk is never generated
+/// again and never saved over it: the world keeps it unloaded, the record stays as it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TooOldRecord {
     /// The record's chunk.
     pub pos: ChunkPos,
     /// The record's `DataVersion` (0 if missing).
     pub data_version: i64,
-    /// The oldest data version the codec upgrades.
-    pub oldest: i32,
+    /// Why it is not upgraded.
+    pub reason: String,
 }
 
 impl TooOldRecord {
@@ -371,8 +382,8 @@ impl std::fmt::Display for TooOldRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "chunk {}, {} has data version {}, older than {} (the oldest this server upgrades)",
-            self.pos.x, self.pos.z, self.data_version, self.oldest
+            "chunk {}, {} has data version {} and is not upgraded: {}",
+            self.pos.x, self.pos.z, self.data_version, self.reason
         )
     }
 }
@@ -381,7 +392,7 @@ impl std::error::Error for TooOldRecord {}
 
 /// Turns chunk records into chunks and back (one per world format). Runs on the compute pool;
 /// version upgrades live here: a decoded record says whether it was upgraded ([`Decoded`]).
-/// Records too old to upgrade fail with a [`TooOldRecord`] error.
+/// Old records that are not upgraded fail with a [`TooOldRecord`] error.
 pub trait ChunkCodec: Send + Sync {
     /// Decodes a chunk record.
     fn decode(
@@ -390,6 +401,24 @@ pub trait ChunkCodec: Send + Sync {
         meta: &RecordMeta,
         bytes: &[u8],
     ) -> io::Result<Decoded<ProtoChunk>>;
+
+    /// The status up to which a chunk record is generated, for callers that need nothing else of
+    /// it when the store does not know it ([`RecordMeta::STATUS_UNKNOWN`]): the status
+    /// [`ChunkCodec::decode`] gives, but a record of the current version whose biomes per block
+    /// are still to be made ([`ProtoChunk::biome_retrogen`]) is only at
+    /// [`ChunkStatus::Biomes`]. A finished chunk of an older version is `Full`: loading it makes
+    /// its biomes per block, nothing of it is generated. Fails like `decode` on records too old
+    /// or too new and never changes, copies or moves the record. Default: decodes the chunk;
+    /// formats override it to read only the status.
+    fn stored_status(
+        &self,
+        pos: ChunkPos,
+        meta: &RecordMeta,
+        bytes: &[u8],
+    ) -> io::Result<ChunkStatus> {
+        self.decode(pos, meta, bytes)
+            .map(|chunk| chunk.stored_status())
+    }
 
     /// Encodes a chunk into a record.
     fn encode(&self, chunk: &ProtoChunk) -> io::Result<(RecordMeta, Arc<[u8]>)>;

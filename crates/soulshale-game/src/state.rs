@@ -1,10 +1,12 @@
 //! Stored world data and the callback signatures it owns. Gameplay implements the operations.
 
+pub(crate) mod acting;
 pub(crate) mod advancements;
 pub(crate) mod block;
 pub(crate) mod callback;
 pub(crate) mod context;
 pub(crate) mod crossbow;
+pub(crate) mod cut;
 pub(crate) mod damage;
 pub(crate) mod decoration;
 pub(crate) mod effect;
@@ -49,6 +51,7 @@ impl callback::WorldTypes for callback::World {
     type Survival = survival::player::Survival;
     type Env<'a> = context::Env<'a>;
     type MobContext = context::MobContext;
+    type Stand = player::lent::Stand;
 
     fn entities(level: &Level) -> &Entities {
         &level.entities

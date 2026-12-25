@@ -1,6 +1,7 @@
 //! Igloos (`IglooStructure`, `IglooPieces`): the igloo, optionally a ladder shaft and a
 //! basement laboratory.
 
+use soulshale_data::names;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -13,6 +14,7 @@ use soulshale_nbt::Compound;
 
 use crate::Error;
 use crate::structure::piece::{PieceContext, set_loot_table};
+use crate::structure::placed::Settled;
 use crate::structure::structure::on_top_of_chunk_center;
 use crate::structure::{
     GenerationContext, GenerationStub, PieceBase, PieceSettings, StructureParser, StructurePiece,
@@ -25,7 +27,7 @@ use crate::template::{
 };
 
 /// `BuiltInLootTables.IGLOO_CHEST`.
-const LOOT_TABLE: &str = "minecraft:chests/igloo_chest";
+const LOOT_TABLE: &str = names::loot_table::CHESTS_IGLOO_CHEST;
 
 /// The three igloo templates with their rotation pivot and offset (`PIVOTS`, `OFFSETS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,9 +45,9 @@ impl IglooPart {
 
     fn name(self) -> &'static str {
         match self {
-            Self::Top => "minecraft:igloo/top",
-            Self::Ladder => "minecraft:igloo/middle",
-            Self::Laboratory => "minecraft:igloo/bottom",
+            Self::Top => names::structure::IGLOO_TOP,
+            Self::Ladder => names::structure::IGLOO_MIDDLE,
+            Self::Laboratory => names::structure::IGLOO_BOTTOM,
         }
     }
 
@@ -147,7 +149,7 @@ impl IglooPiece {
         let position = position.offset(offset.x, offset.y - depth, offset.z);
         Self {
             template: TemplatePiece::new(
-                "minecraft:iglu",
+                names::worldgen::structure_piece::IGLU,
                 0,
                 part.name().to_owned(),
                 template,
@@ -168,6 +170,11 @@ impl StructurePiece for IglooPiece {
         &mut self.template.base
     }
 
+    /// Every placement moves the piece to the ground of its entrance.
+    fn height_settled(&self) -> bool {
+        false
+    }
+
     /// `addAdditionalSaveData`.
     fn additional_save_data(&self) -> Option<Compound> {
         Some(
@@ -186,7 +193,7 @@ impl StructurePiece for IglooPiece {
     }
 
     fn post_process(
-        &mut self,
+        &self,
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &mut BoundingBox,
         _chunk_pos: ChunkPos,
@@ -203,17 +210,26 @@ impl StructurePiece for IglooPiece {
         let height = ctx
             .level
             .height_at(HeightmapKind::WorldSurfaceWg, entrance.x, entrance.z);
-        let old_position = self.template.template_position;
-        self.template.template_position = old_position.offset(0, height - 90 - 1, 0);
+        // Vanilla moves `templatePosition` while it places the piece and back after it; only the
+        // box stays where it was placed.
+        let generated = self.template.template_position;
+        let position = generated.offset(0, height - 90 - 1, 0);
+        self.template.base.placed.settle(Settled {
+            height: generated.y,
+            ..self.template.settled_at(position)
+        });
         self.template
-            .place(ctx, chunk_bb, reference, |marker, pos, ctx, _| {
+            .place(ctx, chunk_bb, position, reference, |marker, pos, ctx, _| {
                 // `handleDataMarker`.
                 if marker == "chest" {
                     ctx.level.set_block_and_update(pos, BlockState::AIR);
                     let below = pos.relative(Direction::Down);
                     if matches!(
                         ctx.level.block_entity_id(below),
-                        Some("minecraft:chest" | "minecraft:trapped_chest")
+                        Some(
+                            names::block_entity_type::CHEST
+                                | names::block_entity_type::TRAPPED_CHEST
+                        )
                     ) {
                         let seed = ctx.random.next_long();
                         set_loot_table(ctx.level, below, LOOT_TABLE, seed);
@@ -222,14 +238,13 @@ impl StructurePiece for IglooPiece {
             });
         if self.part == IglooPart::Top {
             let relative = Template::calculate_relative_position(&place, BlockPos::new(3, 0, 5));
-            let trap_door = offset_by(self.template.template_position, relative);
+            let trap_door = offset_by(position, relative);
             let below = ctx.level.block(trap_door.relative(Direction::Down));
             if !below.is_air() && below.block() != ids::LADDER {
                 ctx.level
                     .set_block_and_update(trap_door, ids::SNOW_BLOCK.default_state());
             }
         }
-        self.template.template_position = old_position;
     }
 }
 

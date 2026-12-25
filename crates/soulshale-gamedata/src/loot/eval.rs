@@ -1,12 +1,13 @@
 //! Evaluation of tables, pools, entries and conditions.
 
 use super::{
-    Candidate, Cond, EntityTarget, Entry, EntryKind, Eval, FloatRange, Func, IntRange,
-    ItemPredicate, ItemSet, Leaf, MAX_DEPTH, Pool, Table, TableRef, all_component_types,
+    CONTENTS_OVERFLOW, Candidate, Cond, EntityTarget, Entry, EntryKind, Eval, FloatRange, Func,
+    IntRange, ItemPredicate, ItemSet, Leaf, MAX_DEPTH, Pool, Table, TableRef, all_component_types,
     any_enchantment, block_matches, entry_weight,
 };
 use soulshale_base::Vec3;
 use soulshale_data::item::ITEMS;
+use soulshale_data::names;
 use soulshale_protocol::item::ItemStack;
 
 impl<'t> Eval<'t, '_> {
@@ -197,6 +198,17 @@ impl<'t> Eval<'t, '_> {
         }
     }
 
+    /// After a failed evaluation: drops what it put out since `mark` and gives the error
+    /// ([`CONTENTS_OVERFLOW`]), where Vanilla's evaluation throws.
+    pub(super) fn drop_failed(&mut self, mark: usize) -> Result<(), String> {
+        if !self.failed {
+            return Ok(());
+        }
+        log::warn!("loot: {CONTENTS_OVERFLOW}; the evaluation drops nothing");
+        self.out.truncate(mark);
+        Err(CONTENTS_OVERFLOW.to_owned())
+    }
+
     /// `LootPoolEntry.createItemStack`.
     pub(super) fn create(
         &mut self,
@@ -261,6 +273,9 @@ impl<'t> Eval<'t, '_> {
             if let Some(&f) = self.post.get(i) {
                 self.apply(game_data, f, &mut stack);
             }
+        }
+        if self.failed {
+            return;
         }
         if stack.is_empty() {
             if self.keep_empty {
@@ -342,9 +357,7 @@ impl<'t> Eval<'t, '_> {
             Cond::ThisPresent => {
                 self.ctx.this_present || self.ctx.this_entity.is_some() || self.ctx.entity.is_some()
             }
-            Cond::Entity(target, p, full) => {
-                self.test_entity(game_data, *target, p, full.as_deref())
-            }
+            Cond::Entity(target, p, full) => self.test_entity(*target, p, full.as_deref()),
             Cond::KilledByPlayer => self
                 .ctx
                 .entity
@@ -410,11 +423,7 @@ impl<'t> Eval<'t, '_> {
                 }
             }
             Cond::Scores(target, scores) => self.test_scores(game_data, *target, scores),
-            Cond::DamageSource(p) => self.ctx.entity.is_some_and(|e| {
-                e.source
-                    .as_ref()
-                    .is_some_and(|s| p.test(game_data, s, e.types, e.tags))
-            }),
+            Cond::DamageSource(p) => self.test_damage_source(p),
             Cond::EnchantedChance {
                 enchantment,
                 unenchanted,
@@ -443,7 +452,6 @@ impl<'t> Eval<'t, '_> {
     /// `entity_properties` ([`Cond::Entity`]).
     fn test_entity(
         &self,
-        game_data: Option<&crate::GameData>,
         target: EntityTarget,
         p: &crate::predicate::EntityPredicate,
         full: Option<&crate::advancements::predicate::EntityPredicate>,
@@ -464,7 +472,26 @@ impl<'t> Eval<'t, '_> {
             EntityTarget::AttackingPlayer => e.last_damage_player,
             EntityTarget::TargetEntity | EntityTarget::InteractingEntity => None,
         };
-        p.test(game_data, facts.as_ref(), e.tags)
+        p.test(facts.as_ref(), e.tags, None)
+    }
+
+    /// `damage_source_properties` ([`Cond::DamageSource`]).
+    fn test_damage_source(&self, p: &super::DamageSourceCheck) -> bool {
+        // The light predicate fails for an entity the source lacks (`/loot … kill`: magic
+        // damage without the attackers of the context), so the full ones see those it has.
+        let full = |p: &Option<crate::advancements::predicate::EntityPredicate>, target| {
+            p.as_ref()
+                .is_none_or(|p| match (self.ctx.world, self.ctx.entity_of(target)) {
+                    (Some(world), Some(id)) => world.entity_matches(id, p, self.ctx.origin),
+                    _ => false,
+                })
+        };
+        self.ctx.entity.is_some_and(|e| {
+            e.source
+                .as_ref()
+                .is_some_and(|s| p.light.test(s, e.types, e.tags, None))
+        }) && full(&p.direct, EntityTarget::DirectAttacker)
+            && full(&p.cause, EntityTarget::Attacker)
     }
 
     /// `time_check` ([`Cond::Time`]).
@@ -603,7 +630,7 @@ impl<'t> Eval<'t, '_> {
                 let stored = soulshale_item::item::stored_enchantments(stack);
                 p.stored_enchantments.iter().all(|e| match &e.enchantments {
                     Some(ids) => ids.iter().any(|id| {
-                        let ids = (self.ctx.holder_set)("minecraft:enchantment", id);
+                        let ids = (self.ctx.holder_set)(names::registry::ENCHANTMENT, id);
                         stored
                             .iter()
                             .any(|(s, level)| ids.contains(s) && e.levels.matches(*level))
@@ -615,7 +642,7 @@ impl<'t> Eval<'t, '_> {
 
     /// The level of the enchantment `name` in the stack's `enchantments`.
     pub(super) fn stack_enchantment_level(&self, stack: &ItemStack, name: &str) -> i32 {
-        let ids = (self.ctx.holder_set)("minecraft:enchantment", name);
+        let ids = (self.ctx.holder_set)(names::registry::ENCHANTMENT, name);
         soulshale_item::item::enchantments(stack)
             .into_iter()
             .find(|(e, _)| ids.contains(e))
@@ -627,7 +654,7 @@ impl<'t> Eval<'t, '_> {
         match options {
             Some(entries) => entries
                 .iter()
-                .flat_map(|e| (self.ctx.holder_set)("minecraft:enchantment", e))
+                .flat_map(|e| (self.ctx.holder_set)(names::registry::ENCHANTMENT, e))
                 .collect(),
             None => self.ctx.enchanting.map_or_else(Vec::new, |e| {
                 (0..e.list.len())

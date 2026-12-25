@@ -19,8 +19,8 @@ use std::sync::Arc;
 use soulshale_abi::{Status, Vec3, WorldHandle, status};
 use soulshale_plugin_host::api::{self, Owned, Subject};
 use soulshale_plugin_host::{
-    GlobalSnapshot, GlobalWorlds, GlobalWrite, PluginHost, ServerHost, Settings, Snapshot,
-    SnapshotPlayer, SnapshotWorld, WorldCreator,
+    EventWorlds, GlobalSnapshot, GlobalWorlds, GlobalWrite, PluginHost, ServerHost, Settings,
+    Snapshot, SnapshotPlayer, SnapshotWorld, WorldCreator,
 };
 
 /// The one player.
@@ -66,6 +66,7 @@ fn snapshot(tick: u64) -> Snapshot {
             dimension: "minecraft:overworld".to_owned(),
             folder: "world".to_owned(),
             dimension_dir: "world/dimensions/minecraft/overworld".to_owned(),
+            uid: 1,
             dimension_type: "minecraft:overworld".to_owned(),
             min_y: -64,
             height: 384,
@@ -131,6 +132,7 @@ impl api::PlayersRead for MiniWorld {}
 impl api::PlayersWrite for MiniWorld {}
 impl api::RaidsRead for MiniWorld {}
 impl api::RaidsWrite for MiniWorld {}
+impl api::FakePlayersWorld for MiniWorld {}
 impl api::RecipesRead for MiniWorld {}
 impl api::RecipesWrite for MiniWorld {}
 impl api::StructuresRead for MiniWorld {}
@@ -186,7 +188,12 @@ fn main() {
 
     let mut world = MiniWorld;
     host.enable_all(&mut Worlds(&mut world));
-    if let Some(text) = host.player_join(&mut world, PLAYER, NAME, r#"{"text":"Alex joined"}"#) {
+    if let Some(text) = host.player_join(
+        EventWorlds::Own(Some(&mut world)),
+        PLAYER,
+        NAME,
+        r#"{"text":"Alex joined"}"#,
+    ) {
         println!("join message: {text:?}");
     }
     for tick in 1..=40 {
@@ -198,7 +205,13 @@ fn main() {
         server.take_writes().into_iter().for_each(apply);
         server.publish(snapshot(tick));
     }
-    let chat = host.player_chat(Some(&mut world), PLAYER, NAME, "hello");
+    let chat = host.player_chat(
+        EventWorlds::Own(Some(&mut world)),
+        PLAYER,
+        NAME,
+        "hello",
+        &[PLAYER],
+    );
     println!("chat: {chat:?}");
     host.disable_all(&mut Worlds(&mut world));
     server.take_writes().into_iter().for_each(apply);

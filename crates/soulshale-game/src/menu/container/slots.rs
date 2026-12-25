@@ -1,6 +1,7 @@
 //! The slot behaviour of container menus (`MenuSlots`): access, placement, pickup and quick moves.
 
 use super::super::{ClickContext, MenuSlots, MenuState};
+use super::kind::Screen;
 use super::{ContainerView, MenuKind, Source, Storage, data, is_shulker_box, slot_item};
 use crate::advancements::award::Award;
 use crate::block::container as blocks;
@@ -45,6 +46,48 @@ impl crate::hooks::LentMenu for ContainerView<'_> {
     fn level_mut(&mut self) -> Option<&mut crate::state::Level> {
         Some(self.level)
     }
+
+    fn play(&self) -> Option<&dyn crate::hooks::LentPlay> {
+        self.level.entities.acting.is_some().then_some(self)
+    }
+
+    fn play_mut(&mut self) -> Option<&mut dyn crate::hooks::LentPlay> {
+        self.level.entities.acting.is_some().then_some(self)
+    }
+}
+
+impl crate::hooks::acting::ActingMenu for ContainerView<'_> {
+    const MENU_OUT: bool = true;
+
+    fn world(&self) -> (&crate::state::Level, &PlayerInventory) {
+        (self.level, self.inv)
+    }
+
+    fn world_mut(&mut self) -> (&mut crate::state::Level, &mut PlayerInventory) {
+        (self.level, self.inv)
+    }
+
+    fn lay_menu_back(&mut self) {
+        let none = super::no_menu();
+        self.inv.container = Some(Box::new(std::mem::replace(self.menu, none)));
+    }
+
+    // It cannot close meanwhile (`Entities::menu_in_use`).
+    fn take_menu_again(&mut self) {
+        if let Some(menu) = self.inv.container.take() {
+            *self.menu = *menu;
+        }
+    }
+}
+
+impl ContainerView<'_> {
+    /// The result slots whose `remove` counts (`ResultSlot`, `FurnaceResultSlot`).
+    fn counts_removed(&self, slot: usize) -> bool {
+        matches!(
+            (self.menu.kind, slot),
+            (MenuKind::Crafting, 0) | (MenuKind::Furnace(_), 2)
+        )
+    }
 }
 
 impl MenuSlots for ContainerView<'_> {
@@ -60,8 +103,19 @@ impl MenuSlots for ContainerView<'_> {
         self.menu.slot_count()
     }
 
+    fn trigger_slot_listeners(&mut self) {
+        if self.menu.kind == MenuKind::Crafter {
+            self.crafter_slots_changed();
+        }
+    }
+
     fn item(&self, slot: usize) -> &ItemStack {
-        slot_item(self.menu, self.inv, self.level, slot)
+        slot_item(
+            self.menu,
+            self.inv,
+            (self.level, &self.level.entities),
+            slot,
+        )
     }
 
     fn item_mut(&mut self, slot: usize) -> Option<&mut ItemStack> {
@@ -127,7 +181,16 @@ impl MenuSlots for ContainerView<'_> {
                 }
             }
             Some(Source::Inv(i)) => self.inv.set(i, stack),
-            Some(Source::CrafterResult) | None => {}
+            // `ResultContainer.setItem`: the next broadcast finds it changed and computes the
+            // result again, which nobody hears of without listening plugins.
+            Some(Source::CrafterResult) => {
+                if !self.menu.crafter_seen.is_empty()
+                    && let Some(result) = self.crafter_result_mut()
+                {
+                    *result = stack;
+                }
+            }
+            None => {}
         }
     }
 
@@ -136,6 +199,23 @@ impl MenuSlots for ContainerView<'_> {
             (self.menu.storage, self.menu.source(slot))
         {
             self.mount_before_set_by_player(id, i, stack, previous);
+        }
+    }
+
+    fn container_set_item(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        slot: usize,
+        stack: ItemStack,
+    ) {
+        // A workstation's input container calls `slotsChanged` from its own `setItem`
+        // (`set_item` runs `workstation_changed`), a merchant's `updateSellItem` for a payment
+        // slot; `Slot.setChanged` would run them again (and a merchant's would compute the
+        // result a plugin just wrote anew).
+        let own_reaction = self.menu.kind.is_workstation() || self.menu.kind == MenuKind::Merchant;
+        self.set_item(game_data, slot, stack);
+        if !own_reaction {
+            self.set_changed(game_data, slot);
         }
     }
 
@@ -219,6 +299,9 @@ impl MenuSlots for ContainerView<'_> {
         {
             return self.merchant_remove(i, amount);
         }
+        if self.counts_removed(slot) {
+            self.menu.remove_count += amount.min(self.item(slot).count);
+        }
         // `ResultContainer.removeItem`: the whole stack, whatever the amount.
         let amount = if self.result_container(slot) {
             i32::MAX
@@ -248,7 +331,12 @@ impl MenuSlots for ContainerView<'_> {
         let Some(Source::Container(i)) = source else {
             return true;
         };
-        match self.menu.kind {
+        if let MenuKind::Screen(screen) = self.menu.kind
+            && screen.takes_all()
+        {
+            return true;
+        }
+        match self.menu.kind.shown() {
             // `ShulkerBoxSlot`: `canFitInsideContainerItems`.
             MenuKind::ShulkerBox => !is_shulker_box(stack),
             MenuKind::Crafting => i != 0,
@@ -284,15 +372,34 @@ impl MenuSlots for ContainerView<'_> {
     }
 
     fn slot_max(&self, slot: usize) -> i32 {
-        match (self.menu.kind, self.menu.source(slot)) {
+        match (self.menu.kind.shown(), self.menu.source(slot)) {
             (MenuKind::BrewingStand, Some(Source::Container(0..=2)))
             | (
                 MenuKind::Enchantment | MenuKind::Lectern | MenuKind::Beacon,
                 Some(Source::Container(0)),
             )
             | (MenuKind::Mount { .. }, Some(Source::Container(0..=1))) => 1,
-            _ => super::super::CONTAINER_MAX,
+            _ => self.container_max(slot),
         }
+    }
+
+    /// The container's own limit, which a plugin may have set.
+    fn container_max(&self, slot: usize) -> i32 {
+        if let Some(Source::Container(i)) = self.menu.source(slot)
+            && let Some(shared) = self.menu.shared_store(i)
+        {
+            return i32::try_from(shared.max_stack()).unwrap_or(i32::MAX);
+        }
+        let block = match (self.menu.source(slot), self.menu.storage) {
+            (Some(Source::Container(_)), Storage::Block(p)) => crate::block::ContainerRef::Block(p),
+            (Some(Source::Container(_)), Storage::Double(a, b)) => {
+                crate::block::ContainerRef::Double(a, b)
+            }
+            _ => return super::super::CONTAINER_MAX,
+        };
+        block
+            .max_stack_override(self.level)
+            .unwrap_or(super::super::CONTAINER_MAX)
     }
 
     fn may_pickup(&self, game_data: Option<&soulshale_gamedata::GameData>, slot: usize) -> bool {
@@ -327,7 +434,7 @@ impl MenuSlots for ContainerView<'_> {
         }
         if let (MenuKind::BrewingStand, Some(Source::Container(0..=2)))
         | (MenuKind::Enchantment | MenuKind::Beacon, Some(Source::Container(0))) =
-            (self.menu.kind, self.menu.source(slot))
+            (self.menu.kind.shown(), self.menu.source(slot))
         {
             return 1;
         }
@@ -370,17 +477,12 @@ impl MenuSlots for ContainerView<'_> {
                 self.workstation_take(game_data, ctx, drops);
             }
             (MenuKind::Crafting, 0) => {
-                // `ResultSlot.checkTakeAchievements` → `onCraftedBy` → `onCraftedPostProcess`.
-                crate::map::on_crafted(self.level, taken);
-                self.take_crafted(game_data, taken, ctx, drops);
+                crate::inventory::crafting::on_take(game_data, self, taken, ctx, drops);
             }
             (MenuKind::Furnace(_), 2) => {
-                let count = if std::mem::take(&mut self.menu.quick_crafted) {
-                    0
-                } else {
-                    taken.count
-                };
-                self.furnace_take(game_data, taken.item, count);
+                let item = if taken.is_empty() { 0 } else { taken.item };
+                let count = std::mem::take(&mut self.menu.remove_count);
+                self.furnace_take(game_data, item, count);
             }
             _ => {}
         }
@@ -389,7 +491,7 @@ impl MenuSlots for ContainerView<'_> {
 
     fn on_quick_craft(
         &mut self,
-        game_data: Option<&soulshale_gamedata::GameData>,
+        _game_data: Option<&soulshale_gamedata::GameData>,
         slot: usize,
         count: i32,
     ) {
@@ -398,19 +500,11 @@ impl MenuSlots for ContainerView<'_> {
         {
             self.menu.merchant.remove_count += count;
         }
-        if let (MenuKind::Crafting, Some(Source::Container(0))) =
-            (self.menu.kind, self.menu.source(slot))
-        {
-            let item = self.item(slot).item;
-            crate::inventory::quick_crafted(&mut self.inv.awards, item, count);
-            self.menu.quick_crafted = true;
-        }
-        if let (MenuKind::Furnace(_), Some(Source::Container(2))) =
-            (self.menu.kind, self.menu.source(slot))
-        {
-            let item = self.item(slot).item;
-            self.furnace_take(game_data, item, count);
-            self.menu.quick_crafted = true;
+    }
+
+    fn on_swap_craft(&mut self, slot: usize, count: i32) {
+        if self.menu.kind == MenuKind::Crafting && slot == 0 {
+            self.menu.remove_count += count;
         }
     }
 
@@ -435,7 +529,7 @@ impl MenuSlots for ContainerView<'_> {
             MenuKind::Lectern => ItemStack::EMPTY,
             MenuKind::Merchant => self.merchant_quick_move(game_data, index, ctx, drops),
             MenuKind::Mount { .. } => self.mount_quick_move(game_data, index, ctx, drops),
-            MenuKind::Beacon => {
+            MenuKind::Beacon | MenuKind::Screen(Screen::Beacon) => {
                 let payment_free = self.item(0).is_empty();
                 let moved = if index == 0 {
                     super::super::move_to(game_data, self, &mut stack, 1, 37, true)
@@ -521,17 +615,17 @@ impl MenuSlots for ContainerView<'_> {
             | MenuKind::Enchantment
             | MenuKind::Loom
             | MenuKind::CartographyTable => ItemStack::EMPTY,
+            // Paper's menus of these ignore a quick move or lose the stack.
+            MenuKind::Screen(screen) if screen.takes_all() => ItemStack::EMPTY,
+            MenuKind::Screen(_) => self.workstation_quick_move(game_data, index, ctx, drops),
             MenuKind::BrewingStand => {
                 self.brewing_quick_move(game_data, index, ctx, drops, &original, stack)
             }
             MenuKind::Furnace(_) => {
-                let moved = if index == 2 {
-                    let moved = super::super::move_to(game_data, self, &mut stack, 3, 39, true);
-                    if moved {
-                        self.on_quick_craft(game_data, index, original.count - stack.count);
-                    }
-                    moved
-                } else if index != 1 && index != 0 {
+                if index == 2 {
+                    return self.furnace_quick_take(game_data, original, stack, ctx, drops);
+                }
+                let moved = if index != 1 && index != 0 {
                     if self.can_smelt(game_data, &stack) {
                         super::super::move_to(game_data, self, &mut stack, 0, 1, false)
                     } else if self.is_fuel(game_data, &stack) {
@@ -584,6 +678,10 @@ impl MenuSlots for ContainerView<'_> {
         self.inv
     }
 
+    fn inventory_ref(&self) -> &PlayerInventory {
+        self.inv
+    }
+
     fn data_count(&self) -> usize {
         self.menu.kind.data_count()
     }
@@ -620,6 +718,34 @@ impl ContainerView<'_> {
         moved
     }
 
+    /// The result slot of `AbstractFurnaceMenu.quickMoveStack`. The slot keeps only the rest
+    /// before the extract event, whose handlers see and may change it.
+    fn furnace_quick_take(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        original: ItemStack,
+        mut stack: ItemStack,
+        ctx: ClickContext,
+        drops: &mut Vec<Drop>,
+    ) -> ItemStack {
+        const RESULT: usize = 2;
+        if !super::super::move_to(game_data, self, &mut stack, 3, 39, true) {
+            return ItemStack::EMPTY;
+        }
+        if let Some(slot) = self.item_mut(RESULT) {
+            *slot = stack.clone();
+        }
+        let count = original.count - stack.count + std::mem::take(&mut self.menu.remove_count);
+        self.furnace_take(game_data, original.item, count);
+        if stack.is_empty() {
+            super::super::set_by_player(game_data, self, RESULT, ItemStack::EMPTY);
+        } else {
+            self.set_changed(game_data, RESULT);
+        }
+        self.on_take(game_data, RESULT, &mut stack, ctx, drops);
+        original
+    }
+
     /// `CraftingMenu.quickMoveStack`.
     fn crafting_quick_move(
         &mut self,
@@ -630,15 +756,15 @@ impl ContainerView<'_> {
         original: &ItemStack,
         mut stack: ItemStack,
     ) -> ItemStack {
-        let moved = if index == 0 {
+        if index == 0 {
             // `item.onCraftedBy(stack, player)` before moving.
             crate::map::on_crafted(self.level, &mut stack);
-            let moved = super::super::move_to(game_data, self, &mut stack, 10, 46, true);
-            if moved {
-                self.on_quick_craft(game_data, index, original.count - stack.count);
+            if !super::super::move_to(game_data, self, &mut stack, 10, 46, true) {
+                return ItemStack::EMPTY;
             }
-            moved
-        } else if (10..46).contains(&index) {
+            return crate::inventory::crafting::moved(game_data, self, stack, original, ctx, drops);
+        }
+        let moved = if (10..46).contains(&index) {
             super::super::move_to(game_data, self, &mut stack, 1, 10, false)
                 || if index < 37 {
                     super::super::move_to(game_data, self, &mut stack, 37, 46, false)
@@ -651,22 +777,7 @@ impl ContainerView<'_> {
         if !moved {
             return ItemStack::EMPTY;
         }
-        let result = super::super::finish_quick_move(
-            game_data,
-            self,
-            index,
-            stack.clone(),
-            original,
-            ctx,
-            drops,
-        );
-        if index == 0 && !result.is_empty() && !stack.is_empty() {
-            drops.push(Drop {
-                stack,
-                thrown: false,
-            });
-        }
-        result
+        super::super::finish_quick_move(game_data, self, index, stack, original, ctx, drops)
     }
 
     /// `BrewingStandMenu.quickMoveStack`.

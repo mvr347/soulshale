@@ -25,11 +25,19 @@ pub fn type_name_key(m: &crate::state::MobData) -> String {
         .unwrap_or_else(|| m.kind.translation_key().to_owned())
 }
 
-/// [`type_name_key`] of a mob whose type name is not its type's (villagers), for the command
-/// layer.
-pub fn own_type_name_key(ents: &Entities, id: EntityId) -> Option<String> {
+/// `getTypeName` of an entity whose type name is not its type's: a villager's profession, a
+/// falling block with its block.
+pub fn own_type_name(ents: &Entities, id: EntityId) -> Option<Component> {
+    if let Some(d) = ents.falling_block(id) {
+        let block = soulshale_item::item_name::block_description_id(d.state.block());
+        return Some(Component::translatable(
+            "entity.minecraft.falling_block_type",
+            vec![Component::translatable(block, vec![])],
+        ));
+    }
     ents.mob(id)
         .and_then(crate::mob::fam::village::villager::type_name_key)
+        .map(|key| Component::translatable(key, vec![]))
 }
 
 /// `Entity.getCustomName` of any entity: a mob's, a decoration's, a boat's or a minecart's.
@@ -69,9 +77,11 @@ pub fn attacker_name(ents: &Entities, env: &Env<'_>, id: EntityId) -> Option<Att
         .or_else(|| Game::custom_name(ents, id))
         .and_then(nbt_name);
     // `getName`: the custom name, else the type's name.
-    let name = custom.unwrap_or_else(|| {
-        Component::translatable(format!("entity.{}", type_name.replace(':', ".")), vec![])
-    });
+    let name = custom
+        .or_else(|| own_type_name(ents, id))
+        .unwrap_or_else(|| {
+            Component::translatable(format!("entity.{}", type_name.replace(':', ".")), vec![])
+        });
     let display = name
         .clone()
         .hover(HoverEvent::ShowEntity {
@@ -105,15 +115,37 @@ pub fn source_names(ents: &Entities, env: &Env<'_>, source: &DamageSource) -> So
         id.and_then(|id| ents.store.get(id))
             .map(|e| e.network_id().0)
     };
+    let uuid = |id: Option<EntityId>| id.and_then(|id| ents.store.get(id)).map(|e| e.uuid());
+    let life = |id: Option<EntityId>| {
+        id.and_then(|id| Some((ents.store.get(id)?, ents.player(id)?)))
+            .map_or(0, |(e, p)| {
+                crate::state::presence::life(e.network_id().0, p.connection.presence.lives())
+            })
+    };
+    // A projectile's owner in another world: `getDisplayName` by its name.
+    let remote = source.remote.filter(|_| source.cause.is_none());
+    let remote_name = remote.and_then(|r| {
+        let name = ents.elsewhere.name(r.uuid)?;
+        Some(AttackerName {
+            name: (env.display_name)(&name, r.uuid),
+            item: None,
+        })
+    });
+    let remote_life = remote.map_or(0, |r| r.life);
+    let responsible = name(source.responsible_player).map(|a| a.name);
     SourceNames {
-        cause: name(source.cause),
-        direct: name(source.direct).map(|a| a.name),
-        responsible: name(source.responsible_player).map(|a| a.name),
+        responsible: responsible
+            .or_else(|| remote_name.as_ref().map(|a| a.name.clone()))
+            .map(Box::new),
+        cause: name(source.cause).or(remote_name).map(Box::new),
+        direct: name(source.direct).map(|a| Box::new(a.name)),
         cause_id: network_id(source.cause),
         direct_id: network_id(source.direct),
-        cause_uuid: source
-            .cause
-            .and_then(|id| ents.store.get(id))
-            .map(|e| e.uuid()),
+        cause_uuid: uuid(source.cause).or(remote.map(|r| r.uuid)),
+        responsible_uuid: uuid(source.responsible_player).or(remote.map(|r| r.uuid)),
+        lives: (
+            life(source.cause).max(remote_life),
+            life(source.responsible_player).max(remote_life),
+        ),
     }
 }

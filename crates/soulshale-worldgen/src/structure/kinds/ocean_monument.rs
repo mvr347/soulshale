@@ -2,10 +2,10 @@
 //! walls and penthouse, and the rooms of the 5×5×3 room graph inside it.
 //!
 //! The monument start holds one piece, the [`MonumentBuilding`]; the rooms are its children and
-//! are placed by it, as in Vanilla. Elder guardians are recorded as entities (type and position);
-//! their `finalizeSpawn` makes its draws from the level's random.
+//! are placed by it, as in Vanilla.
 
 use soulshale_base::jcast;
+use soulshale_data::names;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -70,7 +70,10 @@ pub struct OceanMonumentStructure {
 
 impl StructureType for OceanMonumentStructure {
     fn parse(_json: &Value, parser: &mut StructureParser<'_>) -> Result<Self, Error> {
-        let tag = Value::String("#minecraft:required_ocean_monument_surrounding".to_owned());
+        let tag = Value::String(format!(
+            "#{}",
+            soulshale_data::tags::biome::REQUIRED_OCEAN_MONUMENT_SURROUNDING.name()
+        ));
         Ok(Self {
             surrounding: parser.biome_filter(&tag)?,
         })
@@ -517,17 +520,17 @@ impl RoomKind {
     /// The `StructurePieceType` id.
     fn id(self) -> &'static str {
         match self {
-            Self::Entry => "minecraft:omentry",
-            Self::Core => "minecraft:omcr",
-            Self::DoubleX => "minecraft:omdxr",
-            Self::DoubleXY => "minecraft:omdxyr",
-            Self::DoubleY => "minecraft:omdyr",
-            Self::DoubleYZ => "minecraft:omdyzr",
-            Self::DoubleZ => "minecraft:omdzr",
-            Self::Simple { .. } => "minecraft:omsimple",
-            Self::SimpleTop => "minecraft:omsimplet",
-            Self::Wing { .. } => "minecraft:omwr",
-            Self::Penthouse => "minecraft:ompenthouse",
+            Self::Entry => names::worldgen::structure_piece::OMENTRY,
+            Self::Core => names::worldgen::structure_piece::OMCR,
+            Self::DoubleX => names::worldgen::structure_piece::OMDXR,
+            Self::DoubleXY => names::worldgen::structure_piece::OMDXYR,
+            Self::DoubleY => names::worldgen::structure_piece::OMDYR,
+            Self::DoubleYZ => names::worldgen::structure_piece::OMDYZR,
+            Self::DoubleZ => names::worldgen::structure_piece::OMDZR,
+            Self::Simple { .. } => names::worldgen::structure_piece::OMSIMPLE,
+            Self::SimpleTop => names::worldgen::structure_piece::OMSIMPLET,
+            Self::Wing { .. } => names::worldgen::structure_piece::OMWR,
+            Self::Penthouse => names::worldgen::structure_piece::OMPENTHOUSE,
         }
     }
 
@@ -740,7 +743,7 @@ impl MonumentRoom {
     }
 
     /// `spawnElder(level, chunkBB, x, y, z)`: an elder guardian at the bottom centre of the
-    /// block (`finalizeSpawn` draws from the level's random).
+    /// block.
     fn spawn_elder(
         &self,
         level: &mut WorldGenRegion<'_>,
@@ -751,13 +754,16 @@ impl MonumentRoom {
     ) {
         let pos = self.world_pos(x, y, z);
         if chunk_bb.is_inside(pos) {
-            mob_finalize_spawn(level.random());
-            level.add_fresh_entity(entity_tag(
-                "minecraft:elder_guardian",
+            if !level.has_structure_mobs() {
+                mob_finalize_spawn(level.random());
+            }
+            let elder = entity_tag(
+                names::entity_type::ELDER_GUARDIAN,
                 f64::from(pos.x) + 0.5,
                 f64::from(pos.y),
                 f64::from(pos.z) + 0.5,
-            ));
+            );
+            level.add_entity(elder, true);
         }
     }
 
@@ -877,7 +883,7 @@ impl StructurePiece for MonumentRoom {
     }
 
     fn post_process(
-        &mut self,
+        &self,
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &mut BoundingBox,
         _chunk_pos: ChunkPos,
@@ -979,8 +985,8 @@ fn chunk_intersects(
     chunk_bb.intersects_xz(wx0.min(wx1), wz0.min(wz1), wx0.max(wx1), wz0.max(wz1))
 }
 
-/// The random draws of `Mob.finalizeSpawn` (from the level's random) for a mob spawned by a
-/// structure: the follow range bonus (`triangle(0, 0.11485)`) and the left-handedness roll.
+/// The random draws of `Mob.finalizeSpawn` in a region without the game's rules
+/// ([`WorldGenRegion::has_structure_mobs`]), so what follows stays right: the follow range bonus (`triangle(0, 0.11485)`) and the left-handedness roll.
 pub(crate) fn mob_finalize_spawn<R: RandomSource + ?Sized>(random: &mut R) {
     random.triangle(0.0, 0.114_850_000_000_000_01);
     random.next_float();

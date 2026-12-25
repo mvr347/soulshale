@@ -162,6 +162,10 @@ decl! {
             LOADED = 1,
             /// An extra world (own folder); otherwise a dimension of the default world.
             EXTRA = 2,
+            /// Since 1.21. Its built-in generator is the flat one (Bukkit's `WorldType.FLAT`),
+            /// also when a plugin generator replaces it. Not set before the world was first
+            /// loaded.
+            FLAT = 4,
         }
         /// Flags of an explosion (`explode`, the event `ENTITY_EXPLODE`).
         pub mod explode_flag: u32 {
@@ -309,6 +313,10 @@ decl! {
             /// default world's overworld (Paper's `World.getWorldPath`). Empty before the world
             /// was first loaded.
             pub dimension_dir: Str,
+            /// Since 1.20, present when `size` covers it. The UUID plugins know the world by
+            /// (Bukkit's `World.getUID`): the one Paper keeps in its folder. It stays the same
+            /// over restarts. Nil before the world was first loaded.
+            pub uid: Uuid,
         }
         /// A world's weather as `level.dat` keeps it: times in ticks, 0 when not set (Vanilla
         /// then rolls a new one).
@@ -542,7 +550,7 @@ output_by_pointer!(
 
 interface! {
     /// The worlds.
-    pub interface Worlds = "soulshale.worlds" (1, 19), export soulshale_worlds {
+    pub interface Worlds = "soulshale.worlds" (1, 22), export soulshale_worlds {
         /// The worlds, loaded or not, in index order.
         fn list(plugin: PluginId) -> Each<WorldHandle> [global];
         /// What a world is (one element).
@@ -554,7 +562,8 @@ interface! {
         /// `WORLD_LOAD`); until then it is not usable.
         fn create(plugin: PluginId, spec: In<WorldCreate>) -> WorldHandle [global];
         /// `create` that opens the world before it returns: an exclusive context can use it at
-        /// once. Its `WORLD_LOAD` follows in the next global phase.
+        /// once. Its `WORLD_LOAD` follows in the next global phase. Elsewhere (a world's
+        /// callback) it is `create`.
         fn open(ctx: Ctx, spec: In<WorldCreate>) -> WorldHandle [host];
         /// Unloads an extra world in the next global phase, its chunks saved when `save` is
         /// non-zero. [`status::DENIED`] for the default world's dimensions,
@@ -564,8 +573,8 @@ interface! {
         fn time(plugin: PluginId, world: WorldHandle) -> i64 [global];
         /// Sets the time of day (`/time set`).
         fn set_time(plugin: PluginId, world: WorldHandle, time: i64) [global];
-        /// The weather. The weather is the server's (Vanilla keeps one for all dimensions), so
-        /// every world reports the same.
+        /// The weather: the world's own, or that of the main world while all worlds share it
+        /// (`worlds.separate-values`).
         fn weather(plugin: PluginId, world: WorldHandle) -> WeatherInfo [global];
         /// Sets the weather ([`weather`]) for a duration in ticks (-1: Vanilla's random
         /// duration), as `/weather`.
@@ -582,7 +591,9 @@ interface! {
         fn border(ctx: Ctx, world: WorldHandle) -> BorderInfo [read(world)];
         /// Changes the world border as `/worldborder` (clients are told).
         fn set_border(ctx: Ctx, world: WorldHandle, border: In<BorderInfo>) [write(world)];
-        /// An explosion as TNT makes it.
+        /// An explosion. Since 1.73 of the events its blocks drop as those of its source: all
+        /// without one, by `tnt_explosion_drop_decay` for TNT and its minecart, by
+        /// `mob_explosion_drop_decay` for any other entity.
         fn explode(ctx: Ctx, world: WorldHandle, spec: In<ExplosionSpec>) [write(world)];
         /// Traces a ray and writes the nearest hit (`kind` [`ray_hit::MISS`] for none).
         fn raytrace(ctx: Ctx, world: WorldHandle, ray: In<RaySpec>) -> RayHit [read(world)];
@@ -732,6 +743,10 @@ interface! {
         /// touching the live world. `min` is the lowest block corner. `states` contains the
         /// numeric block states in generator order (X fastest, then Z, then Y). Returns
         /// each position once with its final state, or no blocks if placement failed.
+        /// The feature's `origin` must lie in the middle chunk of the area; outside it, or for
+        /// an invalid area, the call answers [`status::INVALID_ARGUMENT`]. Beyond the area the
+        /// feature finds air and sets nothing. [`status::NOT_FOUND`] for another feature than
+        /// those of `place_feature`.
         fn plan_feature(plugin: PluginId, spec: In<FeatureSpec>, min: BlockPos, states: Items<u32>) -> Each<FeatureBlock> [global];
         /// Since 1.19. Exclusive global callbacks only. Saves this generation without players.
         /// Without flush, success confirms acceptance. With flush, it confirms the writes.
@@ -739,6 +754,26 @@ interface! {
         /// Since 1.19. Removes this extra world during an exclusive global callback.
         /// With save, all writes must succeed first. Failure leaves the world loaded.
         fn unload_now(ctx: Ctx, world: WorldHandle, save: Bool) [host];
+        /// Since 1.22. The nanoseconds this callback should use at most from now on, so that the
+        /// tick of `world` does not get too long: a plugin that slices long work asks before each
+        /// slice. Advice, and only for that: it depends on the machine, so game logic must not.
+        ///
+        /// In a tick it is 80 % of the tick's length (`/tick rate`), less the time used, the
+        /// rest of the world's tick and the server's work after the worlds; less the other
+        /// worlds as well where they tick one after another, and less all of them in a global
+        /// task, which runs before them. What is still to come counts as the mean of the last 20
+        /// ticks, but at least as the last one. Between ticks, and while the empty server is
+        /// paused, it is the time until the next tick is due. 0 when the server is late, sprints
+        /// or has not ticked yet, and for a world that waits while another one ticks.
+        ///
+        /// 0 does not mean to do nothing: do one small step per tick, or the work never ends.
+        /// The first plugin sees all the time, the next one what is left: take at most half, and
+        /// no more than about 25 ms, because light, sending and saving follow in later ticks.
+        ///
+        /// For callbacks of the world and of the global owner. [`status::WRONG_OWNER`] at once
+        /// on every other thread and for another world than the callback's,
+        /// [`status::NOT_FOUND`] for a world that is not loaded.
+        fn tick_time_left(ctx: Ctx, world: WorldHandle) -> u64 [host];
     }
 }
 

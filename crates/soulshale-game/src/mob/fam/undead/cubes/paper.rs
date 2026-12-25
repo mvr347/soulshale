@@ -5,6 +5,7 @@ use super::{cs, cs_mut, has_body_item, is_primed, prime, swallowable};
 use crate::item::{EquipmentSlot, ItemStack};
 use crate::mob::{Kind, MobData, Tick};
 use soulshale_base::Vec3;
+use soulshale_data::names;
 
 /// A sulfur cube's `fuse`: the ticks until it explodes, -1 when it is not lit; `None` for
 /// other mobs.
@@ -64,15 +65,13 @@ pub fn swallow(t: &mut Tick<'_, '_>, stack: &ItemStack) -> bool {
     let height = f64::from(t.core().dims().height);
     let dropper = Some((t.core().uuid(), t.core().kind()));
     super::super::drop_item(t.env, pos + Vec3::new(0.0, height, 0.0), old, dropper);
-    let m = t.mob();
-    m.equipment.set(EquipmentSlot::Body, stack.with_count(1));
-    m.equipment.set_guaranteed_drop(EquipmentSlot::Body);
+    super::interact::set_body_item(t.ents, t.env, t.id, stack.with_count(1));
     let seed = crate::output::sound_seed(&t.level.seeds);
     crate::output::play_sound(
         t.env.out,
         None,
         pos,
-        "minecraft:entity.sulfur_cube.absorb",
+        names::sound_event::ENTITY_SULFUR_CUBE_ABSORB,
         soulshale_protocol::packets::play::clientbound::SoundSource::Neutral,
         1.0,
         1.0,

@@ -7,6 +7,7 @@ use super::{
 use crate::codec::{Error, Reader, Result};
 use crate::types::MAX_STRING;
 use soulshale_base::BlockPos;
+use soulshale_data::names;
 use soulshale_nbt::{Compound, List, Tag};
 
 impl Conv<'_> {
@@ -21,7 +22,7 @@ impl Conv<'_> {
     fn nbt(&mut self, s: S, r: &mut Reader<'_>) -> Result<Tag> {
         Ok(match s {
             S::Unit => Tag::Compound(Compound::new()),
-            S::VarInt => Tag::Int(r.varint()?),
+            S::VarInt | S::StackSize => Tag::Int(r.varint()?),
             S::Int | S::Rgb => Tag::Int(r.i32()?),
             S::Float => Tag::Float(r.f32()?),
             S::Double => Tag::Double(r.f64()?),
@@ -113,12 +114,7 @@ impl Conv<'_> {
                 }
                 Tag::Compound(c)
             }
-            S::Template => {
-                self.deeper()?;
-                let result = self.template_to_nbt(r);
-                self.shallower();
-                result?
-            }
+            S::Template => self.nested(|c| c.template_to_nbt(r))?,
             S::Typed(registry) => {
                 let name = self.entry_name(registry, Self::read_entry_id(r)?)?;
                 let Tag::Compound(mut c) = read_tag(r)? else {
@@ -210,20 +206,17 @@ impl Conv<'_> {
     fn exact_to_nbt(&mut self, r: &mut Reader<'_>) -> Result<Tag> {
         let n = list_len(r)?;
         let mut c = Compound::with_capacity(n);
-        self.deeper()?;
-        let result = (|| -> Result<()> {
+        self.nested(|conv| {
             for _ in 0..n {
                 let t = component_type(r)?;
-                let value = self.value_to_nbt(t, r)?;
+                let value = conv.value_to_nbt(t, r)?;
                 if !is_transient(t) {
                     let name = type_name(t).ok_or(Error::Invalid("component type"))?;
                     c.insert(name, value);
                 }
             }
             Ok(())
-        })();
-        self.shallower();
-        result?;
+        })?;
         Ok(Tag::Compound(c))
     }
 
@@ -236,7 +229,7 @@ impl Conv<'_> {
             let predicate = r.u8()? != 0;
             let id = Self::read_entry_id(r)?;
             let name = if predicate {
-                self.entry_name("minecraft:data_component_predicate_type", id)?
+                self.entry_name(names::registry::DATA_COMPONENT_PREDICATE_TYPE, id)?
             } else {
                 let t = u16::try_from(id).map_err(|_| Error::Invalid("component type"))?;
                 type_name(t)
@@ -297,7 +290,7 @@ impl Conv<'_> {
     }
 
     fn template_to_nbt(&mut self, r: &mut Reader<'_>) -> Result<Tag> {
-        let item = self.entry_name("minecraft:item", Self::read_entry_id(r)?)?;
+        let item = self.entry_name(names::registry::ITEM, Self::read_entry_id(r)?)?;
         let count = r.varint()?;
         let mut c = Compound::new();
         c.insert("id", item);
@@ -355,7 +348,7 @@ impl Conv<'_> {
     }
 
     fn effect_to_nbt(&mut self, r: &mut Reader<'_>) -> Result<Tag> {
-        let id = self.entry_name("minecraft:mob_effect", Self::read_entry_id(r)?)?;
+        let id = self.entry_name(names::registry::MOB_EFFECT, Self::read_entry_id(r)?)?;
         let mut chain = Vec::new();
         loop {
             if chain.len() > crate::components::MAX_HIDDEN_EFFECTS {

@@ -2,8 +2,9 @@
 //! and transactions (a ping the client answers in order with its other packets).
 //!
 //! Bodies are raw (the id as a `VarInt`, then the fields) in the server's protocol version;
-//! clients of other versions are translated behind the listeners. Plugins that want typed
-//! packets decode and encode them with the `soulshale-protocol` crate of the repository.
+//! clients of other versions are translated behind the listeners. [`decode`] and [`encode`]
+//! turn bodies into values with field names that stay the same across Minecraft versions, and
+//! [`packets`] builds the common packets.
 
 use std::ffi::c_void;
 
@@ -15,6 +16,7 @@ use soulshale_abi::{self as abi, Status, Uuid, status};
 use crate::ctx::Ctx;
 use crate::entry::{Handover, drop_box, guard, report};
 use crate::error::Result;
+use crate::nbt::Compound;
 use crate::raw;
 
 /// A packet a listener sees.
@@ -94,6 +96,23 @@ impl Packet<'_> {
         crate::error::check(unsafe { (out.insert)(out.state, place, abi::Bytes::new(body)) })
     }
 
+    /// The body as its value ([`decode`]).
+    pub fn value(&self) -> Result<Compound> {
+        decode(self.raw.state, self.is_clientbound(), self.body())
+    }
+
+    /// Replaces the body with a packet of the same id from its value ([`encode`]).
+    pub fn set_value(&mut self, value: &Compound) -> Result<()> {
+        let body = raw::network::encode(
+            self.raw.state,
+            self.raw.direction,
+            self.raw.id,
+            &value.to_bytes(),
+            0,
+        )?;
+        self.set_body(&body)
+    }
+
     /// Puts a transaction before or after this packet; its id.
     pub fn transaction(&mut self, after: bool) -> Result<i32> {
         let out = self.out()?;
@@ -118,6 +137,7 @@ pub struct Listen {
     id: i32,
     priority: i32,
     flags: u32,
+    filter: Vec<u8>,
 }
 
 /// Listens to packets of one id (or every id with [`abi::network::packet_id::ANY`]) in one
@@ -133,6 +153,7 @@ pub fn listen(clientbound: bool, state: u32, id: i32) -> Listen {
         id,
         priority: abi::priority::NORMAL,
         flags: 0,
+        filter: Vec::new(),
     }
 }
 
@@ -144,6 +165,29 @@ pub fn packet_id(state: u32, clientbound: bool, name: &str) -> Result<i32> {
         packet_direction::SERVERBOUND
     };
     raw::network::packet_id(state, direction, name)
+}
+
+fn direction(clientbound: bool) -> u32 {
+    if clientbound {
+        packet_direction::CLIENTBOUND
+    } else {
+        packet_direction::SERVERBOUND
+    }
+}
+
+/// A packet body (`id` + fields) of a state ([`abi::network::packet_state`]) as its value: a
+/// compound with one entry per field, named as in the server's protocol definition and the same
+/// across Minecraft versions. Works anywhere, also in listeners; costs only when called.
+pub fn decode(state: u32, clientbound: bool, body: &[u8]) -> Result<Compound> {
+    let bytes = raw::network::decode(state, direction(clientbound), body, 0)?;
+    Compound::from_bytes(&bytes)
+}
+
+/// The body of the packet `name` (`minecraft:set_title_text`) from its value, checked with the
+/// server's own decoder.
+pub fn encode(state: u32, clientbound: bool, name: &str, value: &Compound) -> Result<Vec<u8>> {
+    let id = packet_id(state, clientbound, name)?;
+    raw::network::encode(state, direction(clientbound), id, &value.to_bytes(), 0)
 }
 
 type Listener = dyn Fn(&mut Packet<'_>) -> Result<()> + Send + Sync;
@@ -182,6 +226,15 @@ impl Listen {
         self
     }
 
+    /// Only sees packets whose body contains `bytes` (as the listener would see it: after the
+    /// replacements of earlier listeners), e.g. a string tag named `translate`; the server tests
+    /// that before it calls the plugin, so other packets cost the plugin nothing. At most
+    /// [`abi::network::network_limits::MAX_FILTER`] bytes (`soulshale.network` 1.6).
+    pub fn filter(mut self, bytes: &[u8]) -> Self {
+        self.filter = bytes.to_vec();
+        self
+    }
+
     /// Registers the listener. It runs on the connection's network thread, without the
     /// plugin's state and without a world; keep it short.
     pub fn handle(
@@ -199,8 +252,10 @@ impl Listen {
             run: run_listener,
             drop: Some(drop_box::<Box<Listener>>),
             user: user.user(),
+            filter: abi::Bytes::new(&self.filter),
         };
-        user.settle(raw::network::subscribe(&spec))
+        // SAFETY: the functions match `user`, which stays valid until the host drops it.
+        user.settle(unsafe { raw::network::subscribe(&spec) })
     }
 }
 
@@ -249,7 +304,113 @@ pub fn on_transaction(
         drop: Some(drop_box::<Box<TransactionHandler>>),
         user: user.user(),
     };
-    user.settle(raw::network::subscribe_transactions(&spec))
+    // SAFETY: the functions match `user`, which stays valid until the host drops it.
+    user.settle(unsafe { raw::network::subscribe_transactions(&spec) })
+}
+
+/// A connection to the game port a handler took ([`on_http`]), usable from any thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HttpConnection(pub u64);
+
+impl HttpConnection {
+    /// Sends bytes, in the order of the calls. Fails with
+    /// [`ErrorCode::Limit`](crate::ErrorCode::Limit) while too much is buffered
+    /// ([`abi::network::http_limits::MAX_BUFFERED`]; `WRITABLE` follows) and with
+    /// [`ErrorCode::NotFound`](crate::ErrorCode::NotFound) once it is closed.
+    pub fn write(self, data: &[u8]) -> Result<()> {
+        raw::network::http_write(self.0, data)
+    }
+
+    /// Closes it once everything written is sent.
+    pub fn close(self) -> Result<()> {
+        raw::network::http_close(self.0)
+    }
+}
+
+/// What an HTTP handler sees ([`on_http`]).
+#[derive(Clone, Copy, Debug)]
+pub struct HttpEvent<'a> {
+    raw: &'a abi::network::HttpEvent,
+}
+
+impl HttpEvent<'_> {
+    /// What happened ([`abi::network::http_event`]).
+    pub fn kind(&self) -> u32 {
+        self.raw.kind
+    }
+
+    /// The connection.
+    pub fn connection(&self) -> HttpConnection {
+        HttpConnection(self.raw.connection)
+    }
+
+    /// The remote address.
+    pub fn address(&self) -> &str {
+        // SAFETY: the host's string is valid during the handler.
+        unsafe { crate::text::str(self.raw.address) }
+    }
+
+    /// `REQUEST`: the head (request line and headers with the empty line); `DATA`: the bytes;
+    /// else empty.
+    pub fn data(&self) -> &[u8] {
+        // SAFETY: the host's bytes are valid during the handler.
+        unsafe { self.raw.data.as_slice() }
+    }
+}
+
+type HttpHandler = dyn Fn(&HttpEvent<'_>) -> Result<bool> + Send + Sync;
+
+unsafe extern "C" fn run_http(
+    user: *mut c_void,
+    _ctx: abi::Ctx,
+    event: *const abi::network::HttpEvent,
+) -> Status {
+    guard(|| {
+        // SAFETY: `user` is the handler; the event is valid for the call.
+        let (f, event) = unsafe { (&*user.cast::<Box<HttpHandler>>(), event.as_ref()) };
+        let Some(raw) = event else {
+            return status::INVALID_ARGUMENT;
+        };
+        match f(&HttpEvent { raw }) {
+            Ok(true) => status::OK,
+            Ok(false) => status::DENIED,
+            Err(e) => {
+                report("an HTTP handler", Some(Err(e)));
+                status::ERROR
+            }
+        }
+    })
+}
+
+/// Answers HTTP requests on the game port (a plugin that serves its resource pack there); the
+/// handler's number, for [`raw::network::unsubscribe_http`]. For a `REQUEST`, `Ok(true)` takes
+/// the connection; `Ok(false)` or an error leaves it to the next handler. The answer to the other
+/// events is not used. It runs on network threads, for several connections at once and without the
+/// plugin's state, and may block.
+///
+/// ```no_run
+/// # use soulshale_plugin::{abi::network::http_event, network, prelude::*};
+/// # fn f() -> Result<()> {
+/// network::on_http(|e| {
+///     if e.kind() != http_event::REQUEST || !e.data().starts_with(b"GET /hello ") {
+///         return Ok(false);
+///     }
+///     e.connection().write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nHi")?;
+///     e.connection().close()?;
+///     Ok(true)
+/// })?;
+/// # Ok(()) }
+/// ```
+pub fn on_http(f: impl Fn(&HttpEvent<'_>) -> Result<bool> + Send + Sync + 'static) -> Result<u64> {
+    let user: Handover<Box<HttpHandler>> = Handover::new(Box::new(f));
+    let spec = abi::network::HttpSpec {
+        size: soulshale_abi::size_of::<abi::network::HttpSpec>(),
+        run: run_http,
+        drop: Some(drop_box::<Box<HttpHandler>>),
+        user: user.user(),
+    };
+    // SAFETY: the functions match `user`, which stays valid until the host drops it.
+    user.settle(unsafe { raw::network::subscribe_http(&spec) })
 }
 
 /// Sends a player a transaction now; its id.

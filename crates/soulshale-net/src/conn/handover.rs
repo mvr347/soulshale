@@ -31,6 +31,7 @@ pub(crate) struct Adopted {
     info: ClientInfo,
     protocol: i32,
     brand: Option<String>,
+    mods: Option<crate::ClientMods>,
     virtual_host: Option<String>,
     /// Unix milliseconds at which the old server stopped serving the player.
     started: u64,
@@ -90,7 +91,9 @@ pub(crate) fn adopt(shared: &Arc<Shared>, handed: Handed, started: u64) {
         protocol,
         info,
         brand,
+        mods,
         standing,
+        client_version,
         threshold,
         read_cipher,
         write_cipher,
@@ -113,16 +116,19 @@ pub(crate) fn adopt(shared: &Arc<Shared>, handed: Handed, started: u64) {
     if let Some(state) = write_cipher {
         out.control(Out::Resume(Box::new(state)));
     }
-    let mut conn = Conn::tcp(Arc::clone(shared), address, read, out, guard);
+    let deadline = tokio::time::Instant::now().checked_add(shared.config.status_timeout);
+    let mut conn = Conn::tcp(Arc::clone(shared), address, read, out, guard, deadline);
     if let Source::Tcp { decoder, .. } = &mut conn.source {
         **decoder = FrameDecoder::resume(read_cipher.as_ref(), threshold, &pending);
     }
     conn.standing = standing;
+    conn.client_version = client_version;
     conn.adopted = Some(Box::new(Adopted {
         profile,
         info,
         protocol,
         brand,
+        mods,
         virtual_host,
         started,
         adopting: Adopting::new(shared),
@@ -193,12 +199,14 @@ impl Conn {
             protocol: self.details.protocol(),
             info,
             brand: self.details.brand().map(str::to_owned),
+            mods: self.details.mods(),
             standing: self.standing,
+            client_version: self.client_version,
             threshold,
             read_cipher: decoder.cipher_state(),
             write_cipher: written.cipher,
             pending: decoder.pending().to_vec(),
-            virtual_host: self.details.virtual_host().map(str::to_owned),
+            virtual_host: self.details.handshake_host().map(str::to_owned),
         };
         self.shared
             .handed
@@ -217,6 +225,7 @@ impl Conn {
             info,
             protocol,
             brand,
+            mods,
             virtual_host,
             started,
             adopting,
@@ -224,6 +233,9 @@ impl Conn {
         self.details.set_protocol(protocol);
         if let Some(brand) = &brand {
             self.details.set_brand(brand);
+        }
+        if let Some(mods) = mods {
+            self.details.set_mods(mods);
         }
         if let Some((host, port)) = virtual_host
             .as_deref()
@@ -255,12 +267,19 @@ impl Conn {
         // starts.
         self.keepalive.login_mark = None;
         self.keepalive.next = tokio::time::Instant::now();
-        let mut verdict = self.login_check(&profile)?;
-        let overridden = loop {
+        let (id, name) = (profile.id, profile.name.clone());
+        let mut verdict = self.login_check(profile)?;
+        let (overridden, changed) = loop {
             tokio::select! {
                 v = &mut verdict => break login_answer(v)?,
                 packet = self.recv(ServerboundPlay::decode) => self.waiting(&packet?)?,
             }
+        };
+        // The client plays as who it is already: a plugin's profile only brings its properties.
+        let profile = GameProfile {
+            id,
+            name,
+            properties: changed.properties,
         };
         // A play keepalive after `start_configuration` would reach the client in configuration.
         self.keepalive.enabled = false;
@@ -275,7 +294,7 @@ impl Conn {
             }
         }
         // The client does not send its information again.
-        let info = self.configure(info, false).await?;
+        let info = self.configure(&profile, Some(info), false).await?;
         self.details
             .set_resumed(Duration::from_millis(unix_millis().saturating_sub(started)));
         drop(adopting);

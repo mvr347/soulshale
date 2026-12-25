@@ -144,6 +144,7 @@ decl! {
             UNLEASH_ENTITY = 7,
             /// `ExpBottleEvent`: the bottle `entity` breaks and drops `value` experience
             /// (changeable); `flags` 1 shows the effect (changeable); `other` the entity hit.
+            /// Since 1.59 `flags` 2 when it hit the block `pos` at face `cause` (`Direction` index).
             EXP_BOTTLE = 8,
             /// `FireworkExplodeEvent`: the firework `entity` is about to explode. Cancellable.
             FIREWORK_EXPLODE = 9,
@@ -185,7 +186,8 @@ decl! {
             /// Paper's `EntityAddToWorldEvent`: `entity` was added to the world.
             ADD_TO_WORLD = 20,
             /// Paper's `EntityRemoveFromWorldEvent` and `EntityRemoveEvent`: `entity` was
-            /// removed from the world for `cause` ([`remove_cause`]).
+            /// removed from the world for `cause` ([`remove_cause`]). Since 1.72 `flags` 1: it
+            /// moves to another world (`cause` is `UNLOAD`).
             REMOVE_FROM_WORLD = 21,
             /// `EnderDragonChangePhaseEvent`: the dragon `entity` is about to change from phase
             /// `extra` to `value` (changeable), both `dragon_phase` numbers. Cancellable.
@@ -240,7 +242,9 @@ decl! {
             OPEN_SIGN = 34,
             /// Since 1.10. Bukkit's `LingeringPotionSplashEvent`: the lingering potion `entity`
             /// broke and made the area effect cloud `other` (`holder`: the entity it hit).
-            /// Cancellable: the cloud goes again.
+            /// Cancellable: the cloud goes again. Since 1.59 also of a potion without effects, with
+            /// the cloud not in the world yet: `flags` 1 when it hit the block `pos` at face `cause`
+            /// (`Direction` index), 2 keeps a cloud without effects (changeable, not set at first).
             LINGERING_SPLASH = 35,
             /// Since 1.11. Paper's `PlayerAttackEntityCooldownResetEvent`: the player `entity`
             /// attacks `other` and its attack cooldown is about to start again; `amount` the
@@ -276,7 +280,8 @@ decl! {
             /// poison damage, ...). Cancellable: this tick does nothing, the effect stays.
             EFFECT_TICK = 44,
             /// Since 1.16. Paper's `EntityJumpEvent` (`ENTITY_JUMP`): the mob `entity` is about
-            /// to jump from the ground. Cancellable: it does not jump.
+            /// to jump from the ground. Cancellable: it does not jump. Since 1.55 also for a player
+            /// a plugin lets jump (`JUMPING` of `soulshale.entities` 1.27), not for its own jumps.
             ENTITY_JUMP = 45,
             /// Since 1.16. Paper's `EntityPathfindEvent` (`ENTITY_PATHFIND`): the mob `entity`
             /// is about to search a path to the block `pos` (`other`: the entity it follows,
@@ -288,7 +293,8 @@ decl! {
             PLAYER_VELOCITY = 47,
             /// Since 1.16. Paper's `PlayerFailMoveEvent`: the move of the player `entity` from
             /// `from` to `to` failed a check, `cause` 0 moved too quickly, 1 moved wrongly;
-            /// `flags` bit 0 lets it through, bit 1 logs the warning (both changeable).
+            /// `flags` bit 0 lets it through, bit 1 logs the warning (both changeable); since
+            /// 1.47 the other bits of [`fail_move_flag`] say more about cause 1.
             FAIL_MOVE = 48,
             /// Since 1.22. Paper's `EndermanAttackPlayerEvent` (`ENDERMAN_ATTACK_PLAYER`): the
             /// enderman `entity` checks whether the player `other` stares at it
@@ -332,6 +338,11 @@ decl! {
             /// about to trigger the block at `pos` by touching it (a pressure plate, a tripwire,
             /// farmland it tramples). Cancellable: it does not.
             ENTITY_INTERACT = 57,
+            /// Since 1.38. Bukkit's `ArrowBodyCountChangeEvent` (`setArrowCount`): the arrows stuck
+            /// in the body of the living `entity` are about to change from `extra` to `value`
+            /// (changeable, not negative): one fell out, or an arrow hit it. Cancellable: the
+            /// count stays (a falling-out starts its countdown again).
+            ARROW_BODY_COUNT = 58,
         }
         /// Since 1.10. Why a hanging entity breaks ([`gameplay_action::HANGING_BREAK`]),
         /// Bukkit's `HangingBreakEvent.RemoveCause`.
@@ -368,6 +379,18 @@ decl! {
             LEASHED_GONE = 3,
             /// Anything else.
             UNKNOWN = 4,
+        }
+        /// Since 1.47. Flags of a failed move ([`gameplay_action::FAIL_MOVE`]).
+        pub mod fail_move_flag: u32 {
+            /// The move goes through (changeable).
+            ALLOWED = 1,
+            /// The warning is logged (changeable).
+            WARN = 2,
+            /// Paper's `CLIPPED_INTO_BLOCK`: the player would be in a block it was not in
+            /// before. A move that was wrong too is reported twice, without this flag first.
+            CLIPPED = 4,
+            /// Paper's `MOVED_INTO_UNLOADED_CHUNK`: the client was not sent the chunk there yet.
+            UNLOADED_CHUNK = 8,
         }
         /// Since 1.4. Why an entity is pushed ([`gameplay_action::KNOCKBACK`]).
         pub mod knockback_cause: u32 {

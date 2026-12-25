@@ -14,6 +14,7 @@ use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::property::OPEN;
 use soulshale_data::block::{BlockId, BlockState, ids};
+use soulshale_data::names;
 use soulshale_protocol::SharedPacket;
 use soulshale_protocol::packets::play::clientbound::{BlockDestruction, SoundSource};
 
@@ -293,22 +294,6 @@ fn destroy_progress(t: &mut Tick<'_, '_>, pos: BlockPos, progress: i32) {
     });
 }
 
-/// The powder snow a mob stands in (`isInPowderSnow` / `wasInPowderSnow`).
-fn in_powder_snow(t: &Tick<'_, '_>) -> bool {
-    let b = t.aabb().inflate(-1.0e-5, -1.0e-5, -1.0e-5);
-    let floor = soulshale_base::math::floor;
-    for x in floor(b.min_x)..=floor(b.max_x) {
-        for y in floor(b.min_y)..=floor(b.max_y) {
-            for z in floor(b.min_z)..=floor(b.max_z) {
-                if t.level.block(BlockPos::new(x, y, z)).block() == ids::POWDER_SNOW {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 /// `BreathAirGoal.findAirPosition`: the first block of the column (and its four sides) up to
 /// 8 above that gives air, else 8 above.
 fn find_air_position(t: &mut Tick<'_, '_>) {
@@ -414,27 +399,16 @@ pub fn can_use(t: &mut Tick<'_, '_>, g: &mut MoveGoal) -> bool {
         }
         MoveGoal::TryFindLiquid { lava } => {
             let state = t.level.block(t.block_pos());
-            let in_liquid = if *lava {
-                super::is_lava(state)
-            } else {
-                super::is_water(state)
-            };
+            let in_liquid = state.fluid_state().info().source
+                && if *lava {
+                    super::is_lava(state)
+                } else {
+                    super::is_water(state)
+                };
             t.on_ground() && !in_liquid
         }
         MoveGoal::BreathAir => t.mob_ref().air < 140,
-        MoveGoal::ClimbOnTopOfPowderSnow => {
-            use super::Kind;
-            let walkable = matches!(
-                t.mob_ref().kind,
-                Kind::Rabbit | Kind::Endermite | Kind::Silverfish | Kind::Fox
-            );
-            if !walkable || !in_powder_snow(t) {
-                return false;
-            }
-            let b = t.block_pos();
-            let above = t.level.block(BlockPos::new(b.x, b.y + 1, b.z));
-            above.block() == ids::POWDER_SNOW || above.collision_shape().is_empty()
-        }
+        MoveGoal::ClimbOnTopOfPowderSnow => super::fam::companion::climb_powder_snow_can_use(t),
         MoveGoal::OpenDoor { door, .. } => door_can_use(t, door),
         MoveGoal::BreakDoor { door, valid, .. } => {
             if !door_can_use(t, door) || !t.env.rules.bool(Rule::MOB_GRIEFING) {
@@ -516,11 +490,12 @@ pub fn start(t: &mut Tick<'_, '_>, g: &mut MoveGoal) {
                 for y in y0..=y1 {
                     for x in x0..=x1 {
                         let state = t.level.block(BlockPos::new(x, y, z));
-                        let liquid = if *lava {
-                            super::is_lava(state)
-                        } else {
-                            super::is_water(state)
-                        };
+                        let liquid = state.fluid_state().info().source
+                            && if *lava {
+                                super::is_lava(state)
+                            } else {
+                                super::is_water(state)
+                            };
                         if liquid {
                             found = Some(BlockPos::new(x, y, z));
                             break 'search;
@@ -680,7 +655,7 @@ pub fn tick(t: &mut Tick<'_, '_>, g: &mut MoveGoal) {
                     block_sound(
                         t,
                         mtb.block_pos,
-                        "minecraft:entity.zombie.destroy_egg",
+                        names::sound_event::ENTITY_ZOMBIE_DESTROY_EGG,
                         SoundSource::Hostile,
                         0.5,
                         pitch,
@@ -702,7 +677,7 @@ pub fn tick(t: &mut Tick<'_, '_>, g: &mut MoveGoal) {
                         r.next_gaussian() * 0.02,
                         r.next_gaussian() * 0.02,
                     );
-                    let poof = crate::level::particles::simple("minecraft:poof");
+                    let poof = crate::level::particles::simple(names::particle_type::POOF);
                     t.cx.send_particles(poof, at, 1, dist, f64::from(0.15_f32));
                 }
                 if *sounds == RemoveSounds::ZombieEgg {
@@ -710,7 +685,7 @@ pub fn tick(t: &mut Tick<'_, '_>, g: &mut MoveGoal) {
                     block_sound(
                         t,
                         eat,
-                        "minecraft:entity.turtle.egg_break",
+                        names::sound_event::ENTITY_TURTLE_EGG_BREAK,
                         SoundSource::Blocks,
                         0.7,
                         pitch,

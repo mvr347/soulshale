@@ -1,26 +1,25 @@
 //! The player tick, leaving and saving of player data.
 
-use super::{
-    LIVE_KEYS, SpawnProtection, WorldBlocks, WorldPlayers, actor_of, game_mode, menus, orbs, pearls,
-};
-use crate::blocks::WorldLevel;
+use super::{LIVE_KEYS, SpawnProtection, WorldPlayers, actor_of, game_mode, menus, orbs, pearls};
 use crate::global::Global;
 use crate::player_list::Uuid;
+use crate::survival::GearUpdate;
 use game_mode::game_mode_id;
-use menus::drop_menus_on_leave;
+use menus::{close_menu_of_leaving, drop_menus_on_leave};
 use orbs::touch_orb;
 use pearls::PEARLS_TAG;
 use soulshale_base::hash::FxHashSet;
 use soulshale_base::{Aabb, BlockPos};
 use soulshale_config::GameMode;
+use soulshale_data::names;
 use soulshale_game::entities::{Entities, PERSISTENT_DATA};
 use soulshale_game::gameplay_actions::remove_cause::PICKUP as PICKED_UP;
+use soulshale_game::hooks::codes::pickup_animation;
 use soulshale_game::hooks::{GameHooks, StatEventsExt as _};
 use soulshale_game::item::ItemStack;
-use soulshale_game::item_obfuscation::ItemObfuscation;
 use soulshale_game::level::Level;
-use soulshale_game::player::{self, Actor, PlayContext, PlayerData, throw_item};
-use soulshale_game::stats::{Stat, StatType, custom};
+use soulshale_game::player::{self, PlayerData};
+use soulshale_game::stats::custom;
 use soulshale_nbt::{List, Tag};
 use soulshale_protocol::SharedPacket;
 use soulshale_protocol::packets::play::clientbound::{
@@ -28,7 +27,7 @@ use soulshale_protocol::packets::play::clientbound::{
 };
 use soulshale_protocol::text::{Component, style};
 use soulshale_storage::player_data::{JsonFile, MenuReturn, PlayerData as SavedPlayer};
-use soulshale_world::entity::{EntityFlags, EntityId};
+use soulshale_world::entity::{Dense, EntityFlags, EntityId};
 
 impl WorldPlayers {
     /// `ServerGamePacketListenerImpl.tick` and `ServerPlayer.doTick` for blocks and items: the
@@ -40,41 +39,45 @@ impl WorldPlayers {
         global: &Global,
         frame: &std::sync::Arc<crate::frame::Frame>,
         world: crate::world::WorldId,
-        blocks: &mut WorldBlocks<'_>,
+        gear: &mut Vec<GearUpdate>,
     ) {
         let protection = self.spawn_protection(global, level);
         let dimension_name = self.level.dimension.clone();
         let dimension_name = dimension_name.as_str();
         // As in `handle_packets`: the players leave the level while it may change.
         let gear_hooks = level.hooks().cloned();
-        let hide_items = level.entities.item_obfuscation;
         let mut players = level.entities.lend_players();
         let spectators: FxHashSet<EntityId> = players
             .iter()
             .filter(|(_, p)| p.unseen())
             .map(|(id, _)| id)
             .collect();
-        let mut lists = TickLists {
-            taken: Vec::new(),
-            equipment: Vec::new(),
-            attributes: Vec::new(),
-            taken_orbs: Vec::new(),
-            thrown: Vec::new(),
-            taken_projectiles: Vec::new(),
-        };
+        let mut lists = TickLists::default();
+        lists.take_gear(level, gear);
         let ctx = TickShared {
             global,
             dimension_name,
             spectators: &spectators,
             gear_hooks: gear_hooks.as_deref(),
             protection,
-            hide_items,
         };
-        for (id, player) in players.iter_mut() {
+        for index in 0..players.len() {
+            let Ok(row) = u32::try_from(index) else {
+                break;
+            };
+            let (ids, rows) = players.rows_mut();
+            let (Some(&id), Some(player)) = (ids.get(index), rows.get_mut(index)) else {
+                break;
+            };
+            // Its portal took it out of this tick: the rest runs where it lands.
+            if player.survival.portal.departing {
+                continue;
+            }
             let sink = &player.connection.sink;
             // A player the server moves itself (a test player without a client) has no
             // connection tick that acknowledges.
-            if let Some(sequence) = player.connection.play.take_ack()
+            let ack = player.connection.play.take_ack();
+            if let Some(sequence) = ack
                 && !player.survival.simulate_movement
             {
                 sink.send(&BlockChangedAck { sequence });
@@ -82,13 +85,17 @@ impl WorldPlayers {
             let Some(entity) = level.entities.store.get(id) else {
                 continue;
             };
+            let at = ack.map(|_| {
+                let at = entity.pos();
+                BlockPos::containing(at.x, at.y, at.z).chunk()
+            });
+            player.connection.chunks.changes_acknowledged(at);
             let actor = actor_of(
                 &entity,
                 player.game_mode,
                 &player.survival,
                 &player.inventory,
                 global,
-                &level.chunks,
             );
             let aabb = entity.aabb();
             let network_id = entity.network_id().0;
@@ -99,53 +106,81 @@ impl WorldPlayers {
                 uuid,
                 actor,
             };
-            // Paper's `PlayerChunkLoadEvent` and `PlayerChunkUnloadEvent` of the chunks sent
-            // and forgotten since the last tick.
             let chunks = player.connection.chunks.take_reported();
             let hooks = crate::plugins::hooks(global, dimension_name);
-            if !chunks.is_empty() {
-                soulshale_game::gameplay_actions::player_chunks(
-                    &hooks,
-                    soulshale_game::hooks::HookWorld::of(level),
-                    uuid,
-                    &chunks,
-                );
-            }
-            // Bukkit's `PrepareItemCraftEvent` of a 2 × 2 grid a plugin changed.
-            player
-                .inventory
-                .craft_prepare_event(level.game_data(), &hooks, uuid);
-            equipment_updates(level.game_data(), &ctx, player, &me, network_id, &mut lists);
             if let Some(update) = soulshale_game::effect::player_speed_instance(network_id, player)
             {
                 lists.attributes.push((id, update));
             }
-            // `Player.aiStep` → `touch`: item entities in the box grown by (1, 0.5, 1), where
-            // the player's server-side travel took it (as its push and the cubes' touch,
-            // `player_ai_step_end`).
-            // A passenger touches the box spanning it and its vehicle, grown by (1, 0, 1); a
-            // dead player touches nothing.
-            let own = player.survival.touch_box(aabb);
-            let reach = soulshale_game::mob::player_touch_area(&level.entities, id, own);
-            if !player.unseen() && player.survival.health > 0.0 {
-                pick_up_items(&ctx, level, player, &me, &reach, &mut lists);
+            player_events(level, (&mut players, row, id), &hooks, &chunks);
+            touch(
+                level,
+                (&mut players, row),
+                (id, uuid, aabb),
+                global,
+                ctx.gear_hooks,
+                &mut lists,
+            );
+            // The pickup event put the players back into the level for its handlers.
+            let Some(player) = players.get_mut(row) else {
+                continue;
+            };
+            let mut drops = Vec::new();
+            // A menu that closes itself fires events, whose handlers read the other players.
+            let menu = player.inventory.container.is_some() && ctx.gear_hooks.is_some();
+            let peers = menu && players.len() > 1;
+            super::joining::with_packet_player(level, &mut players, row, id, peers, |p, level| {
+                drops = tick_inventory(&ctx, level, p, &me);
+            });
+            if !drops.is_empty() {
+                // The handlers of the drop event read and change the player in the level.
+                level.entities.restore_players(std::mem::take(&mut players));
+                for drop in drops {
+                    player::drop_in_level(level, id, drop);
+                }
+                players = level.entities.lend_players();
             }
-            // The rest of `touch`: one random experience orb of those the box touches.
-            if !player.unseen() && player.survival.health > 0.0 {
-                touch_orb(
-                    level,
-                    id,
-                    &mut player.survival,
-                    &mut player.inventory,
-                    &reach,
-                    global,
-                    &mut lists.taken_orbs,
-                );
-            }
-            tick_inventory(&ctx, level, player, &me);
         }
         level.entities.restore_players(players);
-        self.deliver_tick_lists(level, (global, world), frame, dimension_name, blocks, lists);
+        self.deliver_tick_lists(level, (global, world), frame, dimension_name, lists);
+    }
+
+    /// The portal removed this player before the source world's connection tick.
+    /// Finish its pickups in the destination without ticking the other players again.
+    pub(crate) fn touch_after_portal(
+        &mut self,
+        level: &mut Level,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+        world: crate::world::WorldId,
+        id: EntityId,
+    ) {
+        let Some(row) = level.entities.player_row(id) else {
+            return;
+        };
+        let Some(entity) = level.entities.store.get(id) else {
+            return;
+        };
+        let picker = (id, entity.uuid(), entity.aabb());
+        let dimension = self.level.dimension.clone();
+        let hooks = level.hooks().cloned();
+        let mut lists = TickLists::default();
+        let mut players = level.entities.lend_players();
+        touch(
+            level,
+            (&mut players, row),
+            picker,
+            global,
+            hooks.as_deref(),
+            &mut lists,
+        );
+        level.entities.restore_players(players);
+        if !lists.taken.is_empty()
+            || !lists.taken_orbs.is_empty()
+            || !lists.taken_projectiles.is_empty()
+        {
+            self.deliver_tick_lists(level, (global, world), frame, dimension.as_str(), lists);
+        }
     }
 
     /// What `ServerPlayer.tick` of this tick's entity walk needs from the players
@@ -165,7 +200,6 @@ impl WorldPlayers {
                 .collect(),
             gear_hooks: level.hooks().cloned(),
             protection: self.spawn_protection(global, level),
-            hide_items: level.entities.item_obfuscation,
         }
     }
 
@@ -178,12 +212,12 @@ impl WorldPlayers {
         (global, world): (&Global, crate::world::WorldId),
         frame: &std::sync::Arc<crate::frame::Frame>,
         dimension_name: &str,
-        blocks: &WorldBlocks<'_>,
         lists: TickLists,
     ) {
         let level_data = level.game_data_arc().cloned();
         let TickLists {
             taken,
+            shown_pickups,
             equipment,
             attributes,
             taken_orbs,
@@ -193,7 +227,7 @@ impl WorldPlayers {
         // `ServerPlayer.take`: `broadcastChanges` right after the take packet.
         let mut takers: Vec<EntityId> = taken_orbs.iter().map(|&(_, p)| p).collect();
         takers.extend(taken_projectiles.iter().map(|&(_, p)| p));
-        takers.extend(taken.iter().map(|&(_, p, _)| p));
+        takers.extend(taken.iter().map(|take| take.picker));
         let entities = &mut level.entities;
         for (picker, thrower, stack) in thrown {
             soulshale_game::mob::item_picked_up(
@@ -210,7 +244,7 @@ impl WorldPlayers {
         self.mark_dirty_attributes(entities);
         for (id, packet) in equipment {
             let packet = SharedPacket::of(&packet);
-            for viewer in super::trackers_of(blocks.tracker, entities, id) {
+            for viewer in super::trackers_of(entities, id) {
                 if let Some(p) = entities.player(*viewer) {
                     p.connection.sink.send_shared(&packet);
                 }
@@ -219,6 +253,7 @@ impl WorldPlayers {
         let mut orb_takers: Vec<EntityId> = taken_orbs.iter().map(|&(_, p)| p).collect();
         orb_takers.dedup();
         for (orb, taker) in taken_orbs {
+            let entities = &mut level.entities;
             // `Player.take(orb, 1)`; the orb goes when its last merged orb was taken.
             let Some(orb_net) = entities.store.get(orb).map(|e| e.network_id().0) else {
                 continue;
@@ -231,17 +266,19 @@ impl WorldPlayers {
                 player_id: player_net,
                 amount: 1,
             });
-            for viewer in super::trackers_of(blocks.tracker, entities, orb) {
+            for viewer in super::trackers_of(entities, orb) {
                 if let Some(p) = entities.player(*viewer) {
                     p.connection.sink.send_shared(&packet);
                 }
             }
             if entities.experience_orb(orb).is_some_and(|d| d.count <= 0) {
-                entities.despawn_for(orb, PICKED_UP);
+                level.despawn_for(orb, PICKED_UP);
             }
         }
-        crate::scoreboard::update_experience_criteria(&global.parts(), entities, &orb_takers);
+        let parts = global.parts();
+        crate::scoreboard::update_experience_criteria(&parts, &mut level.entities, &orb_takers);
         for (projectile, taker) in taken_projectiles {
+            let entities = &mut level.entities;
             // `Player.take(arrow, 1)`, then the arrow is gone.
             let (Some(net), Some(player_net)) = (
                 entities.store.get(projectile).map(|e| e.network_id().0),
@@ -254,38 +291,20 @@ impl WorldPlayers {
                 player_id: player_net,
                 amount: 1,
             });
-            for viewer in super::trackers_of(blocks.tracker, entities, projectile) {
+            for viewer in super::trackers_of(entities, projectile) {
                 if let Some(p) = entities.player(*viewer) {
                     p.connection.sink.send_shared(&packet);
                 }
             }
-            entities.despawn_for(projectile, PICKED_UP);
+            level.despawn_for(projectile, PICKED_UP);
         }
-        let mut pickers: Vec<EntityId> = taken.iter().map(|&(_, p, _)| p).collect();
+        let mut pickers: Vec<EntityId> = taken.iter().map(|take| take.picker).collect();
         pickers.dedup();
-        for (item_id, player_id, count) in taken {
-            let (Some(item_net), Some(player_net)) = (
-                entities.store.get(item_id).map(|e| e.network_id().0),
-                entities.store.get(player_id).map(|e| e.network_id().0),
-            ) else {
-                continue;
-            };
-            let packet = SharedPacket::of(&TakeItemEntity {
-                item_id: item_net,
-                player_id: player_net,
-                amount: count,
-            });
-            for viewer in super::trackers_of(blocks.tracker, entities, item_id) {
-                if let Some(p) = entities.player(*viewer) {
-                    p.connection.sink.send_shared(&packet);
-                }
-            }
-            let empty = entities.item(item_id).is_none_or(|i| i.stack.is_empty());
-            if empty {
-                entities.despawn_for(item_id, PICKED_UP);
-            } else if let Some(mut e) = entities.store.get_mut(item_id) {
-                e.mark_data_dirty();
-            }
+        for (item, picker, amount) in shown_pickups {
+            show_pickup(&level.entities, item, picker, amount);
+        }
+        for take in taken {
+            take.deliver(level);
         }
         // As Paper: the pickup statistic's event after the item is gone.
         if !pickers.is_empty()
@@ -318,7 +337,7 @@ impl WorldPlayers {
                 level: &mut *level,
                 global: &global.parts(),
                 world,
-                others: Vec::new(),
+                others: soulshale_command_exec::OtherLevels::none(),
             };
             crate::progress::inventory_listeners(global, &mut env, dimension_name, &takers);
             broadcast_inventories(level, Some(&takers));
@@ -355,15 +374,38 @@ impl WorldPlayers {
         id: EntityId,
         how: Leave,
     ) {
-        // `ServerPlayer.disconnect`: out of bed before the player is saved.
+        let Some(leaving) = self.leave_start(level, global, id, how) else {
+            return;
+        };
+        let hooks = crate::plugins::hooks(global, self.level.dimension.as_str());
+        let message = crate::plugins::player_message(&**frame, leaving.message.clone(), |json| {
+            global.plugin.plugins.player_leave(
+                soulshale_plugin_host::EventWorlds::Own(Some(&mut hooks.player_view(level))),
+                leaving.uuid,
+                &leaving.name,
+                json,
+            )
+        });
+        self.leave_end(level, global, frame, id, leaving, message);
+    }
+
+    /// [`WorldPlayers::leave_as`] up to the quit event: what it does before the plugins see
+    /// the player leave. `None` for no such player.
+    pub(crate) fn leave_start(
+        &mut self,
+        level: &mut Level,
+        global: &Global,
+        id: EntityId,
+        how: Leave,
+    ) -> Option<Leaving> {
+        close_menu_of_leaving(level, id);
+        // `ServerPlayer.disconnect`: its passengers get off, and it gets out of bed, before the
+        // player is saved.
+        level.disconnect_riders(id);
         let hooks = crate::plugins::hooks(global, self.level.dimension.as_str());
         soulshale_game::survival::stop_sleep_in_bed(level, id, true, false, &hooks);
-        let Some(uuid) = level.entities.store.get(id).map(|e| e.uuid()) else {
-            return;
-        };
-        let Some(player) = level.entities.player_mut(id) else {
-            return;
-        };
+        let uuid = level.entities.store.get(id).map(|e| e.uuid())?;
+        let player = level.entities.player_mut(id)?;
         player.stats.award(custom::LEAVE_GAME, 1);
         let mut changes = player.stats.take_score_changes();
         if let Some(mut events) = player
@@ -375,9 +417,7 @@ impl WorldPlayers {
                 changes.append(&mut player.stats.apply(events));
             }
         }
-        let Some(player) = level.entities.player_mut(id) else {
-            return;
-        };
+        let player = level.entities.player_mut(id)?;
         let sink = std::sync::Arc::clone(&player.connection.sink);
         let name = player.profile.name.clone();
         crate::progress::apply_scores(global, vec![(name.clone(), uuid, changes)]);
@@ -385,7 +425,7 @@ impl WorldPlayers {
         match how {
             Leave::Kick(reason) => {
                 let shown = style::console(style::NAME, &name);
-                log::info!("{shown} lost connection: {}", reason.plain());
+                log::info!("{shown} lost connection: {}", global.edge.english(&reason));
                 player.connection.sink.kick(*reason);
             }
             Leave::Disconnected => log::info!(
@@ -394,19 +434,42 @@ impl WorldPlayers {
             ),
             Leave::Reconfigure => log::debug!("{name} goes back to configuration"),
         }
-        drop_menus_on_leave(level, id);
-        // The player and its persistent data are still live until the save below.
+        // The player and its persistent data are still live until the save after the event.
         let message = player::left_message(crate::scoreboard::display_name(
             &global.parts(),
             &name,
             uuid,
         ));
-        let message = crate::plugins::player_message(&**frame, message, |json| {
-            global
-                .plugin
-                .plugins
-                .player_leave(&mut hooks.player_view(level), uuid, &name, json)
-        });
+        Some(Leaving {
+            uuid,
+            name,
+            sink,
+            reconfigure,
+            message,
+        })
+    }
+
+    /// [`WorldPlayers::leave_as`] after the quit event (`message`: the leave message the
+    /// plugins left): the player `id` of this world is saved and removed.
+    pub(crate) fn leave_end(
+        &mut self,
+        level: &mut Level,
+        global: &Global,
+        frame: &std::sync::Arc<crate::frame::Frame>,
+        id: EntityId,
+        leaving: Leaving,
+        message: Option<Component>,
+    ) {
+        let Leaving {
+            uuid,
+            sink,
+            reconfigure,
+            ..
+        } = leaving;
+        // What plugins changed of it in the events of leaving is saved with it.
+        level.plugin_safe_point();
+        // A menu a handler of `PlayerQuitEvent` opened, and the carried stack.
+        drop_menus_on_leave(level, id);
         self.save_player(level, Some(global), id);
         level.remove_root_vehicle(id);
         self.store_pearls(level, global, frame, uuid);
@@ -423,8 +486,7 @@ impl WorldPlayers {
                 }
             }
         }
-        let entities = &mut level.entities;
-        entities.despawn(id);
+        level.despawn(id);
         // Vanilla's order: the message, the entity removal (sent by the tracker this tick),
         // then the tab list entry.
         if let Some(message) = message {
@@ -454,17 +516,14 @@ impl WorldPlayers {
             .save_json(JsonFile::Stats, uuid, player.stats.to_json());
         self.store
             .save_json(JsonFile::Advancements, uuid, player.advancements.to_json());
-        self.save_data(level, global, id);
-    }
-
-    /// Queues the write of a player's data file alone.
-    /// [`save_player`](Self::save_player) also writes its statistics and
-    /// advancements. A later [`PlayerDataStore::load`] of the player reads what it wrote.
-    ///
-    /// [`PlayerDataStore::load`]: soulshale_storage::player_data::PlayerDataStore::load
-    pub(crate) fn save_data(&self, level: &Level, global: Option<&Global>, id: EntityId) {
         if let Some((uuid, change)) = self.data_change(level, global, id, None) {
             self.store.update(uuid, change);
+        }
+    }
+
+    pub(crate) fn checkpoint(&self, level: &Level, global: &Global, id: EntityId) {
+        if let Some((uuid, change)) = self.data_change(level, Some(global), id, None) {
+            self.store.checkpoint(uuid, change);
         }
     }
 
@@ -479,6 +538,20 @@ impl WorldPlayers {
         };
         self.store.update_now(uuid, change)?;
         Ok(true)
+    }
+
+    /// [`Self::save_data_now`] deferred to the next joint world save: the data it will take
+    /// now becomes the player's reload point (`loadData` reads it back), nothing is written.
+    pub(crate) fn stage_reload(
+        &self,
+        level: &Level,
+        global: &Global,
+        id: EntityId,
+    ) -> std::io::Result<()> {
+        let Some((uuid, change)) = self.data_change(level, Some(global), id, None) else {
+            return Ok(());
+        };
+        self.store.stage_reload(uuid, change)
     }
 
     /// Keep the inventory private until the writer confirms the snapshot and receipt.
@@ -500,6 +573,12 @@ impl WorldPlayers {
             .ok_or_else(|| std::io::Error::other("missing inventory"))?
             .inventory
             .clone();
+        let mut before = soulshale_nbt::Compound::new();
+        inventory.save(&mut before);
+        soulshale_game::menu::save_menu_items(&inventory, &mut before);
+        if let Some(vehicle) = level.save_root_vehicle(id) {
+            before.insert("RootVehicle", Tag::Compound(vehicle));
+        }
         let fits = inventory.restore_deposit(stack);
         let change = if fits {
             Some(
@@ -510,7 +589,7 @@ impl WorldPlayers {
         } else {
             None
         };
-        match self.store.commit_menu_return(player, receipt, change)? {
+        match self.store.return_to_live(player, receipt, change, before)? {
             MenuReturn::AlreadyCommitted => Ok(true),
             MenuReturn::NoRoom => Ok(false),
             MenuReturn::Committed => {
@@ -561,7 +640,9 @@ impl WorldPlayers {
         if let Some(data) = entities.persistent_data(id) {
             live.insert(PERSISTENT_DATA, data.clone());
         }
-        inventory.unwrap_or(&player.inventory).save(&mut live);
+        let inventory = inventory.unwrap_or(&player.inventory);
+        inventory.save(&mut live);
+        soulshale_game::menu::save_menu_items(inventory, &mut live);
         player.survival.save(&mut live);
         live.insert(
             "post_effects",
@@ -629,16 +710,12 @@ impl WorldPlayers {
             };
             data.other
                 .insert("abilities", Tag::Compound(abilities.save(flying, saved)));
-            // `LivingEntity` writes the brain (a player's has no memories) and `Entity` its
-            // permanent invulnerability: a new player's file has them from its first save, a
-            // loaded file keeps its own.
+            // `LivingEntity` writes the brain (a player's has no memories): a new player's file
+            // has it from its first save, a loaded file keeps its own.
             if data.other.get("Brain").is_none() {
                 let mut brain = soulshale_nbt::Compound::new();
                 brain.insert("memories", soulshale_nbt::Compound::new());
                 data.other.insert("Brain", Tag::Compound(brain));
-            }
-            if data.other.get("Invulnerable").is_none() {
-                data.other.insert("Invulnerable", Tag::Byte(0));
             }
             // The pearls live in their worlds while the player is online.
             data.other.remove(PEARLS_TAG);
@@ -692,6 +769,16 @@ impl WorldPlayers {
     }
 }
 
+/// A player between [`WorldPlayers::leave_start`] and [`WorldPlayers::leave_end`].
+pub(crate) struct Leaving {
+    pub(crate) uuid: u128,
+    pub(crate) name: String,
+    sink: std::sync::Arc<dyn soulshale_game::player::PacketSink>,
+    reconfigure: bool,
+    /// The leave message before the plugins.
+    pub(crate) message: Component,
+}
+
 /// What becomes of a leaving player's connection ([`WorldPlayers::leave_as`]).
 pub(crate) enum Leave {
     /// It is gone.
@@ -702,16 +789,86 @@ pub(crate) enum Leave {
     Reconfigure,
 }
 
+struct TakenItem {
+    item: EntityId,
+    picker: EntityId,
+    amount: i32,
+    /// Whether the clients show it flying to the picker.
+    shown: bool,
+    // A later player can take the remainder before either packet goes out.
+    emptied: bool,
+}
+
+impl TakenItem {
+    fn deliver(self, level: &mut Level) {
+        let entities = &mut level.entities;
+        if self.shown {
+            show_pickup(entities, self.item, self.picker, self.amount);
+        }
+        if self.emptied {
+            level.despawn_for(self.item, PICKED_UP);
+        } else if let Some(mut e) = entities.store.get_mut(self.item) {
+            e.mark_data_dirty();
+        }
+    }
+}
+
+/// `Player.take(item, amount)`: the item's viewers see it fly to the picker.
+fn show_pickup(entities: &Entities, item: EntityId, picker: EntityId, amount: i32) {
+    let (Some(taken), Some(player)) = (entities.store.get(item), entities.store.get(picker)) else {
+        return;
+    };
+    let packet = SharedPacket::of(&TakeItemEntity {
+        item_id: taken.network_id().0,
+        player_id: player.network_id().0,
+        amount,
+    });
+    for viewer in super::trackers_of(entities, item) {
+        if let Some(p) = entities.player(*viewer) {
+            p.connection.sink.send_shared(&packet);
+        }
+    }
+}
+
 /// What [`WorldPlayers::tick_players`] collects in the players' loop for after it.
+#[derive(Default)]
 struct TickLists {
-    /// The picked up items: the item, the picker and the count.
-    taken: Vec<(EntityId, EntityId, i32)>,
+    taken: Vec<TakenItem>,
+    /// Items a plugin kept a player from taking but shows flying to it: the item, the player and
+    /// the item's count.
+    shown_pickups: Vec<(EntityId, EntityId, i32)>,
     equipment: Vec<(EntityId, SetEquipment)>,
     attributes: Vec<(EntityId, UpdateAttributes)>,
     taken_orbs: Vec<(EntityId, EntityId)>,
     /// Picked up stacks with a thrower: the picker, the thrower's UUID and `getItem()`.
     thrown: Vec<(EntityId, u128, ItemStack)>,
     taken_projectiles: Vec<(EntityId, EntityId)>,
+}
+
+impl TickLists {
+    /// The equipment changes the players' ticks found, for their viewers.
+    fn take_gear(&mut self, level: &Level, gear: &mut Vec<GearUpdate>) {
+        let hide_items = level.entities.item_obfuscation;
+        for update in gear.drain(..) {
+            let id = update.player;
+            self.attributes
+                .extend(update.attributes.map(|attributes| (id, attributes)));
+            let Some(entity) = level.entities.store.get(id) else {
+                continue;
+            };
+            let mut slots = update.slots;
+            if slots.is_empty() {
+                continue;
+            }
+            if !hide_items.is_off() {
+                for (_, stack) in &mut slots {
+                    *stack = hide_items.apply(stack).into_owned();
+                }
+            }
+            let entity_id = entity.network_id().0;
+            self.equipment.push((id, SetEquipment { entity_id, slots }));
+        }
+    }
 }
 
 /// `ServerPlayer.tick` of the players at their places in one tick's entity walk
@@ -722,7 +879,6 @@ pub(crate) struct PlayerWalk<'a> {
     spectators: FxHashSet<EntityId>,
     gear_hooks: Option<std::sync::Arc<dyn GameHooks + Send>>,
     protection: SpawnProtection,
-    hide_items: ItemObfuscation,
 }
 
 impl PlayerWalk<'_> {
@@ -735,13 +891,18 @@ impl PlayerWalk<'_> {
         let Some(player) = ents.player_mut(id) else {
             return;
         };
+        // `ServerLevel` ticks no removed entity: a player 20 ticks after its death (`tickDeath`)
+        // or in the end credits (`removePlayerImmediately`) stops its dig and delayed break.
+        if player.survival.removed || player.survival.portal.won_game {
+            return;
+        }
         player.connection.movement.tick_client_load_timeout();
         let digging =
             player.connection.play.is_digging() || !player.connection.paper.breaks.is_empty();
         if digging {
-            std::mem::swap(&mut level.entities, ents);
+            std::mem::swap(&mut *level.entities, ents);
             self.dig(level, id, None);
-            std::mem::swap(&mut level.entities, ents);
+            std::mem::swap(&mut *level.entities, ents);
         } else {
             player.connection.play.tick_counters();
         }
@@ -751,9 +912,9 @@ impl PlayerWalk<'_> {
         soulshale_game::block::tick_player_tracker(player);
         soulshale_game::survival::tick_entity(player);
         if player.inventory.container.is_some() {
-            std::mem::swap(&mut level.entities, ents);
+            std::mem::swap(&mut *level.entities, ents);
             soulshale_game::menu::broadcast_container_slots(level, id);
-            std::mem::swap(&mut level.entities, ents);
+            std::mem::swap(&mut *level.entities, ents);
         }
         soulshale_game::player::spectator_tick(ents, id);
     }
@@ -762,17 +923,30 @@ impl PlayerWalk<'_> {
     /// before the connection tick acknowledges the block changes
     /// ([`WorldPlayers::tick_players`]), so their level events reach the client first.
     pub(crate) fn dig(&self, level: &mut Level, id: EntityId, target: Option<BlockPos>) -> bool {
+        let Some(row) = level.entities.player_row(id) else {
+            return false;
+        };
         let mut removed = false;
         let mut players = level.entities.lend_players();
-        let player = (level.entities.player_row(id)).and_then(|row| players.get_mut(row));
-        if let (Some(player), Some(entity)) = (player, level.entities.store.get(id)) {
+        // The break makes mobs recompute their paths, which depend on whether they have a target.
+        let may_break = players
+            .get(row)
+            .is_some_and(|p| p.connection.play.may_break());
+        if may_break {
+            level.lend_path_targets(&players);
+        }
+        // Listeners of the break read the other players: they stay in the level.
+        let peers = players.len() > 1 && self.gear_hooks.is_some();
+        super::joining::with_packet_player(level, &mut players, row, id, peers, |player, level| {
+            let Some(entity) = level.entities.store.get(id) else {
+                return;
+            };
             let actor = actor_of(
                 &entity,
                 player.game_mode,
                 &player.survival,
                 &player.inventory,
                 self.global,
-                &level.chunks,
             );
             let me = Ticking {
                 id,
@@ -786,11 +960,13 @@ impl PlayerWalk<'_> {
                 spectators: &self.spectators,
                 gear_hooks: self.gear_hooks.as_deref(),
                 protection: self.protection,
-                hide_items: self.hide_items,
             };
             removed = tick_play(&ctx, level, player, &me, target);
-        }
+        });
         level.entities.restore_players(players);
+        if may_break {
+            level.end_path_target_loan();
+        }
         if target.is_some() {
             broadcast_inventories(level, Some(&[id]));
         }
@@ -805,128 +981,97 @@ struct TickShared<'a> {
     spectators: &'a FxHashSet<EntityId>,
     gear_hooks: Option<&'a (dyn GameHooks + Send)>,
     protection: SpawnProtection,
-    hide_items: ItemObfuscation,
 }
 
-/// The ticking player of [`WorldPlayers::tick_players`].
-struct Ticking {
-    id: EntityId,
-    aabb: Aabb,
-    uuid: u128,
-    actor: Actor,
-}
-
-/// The play handlers' tick and the block breaks of Paper's API.
-#[inline]
-fn tick_play(
-    ctx: &TickShared<'_>,
+/// The events of the player `id`'s tick so far, with the players back in `level` for their
+/// handlers: Paper's `PlayerChunkLoadEvent` and `PlayerChunkUnloadEvent` of the chunks sent and
+/// forgotten since the last tick, then Bukkit's `PrepareItemCraftEvent` of a 2 × 2 grid a plugin
+/// changed.
+fn player_events(
     level: &mut Level,
-    player: &mut PlayerData,
-    me: &Ticking,
-    target: Option<BlockPos>,
-) -> bool {
-    let Ticking {
-        id,
-        aabb,
-        uuid: _,
-        actor,
-    } = *me;
-    let sink = &player.connection.sink;
-    let op = actor.permission_level > 0;
-    let protection = ctx.protection;
-    let protected = |pos: BlockPos| protection.protects(pos, op);
-    let mut level = WorldLevel {
-        level: &mut *level,
-        spectators: ctx.spectators,
-        actor: Some((id, aabb)),
-        dimension: ctx.dimension_name,
+    (players, row, id): (&mut Dense<PlayerData>, u32, EntityId),
+    hooks: &soulshale_plugin_bridge::Hooks<'_>,
+    chunks: &[(soulshale_base::ChunkPos, bool)],
+) {
+    use soulshale_game::hooks::{EventKind, HookWorld};
+    let chunks = if hooks.wants(EventKind::PlayerChunkSend) {
+        chunks
+    } else {
+        &[]
     };
-    let mut drops = Vec::new();
-    let mut hands = Vec::new();
-    let hooks = crate::plugins::hooks(ctx.global, ctx.dimension_name);
-    let mut play = PlayContext {
-        level: &mut level,
-        inventory: &mut player.inventory,
-        connection: Some(soulshale_game::hooks::LentConnection::new(
-            &player.connection,
-            player.survival.flying,
-        )),
-        survival: Some(&mut player.survival),
-        recipe_book: Some(&mut player.recipe_book),
-        actor,
-        data: &ctx.global.world.game(),
-        spawn_protected: &protected,
-        drops: &mut drops,
-        swings: &mut hands,
-        hooks: &hooks,
-        stats: Some(std::cell::RefCell::new(&mut player.stats)),
-        advancements: Some(&mut player.advancements),
+    let crafted = hooks.wants(EventKind::CraftPrepare)
+        && players
+            .get(row)
+            .is_some_and(|p| p.inventory.craft_prepare_due());
+    if chunks.is_empty() && !crafted {
+        return;
+    }
+    level.entities.restore_players(std::mem::take(players));
+    let Some(uuid) = level.entities.store.get(id).map(|e| e.uuid()) else {
+        *players = level.entities.lend_players();
+        return;
     };
-    if let Some(pos) = target {
-        return play.destroy_block(pos, None);
+    level.player_chunk_events(hooks, uuid, chunks);
+    let prepared = level.entities.player(id).and_then(|p| {
+        p.inventory
+            .craft_prepared(level.game_data(), hooks, HookWorld::of(level), uuid)
+    });
+    if let Some(new) = prepared
+        && let Some(p) = level.entities.player_mut(id)
+    {
+        p.inventory.set_craft_prepared(new);
     }
-    player.connection.play.tick(&mut play, sink.as_ref());
-    for pos in std::mem::take(&mut player.connection.paper.breaks) {
-        play.destroy_block(pos, Some(sink.as_ref()));
-    }
-    false
+    *players = level.entities.lend_players();
 }
 
-/// `LivingEntity.tick`: `detectEquipmentUpdates` (with Paper's armour and equipment change
-/// events) before `aiStep`, so what the player picks up after it counts next tick.
+/// `Player.aiStep` touches items, projectiles and one random orb after travel.
 #[inline]
-fn equipment_updates(
-    data: Option<&soulshale_gamedata::GameData>,
-    ctx: &TickShared<'_>,
-    player: &mut PlayerData,
-    me: &Ticking,
-    network_id: i32,
+fn touch(
+    level: &mut Level,
+    (players, row): (&mut Dense<PlayerData>, u32),
+    (id, uuid, aabb): (EntityId, u128, Aabb),
+    global: &Global,
+    gear_hooks: Option<&(dyn GameHooks + Send)>,
     lists: &mut TickLists,
 ) {
-    let Ticking { id, uuid, .. } = *me;
-    let events = ctx.gear_hooks.map(|h| (h as &dyn GameHooks, uuid));
-    let changed = player.equipment_changes(events);
-    let slots: Vec<u8> = changed.iter().map(|(slot, _)| *slot).collect();
-    // `collectEquipmentChanges`: the attribute modifiers of the new equipment (and of
-    // Frost Walker / Soul Speed) to the client and its trackers.
-    if (!changed.is_empty() || player.survival.equipment_dirty)
-        && let Some(update) =
-            soulshale_game::effect::player_equipment_update(data, network_id, player, false, &slots)
-    {
-        lists.attributes.push((id, update));
+    let Some(player) = players.get_mut(row) else {
+        return;
+    };
+    if player.unseen() || player.survival.is_dead_or_dying() {
+        return;
     }
-    if !changed.is_empty() {
-        let hide_items = ctx.hide_items;
-        lists.equipment.push((
-            id,
-            SetEquipment {
-                entity_id: network_id,
-                slots: if hide_items.is_off() {
-                    changed
-                } else {
-                    changed
-                        .iter()
-                        .map(|(slot, stack)| (*slot, hide_items.apply(stack).into_owned()))
-                        .collect()
-                },
-            },
-        ));
+    let own = player.survival.touch_box(aabb);
+    let reach = soulshale_game::mob::player_touch_area(&level.entities, id, own);
+    pick_up_items(gear_hooks, level, (players, row), (id, uuid), &reach, lists);
+    let Some(player) = players.get_mut(row) else {
+        return;
+    };
+    let mut near = Vec::new();
+    soulshale_game::experience_orb::touching(&level.entities, &reach, &mut near);
+    if near.is_empty() {
+        soulshale_game::survival::main_hand_changed(player);
+        return;
     }
+    // The handlers of its events read the other players: they stay in the level.
+    let peers = players.len() > 1 && gear_hooks.is_some();
+    super::joining::with_packet_player(level, players, row, id, peers, |player, level| {
+        touch_orb(level, id, player, &near, global, &mut lists.taken_orbs);
+        // An item picked up into the main hand resets the attack strength in this tick.
+        soulshale_game::survival::main_hand_changed(player);
+    });
 }
 
 /// The item entities part of `Player.touch` (and `AbstractArrow.playerTouch`) for a living,
 /// seen player.
 #[inline]
 fn pick_up_items(
-    ctx: &TickShared<'_>,
+    gear_hooks: Option<&(dyn GameHooks + Send)>,
     level: &mut Level,
-    player: &mut PlayerData,
-    me: &Ticking,
+    (players, row): (&mut Dense<PlayerData>, u32),
+    (id, uuid): (EntityId, u128),
     reach: &Aabb,
     lists: &mut TickLists,
 ) {
-    let Ticking { id, uuid, .. } = *me;
-    let (global, dimension_name) = (ctx.global, ctx.dimension_name);
     let store = &level.entities.store;
     let mut near = Vec::new();
     store.for_each_non_player_in(reach, |e| {
@@ -934,99 +1079,226 @@ fn pick_up_items(
             near.push(e);
         }
     });
-    let infinite = player.game_mode == GameMode::Creative;
-    let slot_hooks = ctx
-        .gear_hooks
+    let slot_hooks = gear_hooks
         .map(|h| h as &dyn GameHooks)
         .filter(|h| h.wants(soulshale_game::hooks::EventKind::InventorySlotChange));
-    // `AbstractArrow.playerTouch`: arrows and tridents in the ground.
-    let taken_arrows = &mut lists.taken_projectiles;
-    soulshale_game::mob::arrow_pickup_take(level, reach, player, id, taken_arrows);
+    let pickup_hooks = gear_hooks.filter(|h| {
+        use soulshale_game::hooks::EventKind;
+        h.wants(EventKind::EntityPickupItem) || h.wants(EventKind::PlayerPickupAttempt)
+    });
+    if let Some(player) = players.get_mut(row) {
+        // `AbstractArrow.playerTouch`: arrows and tridents in the ground.
+        let taken_arrows = &mut lists.taken_projectiles;
+        soulshale_game::mob::arrow_pickup_take(level, reach, player, id, taken_arrows);
+    }
     for item_id in near {
-        let Some(item) = level.entities.item(item_id) else {
-            continue;
-        };
-        let target_ok = item.target.is_none_or(|t| t == uuid);
-        if item.pickup_delay != 0 || !target_ok || item.stack.is_empty() {
-            continue;
+        // Bukkit's `EntityPickupItemEvent` with what fits (cancelled, the item stays) or the
+        // attempt to take an item the player cannot have.
+        let mut removed = None;
+        let mut shown = true;
+        if let Some(hooks) = pickup_hooks {
+            match pickup_event(hooks, level, (players, row), uuid, item_id) {
+                PickupEvent::Cancelled => continue,
+                PickupEvent::Shown(count) => {
+                    lists.shown_pickups.push((item_id, id, count));
+                    continue;
+                }
+                PickupEvent::Removed(data, uuid) => removed = Some((data, uuid)),
+                PickupEvent::Taken => {}
+                PickupEvent::Hidden => shown = false,
+            }
         }
-        // Bukkit's `EntityPickupItemEvent` with what fits: cancelled, the item
-        // stays. The handlers read the world (the item entity) and the player's
-        // inventory.
-        let hooks = crate::plugins::hooks(global, dimension_name);
-        if soulshale_game::hooks::GameHooks::wants(
-            &hooks,
-            soulshale_game::hooks::EventKind::EntityPickupItem,
-        ) {
-            let room = if infinite {
-                item.stack.count
-            } else {
-                player.inventory.room_for(&item.stack)
+        // Its handlers may have changed the player and the item: both are read again.
+        let Some(player) = players.get_mut(row) else {
+            return;
+        };
+        if player.unseen() || player.survival.is_dead_or_dying() {
+            return;
+        }
+        let detached = removed.as_ref().map(|(_, uuid)| *uuid);
+        let item = if let Some((data, _)) = removed.as_mut() {
+            // A handler removed the item: Paper's `playerTouch` takes its stack all the same.
+            data
+        } else {
+            let Some(item) = level.entities.item_mut(item_id) else {
+                continue;
             };
-            let snbt = soulshale_game::hooks::item_snbt(&item.stack);
-            let world = soulshale_game::hooks::HookWorld {
-                player: Some((uuid, &player.inventory)),
-                attributes: None,
-                ..soulshale_game::hooks::HookWorld::of(level)
-            };
-            if room > 0
-                && let Some(item_uuid) = level.entities.store.get(item_id).map(|e| e.uuid())
-                && soulshale_game::player::player_event(
-                    &hooks,
-                    world,
-                    soulshale_game::hooks::EventKind::EntityPickupItem,
-                    uuid,
-                    |e| {
-                        e.other = item_uuid;
-                        "minecraft:item".clone_into(&mut e.other_type);
-                        e.item = snbt;
-                        e.value = i64::from(room);
-                    },
-                )
-                .is_some_and(|e| e.cancelled)
-            {
+            end_negative_delay(item, player);
+            if !pickable(item, uuid) {
                 continue;
             }
-        }
-        let Some(item) = level.entities.item_mut(item_id) else {
-            continue;
+            item
         };
         let count = item.stack.count;
-        let kind = item.stack.item;
-        let before = item.thrower.map(|t| (t, item.stack.clone()));
-        if player.inventory.add(None, &mut item.stack, infinite) {
-            lists.taken.push((item_id, id, count));
-            // Paper's `PlayerInventorySlotChangeEvent` of the pickup at once.
-            if let Some(h) = slot_hooks {
-                player
-                    .advancements
-                    .check_inventory(&player.inventory, Some((h, uuid)));
-            }
-            if let Some((thrower, mut stack)) = before {
-                // `getItem()` after `take`: the rest, or the whole stack again.
-                if !item.stack.is_empty() {
-                    stack = item.stack.clone();
-                }
+        if let Some(pickup) = item.pick_up(player, level.settings.report_partial_pickups, None) {
+            // A removed item has no entity left to take or remove.
+            lists.taken.extend(detached.is_none().then_some(TakenItem {
+                item: item_id,
+                picker: id,
+                amount: pickup.amount,
+                shown,
+                emptied: item.stack.is_empty(),
+            }));
+            if let Some((thrower, stack)) = pickup.thrown {
                 lists.thrown.push((id, thrower, stack));
             }
-            player
-                .stats
-                .award(Stat::of(StatType::PickedUp, kind), count);
+        }
+        let took = count - item.stack.count;
+        let emptied = item.stack.is_empty();
+        // What the handler drops of it again would be a second one.
+        if let Some(uuid) = detached.filter(|_| took > 0) {
+            level.entities.note_picked_up(uuid, took);
+        }
+        // The inventory listener notices the stack at once (Paper's
+        // `PlayerInventorySlotChangeEvent`, its handlers reading the players in the level).
+        if took != 0 && slot_hooks.is_some() {
+            level.entities.restore_players(std::mem::take(players));
+            soulshale_game::player::check_inventory_in(level, id);
+            *players = level.entities.lend_players();
+        }
+        // Paper's `playerTouch` discards the emptied item again: one more `EntityRemoveEvent`.
+        if let Some(uuid) = detached.filter(|_| emptied) {
+            soulshale_game::gameplay_actions::removed_again(
+                &level.entities,
+                uuid,
+                names::entity_type::ITEM,
+                PICKED_UP,
+            );
         }
     }
 }
 
+/// Paper's `playerTouch` ends a delay below 0 once the player could take some of `item`, also
+/// when it then belongs to somebody else.
+fn end_negative_delay(item: &mut soulshale_game::item_entity::ItemData, player: &PlayerData) {
+    if item.pickup_delay < 0
+        && (player.game_mode == GameMode::Creative || player.inventory.room_for(&item.stack) > 0)
+    {
+        item.pickup_delay = 0;
+    }
+}
+
+/// Whether the player `uuid` may take `item` now (`ItemEntity.playerTouch`). As on Paper, whose
+/// earlier versions saved -1 for an item that found no room, a delay below 0 is none; Vanilla
+/// never picks such an item up.
+fn pickable(item: &soulshale_game::item_entity::ItemData, uuid: u128) -> bool {
+    item.pickup_delay <= 0 && !item.stack.is_empty() && item.target.is_none_or(|t| t == uuid)
+}
+
+/// How Bukkit's `EntityPickupItemEvent` of an item ended ([`pickup_event`]).
+enum PickupEvent {
+    /// A handler cancelled it, or it was only an attempt: the item stays.
+    Cancelled,
+    /// Cancelled, but the clients see the item of this count fly to the player.
+    Shown(i32),
+    /// The pickup goes on with the item as it is now (also when none fired).
+    Taken,
+    /// As `Taken`, but the clients do not see the item fly to the player.
+    Hidden,
+    /// A handler removed the item (its UUID): the pickup goes on with the item's data as the
+    /// handlers left it, as Paper's `playerTouch` keeps the removed entity's stack.
+    Removed(Box<soulshale_game::item_entity::ItemData>, u128),
+}
+
+/// Bukkit's `EntityPickupItemEvent` of the player at `row` and `item`, when the item is
+/// pickable and some of it fits; else `PLAYER_PICKUP_ATTEMPT`, after which the item stays even
+/// if the handlers made room (as on Paper, which decides before them). The players go back into
+/// the level and its entities are lent to the handlers, so they change the item, the player and
+/// its inventory at once, as on Paper; the caller reads both again afterwards.
+fn pickup_event(
+    hooks: &(dyn GameHooks + Send),
+    level: &mut Level,
+    (players, row): (&mut Dense<PlayerData>, u32),
+    uuid: u128,
+    item: EntityId,
+) -> PickupEvent {
+    use soulshale_game::hooks::EventKind;
+    let (Some(player), Some(data), Some(entity)) = (
+        players.get(row),
+        level.entities.item(item),
+        level.entities.store.get(item),
+    ) else {
+        return PickupEvent::Taken;
+    };
+    if data.pickup_delay > 0 || data.stack.is_empty() {
+        return PickupEvent::Taken;
+    }
+    let room = if player.game_mode == GameMode::Creative {
+        data.stack.count
+    } else {
+        player.inventory.room_for(&data.stack)
+    };
+    let takes = room > 0 && pickable(data, uuid);
+    let kind = if takes {
+        EventKind::EntityPickupItem
+    } else {
+        EventKind::PlayerPickupAttempt
+    };
+    if !hooks.wants(kind) {
+        return PickupEvent::Taken;
+    }
+    let item_uuid = entity.uuid();
+    let count = data.stack.count;
+    let mut event = soulshale_game::hooks::Event {
+        entity: uuid,
+        entity_type: names::entity_type::PLAYER.to_owned(),
+        other: item_uuid,
+        other_type: names::entity_type::ITEM.to_owned(),
+        // An attempt comes every tick: without the stack's text.
+        item: if takes {
+            soulshale_game::hooks::item_snbt(&data.stack)
+        } else {
+            String::new()
+        },
+        value: i64::from(room),
+        flags: count.unsigned_abs(),
+        ..soulshale_game::hooks::Event::new(kind)
+    };
+    level.entities.restore_players(std::mem::take(players));
+    let mut entities = level.lend_entities();
+    entities.hold(item);
+    hooks.event_entities(Some(level), &mut entities, &mut event);
+    // A handler that removed the item leaves it with what it set before: Paper's pickup reads
+    // the removed entity's stack again (`ItemEntity.playerTouch`).
+    let last = (entities.store.detached(item))
+        .then(|| entities.item(item).map(|data| Box::new(data.clone())))
+        .flatten();
+    let removed = entities.release_held(item);
+    level.return_entities(entities);
+    *players = level.entities.lend_players();
+    if !takes
+        && !event.cancelled
+        && let Some(player) = players.get(row)
+        && let Some(item) = level.entities.item_mut(item)
+    {
+        end_negative_delay(item, player);
+    }
+    let animation = u32::try_from(event.extra).unwrap_or(pickup_animation::WITH_PICKUP);
+    match (event.cancelled, last.filter(|_| removed)) {
+        (false, _) if !takes => PickupEvent::Cancelled,
+        (true, _) if animation == pickup_animation::ALWAYS => PickupEvent::Shown(count),
+        (true, _) => PickupEvent::Cancelled,
+        (false, Some(last)) => PickupEvent::Removed(last, item_uuid),
+        (false, None) if animation == pickup_animation::NEVER => PickupEvent::Hidden,
+        (false, None) => PickupEvent::Taken,
+    }
+}
+
 /// `Inventory.tick` of maps and lodestone compasses and the map updates, then the open
-/// container's `broadcastChanges` and `stillValid` (or the inventory menu's changes).
+/// container's `broadcastChanges` and `stillValid` (or the inventory menu's changes). What a
+/// menu that closes gives back and does not fit, for the player to drop.
 #[inline]
-fn tick_inventory(ctx: &TickShared<'_>, level: &mut Level, player: &mut PlayerData, me: &Ticking) {
+fn tick_inventory(
+    ctx: &TickShared<'_>,
+    level: &mut Level,
+    player: &mut PlayerData,
+    me: &Ticking,
+) -> Vec<soulshale_game::inventory::Drop> {
     let Ticking {
-        id,
-        aabb,
-        uuid,
-        actor,
+        id, uuid, actor, ..
     } = *me;
     let (global, dimension_name) = (ctx.global, ctx.dimension_name);
+    let mut drops = Vec::new();
     // `Inventory.tick` of maps and lodestone compasses, and the map updates.
     {
         let owner = soulshale_game::carried::Owner {
@@ -1050,37 +1322,43 @@ fn tick_inventory(ctx: &TickShared<'_>, level: &mut Level, player: &mut PlayerDa
         use soulshale_game::menu;
         let in_range = |pos| actor.within_block_range(pos, 4.0);
         let in_entity_range = |b: &soulshale_base::Aabb| actor.within_entity_range(b, 4.0);
-        if !menu::still_valid(
-            &player.inventory,
-            level,
-            actor.entity,
-            &in_range,
-            &in_entity_range,
-        ) {
+        // Bukkit's plugins hear of a dead player's menu now, Vanilla closes it when it respawns.
+        let dead = player.survival.is_dead_or_dying()
+            && level
+                .hooks_for(soulshale_game::hooks::EventKind::InventoryClose)
+                .is_some();
+        if dead
+            || !menu::still_valid(
+                &player.inventory,
+                level,
+                actor.entity,
+                &in_range,
+                &in_entity_range,
+            )
+        {
             let who = menu::Opener {
                 spectator: player.game_mode == GameMode::Spectator,
                 infinite: player.game_mode == GameMode::Creative,
                 disconnected: false,
+                dead,
+                enchantment_seed: 0,
+                luck: 0.0,
             };
-            let mut drops = Vec::new();
-            menu::close(
-                &mut player.inventory,
-                level,
-                who,
-                &mut drops,
-                Some(sink.as_ref()),
-            );
-            let mut world = WorldLevel {
-                level: &mut *level,
-                spectators: ctx.spectators,
-                actor: Some((id, aabb)),
-                dimension: dimension_name,
-            };
-            for drop in drops {
-                throw_item(&mut world, &actor, drop, &mut player.survival.random);
-            }
+            let sink = std::sync::Arc::clone(sink);
+            // The handlers of its events read the player.
+            player.acting(level, id, |player, level| {
+                menu::close_as(
+                    &mut player.inventory,
+                    level,
+                    who,
+                    &mut drops,
+                    Some(sink.as_ref()),
+                    soulshale_game::hooks::codes::menu_flag::UNUSABLE,
+                );
+            });
         }
     }
+    drops
 }
 
 /// `containerMenu.broadcastChanges` of the players in `only` (all without): what changed of
@@ -1113,6 +1391,7 @@ fn broadcast_menus(
         &dyn soulshale_game::player::PacketSink,
     ),
 ) {
+    soulshale_game::menu::prepare_crafters(level, only);
     let mut players = level.entities.lend_players();
     for row in 0..players.len() {
         let Some(&id) = players.rows().0.get(row) else {
@@ -1145,3 +1424,10 @@ fn broadcast_menus(
     }
     level.entities.restore_players(players);
 }
+
+mod play;
+use play::{Ticking, tick_play};
+#[cfg(test)]
+mod peer_tests;
+#[cfg(test)]
+mod pickup_tests;

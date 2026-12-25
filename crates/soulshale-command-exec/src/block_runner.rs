@@ -33,6 +33,40 @@ impl BlockCommands {
     }
 }
 
+impl BlockCommands {
+    /// Runs `f` with a sign's command source at `pos` (`createCommandSourceStack(null, level,
+    /// pos)`: "Sign", game master permissions, no entity); `None` once the server is gone.
+    fn as_sign<R>(
+        &self,
+        level: &mut soulshale_game::level::Level,
+        pos: soulshale_base::Vec3,
+        f: impl FnOnce(&Env<'_>, &CommandSource) -> R,
+    ) -> Option<R> {
+        let frame = self.frame.upgrade()?;
+        let global = frame.parts();
+        let name = soulshale_protocol::text::Component::text("Sign");
+        let source = CommandSource::new(
+            Arc::clone(&frame),
+            SourceKind::CommandBlock(Arc::new(source::BlockOutput::new(false, name))),
+            crate::syntax::level::GAMEMASTERS,
+            self.world,
+            pos,
+            (0.0, 0.0),
+            None,
+        );
+        Some(self.lent.with_others(|others| {
+            let env = Env {
+                frame: &*frame,
+                level,
+                global: &global,
+                world: self.world,
+                others,
+            };
+            f(&env, &source)
+        }))
+    }
+}
+
 impl soulshale_game::block::CommandRunner for BlockCommands {
     fn run(
         &self,
@@ -47,7 +81,7 @@ impl soulshale_game::block::CommandRunner for BlockCommands {
         let entity = run
             .entity
             .and_then(|id| select::local(&level.entities, self.world, id))
-            .map(|t| t.source_entity(&global));
+            .map(|t| t.source_entity());
         let successes = Arc::new(std::sync::atomic::AtomicI32::new(0));
         let source = CommandSource::new(
             Arc::clone(&frame),
@@ -61,40 +95,45 @@ impl soulshale_game::block::CommandRunner for BlockCommands {
         .with_callback(engine::Callback::Count(Arc::clone(&successes)));
         // `performPrefixedCommand`: one leading `/` is optional.
         let command = run.command.strip_prefix('/').unwrap_or(run.command);
-        // Held while the command runs: nothing else reaches the levels meanwhile, and the
-        // lender waits for the command before it takes them back.
-        let lent = self.lent.hold();
-        let mut env = Env {
-            frame: &*frame,
-            level,
-            global: &global,
-            world: self.world,
-            others: lent
-                .iter()
-                .flat_map(|slot| slot.iter())
-                .map(|l| {
-                    // SAFETY: the slot holds a level only inside `LentLevels::with`, which
-                    // has the exclusive borrow of it and empties the slot under the lock
-                    // before it returns, so the pointer is valid while `lent` is held; `env`
-                    // is dropped before `lent`, and holding the lock makes this the only
-                    // reference made of it.
-                    l.as_ref().map(|l| unsafe { &mut *l.0.as_ptr() })
-                })
-                .collect(),
-        };
-        match global.systems.commands().parse_command(command, &source) {
-            Ok(parsed) => run_line(
-                &mut env,
-                engine::Line {
-                    parsed: Arc::new(parsed),
-                    signed: None,
-                },
-                source,
+        // Paper's `ServerCommandEvent` with the command block (or minecart) as the sender.
+        let sender = match run.entity {
+            None => {
+                let b = soulshale_base::pos::block_pos_of(run.pos);
+                let corner = soulshale_base::Vec3::new(b.x.into(), b.y.into(), b.z.into());
+                (corner, 0)
+            }
+            Some(id) => (
+                run.pos,
+                level.entities.store.get(id).map_or(0, |e| e.uuid()),
             ),
-            Err(e) => send_error(&source, &global, &e, command),
-        }
-        drop(env);
-        drop(lent);
+        };
+        let Some(command) = frame.block_command((level, self.world), sender, command) else {
+            return soulshale_game::block::CommandOutcome::default();
+        };
+        let command = command.as_ref();
+        // The other worlds are the command's while it runs: nothing else reaches them
+        // meanwhile, and the lender waits for the command before it takes them back.
+        self.lent.with_others(|others| {
+            let mut env = Env {
+                frame: &*frame,
+                level,
+                global: &global,
+                world: self.world,
+                others,
+            };
+            match global.systems.commands().parse_command(command, &source) {
+                Ok(parsed) => run_line(
+                    &mut env,
+                    engine::Line {
+                        parsed: Arc::new(parsed),
+                        signed: None,
+                        prepared: None,
+                    },
+                    source,
+                ),
+                Err(e) => send_error(&source, &global, &e, command),
+            }
+        });
         soulshale_game::block::CommandOutcome {
             successes: successes.load(std::sync::atomic::Ordering::Relaxed),
             last_message: output.take(),
@@ -107,39 +146,36 @@ impl soulshale_game::block::CommandRunner for BlockCommands {
         component: &soulshale_protocol::text::Component,
         pos: soulshale_base::Vec3,
     ) -> Option<soulshale_protocol::text::Component> {
-        let frame = self.frame.upgrade()?;
-        let global = frame.parts();
-        let name = soulshale_protocol::text::Component::text("Sign");
-        let source = CommandSource::new(
-            Arc::clone(&frame),
-            SourceKind::CommandBlock(Arc::new(source::BlockOutput::new(false, name))),
-            crate::syntax::level::GAMEMASTERS,
-            self.world,
-            pos,
-            (0.0, 0.0),
-            None,
-        );
-        let lent = self.lent.hold();
-        let env = Env {
-            frame: &*frame,
-            level,
-            global: &global,
-            world: self.world,
-            others: lent
-                .iter()
-                .flat_map(|slot| slot.iter())
-                .map(|l| {
-                    // SAFETY: as in `run`: the slot holds a level only inside
-                    // `LentLevels::with`, which has the exclusive borrow of it and empties the
-                    // slot under the lock before it returns; `env` is dropped before `lent`.
-                    l.as_ref().map(|l| unsafe { &mut *l.0.as_ptr() })
-                })
-                .collect(),
-        };
-        let resolved = text::resolve(&env, &source, component, None).ok();
-        drop(env);
-        drop(lent);
-        resolved
+        self.as_sign(level, pos, |env, source| {
+            text::resolve(env, source, component, None).ok()
+        })
+        .flatten()
+    }
+
+    fn resolve_twice(
+        &self,
+        level: &mut soulshale_game::level::Level,
+        component: &soulshale_protocol::text::Component,
+        pos: soulshale_base::Vec3,
+    ) -> (
+        Option<soulshale_protocol::text::Component>,
+        Option<soulshale_protocol::text::Component>,
+    ) {
+        if text::is_static(component) {
+            // Resolving gives it back as it is.
+            return (Some(component.clone()), Some(component.clone()));
+        }
+        self.as_sign(level, pos, |env, source| {
+            let (first, varies) = text::resolve_once(env, source, component, None);
+            let first = first.ok();
+            // Nothing changes between the two: the same pure resolution gives the same.
+            let second = match &first {
+                Some(c) if !varies => Some(c.clone()),
+                _ => text::resolve(env, source, component, None).ok(),
+            };
+            (first, second)
+        })
+        .unwrap_or((None, None))
     }
 
     fn run_function(
@@ -160,8 +196,7 @@ impl soulshale_game::block::CommandRunner for BlockCommands {
         };
         // `createCommandSourceStack().withPermission(GAMEMASTER).withSuppressedOutput()
         // .withEntity(entity).withLevel(level).withPosition(pos).withRotation(rot)`.
-        let entity =
-            select::local(&level.entities, self.world, entity).map(|t| t.source_entity(&global));
+        let entity = select::local(&level.entities, self.world, entity).map(|t| t.source_entity());
         let mut source = CommandSource::new(
             Arc::clone(&frame),
             SourceKind::Server,
@@ -172,26 +207,16 @@ impl soulshale_game::block::CommandRunner for BlockCommands {
             entity,
         );
         source.silent = true;
-        let lent = self.lent.hold();
-        let mut env = Env {
-            frame: &*frame,
-            level,
-            global: &global,
-            world: self.world,
-            others: lent
-                .iter()
-                .flat_map(|slot| slot.iter())
-                .map(|l| {
-                    // SAFETY: as in `run`: the slot holds a level only inside
-                    // `LentLevels::with`, which has the exclusive borrow of it and empties the
-                    // slot under the lock before it returns; `env` is dropped before `lent`.
-                    l.as_ref().map(|l| unsafe { &mut *l.0.as_ptr() })
-                })
-                .collect(),
-        };
-        functions::run_function(&function, &source, &mut env);
-        drop(env);
-        drop(lent);
+        self.lent.with_others(|others| {
+            let mut env = Env {
+                frame: &*frame,
+                level,
+                global: &global,
+                world: self.world,
+                others,
+            };
+            functions::run_function(&function, &source, &mut env);
+        });
         true
     }
 }

@@ -5,6 +5,7 @@ use crate::entity_data::DataWriter;
 use crate::entity_data::serializer;
 use crate::mob::common;
 use crate::mob::{Kind, MobData};
+use soulshale_data::names;
 use soulshale_nbt::{Compound, Tag};
 
 pub fn encode_data(w: &mut DataWriter<'_>, m: &MobData) {
@@ -95,7 +96,7 @@ pub fn save(game_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: 
                 r.entries
                     .get(usize::from(i))
                     .copied()
-                    .unwrap_or("minecraft:none")
+                    .unwrap_or(names::villager_profession::NONE)
             };
             data.insert(
                 "type",
@@ -116,7 +117,7 @@ pub fn save(game_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: 
             if let Some(g) = &z.gossips {
                 out.insert("Gossips", g.save());
             }
-            if let Some(o) = &z.offers {
+            if let Some(o) = &*z.offers {
                 crate::mob::fam::village::merchant::save_offers(o, out);
             }
         }
@@ -127,7 +128,7 @@ pub fn save(game_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: 
 
 /// `LivingEntity.addAdditionalSaveData`'s `attributes` of the zombies: the instances
 /// `finalizeSpawn` and `handleAttributes` create, with the type's base values and the spawn
-/// bonuses as Vanilla's permanent modifiers (effect modifiers are transient and not saved).
+/// bonuses as Vanilla's permanent modifiers (those of the effects are added after them).
 /// A base a command changed is written as it is.
 pub fn save_attributes(m: &MobData, out: &mut Compound) {
     let a = m.base_attrs.as_deref().unwrap_or(&m.attrs);
@@ -162,7 +163,7 @@ pub fn save_attributes(m: &MobData, out: &mut Compound) {
         ));
     }
     let base = unbake(a.follow_range, d.follow_range, follow);
-    list.push(attribute_tag("minecraft:follow_range", base, &mods));
+    list.push(attribute_tag(names::attribute::FOLLOW_RANGE, base, &mods));
     let base = unbake(
         a.knockback_resistance,
         d.knockback_resistance,
@@ -174,7 +175,7 @@ pub fn save_attributes(m: &MobData, out: &mut Compound) {
         "add_value",
     )];
     list.push(attribute_tag(
-        "minecraft:knockback_resistance",
+        names::attribute::KNOCKBACK_RESISTANCE,
         base,
         if z.knockback_bonus == 0.0 { &[] } else { &mods },
     ));
@@ -187,7 +188,7 @@ pub fn save_attributes(m: &MobData, out: &mut Compound) {
     if z.leader_health != 0.0 || base.to_bits() != d.max_health.to_bits() {
         let mods = [(leader, z.leader_health, "add_multiplied_total")];
         let mods: &[_] = if z.leader_health == 0.0 { &[] } else { &mods };
-        list.push(attribute_tag("minecraft:max_health", base, mods));
+        list.push(attribute_tag(names::attribute::MAX_HEALTH, base, mods));
     }
     // `LivingEntity.aiStep`'s `removeFrost` from the first tick on, `setBaby` at once.
     if m.tick_count > 0 || m.baby || z.speed_instance {
@@ -197,7 +198,7 @@ pub fn save_attributes(m: &MobData, out: &mut Compound) {
         } else {
             a.movement_speed
         };
-        list.push(attribute_tag("minecraft:movement_speed", base, &[]));
+        list.push(attribute_tag(names::attribute::MOVEMENT_SPEED, base, &[]));
     }
     let charge = -f64::from(0.05_f32);
     let mut mods = Vec::new();
@@ -211,7 +212,7 @@ pub fn save_attributes(m: &MobData, out: &mut Compound) {
         mods.push(("minecraft:reinforcement_callee_charge", charge, "add_value"));
     }
     list.push(attribute_tag(
-        "minecraft:spawn_reinforcements",
+        names::attribute::SPAWN_REINFORCEMENTS,
         z.reinforcement_base,
         &mods,
     ));
@@ -219,7 +220,7 @@ pub fn save_attributes(m: &MobData, out: &mut Compound) {
 }
 
 /// One saved attribute instance: its id, base and permanent modifiers.
-fn attribute_tag(id: &str, base: f64, mods: &[(&str, f64, &str)]) -> Tag {
+pub(super) fn attribute_tag(id: &str, base: f64, mods: &[(&str, f64, &str)]) -> Tag {
     let mut c = Compound::new();
     c.insert("id", id);
     c.insert("base", base);
@@ -286,7 +287,7 @@ pub fn load_attributes(m: &mut MobData, tag: &Compound) {
     };
     for t in &l.0 {
         if let Tag::Compound(c) = t
-            && c.get("id").and_then(Tag::as_str) == Some("minecraft:spawn_reinforcements")
+            && c.get("id").and_then(Tag::as_str) == Some(names::attribute::SPAWN_REINFORCEMENTS)
             && let Some(v) = attribute_value(c)
         {
             let z = zs_mut(m);
@@ -335,12 +336,12 @@ pub fn load(m: &mut MobData, tag: &Compound) {
                     z.villager_type = id(
                         &soulshale_data::registry::VILLAGER_TYPE,
                         "type",
-                        "minecraft:plains",
+                        names::villager_type::PLAINS,
                     );
                     z.profession = id(
                         &soulshale_data::registry::VILLAGER_PROFESSION,
                         "profession",
-                        "minecraft:none",
+                        names::villager_profession::NONE,
                     );
                     z.villager_level =
                         crate::mob::entity_nbt::get_int(&d, "level").map_or(1, |v| v.max(1));
@@ -352,7 +353,7 @@ pub fn load(m: &mut MobData, tag: &Compound) {
                     tag.get("Gossips"),
                 ));
             }
-            z.offers = crate::mob::fam::village::merchant::load_offers(tag);
+            *z.offers = crate::mob::fam::village::merchant::load_offers(tag);
             match int("ConversionTime") {
                 Some(t) if t != -1 => {
                     z.curing = true;

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use soulshale_chunk::slots::WorldInfo;
 use soulshale_storage::Compression;
+use soulshale_storage::OldChunks;
 use soulshale_storage::format::ConvertSettings;
 use soulshale_storage::upgrade::Upgrades;
 
@@ -33,6 +34,7 @@ pub(super) fn to_anvil(info: &WorldInfo, own: &Path, target: &Path, upgrades: &A
         level: 3,
         backup: None,
         light: None,
+        old_chunks: OldChunks::default(),
     };
     match soulshale_storage::format::copy_to_anvil(info, own, upgrades, &settings)
         .and_then(|stats| soulshale_platform::fs::rename(own, target).map(|()| stats))
@@ -71,8 +73,18 @@ pub(super) fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Copies the folder `from` with its subfolders to `to` (links are left out); a missing
-/// `from` copies nothing.
+/// The bytes of the files right in `dir`, 0 without it.
+pub(super) fn dir_size(dir: &Path) -> u64 {
+    soulshale_platform::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.metadata().ok())
+        .map(|m| if m.is_file() { m.len() } else { 0 })
+        .sum()
+}
+
+/// Copies `from` recursively to `to`, omitting links and temporary files that may be
+/// renamed during the copy. A missing `from` copies nothing.
 pub(super) fn copy_tree_all(from: &Path, to: &Path) -> std::io::Result<()> {
     let entries = match soulshale_platform::fs::read_dir(from) {
         Ok(e) => e,
@@ -83,10 +95,11 @@ pub(super) fn copy_tree_all(from: &Path, to: &Path) -> std::io::Result<()> {
     for entry in entries {
         let entry = entry?;
         let kind = entry.file_type()?;
+        let path = entry.path();
         if kind.is_dir() {
-            copy_tree_all(&entry.path(), &to.join(entry.file_name()))?;
-        } else if kind.is_file() {
-            soulshale_platform::fs::copy(entry.path(), to.join(entry.file_name()))?;
+            copy_tree_all(&path, &to.join(entry.file_name()))?;
+        } else if kind.is_file() && path.extension().is_none_or(|ext| ext != "tmp") {
+            soulshale_platform::fs::copy(path, to.join(entry.file_name()))?;
         }
     }
     Ok(())

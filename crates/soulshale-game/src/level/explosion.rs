@@ -10,7 +10,8 @@
 //! for the mob system, which applies it right after the explosion's tick step. As in Vanilla
 //! the entities take their damage (and die and drop) before the blocks are destroyed: while
 //! damage is queued, the block phase waits for [`Level::finish_explosion`], which the mob
-//! system calls after the damage.
+//! system calls after the damage. Plugins get an event before the explosion, which may change it, and
+//! one for its blocks after the damage ([`EventKind::ExplosionBlocks`]).
 //!
 //! Items lose health and are destroyed, boats take damage like living entities.
 //!
@@ -42,6 +43,7 @@ use soulshale_world::entity::EntityId;
 
 use super::{Level, update};
 use crate::block::{drops, tnt};
+use crate::hooks::{Event, EventKind, LentLevel, Place, PlannedBlock, codes::explosion_effect};
 
 mod exposure;
 mod hurt;
@@ -138,6 +140,61 @@ impl Shapes {
         }
         self.states[cell] = state.0;
         shape_clips(state, pos, from, to, bottom)
+    }
+}
+
+/// An explosion for the plugins' [`EventKind::ExplosionBlocks`].
+pub(crate) struct BlastBlocks {
+    pub(crate) source: Option<EntityId>,
+    /// The block that exploded, as it was.
+    pub(crate) block: Option<(BlockPos, BlockState)>,
+    pub(crate) center: Vec3,
+    /// One of [`explosion_effect`].
+    pub(crate) effect: u32,
+    /// The chance of each block to drop its loot, 0 to 1.
+    pub(crate) drop_chance: f32,
+}
+
+impl BlastBlocks {
+    /// Asks the plugins about `blocks`: those they leave to the explosion and the drop chance
+    /// they set; `None` when one cancelled.
+    pub(crate) fn fire(
+        &self,
+        level: &mut Level,
+        hooks: &dyn crate::hooks::GameHooks,
+        blocks: Vec<BlockPos>,
+    ) -> Option<(FxHashSet<BlockPos>, f32)> {
+        let source = self.source.and_then(|s| level.entities.damager_ident(s));
+        let (uuid, kind) = source.map_or((0, String::new()), |(uuid, kind)| {
+            (uuid, kind.name().to_owned())
+        });
+        let Vec3 { x, y, z } = self.center;
+        let mut event = Event {
+            entity: uuid,
+            entity_type: kind,
+            pos: self.block.map_or(BlockPos::containing(x, y, z), |b| b.0),
+            state: self.block.map(|b| b.1),
+            to: Place::at(self.center),
+            cause: self.effect,
+            amount: f64::from(self.drop_chance),
+            blocks: blocks
+                .into_iter()
+                .map(|pos| PlannedBlock::new(pos, BlockState::AIR))
+                .collect(),
+            ..Event::new(EventKind::ExplosionBlocks)
+        };
+        hooks.event_level(&mut LentLevel::of(level), &mut event);
+        if event.cancelled {
+            return None;
+        }
+        let left = event.blocks.iter().filter(|b| b.keep).map(|b| b.pos);
+        let chance = event.amount as f32;
+        let chance = if chance.is_finite() {
+            chance.clamp(0.0, 1.0)
+        } else {
+            self.drop_chance
+        };
+        Some((left.collect(), chance))
     }
 }
 
@@ -243,8 +300,10 @@ impl Level {
         self.finish_explosion();
         let (mut radius, mut interaction, mut style) = (radius, interaction, style);
         let mut planned = None;
+        let mut spared = None;
         if let Some(hooks) = self.hooks_for(crate::hooks::EventKind::EntityExplode) {
-            // Bukkit's `EntityExplodeEvent` names the blocks: they are known before the event.
+            // What its handlers drop is not hurt.
+            spared = Some(self.network_ids_arc().last());
             let mut targets = self.exploded_positions(center, radius, style.resistance);
             let Some((r, i, fire, kept)) = self.explode_event(
                 &*hooks,
@@ -264,6 +323,8 @@ impl Level {
             if let Some(kept) = kept {
                 targets.retain(|p| kept.contains(p) || self.block(*p).is_air());
             }
+            // The blocks of an explosion a handler made.
+            self.finish_explosion();
             (radius, interaction, style.fire) = (r, i, fire);
             planned = Some(targets);
         }
@@ -278,7 +339,11 @@ impl Level {
             BlockInteraction::Destroy | BlockInteraction::DestroyWithDecay
         );
         let queued = self.output.explosion_hurts.len();
-        let hit_players = self.hurt_entities(source, indirect, center, radius, style, destroys);
+        let hit_players =
+            self.hurt_entities(source, indirect, center, radius, style, destroys, spared);
+        for hurt in self.output.explosion_hurts.iter_mut().skip(queued) {
+            hurt.block = block;
+        }
         let count = targets.len();
         self.output.explosions.push(ExplosionEvent {
             center,
@@ -290,6 +355,9 @@ impl Level {
             look: self.custom_explosion.as_ref().map(|c| c.look.clone()),
         });
         self.output.order.push(super::EventKind::Explosion);
+        self.entities.exploded = source
+            .and_then(|s| Some((s, self.entities.store.get(s)?)))
+            .map(|(id, e)| (id, e.uuid(), e.kind()));
         self.pending_blast = Some(PendingBlast {
             targets,
             source,
@@ -298,6 +366,8 @@ impl Level {
             radius,
             center,
             fire: style.fire,
+            block,
+            source_leaves: false,
         });
         // `hurtEntities` comes before `interactWithBlocks`: the blocks wait for the damage.
         if self.output.explosion_hurts.len() == queued {
@@ -308,10 +378,11 @@ impl Level {
 
     /// The plugins' explosion event (`crate::hooks::EventKind::EntityExplode`): `None` when a
     /// plugin cancelled it, else the radius, block interaction and fire it may have changed,
-    /// and the blocks it left to blow up when it changed the list (`targets` without air).
+    /// and the blocks it left to blow up when it changed the list (`targets` without air). Its
+    /// handlers may change the level: the blocks and what they hold are read as they left them.
     #[allow(clippy::too_many_arguments, reason = "Vanilla's method parameters")]
     fn explode_event(
-        &self,
+        &mut self,
         hooks: &dyn crate::hooks::GameHooks,
         source: Option<EntityId>,
         center: Vec3,
@@ -351,7 +422,7 @@ impl Level {
             ),
             ..crate::hooks::Event::new(crate::hooks::EventKind::EntityExplode)
         };
-        hooks.event(crate::hooks::HookWorld::of(self), &mut ev);
+        hooks.event_level(&mut crate::hooks::LentLevel::of(self), &mut ev);
         if ev.cancelled {
             return None;
         }
@@ -378,6 +449,11 @@ impl Level {
         ))
     }
 
+    /// Whether an explosion waits for its damage and block phase ([`Self::finish_explosion`]).
+    pub fn explosion_waits(&self) -> bool {
+        self.pending_blast.is_some()
+    }
+
     /// The block phase of the last explosion (`interactWithBlocks`, `createFire`), once the
     /// entities it hit took their damage. Does nothing when no explosion waits.
     pub fn finish_explosion(&mut self) {
@@ -385,6 +461,11 @@ impl Level {
             return;
         };
         if blast.interaction != BlockInteraction::Keep {
+            let decays = blast.interaction == BlockInteraction::DestroyWithDecay;
+            let mut decay = decays.then_some(blast.radius);
+            if let Some(hooks) = self.hooks_for(EventKind::ExplosionBlocks) {
+                self.blast_event(&*hooks, &mut blast, &mut decay);
+            }
             // Nothing moves while the blocks break: one batch for the navigating mobs.
             self.block_batch(|level| {
                 level.interact_with_blocks(
@@ -392,13 +473,75 @@ impl Level {
                     blast.source,
                     blast.indirect,
                     blast.interaction,
-                    blast.radius,
+                    decay,
                     blast.center,
                 );
             });
         }
         if blast.fire {
-            self.create_fire(&blast.targets);
+            self.create_fire(&blast.targets, blast.source);
+        }
+        self.entities.exploded = None;
+        if blast.source_leaves
+            && let Some(source) = blast.source
+        {
+            self.despawn_for(source, crate::gameplay_actions::remove_cause::EXPLODE);
+        }
+    }
+
+    /// The plugins' event of an explosion that hurt what it hit and is about to reach blocks
+    /// ([`EventKind::ExplosionBlocks`]): takes the blocks they keep out of `blast` and changes
+    /// the radius its drops decay with. Cancelled or without any block left, it sets no fire
+    /// either.
+    #[cold]
+    fn blast_event(
+        &mut self,
+        hooks: &dyn crate::hooks::GameHooks,
+        blast: &mut PendingBlast,
+        decay: &mut Option<f32>,
+    ) {
+        let solid = |level: &Level, pos: &BlockPos| !level.block(*pos).is_air();
+        let blocks: Vec<BlockPos> = blast
+            .targets
+            .iter()
+            .copied()
+            .filter(|p| solid(self, p))
+            .collect();
+        let named = !blocks.is_empty();
+        let ask = BlastBlocks {
+            source: blast.source,
+            block: blast.block,
+            center: blast.center,
+            effect: match blast.interaction {
+                BlockInteraction::DestroyWithDecay => explosion_effect::DESTROY_WITH_DECAY,
+                BlockInteraction::TriggerBlock => explosion_effect::TRIGGER,
+                _ => explosion_effect::DESTROY,
+            },
+            drop_chance: decay.map_or(1.0, |r| if r > 0.0 { 1.0 / r } else { 0.0 }),
+        };
+        let Some((kept, chance)) = ask.fire(self, hooks, blocks) else {
+            blast.targets.clear();
+            return;
+        };
+        if chance.to_bits() != ask.drop_chance.to_bits() {
+            *decay = (chance < 1.0).then_some(1.0 / chance);
+        }
+        if named && kept.is_empty() {
+            blast.targets.clear();
+        }
+        // What was air and is no longer came from a handler and stays.
+        blast
+            .targets
+            .retain(|p| kept.contains(p) || !solid(self, p));
+    }
+
+    /// Takes the entity `id` out of the level after it exploded: at once, or with
+    /// [`Self::finish_explosion`] while the damage of its explosion waits, so the plugins'
+    /// damage events still find what hit.
+    pub(crate) fn despawn_exploded(&mut self, id: EntityId) {
+        match &mut self.pending_blast {
+            Some(blast) if blast.source == Some(id) => blast.source_leaves = true,
+            _ => self.despawn_for(id, crate::gameplay_actions::remove_cause::EXPLODE),
         }
     }
 
@@ -566,7 +709,7 @@ impl Level {
         source: Option<EntityId>,
         indirect: Option<EntityId>,
         interaction: BlockInteraction,
-        radius: f32,
+        decay: Option<f32>,
         center: Vec3,
     ) {
         // `Util.shuffle(targetBlocks, level.random)`.
@@ -577,7 +720,6 @@ impl Level {
         // `StackCollector`s: the drops merged into stacks of up to 16 (`addOrAppendStack`).
         let mut stacks: Vec<(BlockPos, crate::item::ItemStack)> = Vec::new();
         let mut loot = Vec::new();
-        let decay = (interaction == BlockInteraction::DestroyWithDecay).then_some(radius);
         let trigger =
             interaction == BlockInteraction::TriggerBlock && self.can_trigger_blocks(source);
         for &pos in targets.iter() {
@@ -681,11 +823,16 @@ impl Level {
     }
 
     /// `createFire`: a third of the blown up air positions above solid blocks catch fire.
-    fn create_fire(&mut self, targets: &[BlockPos]) {
+    fn create_fire(&mut self, targets: &[BlockPos], source: Option<EntityId>) {
+        let cause = crate::hooks::codes::ignite_cause::EXPLOSION;
+        let source = source
+            .and_then(|s| self.entities.store.get(s))
+            .map_or(0, |e| e.uuid());
         for &pos in targets {
             if self.random.next_int_bounded(3) == 0
                 && self.block(pos).is_air()
                 && soulshale_block::is_solid_render(self.block(pos.offset(0, -1, 0)))
+                && crate::block::hook_events::may_ignite(self, pos, cause, source, 0)
             {
                 let fire = crate::block::place::fire_state(self.game_data(), &*self, pos);
                 self.set_block_and_update(pos, fire);
@@ -1089,6 +1236,31 @@ mod tests {
         assert_eq!(push(true).1, vanilla);
         // A reused exposure from behind the glass would push the TNT the same again.
         assert_ne!(vanilla, first.map(|v| v * 2.0));
+    }
+
+    /// An exploded TNT stays readable while the damage of its explosion waits, no longer.
+    #[test]
+    fn exploded_source_leaves_after_its_damage() {
+        let mut level = crate::level::tests::flat_level();
+        let mut tnt = || tnt::spawn_primed(&mut level, Vec3::new(8.5, 0.0, 8.5), None, None);
+        let (source, other) = (tnt(), tnt());
+        level.pending_blast = Some(PendingBlast {
+            targets: Vec::new(),
+            source: Some(source),
+            indirect: None,
+            interaction: BlockInteraction::Keep,
+            radius: 4.0,
+            center: Vec3::ZERO,
+            fire: false,
+            block: None,
+            source_leaves: false,
+        });
+        level.despawn_exploded(source);
+        level.despawn_exploded(other);
+        assert!(level.entities.store.contains(source));
+        assert!(!level.entities.store.contains(other));
+        level.finish_explosion();
+        assert!(!level.entities.store.contains(source));
     }
 
     #[test]

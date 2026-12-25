@@ -5,8 +5,9 @@
 //! group key must be unique across both sets. Performance knobs live under `performance.*`.
 
 use crate::rule::{
-    AutoOr, BackupFormat, DisabledOr, ExtraData, HardwareClass, HugePages, PluginRuntime,
-    RedstoneImplementation, StorageLayout, VanillaOr, WorldFormat,
+    AttackIndicator, AutoOr, BackupFormat, DisabledOr, ExtraData, HardwareClass, HugePages,
+    JournalCut, PluginRuntime, RedstoneImplementation, StorageLayout, UpdateChannel, VanillaOr,
+    WorldFormat,
 };
 use crate::rules;
 
@@ -57,8 +58,8 @@ rules! {
             /// Threads that share a parallel phase of a world's tick (in crowds: the entity
             /// packets, the delivery of sounds and particles, the advancement checks; with players
             /// spread out: the ticking checks of the chunks for natural spawning and random
-            /// ticks; the tiles of `region-threading`), the tick thread included. 0 = one per core the server may
-            /// use; 1 = the tick thread alone. The other threads are tick helpers at the tick
+            /// ticks; the tiles of `parallel-chunk-ticks`), the tick thread included. 0 = one per
+            /// core the server may use; 1 = the tick thread alone. The other threads are tick helpers at the tick
             /// threads' OS priority (not the compute workers, which run below it). The result is
             /// the same with any number, only the speed differs.
             tick_phases: u16 = "tick-phases", Setting, range = [0, 1024], restart = true,
@@ -80,7 +81,8 @@ rules! {
         }
         /// Weak hardware: a startup calibration of one core (cached in `cache/hardware.toml`),
         /// the cores, CPU quota, steal time and memory give the class. On weak hardware unset
-        /// defaults change without capping anything: `network.compression-level` 2 and the
+        /// defaults change without capping anything: `network.compression-level` `"auto"`
+        /// starts from level 2 instead of 4 (slow links still get the slower levels) and the
         /// overload regulator on (`tick-millis` 45, `memory-percent` 85, `min-view-distance` 4,
         /// 2 below 192 MiB of memory), below 384 MiB of memory also
         /// `performance.chunks.packet-recompression` 0; without a memory limit the free
@@ -149,6 +151,25 @@ rules! {
             /// run while nobody is online (web maps, chat bridges, timed tasks) stop meanwhile.
             with_plugins: bool = "with-plugins", Setting, restart = true, vanilla = false;
         }
+        /// What the worlds share.
+        worlds: WorldsRules = "worlds" {
+            /// Whether each world has its own game rules, weather, time and difficulty, like on
+            /// Paper, or all worlds share those of the main world, like in Vanilla. `"auto"`:
+            /// shared, but separate once the server runs Java plugins (Paper or Spigot plugins
+            /// in `plugins/`); it stays separate when they are removed later. When the worlds
+            /// become separate, each starts with the values used until then. With separate
+            /// values, commands such as `/gamerule`, `/weather`, `/time`, `/difficulty` and
+            /// `/setworldspawn` change the world they run in: the console changes the main
+            /// world, `/execute in minecraft:the_nether run gamerule keep_inventory true` the
+            /// Nether.
+            separate_values: AutoOr<bool> = "separate-values", Setting, restart = true,
+                vanilla = AutoOr::Auto;
+            /// With separate values: whether each world also has its own time. `false`: all
+            /// worlds share the time of the main world (Paper's `time.affects-all-worlds`).
+            /// `"auto"` is `true`.
+            separate_time: AutoOr<bool> = "separate-time", Setting, restart = true,
+                vanilla = AutoOr::Auto;
+        }
         /// Saving.
         autosave: AutosaveRules = "performance.autosave" {
             /// Ticks between autosaves. Vanilla saves every 5 minutes of game time.
@@ -187,7 +208,8 @@ rules! {
             /// only when every chunk converted, the original folder is renamed into
             /// `<level>-before-upgrade-<data version>/` and the copy takes its place. What cannot
             /// be converted safely refuses the start with a list of the chunks and changes
-            /// nothing. Off: such worlds are refused.
+            /// nothing. Single chunks from before 1.20 in a newer world are upgraded when they
+            /// load. Off: such worlds and chunks are refused.
             upgrade_old_worlds: bool = "upgrade-old-worlds", Setting, restart = true,
                 vanilla = true;
             /// After a conversion the original files are moved into
@@ -207,6 +229,19 @@ rules! {
             /// `sync-chunk-writes` is on). Save rounds and `save-all flush` commit at their end.
             commit_interval: u32 = "commit-interval", Performance, range = [5, 300],
                 vanilla = 30;
+            /// What a commit writes of the live entities and block entities: `"incremental"`
+            /// takes only those whose items, inventories, chunk or riding changed since they
+            /// were last written, the save rounds before it write the rest from the time left
+            /// in the ticks (their positions and timers are then up to a second older);
+            /// `"full"` writes all of them at every commit, which costs more the bigger the
+            /// world is.
+            journal_cut: JournalCut = "journal-cut", Performance, restart = true,
+                vanilla = JournalCut::Incremental;
+            /// Checks every incremental commit against a full one: a difference in items,
+            /// entities or riding is logged as an error and that commit is written in full.
+            /// For test servers; costs as much as a full commit.
+            journal_cut_verify: bool = "journal-cut-verify", Setting, restart = true,
+                vanilla = false;
             /// Reads the neighbours of a loaded chunk in its 4 × 4 tile along when they lie
             /// next to it in the file, and keeps them for a short time: fewer disk reads for
             /// moving players.
@@ -239,8 +274,11 @@ rules! {
         /// Automatic backups of the world, made in the background from a fresh save while the
         /// server runs. Vanilla has none.
         backup: BackupRules = "backup" {
-            /// Minutes between backups; disabled makes none. The first one is made one interval
-            /// after the newest backup in the folder, at the latest one interval after the start.
+            /// Minutes between backups; disabled makes none. They count from the newest unnamed
+            /// backup in the folder, without one from the first start with an interval, also
+            /// while the server is off or asleep: an overdue backup is made at the start. An
+            /// empty paused server makes one only if its worlds were used since the last one,
+            /// and wakes from its sleep for it.
             interval: DisabledOr<u32> = "interval", Setting, range = [1, 525_600],
                 vanilla = DisabledOr::Disabled;
             /// Unnamed backups kept; older ones are deleted after a new one is complete, and
@@ -302,12 +340,23 @@ rules! {
         /// (`https://api.github.com/repos/hthoene/soulshale/releases`, a plain request with
         /// `Soulshale/<version>` as its User-Agent; nothing else is sent).
         updates: UpdateRules = "updates" {
-            /// Say in the console when a newer release is out (once per release). Asks
+            /// Say in the console when a newer build of `channel` is out (once per build). Asks
             /// `https://api.github.com/repos/hthoene/soulshale/releases` shortly after the start
             /// and then once a day; nothing is sent but the request, with `Soulshale/<version>`
-            /// as its User-Agent. Off: no request at all.
+            /// as its User-Agent. Off: no automatic request at all (`/soulshale update` still
+            /// asks when it is run).
             check: bool = "check", Setting, vanilla = true;
-            /// Also download a newer release for the same Minecraft version in the
+            /// Which builds the check, `auto-update` and `/soulshale update` offer; each
+            /// channel also gets those of the more stable ones. "release": stable releases
+            /// only. "beta": also pre-releases (`-beta.N`, `-rc.N`); the default while every
+            /// release is a pre-release (it may become "release" once stable releases exist).
+            /// "dev": also the development builds of the `dev` branch (unstable, for testing;
+            /// every 12 hours), the newest for the same Minecraft version; a release published
+            /// after it wins. Going to a more stable channel updates only once one of its
+            /// builds is newer than the running one. An unknown channel is "beta", with a
+            /// warning.
+            channel: UpdateChannel = "channel", Setting, vanilla = UpdateChannel::Beta;
+            /// Also download a newer build of `channel` for the same Minecraft version in the
             /// background, verified against the checksums the release publishes, as
             /// `<program>.new` next to the server program: it replaces the program on the next
             /// start or restart (or at once with `/soulshale restart update`); the previous one
@@ -344,6 +393,11 @@ rules! {
             /// Vanilla; at the start the previous file is compressed to
             /// `logs/<yyyy-MM-dd>-<n>.log.gz`. Plugins that read or share the server log need it.
             file: bool = "file", Setting, restart = true, vanilla = true;
+            /// Days the compressed logs `logs/<yyyy-MM-dd>-<n>.log.gz` are kept, counted from the
+            /// date in their name; older ones are deleted at the start and whenever a new one is
+            /// written. Other files in `logs/` are never touched. `0` keeps all of them.
+            keep_days: u32 = "keep-days", Setting, range = [0, 36_500], restart = true,
+                vanilla = 0;
         }
         /// Limits against abuse.
         security: SecurityRules = "security" {
@@ -406,6 +460,8 @@ rules! {
             /// accepts every printable ASCII character, which in offline mode or behind
             /// unsigned forwarding lets names look like selectors.
             reasonable_player_names: bool = "reasonable-player-names", Security,
+                restart = true, vanilla = false, balanced = true;
+            unique_offline_names: bool = "unique-offline-names", Security,
                 restart = true, vanilla = false, balanced = true;
             /// Hybrid mode: when `online-mode=false`, verify usernames registered with Mojang
             /// through encryption and Mojang's session server while letting unregistered names
@@ -524,22 +580,22 @@ rules! {
         }
         /// Redstone.
         redstone: RedstoneRules = "performance.redstone" {
-            /// The redstone wire implementation. "vanilla" is tick-exact. "alternate-current"
-            /// follows Alternate Current (by Space Walker, MIT): a change computes the power of
-            /// the whole connected wire network in one pass and then updates every block
-            /// around the changed wires once, instead of Vanilla's recursive updates with
-            /// thousands of redundant ones. Final wire powers are the same as Vanilla's, but
+            /// The redstone wire implementation. "vanilla" (every profile's default) is
+            /// tick-exact. "alternate-current" follows Alternate Current (by Space Walker, MIT):
+            /// a change computes the power of the whole connected wire network in one pass and
+            /// then updates every block around the changed wires once, instead of Vanilla's
+            /// recursive updates with thousands of redundant ones, which makes large dust
+            /// networks several times cheaper. Final wire powers are the same as Vanilla's, but
             /// the order of the neighbour and shape updates differs: it follows the direction
             /// power flows in (front, back, right, left, down, up of each wire, wires nearest
-            /// the change first) instead of Vanilla's location-dependent hash order, so a
-            /// circuit behaves the same in every rotation and place, but contraptions that
-            /// depend on Vanilla's update order (some piston and observer builds) can behave
-            /// differently. Wires powered only by blocks update north first. Only the
-            /// `performance` profile uses it (Paper's own default is its vanilla wire); set
-            /// "vanilla" there if such a contraption breaks.
+            /// the change first) instead of Vanilla's location-dependent hash order, and wires
+            /// powered only by blocks update north first. Contraptions that depend on Vanilla's
+            /// update order then behave differently: piston doors (such as a 2x2 door driven by
+            /// quasi-connectivity) can end in another state, comparator circuits can keep
+            /// another output, and pistons and observers racing for the same update fire in
+            /// another order, pushing other blocks. Use it only where no such builds exist.
             implementation: RedstoneImplementation = "implementation", Performance,
-                restart = true, vanilla = RedstoneImplementation::Vanilla,
-                performance = RedstoneImplementation::AlternateCurrent;
+                restart = true, vanilla = RedstoneImplementation::Vanilla;
         }
         /// Development and test helpers. Never needed on a production server.
         debug: DebugRules = "debug" {
@@ -592,7 +648,8 @@ rules! {
             /// what is sent (a slow upload), its chunk packets get the smallest of the levels 6,
             /// 9 and 10 that still compresses at least four times as fast as the connection
             /// carries the data, measured per connection: 4 to 10 % fewer bytes, and the CPU
-            /// never holds the connection up. With a single network thread always level 4. A
+            /// never holds the connection up. On weak hardware (`performance.hardware`) level 2
+            /// instead of 4. With a single network thread always that level. A
             /// chunk packet compressed at a slower level is kept and serves every player.
             compression_level: AutoOr<u8> = "compression-level", Performance, range = [1, 12],
                 restart = true, vanilla = AutoOr::Auto;
@@ -624,6 +681,12 @@ rules! {
             /// only taken from them (with `velocity-secret` also set: from them or with a token).
             trusted_proxies: Vec<String> = "trusted-proxies", Setting, restart = true,
                 vanilla = Vec::new();
+            /// Whether the proxy checks its players' accounts (its own `online-mode`), like
+            /// Paper's `proxies.velocity.online-mode`. With forwarding on, names in commands
+            /// such as `/ban` and `/whitelist add` then stand for Minecraft accounts, also with
+            /// `online-mode=false` on this server. Off, for a proxy in offline mode: for the
+            /// offline-mode UUID of the name.
+            online_mode: bool = "online-mode", Setting, restart = true, vanilla = true;
             /// With forwarding on, also accept players who connect directly instead of through
             /// the proxy. They are authenticated with the session server only in `online-mode`;
             /// with `online-mode=false` a direct player can join under any name (a warning is
@@ -632,10 +695,13 @@ rules! {
                 vanilla = false;
         }
         /// Clients of older Minecraft versions (`soulshale-multiversion`): their packets are
-        /// translated to the server's version and back, like with ViaVersion.
+        /// translated to the server's version and back, like with ViaVersion. The blocks
+        /// their version lacks show as similar ones; `multiversion-blocks.toml` next to this
+        /// file changes that choice for single blocks, and `multiversion-resource-packs.toml`
+        /// sends single versions their own resource pack.
         multiversion: MultiversionRules = "multiversion" {
             /// Older versions whose clients may join: `"all"` (every version this build
-            /// translates, currently 1.20 to 26.2), `"none"`, or a comma-separated list of
+            /// translates, currently 1.20 to 26.4), `"none"`, or a comma-separated list of
             /// releases such as `"1.21.4, 26.2"` (a release accepts every release of its
             /// protocol). Clients of the server's own version are not translated and pay
             /// nothing.
@@ -662,14 +728,22 @@ rules! {
             /// package loads. Set: only listed plugins load, each only with its pinned hash
             /// (also at a development reload); others are refused and named in the log.
             pins: String = "pins", Security, restart = true, vanilla = String::new();
+            /// Plugins the server must not run without, for example your land protection:
+            /// `required = ["WorldGuard", "my-wasm-plugin"]`. Native, WebAssembly and Java
+            /// plugins alike, by the name `/plugins` shows (or the id), whatever the case. While
+            /// one of them is not running (it did not load, crashed or was disabled, or no
+            /// plugin has the name), only operators can join, and the console says which one and
+            /// why. Players who are online stay. Empty: the server runs without a plugin that
+            /// failed, and everyone can join.
+            required: Vec<String> = "required", Security, restart = true, vanilla = Vec::new();
             /// Which build loads the plugins. The Linux release downloads and the Docker image
             /// run a static build, which cannot load libraries; it starts `soulshale-gnu` (built
             /// from the same commit against glibc) next to it in its place: `"auto"` when
-            /// `plugins/` holds plugins (packages or Paper/Spigot jars), `"gnu"` always,
-            /// `"static"` never (plugins are then not loaded). The archives and the image ship
-            /// `soulshale-gnu`; the single Linux program downloads it from its own release. If
-            /// it cannot be had, the server does not start. Other builds load plugins
-            /// themselves and ignore this.
+            /// `plugins/` holds plugins (packages, Paper/Spigot jars or WebAssembly plugins),
+            /// `"gnu"` always, `"static"` never (plugins are then not loaded). The archives and
+            /// the image ship `soulshale-gnu`; the single Linux program downloads it from its own
+            /// release. If it cannot be had, the server does not start. Other builds load
+            /// plugins themselves and ignore this.
             runtime: PluginRuntime = "runtime", Setting, restart = true,
                 vanilla = PluginRuntime::Auto;
         }
@@ -697,6 +771,21 @@ rules! {
             /// layer only starts when every Bukkit jar in `plugins/` has a listed hash;
             /// otherwise the log names each jar with its hash and no Java runtime starts.
             pins: String = "pins", Security, restart = true, vanilla = String::new();
+        }
+        /// WebAssembly plugins (`plugins/wasm/*.wasm`). They run on the WebAssembly plugin
+        /// layer, a native plugin in `plugins/wasm/`; without such files nothing of it exists.
+        wasm: WasmRules = "plugins.wasm" {
+            /// When `plugins/wasm/` holds WebAssembly plugins and the layer is not installed,
+            /// download the layer release made for this Soulshale version into `plugins/wasm/`
+            /// (checked by SHA-256). Off (offline servers): the log says what to download and
+            /// where to put it.
+            auto_setup: bool = "auto-setup", Setting, restart = true, vanilla = true;
+            /// When the installed layer (`plugins/wasm/`) is older than the release made for this
+            /// Soulshale version, replace it at startup with that release (checked by SHA-256;
+            /// the plugins, `permissions.toml` and the plugins' folders stay). Off for a layer you
+            /// installed or built yourself: it is then never replaced. Downloads also need
+            /// `auto-setup`.
+            auto_update: bool = "auto-update", Setting, restart = true, vanilla = true;
         }
         /// Bedrock Edition players (`soulshale-bedrock`): a RakNet listener on UDP that
         /// translates Bedrock clients into virtual connections. The address is `server-ip`.
@@ -735,6 +824,29 @@ rules! {
                 range = [0, 1_048_576], restart = true, vanilla = 16_384;
             /// Threads of the Bedrock frontend.
             threads: u16 = "threads", Performance, range = [1, 64], restart = true, vanilla = 2;
+            /// Where Bedrock players see the attack cooldown that Java shows at the crosshair:
+            /// `"actionbar"` above the hotbar (action bar texts of the server take precedence),
+            /// `"title"` as a title above the crosshair (it replaces the server's titles while
+            /// it shows), `"off"` not at all.
+            attack_indicator: AttackIndicator = "attack-indicator", Setting, restart = true,
+                vanilla = AttackIndicator::ActionBar;
+            /// Show the server to consoles (Xbox, `PlayStation`, Switch) and other Bedrock clients
+            /// on the same network under "Friends → LAN Games": answer NetherNet LAN discovery
+            /// on `lan-discovery-bind` and accept joins from that list. An Xbox Live login is
+            /// verified as usual; joins through the list from private addresses (RFC 1918, IPv6
+            /// unique local and link-local) may come without one even with `online-mode`:
+            /// such players, and those whose connection offer names no identity, get the offline
+            /// UUID of their name instead of their XUID's (whitelist and bans still apply). Anyone on the network can claim any name that way: never
+            /// forward the discovery port from the internet. Broadcasts do not cross Docker's
+            /// default bridge network: give the container its own address (macvlan) or the host
+            /// network. Off: the port is not bound.
+            lan_discovery: bool = "lan-discovery", Security, restart = true, vanilla = false;
+            /// Address and port of LAN discovery (`address:port`, or an address for port 7551).
+            /// Clients ask on port 7551 by broadcast, which a socket bound to one address does
+            /// not receive on Linux: several servers on one host need their own network
+            /// namespace each (Docker macvlan).
+            lan_discovery_bind: String = "lan-discovery-bind", Setting, restart = true,
+                vanilla = String::from("0.0.0.0:7551");
         }
         /// Play with friends without port forwarding (`/soulshale tunnel`): the server connects
         /// outward to a relay, and players join the address the relay gives it. Off costs

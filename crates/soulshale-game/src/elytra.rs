@@ -8,7 +8,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
-use crate::actions::{FireworkActions, Game};
+use crate::actions::{FireworkActions, Game, PlayerActions};
+use soulshale_data::names;
 
 use soulshale_base::Vec3;
 use soulshale_base::random::RandomSource;
@@ -88,6 +89,7 @@ pub fn start_fall_flying(
                     entities: Some(ents),
                     player: None,
                     attributes: None,
+                    held: None,
                 },
                 player,
                 crate::gameplay_events::toggle_kind::GLIDE,
@@ -103,9 +105,10 @@ pub fn start_fall_flying(
     let f = data.survival.fluids;
     let flying = entity.as_ref().flags().contains(EntityFlags::FALL_FLYING);
     let start = !flying && can_glide(&entity.as_ref(), data) && !f.in_water() && !f.in_lava();
-    // `stopFallFlying` sets the flag and clears it: the client hears it is off.
+    // `stopFallFlying` sets the flag and clears it: the client hears it is off also when it
+    // was off already (the client set it itself before it asked).
     entity.set_flags(EntityFlags::FALL_FLYING, start);
-    entity.mark_data_dirty();
+    entity.force_data_item(soulshale_world::entity::SHARED_FLAGS_ITEM);
 }
 
 /// Bukkit's `EntityToggleGlideEvent` of a gliding player about to stop (the world lent with
@@ -119,7 +122,7 @@ pub fn may_stop_gliding(
     let kind = crate::hooks::EventKind::EntityToggle;
     crate::survival::player::event_world_if(env, entity, player, kind, true, |hooks, world| {
         let glide = crate::gameplay_events::toggle_kind::GLIDE;
-        crate::gameplay_events::toggle(hooks, world, uuid, "minecraft:player", glide, false)
+        crate::gameplay_events::toggle(hooks, world, uuid, names::entity_type::PLAYER, glide, false)
     })
 }
 
@@ -170,7 +173,7 @@ pub fn update_fall_flying(entity: &mut EntityMut<'_>, player: &mut PlayerData, e
 /// `ItemStack.hurtAndBreak(1, player, slot)` of a worn glider: Unbreaking may save the point
 /// (2·level / (5·level + 5) for armour enchantables); creative players' items keep it.
 pub(crate) fn hurt_slot(
-    entity: &EntityMut<'_>,
+    entity: &mut EntityMut<'_>,
     player: &mut PlayerData,
     env: &mut Env<'_>,
     slot: EquipmentSlot,
@@ -188,10 +191,8 @@ pub(crate) fn hurt_slot(
         EquipmentSlot::Body | EquipmentSlot::Saddle => return,
     };
     let stack = player.inventory.get(index).clone();
-    let owner = crate::gameplay_events::wants_item(env.hooks).then(|| {
-        crate::gameplay_events::ItemOwner::player(env.hooks, env.hook_world, entity.as_ref().uuid())
-    });
-    let change = crate::durability::change_by(env.data, &stack, 1, false, env.random, owner);
+    // Its item events read the player in the world lent back to them.
+    let change = crate::survival::player::item_damage(entity, player, env, &stack, 1, false);
     if change == 0 {
         return;
     }
@@ -199,14 +200,21 @@ pub(crate) fn hurt_slot(
         return;
     };
     let d = item::damage(s).saturating_add(change);
-    if crate::gameplay_events::apply_damage(owner, s, |s| {
-        crate::advancements::view::apply_damage(
-            Some(&mut player.advancements),
-            Some(&mut player.stats),
-            s,
-            d,
-        )
-    }) {
+    let before = crate::gameplay_events::before_break(env.hooks, s);
+    let broke = crate::advancements::view::apply_damage(
+        Some(&mut player.advancements),
+        Some(&mut player.stats),
+        s,
+        d,
+    );
+    if broke && let Some(before) = before {
+        let uuid = entity.as_ref().uuid();
+        crate::survival::player::event_world(env, entity, player, |hooks, world| {
+            let owner = crate::gameplay_events::ItemOwner::player(hooks, world, uuid);
+            crate::gameplay_events::item_break(owner, &before);
+        });
+    }
+    if broke {
         let e = entity.as_ref();
         env.out.push(crate::output::Effect::Tracking {
             entity: e.id(),
@@ -382,11 +390,7 @@ pub fn swap_with_equipment(
         }
         p.inventory.set(index, one);
         if !back.is_empty() && !p.inventory.add(None, &mut back, false) {
-            crate::mob::fam::companion::horse::drop_item(
-                env,
-                ents.store.get(player).map_or(Vec3::ZERO, |e| e.pos()),
-                back,
-            );
+            Game::drop_from_player(ents, env, player, back, false);
         }
     }
     // `onEquipItem`: the equip sound.

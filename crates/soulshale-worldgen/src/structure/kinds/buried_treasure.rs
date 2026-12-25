@@ -4,11 +4,13 @@ use serde_json::Value;
 use soulshale_base::{BlockPos, ChunkPos, Direction};
 use soulshale_chunk::HeightmapKind;
 use soulshale_data::block::{BlockState, ids};
+use soulshale_data::names;
 
 use soulshale_nbt::Compound;
 
 use crate::Error;
 use crate::structure::piece::{PieceContext, create_chest_at};
+use crate::structure::placed::Settled;
 use crate::structure::structure::on_top_of_chunk_center;
 use crate::structure::{
     GenerationContext, GenerationStub, PieceBase, StructureParser, StructurePiece, StructureType,
@@ -16,7 +18,7 @@ use crate::structure::{
 use crate::template::BoundingBox;
 
 /// `BuiltInLootTables.BURIED_TREASURE`.
-const LOOT_TABLE: &str = "minecraft:chests/buried_treasure";
+const LOOT_TABLE: &str = names::loot_table::CHESTS_BURIED_TREASURE;
 
 /// `BuriedTreasureStructure`.
 #[derive(Debug)]
@@ -52,7 +54,11 @@ impl BuriedTreasurePiece {
     /// `new BuriedTreasurePiece(offset)`.
     pub fn new(offset: BlockPos) -> Self {
         Self {
-            base: PieceBase::new("minecraft:btp", 0, BoundingBox::of_block(offset)),
+            base: PieceBase::new(
+                names::worldgen::structure_piece::BTP,
+                0,
+                BoundingBox::of_block(offset),
+            ),
         }
     }
 }
@@ -71,13 +77,18 @@ impl StructurePiece for BuriedTreasurePiece {
         &mut self.base
     }
 
+    /// Placing the piece moves it from its placeholder height to the chest it buries.
+    fn height_settled(&self) -> bool {
+        false
+    }
+
     /// `addAdditionalSaveData`.
     fn additional_save_data(&self) -> Option<Compound> {
         Some(Compound::new())
     }
 
     fn post_process(
-        &mut self,
+        &self,
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &mut BoundingBox,
         _chunk_pos: ChunkPos,
@@ -116,7 +127,10 @@ impl StructurePiece for BuriedTreasurePiece {
                         }
                     }
                 }
-                self.base.bounding_box = BoundingBox::of_block(pos);
+                self.base.placed.settle(Settled {
+                    min_y: pos.y,
+                    height: pos.y,
+                });
                 create_chest_at(level, chunk_bb, ctx.random, pos, LOOT_TABLE, None);
                 return;
             }

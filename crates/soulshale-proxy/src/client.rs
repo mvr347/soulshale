@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use soulshale_net::{AuthResult, ConnectionGuard, is_valid_player_name};
-use soulshale_protocol::packets::handshake::Intent;
+use soulshale_protocol::packets::handshake::{Intent, plain_host};
 use soulshale_protocol::packets::{login, status};
 use soulshale_protocol::sets::{ServerboundHandshake, ServerboundLogin, ServerboundStatus};
 use soulshale_protocol::text::{Component, JsonComponent};
@@ -116,7 +116,7 @@ pub(crate) async fn handle(
 pub(crate) async fn handle_virtual(
     shared: Arc<Shared>,
     from_client: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    to_client: tokio::sync::mpsc::Sender<Vec<u8>>,
+    to_client: soulshale_net::BodySender,
     addr: SocketAddr,
     guard: ConnectionGuard,
     profile: GameProfile,
@@ -199,13 +199,7 @@ async fn pre_play(
     let flush = limits.read_timeout;
     let ServerboundHandshake::Intention(hs) =
         recv(rx, deadline, ServerboundHandshake::decode).await?;
-    // Forge and similar clients append data after a NUL; a trailing dot is a FQDN.
-    let address = hs
-        .host
-        .split('\0')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches('.');
+    let address = plain_host(&hs.host);
     let host = address.to_ascii_lowercase();
     // Where the client reconnects to after a transfer: the address it used.
     let transfer_to = (hs.protocol_version >= TRANSFER_SINCE && vouched.is_none())
@@ -261,7 +255,13 @@ async fn pre_play(
         profile
     } else if !is_valid_player_name(&hello.name) {
         return Err(kick_key("multiplayer.disconnect.invalid_player_data"));
-    } else if shared.keys.is_some() && config.online_mode && rx.adapter.is_some() {
+    } else if shared.keys.is_some()
+        && config.online_mode
+        && rx
+            .adapter
+            .as_ref()
+            .is_some_and(|a| !a.version().has_key_exchange())
+    {
         let ip = config.prevent_client_proxy_connections.then(|| addr.ip());
         legacy_login(shared, rx, tx, (flush, deadline), hello.name, ip).await?
     } else if shared.keys.is_some() && config.online_mode {
@@ -291,6 +291,7 @@ async fn pre_play(
             Online {
                 name: profile.name.clone(),
                 server: None,
+                playing: false,
                 address: addr,
                 control,
                 transfer_to,
@@ -306,8 +307,12 @@ async fn pre_play(
     let threshold = config.compression_threshold;
     // 26.4: both ends turn compression on after `login_acknowledged`.
     let compress = threshold >= 0 && !is_virtual;
-    // Clients of older versions turn compression on as soon as the threshold arrives.
-    let early = compress && rx.adapter.is_some();
+    // Clients of versions before 26.4 turn compression on as soon as the threshold arrives.
+    let early = compress
+        && rx
+            .adapter
+            .as_ref()
+            .is_some_and(|a| !a.version().has_key_exchange());
     if compress {
         tx.send(&login::SetupCompression { threshold })?;
     }
@@ -414,9 +419,15 @@ async fn key_exchange_login(
 ) -> Result<GameProfile, End> {
     // 26.4 key exchange (see `soulshale_net`'s login): X25519, the client's integrity
     // proof, the session join, then encryption once the client applied it.
-    let exchange =
-        soulshale_protocol::session::Exchange::server(soulshale_protocol::PROTOCOL_VERSION, true)
-            .map_err(|_| Error::Invalid("key exchange"))?;
+    // The exchange is bound to the client's protocol number (a translated 26.4 client's).
+    let protocol = rx
+        .adapter
+        .as_ref()
+        .map_or(soulshale_protocol::PROTOCOL_VERSION, |a| {
+            a.version().protocol
+        });
+    let exchange = soulshale_protocol::session::Exchange::server(protocol, true)
+        .map_err(|_| Error::Invalid("key exchange"))?;
     tx.send(&login::KeyRequest {
         salt: exchange.salt(),
         server_id: soulshale_protocol::session::SERVER_NAME.to_owned(),

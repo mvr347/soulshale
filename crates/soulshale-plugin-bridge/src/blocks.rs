@@ -10,6 +10,8 @@ use soulshale_abi::{
     Vec3, WorldHandle, block_state, status,
 };
 use soulshale_base::Direction;
+use soulshale_data::names;
+use soulshale_game::level::update;
 use soulshale_nbt::Tag;
 use soulshale_plugin_host::SetMode;
 use soulshale_plugin_host::api::{
@@ -17,12 +19,9 @@ use soulshale_plugin_host::api::{
 };
 
 use super::{
-    LevelView, LevelWrite, PluginWorld, ReadWorld, Services, biomes_light, block_data, block_spawn,
-    parse_state, state_text,
+    Constants, LevelView, LevelWrite, PluginWorld, ReadWorld, Services, biomes_light, block_data,
+    block_spawn, parse_state, state_text,
 };
-
-/// The longest SNBT text a plugin passes.
-const MAX_SNBT: usize = 1 << 21;
 
 /// A block state id from a plugin, if it is one.
 pub(super) fn plugin_state(state: u32) -> Option<soulshale_data::block::BlockState> {
@@ -35,7 +34,6 @@ pub(super) fn plugin_state(state: u32) -> Option<soulshale_data::block::BlockSta
 /// neighbours (no neighbour or shape updates, so no observers) nor the new block itself
 /// (no `onPlace`) react to it.
 pub(super) fn set_flags(mode: SetMode) -> u32 {
-    use soulshale_game::level::update;
     match mode {
         SetMode::Update => update::ALL,
         SetMode::NoPhysics => update::CLIENTS | update::KNOWN_SHAPE | update::SKIP_ON_PLACE,
@@ -48,16 +46,61 @@ fn state(state: BlockState) -> Result<soulshale_data::block::BlockState> {
 }
 
 /// The `setBlock` flags of a plugin's [`set_mode`]: a mode, optionally with
-/// [`set_mode::SKIP_BLOCK_ENTITY_DROPS`]; unknown modes and bits are invalid.
+/// [`set_mode::SKIP_BLOCK_ENTITY_DROPS`] and [`set_mode::LOAD_EDGE_CHUNKS`] (which `set`
+/// handles); unknown modes and bits are invalid.
 pub(super) fn mode_flags(mode: u32) -> Result<u32> {
+    if mode & set_mode::VANILLA_FLAGS != 0 {
+        let (low, flags) = (mode & 0xffff, mode >> 16);
+        // The bits up to `UPDATE_SKIP_ON_PLACE` are Vanilla's.
+        let known = (update::SKIP_ON_PLACE << 1) - 1;
+        if low & !(set_mode::VANILLA_FLAGS | set_mode::LOAD_EDGE_CHUNKS) != 0 || flags & !known != 0
+        {
+            return Err(Error::invalid("unknown update flags"));
+        }
+        return Ok(flags);
+    }
     let skip = mode & set_mode::SKIP_BLOCK_ENTITY_DROPS != 0;
-    let flags = match mode & !set_mode::SKIP_BLOCK_ENTITY_DROPS {
+    let flags = match mode & !(set_mode::SKIP_BLOCK_ENTITY_DROPS | set_mode::LOAD_EDGE_CHUNKS) {
         set_mode::UPDATE => set_flags(SetMode::Update),
         set_mode::NO_PHYSICS => set_flags(SetMode::NoPhysics),
         _ => return Err(Error::invalid("unknown set mode")),
     };
-    let skip_flag = soulshale_game::level::update::SKIP_BLOCK_ENTITY_SIDEEFFECTS;
-    Ok(if skip { flags | skip_flag } else { flags })
+    Ok(if skip {
+        flags | update::SKIP_BLOCK_ENTITY_SIDEEFFECTS
+    } else {
+        flags
+    })
+}
+
+/// [`set_mode::LOAD_EDGE_CHUNKS`]: loads the chunks beside `pos` that a block physics
+/// handler may read (as `chunks.load` would each that is not loaded); one that cannot load is
+/// left out.
+fn load_edge_chunks(level: &mut soulshale_game::level::Level, pos: soulshale_base::BlockPos) {
+    let edge = |c: i32| match c & 15 {
+        0 | 1 => -1,
+        14 | 15 => 1,
+        _ => 0,
+    };
+    let corner = |c: i32| matches!(c & 15, 0 | 15);
+    let (dx, dz) = (edge(pos.x), edge(pos.z));
+    let chunk = pos.chunk();
+    let mut load = |dx: i32, dz: i32| {
+        let at = soulshale_base::ChunkPos::new(chunk.x + dx, chunk.z + dz);
+        if level.chunks.visibility(at) == soulshale_world::chunks::Visibility::Hidden
+            && super::bounds::valid_chunk(at.x, at.z).is_ok()
+        {
+            level.load_chunk_for_plugin(at);
+        }
+    };
+    if dx != 0 {
+        load(dx, 0);
+    }
+    if dz != 0 {
+        load(0, dz);
+    }
+    if dx != 0 && dz != 0 && corner(pos.x) && corner(pos.z) {
+        load(dx, dz);
+    }
 }
 
 /// A box a plugin passes as the host's type, with its volume: ordered and at most
@@ -85,16 +128,38 @@ fn not_loaded() -> Error {
 
 /// A plugin's SNBT compound (empty text: an empty compound).
 fn snbt(text: &str) -> Result<soulshale_nbt::Compound> {
-    if text.len() > MAX_SNBT {
-        return Err(Error::new(status::LIMIT, "the SNBT text is too long"));
-    }
-    if text.trim().is_empty() {
-        return Ok(soulshale_nbt::Compound::new());
-    }
-    soulshale_nbt::snbt::parse_compound(text).map_err(|e| Error::invalid(format!("SNBT: {e}")))
+    super::items::snbt_compound(text)
 }
 
-impl BlocksGlobal for Services {
+/// Mirrors and then rotates states as a placed template does; checks everything before it
+/// writes.
+fn transform_states(
+    states: &[BlockState],
+    rotation: u32,
+    mirror: u32,
+    out: &mut [BlockState],
+) -> Result<()> {
+    use soulshale_worldgen::template::transform::{mirror_state, rotate_state};
+    let rotation = super::structures::rotation_of(rotation)?;
+    let mirror = super::structures::mirror_of(mirror)?;
+    if out.len() != states.len() {
+        return Err(Error::invalid("the output has another length"));
+    }
+    let known = |&id: &BlockState| id == block_state::NONE || plugin_state(id).is_some();
+    if !states.iter().all(known) {
+        return Err(Error::invalid("unknown block state id"));
+    }
+    for (out, &id) in out.iter_mut().zip(states) {
+        *out = plugin_state(id).map_or(id, |state| {
+            u32::from(rotate_state(mirror_state(state, mirror), rotation).0)
+        });
+    }
+    Ok(())
+}
+
+impl BlocksGlobal for Services {}
+
+impl BlocksGlobal for Constants {
     fn parse_state(&self, _caller: &Caller<'_>, text: &str) -> Result<BlockState> {
         parse_state(text)
             .map(|s| u32::from(s.0))
@@ -138,22 +203,68 @@ impl BlocksGlobal for Services {
         out: &mut dyn FnMut(&Aabb),
     ) -> Result<()> {
         let state = self::state(state)?;
-        let (dx, dz) = soulshale_game::mob::collision_offset(state, pos.x, pos.z);
-        for b in state.collision_shape() {
-            out(&Aabb {
-                min: Vec3 {
-                    x: b[0] + dx,
-                    y: b[1],
-                    z: b[2] + dz,
-                },
-                max: Vec3 {
-                    x: b[3] + dx,
-                    y: b[4],
-                    z: b[5] + dz,
-                },
-            });
-        }
+        let offset = soulshale_game::mob::collision_offset(state, pos.x, pos.z);
+        shape_out(state.collision_shape(), offset, out);
         Ok(())
+    }
+
+    fn state_outline(
+        &self,
+        _caller: &Caller<'_>,
+        state: BlockState,
+        pos: BlockPos,
+        out: &mut dyn FnMut(&Aabb),
+    ) -> Result<()> {
+        let state = self::state(state)?;
+        let offset = soulshale_game::mob::shape_offset(
+            state,
+            soulshale_data::block::flags::OUTLINE_OFFSET,
+            pos.x,
+            pos.z,
+        );
+        shape_out(state.outline_shape(), offset, out);
+        Ok(())
+    }
+
+    fn transform_states(
+        &self,
+        _caller: &Caller<'_>,
+        states: &[BlockState],
+        rotation: u32,
+        mirror: u32,
+        out: &mut [BlockState],
+    ) -> Result<()> {
+        transform_states(states, rotation, mirror, out)
+    }
+
+    fn upgrade_state(
+        &self,
+        _caller: &Caller<'_>,
+        data_version: i32,
+        text: &str,
+    ) -> Result<BlockState> {
+        soulshale_storage::upgrade::upgrade_state(data_version, text)
+            .map_err(|e| super::data::record_error(&e))?
+            .map(|state| u32::from(state.0))
+            .ok_or_else(|| Error::not_found(format!("there is no block {text} now")))
+    }
+}
+
+/// The boxes of a block-local shape moved by `(dx, dz)` into `out`.
+fn shape_out(shape: &[[f64; 6]], (dx, dz): (f64, f64), out: &mut dyn FnMut(&Aabb)) {
+    for b in shape {
+        out(&Aabb {
+            min: Vec3 {
+                x: b[0] + dx,
+                y: b[1],
+                z: b[2] + dz,
+            },
+            max: Vec3 {
+                x: b[3] + dx,
+                y: b[4],
+                z: b[5] + dz,
+            },
+        });
     }
 }
 
@@ -279,7 +390,9 @@ fn drops(
     let level = w.level()?;
     let at = soulshale_base::BlockPos::new(pos.x, pos.y, pos.z);
     let state = level.loaded_block(at).ok_or_else(not_loaded)?;
-    let (tool, by) = (stacks.get(tool)?, breaker(w, by)?);
+    let tool = stacks.get(tool)?;
+    // A breaker of another world (as on Paper): the loot knows that there is one.
+    let by = (breaker(w, by).unwrap_or_default(), !by.is_nil());
     let data = crate::game_data_of(w)
         .ok_or_else(|| Error::new(status::WRONG_PHASE, "the game data is not loaded yet"))?;
     // `RandomSource.create()`: a random of its own (a read changes no level random).
@@ -290,7 +403,16 @@ fn drops(
         });
     let mut random = soulshale_base::random::LegacyRandom::new(seed);
     let mut loot = Vec::new();
-    soulshale_game::block::block_loot(level, at, state, &tool, by, &data, &mut random, &mut loot);
+    soulshale_game::block::block_loot(
+        (level, w.entities()?),
+        at,
+        state,
+        &tool,
+        by,
+        &data,
+        &mut random,
+        &mut loot,
+    );
     for stack in loot.into_iter().filter(|s| !s.is_empty()) {
         out(&stacks.insert(stack)?);
     }
@@ -366,34 +488,57 @@ fn is_suffocating(w: &(impl ReadWorld + Facts), pos: BlockPos) -> Result<bool> {
     Ok(w.facts()?.is_suffocating(state))
 }
 
-/// `getDestroyProgress` of the block at `pos` for the player `player`.
+/// `getDestroyProgress` of the block at `pos` for the player `player`: from its data in the
+/// level, or as the hook site lends it (the acting player, out of the level during its events).
 fn destroy_progress(w: &impl ReadWorld, pos: BlockPos, player: Uuid) -> Result<f32> {
     let level = w.level()?;
     let at = soulshale_base::BlockPos::new(pos.x, pos.y, pos.z);
     let state = level.loaded_block(at).ok_or_else(not_loaded)?;
-    let id = level
-        .entities
+    let entities = w.entities()?;
+    let id = entities
         .player_by_uuid(player.to_u128())
         .ok_or_else(|| Error::not_found("no such player in this world"))?;
-    let (Some(entity), Some(p)) = (level.entities.store.get(id), level.entities.player(id)) else {
-        return Err(Error::not_found("no such player in this world"));
-    };
+    let gone = || Error::not_found("no such player in this world");
+    let entity = entities.store.get(id).ok_or_else(gone)?;
     let data =
         crate::game_data_of(w).ok_or_else(|| Error::new(status::WRONG_PHASE, "no game data"))?;
-    let actor = soulshale_game::player::player_actor(
-        crate::game_data_of(w).as_deref(),
+    let (game_mode, survival, inventory, on_ground) = if let Some(p) = entities.player(id) {
+        (p.game_mode, &p.survival, &p.inventory, None)
+    } else {
+        let lent = w.lent_attributes(player.to_u128()).ok_or_else(gone)?;
+        let inventory = w.lent_inventory(player.to_u128()).ok_or_else(gone)?;
+        (lent.game_mode, lent.survival, inventory, lent.on_ground)
+    };
+    let mut actor = soulshale_game::player::player_actor(
+        Some(&*data),
         &entity,
-        p.game_mode,
-        &p.survival,
-        &p.inventory,
+        game_mode,
+        survival,
+        inventory,
         0,
-        &level.chunks,
     );
-    Ok(soulshale_game::player::destroy_progress(
+    actor.on_ground = on_ground.unwrap_or(actor.on_ground);
+    // As on Paper the attributes count the equipment of the player's last tick, also when a
+    // handler just changed the tool.
+    let attribute = |name: &str| -> Result<f32> {
+        let (_, value) = super::entity_props::attribute(w, player.to_u128(), name)?;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::as_conversions,
+            reason = "Java's `(float)` of the attribute value"
+        )]
+        Ok(value as f32)
+    };
+    Ok(soulshale_game::player::progress_with(
         &actor,
-        &p.inventory,
+        inventory.selected_item(),
         &data,
         state,
+        [
+            attribute(names::attribute::MINING_EFFICIENCY)?,
+            attribute(names::attribute::BLOCK_BREAK_SPEED)?,
+            attribute(names::attribute::SUBMERGED_MINING_SPEED)?,
+        ],
     ))
 }
 
@@ -560,6 +705,10 @@ macro_rules! blocks_write {
                 let (state, flags) = (self::state(state)?, mode_flags(mode)?);
                 let pos = soulshale_base::BlockPos::new(pos.x, pos.y, pos.z);
                 let level = self.level_mut()?;
+                let updates = flags & update::NEIGHBORS != 0 || flags & update::KNOWN_SHAPE == 0;
+                if mode & set_mode::LOAD_EDGE_CHUNKS != 0 && updates {
+                    load_edge_chunks(level, pos);
+                }
                 if !level.is_loaded(pos) {
                     return Err(not_loaded());
                 }
@@ -794,6 +943,187 @@ blocks_write!(LevelView<'_> {});
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soulshale_abi::structures::{mirror, rotation};
+
+    fn turned(states: &[BlockState], rotation: u32, mirror: u32) -> Vec<BlockState> {
+        let mut out = vec![0; states.len()];
+        transform_states(states, rotation, mirror, &mut out).expect("known states");
+        out
+    }
+
+    /// Every state of every block: four quarter turns and two mirrorings give the state back,
+    /// a half turn is two quarter turns, and the block stays the same.
+    #[test]
+    fn all_states_turn_back() {
+        let all: Vec<BlockState> = (0..=u32::from(u16::MAX))
+            .take_while(|&id| plugin_state(id).is_some())
+            .collect();
+        assert!(all.len() > 20_000);
+        let quarter = |s: &[BlockState]| turned(s, rotation::CLOCKWISE_90, mirror::NONE);
+        let once = quarter(&all);
+        let half = quarter(&once);
+        let back = quarter(&half);
+        assert_eq!(half, turned(&all, rotation::CLOCKWISE_180, mirror::NONE));
+        assert_eq!(
+            back,
+            turned(&all, rotation::COUNTERCLOCKWISE_90, mirror::NONE)
+        );
+        assert_eq!(quarter(&back), all);
+        let block = |id: &BlockState| plugin_state(*id).expect("a state").block();
+        for mirrored in [mirror::LEFT_RIGHT, mirror::FRONT_BACK] {
+            let flipped = turned(&all, rotation::NONE, mirrored);
+            assert_eq!(turned(&flipped, rotation::NONE, mirrored), all);
+            assert!(flipped.iter().map(block).eq(all.iter().map(block)));
+        }
+        assert!(once.iter().map(block).eq(all.iter().map(block)));
+    }
+
+    #[test]
+    fn states_turn_as_in_vanilla() {
+        let quarter = (rotation::CLOCKWISE_90, mirror::NONE);
+        let left_right = (rotation::NONE, mirror::LEFT_RIGHT);
+        let front_back = (rotation::NONE, mirror::FRONT_BACK);
+        // Mirrored first: the other order would face east.
+        let both = (rotation::CLOCKWISE_90, mirror::LEFT_RIGHT);
+        for (from, (rotation, mirror), to) in [
+            (
+                "oak_stairs[facing=north,shape=outer_left]",
+                quarter,
+                "oak_stairs[facing=east,shape=outer_left]",
+            ),
+            (
+                "oak_stairs[facing=north,shape=outer_left]",
+                left_right,
+                "oak_stairs[facing=south,shape=outer_right]",
+            ),
+            ("oak_stairs[facing=north]", both, "oak_stairs[facing=west]"),
+            ("rail[shape=north_east]", quarter, "rail[shape=south_east]"),
+            (
+                "rail[shape=north_east]",
+                front_back,
+                "rail[shape=north_west]",
+            ),
+            (
+                "powered_rail[shape=ascending_north]",
+                quarter,
+                "powered_rail[shape=ascending_east]",
+            ),
+            (
+                "oak_door[facing=north,hinge=left]",
+                quarter,
+                "oak_door[facing=east,hinge=left]",
+            ),
+            (
+                "oak_door[facing=north,hinge=left]",
+                left_right,
+                "oak_door[facing=south,hinge=right]",
+            ),
+            ("oak_sign[rotation=3]", quarter, "oak_sign[rotation=7]"),
+            ("oak_sign[rotation=3]", front_back, "oak_sign[rotation=13]"),
+            (
+                "oak_wall_sign[facing=west]",
+                quarter,
+                "oak_wall_sign[facing=north]",
+            ),
+            ("oak_log[axis=x]", quarter, "oak_log[axis=z]"),
+            ("oak_log[axis=y]", quarter, "oak_log[axis=y]"),
+            (
+                "chest[facing=north,type=left]",
+                quarter,
+                "chest[facing=east,type=left]",
+            ),
+        ] {
+            let id = |text| u32::from(parse_state(text).expect("a state").0);
+            assert_eq!(turned(&[id(from)], rotation, mirror), [id(to)], "{from}");
+        }
+    }
+
+    #[test]
+    fn a_refused_turn_writes_nothing() {
+        let stone = u32::from(parse_state("stone").expect("stone").0);
+        let states = [stone, block_state::NONE];
+        assert_eq!(
+            turned(&states, rotation::CLOCKWISE_90, mirror::FRONT_BACK),
+            states
+        );
+        let unknown = [stone, u32::MAX - 1];
+        for (states, rotation, mirror, len) in [
+            (&unknown, rotation::NONE, mirror::NONE, 2),
+            (&states, 4, mirror::NONE, 2),
+            (&states, rotation::NONE, 3, 2),
+            (&states, rotation::NONE, mirror::NONE, 1),
+            (&states, rotation::NONE, mirror::NONE, 3),
+        ] {
+            let mut out = vec![7; len];
+            let refused = transform_states(states, rotation, mirror, &mut out);
+            assert_eq!(refused.map_err(|e| e.code), Err(status::INVALID_ARGUMENT));
+            assert_eq!(out, vec![7; len]);
+        }
+    }
+
+    /// The states are those a template placed with the same rotation and mirror leaves.
+    #[test]
+    fn states_turn_as_a_placed_template() {
+        use soulshale_worldgen::template::structure::StructureTemplate;
+        use soulshale_worldgen::template::transform::transform;
+        let blocks = [
+            "oak_stairs[facing=west,shape=inner_left]",
+            "rail[shape=south_west]",
+            "oak_sign[rotation=5]",
+            "oak_log[axis=x]",
+            "chest[facing=south,type=right]",
+            "vine[north=true,up=true]",
+            "glow_lichen[east=true,down=true]",
+            "cobblestone_wall[north=tall,east=low]",
+            "crafter[orientation=north_up]",
+        ];
+        let states: Vec<_> = blocks.map(|b| parse_state(b).expect("a state")).into();
+        let start = soulshale_base::BlockPos::new(0, -50, 0);
+        let mut level = crate::test_level::flat_level();
+        for (x, &state) in (0..).zip(&states) {
+            // Every second block: none touches another.
+            level.set_block(
+                start.offset(2 * x, 0, 0),
+                state,
+                update::CLIENTS | update::KNOWN_SHAPE,
+            );
+        }
+        let size = soulshale_base::BlockPos::new(2 * 9, 1, 1);
+        let template: StructureTemplate = level.capture_structure(start, size, false, &[]);
+        let ids: Vec<BlockState> = states.iter().map(|s| u32::from(s.0)).collect();
+        for rotation in 0..4 {
+            for mirror in 0..3 {
+                let mut level = crate::test_level::flat_level();
+                let settings = soulshale_game::block::PlaceSettings {
+                    mirror: super::super::structures::mirror_of(mirror).expect("a mirror"),
+                    rotation: super::super::structures::rotation_of(rotation).expect("a rotation"),
+                    ignore_entities: true,
+                    integrity: 1.0,
+                    seed: 1,
+                    strict: true,
+                    palette: None,
+                };
+                assert!(level.place_structure(&template, start, &settings));
+                let placed: Vec<BlockState> = (0..)
+                    .zip(&states)
+                    .map(|(x, _)| {
+                        let at = transform(
+                            soulshale_base::BlockPos::new(2 * x, 0, 0),
+                            settings.mirror,
+                            settings.rotation,
+                            soulshale_base::BlockPos::ZERO,
+                        );
+                        u32::from(level.block(start.offset(at.x, at.y, at.z)).0)
+                    })
+                    .collect();
+                assert_eq!(
+                    turned(&ids, rotation, mirror),
+                    placed,
+                    "{rotation} {mirror}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn block_state_and_inventory_commit_together() {
@@ -1056,7 +1386,47 @@ mod tests {
             0
         );
         assert!(dropped(soulshale_base::BlockPos::new(10, -59, 2), set_mode::UPDATE) > 0);
-        assert!(mode_flags(1 << 9).is_err());
+        // Vanilla's flags as they are, alone in the upper half of the mode.
+        let vanilla = |flags: u32| set_mode::VANILLA_FLAGS | flags << 16;
+        assert_eq!(mode_flags(vanilla(818)).ok(), Some(818));
+        assert_eq!(
+            mode_flags(vanilla(3) | set_mode::LOAD_EDGE_CHUNKS).ok(),
+            Some(update::ALL)
+        );
+        assert_eq!(
+            dropped(soulshale_base::BlockPos::new(2, -59, 6), vanilla(256 | 3)),
+            0
+        );
+        for bad in [
+            vanilla(1 << 10),
+            vanilla(3) | set_mode::NO_PHYSICS,
+            vanilla(3) | set_mode::SKIP_BLOCK_ENTITY_DROPS,
+            3 << 16,
+        ] {
+            assert!(mode_flags(bad).is_err(), "{bad:#x}");
+        }
         assert!(mode_flags(2 | set_mode::SKIP_BLOCK_ENTITY_DROPS).is_err());
+    }
+
+    /// [`set_mode::LOAD_EDGE_CHUNKS`] loads the chunks beside a position near a chunk's edge
+    /// (the diagonal one only on both edges) and nothing inside a chunk.
+    #[test]
+    fn load_edge_chunks_loads_the_chunks_beside() {
+        use soulshale_base::{BlockPos, ChunkPos};
+        use soulshale_world::chunks::Visibility;
+        let mut level = crate::test_level::flat_level();
+        let loaded = |level: &soulshale_game::level::Level, x: i32, z: i32| {
+            level.chunks.visibility(ChunkPos::new(x, z)) != Visibility::Hidden
+        };
+        assert!(!loaded(&level, 19, 0) && !loaded(&level, 21, 0));
+        load_edge_chunks(&mut level, BlockPos::new(20 * 16 + 8, 0, 8));
+        assert!(!loaded(&level, 19, 0) && !loaded(&level, 21, 0));
+        load_edge_chunks(&mut level, BlockPos::new(20 * 16 + 14, 0, 8));
+        assert!(loaded(&level, 21, 0) && !loaded(&level, 20, 1));
+        load_edge_chunks(&mut level, BlockPos::new(30 * 16 + 1, 0, 1));
+        assert!(loaded(&level, 29, 0) && loaded(&level, 30, -1));
+        assert!(!loaded(&level, 29, -1));
+        load_edge_chunks(&mut level, BlockPos::new(40 * 16, 0, 0));
+        assert!(loaded(&level, 39, 0) && loaded(&level, 40, -1) && loaded(&level, 39, -1));
     }
 }

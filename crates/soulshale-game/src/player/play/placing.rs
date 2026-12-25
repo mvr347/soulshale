@@ -102,23 +102,51 @@ impl Digging {
         }
         buildable = buildable && ctx.level.is_unobstructed(state, target);
         let allowed = dig_events::can_build(ctx, target, state, hand_index(hand), buildable);
-        if !allowed.unwrap_or(buildable)
-            || (allowed.is_some() && !ctx.placement_unchanged(hand, target, existing, stack))
-        {
+        if !allowed.unwrap_or(buildable) {
             // Bukkit's `BlockCanBuildEvent` turned a placement the client predicted down.
             self.plugin_denied |= buildable;
             return false;
         }
+        // As on Paper, the block goes over whatever the `BlockCanBuildEvent`'s handlers left
+        // at the target: that is the block it replaces.
+        let existing = ctx.level.block(target);
         let placed = crate::hooks::BlockPlaced {
             against: target.relative(place_ctx.face.opposite()),
             hand: hand_index(hand),
             item: stack,
         };
-        if !ctx.allow_place(hand, target, state, &placed) {
+        if !ctx.allow_place(target, state, &placed) {
+            // Paper reverts the placed block to the replaced one (`CraftBlockState.update(true,
+            // false)`), over what the handlers wrote there.
+            if ctx.level.block(target) != existing {
+                ctx.level
+                    .set_block(target, existing, update::CLIENTS | update::NO_OWN_EVENT);
+            }
             self.plugin_denied = true;
             return false;
         }
-        if !ctx.level.set_block(target, state, update::ALL_IMMEDIATE) {
+        // Paper fires `BlockPlaceEvent` with the block placed already: what the handlers wrote at
+        // the target (the placed block again, turned or replaced) stays, and the item is used.
+        let written = ctx.level.block(target);
+        if written != existing {
+            if let Some(level) = ctx.level.level_mut() {
+                level.finish_placement(target, existing);
+            }
+            if written.block() != state.block() {
+                consume(ctx, hand, stack, false);
+                return true;
+            }
+            state = written;
+        } else if !ctx.lend_level(|level| {
+            let flags = update::ALL_IMMEDIATE;
+            match level.level_mut() {
+                // The contents of a container item go into the placed block afterwards.
+                Some(level) if state.has(soulshale_data::block::flags::HAS_BLOCK_ENTITY) => {
+                    level.while_moving_items(|level| level.set_block(target, state, flags))
+                }
+                _ => level.set_block(target, state, flags),
+            }
+        }) {
             return false;
         }
         // `placedState.is(block)`: the block components, `setPlacedBy` and `PLACED_BLOCK` only
@@ -131,7 +159,7 @@ impl Digging {
         let placed = ctx.level.block(target);
         set_placed_by(ctx, stack, target, state, placed);
         if placed.block() == state.block() {
-            ctx.level.placed_by(target, placed);
+            ctx.lend_level(|level| level.placed_by(target, placed));
         }
         if still_there {
             ctx.trigger_at(TriggerKind::PLACED_BLOCK, target, |state| {
@@ -157,24 +185,11 @@ impl Digging {
             (sound.volume + 1.0) / 2.0,
             sound.pitch * 0.8,
         );
-        ctx.level.game_event(
-            events_ids().block_place,
-            target,
-            ctx.actor.entity,
-            Some(placed),
-        );
-        if !ctx.actor.creative() {
-            let slot = match hand {
-                Hand::MainHand => ctx.inventory.selected_item_mut(),
-                Hand::OffHand => Some(&mut ctx.inventory.offhand),
-            };
-            if let Some(slot) = slot {
-                slot.shrink(1);
-                if solid_bucket {
-                    *slot = ItemStack::new(soulshale_data::item::ids::BUCKET.0, 1);
-                }
-            }
-        }
+        let player = ctx.actor.entity;
+        ctx.lend_level(|level| {
+            level.game_event(events_ids().block_place, target, player, Some(placed));
+        });
+        consume(ctx, hand, stack, solid_bucket);
         true
     }
 
@@ -257,9 +272,7 @@ impl Digging {
         level.block_entity_changed(pos);
         level.game_event_at(player, crate::game_events::events().block_change, pos);
         if !ctx.actor.creative() {
-            let mut held = item_use::held(ctx, hand);
-            held.shrink(1);
-            item_use::set_held(ctx, hand, held);
+            item_use::use_up(ctx, hand, 1);
         }
         ctx.award_stat(Stat::of(StatType::Used, stack.item), 1);
         self.item_used = true;
@@ -286,13 +299,19 @@ impl Digging {
         if ctx.actor.game_mode == GameMode::Spectator {
             return false;
         }
-        if !ctx.interact_event(crate::hooks::codes::interact::USE_ITEM, hand, None) {
+        let y_rot = soulshale_base::math::wrap_degrees_f(y_rot);
+        let x_rot = soulshale_base::math::wrap_degrees_f(x_rot);
+        let click = crate::hooks::Click {
+            cancelled: self.follows_refused_item(ctx, hand, (y_rot, x_rot)),
+            refused: 0,
+        };
+        let click = ctx.interact_event(crate::hooks::codes::interact::USE_ITEM, hand, None, click);
+        if click.cancelled {
             // A plugin cancelled the use: nothing uses the item.
             self.plugin_denied = true;
             return true;
         }
-        let y_rot = soulshale_base::math::wrap_degrees_f(y_rot);
-        let x_rot = soulshale_base::math::wrap_degrees_f(x_rot);
+        ctx.inventory.start_use();
         match item_use::use_item(ctx, hand, y_rot, x_rot) {
             None => false,
             Some(item_use::UseAir::Done(result)) => {
@@ -451,6 +470,25 @@ fn place_still_there(
     state
 }
 
+/// Uses one of the placed item (a solid bucket leaves the empty bucket), outside creative. As
+/// on Paper, only while the hand still holds `stack`, the stack the placement started with:
+/// a stack the event handlers put in the hand stays as they left it.
+fn consume(ctx: &mut PlayContext<'_>, hand: Hand, stack: &ItemStack, solid_bucket: bool) {
+    if ctx.actor.creative() {
+        return;
+    }
+    let slot = match hand {
+        Hand::MainHand => ctx.inventory.selected_item_mut(),
+        Hand::OffHand => Some(&mut ctx.inventory.offhand),
+    };
+    if let Some(slot) = slot.filter(|slot| **slot == *stack) {
+        slot.shrink(1);
+        if solid_bucket {
+            *slot = ItemStack::new(soulshale_data::item::ids::BUCKET.0, 1);
+        }
+    }
+}
+
 /// The block entity data, the block components and `Block.setPlacedBy` of the placed block.
 fn set_placed_by(
     ctx: &mut PlayContext<'_>,
@@ -459,9 +497,14 @@ fn set_placed_by(
     state: BlockState,
     placed: BlockState,
 ) {
-    if let Some(level) = ctx.level.level_mut()
-        && placed.block() == state.block()
-    {
+    if placed.block() != state.block() {
+        return;
+    }
+    let actor = ctx.actor;
+    ctx.lend_level(|level| {
+        let Some(level) = level.level_mut() else {
+            return;
+        };
         // `BlockItem.updateCustomBlockEntityTag`, `updateBlockEntityComponents` and
         // `Block.setPlacedBy`.
         crate::level::block_entity::apply_block_entity_data(
@@ -469,8 +512,8 @@ fn set_placed_by(
             target,
             stack,
             crate::block::technical::can_use_game_master_blocks(
-                ctx.actor.creative(),
-                ctx.actor.permission_level,
+                actor.creative(),
+                actor.permission_level,
             ),
         );
         crate::level::block_entity::apply_components(level, target, stack);
@@ -483,11 +526,7 @@ fn set_placed_by(
             stack.component(ids::BLOCK_ENTITY_DATA).is_some(),
         );
         if placed.block() == soulshale_data::block::ids::STRUCTURE_BLOCK {
-            crate::block::technical::structure_block::set_placed_by(
-                level,
-                target,
-                ctx.actor.entity,
-            );
+            crate::block::technical::structure_block::set_placed_by(level, target, actor.entity);
         }
         if placed.block() == soulshale_data::block::ids::TRIPWIRE_HOOK {
             crate::block::tripwire::hook_set_placed_by(level, target, placed);
@@ -512,15 +551,15 @@ fn set_placed_by(
         // `SignBlock.setPlacedBy`: the editor of the front opens unless the sign is waxed
         // or its front has text that is not plain.
         if crate::block::sign::is_sign(placed.block())
-            && let Some(player) = ctx.actor.entity
+            && let Some(player) = actor.entity
             && let Some(crate::level::BlockEntity::Sign(sign)) = level.block_entity(target)
             && !sign.waxed
             && sign.front.has_editable_text()
             && crate::block::sign::open_allowed(level, player, target, true, true)
             && let Some(crate::level::BlockEntity::Sign(sign)) = level.block_entity_mut(target)
         {
-            sign.editor = Some(ctx.actor.uuid);
+            sign.editor = Some(actor.uuid);
             level.request_sign_editor(player, target, true);
         }
-    }
+    });
 }

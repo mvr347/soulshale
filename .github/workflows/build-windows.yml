@@ -1,9 +1,27 @@
-name: Build Windows (hybrid-auth)
+name: Build Windows (MC 26.4.1, hybrid-auth, znver4)
 
 on:
   push:
-    branches: [feat/hybrid-auth]
+    branches: [feat/mc26.4.1-zen4]
   workflow_dispatch:
+    inputs:
+      target_cpu:
+        description: "Rust target-cpu (znver4 for Ryzen 7000/9000, x86-64-v3 for general AVX2)"
+        default: "znver4"
+        required: false
+        type: choice
+        options:
+          - znver4
+          - x86-64-v3
+          - x86-64
+      profile:
+        description: "Cargo build profile"
+        default: "release"
+        required: false
+        type: choice
+        options:
+          - release
+          - release-fast
 
 permissions:
   contents: read
@@ -22,6 +40,9 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: vanilla-data
       - name: Extract
         env:
           SOULSHALE_CACHE_DIR: ${{ runner.temp }}/soulshale-cache
@@ -34,7 +55,7 @@ jobs:
           retention-days: 1
 
   build-windows:
-    name: Build soulshale.exe (windows-x86_64)
+    name: Build soulshale.exe (windows-x86_64, ${{ inputs.target_cpu || 'znver4' }})
     needs: vanilla-data
     runs-on: windows-latest
     timeout-minutes: 45
@@ -45,6 +66,9 @@ jobs:
           name: vanilla-data
           path: ${{ runner.temp }}/vanilla-data
       - run: rustup toolchain install --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: win-${{ inputs.target_cpu || 'znver4' }}-${{ inputs.profile || 'release' }}
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-about
@@ -58,12 +82,14 @@ jobs:
         shell: bash
         env:
           SOULSHALE_DATA_DIR: ${{ runner.temp }}/vanilla-data
+          RUSTFLAGS: "-C target-cpu=${{ inputs.target_cpu || 'znver4' }}"
         run: |
-          cargo build --release --locked -p soulshale --target x86_64-pc-windows-msvc
+          PROFILE="${{ inputs.profile || 'release' }}"
+          cargo build --profile "$PROFILE" --locked -p soulshale --target x86_64-pc-windows-msvc
           mkdir -p bin
-          cp target/x86_64-pc-windows-msvc/release/soulshale.exe bin/soulshale.exe
+          cp "target/x86_64-pc-windows-msvc/$PROFILE/soulshale.exe" bin/soulshale.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: soulshale-windows-x86_64
+          name: soulshale-windows-x86_64-${{ inputs.target_cpu || 'znver4' }}
           path: bin/soulshale.exe
           if-no-files-found: error

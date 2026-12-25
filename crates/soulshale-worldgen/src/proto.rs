@@ -21,6 +21,9 @@ use soulshale_nbt::Compound;
 use crate::structure::start::ChunkStarts;
 use crate::structure::{LongOpenHashSet, StructureId, StructureStart};
 
+mod plugin_writes;
+mod retrogen;
+
 /// A world generation heightmap (`Heightmap.Types.*_WG`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WgHeightmap {
@@ -149,6 +152,8 @@ pub struct ProtoChunk {
     /// `entities`: entities added during generation (structure mobs, template entities), as
     /// their saved NBT (`id`, `Pos`, ...), in the order they were added.
     entities: Vec<Compound>,
+    /// Set for a chunk of an older version whose steps build only below its terrain.
+    upgrading: Option<Box<retrogen::Upgrading>>,
     /// The blocks while the terrain stage builds them ([`Self::begin_dense`] to
     /// [`Self::end_dense`] or [`Self::end_terrain`]); the sections' blocks are stale meanwhile.
     columns: Option<ColumnBlocks>,
@@ -192,6 +197,13 @@ impl ColumnBlocks {
 }
 
 impl ProtoChunk {
+    /// The blocks of [`Self::begin_dense`] while the terrain stage builds them: the states
+    /// column after column (`x + z * 16`), each bottom up, and the blocks per column. `None`
+    /// outside the terrain stage.
+    pub fn terrain_columns(&self) -> Option<(&[u16], usize)> {
+        self.columns.as_ref().map(|c| (&c.states[..], c.height))
+    }
+
     /// Moves the blocks into a dense buffer until [`Self::end_dense`]: block reads and writes
     /// are much cheaper there. [`Self::sections`] must not be read for blocks meanwhile.
     /// `spare` is a reused allocation for the buffer (taken; [`Self::end_dense`] gives it back).
@@ -336,6 +348,7 @@ impl ProtoChunk {
             structure_starts: Vec::new(),
             structure_references: Vec::new(),
             entities: Vec::new(),
+            upgrading: None,
             columns: None,
             dense: None,
         }
@@ -368,6 +381,7 @@ impl ProtoChunk {
             structure_starts: Vec::new(),
             structure_references: Vec::new(),
             entities: Vec::new(),
+            upgrading: None,
             columns: None,
             dense: None,
         };
@@ -520,6 +534,25 @@ impl ProtoChunk {
         if self.is_outside(y) {
             return BlockState::AIR;
         }
+        self.block_inside(x, y, z)
+    }
+
+    /// [`Self::block`] of a block within the height: the dense blocks of the features stage
+    /// are read in place, the other storages through a call (the features stage reads blocks
+    /// of its region one by one, mostly from dense chunks).
+    #[inline(always)]
+    pub(crate) fn block_inside(&self, x: i32, y: i32, z: i32) -> BlockState {
+        if self.columns.is_none()
+            && let Some(dense) = &self.dense
+        {
+            return BlockState(dense.get(dense.index(x, jcast::index(y - self.min_y), z)));
+        }
+        self.stored_block(x, y, z)
+    }
+
+    /// [`Self::block_inside`] from the column blocks of the terrain stage or the sections.
+    #[inline(never)]
+    fn stored_block(&self, x: i32, y: i32, z: i32) -> BlockState {
         if let Some(dense) = &self.columns {
             return BlockState(dense.states[dense.index(x, jcast::index(y - self.min_y), z)]);
         }
@@ -817,13 +850,7 @@ impl ProtoChunk {
         self.terrain_done = true;
         self.prime(&FINAL);
         self.final_heightmaps_exact = true;
-        // `Heightmap.copyHeightmap` into the world generation heightmaps.
-        for (from, to) in [
-            (HeightmapKind::WorldSurface, HeightmapKind::WorldSurfaceWg),
-            (HeightmapKind::OceanFloor, HeightmapKind::OceanFloorWg),
-        ] {
-            self.heightmaps[to.id() as usize] = self.heightmaps[from.id() as usize];
-        }
+        self.copy_wg_heightmaps();
     }
 
     /// Forgets the post-processing marks (to record them again in another order).
@@ -1355,6 +1382,9 @@ impl ProtoChunk {
 
     /// `setStartForStructure(structure, start)`: replaces an earlier start of the structure.
     pub fn set_start_for_structure(&mut self, structure: StructureId, start: Arc<StructureStart>) {
+        if !self.may_hold(&start) {
+            return;
+        }
         match self
             .structure_starts
             .iter_mut()

@@ -4,11 +4,11 @@
 # line that says how to build and install the layer by hand. The line `java <release>` is
 # `java` of the layer's plugin.toml, the oldest Java the layer runs on: auto-setup and the
 # server jar read it from here, no other place names it.
-# Written by scripts/release/pin-openbukkit.sh <version> (checks the release's attestation).
-version 0.1.43
+# Written by scripts/release/pin-layer.sh openbukkit <version> (checks the release's attestation).
+version 0.1.54
 java 25
-962c0dcde87298376435913d8f6543b0d9d723c63e504897c2f8d62150c550e1  openbukkit-0.1.43-aarch64-apple-darwin.tar.gz
-b0a1a8f5eefa591dcddab47f94623e1c3ef6aa6d9435d49850af096503d1d050  openbukkit-0.1.43-aarch64-unknown-linux-gnu.tar.gz
-9b9b0b2920e30c4df8587801aa23d6484c69e0d8732004e98b153379d44394be  openbukkit-0.1.43-x86_64-apple-darwin.tar.gz
-8a3d9b6829421b7fc67950144bba97efd6d52f3bbd5ba0381736fc32b420e4f8  openbukkit-0.1.43-x86_64-pc-windows-msvc.tar.gz
-1801866d5d575365c12a05a610480d1c4f3d2421dddad10c427bca33b4208e3a  openbukkit-0.1.43-x86_64-unknown-linux-gnu.tar.gz
+47cbe1029d427804be60c04fb6699eb491bc78a58fe7d219053f5836f8d3f94d  openbukkit-0.1.54-aarch64-apple-darwin.tar.gz
+90188da1c385049a59faad97773c3a260259b9e33f22d749661314f16566b67d  openbukkit-0.1.54-aarch64-unknown-linux-gnu.tar.gz
+e97684bb563a1b3b80e424d38f8e1b626687d162d26ecba329b6c326d242f464  openbukkit-0.1.54-x86_64-apple-darwin.tar.gz
+1e9e7788f88ccb5885898ac83647792ec0040bb03be0d3f46db6822701a5c37e  openbukkit-0.1.54-x86_64-pc-windows-msvc.tar.gz
+846638fba4f06f43182a696cff7e9b6ad54f3af515551976db20cb545294aaed  openbukkit-0.1.54-x86_64-unknown-linux-gnu.tar.gz

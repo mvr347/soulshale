@@ -7,6 +7,7 @@
 )]
 
 use crate::actions::{Game, RidingActions};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
@@ -228,7 +229,8 @@ pub fn enter_hive(t: &mut Tick<'_, '_>, hive: BlockPos) {
         data: Box::new(data),
         flower,
     });
-    t.mob().removed = true;
+    t.mob()
+        .remove_for(crate::gameplay_actions::remove_cause::ENTER_BLOCK);
 }
 
 /// `isHiveValid`.
@@ -357,8 +359,7 @@ pub(super) fn ai_step(t: &mut Tick<'_, '_>) {
     }
     let roll = is_angry(t)
         && !flag(t.mob_ref(), FLAG_HAS_STUNG)
-        && t.mob_ref()
-            .target
+        && t.target()
             .and_then(|id| t.other(id))
             .is_some_and(|o| o.pos.distance_to_sqr(t.pos()) < 4.0);
     // Paper's `rollingOverride`.
@@ -447,7 +448,7 @@ pub(super) fn sting(t: &mut Tick<'_, '_>, target: EntityId) -> bool {
         }
         set_flag(t, FLAG_HAS_STUNG, true);
         common::stop_being_angry(t.mob());
-        kinds::play_sound(t, "minecraft:entity.bee.sting", 1.0, 1.0);
+        kinds::play_sound(t, names::sound_event::ENTITY_BEE_STING, 1.0, 1.0);
         t.mob().last_hurt_mob = Some(target);
     }
     hurt
@@ -457,10 +458,10 @@ pub(super) fn sting(t: &mut Tick<'_, '_>, target: EntityId) -> bool {
 pub(super) fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
     let name = crate::item::item_id(ix.stack).name();
     let effect = match name {
-        "minecraft:open_eyeblossom" | "minecraft:closed_eyeblossom" => {
+        names::item::OPEN_EYEBLOSSOM | names::item::CLOSED_EYEBLOSSOM => {
             Some((MobEffect::POISON, 25))
         }
-        "minecraft:wither_rose" => Some((MobEffect::WITHER, 40)),
+        names::item::WITHER_ROSE => Some((MobEffect::WITHER, 40)),
         _ => None,
     };
     if let Some((e, duration)) = effect
@@ -842,7 +843,7 @@ pub(super) fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
             *successful += 1;
             if t.mob().random.next_float() < 0.05 && *successful > *last_sound + 60 {
                 *last_sound = *successful;
-                kinds::play_sound(t, "minecraft:entity.bee.pollinate", 1.0, 1.0);
+                kinds::play_sound(t, names::sound_event::ENTITY_BEE_POLLINATE, 1.0, 1.0);
             }
         }
         Goal::BeeGoToKnownFlower { travelling } => {
@@ -877,16 +878,20 @@ pub(super) fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
                 } else if !pathfind_directly_towards(t, hive) {
                     drop_and_blacklist_hive(t);
                 } else {
-                    let path = t.nav_ref().path.as_ref().map(|p| p.nodes.clone());
+                    let path = t.nav_ref().path.clone();
                     let s = st_mut(t.mob());
-                    if s.hive_last_path.is_some() && s.hive_last_path == path {
+                    let same = match (&path, &s.hive_last_path) {
+                        (Some(path), Some(last)) => path.same_nodes(last),
+                        _ => false,
+                    };
+                    if same {
                         *stuck += 1;
                         if *stuck > 60 {
                             drop_hive(t);
                             *stuck = 0;
                         }
                     } else {
-                        s.hive_last_path = path;
+                        s.hive_last_path = path.map(|p| p.nodes);
                     }
                 }
             }

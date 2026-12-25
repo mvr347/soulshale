@@ -10,6 +10,7 @@ use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::BlockState;
 use soulshale_data::block::property::DRAG;
+use soulshale_data::names;
 use soulshale_item::effect::{EffectInstance, MobEffect};
 
 /// `applyEffectsFromBlocks` / `checkInsideBlocks`: `stepOn` of the block below, the contact
@@ -114,6 +115,7 @@ pub(super) fn apply_effects_from_blocks(t: &mut Tick<'_, '_>) {
                 soulshale_block::class_of_block(block),
                 soulshale_block::Class::Crop | soulshale_block::Class::PitcherCrop
             )
+            && crate::hook_events::change_block_of(level, t.ents, id, pos, BlockState::AIR)
         {
             // `CropBlock.entityInside` / `PitcherCropBlock.entityInside`.
             actions.push(super::super::WorldAction::DestroyBlockBy(pos, true, id));
@@ -209,7 +211,12 @@ fn extinguish_sound(t: &mut Tick<'_, '_>) {
     if !m.silent {
         let r = &mut m.random;
         let pitch = 1.6 + (r.next_float() - r.next_float()) * 0.4;
-        kinds::play_sound(t, "minecraft:entity.generic.extinguish_fire", 0.7, pitch);
+        kinds::play_sound(
+            t,
+            names::sound_event::ENTITY_GENERIC_EXTINGUISH_FIRE,
+            0.7,
+            pitch,
+        );
     }
 }
 
@@ -256,7 +263,7 @@ fn step_on_below(t: &mut Tick<'_, '_>) {
                 .push(super::super::WorldAction::StepOn(on, t.id));
         } else if block == ids::MAGMA_BLOCK {
             // `MagmaBlock.stepOn`.
-            let source = DamageSource::of(t.env.types.hot_floor);
+            let source = DamageSource::of_block(t.env.types.hot_floor, on);
             hurt_self(t, source, 1.0);
         } else if block == ids::SLIME_BLOCK {
             // `SlimeBlock.stepOn`.
@@ -278,8 +285,8 @@ fn immediate_effects(
     kind: super::super::Kind,
     eyeblossom: bool,
 ) {
-    if inside.cactus {
-        let source = DamageSource::of(t.env.types.cactus);
+    if let Some(cactus) = inside.cactus {
+        let source = DamageSource::of_block(t.env.types.cactus, cactus);
         hurt_self(t, source, 1.0);
     }
     if let Some(grown) = inside.berry_bush
@@ -292,14 +299,14 @@ fn immediate_effects(
         if moved.x * moved.x + moved.z * moved.z > 0.0
             && (moved.x.abs() >= f64::from(0.003_f32) || moved.z.abs() >= f64::from(0.003_f32))
         {
-            let source = DamageSource::of(t.env.types.sweet_berry_bush);
+            let source = DamageSource::of_block(t.env.types.sweet_berry_bush, inside.grown_bush);
             hurt_self(t, source, 1.0);
         }
     }
-    if let Some(damage) = inside.campfire
+    if let Some((campfire, damage)) = inside.campfire
         && t.exists()
     {
-        let source = DamageSource::of(t.env.types.campfire);
+        let source = DamageSource::of_block(t.env.types.campfire, campfire);
         hurt_self(t, source, damage);
     }
     if inside.wither_rose && t.exists() && t.env.difficulty != crate::rules::Difficulty::Peaceful {
@@ -364,7 +371,7 @@ fn apply_step(
             let by = step.fire_pos.map_or(Combuster::Other, Combuster::Block);
             ignite_self(t, 160, by);
         }
-        let source = DamageSource::of(t.env.types.in_fire);
+        let source = DamageSource::of_block(t.env.types.in_fire, step.fire_pos);
         hurt_self(t, source, damage);
     }
     if !t.exists() {
@@ -374,11 +381,11 @@ fn apply_step(
         // `lavaIgnite` and `lavaHurt`.
         let by = step.lava_pos.map_or(Combuster::Other, Combuster::Block);
         ignite_self(t, 300, by);
-        let source = DamageSource::of(t.env.types.lava);
+        let source = DamageSource::of_block(t.env.types.lava, step.lava_pos);
         // The pitch comes from the mob's own random, drawn only for a sound that plays.
         if hurt_self(t, source, 4.0) && !t.mob_ref().silent {
             let pitch = 2.0 + t.mob().random.next_float() * 0.4;
-            kinds::play_sound(t, "minecraft:entity.generic.burn", 0.4, pitch);
+            kinds::play_sound(t, names::sound_event::ENTITY_GENERIC_BURN, 0.4, pitch);
         }
     }
     if !t.exists() {
@@ -536,7 +543,7 @@ pub fn freeze_for_ticks(t: &mut Tick<'_, '_>, ticks: i32) {
 }
 
 /// `SPEED_MODIFIER_POWDER_SNOW_ID`.
-const POWDER_SNOW_SPEED: &str = "minecraft:powder_snow";
+const POWDER_SNOW_SPEED: &str = names::block::POWDER_SNOW;
 
 /// `HoneyBlock.entityInside`: a mob sliding down the side of a honey block.
 fn honey_slide(t: &mut Tick<'_, '_>, pos: BlockPos) {
@@ -566,7 +573,7 @@ fn honey_slide(t: &mut Tick<'_, '_>, pos: BlockPos) {
     t.mob().fall_distance = 0.0;
     // `maybeDoSlideEffects`: living entities.
     if t.env.random.next_int_bounded(5) == 0 {
-        kinds::play_sound(t, "minecraft:block.honey_block.slide", 1.0, 1.0);
+        kinds::play_sound(t, names::sound_event::BLOCK_HONEY_BLOCK_SLIDE, 1.0, 1.0);
     }
     if t.env.random.next_int_bounded(5) == 0 {
         let id = t.id;
@@ -605,14 +612,14 @@ fn send_bubble_column_particles(t: &mut Tick<'_, '_>, pos: BlockPos) {
             y,
             z + t.env.random.next_double(),
         );
-        t.cx.send_particles(simple("minecraft:splash"), at, 1, Vec3::ZERO, 1.0);
+        t.cx.send_particles(simple(names::particle_type::SPLASH), at, 1, Vec3::ZERO, 1.0);
         let at = Vec3::new(
             x + t.env.random.next_double(),
             y,
             z + t.env.random.next_double(),
         );
         t.cx.send_particles(
-            simple("minecraft:bubble"),
+            simple(names::particle_type::BUBBLE),
             at,
             1,
             Vec3::new(0.0, 0.01, 0.0),

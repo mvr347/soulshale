@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHasher;
 
+use super::external::External;
 use super::spline::Spline;
 use super::upscale::UpscaleAxis;
 use crate::interval::Interval;
@@ -272,6 +273,12 @@ pub(crate) enum Kind {
     },
     /// `EndIslandFunction`.
     EndIslands,
+    /// A function computed outside the engine (a plugin's density function type); with an
+    /// `input`, the function it wraps: its values at the same points are passed in.
+    External {
+        external: External,
+        input: Option<DensityFunction>,
+    },
     /// `DistanceToPointFunction`.
     DistanceToPoint {
         point: [i32; 3],
@@ -440,6 +447,26 @@ impl DensityFunction {
         }))
     }
 
+    /// The function `external` computes outside the engine, behind a `cache` marker (as
+    /// Vanilla's registry entries have one): a point or volume sampled again, or read by
+    /// several functions, calls it once.
+    pub fn external(external: External) -> Self {
+        Self::new(Kind::Cache(Self::new(Kind::External {
+            external,
+            input: None,
+        })))
+    }
+
+    /// [`Self::external`] wrapping `input`: `external` gets the values of `input` at the
+    /// points it samples and returns its own. Its range is the hull of `external`'s bounds and
+    /// `input`'s range, its axes are both's.
+    pub fn wrapping(external: External, input: DensityFunction) -> Self {
+        Self::new(Kind::Cache(Self::new(Kind::External {
+            external,
+            input: Some(input),
+        })))
+    }
+
     /// `ConstantFunction(value)`.
     pub(crate) fn constant(value: f32) -> Self {
         Self::new(Kind::Constant(F32(value)))
@@ -480,6 +507,10 @@ impl DensityFunction {
 
     /// `rewriteChildren(rule)`: this node with `rule` applied to its direct children, or this
     /// same node when no child changed (by identity).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one arm per kind of function, each rewriting its children"
+    )]
     pub(crate) fn rewrite_children(&self, rule: &mut dyn FnMut(&Self) -> Self) -> Self {
         let mut map = |f: &Self, changed: &mut bool| {
             let new = rule(f);
@@ -493,6 +524,7 @@ impl DensityFunction {
             Kind::Constant(_)
             | Kind::Simple(_)
             | Kind::EndIslands
+            | Kind::External { input: None, .. }
             | Kind::DistanceToPoint { .. }
             | Kind::Gradient { .. }
             | Kind::BlendedNoise { .. }
@@ -526,6 +558,13 @@ impl DensityFunction {
                 shift_x: map(shift_x, &mut changed),
                 shift_y: map(shift_y, &mut changed),
                 shift_z: map(shift_z, &mut changed),
+            },
+            Kind::External {
+                external,
+                input: Some(input),
+            } => Kind::External {
+                external: external.clone(),
+                input: Some(map(input, &mut changed)),
             },
             Kind::Unary(op, input) => Kind::Unary(*op, map(input, &mut changed)),
             Kind::Round {
@@ -638,6 +677,9 @@ fn range_of(kind: &Kind) -> Interval {
         Kind::Simple(SimpleKind::BlendOffset | SimpleKind::Beardifier) => Interval::INFINITE,
         Kind::Noise { noise, .. } => noise.params.range(),
         Kind::EndIslands => Interval::of(-0.84375, 0.5625),
+        Kind::External { external, input } => input.as_ref().map_or(external.range, |input| {
+            Interval::encapsulating(&[external.range, input.range()])
+        }),
         Kind::DistanceToPoint { .. } => Interval::of(0.0, f32::INFINITY),
         Kind::Gradient {
             from_value,
@@ -748,6 +790,9 @@ fn axes_of(kind: &Kind) -> u8 {
             axes | shift_x.domain_axes() | shift_y.domain_axes() | shift_z.domain_axes()
         }
         Kind::EndIslands => AXIS_X | AXIS_Z,
+        Kind::External { external, input } => {
+            external.axes | input.as_ref().map_or(0, DensityFunction::domain_axes)
+        }
         Kind::DistanceToPoint { .. } => ALL_AXES,
         Kind::Gradient { axis, .. } => axis.bit(),
         Kind::Shift { kind, .. } => match kind {

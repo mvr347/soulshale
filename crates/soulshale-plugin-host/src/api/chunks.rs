@@ -1,5 +1,7 @@
 //! `soulshale.chunks`: the host side of [`soulshale_abi::chunks`].
 
+use std::sync::Arc;
+
 use crate::lockcheck::CheckedMutex;
 #[allow(
     unused_imports,
@@ -48,14 +50,19 @@ impl ChunksHost for crate::api::HostCall<'_> {
                 "the chunk request spec is too small",
             ));
         }
-        if flags & !chunk_request_flag::GENERATE != 0 {
+        if flags & !(chunk_request_flag::GENERATE | chunk_request_flag::HOLD) != 0 {
             return Err(crate::api::Error::invalid("unknown chunk request flags"));
         }
-        let generate = flags & chunk_request_flag::GENERATE != 0;
         self.inner
             .tasks
-            .request_chunk(self.inner, self.plugin, world, (x, z), generate, spec)
-            .map_err(crate::api::Error::from)
+            .request_chunk(self.inner, self.plugin, world, (x, z), flags, spec)
+    }
+
+    fn release(&self, request: u64, unload: bool) -> crate::api::Result<()> {
+        self.inner
+            .tasks
+            .release_chunk(self.inner, self.plugin.local, request, unload);
+        Ok(())
     }
 
     fn capture_queued(
@@ -78,7 +85,11 @@ impl ChunksHost for crate::api::HostCall<'_> {
             return Ok(());
         }
         let positions = chunks.to_vec();
+        // The captures are the plugin's, not of what the owner runs; none is made for a build that
+        // stops before the owner gets there.
+        let caller = crate::context::Caller::of(self.plugin, 0).queued();
         let handles = run_on_owner(self.inner, world.index, move |w| {
+            let _calling = crate::context::Calling::new(Some(caller));
             if !w.owns(&crate::api::Subject::World(world)) {
                 return Err(Error::not_found("the world handle is stale"));
             }
@@ -150,8 +161,57 @@ fn run_on_owner<R: Send + 'static>(
         .unwrap_or_else(|_| Err(Error::not_found("the world was unloaded")))
 }
 
-/// Runs a batch call on the world's owner from a plugin thread, waiting for it.
+/// Before `chunks.load` on a thread that holds no world and runs no callback (a plugin's own
+/// thread): waits until the chunk is full without holding the world
+/// ([`crate::scheduler::Tasks::await_chunk`]), so the load's handover finds it loaded instead
+/// of keeping the world lent while it generates. Every other caller loads as before.
+pub(crate) fn await_off_owner(raw: Ctx, world: WorldHandle, x: i32, z: i32) {
+    if crate::crash::in_plugin_call() {
+        return;
+    }
+    let Some(plugin) = crate::context::thread_plugin(raw) else {
+        return;
+    };
+    let Some(inner) = crate::Inner::resolve(plugin.abi_id).map(|(inner, _)| inner) else {
+        return;
+    };
+    inner.tasks.await_chunk(&inner, &plugin, world, (x, z));
+}
+
+/// Runs a batch call on the world's owner from a plugin thread, waiting for it. A call that
+/// loads its chunk ([`batch_flag::LOAD`]) first tries without loading; when the chunk is not
+/// loaded it waits for it outside the owner ([`crate::scheduler::Tasks::await_chunk`]), so
+/// the owner does not stand while the chunk generates.
 fn queued(
+    call: &crate::api::HostCall<'_>,
+    world: WorldHandle,
+    data: &mut ChunkData,
+    f: fn(&mut dyn crate::api::World, WorldHandle, &mut ChunkData) -> crate::api::Result<()>,
+) -> crate::api::Result<()> {
+    let load = data.flags & batch_flag::LOAD;
+    if load != 0 {
+        data.flags &= !batch_flag::LOAD;
+        let loaded = queued_once(call, world, data, f);
+        data.flags |= load;
+        match loaded {
+            Err(e)
+                if matches!(
+                    e.code,
+                    soulshale_abi::status::NOT_FOUND | soulshale_abi::status::NOT_LOADED
+                ) =>
+            {
+                call.inner
+                    .tasks
+                    .await_chunk(call.inner, call.plugin, world, (data.x, data.z));
+            }
+            done => return done,
+        }
+    }
+    queued_once(call, world, data, f)
+}
+
+/// [`queued`] once, as the call asks.
+fn queued_once(
     call: &crate::api::HostCall<'_>,
     world: WorldHandle,
     data: &mut ChunkData,
@@ -171,7 +231,8 @@ fn queued(
 
 /// Block states and indices of a section; biomes of a section.
 const VOLUME: usize = 4096;
-const BIOMES: usize = 64;
+/// Biomes of a section: one per 4³ cell or one per block.
+const BIOMES: &[usize] = &[64, VOLUME];
 /// The most sections a batch covers.
 const MAX_SECTIONS: usize = 254;
 /// The most block entity bytes a batch write takes.
@@ -184,7 +245,7 @@ const BLOCK_ENTITIES: &str = "block_entities";
 /// `data` comes from a plugin call: its pointers are valid for the call.
 unsafe fn sections<'a>(data: &ChunkData) -> crate::api::Result<&'a mut [ChunkSection]> {
     use crate::api::Error;
-    let known = batch_flag::LOAD | batch_flag::UPDATE;
+    let known = batch_flag::LOAD | batch_flag::UPDATE | batch_flag::REPLACE_BLOCK_ENTITIES;
     if (data.size as usize) < size_of::<ChunkData>()
         || data.flags & !known != 0
         || data.sections.len > MAX_SECTIONS
@@ -202,21 +263,21 @@ unsafe fn sections<'a>(data: &ChunkData) -> crate::api::Result<&'a mut [ChunkSec
     Ok(sections)
 }
 
-/// A slice of `len` entries a plugin passes, `None` when it passes none; refused when it has
-/// another length.
+/// A slice a plugin passes with one of the lengths `lens`, `None` when it passes none; refused
+/// when it has another length.
 ///
 /// # Safety
 /// As [`sections`].
 unsafe fn exact<'a, T>(
     items: ItemsMut<T>,
-    len: usize,
+    lens: &[usize],
     what: &'static str,
 ) -> crate::api::Result<Option<&'a mut [T]>> {
     // SAFETY: guaranteed by the caller.
     let slice = unsafe { items.as_mut_slice() };
     match slice.len() {
         0 => Ok(None),
-        n if n == len => Ok(Some(slice)),
+        n if lens.contains(&n) => Ok(Some(slice)),
         _ => Err(crate::api::Error::invalid(what)),
     }
 }
@@ -247,8 +308,8 @@ pub unsafe fn read_batch(
         // SAFETY: as above.
         let (indices, biomes) = unsafe {
             (
-                exact(section.indices, VOLUME, "a section needs 4096 indices")?,
-                exact(section.biomes, BIOMES, "a section has 64 biomes")?,
+                exact(section.indices, &[VOLUME], "a section needs 4096 indices")?,
+                exact(section.biomes, BIOMES, "a section has 64 or 4096 biomes")?,
             )
         };
         let (Some(indices), true) = (indices, palette.len() >= VOLUME) else {
@@ -265,6 +326,7 @@ pub unsafe fn read_batch(
         });
     }
     read(&mut batch)?;
+    (data.x, data.z) = (batch.x, batch.z);
     lens.extend(batch.sections.iter().map(|s| s.palette_len));
     for (section, len) in sections.iter_mut().zip(lens) {
         section.palette_len = len;
@@ -306,6 +368,7 @@ pub unsafe fn write_batch(
         z: data.z,
         load: data.flags & batch_flag::LOAD != 0,
         update: data.flags & batch_flag::UPDATE != 0,
+        replace_block_entities: data.flags & batch_flag::REPLACE_BLOCK_ENTITIES != 0,
         sections: Vec::with_capacity(sections.len()),
         block_entities: Vec::new(),
     };
@@ -315,8 +378,8 @@ pub unsafe fn write_batch(
         // SAFETY: as above.
         let (indices, biomes) = unsafe {
             (
-                exact(section.indices, VOLUME, "a section has 4096 indices")?,
-                exact(section.biomes, BIOMES, "a section has 64 biomes")?,
+                exact(section.indices, &[VOLUME], "a section has 4096 indices")?,
+                exact(section.biomes, BIOMES, "a section has 64 or 4096 biomes")?,
             )
         };
         if palette.len() > VOLUME
@@ -372,13 +435,28 @@ const MAX_CAPTURES: usize = 1 << 16;
 static CAPTURES: CheckedMutex<Option<Captures>> = CheckedMutex::new("chunks.captures", None);
 
 /// The open captures and the last handle given out.
-type Captures = (u64, std::collections::HashMap<u64, Box<dyn ChunkCaptured>>);
+type Captures = (u64, std::collections::HashMap<u64, Held>);
 
-/// Keeps a capture for its completion; its handle.
-pub fn add_capture(capture: Box<dyn ChunkCaptured>) -> crate::api::Result<u64> {
+/// A capture and the plugin that holds it.
+struct Held {
+    plugin: PluginId,
+    capture: Arc<dyn ChunkCaptured>,
+}
+
+/// Keeps a capture for the plugin whose call runs on this thread, until it is completed or
+/// released or the plugin is disabled; its handle.
+pub fn add_capture(capture: Arc<dyn ChunkCaptured>) -> crate::api::Result<u64> {
+    let (_, plugin) = crate::context::calling_plugin()
+        .and_then(crate::Inner::resolve)
+        .ok_or_else(crate::api::Error::wrong_phase)?;
     let mut captures = CAPTURES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Under the lock: `drop_captures` runs after either is set, so none gets in behind it.
+    let stopped = crate::api::calling_build_stopped();
+    if stopped || plugin.removed.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(crate::api::Error::code(soulshale_abi::status::DISABLED));
+    }
     let (next, map) = captures.get_or_insert_with(Default::default);
     if map.len() >= MAX_CAPTURES {
         return Err(crate::api::Error::new(
@@ -387,17 +465,46 @@ pub fn add_capture(capture: Box<dyn ChunkCaptured>) -> crate::api::Result<u64> {
         ));
     }
     *next = next.wrapping_add(1).max(1);
-    map.insert(*next, capture);
+    let plugin = plugin.abi_id;
+    map.insert(*next, Held { plugin, capture });
     Ok(*next)
 }
 
+/// A capture `plugin` holds, by its handle; it stays the plugin's.
+pub fn held_capture(plugin: PluginId, handle: u64) -> Option<Arc<dyn ChunkCaptured>> {
+    CAPTURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|(_, map)| map.get(&handle))
+        .filter(|held| held.plugin == plugin)
+        .map(|held| Arc::clone(&held.capture))
+}
+
+/// Frees the captures of a plugin that is disabled.
+pub(crate) fn drop_captures(plugin: PluginId) {
+    let freed: Vec<Held> = CAPTURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+        .map(|(_, map)| {
+            map.extract_if(|_, held| held.plugin == plugin)
+                .map(|(_, held)| held)
+                .collect()
+        })
+        .unwrap_or_default();
+    // Outside the lock: the chunks may be the last of their kind.
+    drop(freed);
+}
+
 /// Takes a capture by its handle.
-pub fn take_capture(handle: u64) -> Option<Box<dyn ChunkCaptured>> {
+pub fn take_capture(handle: u64) -> Option<Arc<dyn ChunkCaptured>> {
     CAPTURES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_mut()
         .and_then(|(_, map)| map.remove(&handle))
+        .map(|held| held.capture)
 }
 
 /// One section of a batch read ([`ChunksWrite::read`]), filled by the world.
@@ -411,7 +518,7 @@ pub struct SectionRead<'a> {
     pub palette_len: u32,
     /// 4096 indices into `palette`, at `(y * 16 + z) * 16 + x`.
     pub indices: &'a mut [u16],
-    /// 64 biome ids at `(y * 4 + z) * 4 + x`, when wanted.
+    /// The biome ids, when wanted: 64 at `(y * 4 + z) * 4 + x` or 4096 like `indices`.
     pub biomes: Option<&'a mut [u32]>,
 }
 
@@ -440,7 +547,8 @@ pub struct SectionWrite<'a> {
     pub palette: &'a [u32],
     /// 4096 indices into `palette`, at `(y * 16 + z) * 16 + x`; `None` writes no blocks.
     pub indices: Option<&'a [u16]>,
-    /// 64 biome ids at `(y * 4 + z) * 4 + x` ([`soulshale_abi::limits::NO_BLOCK`] keeps one).
+    /// The biome ids: 64 at `(y * 4 + z) * 4 + x` or 4096 like `indices`
+    /// ([`soulshale_abi::limits::NO_BLOCK`] keeps one).
     pub biomes: Option<&'a [u32]>,
 }
 
@@ -457,14 +565,26 @@ pub struct ChunkWrite<'a> {
     pub update: bool,
     /// The sections to write.
     pub sections: Vec<SectionWrite<'a>>,
-    /// Block entity data to merge after the blocks, with absolute `x`, `y`, `z`.
+    /// The block entity data replaces what is there instead of merging into it
+    /// ([`soulshale_abi::chunks::batch_flag::REPLACE_BLOCK_ENTITIES`]).
+    pub replace_block_entities: bool,
+    /// Block entity data written after the blocks, with absolute `x`, `y`, `z`.
     pub block_entities: Vec<soulshale_nbt::Compound>,
 }
 
-/// A chunk captured on its world's owner ([`ChunksRead::capture`]), completed on another
-/// thread.
-pub trait ChunkCaptured: Send {
+/// A chunk captured on its world's owner ([`ChunksRead::capture`]), read and completed on
+/// other threads, also several times and at once.
+pub trait ChunkCaptured: Send + Sync {
     /// The chunk as Vanilla's chunk NBT (a named root with an empty name, uncompressed);
     /// `None` for a chunk that was never saved. May wait for storage.
-    fn nbt(self: Box<Self>) -> Result<Option<Vec<u8>>, soulshale_abi::Status>;
+    fn nbt(&self) -> Result<Option<Vec<u8>>, soulshale_abi::Status>;
+
+    /// Fills a batch read from the captured chunk (`chunks.capture_read`) and sets its
+    /// position. A chunk that must be read from storage first is
+    /// [`status::WRONG_OWNER`](soulshale_abi::status::WRONG_OWNER) unless the thread `may_wait`.
+    fn read(&self, read: &mut ChunkRead<'_>, may_wait: bool) -> Result<(), soulshale_abi::Status>;
 }
+
+#[cfg(test)]
+#[path = "chunks_tests.rs"]
+mod tests;

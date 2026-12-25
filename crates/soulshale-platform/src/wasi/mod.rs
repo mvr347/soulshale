@@ -83,6 +83,9 @@ impl Threads for Wasi {
     }
 
     #[inline]
+    fn leave_idle(_thread: &std::thread::JoinHandle<()>) {}
+
+    #[inline]
     fn nice() -> i32 {
         0
     }
@@ -132,7 +135,7 @@ impl Limits for Wasi {
     }
 
     #[inline]
-    fn limited_memory() -> Option<u64> {
+    fn limited_memory() -> Option<crate::limits::HeldMemory> {
         None
     }
 
@@ -188,6 +191,9 @@ impl Limits for Wasi {
 
     #[inline]
     fn page_out_program() {}
+
+    #[inline]
+    fn small_program_reads() {}
 
     #[inline]
     fn huge_pages_always() -> bool {
@@ -266,6 +272,9 @@ impl Files for Wasi {
     fn owner_only(_options: &mut OpenOptions) {}
 
     #[inline]
+    fn no_follow(_options: &mut OpenOptions) {}
+
+    #[inline]
     fn restrict_dir(_path: &Path) -> io::Result<()> {
         Ok(())
     }
@@ -290,7 +299,15 @@ impl Files for Wasi {
 
     /// WASI has no file locks: the host gives the server folder to one server (the browser's
     /// host holds each open file's exclusive access handle).
+    fn lock(_file: &File) -> io::Result<()> {
+        Ok(())
+    }
+
     fn try_lock(_file: &File) -> Result<(), TryLockError> {
+        Ok(())
+    }
+
+    fn unlock(_file: &File) -> io::Result<()> {
         Ok(())
     }
 

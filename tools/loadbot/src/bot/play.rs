@@ -10,10 +10,10 @@ use soulshale_protocol::ids;
 use soulshale_protocol::packets::play::clientbound::{PlayerPosition, relative};
 use soulshale_protocol::packets::play::serverbound::{
     AcceptTeleportation, Attack, ChunkBatchReceived, ClientCommand, ClientCommandAction,
-    ClientTickEnd, DigAction, Hand, MoveFlags, MovePlayerPos, MovePlayerPosRot, PickItemFromEntity,
-    PlayerActionPacket, PlayerLoaded, UseItemOn,
+    ClientTickEnd, DigAction, Hand, Interact, MoveFlags, MovePlayerPos, MovePlayerPosRot,
+    PickItemFromEntity, PlayerActionPacket, PlayerLoaded, UseItemOn,
 };
-use soulshale_protocol::types::BlockPos;
+use soulshale_protocol::types::{BlockPos, LpVec3, Vec3};
 use tokio::sync::{OwnedSemaphorePermit, watch};
 
 use super::{
@@ -43,6 +43,8 @@ pub(super) struct PlayState {
     /// The next server teleport sets home (after a respawn).
     pub(super) home_reset: bool,
     pub(super) yaw: f64,
+    /// The look (yaw, pitch) the server knows: of the last move or teleport.
+    pub(super) look: Option<(f32, f32)>,
     pub(super) movement: Movement,
     pub(super) next_turn: Option<tokio::time::Instant>,
     /// Spread: the point this bot flies to (picked when the mode starts).
@@ -73,6 +75,8 @@ pub(super) struct PlayState {
     /// The container id of the menu opened last (`!click`, `!close`).
     pub(super) screen: i32,
     pub(super) dead: bool,
+    /// Stays on the death screen until `!respawn` (`!lie`).
+    pub(super) lies: bool,
     /// Cheat modes: their state, created at their first tick.
     pub(super) cheat: Option<CheatState>,
     /// Setbacks: teleports after the first one.
@@ -81,6 +85,10 @@ pub(super) struct PlayState {
     pub(super) transferred: bool,
     /// The pattern modes' state (zigzag, circle, glide, hop, ...).
     pub(super) pattern: super::pattern::Pattern,
+    /// The voice listeners (`!voice`).
+    pub(super) voice: crate::voice::Voice,
+    /// The Axiom client mod (`!axiom`, `!noclip`).
+    pub(super) axiom: crate::axiom::Axiom,
 }
 
 /// Answers one packet `action` of the server.
@@ -150,6 +158,19 @@ pub(super) async fn handle_action(
         Action::Chat(kind, json, name) => {
             crate::control::log_text(bot.name, kind, &json, name.as_deref());
         }
+        Action::Payload(channel, data) => {
+            if let Some(channel) = channel.strip_prefix("axiom:") {
+                return st.axiom.payload(bot.name, conn, channel, &data);
+            }
+            st.voice.payload(
+                bot.name,
+                (&bot.config.host, bot.config.port),
+                conn,
+                &channel,
+                &data,
+            )?;
+        }
+        Action::Pack(pack) => conn.pack(bot.config.log_chat.then_some(bot.name), pack, true)?,
         Action::Screen(id, title) => {
             st.screen = id;
             crate::control::log_text(bot.name, "st.screen", &title, None);
@@ -171,7 +192,8 @@ pub(super) async fn handle_action(
             // players: the world comes anew.
             conn.queue(&soulshale_protocol::packets::play::serverbound::ConfigurationAcknowledged)?;
             conn.flush().await?;
-            conn.configure(None).await?;
+            conn.configure(bot.config.log_chat.then_some(bot.name), None)
+                .await?;
             eprintln!("reconfigured {}", bot.name);
             *pos = None;
             st.teleported = false;
@@ -204,9 +226,9 @@ pub(super) async fn handle_action(
                 st.dead = true;
                 st.build = None;
                 bot.metrics.deaths.fetch_add(1, Ordering::Relaxed);
-                conn.queue(&ClientCommand {
-                    action: ClientCommandAction::PerformRespawn,
-                })?;
+                if !st.lies {
+                    respawn(conn)?;
+                }
             } else if health > 0.0 {
                 st.dead = false;
             }
@@ -279,14 +301,16 @@ fn teleport(
         rel(relative::Y, cy, c.position.y),
         rel(relative::Z, cz, c.position.z),
     );
+    let yaw = rel(relative::Y_ROT, st.yaw, f64::from(c.y_rot));
     conn.queue(&AcceptTeleportation {
         id: t.teleport_id,
         x: p.0,
         y: p.1,
         z: p.2,
-        y_rot: rel(relative::Y_ROT, st.yaw, f64::from(c.y_rot)) as f32,
+        y_rot: yaw as f32,
         x_rot: c.x_rot,
     })?;
+    st.look = Some((yaw.rem_euclid(360.0) as f32, c.x_rot));
     let own = st.cheat.as_mut().is_some_and(CheatState::teleported) || st.pattern.teleported();
     if st.teleported && !own {
         bot.metrics.setbacks.fetch_add(1, Ordering::Relaxed);
@@ -356,6 +380,30 @@ pub(super) fn after_read(
 /// Ticks between two position updates of an idle client.
 const POSITION_REMINDER_TICKS: u64 = 20;
 
+/// The death screen's respawn button.
+fn respawn(conn: &mut Conn) -> BotResult<()> {
+    conn.queue(&ClientCommand {
+        action: ClientCommandAction::PerformRespawn,
+    })
+}
+
+/// [`crate::control::say`] with this bot's sequence and open menu; `!lie` and `!respawn` are the
+/// death screen's.
+fn say(conn: &mut Conn, st: &mut PlayState, text: &str) -> BotResult<()> {
+    match text {
+        "!lie" => {
+            st.lies = true;
+            return Ok(());
+        }
+        "!respawn" => {
+            st.lies = false;
+            return respawn(conn);
+        }
+        _ => {}
+    }
+    crate::control::say(conn, text, &mut st.sequence, &mut st.screen)
+}
+
 /// One tick: the view's wanted chunks, a new movement mode, the move and the chat.
 pub(super) async fn tick_moves(
     st: &mut PlayState,
@@ -386,6 +434,22 @@ pub(super) async fn tick_moves(
         if let Some(text) = crate::control::addressed(bot.name, &text) {
             if text == "!view" {
                 conn.view.print(bot.name);
+            } else if text == "!skins" {
+                conn.view.print_skins(bot.name);
+            } else if text == "!tablist" {
+                conn.view.print_tab_list(bot.name);
+            } else if text == "!players" {
+                conn.view.print_players(bot.name);
+            } else if text == "!names" {
+                conn.view.print_names(bot.name);
+            } else if let Some(what) = text.strip_prefix("!voice ") {
+                st.voice.command(what.trim(), bot.name, conn)?;
+            } else if let Some(what) = text.strip_prefix("!axiom") {
+                st.axiom.command(what.trim(), bot.name, conn)?;
+            } else if text == "!fly" || text == "!unfly" {
+                st.axiom.fly(text == "!fly", conn)?;
+            } else if let Some(way) = text.strip_prefix("!noclip ") {
+                st.axiom.no_clip(way);
             } else if text == "!pickentity" {
                 // A middle click on the nearest mob the bot sees.
                 if let Some((id, ..)) = nearest_mob(&st.seen, (*x, *y, *z)) {
@@ -394,11 +458,30 @@ pub(super) async fn tick_moves(
                         include_data: false,
                     })?;
                 }
+            } else if text == "!attackmob" {
+                // A left click on the nearest mob the bot sees.
+                if let Some((entity_id, ..)) = nearest_mob(&st.seen, (*x, *y, *z)) {
+                    conn.queue(&Attack { entity_id })?;
+                }
+            } else if let Some(rest) = text.strip_prefix("!interactmob") {
+                // A right click on the nearest mob the bot sees; `sneak` as a sneaking player.
+                if let Some((entity_id, ..)) = nearest_mob(&st.seen, (*x, *y, *z)) {
+                    conn.queue(&Interact {
+                        entity_id,
+                        hand: Hand::MainHand,
+                        location: LpVec3(Vec3 {
+                            x: 0.0,
+                            y: 0.5,
+                            z: 0.0,
+                        }),
+                        using_secondary_action: rest.trim() == "sneak",
+                    })?;
+                }
             } else {
                 if text.starts_with("/tp ") {
                     st.pattern.arm_teleport();
                 }
-                crate::control::say(conn, text, &mut st.sequence, st.screen)?;
+                say(conn, st, text)?;
             }
         }
     }
@@ -407,6 +490,11 @@ pub(super) async fn tick_moves(
         st.cheat
             .get_or_insert_with(|| CheatState::new(here, st.yaw))
             .tick(kind, conn, &st.seen, &st.ground, (x, y, z))?;
+        conn.queue(&ClientTickEnd)?;
+        conn.flush().await?;
+        return Ok(());
+    }
+    if st.axiom.step(conn, (&mut *x, &mut *y, &mut *z))? {
         conn.queue(&ClientTickEnd)?;
         conn.flush().await?;
         return Ok(());
@@ -431,31 +519,53 @@ pub(super) async fn tick_moves(
         return Ok(());
     }
     if let Some(command) = st.pattern.take_command() {
-        crate::control::say(conn, &command, &mut st.sequence, st.screen)?;
+        say(conn, st, &command)?;
     }
     let rad = st.yaw.to_radians();
     step_position(st, bot, (x, y, z), speed, rad);
-    conn.queue(&MovePlayerPosRot {
-        x: *x,
-        y: *y,
-        z: *z,
-        y_rot: (st.yaw.rem_euclid(360.0)) as f32,
-        x_rot: st.pattern.pitch(),
-        flags: MoveFlags {
-            on_ground: matches!(st.movement, Movement::Random | Movement::Survival),
-            horizontal_collision: false,
-        },
-    })?;
+    let (y_rot, x_rot) = (st.yaw.rem_euclid(360.0) as f32, st.pattern.pitch());
+    let flags = MoveFlags {
+        on_ground: matches!(st.movement, Movement::Random | Movement::Survival),
+        horizontal_collision: false,
+    };
+    // Like the game client, which sends its look only when it changed (`LocalPlayer.sendPosition`):
+    // anti-cheat plugins flag the same look sent twice.
+    if st.look.replace((y_rot, x_rot)) == Some((y_rot, x_rot)) {
+        conn.queue(&MovePlayerPos {
+            x: *x,
+            y: *y,
+            z: *z,
+            flags,
+        })?;
+    } else {
+        conn.queue(&MovePlayerPosRot {
+            x: *x,
+            y: *y,
+            z: *z,
+            y_rot,
+            x_rot,
+            flags,
+        })?;
+    }
     conn.queue(&ClientTickEnd)?;
     if let Some(every) = st.chat_every
         && tokio::time::Instant::now() >= st.next_chat
     {
         st.next_chat += every;
         let n = bot.rng.next_u64() % 1000;
-        conn.queue_body(&crate::control::chat_body(&format!(
-            "hello from {} #{n}",
-            bot.name
-        )))?;
+        match n % 3 {
+            // `--chat-mix`: a command and a plugin message besides the chat messages.
+            1 if bot.config.chat_mix => {
+                say(conn, st, "/list")?;
+            }
+            2 if bot.config.chat_mix => {
+                say(conn, st, "!payload bench:ping 01")?;
+            }
+            _ => conn.queue_body(&crate::control::chat_body(&format!(
+                "hello from {} #{n}",
+                bot.name
+            )))?,
+        }
     }
     conn.flush().await?;
     Ok(())
@@ -571,6 +681,7 @@ fn speed(
         | Movement::BackForth { .. }
         | Movement::Glide
         | Movement::Hop { .. }
+        | Movement::Worlds { .. }
         | Movement::To { .. }
         | Movement::Look
         | Movement::Mix => 0.0,

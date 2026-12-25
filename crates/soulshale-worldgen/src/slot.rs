@@ -15,35 +15,48 @@
 //! for a chunk from storage; starts are a function of the seed) by chunk.
 
 use soulshale_base::jcast;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use rustc_hash::FxHashMap;
 use soulshale_nbt::{Budget, Compound, List, Tag};
 
 use soulshale_base::{BlockPos, ChunkPos};
 use soulshale_chunk::slots::{
     self, BlockEntityData, ChunkGenerator, ChunkStatus, FeatureSteps, GenerationState, Neighbours,
-    SavedTick, TerrainChunk, TerrainHook, TerrainSteps, WorldInfo,
+    Retrogen, SavedTick, TerrainChunk, TerrainHook, TerrainSteps, WorldInfo,
 };
 use soulshale_chunk::{Biomes, Chunk, Heightmap, HeightmapKind, PalettedContainer, Section};
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_data::registry::BLOCK_ENTITY_TYPE;
+use soulshale_platform::thread::lock_within;
 
 use crate::blending::Area;
+use crate::feature::mobs::StructureMobs;
 use crate::feature::region::FarBlocks;
 use crate::generator::TerrainMemo;
 use crate::proto::ProtoTick;
 use crate::structure::long_set::LongOpenHashSet;
+use crate::structure::rings::SearchControl;
 use crate::structure::start::ChunkStarts;
-use crate::structure::{NeighbourStarts, ReferencedStarts, StructureRegistry};
+use crate::structure::{NeighbourStarts, ReferencedStarts, StructureId, StructureRegistry};
 use crate::{NeighbourBiomes, ProtoChunk, TerrainGenerator, TerrainJob};
 
 mod in_flight;
 use in_flight::{InFlight, Job};
+mod kept_starts;
+use kept_starts::KeptStarts;
+mod retrogen;
 
-/// Chunks whose starts the generator keeps at most; beyond, it forgets them all and regenerates
-/// them when they are needed again.
-const MAX_KEPT_STARTS: usize = 1 << 18;
+/// How long a thread at the normal priority waits for another one that builds the generator
+/// before it builds one itself: longer than a build takes, unless the builder is a worker at the
+/// idle priority that has no core.
+const BUILD_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a stopping world waits for its ring searches to end.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// Builds the terrain generator of a world.
 type Build = Box<dyn Fn() -> Result<TerrainGenerator, crate::Error> + Send + Sync>;
@@ -60,28 +73,69 @@ pub struct SharedTerrain(Arc<TerrainSlot>);
 
 struct TerrainSlot {
     build: Option<Build>,
-    /// Only held briefly: never while the generator is built, so releasing it or asking
-    /// whether it is there never waits for a build (a background build runs at the workers'
-    /// lower OS priority and can take long on a busy host).
-    current: Mutex<Option<Arc<TerrainGenerator>>>,
+    /// Read and replaced without a lock: every chunk job and the world threads read it, and
+    /// workers at the lower OS priority, which can lose their core at any time on a busy host,
+    /// replace it. A build replaces the empty state it started from and no other one: after
+    /// [`SharedTerrain::set_custom_biomes`] it is another one, and the build is not kept.
+    current: ArcSwap<Current>,
     /// Held while the generator is built, so one build runs at a time and the callers of
-    /// [`SharedTerrain::get`] that come meanwhile wait for it.
+    /// [`SharedTerrain::get`] that come meanwhile wait for it ([`BUILD_WAIT`]).
     building: Mutex<()>,
-    /// Changes (under `current`) when what a build must start from changes
-    /// ([`SharedTerrain::set_custom_biomes`]): a build that started before is not kept.
-    epoch: std::sync::atomic::AtomicU64,
-    memo: Mutex<TerrainMemo>,
+    memo: ArcSwap<TerrainMemo>,
     /// Where the memo is kept across starts ([`SharedTerrain::persist_memo`]).
     memo_file: Mutex<Option<MemoFile>>,
     /// A plugin's biome source ([`SharedTerrain::set_custom_biomes`]).
     custom_biomes: std::sync::OnceLock<Arc<dyn slots::CustomBiomes>>,
+    /// The start values of the structures' mobs ([`SharedTerrain::set_structure_mobs`]).
+    structure_mobs: std::sync::OnceLock<Arc<dyn StructureMobs>>,
+    /// Ends the ring searches of every generator built here ([`SharedTerrain::stop_searches`]).
+    control: Arc<SearchControl>,
+    /// Disconnected when the thread of [`SharedTerrain::search_structures`] ended.
+    searching: Mutex<Option<Receiver<()>>>,
 }
 
-/// The file a memo is kept in, the key of the generator, and whether the file holds the rings.
+/// The generator, if it is in memory.
+#[derive(Default)]
+struct Current(Option<Arc<TerrainGenerator>>);
+
+impl TerrainSlot {
+    fn new(build: Option<Build>, current: Option<TerrainGenerator>) -> Self {
+        let control = Arc::<SearchControl>::default();
+        let current = current.map(|mut generator| {
+            generator.set_search_control(Arc::clone(&control));
+            Arc::new(generator)
+        });
+        Self {
+            build,
+            current: ArcSwap::from_pointee(Current(current)),
+            building: Mutex::default(),
+            memo: ArcSwap::default(),
+            memo_file: Mutex::default(),
+            custom_biomes: std::sync::OnceLock::new(),
+            structure_mobs: std::sync::OnceLock::new(),
+            control,
+            searching: Mutex::default(),
+        }
+    }
+}
+
+impl Drop for TerrainSlot {
+    /// Nobody can use what a search still running finds.
+    fn drop(&mut self) {
+        self.control.stop();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The file a memo is kept in, the key of the generator, and how many ring positions the file
+/// holds.
 struct MemoFile {
     path: std::path::PathBuf,
     key: u64,
-    current: bool,
+    rings: usize,
 }
 
 impl std::fmt::Debug for SharedTerrain {
@@ -96,15 +150,7 @@ impl std::fmt::Debug for SharedTerrain {
 impl From<TerrainGenerator> for SharedTerrain {
     /// A generator that stays in memory.
     fn from(generator: TerrainGenerator) -> Self {
-        Self(Arc::new(TerrainSlot {
-            build: None,
-            current: Mutex::new(Some(Arc::new(generator))),
-            building: Mutex::default(),
-            epoch: std::sync::atomic::AtomicU64::new(0),
-            memo: Mutex::default(),
-            memo_file: Mutex::default(),
-            custom_biomes: std::sync::OnceLock::new(),
-        }))
+        Self(Arc::new(TerrainSlot::new(None, Some(generator))))
     }
 }
 
@@ -115,15 +161,8 @@ impl SharedTerrain {
         build: impl Fn() -> Result<TerrainGenerator, crate::Error> + Send + Sync + 'static,
     ) -> Result<Self, crate::Error> {
         let generator = build()?;
-        Ok(Self(Arc::new(TerrainSlot {
-            build: Some(Box::new(build)),
-            current: Mutex::new(Some(Arc::new(generator))),
-            building: Mutex::default(),
-            epoch: std::sync::atomic::AtomicU64::new(0),
-            memo: Mutex::default(),
-            memo_file: Mutex::default(),
-            custom_biomes: std::sync::OnceLock::new(),
-        })))
+        let slot = TerrainSlot::new(Some(Box::new(build)), Some(generator));
+        Ok(Self(Arc::new(slot)))
     }
 
     /// Like [`Self::rebuildable`], but not built yet: the first [`Self::get`] builds it (a
@@ -135,15 +174,7 @@ impl SharedTerrain {
     pub fn deferred(
         build: impl Fn() -> Result<TerrainGenerator, crate::Error> + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(TerrainSlot {
-            build: Some(Box::new(build)),
-            current: Mutex::new(None),
-            building: Mutex::default(),
-            epoch: std::sync::atomic::AtomicU64::new(0),
-            memo: Mutex::default(),
-            memo_file: Mutex::default(),
-            custom_biomes: std::sync::OnceLock::new(),
-        }))
+        Self(Arc::new(TerrainSlot::new(Some(Box::new(build)), None)))
     }
 
     /// The generator; built first if it was released (other callers wait for that build).
@@ -157,48 +188,37 @@ impl SharedTerrain {
         reason = "documented: only a rebuildable generator is released, and it is rebuilt from the data that built it at startup"
     )]
     pub fn get(&self) -> Arc<TerrainGenerator> {
-        use std::sync::atomic::Ordering;
         loop {
             if let Some(generator) = self.current() {
                 return generator;
             }
-            let _building = self
-                .0
-                .building
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let epoch = {
-                let current = self
-                    .0
-                    .current
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                // Built by the caller this one waited for.
-                if let Some(generator) = &*current {
-                    return Arc::clone(generator);
-                }
-                self.0.epoch.load(Ordering::Acquire)
-            };
+            // `None`: the builder has no core. This thread builds one too; the first one done
+            // is kept.
+            let _building = lock_within(&self.0.building, BUILD_WAIT);
+            let empty = self.0.current.load_full();
+            // Built by the caller this one waited for.
+            if let Some(generator) = &empty.0 {
+                return Arc::clone(generator);
+            }
             let build = self.0.build.as_ref().expect("only rebuildable is released");
             let generator = match build() {
-                Ok(generator) => Arc::new(generator),
+                Ok(mut generator) => {
+                    generator.set_search_control(Arc::clone(&self.0.control));
+                    Arc::new(generator)
+                }
                 Err(e) => panic!("cannot build the terrain generator: {e}"),
             };
-            generator.restore(&self.0.memo.lock().unwrap_or_else(PoisonError::into_inner));
-            let mut current = self
-                .0
-                .current
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if self.0.epoch.load(Ordering::Acquire) != epoch {
-                // A plugin's biomes came meanwhile: built again with them.
-                continue;
-            }
+            generator.restore(&self.0.memo.load());
             if let Some(biomes) = self.0.custom_biomes.get() {
                 generator.set_custom_biomes(Arc::clone(biomes));
             }
-            *current = Some(Arc::clone(&generator));
-            return generator;
+            let built = Arc::new(Current(Some(Arc::clone(&generator))));
+            let before = self.0.current.compare_and_swap(&empty, built);
+            if Arc::ptr_eq(&before, &empty) {
+                return generator;
+            }
+            // Another thread was faster, or a plugin's biomes came meanwhile: built again with
+            // them.
         }
     }
 
@@ -210,26 +230,119 @@ impl SharedTerrain {
         if self.0.custom_biomes.set(Arc::clone(&biomes)).is_err() {
             return;
         }
-        *self.0.memo.lock().unwrap_or_else(PoisonError::into_inner) = TerrainMemo::default();
+        self.0.memo.store(Arc::default());
         *self
             .0
             .memo_file
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
-        let mut current = self
-            .0
-            .current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         if self.0.build.is_some() {
             // Built again with the plugin's biomes and nothing searched yet.
-            *current = None;
-            self.0
-                .epoch
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        } else if let Some(generator) = &*current {
+            self.0.current.store(Arc::default());
+        } else if let Some(generator) = self.current() {
             generator.set_custom_biomes(biomes);
         }
+    }
+
+    /// Searches the ring positions (strongholds) that are not known yet on a thread of its own,
+    /// at a low OS priority, and keeps them ([`Self::persist_memo`]); nothing if that runs
+    /// already. Builds the generator first if it was released.
+    pub fn search_structures(&self) {
+        if self.0.control.stopped() {
+            return;
+        }
+        let terrain = self.get();
+        let mut searching = lock(&self.0.searching);
+        // Read under the lock: a search that just ended has restored what it found.
+        let running = searching
+            .as_ref()
+            .is_some_and(|ended| ended.try_recv() == Err(TryRecvError::Empty));
+        if running || terrain.structures_prepared() {
+            return;
+        }
+        let slot = Arc::downgrade(&self.0);
+        let (running, ended) = std::sync::mpsc::channel::<()>();
+        let search = move || {
+            // Dropped when the search ends, also by a panic.
+            let _running = running;
+            let started = soulshale_platform::time::now();
+            terrain.prepare_structures();
+            log::debug!(
+                "structure ring searches ended after {:.0?}",
+                started.elapsed()
+            );
+            // Gone: the world was dropped without a stop.
+            if let Some(slot) = slot.upgrade() {
+                Self(slot).keep_searched(&terrain);
+            }
+        };
+        match soulshale_platform::thread::named("structure-search".to_owned()).spawn(search) {
+            Ok(_) => *searching = Some(ended),
+            Err(e) => log::warn!("cannot search structures ahead: {e}"),
+        }
+    }
+
+    /// Waits for the search of [`Self::search_structures`], if one runs.
+    pub fn finish_search(&self) {
+        let ended = lock(&self.0.searching).take();
+        if let Some(ended) = ended {
+            // Nothing is ever sent: this returns when the thread drops its end.
+            let _ = ended.recv();
+        }
+    }
+
+    /// Ends the ring searches for good (the world stops) and keeps what they found so far.
+    /// Generation steps that still need one end without it ([`Self::search_given_up`]). A call
+    /// into a plugin cannot be broken off, and at the searches' low priority one can last long on
+    /// a busy host: after [`STOP_WAIT`] it is left to end on its own, its result unused.
+    pub fn stop_searches(&self) {
+        self.0.control.stop();
+        let ended = lock(&self.0.searching).take();
+        if let Some(ended) = ended {
+            let _ = ended.recv_timeout(STOP_WAIT);
+        }
+        if let Some(generator) = self.current() {
+            self.keep_searched(&generator);
+        }
+        // A search left to end writes nothing into the folder of a world that is gone.
+        *lock(&self.0.memo_file) = None;
+    }
+
+    /// Whether a generation step ended without a ring position it needed
+    /// ([`Self::stop_searches`]).
+    pub fn search_given_up(&self) -> bool {
+        self.0.control.gave_up()
+    }
+
+    /// Adds what `generator` searched for to the memo; returns all of it.
+    fn merge_memo(&self, generator: &TerrainGenerator) -> TerrainMemo {
+        let found = generator.memo();
+        let merged = |memo: &TerrainMemo| {
+            let mut memo = memo.clone();
+            memo.merge(found.clone());
+            memo
+        };
+        merged(&self.0.memo.rcu(|memo| merged(memo)))
+    }
+
+    /// Keeps what `generator` searched for: for the generator in memory now and later ones, and
+    /// in the file of [`Self::persist_memo`].
+    fn keep_searched(&self, generator: &TerrainGenerator) {
+        if generator.custom_biomes().is_some() != self.0.custom_biomes.get().is_some() {
+            // Searched before the plugin's biomes came.
+            return;
+        }
+        let memo = self.merge_memo(generator);
+        if let Some(current) = self.current() {
+            current.restore(&memo);
+        }
+        self.save_memo(&memo);
+    }
+
+    /// Gives the mobs of structures in new chunks their start values by the game's rules, once
+    /// before the first chunk.
+    pub fn set_structure_mobs(&self, mobs: Arc<dyn StructureMobs>) {
+        let _ = self.0.structure_mobs.set(mobs);
     }
 
     /// Keeps what the generator searched for (stronghold rings, spawn origin) in `path` across
@@ -240,36 +353,33 @@ impl SharedTerrain {
         let loaded = soulshale_platform::fs::read(&path)
             .ok()
             .and_then(|bytes| TerrainMemo::decode(&bytes, key));
-        let current = loaded.as_ref().is_some_and(TerrainMemo::has_rings);
+        let rings = loaded.as_ref().map_or(0, TerrainMemo::rings_found);
         if let Some(memo) = loaded {
             if let Some(generator) = self.current() {
                 generator.restore(&memo);
             }
-            *self.0.memo.lock().unwrap_or_else(PoisonError::into_inner) = memo;
+            self.0.memo.store(Arc::new(memo));
         }
         *self
             .0
             .memo_file
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(MemoFile { path, key, current });
+            .unwrap_or_else(PoisonError::into_inner) = Some(MemoFile { path, key, rings });
     }
 
-    /// Writes the memo of `generator` to the file of [`Self::persist_memo`] if it has ring
-    /// positions the file does not hold yet.
-    fn save_memo(&self, generator: &TerrainGenerator) {
+    /// Writes `memo` to the file of [`Self::persist_memo`] if it has ring positions the file
+    /// does not hold yet.
+    fn save_memo(&self, memo: &TerrainMemo) {
         let mut file = self
             .0
             .memo_file
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(file) = file.as_mut().filter(|f| !f.current) else {
+        let rings = memo.rings_found();
+        let Some(file) = file.as_mut().filter(|f| f.rings < rings) else {
             return;
         };
-        let memo = generator.memo();
-        if !memo.has_rings() {
-            return;
-        }
-        file.current = true;
+        file.rings = rings;
         let temp = file.path.with_extension("tmp");
         let written = file
             .path
@@ -287,20 +397,12 @@ impl SharedTerrain {
 
     /// The generator if it is in memory (without building it).
     pub fn current(&self) -> Option<Arc<TerrainGenerator>> {
-        self.0
-            .current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.0.current.load().0.clone()
     }
 
     /// Whether the generator is in memory.
     pub fn is_built(&self) -> bool {
-        self.0
-            .current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some()
+        self.0.current.load().0.is_some()
     }
 
     /// Frees the generator if it can be built again; jobs that use it right now keep it until
@@ -309,16 +411,14 @@ impl SharedTerrain {
         if self.0.build.is_none() {
             return false;
         }
-        let mut current = self
-            .0
-            .current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(generator) = current.take() else {
+        let current = self.0.current.load_full();
+        let Some(generator) = &current.0 else {
             return false;
         };
-        *self.0.memo.lock().unwrap_or_else(PoisonError::into_inner) = generator.memo();
-        true
+        // Before it goes: a thread that builds the next one starts from the memo.
+        self.merge_memo(generator);
+        let before = self.0.current.compare_and_swap(&current, Arc::default());
+        Arc::ptr_eq(&before, &current)
     }
 }
 
@@ -330,7 +430,7 @@ pub struct VanillaChunkGenerator {
     /// `WorldOptions.generateStructures`.
     structures: bool,
     /// The structure starts of chunks past `StructureStarts`, by chunk.
-    starts: Mutex<FxHashMap<ChunkPos, ChunkStarts>>,
+    starts: KeptStarts,
     /// Whether the settings allow mobs at generation, read once.
     original_mobs: std::sync::OnceLock<bool>,
     /// The plugins' structure hook of the world, set once when it starts.
@@ -347,7 +447,7 @@ impl VanillaChunkGenerator {
             terrain: generator.into(),
             world,
             structures: true,
-            starts: Mutex::default(),
+            starts: KeptStarts::default(),
             original_mobs: std::sync::OnceLock::new(),
             structure_hook: std::sync::OnceLock::new(),
             in_flight: InFlight::default(),
@@ -460,6 +560,28 @@ fn take(chunk: &slots::ProtoChunk, job: &Job<'_>) -> ProtoChunk {
         proto.set_sections(sections);
         proto.set_dense(dense);
         proto.set_noise_biome_sections(noise_biomes(chunk));
+        if chunk.plugin_writes.blocks {
+            proto.follow_heightmaps(chunk.chunk.heightmaps(), chunk.plugin_writes.terrain);
+            proto.follow_block_entities(chunk.block_entities.iter().filter_map(|stored| {
+                let tag =
+                    soulshale_nbt::read::read_network(&mut &stored.nbt[..], &mut Budget::file());
+                match tag {
+                    Ok(Some(Tag::Compound(data))) if data.get("id").is_some() => {
+                        Some((stored.pos, data))
+                    }
+                    _ => None,
+                }
+            }));
+        }
+        // `put` left the chunk's marks equal to the state's; a plugin generator's parts
+        // appended theirs since.
+        for pos in chunk
+            .post_processing
+            .iter()
+            .skip(proto.post_processing().len())
+        {
+            proto.mark_post_processing(pos.x, pos.y, pos.z);
+        }
         proto
     } else {
         debug_assert!(dense.is_none(), "dense chunk without generation state");
@@ -471,7 +593,8 @@ fn take(chunk: &slots::ProtoChunk, job: &Job<'_>) -> ProtoChunk {
         );
         if chunk.biome_retrogen {
             proto.prime_wg_heightmaps();
-        } else {
+        } else if !chunk.plugin_writes.terrain {
+            // Not a plugin's terrain of this run: its heightmaps are the ones just primed.
             proto.defer_wg_heightmaps();
         }
         proto.set_noise_biome_sections(noise_biomes(chunk));
@@ -629,6 +752,7 @@ fn put(chunk: &mut slots::ProtoChunk, mut proto: ProtoChunk) {
         heap_bytes: proto.state_heap_bytes(),
         state: Arc::new(proto),
     });
+    chunk.plugin_writes = slots::PluginWrites::default();
 }
 
 /// `packStructureData`: the chunk's `structures` tag.
@@ -680,14 +804,28 @@ impl VanillaChunkGenerator {
     /// [`take`] plus the starts and references of a chunk from storage.
     fn take(&self, chunk: &slots::ProtoChunk, job: &Job<'_>) -> ProtoChunk {
         let mut proto = take(chunk, job);
-        if state(chunk).is_none() && chunk.status >= ChunkStatus::StructureStarts {
+        let upgrading = chunk.retrogen.is_some();
+        let stored =
+            state(chunk).is_none() && (chunk.status >= ChunkStatus::StructureStarts || upgrading);
+        // [`Self::put`] writes the whole list again.
+        if (stored || chunk.plugin_writes.entities)
+            && let Some(Tag::List(List(entities))) = extra(chunk).remove("entities")
+        {
+            let compound = |entity| match entity {
+                Tag::Compound(entity) => Some(entity),
+                _ => None,
+            };
+            proto.set_entities(entities.into_iter().filter_map(compound).collect());
+        }
+        if stored {
             for (structure, start) in self.starts_of(chunk) {
                 proto.set_start_for_structure(structure, start);
             }
-            if chunk.status >= ChunkStatus::StructureReferences {
+            if chunk.status >= ChunkStatus::StructureReferences || upgrading {
                 self.read_references(chunk, &mut proto);
             }
         }
+        proto.set_upgrading(upgrading.then(|| self.old_structures(chunk)));
         proto
     }
 
@@ -706,10 +844,11 @@ impl VanillaChunkGenerator {
             return;
         }
         let mut tags = extra(chunk);
-        tags.insert(
-            "structures",
-            structure_data(self.terrain.get().structures(), &proto),
-        );
+        let mut structures = structure_data(self.terrain.get().structures(), &proto);
+        if chunk.blending.is_some() || chunk.retrogen.is_some() {
+            retrogen::keep_old_starts(&mut structures, tags.get("structures"));
+        }
+        tags.insert("structures", structures);
         if !proto.entities().is_empty() {
             let entities = proto
                 .entities()
@@ -728,6 +867,13 @@ impl VanillaChunkGenerator {
 
     /// `unpackStructureReferences`: the stored references of a chunk from storage.
     fn read_references(&self, chunk: &slots::ProtoChunk, proto: &mut ProtoChunk) {
+        for (structure, keys) in self.stored_references(chunk) {
+            proto.set_references(structure, LongOpenHashSet::from_array(&keys));
+        }
+    }
+
+    /// The references a chunk stored (start chunk keys per structure, none empty).
+    fn stored_references(&self, chunk: &slots::ProtoChunk) -> Vec<(StructureId, Vec<i64>)> {
         let tags = extra(chunk);
         let Some(references) = tags
             .get("structures")
@@ -735,10 +881,11 @@ impl VanillaChunkGenerator {
             .and_then(|s| s.get("References"))
             .and_then(Tag::as_compound)
         else {
-            return;
+            return Vec::new();
         };
         let generator = self.terrain.get();
         let registry = generator.structures();
+        let mut out = Vec::new();
         for (name, value) in references.iter() {
             let (Some(structure), Tag::LongArray(keys)) = (registry.structure_id(name), value)
             else {
@@ -750,8 +897,23 @@ impl VanillaChunkGenerator {
                 .filter(|&key| ChunkPos::from_long(key).chessboard_distance(chunk.pos) <= 8)
                 .collect();
             if !keys.is_empty() {
-                proto.set_references(structure, LongOpenHashSet::from_array(&keys));
+                out.push((structure, keys));
             }
+        }
+        out
+    }
+
+    /// The references of a chunk past `StructureReferences`: from its generation state or as
+    /// it stored them.
+    fn references_of(&self, chunk: &slots::ProtoChunk) -> Vec<(StructureId, Vec<i64>)> {
+        match state(chunk) {
+            Some(state) => state
+                .structure_references()
+                .iter()
+                .filter(|(_, set)| !set.is_empty())
+                .map(|(structure, set)| (*structure, set.iter().collect()))
+                .collect(),
+            None => self.stored_references(chunk),
         }
     }
 
@@ -766,8 +928,8 @@ impl VanillaChunkGenerator {
         if let Some(state) = state(chunk) {
             return state.structure_starts().clone();
         }
-        if let Some(starts) = self.kept_starts().get(&chunk.pos) {
-            return starts.clone();
+        if let Some(starts) = self.starts.get(chunk.pos) {
+            return starts;
         }
         let stored = extra(chunk)
             .get("structures")
@@ -778,25 +940,15 @@ impl VanillaChunkGenerator {
         let starts = if stored {
             let generator = self.terrain.get();
             let mut proto = generator.new_chunk(chunk.pos);
+            if retrogen::ends_at_zero(chunk) {
+                proto.set_upgrading(Some(self.old_structures(chunk)));
+            }
             generator.generate_structure_starts(std::slice::from_mut(&mut proto));
             proto.structure_starts().clone()
         } else {
             ChunkStarts::new()
         };
-        self.keep_starts(chunk.pos, starts)
-    }
-
-    fn kept_starts(&self) -> std::sync::MutexGuard<'_, FxHashMap<ChunkPos, ChunkStarts>> {
-        self.starts.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Keeps the starts of a chunk; returns the kept ones (another job may have been first).
-    fn keep_starts(&self, pos: ChunkPos, starts: ChunkStarts) -> ChunkStarts {
-        let mut kept = self.kept_starts();
-        if kept.len() >= MAX_KEPT_STARTS {
-            kept.clear();
-        }
-        kept.entry(pos).or_insert(starts).clone()
+        self.starts.keep(chunk.pos, starts)
     }
 
     /// The start of `structure` in the chunk at `pos`, which is one of the targets or one of
@@ -823,8 +975,8 @@ impl ChunkGenerator for VanillaChunkGenerator {
     fn release_memory(&self) {
         self.terrain.release();
         // Starts are a function of the seed and of what the chunks store: forgotten ones are
-        // made again when a chunk needs them (as beyond `MAX_KEPT_STARTS`).
-        *self.kept_starts() = FxHashMap::default();
+        // made again when a chunk needs them (as beyond their limit).
+        self.starts.clear();
     }
 
     fn tables_in_memory(&self) -> bool {
@@ -848,11 +1000,19 @@ impl ChunkGenerator for VanillaChunkGenerator {
     }
 
     fn prepare(&self) {
-        let terrain = self.terrain.get();
         if self.structures {
-            terrain.prepare_structures();
-            self.terrain.save_memo(&terrain);
+            self.terrain.search_structures();
+        } else {
+            self.terrain.get();
         }
+    }
+
+    fn stop(&self) {
+        self.terrain.stop_searches();
+    }
+
+    fn failed(&self) -> bool {
+        self.terrain.search_given_up()
     }
 
     fn generate(
@@ -871,7 +1031,11 @@ impl ChunkGenerator for VanillaChunkGenerator {
                         center: target,
                         neighbours,
                     });
-                    terrain.generate_biomes_blended(&mut chunk, blender.as_deref());
+                    if target.retrogen.is_some() {
+                        terrain.generate_biomes_below(&mut chunk, blender.as_deref());
+                    } else {
+                        terrain.generate_biomes_blended(&mut chunk, blender.as_deref());
+                    }
                     target.noise_biomes = Some(Arc::from(chunk.take_noise_biomes()));
                     let sections = chunk.take_sections();
                     target.chunk = Chunk::from_sections(
@@ -891,7 +1055,7 @@ impl ChunkGenerator for VanillaChunkGenerator {
                             .generate_structure_starts(std::slice::from_mut(&mut proto));
                         let starts = proto.structure_starts().clone();
                         if !starts.is_empty() {
-                            self.keep_starts(target.pos, starts);
+                            self.starts.keep(target.pos, starts);
                         }
                     }
                     self.put(target, proto);
@@ -914,7 +1078,7 @@ impl ChunkGenerator for VanillaChunkGenerator {
                     self.terrain
                         .get()
                         .generate_structure_references(&mut proto, &starts);
-
+                    self.refer_to_old_starts(target, neighbours, &mut proto);
                     self.put(target, proto);
                 }
             }
@@ -942,6 +1106,59 @@ impl ChunkGenerator for VanillaChunkGenerator {
         self.terrain.set_custom_biomes(biomes);
     }
 
+    fn structure_pieces(
+        &self,
+        center: ChunkPos,
+        radius: u32,
+        targets: &[slots::ProtoChunk],
+        neighbours: &Neighbours<'_>,
+        out: &mut Vec<(BlockPos, BlockPos)>,
+    ) {
+        let r = i32::try_from(radius).unwrap_or(i32::MAX / 32);
+        let [min_x, min_z] = [center.x - r, center.z - r].map(|c| c * 16);
+        let [max_x, max_z] = [center.x + r, center.z + r].map(|c| c * 16 + 15);
+        let world_min = self.world.min_y;
+        let world_max = world_min + i32::try_from(self.world.height).unwrap_or(0) - 1;
+        let mut seen: Vec<(StructureId, i64)> = Vec::new();
+        let area = (-r..=r)
+            .flat_map(|dz| (-r..=r).map(move |dx| ChunkPos::new(center.x + dx, center.z + dz)));
+        for pos in area {
+            let Some(chunk) = chunk_at(targets, neighbours, pos)
+                .filter(|c| c.status >= ChunkStatus::StructureReferences)
+            else {
+                continue;
+            };
+            for (structure, keys) in self.references_of(chunk) {
+                for key in keys {
+                    if seen.contains(&(structure, key)) {
+                        continue;
+                    }
+                    seen.push((structure, key));
+                    let at = ChunkPos::from_long(key);
+                    let Some(start) = self.start_at(targets, neighbours, at, structure) else {
+                        continue;
+                    };
+                    for piece in start.pieces() {
+                        let b = piece.bounding_box();
+                        if !b.intersects_xz(min_x, min_z, max_x, max_z) {
+                            continue;
+                        }
+                        // A piece whose height is not settled may end up at any height.
+                        let (bottom, top) = if piece.height_settled() {
+                            (b.min_y(), b.max_y())
+                        } else {
+                            (world_min, world_max)
+                        };
+                        out.push((
+                            BlockPos::new(b.min_x(), bottom, b.min_z()),
+                            BlockPos::new(b.max_x(), top, b.max_z()),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     fn generate_features_steps(
         &self,
         targets: &mut [slots::ProtoChunk],
@@ -965,6 +1182,20 @@ impl TerrainChunk for HookChunk<'_> {
     }
 
     fn read_blocks(&self, out: &mut [u32]) {
+        // The terrain stage's column blocks: copied layer by layer, no lookup per block.
+        if let Some((states, height)) = self.0.terrain_columns() {
+            let air = u32::from(BlockState::AIR.0);
+            for (y, layer) in out.chunks_mut(256).enumerate() {
+                for (column, slot) in layer.iter_mut().enumerate() {
+                    *slot = if y < height {
+                        u32::from(states[column * height + y])
+                    } else {
+                        air
+                    };
+                }
+            }
+            return;
+        }
         let (min_y, base) = (self.0.min_y(), self.0.pos());
         let (bx, bz) = (base.x << 4, base.z << 4);
         for (i, slot) in out.iter_mut().enumerate() {
@@ -978,25 +1209,25 @@ impl TerrainChunk for HookChunk<'_> {
     }
 
     fn write_blocks(&mut self, blocks: &[u32]) {
-        let (min_y, base) = (self.0.min_y(), self.0.pos());
-        let (bx, bz) = (base.x << 4, base.z << 4);
-        for (i, &state) in blocks.iter().enumerate() {
-            let Ok(id) = u16::try_from(state) else {
-                continue;
-            };
-            let state = BlockState(id);
-            if !state.is_valid() {
-                continue;
+        // The terrain stage's column blocks: only the entries that differ are set (a hook
+        // changes few of them).
+        let Some((states, height)) = self.0.terrain_columns() else {
+            for (i, &state) in blocks.iter().enumerate() {
+                self.write_block(i, state);
             }
-            let (x, z, y) = (
-                jcast::len(i % 16),
-                jcast::len((i / 16) % 16),
-                jcast::len(i / 256),
-            );
-            let (x, y, z) = (bx + x, min_y + y, bz + z);
-            if self.0.block(x, y, z) != state {
-                self.0.set_block(x, y, z, state);
+            return;
+        };
+        let mut changed = Vec::new();
+        for (y, layer) in blocks.as_chunks::<256>().0.iter().take(height).enumerate() {
+            let columns = states.chunks_exact(height);
+            for (column, (&state, old)) in layer.iter().zip(columns).enumerate() {
+                if state != u32::from(old[y]) {
+                    changed.push((y << 8) | column);
+                }
             }
+        }
+        for i in changed {
+            self.write_block(i, blocks[i]);
         }
     }
 
@@ -1010,6 +1241,34 @@ impl TerrainChunk for HookChunk<'_> {
                 jcast::len(i / 16),
             );
             *slot = u32::from(self.0.noise_biome(qx0 + x, qmin + y, qz0 + z));
+        }
+    }
+
+    fn mark_post_processing(&mut self, pos: BlockPos) {
+        self.0.mark_post_processing(pos.x, pos.y, pos.z);
+    }
+}
+
+impl HookChunk<'_> {
+    /// Sets entry `i` of a hook's blocks (`TerrainChunk::write_blocks`) to `state` unless it is
+    /// no valid state or already there.
+    fn write_block(&mut self, i: usize, state: u32) {
+        let Ok(id) = u16::try_from(state) else {
+            return;
+        };
+        let state = BlockState(id);
+        if !state.is_valid() {
+            return;
+        }
+        let (min_y, base) = (self.0.min_y(), self.0.pos());
+        let (x, z, y) = (
+            jcast::len(i % 16),
+            jcast::len((i / 16) % 16),
+            jcast::len(i / 256),
+        );
+        let (x, y, z) = ((base.x << 4) + x, min_y + y, (base.z << 4) + z);
+        if self.0.block(x, y, z) != state {
+            self.0.set_block(x, y, z, state);
         }
     }
 }
@@ -1042,6 +1301,9 @@ impl VanillaChunkGenerator {
                 }
             })
             .collect();
+        let old: Vec<_> = (targets.iter().zip(&mut batch))
+            .map(|(target, job)| target.retrogen.is_some().then(|| terrain.split_below(job)))
+            .collect();
         match hook {
             None => self.terrain.get().generate_terrain(&mut batch),
             Some((steps, hook)) => {
@@ -1052,7 +1314,10 @@ impl VanillaChunkGenerator {
                     });
             }
         }
-        for (target, job) in targets.iter_mut().zip(batch) {
+        for ((target, mut job), old) in targets.iter_mut().zip(batch).zip(old) {
+            if let (Some(old), Some(retrogen)) = (old, &target.retrogen) {
+                terrain.join_below(&mut job, old, retrogen);
+            }
             self.put(target, job.chunk);
         }
     }
@@ -1149,15 +1414,18 @@ impl VanillaChunkGenerator {
             targets,
             neighbours,
         };
-        let into_finished = self.terrain.get().generate_features_steps(
+        let generator = self.terrain.get();
+        let into_finished = generator.generate_features_steps(
             [a0, a1, a2, a3, a4, a5, a6, a7, a8],
             &structures,
             steps,
-            (
-                Some(&far),
-                self.structure_hook.get().map(|h| &**h),
+            crate::generator::regions::Surroundings {
+                far: Some(&far),
+                hook: self.structure_hook.get().map(|h| &**h),
+                mobs: self.terrain.0.structure_mobs.get().map(|m| &**m),
                 finished,
-            ),
+                heights: (target.retrogen.as_ref()).map(|_| (Retrogen::MIN_Y, Retrogen::MAX_Y)),
+            },
         );
         if target.blending.is_some() {
             let area_of = Area {

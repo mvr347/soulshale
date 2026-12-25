@@ -156,15 +156,12 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
     }
 
     println!("robustness: building soulshale and loadbot");
-    let mut build = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-    build
-        .current_dir(root)
-        .args(["build", "-q", "-p", "soulshale", "-p", "loadbot"]);
-    if !debug {
-        build.args(["--profile", "release-fast"]);
-    }
-    crate::vanilla::run(&mut build)?;
-    let bin_dir = crate::target_dir(root).join(if debug { "debug" } else { "release-fast" });
+    let bin_dir = crate::devenv::build_programs(
+        root,
+        if debug { "dev" } else { "release-fast" },
+        &["-q", "-p", "soulshale", "-p", "loadbot"],
+        &["soulshale", "loadbot"],
+    )?;
     let out = crate::target_dir(root).join("robustness");
     unlock_tree(&out);
     remove_dir(&out)?;
@@ -363,7 +360,7 @@ fn java_home() -> Option<PathBuf> {
 }
 
 /// Chunky (a common, small Bukkit plugin) from Modrinth, cached.
-fn chunky_jar(root: &Path) -> Result<PathBuf> {
+pub(crate) fn chunky_jar(root: &Path) -> Result<PathBuf> {
     let cache = soulshale_datagen::cache::cache_root(root).join("robustness");
     std::fs::create_dir_all(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
     let url = "https://api.modrinth.com/v2/project/chunky/version?loaders=%5B%22paper%22%5D";
@@ -714,6 +711,14 @@ fn prepare_base(ctx: &mut Ctx, plugin: Option<&Path>) -> Result<()> {
             log.display()
         ));
     }
+    // Without the backup, `garbage-playerdata` would test nothing but a fresh start.
+    let player = base.join(scenarios::player_file(&base)?);
+    if !player.with_extension("dat_old").is_file() {
+        return Err(format!(
+            "the base has no backup of the player's file next to {}",
+            player.display()
+        ));
+    }
     finish_base(ctx, seed_value)
 }
 
@@ -759,6 +764,9 @@ pub(crate) fn seed_world(run: &mut Run) -> Result<String> {
         run.rc("ban Griefer robustness test")?;
         run.rc("ban-ip 10.71.3.1")?;
         run.server.pause(Duration::from_secs(2));
+        // Saved while online, then again when the player leaves: like after an autosave,
+        // `<uuid>.dat_old` holds the diamonds, so a damaged player file can fall back to it.
+        run.rc("save-all flush")?;
         seed(run)
     }
 }

@@ -6,14 +6,16 @@ use soulshale_base::{BlockPos, ChunkPos};
 use soulshale_chunk::{BiomeId, HeightmapKind};
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_data::fluid::FluidState;
-use soulshale_nbt::{Compound, Tag};
+use soulshale_data::names;
+use soulshale_nbt::{Compound, List, Tag};
 
 use crate::anchor::WorldGenerationContext;
 use crate::biome::BiomeManager;
-use crate::proto::{FluidTickKind, ProtoChunk};
+use crate::feature::mobs::{MobSite, StructureMobs};
+use crate::proto::{FluidTickKind, ProtoChunk, void_air};
 use crate::random::AnyRandom;
 use crate::random_state::RandomState;
-use crate::structure::ReferencedStarts;
+use crate::structure::{ReferencedStarts, StructureId, StructureRegistry};
 
 /// `Block.UPDATE_*` flags of `setBlock`. Generation only looks at [`flags::KNOWN_SHAPE`].
 pub mod flags {
@@ -27,6 +29,11 @@ pub mod flags {
     pub const INVISIBLE: i32 = 4;
     /// `UPDATE_KNOWN_SHAPE`: no post-processing mark.
     pub const KNOWN_SHAPE: i32 = 16;
+    /// A block an ore writes straight into its section, as a live world gets it: clients see
+    /// it, but it updates no neighbours or shapes, runs no `onPlace` and drops nothing
+    /// (`UPDATE_CLIENTS`, `UPDATE_KNOWN_SHAPE`, `UPDATE_SUPPRESS_DROPS`,
+    /// `UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS`, `UPDATE_SKIP_ON_PLACE`).
+    pub const SECTION: i32 = CLIENTS | KNOWN_SHAPE | 32 | 256 | 512;
 }
 
 /// A live world a feature places into (`ServerLevel` as the feature's level, e.g. a growing
@@ -43,8 +50,40 @@ pub trait LiveLevel {
     fn schedule_block_tick(&mut self, pos: BlockPos, block: BlockId, delay: i32);
     /// `scheduleTick(pos, fluid, delay)`.
     fn schedule_fluid_tick(&mut self, pos: BlockPos, fluid: FluidTickKind, delay: i32);
+    /// The block at `pos`, for reads beyond the region's copies.
+    fn block(&self, pos: BlockPos) -> BlockState;
+    /// `BeehiveBlockEntity.storeBee` for each of the saved `bees`, in the hive at `pos`.
+    fn store_bees(&mut self, pos: BlockPos, bees: &[Tag]);
+    /// `updateNeighborsAt(pos, block)`.
+    fn update_neighbours(&mut self, _pos: BlockPos, _block: BlockId) {}
     /// The blocks the world changed since the last call, with their states now.
     fn take_changes(&mut self, out: &mut Vec<(BlockPos, BlockState)>);
+}
+
+/// An entity added to a region whose writes are recorded ([`WorldGenRegion::take_entities`]).
+#[derive(Clone, Debug)]
+pub struct NewEntity {
+    /// Its saved data, without `UUID`.
+    pub nbt: Compound,
+    /// Whether a mob gets its `finalizeSpawn`.
+    pub finalize: bool,
+}
+
+/// A block write of a region whose writes are recorded ([`WorldGenRegion::take_writes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Write {
+    /// The block.
+    pub pos: BlockPos,
+    /// Its state from now on.
+    pub state: BlockState,
+    /// Its state before.
+    pub old: BlockState,
+    /// The update flags.
+    pub flags: i32,
+    /// The last step of a template's block, `updateFromNeighbourShapes` and then
+    /// `updateNeighborsAt`: these updates change blocks the copy knows nothing about, so a live
+    /// world finds the shape itself. `state` is the shape in the copy.
+    pub settles: bool,
 }
 
 /// The chunks beyond the region a features step may still read: Vanilla's step requires the
@@ -78,8 +117,19 @@ pub struct WorldGenRegion<'a> {
     /// The structure starts the centre chunk references (Vanilla reads them through the
     /// region's `StructureManager`).
     structure_starts: ReferencedStarts,
-    /// Every successful `setBlock` in call order (position, state, flags), when recorded.
-    journal: Option<Vec<(BlockPos, BlockState, i32)>>,
+    /// The rules of the mobs' start values and the names of the structures
+    /// ([`Self::set_structure_mobs`]).
+    mobs: Option<(&'a dyn StructureMobs, &'a StructureRegistry)>,
+    /// The structure whose pieces are being placed.
+    placing: Option<StructureId>,
+    /// The lowest and highest Y the region writes ([`Self::set_write_heights`]).
+    write_heights: (i32, i32),
+    /// Every block write in call order, when recorded.
+    journal: Option<Vec<Write>>,
+    /// How many of them placed a template's own blocks ([`Self::end_template_blocks`]).
+    template_writes: usize,
+    /// The entities added while the writes are recorded, in call order.
+    entity_journal: Vec<NewEntity>,
     /// Live mode: the world the writes go to; the chunks mirror its blocks.
     live: Option<Box<dyn LiveLevel + 'a>>,
     /// Scratch list of the live world's changes.
@@ -128,7 +178,12 @@ impl<'a> WorldGenRegion<'a> {
             generation_context: WorldGenerationContext::new(min_y, height, sea_level),
             has_sky_light: true,
             structure_starts: ReferencedStarts::empty(),
+            mobs: None,
+            placing: None,
+            write_heights: (i32::MIN, i32::MAX),
             journal: None,
+            template_writes: 0,
+            entity_journal: Vec::new(),
             live: None,
             live_changes: Vec::new(),
             far: None,
@@ -147,6 +202,17 @@ impl<'a> WorldGenRegion<'a> {
         if let Some(slot) = self.slot(chunk_x, chunk_z).filter(|&slot| slot < 64) {
             self.read_only |= 1 << slot;
         }
+    }
+
+    /// Limits the blocks the region writes to these heights: the centre chunk has its terrain
+    /// above them from an older version (`WorldGenRegion.ensureCanWrite`, `isUpgrading`).
+    pub fn set_write_heights(&mut self, lowest: i32, highest: i32) {
+        self.write_heights = (lowest, highest);
+    }
+
+    /// The heights blocks may be written at ([`Self::set_write_heights`]).
+    pub(crate) fn write_heights(&self) -> (i32, i32) {
+        self.write_heights
     }
 
     /// Notes a block written straight into a section of a read-only chunk.
@@ -179,14 +245,99 @@ impl<'a> WorldGenRegion<'a> {
         self.far = far;
     }
 
-    /// Records every following successful `setBlock` (`/place` replays them on a live world).
+    /// Whether every block write must be reported: to the live world, the record or the plugins'
+    /// transformers of a structure part. Writes straight into a section then go through
+    /// [`Self::set_reported_section_block`].
+    pub(crate) fn reports_writes(&self) -> bool {
+        self.live.is_some() || self.journal.is_some() || self.structure_writes.is_some()
+    }
+
+    /// A block written straight into a section (`LevelChunkSection.setBlockState`) while
+    /// [`Self::reports_writes`]: it goes to the live world or into the records with
+    /// [`flags::SECTION`].
+    pub(crate) fn set_reported_section_block(&mut self, pos: BlockPos, state: BlockState) {
+        if let Some(live) = self.live.as_deref_mut() {
+            live.set_block(pos, state, flags::SECTION);
+            self.mirror_live();
+            return;
+        }
+        let old = self
+            .chunk_mut(pos)
+            .set_block_in_section(pos.x, pos.y, pos.z, state);
+        if self.is_read_only(pos) {
+            self.note_read_only_write(pos, state);
+        }
+        if let Some(writes) = &mut self.structure_writes {
+            writes.blocks.push((pos, state, old, flags::SECTION));
+        }
+        if let Some(journal) = &mut self.journal {
+            journal.push(Write {
+                pos,
+                state,
+                old,
+                flags: flags::SECTION,
+                settles: false,
+            });
+        }
+    }
+
+    /// Records every following block write (`/place` replays them on a live world).
     pub fn record_writes(&mut self) {
         self.journal = Some(Vec::new());
     }
 
-    /// The recorded writes in call order: position, state and update flags.
-    pub fn take_writes(&mut self) -> Vec<(BlockPos, BlockState, i32)> {
+    /// The recorded writes in call order.
+    pub fn take_writes(&mut self) -> Vec<Write> {
         self.journal.take().unwrap_or_default()
+    }
+
+    /// Every block of a template is written; what follows fills them with fluids and updates
+    /// their shapes and those of their neighbours.
+    pub(crate) fn end_template_blocks(&mut self) {
+        self.template_writes = self.journal.as_ref().map_or(0, Vec::len);
+    }
+
+    /// Whether the writes are recorded for a live world ([`Self::record_writes`]).
+    pub(crate) fn records_writes(&self) -> bool {
+        self.journal.is_some()
+    }
+
+    /// The last step of a template's block at `pos` ([`Write::settles`]), whose shape among its
+    /// neighbours is `state`; `updateNeighborsAt` does nothing during generation.
+    pub(crate) fn settle_template_block(
+        &mut self,
+        pos: BlockPos,
+        old: BlockState,
+        state: BlockState,
+        update_flags: i32,
+    ) {
+        let journal = self.journal.take();
+        if old != state {
+            self.set_block(pos, state, update_flags);
+        }
+        self.journal = journal;
+        if let Some(journal) = &mut self.journal {
+            journal.push(Write {
+                pos,
+                state,
+                old,
+                flags: update_flags,
+                settles: true,
+            });
+        } else if let Some(live) = self.live.as_deref_mut() {
+            live.update_neighbours(pos, state.block());
+            self.mirror_live();
+        }
+    }
+
+    /// How many of the recorded writes placed the template's own blocks, the first ones.
+    pub fn template_writes(&self) -> usize {
+        self.template_writes
+    }
+
+    /// The entities added while the writes were recorded, in call order.
+    pub fn take_entities(&mut self) -> Vec<NewEntity> {
+        std::mem::take(&mut self.entity_journal)
     }
 
     /// Live mode: features write into `live` (no write zone, no placeholders, no
@@ -226,6 +377,25 @@ impl<'a> WorldGenRegion<'a> {
     /// references.
     pub fn structure_starts(&self) -> &ReferencedStarts {
         &self.structure_starts
+    }
+
+    /// Gives the mobs of structures their start values by `mobs` (generation into chunks).
+    pub fn set_structure_mobs(
+        &mut self,
+        mobs: Option<&'a dyn StructureMobs>,
+        structures: &'a StructureRegistry,
+    ) {
+        self.mobs = mobs.map(|mobs| (mobs, structures));
+    }
+
+    /// Whether [`Self::add_entity`] draws a mob's start values from [`Self::random`].
+    pub(crate) fn has_structure_mobs(&self) -> bool {
+        self.mobs.is_some()
+    }
+
+    /// The structure whose pieces are placed from now on.
+    pub(crate) fn set_placing(&mut self, structure: Option<StructureId>) {
+        self.placing = structure;
     }
 
     /// Sets whether the dimension has sky light (`dimensionType().hasSkyLight()`); default true.
@@ -313,16 +483,22 @@ impl<'a> WorldGenRegion<'a> {
         (column < side && row < side).then(|| (row * side + column) as usize)
     }
 
-    /// A block of a chunk outside the region ([`FarBlocks`]); like Vanilla, the request fails
-    /// beyond [`FAR_RADIUS`] or without the chunk.
+    /// A block of a chunk outside the region: the live world's, else one of [`FarBlocks`]; like
+    /// Vanilla, that request fails without the chunk and, while a chunk generates, beyond
+    /// [`FAR_RADIUS`].
     #[cold]
     #[inline(never)]
     fn far_block(&self, pos: BlockPos) -> BlockState {
+        if let Some(live) = &self.live {
+            return live.block(pos);
+        }
         let (chunk_x, chunk_z) = (pos.x >> 4, pos.z >> 4);
         let distance = (chunk_x - self.center.x)
             .abs()
             .max((chunk_z - self.center.z).abs());
-        match self.far.filter(|_| distance <= FAR_RADIUS) {
+        // A recorded placement (`/place`) has the whole level around it.
+        let reached = self.journal.is_some() || distance <= FAR_RADIUS;
+        match self.far.filter(|_| reached) {
             Some(far) => far
                 .far_block(pos)
                 .unwrap_or_else(|| self.unavailable(chunk_x, chunk_z)),
@@ -364,7 +540,8 @@ impl<'a> WorldGenRegion<'a> {
     }
 
     /// The slot ([`Self::chunk_at`]) of chunk `(chunk_x, chunk_z)` if blocks may be written
-    /// there (`ensureCanWrite`), for loops that touch many blocks of few chunks.
+    /// there (`ensureCanWrite`, within [`Self::write_heights`]), for loops that touch many blocks
+    /// of few chunks.
     pub(crate) fn writable_chunk(&self, chunk_x: i32, chunk_z: i32) -> Option<usize> {
         ((chunk_x - self.center.x).abs() <= self.write_radius
             && (chunk_z - self.center.z).abs() <= self.write_radius)
@@ -395,14 +572,19 @@ impl<'a> WorldGenRegion<'a> {
     /// `getBlockState(pos)`.
     #[inline]
     pub fn block(&self, pos: BlockPos) -> BlockState {
-        match self.slot(pos.x >> 4, pos.z >> 4) {
+        let Some(index) = self.slot(pos.x >> 4, pos.z >> 4) else {
+            return self.far_block(pos);
+        };
+        let chunk = &self.chunks[index];
+        if chunk.is_outside(pos.y) {
             // A read-only chunk is a `LevelChunk`: air outside the build height.
-            Some(index) if self.read_only != 0 && self.is_read_only_slot(index) => {
-                self.chunks[index].block(pos.x, pos.y, pos.z)
-            }
-            Some(index) => self.chunks[index].block_or_void(pos.x, pos.y, pos.z),
-            None => self.far_block(pos),
+            return if self.is_read_only_slot(index) {
+                BlockState::AIR
+            } else {
+                void_air()
+            };
         }
+        chunk.block_inside(pos.x, pos.y, pos.z)
     }
 
     /// `getFluidState(pos)`.
@@ -505,6 +687,7 @@ impl<'a> WorldGenRegion<'a> {
     /// `ensureCanWrite(pos)`.
     pub fn ensure_can_write(&self, pos: BlockPos) -> bool {
         self.is_within_write_zone(pos)
+            && (self.write_heights.0..=self.write_heights.1).contains(&pos.y)
     }
 
     /// `setBlock(pos, state, flags)`: writes the block and its heightmaps, creates (unless a
@@ -561,7 +744,13 @@ impl<'a> WorldGenRegion<'a> {
             self.mark_post_processing(post);
         }
         if let Some(journal) = &mut self.journal {
-            journal.push((pos, state, update_flags));
+            journal.push(Write {
+                pos,
+                state,
+                old,
+                flags: update_flags,
+                settles: false,
+            });
         }
         true
     }
@@ -587,8 +776,45 @@ impl<'a> WorldGenRegion<'a> {
     /// `addFreshEntity(entity)`: stores the entity (its saved NBT with `id` and `Pos`, see
     /// [`entity_tag`]) in the chunk holding its block position.
     pub fn add_fresh_entity(&mut self, entity: Compound) -> bool {
+        self.add_entity(entity, false)
+    }
+
+    /// [`Self::add_fresh_entity`] of an entity a structure places. `finalize`: Vanilla runs
+    /// `finalizeSpawn` on it first if it is a mob. Recorded entities ([`Self::record_writes`])
+    /// carry that on to the live world; in a chunk it runs here ([`StructureMobs`]), drawing
+    /// from [`Self::random`].
+    pub fn add_entity(&mut self, entity: Compound, finalize: bool) -> bool {
+        if finalize
+            && self.journal.is_none()
+            && let Some((mobs, structures)) = self.mobs
+        {
+            let [x, y, z] = entity_pos(&entity);
+            let pos = BlockPos::containing(x, y, z);
+            let site = MobSite {
+                pos,
+                biome: self.biome(pos),
+                placing: self.placing,
+                starts: &self.structure_starts,
+                structures,
+            };
+            for entity in mobs.finalize(entity, &site, &mut self.random) {
+                self.add_entity(entity, false);
+            }
+            return true;
+        }
         if let Some(writes) = &mut self.structure_writes {
-            writes.entities.push(entity);
+            writes.entities.push(NewEntity {
+                nbt: entity,
+                finalize,
+            });
+            return true;
+        }
+        if self.journal.is_some() {
+            // Into the live world, wherever it is (a template's entity may be beyond its blocks).
+            self.entity_journal.push(NewEntity {
+                nbt: entity,
+                finalize,
+            });
             return true;
         }
         let [x, _, z] = entity_pos(&entity);
@@ -601,22 +827,19 @@ impl<'a> WorldGenRegion<'a> {
 
     /// Starts recording the writes of a structure part for the plugins' transformers: its
     /// blocks are written as the part places them and its entities held back until
-    /// [`Self::apply_transform`]. The part is placed under the lock of its structure's pieces,
-    /// which other generation threads wait for; plugin code must not run under it.
+    /// [`Self::apply_transform`].
     pub fn record_structure_writes(&mut self) {
         self.structure_writes = Some(StructureWrites::default());
     }
 
     /// Ends the recording of [`Self::record_structure_writes`] and runs the recorded writes
-    /// through the plugins' transformers, outside the pieces' lock: each block write in the
-    /// order the part made it (`world` the block there before it, as the transformers changed
+    /// through the plugins' transformers: each block write in the order the part made it (`world` the block there before it, as the transformers changed
     /// it), the last one per position placed, then the held-back entities. The part itself
     /// read its own writes untransformed.
     pub fn apply_transform(
         &mut self,
         transform: &mut dyn soulshale_chunk::slots::StructureTransform,
     ) {
-        crate::structure::start::assert_no_pieces_held("a structure transformer");
         let Some(writes) = self.structure_writes.take() else {
             return;
         };
@@ -632,13 +855,19 @@ impl<'a> WorldGenRegion<'a> {
         for (i, &(pos, state, _, update_flags)) in writes.blocks.iter().enumerate() {
             let new = out[i];
             if new != state && placed.get(&pos).is_some_and(|&(last, _)| last == i) {
+                if self.is_read_only(pos) {
+                    // Only writes straight into its sections reach a read-only chunk.
+                    self.set_reported_section_block(pos, new);
+                    continue;
+                }
                 self.set_block(pos, new, update_flags);
                 self.retype_block_entity(pos, new);
             }
         }
-        for entity in writes.entities {
-            if let Some(entity) = transformed_entity(transform, entity) {
-                self.add_fresh_entity(entity);
+        for NewEntity { nbt, finalize } in writes.entities {
+            if let Some(entity) = transformed_entity(transform, nbt) {
+                // A mob of a chunk has its start values already.
+                self.add_entity(entity, finalize && self.journal.is_some());
             }
         }
     }
@@ -673,17 +902,45 @@ impl<'a> WorldGenRegion<'a> {
     /// `getBlockEntity(pos)`: the block entity data, created from a placeholder on first access
     /// (`DUMMY` becomes the block's block entity type).
     pub fn block_entity_mut(&mut self, pos: BlockPos) -> Option<&mut Compound> {
+        self.slot(pos.x >> 4, pos.z >> 4)?;
         let state = self.block(pos);
         let chunk = self.chunk_mut(pos);
         let tag = chunk.block_entity_mut(pos)?;
         if matches!(tag.get("id"), Some(Tag::String(id)) if id == "DUMMY") {
             let kind = block_entity_type(state)?;
             tag.insert("id", Tag::String(kind.into()));
-            if kind == "minecraft:end_gateway" {
+            if kind == names::block_entity_type::END_GATEWAY {
                 tag.insert("Age", Tag::Long(0));
             }
         }
         Some(tag)
+    }
+
+    /// `getBlockEntity(pos, BlockEntityTypes.BEEHIVE).isPresent()`. The copies of live mode have
+    /// no block entities: there the block says it.
+    pub(crate) fn has_beehive(&mut self, pos: BlockPos) -> bool {
+        let id = if self.live.is_some() {
+            block_entity_type(self.block(pos))
+        } else {
+            self.block_entity_id(pos)
+        };
+        id == Some(names::block_entity_type::BEEHIVE)
+    }
+
+    /// `BeehiveBlockEntity.storeBee` for each of the saved `bees`, in the hive at `pos`.
+    pub(crate) fn store_bees(&mut self, pos: BlockPos, bees: Vec<Tag>) {
+        if let Some(live) = self.live.as_deref_mut() {
+            return live.store_bees(pos, &bees);
+        }
+        let Some(entity) = self.block_entity_mut(pos) else {
+            return;
+        };
+        let mut stored = match entity.remove("bees") {
+            Some(Tag::List(list)) => list,
+            _ => List::new(),
+        };
+        stored.0.extend(bees);
+        entity.insert("bees", Tag::List(stored));
     }
 
     /// `scheduleTick(pos, block, 0)` (the delay of generation ticks is always 0).
@@ -719,7 +976,7 @@ struct StructureWrites {
     /// Position, state written, the block there before and the update flags, in call order.
     blocks: Vec<(BlockPos, BlockState, BlockState, i32)>,
     /// The entities the part adds, held back.
-    entities: Vec<Compound>,
+    entities: Vec<NewEntity>,
 }
 
 /// Whether the state's block has a block entity (`BlockState.hasBlockEntity`).
@@ -733,7 +990,7 @@ pub fn block_entity_type(state: BlockState) -> Option<&'static str> {
     if id == u16::MAX {
         return None;
     }
-    soulshale_data::registry::Registry::by_name("minecraft:block_entity_type")
+    soulshale_data::registry::Registry::by_name(names::registry::BLOCK_ENTITY_TYPE)
         .and_then(|r| r.name(id))
 }
 

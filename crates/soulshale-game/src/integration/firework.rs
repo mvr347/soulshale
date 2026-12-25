@@ -14,20 +14,24 @@ impl FireworkActions for Game {
     fn crossbow_rocket(
         seeds: &Seeds,
         ents: &mut Entities,
+        level: Option<&crate::state::Level>,
         network_ids: &NetworkIds,
         owner: EntityId,
         pos: Vec3,
+        weapon: &ItemStack,
         stack: &ItemStack,
         dir: Vec3,
         power: f32,
         uncertainty: f32,
-    ) -> EntityId {
+    ) -> crate::hook_events::Shot {
         crate::firework::crossbow_rocket(
             seeds,
             ents,
+            level,
             network_ids,
             owner,
             pos,
+            weapon,
             stack,
             dir,
             power,

@@ -27,12 +27,16 @@
     reason = "colour channels: Vanilla's (int) then (byte) casts, bit for bit"
 )]
 
+use std::borrow::Cow;
+
 use soulshale_base::jcast;
+use soulshale_data::names;
 use soulshale_data::registry::{DATA_COMPONENT_TYPE, Registry, qualify};
 use soulshale_nbt::{Budget, Compound, List, Tag};
 
 use crate::codec::{Error, Reader, Result, write_varint};
-use crate::components::{MAX_NESTING, Registries};
+use crate::components::{Registries, STACK_SIZES};
+use crate::work::{At, Work};
 
 mod hash;
 mod nbt_to_wire;
@@ -41,6 +45,7 @@ mod wire_to_nbt;
 
 pub use hash::hash;
 pub use predicates::{check_item_predicate, check_patch, check_predicate, check_predicates};
+pub(crate) use predicates::{check_item_predicate_at, check_patch_at, check_predicate_at};
 
 /// `CustomData.COMPOUND_TAG_CODEC`: a compound, or an SNBT string of one
 /// (`TagParser.FLATTENED_CODEC`).
@@ -59,25 +64,22 @@ fn snbt_or_compound(tag: &Tag) -> Result<Compound> {
 /// in [`soulshale_data::registry`] first.
 pub trait RegistryNames: Registries {
     /// The name of entry `id` of `registry`.
-    fn entry_name(&self, registry: &str, id: usize) -> Option<std::borrow::Cow<'_, str>>;
+    fn entry_name(&self, registry: &str, id: usize) -> Option<Cow<'_, str>>;
     /// The id of entry `name` (a full identifier) of `registry`.
     fn entry_id(&self, registry: &str, name: &str) -> Option<usize>;
 }
 
 /// Most elements of one list (also bounds the tags of holder sets).
 const MAX_ELEMENTS: usize = 1 << 16;
-/// NBT limits of one embedded tag.
-const NBT_QUOTA: u64 = soulshale_nbt::read::NETWORK_QUOTA;
-const NBT_DEPTH: u32 = soulshale_nbt::read::MAX_DEPTH;
 
 /// Whether a component type has no persistent codec (`DataComponentType.isTransient`).
 pub fn is_transient(type_id: u16) -> bool {
     matches!(
         DATA_COMPONENT_TYPE.name(type_id),
         Some(
-            "minecraft:creative_slot_lock"
-                | "minecraft:additional_trade_cost"
-                | "minecraft:map_post_processing"
+            names::data_component_type::CREATIVE_SLOT_LOCK
+                | names::data_component_type::ADDITIONAL_TRADE_COST
+                | names::data_component_type::MAP_POST_PROCESSING
         )
     )
 }
@@ -85,7 +87,8 @@ pub fn is_transient(type_id: u16) -> bool {
 /// The persistent NBT form of one component value in its wire form. `None` for transient
 /// types and values without a persistent form.
 pub fn to_nbt(type_id: u16, wire: &[u8], names: &dyn RegistryNames) -> Result<Tag> {
-    let mut c = Conv::new(names);
+    let work = Work::stored();
+    let mut c = Conv::new(names, At::start(&work));
     let mut r = Reader::new(wire);
     let tag = c.value_to_nbt(type_id, &mut r)?;
     if r.remaining() == 0 {
@@ -96,13 +99,11 @@ pub fn to_nbt(type_id: u16, wire: &[u8], names: &dyn RegistryNames) -> Result<Ta
 }
 
 /// The wire form of one component value from its persistent NBT form, checked like a value
-/// from a client.
+/// from a client but for its size.
 pub fn from_nbt(type_id: u16, tag: &Tag, names: &dyn RegistryNames) -> Result<Box<[u8]>> {
-    let mut c = Conv::new(names);
-    let mut out = Vec::new();
-    c.value_to_wire(type_id, tag, &mut out)?;
-    crate::components::validate(type_id, &out, names)?;
-    Ok(out.into_boxed_slice())
+    let work = Work::stored();
+    let mut c = Conv::new(names, At::start(&work));
+    c.checked(type_id, tag).map(Vec::into_boxed_slice)
 }
 
 /// [`from_nbt`] with the codec's message where Vanilla's is known (an unknown entry of a static
@@ -112,13 +113,11 @@ pub fn from_nbt_message(
     tag: &Tag,
     names: &dyn RegistryNames,
 ) -> std::result::Result<Box<[u8]>, String> {
-    let mut c = Conv::new(names);
-    let mut out = Vec::new();
-    let result = c
-        .value_to_wire(type_id, tag, &mut out)
-        .and_then(|()| crate::components::validate(type_id, &out, names));
-    match result {
-        Ok(()) => Ok(out.into_boxed_slice()),
+    let work = Work::stored();
+    let mut c = Conv::new(names, At::start(&work));
+    c.strict = true;
+    match c.checked(type_id, tag) {
+        Ok(out) => Ok(out.into_boxed_slice()),
         Err(e) => Err(c.unknown.take().unwrap_or_else(|| e.to_string())),
     }
 }
@@ -142,6 +141,8 @@ enum S {
     Unit,
     /// VarInt; int.
     VarInt,
+    /// VarInt of [`STACK_SIZES`]; int.
+    StackSize,
     /// Fixed int; int.
     Int,
     /// Fixed int; int, or `[r, g, b]` floats read as an opaque colour
@@ -396,40 +397,43 @@ const TROPICAL_FISH: [(i32, &str); 12] = [
 
 const DYE: S = S::Enum(&DYES);
 const SOUND: S = S::Holder(
-    "minecraft:sound_event",
+    names::registry::SOUND_EVENT,
     Some(&S::Record(&[
         req("sound_id", S::Id),
         opt("range", S::Float),
     ])),
 );
 const CONSUME_EFFECT: S = S::Dispatch(
-    Some("minecraft:consume_effect_type"),
+    Some(names::registry::CONSUME_EFFECT_TYPE),
     &[
         (
-            "minecraft:apply_effects",
+            names::consume_effect_type::APPLY_EFFECTS,
             &[
                 req("effects", S::List(&S::Effect)),
                 def("probability", S::Float, D::Float(1.0)),
             ],
         ),
         (
-            "minecraft:remove_effects",
-            &[req("effects", S::HolderSet("minecraft:mob_effect"))],
+            names::consume_effect_type::REMOVE_EFFECTS,
+            &[req("effects", S::HolderSet(names::registry::MOB_EFFECT))],
         ),
-        ("minecraft:clear_all_effects", &[]),
+        (names::consume_effect_type::CLEAR_ALL_EFFECTS, &[]),
         (
-            "minecraft:teleport_randomly",
+            names::consume_effect_type::TELEPORT_RANDOMLY,
             &[
                 def("diameter", S::Float, D::Float(16.0)),
                 def("directional_particles", S::Bool, D::Bool(true)),
             ],
         ),
-        ("minecraft:play_sound", &[req("sound", SOUND)]),
+        (
+            names::consume_effect_type::PLAY_SOUND,
+            &[req("sound", SOUND)],
+        ),
     ],
 );
 const CONSUME_EFFECTS: S = S::List(&CONSUME_EFFECT);
 const BLOCK_PREDICATE: S = S::Record(&[
-    opt("blocks", S::HolderSet("minecraft:block")),
+    opt("blocks", S::HolderSet(names::registry::BLOCK)),
     opt(
         "state",
         S::Map(
@@ -446,7 +450,10 @@ const BLOCK_PREDICATE: S = S::Record(&[
 ]);
 const ADVENTURE: S = S::Compact(&BLOCK_PREDICATE);
 const ATTRIBUTE_MODIFIER: S = S::Record(&[
-    req("type", S::Reg("minecraft:attribute")),
+    req(
+        "type",
+        S::Reg(names::enchantment_location_based_effect_type::ATTRIBUTE),
+    ),
     inline(&[
         req("id", S::Id),
         req("amount", S::Double),
@@ -468,7 +475,7 @@ const ATTRIBUTE_MODIFIER: S = S::Record(&[
 ]);
 const DAMAGE_REDUCTION: S = S::Record(&[
     def("horizontal_blocking_angle", S::Float, D::Float(90.0)),
-    opt("type", S::HolderSet("minecraft:damage_type")),
+    opt("type", S::HolderSet(names::registry::DAMAGE_TYPE)),
     req("base", S::Float),
     req("factor", S::Float),
 ]);
@@ -485,7 +492,7 @@ const FIREWORK_EXPLOSION: S = S::Record(&[
     def("has_twinkle", S::Bool, D::Bool(false)),
 ]);
 const TRIM_MATERIAL: S = S::Holder(
-    "minecraft:trim_material",
+    names::registry::TRIM_MATERIAL,
     Some(&S::Record(&[
         req("palette_id", S::Id),
         req("description", S::Text),
@@ -501,7 +508,7 @@ const SIGN_TEXT: S = S::Record(&[
 ]);
 
 const TOOL_RULE: S = S::Record(&[
-    req("blocks", S::HolderSet("minecraft:block")),
+    req("blocks", S::HolderSet(names::registry::BLOCK)),
     opt("speed", S::Float),
     opt("correct_for_drops", S::Bool),
 ]);
@@ -511,7 +518,7 @@ const ITEM_DAMAGE: S = S::Record(&[
     req("factor", S::Float),
 ]);
 const TRIM_PATTERN: S = S::Holder(
-    "minecraft:trim_pattern",
+    names::registry::TRIM_PATTERN,
     Some(&S::Record(&[
         req("asset_id", S::Id),
         req("description", S::Text),
@@ -520,7 +527,7 @@ const TRIM_PATTERN: S = S::Holder(
 );
 const GLOBAL_POS: S = S::Record(&[req("dimension", S::Id), req("pos", S::BlockPos)]);
 const BANNER_PATTERN: S = S::Holder(
-    "minecraft:banner_pattern",
+    names::registry::BANNER_PATTERN,
     Some(&S::Record(&[
         req("asset_id", S::Id),
         req("translation_key", S::Str),
@@ -552,12 +559,10 @@ fn item_damage_default() -> Tag {
 fn schema(name: &str) -> Option<S> {
     Some(match name {
         "unbreakable" | "glider" | "waxed" => const { S::Unit },
-        "max_stack_size"
-        | "max_damage"
-        | "damage"
-        | "repair_cost"
-        | "map_id"
-        | "ominous_bottle_amplifier" => const { S::VarInt },
+        "max_stack_size" => const { S::StackSize },
+        "max_damage" | "damage" | "repair_cost" | "map_id" | "ominous_bottle_amplifier" => {
+            const { S::VarInt }
+        }
         "villager_food" => const { S::Record(&[req("nutrition", S::VarInt)]) },
         "enchantable" => const { S::Record(&[req("value", S::VarInt)]) },
         "enchantment_glint_override" => const { S::Bool },
@@ -568,7 +573,7 @@ fn schema(name: &str) -> Option<S> {
         "lore" => const { S::List(&S::Text) },
         "rarity" => const { S::Enum(&RARITY) },
         "enchantments" | "stored_enchantments" => {
-            const { S::Map(&S::Reg("minecraft:enchantment"), &S::VarInt) }
+            const { S::Map(&S::Reg(names::menu::ENCHANTMENT), &S::VarInt) }
         }
         "can_place_on" | "can_break" => const { ADVENTURE },
         "attribute_modifiers" => const { S::List(&ATTRIBUTE_MODIFIER) },
@@ -589,7 +594,7 @@ fn schema(name: &str) -> Option<S> {
                     def("hide_tooltip", S::Bool, D::Bool(false)),
                     def(
                         "hidden_components",
-                        S::List(&S::Reg("minecraft:data_component_type")),
+                        S::List(&S::Reg(names::registry::DATA_COMPONENT_TYPE)),
                         D::EmptyList,
                     ),
                 ])
@@ -604,7 +609,7 @@ fn schema(name: &str) -> Option<S> {
                 ])
             }
         }
-        "damage_type" => const { S::Reg("minecraft:damage_type") },
+        "damage_type" => const { S::Reg(names::data_component_type::DAMAGE_TYPE) },
         "food" => {
             const {
                 S::Record(&[
@@ -630,7 +635,7 @@ fn schema(name: &str) -> Option<S> {
             const { S::Record(&[req("seconds", S::Float), opt("cooldown_group", S::Id)]) }
         }
         "damage_resistant" => {
-            const { S::Record(&[req("types", S::HolderSet("minecraft:damage_type"))]) }
+            const { S::Record(&[req("types", S::HolderSet(names::registry::DAMAGE_TYPE))]) }
         }
         "tool" => {
             const {
@@ -677,7 +682,10 @@ fn schema_more(name: &str) -> Option<S> {
                     opt("equip_sound", SOUND),
                     opt("asset_id", S::Id),
                     opt("camera_overlay", S::Id),
-                    opt("allowed_entities", S::HolderSet("minecraft:entity_type")),
+                    opt(
+                        "allowed_entities",
+                        S::HolderSet(names::registry::ENTITY_TYPE),
+                    ),
                     def("dispensable", S::Bool, D::Bool(true)),
                     def("swappable", S::Bool, D::Bool(true)),
                     def("damage_on_hurt", S::Bool, D::Bool(true)),
@@ -687,7 +695,7 @@ fn schema_more(name: &str) -> Option<S> {
                 ])
             }
         }
-        "repairable" => const { S::Record(&[req("items", S::HolderSet("minecraft:item"))]) },
+        "repairable" => const { S::Record(&[req("items", S::HolderSet(names::registry::ITEM))]) },
         "death_protection" => {
             const { S::Record(&[def("death_effects", CONSUME_EFFECTS, D::EmptyList)]) }
         }
@@ -702,7 +710,7 @@ fn schema_more(name: &str) -> Option<S> {
                         D::Fn(damage_reductions_default),
                     ),
                     def("item_damage", ITEM_DAMAGE, D::Fn(item_damage_default)),
-                    opt("bypassed_by", S::HolderSet("minecraft:damage_type")),
+                    opt("bypassed_by", S::HolderSet(names::registry::DAMAGE_TYPE)),
                     opt("block_sound", SOUND),
                     opt("disabled_sound", SOUND),
                 ])
@@ -741,7 +749,7 @@ fn schema_more(name: &str) -> Option<S> {
                 ])
             }
         }
-        "block_transformer" => const { S::Reg("minecraft:block_transformer") },
+        "block_transformer" => const { S::Reg(names::data_component_type::BLOCK_TRANSFORMER) },
         "dye"
         | "base_color"
         | "wolf/collar"
@@ -757,7 +765,7 @@ fn schema_more(name: &str) -> Option<S> {
                 S::OrBare(
                     "potion",
                     &[
-                        opt("potion", S::Reg("minecraft:potion")),
+                        opt("potion", S::Reg(names::item::POTION)),
                         opt("custom_color", S::Int),
                         def("custom_effects", S::List(&S::Effect), D::EmptyList),
                         opt("custom_name", S::Str),
@@ -768,7 +776,7 @@ fn schema_more(name: &str) -> Option<S> {
         "suspicious_stew_effects" => {
             const {
                 S::List(&S::Record(&[
-                    req("id", S::Reg("minecraft:mob_effect")),
+                    req("id", S::Reg(names::registry::MOB_EFFECT)),
                     def("duration", S::VarInt, D::Int(160)),
                 ]))
             }
@@ -799,12 +807,12 @@ fn schema_more(name: &str) -> Option<S> {
 #[inline]
 fn schema_rest(name: &str) -> Option<S> {
     Some(match name {
-        "entity_data" => const { S::Typed("minecraft:entity_type") },
-        "block_entity_data" => const { S::Typed("minecraft:block_entity_type") },
+        "entity_data" => const { S::Typed(names::entity_sub_predicate_type::ENTITY_TYPE) },
+        "block_entity_data" => const { S::Typed(names::registry::BLOCK_ENTITY_TYPE) },
         "instrument" => {
             const {
                 S::Holder(
-                    "minecraft:instrument",
+                    names::registry::INSTRUMENT,
                     Some(&S::Record(&[
                         req("sound_event", SOUND),
                         req("use_duration", S::Float),
@@ -815,8 +823,8 @@ fn schema_rest(name: &str) -> Option<S> {
                 )
             }
         }
-        "jukebox_playable" => const { S::Holder("minecraft:jukebox_song", None) },
-        "provides_banner_patterns" => const { S::HolderSet("minecraft:banner_pattern") },
+        "jukebox_playable" => const { S::Holder(names::registry::JUKEBOX_SONG, None) },
+        "provides_banner_patterns" => const { S::HolderSet(names::registry::BANNER_PATTERN) },
         "lodestone_tracker" => {
             const {
                 S::Record(&[
@@ -858,7 +866,10 @@ fn schema_rest(name: &str) -> Option<S> {
         "bees" => {
             const {
                 S::List(&S::Record(&[
-                    req("entity_data", S::Typed("minecraft:entity_type")),
+                    req(
+                        "entity_data",
+                        S::Typed(names::entity_sub_predicate_type::ENTITY_TYPE),
+                    ),
                     req("ticks_in_hive", S::VarInt),
                     req("min_ticks_in_hive", S::VarInt),
                 ]))
@@ -887,27 +898,27 @@ fn schema_rest(name: &str) -> Option<S> {
                 S::Record(&[
                     req(
                         "targeting_entity_types",
-                        S::HolderSet("minecraft:entity_type"),
+                        S::HolderSet(names::registry::ENTITY_TYPE),
                     ),
                     req("visibility", S::Float),
                 ])
             }
         }
-        "villager/variant" => const { S::Reg("minecraft:villager_type") },
-        "wolf/variant" => const { S::Reg("minecraft:wolf_variant") },
-        "wolf/sound_variant" => const { S::Reg("minecraft:wolf_sound_variant") },
-        "pig/variant" => const { S::Reg("minecraft:pig_variant") },
-        "pig/sound_variant" => const { S::Reg("minecraft:pig_sound_variant") },
-        "cow/variant" => const { S::Reg("minecraft:cow_variant") },
-        "cow/sound_variant" => const { S::Reg("minecraft:cow_sound_variant") },
-        "chicken/variant" => const { S::Reg("minecraft:chicken_variant") },
-        "chicken/sound_variant" => const { S::Reg("minecraft:chicken_sound_variant") },
-        "zombie_nautilus/variant" => const { S::Reg("minecraft:zombie_nautilus_variant") },
-        "frog/variant" => const { S::Reg("minecraft:frog_variant") },
-        "cat/variant" => const { S::Reg("minecraft:cat_variant") },
-        "cat/sound_variant" => const { S::Reg("minecraft:cat_sound_variant") },
-        "provides_pottery_pattern" => const { S::Reg("minecraft:decorated_pot_pattern") },
-        "painting/variant" => const { S::Holder("minecraft:painting_variant", None) },
+        "villager/variant" => const { S::Reg(names::registry::VILLAGER_TYPE) },
+        "wolf/variant" => const { S::Reg(names::registry::WOLF_VARIANT) },
+        "wolf/sound_variant" => const { S::Reg(names::registry::WOLF_SOUND_VARIANT) },
+        "pig/variant" => const { S::Reg(names::registry::PIG_VARIANT) },
+        "pig/sound_variant" => const { S::Reg(names::registry::PIG_SOUND_VARIANT) },
+        "cow/variant" => const { S::Reg(names::registry::COW_VARIANT) },
+        "cow/sound_variant" => const { S::Reg(names::registry::COW_SOUND_VARIANT) },
+        "chicken/variant" => const { S::Reg(names::registry::CHICKEN_VARIANT) },
+        "chicken/sound_variant" => const { S::Reg(names::registry::CHICKEN_SOUND_VARIANT) },
+        "zombie_nautilus/variant" => const { S::Reg(names::registry::ZOMBIE_NAUTILUS_VARIANT) },
+        "frog/variant" => const { S::Reg(names::registry::FROG_VARIANT) },
+        "cat/variant" => const { S::Reg(names::registry::CAT_VARIANT) },
+        "cat/sound_variant" => const { S::Reg(names::registry::CAT_SOUND_VARIANT) },
+        "provides_pottery_pattern" => const { S::Reg(names::registry::DECORATED_POT_PATTERN) },
+        "painting/variant" => const { S::Holder(names::registry::PAINTING_VARIANT, None) },
         "fox/variant" => const { S::Enum(&FOX) },
         "salmon/size" => const { S::Enum(&SALMON) },
         "parrot/variant" => const { S::Enum(&PARROT) },
@@ -950,7 +961,7 @@ fn rgb(tag: &Tag) -> Result<i32> {
         return Ok(v);
     }
     let channels = elements(tag)?;
-    let [r, g, b] = channels.as_slice() else {
+    let [r, g, b] = &*channels else {
         return Err(Error::Invalid("expected int or 3 floats"));
     };
     // `ARGB.as8BitChannel`: `Mth.floor(v * 255)`, then the low 8 bits.
@@ -997,9 +1008,9 @@ fn compound(tag: &Tag) -> Result<&Compound> {
 }
 
 /// The elements of a list-like tag (`NbtOps.getStream`).
-fn elements(tag: &Tag) -> Result<Vec<Tag>> {
+fn elements(tag: &Tag) -> Result<Cow<'_, [Tag]>> {
     Ok(match tag {
-        Tag::List(l) => l.0.clone(),
+        Tag::List(l) => Cow::Borrowed(l.0.as_slice()),
         Tag::ByteArray(a) => a.iter().map(|v| Tag::Byte(*v)).collect(),
         Tag::IntArray(a) => a.iter().map(|v| Tag::Int(*v)).collect(),
         Tag::LongArray(a) => a.iter().map(|v| Tag::Long(*v)).collect(),
@@ -1039,7 +1050,7 @@ fn write_tag(tag: &Tag, out: &mut Vec<u8>) -> Result<()> {
 fn read_tag(r: &mut Reader<'_>) -> Result<Tag> {
     let mut input = r.rest();
     let before = input.len();
-    let mut budget = Budget::new(NBT_QUOTA, NBT_DEPTH);
+    let mut budget = Budget::input(before);
     let tag = soulshale_nbt::read::read_network(&mut input, &mut budget)?;
     r.skip(before.saturating_sub(input.len()))?;
     tag.ok_or(Error::Invalid("expected non-empty tag"))
@@ -1053,32 +1064,41 @@ fn list_len(r: &mut Reader<'_>) -> Result<usize> {
 
 struct Conv<'n> {
     names: &'n dyn RegistryNames,
-    depth: u32,
+    at: At<'n>,
+    /// Whether a stack size out of range is an error; stored data gets the nearest one, so
+    /// the item (and the container it is in) is not lost.
+    strict: bool,
     /// The codec message of the first unknown entry of a static registry
     /// (`Registry.byNameCodec`), for [`from_nbt_message`].
     unknown: std::cell::RefCell<Option<String>>,
 }
 
 impl<'n> Conv<'n> {
-    fn new(names: &'n dyn RegistryNames) -> Self {
+    fn new(names: &'n dyn RegistryNames, at: At<'n>) -> Self {
         Self {
             names,
-            depth: 0,
+            at,
+            strict: at.check_only,
             unknown: std::cell::RefCell::new(None),
         }
     }
 
-    fn deeper(&mut self) -> Result<()> {
-        self.depth = self.depth.saturating_add(1);
-        if self.depth > MAX_NESTING {
-            Err(Error::Invalid("component values nested too deeply"))
-        } else {
-            Ok(())
-        }
+    /// The wire form of a value from its persistent form, checked like a value from a client.
+    /// Its texts are decoded once, by the conversion.
+    fn checked(&mut self, type_id: u16, tag: &Tag) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.value_to_wire(type_id, tag, &mut out)?;
+        crate::components::validate_converted(type_id, &out, self.names, self.at)?;
+        Ok(out)
     }
 
-    fn shallower(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
+    /// Runs `f` one level of component values deeper.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let outer = self.at;
+        self.at = outer.deeper()?;
+        let result = f(self);
+        self.at = outer;
+        result
     }
 
     fn entry_name(&self, registry: &str, id: usize) -> Result<String> {
@@ -1089,7 +1109,7 @@ impl<'n> Conv<'n> {
                 .map(Into::into),
             None => self.names.entry_name(registry, id),
         };
-        name.map(std::borrow::Cow::into_owned)
+        name.map(Cow::into_owned)
             .ok_or(Error::Invalid("unknown registry entry id"))
     }
 

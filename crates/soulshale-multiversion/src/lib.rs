@@ -25,10 +25,13 @@
 
 #![forbid(unsafe_code)]
 
+mod builtin;
 mod chain;
 mod chunk;
 mod common;
 mod entity_data;
+mod entry;
+mod hover;
 /// Tables of the adapter steps, one module per kept version: ids of that version and of its
 /// successor (generated into `OUT_DIR` by the build script).
 #[rustfmt::skip]
@@ -64,15 +67,19 @@ pub mod data_paths {
 mod io;
 mod items;
 mod legacy;
+mod looks;
 mod portable;
 mod recipe;
+mod stand_ins;
 mod step;
 pub mod table;
 mod v26_2;
 mod v26_3;
+mod v26_4;
 
 pub use chain::{Adapter, ClientboundHalf, ServerboundHalf};
 pub use soulshale_protocol::State;
+pub use stand_ins::{FILE as STAND_INS_FILE, StandIns};
 
 /// A supported older version: one protocol, possibly several releases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +96,7 @@ use generated as g;
 
 /// The older versions this build translates, newest first.
 pub const SUPPORTED: &[Version] = &[
+    version(g::v26_4::ID, g::v26_4::PROTOCOL, &["26.4"]),
     version(g::v26_3::ID, g::v26_3::PROTOCOL, &["26.3"]),
     version(g::v26_2::ID, g::v26_2::PROTOCOL, &["26.2"]),
     version(
@@ -127,6 +135,12 @@ impl Version {
     pub fn has_configuration(&self) -> bool {
         self.protocol >= legacy::V1_20_2
     }
+
+    /// Whether the client logs in with the key exchange of 26.4 (run with its own protocol
+    /// number) instead of the RSA login and early compression of the versions before.
+    pub fn has_key_exchange(&self) -> bool {
+        self.protocol >= g::v26_4::PROTOCOL
+    }
 }
 
 const fn version(id: &'static str, protocol: i32, names: &'static [&'static str]) -> Version {
@@ -145,8 +159,8 @@ pub(crate) const LEGACY_STEPS: &[&table::Tables] = &[
     &g::v1_20_4::TABLES,
 ];
 
-/// The steps from 1.20.5 below the hand-written ones (26.2 ↔ 26.3, [`v26_2`], and the newest,
-/// 26.3 ↔ 26.4, [`v26_3`]), oldest first. Each
+/// The steps from 1.20.5 below the hand-written ones (26.2 ↔ 26.3, [`v26_2`], 26.3 ↔ 26.4,
+/// [`v26_3`], and the newest, 26.4 ↔ 26.4.1, [`v26_4`]), oldest first. Each
 /// translates between its version and the next with the shared step code ([`step`]).
 pub(crate) const STEPS: &[&table::Tables] = &[
     &g::v1_20_6::TABLES,
@@ -163,7 +177,8 @@ pub(crate) const STEPS: &[&table::Tables] = &[
 
 // The newest step must end at the server's version: after a version switch the build fails
 // here until the step from the previous version (kept by `version update --final`) is written.
-const _: () = assert!(g::v26_3::NEXT_PROTOCOL == soulshale_protocol::PROTOCOL_VERSION);
+const _: () = assert!(g::v26_4::NEXT_PROTOCOL == soulshale_protocol::PROTOCOL_VERSION);
+const _: () = assert!(g::v26_3::NEXT_PROTOCOL == g::v26_4::PROTOCOL);
 const _: () = assert!(g::v26_2::NEXT_PROTOCOL == g::v26_3::PROTOCOL);
 // The steps must chain without gaps.
 #[allow(
@@ -197,13 +212,13 @@ const _: () = {
 pub(crate) fn names(protocol: i32) -> &'static [&'static str] {
     match SUPPORTED.iter().find(|v| v.protocol == protocol) {
         Some(v) => v.names,
-        None => &[g::v26_3::NEXT_ID],
+        None => &[g::v26_4::NEXT_ID],
     }
 }
 
 /// The server's entity type id of players.
 pub(crate) fn player_type() -> i32 {
-    g::v26_3::NEW_ENTITY_TYPES
+    g::v26_4::NEW_ENTITY_TYPES
         .iter()
         .position(|n| *n == "minecraft:player")
         .and_then(|i| i32::try_from(i).ok())
@@ -215,9 +230,18 @@ pub type Error = soulshale_protocol::Error;
 /// Result of a translation.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The older versions a server or proxy accepts (config `multiversion.versions`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Accepted(Vec<Version>);
+/// The older versions a server or proxy accepts (config `multiversion.versions`), and the
+/// server owner's stand-in blocks their clients see.
+#[derive(Debug, Clone, Default)]
+pub struct Accepted(Vec<Version>, StandIns);
+
+impl PartialEq for Accepted {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for Accepted {}
 
 impl Accepted {
     /// Parses the setting: `all` (every supported version), `none` or empty (off), or a
@@ -227,7 +251,7 @@ impl Accepted {
         let setting = setting.trim();
         match setting {
             "" | "none" => return Ok(Self::default()),
-            "all" => return Ok(Self(SUPPORTED.to_vec())),
+            "all" => return Ok(Self::all()),
             _ => {}
         }
         let mut out = Vec::new();
@@ -237,7 +261,7 @@ impl Accepted {
                 .find(|v| v.names.contains(&name))
                 .ok_or_else(|| {
                     format!(
-                        "unsupported version `{name}`; supported: {}",
+                        "it names an unsupported version; supported: {}",
                         SUPPORTED
                             .iter()
                             .flat_map(|v| v.names.iter().copied())
@@ -249,12 +273,18 @@ impl Accepted {
                 out.push(*v);
             }
         }
-        Ok(Self(out))
+        Ok(Self(out, StandIns::default()))
     }
 
     /// Every supported version.
     pub fn all() -> Self {
-        Self(SUPPORTED.to_vec())
+        Self(SUPPORTED.to_vec(), StandIns::default())
+    }
+
+    /// The same versions whose clients see the stand-in blocks of `stand_ins`.
+    #[must_use]
+    pub fn with_stand_ins(self, stand_ins: StandIns) -> Self {
+        Self(self.0, stand_ins)
     }
 
     /// Whether no older version is accepted.
@@ -275,7 +305,8 @@ impl Accepted {
     /// An adapter for a client of `protocol` that starts in `state` (login or configuration),
     /// if that version is accepted.
     pub fn adapter(&self, protocol: i32, state: State) -> Option<Adapter> {
-        self.version(protocol).map(|v| Adapter::new(v, state))
+        self.version(protocol)
+            .map(|v| Adapter::new(v, state, self.1.blocks(v.protocol)))
     }
 
     /// The accepted versions.

@@ -7,6 +7,7 @@ use soulshale_abi::recipes::{
     PatternKey, Recipe, RecipeChoice, RecipeIngredient, choice_kind, recipe_category, recipe_type,
 };
 use soulshale_abi::{ItemStack as Handle, Items, Str, Uuid as AbiUuid, WorldHandle, status};
+use soulshale_data::names;
 use soulshale_data::registry::ITEM;
 use soulshale_game::item::ItemStack;
 use soulshale_game::recipe::{
@@ -74,6 +75,12 @@ fn template(stack: &ItemStack) -> Result<Value> {
 /// An ingredient: `"item"`, `["item", ...]`, `"#tag"` or exact stacks
 /// (`{"soulshale:stacks": ["snbt", ...]}`).
 fn ingredient_json(ingredient: &RecipeIngredient) -> Result<Value> {
+    optional_ingredient_json(ingredient)?
+        .ok_or_else(|| Error::invalid("an ingredient without choices"))
+}
+
+/// [`ingredient_json`], `None` for one without choices.
+fn optional_ingredient_json(ingredient: &RecipeIngredient) -> Result<Option<Value>> {
     // SAFETY: the plugin's choices and their strings are valid for the call.
     let choices = unsafe { ingredient.choices.as_slice() };
     let mut items = Vec::new();
@@ -84,7 +91,8 @@ fn ingredient_json(ingredient: &RecipeIngredient) -> Result<Value> {
         match choice.kind {
             choice_kind::STACK => stacks.push(Value::from(exact_stack(key)?)),
             choice_kind::TAG if choices.len() == 1 => {
-                return Ok(Value::from(format!("#{}", qualified(key, "minecraft")?)));
+                let tag = format!("#{}", qualified(key, "minecraft")?);
+                return Ok(Some(Value::from(tag)));
             }
             choice_kind::TAG => {
                 return Err(Error::invalid("a tag is an ingredient's only choice"));
@@ -99,13 +107,13 @@ fn ingredient_json(ingredient: &RecipeIngredient) -> Result<Value> {
         }
         let mut m = Map::new();
         m.insert(EXACT_STACKS.to_owned(), Value::Array(stacks));
-        return Ok(Value::Object(m));
+        return Ok(Some(Value::Object(m)));
     }
-    match items.len() {
-        0 => Err(Error::invalid("an ingredient without choices")),
-        1 => Ok(items.remove(0)),
-        _ => Ok(Value::Array(items)),
-    }
+    Ok(match items.len() {
+        0 => None,
+        1 => Some(items.remove(0)),
+        _ => Some(Value::Array(items)),
+    })
 }
 
 /// An exact stack's SNBT as the server writes it (checked, its count 1).
@@ -212,9 +220,17 @@ fn recipe_json(r: &Recipe, result: &ItemStack) -> Result<Value> {
             "stonecutting"
         }
         recipe_type::SMITHING_TRANSFORM | recipe_type::SMITHING_TRIM => {
-            m.insert("template".to_owned(), ing(0)?);
             m.insert("base".to_owned(), ing(1)?);
-            m.insert("addition".to_owned(), ing(2)?);
+            // A transform recipe may leave its template or addition slot empty.
+            let transform = r.recipe_type == recipe_type::SMITHING_TRANSFORM;
+            for (i, slot) in [(0, "template"), (2, "addition")] {
+                match ingredients.get(i).map(optional_ingredient_json) {
+                    Some(Ok(None)) if transform => {}
+                    _ => {
+                        m.insert(slot.to_owned(), ing(i)?);
+                    }
+                }
+            }
             if r.recipe_type == recipe_type::SMITHING_TRIM {
                 m.insert(
                     "pattern".to_owned(),
@@ -264,7 +280,7 @@ fn recipe_json(r: &Recipe, result: &ItemStack) -> Result<Value> {
 
 /// `Bukkit.addRecipe`: checks the recipe with the recipe manager and adds it; the recipes are
 /// rebuilt at the next tick.
-pub(super) fn add(global: &dyn PluginFrame, id: String, json: Value) -> Result<bool> {
+pub(super) fn add(global: &dyn PluginFrame, owner: &str, id: String, json: Value) -> Result<bool> {
     let game = global.parts().world.game();
     let plugin = &global.parts().systems.packs.plugin_recipes;
     // The loaded recipes keep a plugin recipe that was just removed until the rebuild: adding
@@ -272,9 +288,11 @@ pub(super) fn add(global: &dyn PluginFrame, id: String, json: Value) -> Result<b
     if plugin.contains(&id) || game.recipes.contains(&id) && !plugin.is_removed(&id) {
         return Ok(false);
     }
-    Recipes::check(&id, &json, &|tag| game.tag_entries("minecraft:item", tag))
-        .map_err(|e| Error::invalid(format!("the recipe manager rejects the recipe: {e}")))?;
-    if !global.parts().systems.packs.plugin_recipes.insert(id, json) {
+    Recipes::check(&id, &json, &|tag| {
+        game.tag_entries(names::registry::ITEM, tag)
+    })
+    .map_err(|e| Error::invalid(format!("the recipe manager rejects the recipe: {e}")))?;
+    if !plugin.insert(owner, id, json) {
         return Ok(false);
     }
     global.recipes_changed();
@@ -535,7 +553,12 @@ impl RecipesGlobal for Services {
         // SAFETY: the plugin's key is valid for the call.
         let id = qualified(unsafe { generate::str_arg(recipe.key) }?, caller.id())?;
         let result = self.stacks.get(recipe.result)?;
-        add(&*self.live()?, id, recipe_json(recipe, &result)?)
+        add(
+            &*self.live()?,
+            caller.id(),
+            id,
+            recipe_json(recipe, &result)?,
+        )
     }
 
     fn remove(&self, caller: &Caller<'_>, key: &str) -> Result<bool> {
@@ -724,17 +747,21 @@ impl RecipesWrite for PluginWorld<'_> {
             .player_by_uuid(player.to_u128())
             .ok_or_else(|| Error::not_found("no such player in this world"))?;
         // `awardRecipes` with Bukkit's `PlayerRecipeDiscoverEvent`, as Paper's `discoverRecipe`.
-        let kinds = [soulshale_game::hooks::EventKind::RecipeDiscover];
-        let entities = self.0.entities_mut();
-        let changed =
-            soulshale_game::player::with_player_hooks(entities, id, &kinds, |p, events| {
+        let recipes: &[&str] = if discovered { &[&key] } else { &[] };
+        let changed = soulshale_game::player::with_recipe_events(
+            self.0.level_mut(),
+            id,
+            data,
+            recipes,
+            |p, found| {
                 if discovered {
-                    p.unlock_recipes(data, events, &[&key])
+                    p.unlock_recipes(data, found, &[&key])
                 } else {
                     p.lock_recipes(data, &[&key])
                 }
-            })
-            .ok_or_else(|| Error::not_found("no such player"))?;
+            },
+        )
+        .ok_or_else(|| Error::not_found("no such player"))?;
         // `CriterionTrigger.trigger` runs at once: the `recipe_unlocked` advancements (and
         // their Bukkit events) are granted within the call, as on Paper.
         if changed > 0 {
@@ -759,9 +786,10 @@ mod tests {
         let listed = || recipes.visible(std::iter::once(&id));
         assert!(recipes.remove_data_pack(&id));
         assert_eq!(listed(), Vec::<&String>::new());
-        assert!(recipes.insert(id.clone(), serde_json::json!({})));
+        assert!(recipes.insert("shop", id.clone(), serde_json::json!({})));
         assert_eq!(listed(), [&id]);
-        assert!(recipes.remove(&id));
+        assert!(!recipes.plugin_disabled("test"), "another plugin's");
+        assert!(recipes.plugin_disabled("shop"));
         assert!(recipes.is_removed(&id));
         recipes.clear();
         assert!(!recipes.remove_data_pack(&id));
@@ -778,6 +806,48 @@ mod tests {
             json_of(&Tag::Compound(c)),
             serde_json::json!({"id": "minecraft:stone", "count": 3, "flag": 1})
         );
+    }
+
+    #[test]
+    fn a_smithing_transform_may_have_no_template() {
+        let choice = |key: &str| {
+            [RecipeChoice {
+                kind: choice_kind::ITEM,
+                key: Str::new(key),
+            }]
+        };
+        let (base, addition) = (choice("netherite_sword"), choice("nether_star"));
+        let slot = |choices| RecipeIngredient {
+            choices: Items::new(choices),
+        };
+        let json = |kind, slots: &[RecipeIngredient]| {
+            let recipe = Recipe {
+                size: soulshale_abi::size_of::<Recipe>(),
+                key: Str::new("test:star"),
+                recipe_type: kind,
+                category: recipe_category::UNKNOWN,
+                group: Str::EMPTY,
+                result: soulshale_abi::item_stack::EMPTY,
+                pattern: Items::EMPTY,
+                keys: Items::EMPTY,
+                ingredients: Items::new(slots),
+                experience: 0.0,
+                cooking_time: 0,
+                show_notification: 1,
+                trim_pattern: Str::new("coast"),
+            };
+            let sword = ITEM.id("minecraft:netherite_sword").expect("an item");
+            recipe_json(&recipe, &ItemStack::new(sword, 1))
+        };
+        let slots = [slot(&[]), slot(&base), slot(&addition)];
+        let made = json(recipe_type::SMITHING_TRANSFORM, &slots).expect("a recipe");
+        assert_eq!(made.get("template"), None, "the slot stays empty");
+        assert_eq!(made["base"], "minecraft:netherite_sword");
+        assert_eq!(made["addition"], "minecraft:nether_star");
+        assert!(Recipes::check("test:star", &made, &|_| None).is_ok());
+        assert!(json(recipe_type::SMITHING_TRIM, &slots).is_err());
+        let no_base = [slot(&addition), slot(&[]), slot(&addition)];
+        assert!(json(recipe_type::SMITHING_TRANSFORM, &no_base).is_err());
     }
 
     #[test]

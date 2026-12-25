@@ -52,13 +52,21 @@ fn run(waiting: &Mutex<Receiver<LoginCheck>>, passed: &Sender<LoginCheck>, plugi
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .recv();
-        let Ok(check) = next else {
+        let Ok(mut check) = next else {
             return;
         };
         let address = check.address.ip().to_string();
-        let host = crate::plugins::virtual_host(&check);
-        let outcome =
-            plugins.player_pre_login(check.profile.id.0, &check.profile.name, (&address, &host));
+        let (host, sent) = crate::plugins::virtual_host(&check);
+        let properties = soulshale_net::properties_json(&check.profile.properties);
+        let outcome = plugins.player_pre_login(
+            check.profile.id.0,
+            &check.profile.name,
+            (&address, &host, &sent),
+            &properties,
+        );
+        if let Some(json) = outcome.as_ref().and_then(|o| o.profile.as_deref()) {
+            change_profile(&mut check, json);
+        }
         match outcome {
             Some(o) if o.refused => check.refuse(o.message.map_or_else(
                 || Component::translatable("multiplayer.disconnect.generic", vec![]),
@@ -70,6 +78,19 @@ fn run(waiting: &Mutex<Receiver<LoginCheck>>, passed: &Sender<LoginCheck>, plugi
                 }
             }
         }
+    }
+}
+
+/// Paper's `AsyncPlayerPreLoginEvent.setPlayerProfile`: the connection logs in with the
+/// profile a handler set (the player's own client and everyone who sees it get it), unless it
+/// is not one the client accepts.
+fn change_profile(check: &mut LoginCheck, json: &str) {
+    match soulshale_net::changed_profile(json, &check.profile) {
+        Some(profile) => check.profile = profile,
+        None => log::warn!(
+            "A plugin's pre-login profile for {} is not valid; it logs in with its own",
+            check.profile.name
+        ),
     }
 }
 
@@ -118,6 +139,28 @@ impl Server {
         }
     }
 
+    /// Why the player may not join under `name` while names are not those of accounts
+    /// (`security.unique-offline-names`): another player online has it, whatever the case.
+    pub(super) fn name_refusal(
+        &self,
+        uuid: u128,
+        name: &str,
+    ) -> Option<soulshale_protocol::text::Component> {
+        let roster = &self.global.roster;
+        if roster.online_mode || !self.config.server.security.unique_offline_names {
+            return None;
+        }
+        roster
+            .players
+            .has_other_named(name, soulshale_server_state::player_list::Uuid(uuid))
+            .then(|| {
+                soulshale_protocol::text::Component::translatable(
+                    "multiplayer.disconnect.name_taken",
+                    vec![],
+                )
+            })
+    }
+
     /// `ServerLoginPacketListenerImpl.verifyLoginAndFinishConnectionSetup`: refuses the login
     /// (a login disconnect) or lets it finish; `PLAYER_LOGIN` plugins may change the result.
     fn verify_login(&mut self, check: LoginCheck) {
@@ -136,12 +179,24 @@ impl Server {
             .wants(soulshale_abi::events::event::PLAYER_LOGIN)
         {
             let name = check.profile.name.clone();
-            let host = crate::plugins::virtual_host(&check);
+            let (host, sent) = crate::plugins::virtual_host(&check);
             let who = (uuid, name.as_str());
-            crate::plugins::login(&*self.frame, who, (&ip, &host), reason, refusal.clone())
+            crate::plugins::login(
+                &*self.frame,
+                who,
+                (&ip, &host, &sent),
+                reason,
+                refusal.clone(),
+            )
         } else {
             refusal.clone()
         };
+        // A plugin may let in who the server refused, but not past a required plugin or under
+        // the name of another player.
+        let test_bot = check.memory && self.test_bots.contains(&uuid);
+        let decided = decided
+            .or_else(|| self.required_refusal(uuid, test_bot))
+            .or_else(|| self.name_refusal(uuid, &check.profile.name));
         if let Some(reason) = decided {
             check.refuse(reason);
         } else {

@@ -35,6 +35,18 @@ impl WorldsHost for HostCall<'_> {
             .map_err(Error::from)
     }
 
+    fn tick_time_left(&self, ctx: &mut CallCtx<'_, '_>, world: WorldHandle) -> Result<u64> {
+        let own = ctx.world.as_deref().map(super::Owned::handle);
+        let other = own.is_some_and(|w| (w.index, w.generation) != (world.index, world.generation));
+        if ctx.thread || crate::scheduler::in_background() || other {
+            return Err(Error::wrong_owner());
+        }
+        let server = self.inner.server().ok_or_else(Error::wrong_phase)?;
+        server
+            .tick_time_left(world, own.is_some())
+            .map_err(Error::from)
+    }
+
     fn open(&self, ctx: &mut CallCtx<'_, '_>, spec: &WorldCreate) -> Result<WorldHandle> {
         if (spec.size as usize) < std::mem::offset_of!(WorldCreate, dimension_type)
             || spec.environment > environment::THE_END
@@ -75,7 +87,13 @@ impl WorldsHost for HostCall<'_> {
                 .map(|index| world_handle(server.api(), index))
                 .map_err(Error::from);
         }
-        Err(Error::wrong_owner())
+        // A world callback has no exclusive access: as `create`, the world is created now and
+        // opens in the next global phase (Paper's createWorld returns the world there too).
+        <dyn crate::api::Server as WorldsGlobal>::create(
+            server.api(),
+            &crate::api::Caller::new(self.plugin),
+            spec,
+        )
     }
 }
 
@@ -93,4 +111,32 @@ impl crate::WorldCreator<'_> {
             ""
         }
     }
+}
+
+/// `worlds.strike_lightning`, queued as [`super::entities::spawn_or_draft`]: the bolt's UUID is
+/// one the world draws now, which the bolt gets when the strike applies.
+pub(crate) fn strike_lightning_or_draft(
+    raw: Ctx,
+    world: WorldHandle,
+    pos: Vec3,
+    flags: u32,
+) -> super::Result<Uuid> {
+    super::write_behind::draft_or_queue(
+        raw,
+        super::Subject::World(world),
+        |w| WorldsWrite::strike_lightning(w, world, pos, flags),
+        |_, w| {
+            if flags & !lightning_flag::VISUAL_ONLY != 0
+                || ![pos.x, pos.y, pos.z].iter().all(|c| c.is_finite())
+            {
+                return Err(super::Error::invalid("invalid lightning strike"));
+            }
+            let bolt = w.new_uuid().ok_or_else(super::Error::wrong_owner)?;
+            let write: super::write_behind::QueuedWrite =
+                Box::new(move |w: &mut dyn super::World| {
+                    w.strike_lightning_as(pos, flags, bolt).map(drop)
+                });
+            Ok((bolt, None, write))
+        },
+    )
 }

@@ -2,6 +2,7 @@
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_nbt::Compound;
 use soulshale_world::entity::{Dimensions, EntityId};
 
@@ -42,25 +43,25 @@ fn st(m: &MobData) -> Option<&ArthropodState> {
 
 pub fn ambient_sound(m: &MobData) -> Option<&'static str> {
     Some(match m.kind {
-        Kind::CaveSpider => "minecraft:entity.spider.ambient",
-        Kind::Silverfish => "minecraft:entity.silverfish.ambient",
-        _ => "minecraft:entity.endermite.ambient",
+        Kind::CaveSpider => names::sound_event::ENTITY_SPIDER_AMBIENT,
+        Kind::Silverfish => names::sound_event::ENTITY_SILVERFISH_AMBIENT,
+        _ => names::sound_event::ENTITY_ENDERMITE_AMBIENT,
     })
 }
 
 pub fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     match m.kind {
-        Kind::CaveSpider => "minecraft:entity.spider.hurt",
-        Kind::Silverfish => "minecraft:entity.silverfish.hurt",
-        _ => "minecraft:entity.endermite.hurt",
+        Kind::CaveSpider => names::sound_event::ENTITY_SPIDER_HURT,
+        Kind::Silverfish => names::sound_event::ENTITY_SILVERFISH_HURT,
+        _ => names::sound_event::ENTITY_ENDERMITE_HURT,
     }
 }
 
 pub fn death_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     match m.kind {
-        Kind::CaveSpider => "minecraft:entity.spider.death",
-        Kind::Silverfish => "minecraft:entity.silverfish.death",
-        _ => "minecraft:entity.endermite.death",
+        Kind::CaveSpider => names::sound_event::ENTITY_SPIDER_DEATH,
+        Kind::Silverfish => names::sound_event::ENTITY_SILVERFISH_DEATH,
+        _ => names::sound_event::ENTITY_ENDERMITE_DEATH,
     }
 }
 
@@ -76,13 +77,13 @@ pub fn dimensions(_m: &MobData) -> Option<Dimensions> {
 /// `InfestedBlock.isCompatibleHostBlock` and the infested block of a host.
 pub fn infested_of(state: soulshale_data::block::BlockState) -> Option<&'static str> {
     Some(match state.block().name() {
-        "minecraft:stone" => "minecraft:infested_stone",
-        "minecraft:cobblestone" => "minecraft:infested_cobblestone",
-        "minecraft:stone_bricks" => "minecraft:infested_stone_bricks",
-        "minecraft:mossy_stone_bricks" => "minecraft:infested_mossy_stone_bricks",
-        "minecraft:cracked_stone_bricks" => "minecraft:infested_cracked_stone_bricks",
-        "minecraft:chiseled_stone_bricks" => "minecraft:infested_chiseled_stone_bricks",
-        "minecraft:deepslate" => "minecraft:infested_deepslate",
+        names::block::STONE => names::block::INFESTED_STONE,
+        names::block::COBBLESTONE => names::block::INFESTED_COBBLESTONE,
+        names::block::STONE_BRICKS => names::block::INFESTED_STONE_BRICKS,
+        names::block::MOSSY_STONE_BRICKS => names::block::INFESTED_MOSSY_STONE_BRICKS,
+        names::block::CRACKED_STONE_BRICKS => names::block::INFESTED_CRACKED_STONE_BRICKS,
+        names::block::CHISELED_STONE_BRICKS => names::block::INFESTED_CHISELED_STONE_BRICKS,
+        names::block::DEEPSLATE => names::block::INFESTED_DEEPSLATE,
         _ => return None,
     })
 }
@@ -200,6 +201,7 @@ pub fn register_goals(m: &mut MobData) {
         }
         Kind::Silverfish => {
             g.add(1, goals::Goal::Float);
+            g.add(1, crate::mob::MoveGoal::climb_on_top_of_powder_snow());
             g.add(3, goal(Goal::SilverfishWakeUpFriends));
             g.add(4, goals::Goal::melee(MeleeKind::Plain, 1.0, false));
             g.add(
@@ -216,6 +218,7 @@ pub fn register_goals(m: &mut MobData) {
         }
         _ => {
             g.add(1, goals::Goal::Float);
+            g.add(1, crate::mob::MoveGoal::climb_on_top_of_powder_snow());
             g.add(2, goals::Goal::melee(MeleeKind::Plain, 1.0, false));
             g.add(3, goals::Goal::stroll(1.0));
             g.add(7, goals::Goal::look_at_player(8.0));
@@ -233,6 +236,7 @@ pub fn finalize_spawn(
     _data: Option<&soulshale_gamedata::GameData>,
     _m: &mut MobData,
     _ctx: &mut SpawnContext<'_>,
+    _random: &mut crate::mob::fam::SpawnRandom,
 ) {
 }
 
@@ -265,7 +269,8 @@ pub fn ai_step(t: &mut Tick<'_, '_>) {
             s.life += 1;
         }
         if s.life >= 2400 {
-            t.mob().removed = true;
+            t.mob()
+                .remove_for(crate::gameplay_actions::remove_cause::DESPAWN);
         }
     }
 }
@@ -339,8 +344,7 @@ pub fn interact(_ix: &mut Interact<'_, '_>) -> Interaction {
 }
 
 pub fn pick_up_items(t: &mut Tick<'_, '_>) {
-    let rules = crate::mob::equipment::PickupRules::default();
-    crate::mob::equipment::pick_up_items(t, &rules, None, (1.0, 0.0, 1.0));
+    crate::mob::equipment::pick_up_any(t);
 }
 
 // --- Client data and storage ------------------------------------------------------------
@@ -472,7 +476,8 @@ pub fn goal_start(t: &mut Tick<'_, '_>, g: &mut Goal) {
             }
             let id = t.id;
             crate::mob::living::entity_event(t, id, crate::mob::living::event::SPAWN_POOF);
-            t.mob().removed = true;
+            t.mob()
+                .remove_for(crate::gameplay_actions::remove_cause::ENTER_BLOCK);
         }
         _ => {}
     }

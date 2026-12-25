@@ -11,6 +11,7 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use soulshale_data::names;
 use soulshale_platform::time::Instant;
 
 use crate::syntax::{LocateOp, PlaceOp};
@@ -25,6 +26,7 @@ use soulshale_game::level::{
 use soulshale_protocol::text::{Arg, ClickEvent, Color, Component, HoverEvent, NamedColor};
 use soulshale_worldgen::biome::BiomeResolver;
 use soulshale_worldgen::generator::TerrainGenerator;
+use soulshale_worldgen::structure::rings::StillSearching;
 use soulshale_worldgen::structure::{LevelHeight, StructureId};
 
 use super::Env;
@@ -34,6 +36,10 @@ use super::source::CommandSource;
 
 /// `MAX_BIOME_SEARCH_RADIUS`, `BIOME_SAMPLE_RESOLUTION_HORIZONTAL` and `_VERTICAL`.
 const BIOME_SEARCH: (i32, i32, i32) = (6400, 32, 64);
+
+/// The answer of `/locate structure` while the strongholds of a plugin's world are not found.
+const STILL_SEARCHING: &str =
+    "The strongholds of this world are still being searched for, try again later";
 
 fn source_block(source: &CommandSource) -> BlockPos {
     let p = source.pos;
@@ -88,7 +94,7 @@ pub fn locate(
                 ResourceOrTag::Resource(id)
                     if !soulshale_command::Source::resource_exists(
                         source,
-                        "minecraft:worldgen/structure",
+                        names::registry::WORLDGEN_STRUCTURE,
                         id,
                     ) =>
                 {
@@ -100,7 +106,7 @@ pub fn locate(
                 ResourceOrTag::Resource(id) => vec![id.clone()],
                 ResourceOrTag::Tag(tag) => {
                     let tags = env.global.systems.game.tags();
-                    tags.get("minecraft:worldgen/structure")
+                    tags.get(names::registry::WORLDGEN_STRUCTURE)
                         .and_then(|t| t.get(tag))
                         .cloned()
                         .ok_or_else(|| {
@@ -112,11 +118,8 @@ pub fn locate(
                 }
             };
             let level = &*env.level;
-            let found = level
-                .generation
-                .as_ref()
-                .filter(|g| g.structures)
-                .and_then(|g| {
+            let found = match level.generation.as_ref().filter(|g| g.structures) {
+                Some(g) => {
                     let terrain = g.terrain();
                     let search = Search {
                         wanted: ids
@@ -130,12 +133,18 @@ pub fn locate(
                     search_with_event(
                         level.hooks_for(soulshale_game::hooks::EventKind::StructuresLocate),
                         HookWorld::of(level),
-                        &terrain,
+                        g,
                         search,
                         level_height(env),
                         level.structure_refs(),
                     )
-                });
+                    .map_err(|StillSearching| {
+                        // No translation key: clients show the text itself.
+                        CommandError::new(STILL_SEARCHING, vec![])
+                    })?
+                }
+                None => None,
+            };
             let Some((pos, name)) = found else {
                 return Err(CommandError::new(
                     "commands.locate.structure.not_found",
@@ -161,12 +170,11 @@ pub fn locate(
                     let name = &terrain.biomes().get(id).name;
                     match arg {
                         ResourceOrTag::Resource(r) => r == name,
-                        ResourceOrTag::Tag(tag) => {
-                            env.global
-                                .systems
-                                .game
-                                .in_tag("minecraft:worldgen/biome", tag, name)
-                        }
+                        ResourceOrTag::Tag(tag) => env.global.systems.game.in_tag(
+                            names::registry::WORLDGEN_BIOME,
+                            tag,
+                            name,
+                        ),
                     }
                 };
                 let (min_y, max_y) = (env.level.min_y(), env.level.max_y());
@@ -383,10 +391,17 @@ fn generation(
     Some((std::sync::Arc::clone(packs), generator.terrain()))
 }
 
-/// The random of a placement (`level.getRandom()`).
+/// The random of a placement: the level's own (`level.getRandom()`), given back with
+/// [`return_random`].
 fn placement_random(env: &mut Env<'_>) -> soulshale_base::random::DecorationRandom {
-    use soulshale_base::random::RandomSource;
-    soulshale_base::random::DecorationRandom::new(env.level.random().next_long())
+    soulshale_base::random::DecorationRandom::legacy(env.level.random().clone())
+}
+
+/// The level's random goes on where the placement left it.
+fn return_random(env: &mut Env<'_>, random: soulshale_base::random::DecorationRandom) {
+    if let Some(random) = random.into_legacy() {
+        *env.level.random() = random;
+    }
 }
 
 /// `PlaceCommand`: generates on a copy of the live chunks around the placement and replays it
@@ -459,8 +474,11 @@ fn place_in(
                     )
                 })?;
             let mut random = placement_random(env);
-            let mut area = PlaceArea::copy(env.level, &generator, around.0, around.1);
-            let placed = area.run(&generator, |region| feature.place(region, &mut random, pos));
+            let mut area = PlaceArea::copy_pieces(env.level, &generator, chunk, chunk);
+            let placed = area.run_pieces(env.level, &generator, |region| {
+                feature.place(region, &mut random, pos)
+            });
+            return_random(env, random);
             area.apply(env.level);
             if !placed {
                 return Err(failed());
@@ -484,7 +502,7 @@ fn place_in(
             let max_depth = args.int("max_depth").copied().unwrap_or(1);
             let failed = || CommandError::new("commands.place.jigsaw.failed", vec![]);
             let (packs, generator) = generation(env).ok_or_else(failed)?;
-            if !wgp::has_entry(&packs, "minecraft:worldgen/template_pool", pool) {
+            if !wgp::has_entry(&packs, names::registry::WORLDGEN_TEMPLATE_POOL, pool) {
                 return Err(CommandError::new(
                     "commands.place.jigsaw.invalid",
                     vec![ErrArg::Str(pool.clone())],
@@ -497,15 +515,16 @@ fn place_in(
                         log::warn!("place jigsaw {pool}: {e}");
                         failed()
                     })?;
-            let Some(mut pieces) = pieces else {
+            let Some(pieces) = pieces else {
                 return Err(failed());
             };
             let (min, max) = pieces_chunks(&pieces).unwrap_or((chunk, chunk));
             let mut random = placement_random(env);
-            let mut area = PlaceArea::copy(env.level, &generator, min, max);
-            area.run(&generator, |region| {
-                wgp::place_jigsaw(&generator, &mut pieces, region, &mut random, pos, false);
+            let mut area = PlaceArea::copy_pieces(env.level, &generator, min, max);
+            area.run_pieces(env.level, &generator, |region| {
+                wgp::place_jigsaw(&generator, &pieces, region, &mut random, pos, false);
             });
+            return_random(env, random);
             area.apply(env.level);
             source.send_success(
                 env.global,
@@ -536,10 +555,11 @@ fn place_in(
             let max = ChunkPos::new(bb.max_x() >> 4, bb.max_z() >> 4);
             check(env, min, max)?;
             let mut random = placement_random(env);
-            let mut area = PlaceArea::copy(env.level, &generator, min, max);
-            area.run(&generator, |region| {
+            let mut area = PlaceArea::copy_pieces(env.level, &generator, min, max);
+            area.run_pieces(env.level, &generator, |region| {
                 wgp::place_structure(&generator, &start, region, &mut random, (min, max));
             });
+            return_random(env, random);
             area.apply(env.level);
             let mut a = vec![Arg::String(id.clone())];
             a.extend(coords());
@@ -558,17 +578,19 @@ fn place_in(
 /// Paper's `World.locateNearestBiome`: the nearest of `biomes` (ids or `#tag`s) within
 /// `radius` blocks of `origin`, sampled every `horizontal` and `vertical` blocks, as
 /// `/locate biome` finds it (the radius at most Vanilla's 6400), with the biome's id. `None`
-/// without one or in a world without a generator.
-pub fn plugin_locate_biome(
-    level: &soulshale_game::level::Level,
+/// without one or in a world without a generator (`generation` `None`). It reads only the
+/// world's generator and build heights (lowest and highest y), so any thread can search
+/// without the world.
+pub fn plugin_locate_biome_in(
+    generation: Option<&soulshale_game::level::Generation>,
+    heights: (i32, i32),
     tags: &crate::systems::RegistryTags,
     biomes: &[&str],
     origin: BlockPos,
     (radius, horizontal, vertical): (i32, i32, i32),
 ) -> Option<(BlockPos, String)> {
-    let g = level.generation.as_ref()?;
-    let terrain = g.terrain();
-    let biome_tags = tags.get("minecraft:worldgen/biome");
+    let terrain = generation?.terrain();
+    let biome_tags = tags.get(names::registry::WORLDGEN_BIOME);
     let accepted = |id: u16| {
         let name = &terrain.biomes().get(id).name;
         biomes.iter().any(|b| match HolderSetRef::parse(b) {
@@ -583,14 +605,8 @@ pub fn plugin_locate_biome(
         horizontal.max(1),
         vertical.max(1),
     );
-    closest_biome(
-        &terrain,
-        origin,
-        (level.min_y(), level.max_y()),
-        search,
-        &accepted,
-    )
-    .map(|(pos, id)| (pos, terrain.biomes().get(id).name.clone()))
+    closest_biome(&terrain, origin, heights, search, &accepted)
+        .map(|(pos, id)| (pos, terrain.biomes().get(id).name.clone()))
 }
 
 /// The structure search and biome tags of exploration maps
@@ -604,7 +620,8 @@ pub struct MapExplorer {
 
 /// Bukkit's `World.locateNearestStructure`: the nearest structure of `structure` (ids and
 /// `#tag`s separated by spaces) within `radius` chunks of `origin` as `/locate` finds it, with
-/// its id, after its plugin event; with `skip_known` (`findUnexplored`) as an explorer map
+/// its id (`None` too while the strongholds of a plugin's world are still being searched), after
+/// its plugin event; with `skip_known` (`findUnexplored`) as an explorer map
 /// searches: structures referenced before are skipped and the one found is referenced. `None`
 /// without one.
 pub fn plugin_locate(
@@ -622,7 +639,7 @@ pub fn plugin_locate(
     for entry in structure.split_ascii_whitespace() {
         match HolderSetRef::parse(entry) {
             HolderSetRef::Tag(tag) => wanted.extend(
-                tags.get("minecraft:worldgen/structure")
+                tags.get(names::registry::WORLDGEN_STRUCTURE)
                     .and_then(|t| t.get(&*tag))
                     .into_iter()
                     .flatten()
@@ -654,17 +671,19 @@ pub fn plugin_locate(
     search_with_event(
         level.hooks_for(soulshale_game::hooks::EventKind::StructuresLocate),
         HookWorld::of(level),
-        &terrain,
+        g,
         search,
         height,
         refs,
     )
+    .ok()
+    .flatten()
 }
 
 impl soulshale_game::map::Explorer for MapExplorer {
     fn structures(&self, terrain: &TerrainGenerator, destination: &[String]) -> Vec<StructureId> {
         // The holder set: structure ids and `#tag`s.
-        let tags = self.tags.get("minecraft:worldgen/structure");
+        let tags = self.tags.get(names::registry::WORLDGEN_STRUCTURE);
         let mut wanted: Vec<StructureId> = Vec::new();
         for entry in destination {
             match HolderSetRef::parse(entry) {
@@ -686,8 +705,8 @@ impl soulshale_game::map::Explorer for MapExplorer {
     ) -> Box<dyn FnMut(BlockPos) -> bool + 'a> {
         let watery = self
             .tags
-            .get("minecraft:worldgen/biome")
-            .and_then(|t| t.get("minecraft:water_on_map_outlines"));
+            .get(names::registry::WORLDGEN_BIOME)
+            .and_then(|t| t.get(soulshale_data::tags::biome::WATER_ON_MAP_OUTLINES.name()));
         let mut resolver = terrain
             .biome_source()
             .create_caching_resolver(terrain.program(), terrain.climate());
@@ -705,7 +724,7 @@ impl soulshale_game::map::Explorer for MapExplorer {
 fn pieces_chunks(
     pieces: &[Box<dyn soulshale_worldgen::structure::piece::StructurePiece>],
 ) -> Option<(ChunkPos, ChunkPos)> {
-    let mut boxes = pieces.iter().map(|p| *p.bounding_box());
+    let mut boxes = pieces.iter().map(|p| p.bounding_box());
     let first = boxes.next()?;
     let (mut min, mut max) = (
         (first.min_x(), first.min_z()),
@@ -729,10 +748,8 @@ fn place_template(
     pos: BlockPos,
     strict: bool,
 ) -> Result<i32, CommandError> {
-    use soulshale_game::level::PlaceArea;
-    use soulshale_worldgen::template::{
-        Mirror, Rotation, StructurePlaceSettings, StructureProcessor,
-    };
+    use soulshale_game::block::PlaceSettings;
+    use soulshale_worldgen::template::{Mirror, Rotation};
     let id = args
         .identifier("template")
         .ok_or_else(|| missing("template"))?;
@@ -742,8 +759,6 @@ fn place_template(
             vec![ErrArg::Str(id.clone())],
         )
     };
-    // Without a generator (a world of fixed chunks) the template goes into the loaded chunks.
-    let generator = generation(env).map(|(_, g)| g);
     // `getStructureTemplateManager().get(id)`: the world's `generated/` templates first.
     let template = env.level.structure_template(id).ok_or_else(invalid)?;
     let rotation = args
@@ -768,64 +783,20 @@ fn place_template(
     if !loaded {
         return Err(not_loaded());
     }
-    let mut settings = StructurePlaceSettings::new()
-        .with_mirror(mirror)
-        .with_rotation(rotation);
-    settings.known_shape = strict;
-    let rot = [StructureProcessor::BlockRot {
-        rottable_blocks: None,
+    let settings = PlaceSettings {
+        mirror,
+        rotation,
+        ignore_entities: false,
         integrity,
-    }];
-    if integrity < 1.0 {
-        settings.clear_processors();
-        settings.add_processors(&rot);
-        settings = settings.with_placement_random();
-    }
-    // `StructureBlockEntity.createRandom(seed)`: the time for seed 0.
-    let seed = if seed == 0 {
-        soulshale_platform::time::wall()
-            .duration_since(soulshale_platform::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0))
-    } else {
-        i64::from(seed)
+        seed: i64::from(seed),
+        strict,
+        palette: None,
     };
-    let mut random = soulshale_base::random::LegacyRandom::new(seed);
-    let flags = 2 | if strict { 816 } else { 0 };
-    // The rotated and mirrored template and its neighbour updates may reach past
-    // `pos..pos + size` (Vanilla places into the level itself).
-    let reach = |v: i32| v.saturating_add(1);
-    let (min, max) = (
-        BlockPos::new(
-            pos.x.saturating_sub(reach(size.x)),
-            pos.y,
-            pos.z.saturating_sub(reach(size.z)),
-        )
-        .chunk(),
-        BlockPos::new(
-            pos.x.saturating_add(reach(size.x)),
-            pos.y,
-            pos.z.saturating_add(reach(size.z)),
-        )
-        .chunk(),
-    );
-    let (area, placed) = if let Some(generator) = &generator {
-        let mut area = PlaceArea::copy(env.level, generator, min, max);
-        let placed = area.run(generator, |region| {
-            template.place_in_world(region, pos, pos, &settings, &mut random, flags)
-        });
-        (area, placed)
-    } else {
-        let mut area = PlaceArea::copy_plain(env.level, min, max);
-        let placed = area.run_plain(env.level.seed(), |region| {
-            template.place_in_world(region, pos, pos, &settings, &mut random, flags)
-        });
-        (area, placed)
-    };
-    area.apply(env.level);
+    let placed = env.level.place_structure(&template, pos, &settings);
     if !placed {
         return Err(CommandError::new("commands.place.template.failed", vec![]));
     }
-    let mut a = vec![Arg::from(Component::translatable(id.clone(), vec![]))];
+    let mut a = vec![Arg::String(id.clone())];
     a.extend([Arg::Int(pos.x), Arg::Int(pos.y), Arg::Int(pos.z)]);
     source.send_success(
         env.global,

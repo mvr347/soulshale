@@ -9,6 +9,7 @@ use soulshale_base::{BlockPos, Direction};
 use soulshale_chunk::{BiomeId, HeightmapKind};
 use soulshale_data::block::BlockState;
 use soulshale_data::fluid::FluidState;
+use soulshale_data::names;
 use soulshale_data::registry::FLUID;
 
 use super::FeatureParser;
@@ -92,7 +93,7 @@ impl FluidSet {
     /// Parses a `HolderSet<Fluid>`: an id, a list of ids or a `#tag`.
     pub fn parse(json: &Value, parser: &FeatureParser<'_>) -> Result<Self, Error> {
         let mut bits = 0u64;
-        for name in parser.resolve_set(json, "minecraft:fluid")? {
+        for name in parser.resolve_set(json, names::registry::FLUID)? {
             let id = FLUID
                 .id(&name)
                 .filter(|&id| id < 64)
@@ -335,7 +336,7 @@ pub fn parse_direction(json: &Value) -> Result<Direction, Error> {
 /// duplicates; tags are in tag order), for the types that pick one of them by index.
 pub fn ordered_blocks(json: &Value, parser: &FeatureParser<'_>) -> Result<Vec<BlockState>, Error> {
     parser
-        .resolve_set(json, "minecraft:block")?
+        .resolve_set(json, names::registry::BLOCK)?
         .iter()
         .map(|name| {
             soulshale_data::block::BlockId::by_name(name)
@@ -347,7 +348,7 @@ pub fn ordered_blocks(json: &Value, parser: &FeatureParser<'_>) -> Result<Vec<Bl
 
 /// One entry of a fluid state's `StatePropertiesPredicate`: a property (`level`, `source`) and
 /// an exact value or an inclusive range of values.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FluidProperty {
     name: String,
     min: Option<String>,
@@ -356,19 +357,16 @@ pub struct FluidProperty {
 
 impl FluidProperty {
     /// `StatePropertiesPredicate.CODEC`: `{"name": "value"}` or `{"name": {"min", "max"}}`.
-    fn parse_all(json: &Value) -> Result<Vec<Self>, Error> {
+    pub fn parse_all(json: &Value) -> Result<Vec<Self>, Error> {
         let map = json
             .as_object()
             .ok_or_else(|| Error::new(format!("invalid state properties {json}")))?;
         map.iter()
             .map(|(name, value)| {
                 let text = |v: &Value| -> Result<String, Error> {
-                    match v {
-                        Value::String(s) => Ok(s.clone()),
-                        Value::Bool(b) => Ok(b.to_string()),
-                        Value::Number(n) => Ok(n.to_string()),
-                        _ => Err(Error::new(format!("invalid property value {v}"))),
-                    }
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| Error::new(format!("invalid property value {v}")))
                 };
                 let (min, max) = match value {
                     Value::Object(range) => (
@@ -391,13 +389,16 @@ impl FluidProperty {
 
     /// `PropertyMatcher.match(fluidState)`: false if the state has no such property or its
     /// value is outside the range (values ordered as the property orders them).
-    fn matches(&self, fluid: FluidState) -> bool {
+    pub fn matches(&self, fluid: FluidState) -> bool {
         if fluid.is_empty() {
             return false;
         }
         let info = fluid.info();
         let (value, parse): (i64, fn(&str) -> Option<i64>) = match self.name.as_str() {
-            "level" => (i64::from(info.amount), |s| s.parse().ok()),
+            // `LEVEL_FLOWING`: other values are not values of the property.
+            "level" => (i64::from(info.amount), |s| {
+                s.parse().ok().filter(|level| (1..=8).contains(level))
+            }),
             "source" => (i64::from(info.source), |s| match s {
                 "false" => Some(0),
                 "true" => Some(1),

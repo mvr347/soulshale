@@ -68,7 +68,19 @@ fn read_modifier(attribute: Attribute, tag: &Tag) -> Option<Modifier> {
     })
 }
 
-/// The entries of the `attributes` list for the attributes an entity of `kind` has.
+/// Whether a mob effect gives this modifier: it comes and goes with the entity's active effects
+/// ([`crate::effect::ActiveEffects::save_modifiers`]), so a saved one is not kept by itself.
+fn of_effect(x: &Modifier) -> bool {
+    crate::effect::all().any(|e| {
+        let given = e.info().modifiers;
+        given
+            .iter()
+            .any(|t| t.attribute == x.attribute && t.id == &*x.id)
+    })
+}
+
+/// The entries of the `attributes` list for the attributes an entity of `kind` has, without the
+/// modifiers of its effects.
 pub fn read_attributes(kind: EntityTypeId, tag: Option<&Tag>) -> Vec<NbtAttribute> {
     let Some(Tag::List(List(list))) = tag else {
         return Vec::new();
@@ -83,6 +95,7 @@ pub fn read_attributes(kind: EntityTypeId, tag: Option<&Tag>) -> Vec<NbtAttribut
                 Some(Tag::List(List(l))) => l
                     .iter()
                     .filter_map(|t| read_modifier(attribute, t))
+                    .filter(|x| !of_effect(x))
                     .collect(),
                 _ => Vec::new(),
             };
@@ -95,6 +108,12 @@ pub fn read_attributes(kind: EntityTypeId, tag: Option<&Tag>) -> Vec<NbtAttribut
         .collect()
 }
 
+/// Whether the mob sets this modifier itself when it loads, so that a saved one is dropped:
+/// `Zombie.setBaby` replaces the speed bonus old releases (1.12) saved.
+fn set_on_load(kind: Kind, id: &str) -> bool {
+    super::fam::undead::zombies::is_zombie(kind) && id == "minecraft:baby"
+}
+
 /// `AttributeMap.apply` of the `attributes` list: base values replace, modifiers are added.
 /// Base values of attributes without an `Attrs` field go to the modifiers' own base values.
 pub fn load_attributes(m: &mut MobData, tag: Option<&Tag>) {
@@ -105,7 +124,7 @@ pub fn load_attributes(m: &mut MobData, tag: Option<&Tag>) {
         {
             m.effects.modifiers.set_base(a.attribute, base);
         }
-        for x in &a.modifiers {
+        for x in a.modifiers.iter().filter(|x| !set_on_load(m.kind, &x.id)) {
             m.effects
                 .modifiers
                 .set(a.attribute, &x.id, x.amount, x.operation);
@@ -125,6 +144,9 @@ impl NbtAttributes {
     /// Keeps what the `attributes` list of a mob of `kind` says, for its save.
     pub fn read(&mut self, kind: Kind, tag: Option<&Tag>) {
         self.read_type(kind.type_id(), tag);
+        for a in &mut self.0 {
+            a.modifiers.retain(|x| !set_on_load(kind, &x.id));
+        }
         // The shulker's covered armour comes and goes with its shell (saved from the mob).
         if kind == Kind::Shulker
             && let Some(a) = self.get_mut(Attribute::ARMOR)
@@ -132,6 +154,16 @@ impl NbtAttributes {
             a.modifiers
                 .retain(|x| &*x.id != super::fam::illager::shulker::COVERED_ARMOR);
         }
+    }
+
+    /// The amount of the follow range's `random_spawn_bonus` (`Mob.finalizeSpawn`), 0 without.
+    pub fn spawn_bonus(&self) -> f64 {
+        self.0
+            .iter()
+            .filter(|a| a.attribute == Attribute::FOLLOW_RANGE)
+            .flat_map(|a| &a.modifiers)
+            .find(|x| &*x.id == "minecraft:random_spawn_bonus")
+            .map_or(0.0, |x| x.amount)
     }
 
     /// [`Self::read`] for an entity type (players).
@@ -221,7 +253,8 @@ impl NbtAttributes {
     }
 }
 
-fn modifier_tag(x: &Modifier) -> Tag {
+/// A modifier as the `modifiers` list of an attribute saves it.
+pub fn modifier_tag(x: &Modifier) -> Tag {
     let mut c = Compound::new();
     c.insert("id", x.id.to_string());
     c.insert("amount", x.amount);

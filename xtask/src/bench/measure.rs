@@ -1,8 +1,8 @@
 //! Measuring scenarios: runs, repeats, startup, players and steps.
 
 use super::{
-    Ctx, Kind, Scenario, Step, built, commands, first_line, headline, median, pregen, protocol,
-    save, servers,
+    Ctx, Kind, Scenario, Step, built, commands, first_line, headline, judged, median, pregen,
+    protocol, save, servers,
 };
 use crate::Result;
 use crate::loadtest::{
@@ -55,6 +55,24 @@ fn measure_once(ctx: &mut Ctx, scenario: &Scenario, server: &str) -> Value {
     if scenario.name == "join-storm" {
         result["bot_cpus"] = ctx.hardware["bots"]["cpus"].clone();
     }
+    // A vanished JVM is a measurement error, unless it ended under the load of a ramp or of a
+    // built scenario.
+    if let Ok((target, _)) = target_of(server) {
+        if !matches!(scenario.kind, Kind::Pregen) && small_java(ctx, target) {
+            if let Err(e) = stop(ctx, target)
+                && !reference_stop(&mut result, &e, matches!(scenario.kind, Kind::Built { .. }))
+                && result["status"] != "error"
+            {
+                result["status"] = json!("error");
+                result["note"] = json!(first_line(&e));
+            }
+        } else {
+            let _ = bench_cmd(&ctx.host, &["stop", target.name()]);
+        }
+        if matches!(target, Target::Velocity | Target::SoulshaleProxy) {
+            let _ = bench_cmd(&ctx.host, &["stop", "soulshale"]);
+        }
+    }
     result["headline"] = headline(scenario, &result);
     println!(
         "   {}: {} {} ({})",
@@ -63,14 +81,70 @@ fn measure_once(ctx: &mut Ctx, scenario: &Scenario, server: &str) -> Value {
         scenario.headline.1,
         result["status"].as_str().unwrap_or("?"),
     );
-    // Never leave a benchmark instance running.
-    if let Ok((target, _)) = target_of(server) {
-        let _ = bench_cmd(&ctx.host, &["stop", target.name()]);
-        if matches!(target, Target::Velocity | Target::SoulshaleProxy) {
-            let _ = bench_cmd(&ctx.host, &["stop", "soulshale"]);
-        }
-    }
     result
+}
+
+/// The reason of a reference JVM's stop during a measurement (`oom-kill`, `exit-code (watchdog)`,
+/// ...) in the error of `soulshale-bench stop <server> require-active`.
+pub(super) fn stop_reason(error: &str) -> Option<String> {
+    error
+        .split_once("stopped during measurement: ")
+        .map(|(_, reason)| first_line(reason))
+}
+
+/// [`stopped_under_load`] for any result, and for one that is already an error (its setup lost
+/// the connection) only when the kernel killed the JVM for memory or its watchdog ended it
+/// while a built scenario set up its load (summoning 4 000 animals): a start or configuration
+/// error stays an error.
+fn reference_stop(result: &mut Value, error: &str, built: bool) -> bool {
+    if result["status"] == "error"
+        && !(built
+            && stop_reason(error)
+                .is_some_and(|reason| reason == "oom-kill" || reason.ends_with("(watchdog)")))
+    {
+        return false;
+    }
+    stopped_under_load(result, error, built)
+}
+
+/// A reference JVM (Paper, Vanilla) that ended during a 1c1g ramp or a built scenario (`built`:
+/// redstone, farm; killed for memory, stopped by its watchdog) reached its capacity there: the
+/// result is `failed` with the reason (and the ramp's step) under `reference_stopped`, like a
+/// server that stops answering its bots. False when a ramp measured no step, the scenario is no
+/// load (startup) or the stop failed for another reason (the result stays an error).
+fn stopped_under_load(result: &mut Value, error: &str, built: bool) -> bool {
+    let Some(reason) = stop_reason(error) else {
+        return false;
+    };
+    let reason = reason.as_str();
+    let step = result["steps"].as_array().and_then(|steps| {
+        steps
+            .iter()
+            .find(|s| s["server_stopped"] == true)
+            .or(steps.last())
+    });
+    let (stopped, at) = match step {
+        Some(step) => (
+            json!({"reason": reason, "target": step["target"], "movement": step["movement"]}),
+            format!(
+                "the server stopped during the step with {} players ({}): {reason}",
+                step["target"],
+                step["movement"].as_str().unwrap_or("?")
+            ),
+        ),
+        None if built => (
+            json!({"reason": reason}),
+            format!("the server stopped under the scenario's load: {reason}"),
+        ),
+        None => return false,
+    };
+    result["note"] = match result["note"].as_str() {
+        Some(note) => json!(format!("{note}; {at}")),
+        None => json!(at),
+    };
+    result["status"] = json!("failed");
+    result["reference_stopped"] = stopped;
+    true
 }
 
 /// The spread of headlines in percent of their median: (max − min) / median.
@@ -88,12 +162,16 @@ fn deviation_percent(headlines: &[f64]) -> Option<f64> {
 /// steal, [`loadtest::load_window`]) is run again, and when 3 or more quiet runs differ by more
 /// than [`MAX_DEVIATION_PERCENT`] more runs follow; both within [`EXTRA_RUNS`] extra runs. The
 /// result is the quiet run with the median headline (all its numbers from one run); with more
-/// than one run it records them under `repeats` and is `noisy` when the quiet runs still differ
-/// too much.
+/// than one run it records them under `repeats` and is `noisy` when the [`judged`] values of the
+/// quiet runs still differ too much.
 pub(super) fn measure(ctx: &mut Ctx, scenario: &Scenario, server: &str, repeat: usize) -> Value {
     let mut runs: Vec<Value> = Vec::new();
     loop {
         let r = measure_once(ctx, scenario, server);
+        if ctx.profile == "1c1g" && matches!(server, "paper" | "vanilla") && r["status"] == "error"
+        {
+            return r;
+        }
         let failed = r["status"] != "ok";
         runs.push(r);
         let quiet_runs = runs
@@ -177,7 +255,10 @@ fn select_run(scenario: &Scenario, mut runs: Vec<Value>) -> Value {
         .filter_map(|(i, r)| r["headline"].as_f64().map(|h| (i, h)))
         .collect();
     quiet.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let values: Vec<f64> = quiet.iter().map(|(_, h)| *h).collect();
+    let values: Vec<f64> = quiet
+        .iter()
+        .filter_map(|(i, _)| judged(scenario, &runs[*i]).as_f64())
+        .collect();
     let deviation = deviation_percent(&values);
     // The median quiet run; without one the last run (marked by its own load).
     let pick = quiet
@@ -188,14 +269,17 @@ fn select_run(scenario: &Scenario, mut runs: Vec<Value>) -> Value {
     result["repeats"] = json!({
         "runs": headlines.len(),
         "headlines": headlines,
-        "quiet_runs": values.len(),
+        "quiet_runs": quiet.len(),
         "deviation_percent": round(deviation),
         "noisy": noisy,
     });
+    if scenario.name == "weak" {
+        result["repeats"]["p99"] = json!(values);
+    }
     println!(
         "   {} runs ({} quiet, spread {} %): median {} {}{}",
         result["repeats"]["runs"],
-        values.len(),
+        quiet.len(),
         show(&result["repeats"]["deviation_percent"]),
         show(&result["headline"]),
         scenario.headline.1,
@@ -216,31 +300,21 @@ pub(super) fn unreliable_result(r: &Value) -> bool {
 
 /// Builds and installs what the scenarios need.
 pub(super) fn prepare(ctx: &Ctx, scenarios: &[&Scenario], deploy: bool) -> Result<()> {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let mut build = vec![
-        "build",
-        "--locked",
-        "--profile",
-        "release-fast",
-        "-p",
-        "loadbot",
-    ];
+    let mut build = vec!["-p", "loadbot"];
+    let mut programs = vec!["loadbot"];
     if deploy {
         build.extend(["-p", "soulshale", "-p", "soulshale-proxy"]);
+        programs.extend(["soulshale", "soulshale-proxy"]);
     }
-    crate::devenv::run(Command::new(&cargo).current_dir(ctx.root).args(&build))?;
+    crate::devenv::build_programs(ctx.root, "release-fast", &build, &programs)?;
     install(&ctx.host, "loadbot", &ctx.bin_dir.join("loadbot"))?;
     if deploy && scenarios.iter().any(|s| matches!(s.kind, Kind::Pregen)) {
-        crate::devenv::run(Command::new(&cargo).current_dir(ctx.root).args([
-            "build",
-            "--locked",
-            "--profile",
+        crate::devenv::build_programs(
+            ctx.root,
             "release-fast",
-            "-p",
-            "soulshale-server",
-            "--example",
-            "chunk_bench",
-        ]))?;
+            &["-p", "soulshale-server", "--example", "chunk_bench"],
+            &["examples/chunk_bench"],
+        )?;
         install(
             &ctx.host,
             "chunk_bench",
@@ -269,6 +343,7 @@ fn run_one(ctx: &mut Ctx, scenario: &Scenario, server: &str) -> Result<Value> {
     let (target, profile) = target_of(server)?;
     match &scenario.kind {
         Kind::Startup => startup(ctx, server, target, profile),
+        Kind::FirstJoin => super::first_join::first_join(ctx, server, target, profile),
         Kind::Players {
             steps,
             settle,
@@ -300,7 +375,7 @@ fn weak(
     reset(ctx, target.name(), limits)?;
     let (_, profile) = target_of(server)?;
     let result = (|| {
-        let started = start(&ctx.host, target, profile)?;
+        let started = start(ctx, target, profile)?;
         if let Some(v) = started["version"].as_str() {
             ctx.versions.insert(server.to_owned(), v.to_owned());
         }
@@ -360,8 +435,32 @@ pub(super) fn reset(ctx: &mut Ctx, name: &str, limits: &str) -> Result<()> {
 /// `soulshale-bench start`; for Soulshale also checks that the server runs the rule profile
 /// asked for: a run in another profile measures another configuration under this one's name
 /// (#656: `soulshale-paper` rows that ran the `vanilla` profile).
-fn start(host: &str, target: Target, profile: Option<&str>) -> Result<Value> {
-    start_with(host, target, profile, &[])
+pub(super) fn start(ctx: &mut Ctx, target: Target, profile: Option<&str>) -> Result<Value> {
+    let started = start_with(&ctx.host, target, profile, &[])?;
+    if matches!(target, Target::Paper | Target::Vanilla) {
+        check_java(&mut ctx.limits, &started, &ctx.profile)?;
+    }
+    Ok(started)
+}
+
+fn check_java(limits: &mut Value, started: &Value, profile: &str) -> Result<()> {
+    let heap = &started["java_heap"];
+    // Older helpers do not report the command line. Never accept one for the new series.
+    if heap.is_null() && profile != "1c1g" {
+        return Ok(());
+    }
+    if profile == "1c1g" {
+        limits["java_heap"] = heap.clone();
+    }
+    if heap != super::java_heap(profile) {
+        return Err(format!("unexpected Java heap for {profile}: {heap}"));
+    }
+    if profile == "1c1g"
+        && (limits["profile"] != profile || started["memory_max_bytes"] != "1073741824")
+    {
+        return Err("expected the 1c1g profile with a 1 GiB memory limit".into());
+    }
+    Ok(())
 }
 
 /// [`start`] with environment variables for this start of Soulshale (`NAME=value`).
@@ -382,6 +481,12 @@ pub(super) fn start_with(
         args.extend(env);
     }
     let started = bench_json(host, &args)?;
+    check_profile(host, target, profile)?;
+    Ok(started)
+}
+
+/// Whether Soulshale runs the rule profile asked for.
+fn check_profile(host: &str, target: Target, profile: Option<&str>) -> Result<()> {
     if let (Target::Soulshale, Some(want)) = (target, profile) {
         let used = used_profile(host)?;
         if used != want {
@@ -390,7 +495,22 @@ pub(super) fn start_with(
             ));
         }
     }
-    Ok(started)
+    Ok(())
+}
+
+/// The checks of [`start`] for a server that `soulshale-bench` started another way (`started`:
+/// what it printed).
+pub(super) fn check_start(
+    ctx: &mut Ctx,
+    target: Target,
+    profile: Option<&str>,
+    started: &Value,
+) -> Result<()> {
+    check_profile(&ctx.host, target, profile)?;
+    if matches!(target, Target::Paper | Target::Vanilla) {
+        check_java(&mut ctx.limits, started, &ctx.profile)?;
+    }
+    Ok(())
 }
 
 /// The rule profile the running soulshale@30901 logged at this start ("Using profile <name>",
@@ -429,7 +549,7 @@ pub(super) fn fresh_start(
     }
     let limits = ctx.profile.clone();
     reset(ctx, target.name(), &limits)?;
-    let started = start(&ctx.host, target, profile)?;
+    let started = start(ctx, target, profile)?;
     if let Some(v) = started["version"].as_str() {
         ctx.versions.insert(server.to_owned(), v.to_owned());
     }
@@ -498,11 +618,23 @@ pub(super) fn check_references(ctx: &mut Ctx, servers: &[&str]) -> Result<()> {
     ))
 }
 
+fn small_java(ctx: &Ctx, target: Target) -> bool {
+    ctx.profile == "1c1g" && matches!(target, Target::Paper | Target::Vanilla)
+}
+
+fn stop(ctx: &Ctx, target: Target) -> Result<String> {
+    if small_java(ctx, target) {
+        bench_cmd(&ctx.host, &["stop", target.name(), "require-active"])
+    } else {
+        bench_cmd(&ctx.host, &["stop", target.name()])
+    }
+}
+
 fn startup(ctx: &mut Ctx, server: &str, target: Target, profile: Option<&str>) -> Result<Value> {
     let cold = fresh_start(ctx, server, target, profile)?;
     std::thread::sleep(Duration::from_secs(20));
-    bench_cmd(&ctx.host, &["stop", target.name()])?;
-    let warm = start(&ctx.host, target, profile)?;
+    stop(ctx, target)?;
+    let warm = start(ctx, target, profile)?;
     std::thread::sleep(Duration::from_secs(30));
     let idle = bench_json(&ctx.host, &["idle", target.name(), "30"])?;
     Ok(json!({
@@ -526,6 +658,7 @@ pub(super) fn options(steps: &[Step], settle: u64, hold: u64) -> Options {
         settle: Duration::from_secs(settle),
         join_rate: 20.0,
         chat_interval: 0.0,
+        chat_mix: false,
         view_distance: 10,
         profile: "release-fast",
         limits: loadtest::LIMITS.to_owned(),
@@ -533,6 +666,7 @@ pub(super) fn options(steps: &[Step], settle: u64, hold: u64) -> Options {
         gate: false,
         binary: None,
         plugins: Vec::new(),
+        bukkit: loadtest::Bukkit::default(),
         fresh_players: false,
         fresh_world: false,
         rules: Vec::new(),
@@ -717,6 +851,104 @@ fn compact_step(step: &Value, bot_cpus: Option<f64>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn java_heap_follows_the_profile_on_every_start() {
+        let mut limits = json!({"profile": "1c1g"});
+        let mut started =
+            json!({"java_heap": "-Xms256M -Xmx640M", "memory_max_bytes": "1073741824"});
+        assert!(check_java(&mut limits, &Value::Null, "1c1g").is_err());
+        assert!(check_java(&mut limits, &started, "1c1g").is_ok());
+        assert_eq!(limits["java_heap"], started["java_heap"]);
+        started["memory_max_bytes"] = json!("8589934592");
+        assert!(check_java(&mut limits, &started, "1c1g").is_err());
+        limits["profile"] = json!("4c8g");
+        assert!(check_java(&mut limits, &started, "4c8g").is_err());
+        started["java_heap"] = json!("-Xms1G -Xmx6G");
+        assert!(check_java(&mut limits, &started, "4c8g").is_ok());
+        assert!(check_java(&mut limits, &started, "1c1g").is_err());
+    }
+
+    #[test]
+    fn a_reference_stopped_under_load_failed_at_its_step() {
+        let error = "\"ssh\" \"local\" \"soulshale-bench 'stop' 'paper' 'require-active'\" failed: \
+                     paper-loadtest.service stopped during measurement: oom-kill";
+        let mut r = json!({"status": "failed", "note": "failed at 50 players", "steps": [
+            {"target": 50, "movement": "straight:21.6", "server_stopped": false},
+            {"target": 50, "movement": "straight:elytra", "server_stopped": true}
+        ]});
+        assert!(stopped_under_load(&mut r, error, false));
+        assert_eq!(r["status"], "failed");
+        assert_eq!(
+            r["reference_stopped"],
+            json!({"reason": "oom-kill", "target": 50, "movement": "straight:elytra"})
+        );
+        assert!(
+            r["note"]
+                .as_str()
+                .unwrap()
+                .ends_with("(straight:elytra): oom-kill")
+        );
+        let mut ok = json!({"status": "ok", "steps": [{"target": 100, "movement": "random"}]});
+        assert!(stopped_under_load(&mut ok, error, false));
+        assert_eq!(ok["reference_stopped"]["target"], 100);
+        let mut startup = json!({"status": "ok"});
+        assert!(!stopped_under_load(&mut startup, error, false));
+        assert!(!stopped_under_load(
+            &mut r,
+            "ssh: connection refused",
+            false
+        ));
+        // Redstone and farm have no steps: the built scenario itself is the load.
+        let mut redstone = json!({"status": "ok", "commands": 466});
+        assert!(stopped_under_load(&mut redstone, error, true));
+        assert_eq!(redstone["status"], "failed");
+        assert_eq!(redstone["reference_stopped"], json!({"reason": "oom-kill"}));
+        assert!(!stopped_under_load(
+            &mut startup,
+            "ssh: connection refused",
+            true
+        ));
+        // The farm's setup lost RCON because the JVM was killed for memory meanwhile.
+        let mut farm = json!({"status": "error", "note": "ssh: Broken pipe (os error 32)"});
+        assert!(!reference_stop(&mut farm, error, false));
+        assert!(!reference_stop(
+            &mut farm,
+            &error.replace("oom-kill", "exit-code"),
+            true
+        ));
+        assert_eq!(farm["status"], "error");
+        assert!(reference_stop(&mut farm, error, true));
+        assert_eq!(farm["status"], "failed");
+        assert_eq!(farm["reference_stopped"], json!({"reason": "oom-kill"}));
+        assert!(
+            farm["note"]
+                .as_str()
+                .unwrap()
+                .starts_with("ssh: Broken pipe")
+        );
+    }
+
+    #[test]
+    fn weak_scatter_is_judged_by_p99() {
+        let scenario = super::super::SCENARIOS
+            .iter()
+            .find(|s| s.name == "weak")
+            .unwrap();
+        let run = |max: f64, p99: f64| {
+            json!({"status": "ok", "max_mspt": max, "headline": max, "steps": [
+                {"mspt": {"p99": 5.0}}, {"mspt": {"p99": p99, "max": max}}
+            ]})
+        };
+        let one_spike = vec![run(9.0, 6.0), run(30.0, 6.3), run(8.0, 6.1)];
+        let result = summarize(scenario, one_spike);
+        assert_eq!(result["headline"], 9.0);
+        assert_eq!(result["repeats"]["headlines"], json!([9.0, 30.0, 8.0]));
+        assert_eq!(result["repeats"]["noisy"], false);
+        assert_eq!(super::super::highest_p99(&result), 6.1);
+        let slow = vec![run(9.0, 6.0), run(9.1, 9.0), run(8.9, 6.1)];
+        assert_eq!(summarize(scenario, slow)["repeats"]["noisy"], true);
+    }
 
     #[test]
     fn weak_preserves_spikes_outside_the_median_run() {

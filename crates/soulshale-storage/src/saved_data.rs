@@ -33,6 +33,15 @@ pub fn saved_data_path(dir: &Path, id: &str) -> PathBuf {
 pub fn read_saved_data(dir: &Path, id: &str) -> io::Result<Option<Compound>> {
     let root = files::read_gzip_nbt(&saved_data_path(dir, id))?;
     Ok(root.map(|mut root| {
+        // `SavedDataStorage`: a file without `DataVersion` is one of 1.12.2.
+        if root
+            .get("DataVersion")
+            .and_then(Tag::as_i64)
+            .is_none_or(|v| v < i64::from(crate::datafix::OLDEST_DATA_VERSION))
+            && let Err(refusal) = crate::datafix::pre120::upgrade_saved_data(id, &mut root)
+        {
+            log::warn!("{id} is not upgraded completely: {refusal}");
+        }
         let mut data = match root.remove("data") {
             Some(Tag::Compound(data)) => data,
             _ => Compound::default(),
@@ -117,6 +126,20 @@ impl SavedDataStore {
         let key = format!("saved data {} {id}", dir.display());
         self.writes.submit(&self.writer, key, move || {
             write_saved_data(&dir, &id, data.clone())
+        });
+    }
+
+    /// Queues a change of `id` that keeps the entries `change` does not touch: it gets the
+    /// data as the file holds it then (empty without one). `part` names what changes, so that
+    /// changes of other parts never replace this one when it has to be tried again.
+    pub fn update(&self, id: &str, part: &str, change: impl Fn(&mut Compound) + Send + 'static) {
+        let dir = self.dir.clone();
+        let id = id.to_owned();
+        let key = format!("saved data {} {id} {part}", dir.display());
+        self.writes.submit(&self.writer, key, move || {
+            let mut data = read_saved_data(&dir, &id)?.unwrap_or_default();
+            change(&mut data);
+            write_saved_data(&dir, &id, data)
         });
     }
 

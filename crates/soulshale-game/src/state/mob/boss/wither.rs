@@ -3,7 +3,7 @@ use soulshale_base::Vec3;
 use soulshale_world::entity::EntityId;
 
 /// The kind state.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, soulshale_macros::CutTracked)]
 pub struct State {
     /// `DATA_ID_INV`: ticks of the charge-up left.
     pub invulnerable_ticks: i32,
@@ -44,7 +44,7 @@ pub(crate) mod skull {
     use soulshale_world::entity::EntityId;
 
     /// The kind data of a `wither_skull` (`WitherSkull`).
-    #[derive(Clone, Debug, Default, PartialEq)]
+    #[derive(Clone, Debug, Default, PartialEq, soulshale_macros::CutTracked)]
     pub struct Skull {
         /// The shooter (`Projectile.owner`).
         pub owner: Option<EntityId>,
@@ -60,5 +60,9 @@ pub(crate) mod skull {
         pub has_been_shot: bool,
         /// `tickCount`.
         pub tick_count: i32,
+        /// The fluid contact of the last `baseTick`.
+        pub fluids: crate::state::motion::FluidTracking,
+        /// The state of its own random (`Entity.random`).
+        pub random_state: i64,
     }
 }

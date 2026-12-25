@@ -2,7 +2,8 @@
 //! `ServerPlayer.broadcastToPlayer` reads of them.
 
 use soulshale_config::GameMode;
-use soulshale_world::entity::{EntityFlags, EntityId};
+use soulshale_protocol::packets::play::clientbound::RemoveEntities;
+use soulshale_world::entity::{EntityFlags, EntityId, LevelChange};
 use soulshale_world::tracking::{TrackerInput, Viewer};
 
 use super::ServerWorld;
@@ -28,7 +29,7 @@ impl ServerWorld {
                 );
                 e.set_flags(
                     EntityFlags::VIEW_FILTERED,
-                    !player.connection.chunks.entity_overrides.is_empty(),
+                    player.connection.presence.has_told(),
                 );
             }
             // `ChunkMap.removeEntity`: a dead player removed at the end of `tickDeath` sees no
@@ -52,17 +53,53 @@ impl ServerWorld {
     /// [`soulshale_world::tracking::TrackerInput::shown`]: whether a plugin told the player to
     /// see the entity with this UUID (`Player.showEntity` / `hideEntity`).
     pub(super) fn shown(
-        entities: &soulshale_game::entities::Entities,
+        entities: soulshale_game::entities::TrackerView<'_>,
         viewer: soulshale_world::entity::EntityId,
         uuid: u128,
     ) -> Option<bool> {
-        let player = entities.player(viewer)?;
-        player
-            .connection
-            .chunks
-            .entity_overrides
-            .get(&uuid)
-            .copied()
+        entities.player(viewer)?.connection.presence.told(uuid)
+    }
+
+    /// Bukkit's `hideEntity`: `viewer` stops seeing `entity` now (`TrackedEntity.removePlayer`),
+    /// nothing of it goes out to that player any more.
+    pub(crate) fn stop_showing(&mut self, viewer: EntityId, entity: EntityId) {
+        let entities = &mut self.level.entities;
+        let tracker = &mut *self.survival.tracker;
+        let Some(network_id) = tracker
+            .unpair(entities.tracking_parts().1, entity, viewer)
+            .or_else(|| entities.unpair_at_entry(entity, viewer))
+        else {
+            return;
+        };
+        super::track_events::untrack_viewers(&self.level, &[viewer], entity);
+        if let Some(player) = self.level.entities.player(viewer) {
+            player.connection.sink.send(&RemoveEntities {
+                ids: soulshale_protocol::types::VarIntList(vec![network_id.0]),
+            });
+        }
+    }
+
+    /// Paper's `CraftPlayer.onEntityRemove`: what plugins told the players about an entity goes
+    /// with the entity. A player's goes when it quits
+    /// ([`crate::player_list::PlayerList::remove`]), not when it changes worlds.
+    fn forget_removed(&self) {
+        let entities = &self.level.entities;
+        let gone = || {
+            (entities.store.changes().iter()).filter_map(|change| match change {
+                LevelChange::Left(r) if r.kind != soulshale_data::entity::ids::PLAYER => {
+                    Some(r.uuid)
+                }
+                _ => None,
+            })
+        };
+        for (_, player) in entities.all_players() {
+            let presence = &player.connection.presence;
+            if presence.has_told() {
+                for uuid in gone() {
+                    presence.tell(uuid, None);
+                }
+            }
+        }
     }
 }
 
@@ -71,15 +108,16 @@ impl ServerWorld {
     /// entity added since (`ChunkMap.addEntity` pairs it with the players at once) the players
     /// within its tracking range whose view holds its chunk.
     pub(crate) fn viewers_now(&self, entity: EntityId) -> Vec<EntityId> {
-        if self.survival.tracker.tracks(entity) {
-            return self.survival.tracker.seen_by(entity).to_vec();
+        let seen = self.level.entities.seen_by();
+        if seen.tracks(entity) {
+            return seen.get(entity).to_vec();
         }
         let ents = &self.level.entities;
         let Some(e) = ents.store.get(entity) else {
             return Vec::new();
         };
         let range = f64::from(self.survival.tracker.range(e.kind()));
-        if range <= 0.0 || e.flags().contains(EntityFlags::HIDDEN_BY_DEFAULT) {
+        if range <= 0.0 {
             return Vec::new();
         }
         let pos = e.pos();
@@ -97,6 +135,7 @@ impl ServerWorld {
                 id != entity
                     && !player.survival.removed
                     && view.sees_chunk(chunk)
+                    && ents.may_see(id, entity)
                     && ents.store.get(id).is_some_and(|p| {
                         let (dx, dz) = (p.pos().x - pos.x, p.pos().z - pos.z);
                         dx * dx + dz * dz <= range * range
@@ -119,9 +158,11 @@ impl ServerWorld {
         let adopted = self.take_over_entries(global, frame);
         self.entity_updates.clear();
         self.collect_viewers();
-        let entities = &self.level.entities;
+        self.fan_out
+            .paired_at_entry(&self.level.entities, adopted.iter().map(|(id, _)| id));
+        let (entities, seen) = self.level.entities.tracking_parts();
         let input = TrackerInput {
-            entities: &entities.store,
+            entities: entities.store,
             viewers: &self.viewers,
             chunk_pending: &|player, chunk| WorldPlayers::chunk_pending(entities, player, chunk),
             moved_viewers: &self.moved_viewers,
@@ -131,8 +172,10 @@ impl ServerWorld {
             fork: &|n, job| compute.for_each(n, job),
         };
         let tracker = &mut *self.survival.tracker;
-        adopt(tracker, &input, &adopted, &mut self.entity_updates);
-        tracker.update(&input, &mut self.entity_updates);
+        adopt(tracker, &input, seen, &adopted, &mut self.entity_updates);
+        tracker.update(&input, seen, &mut self.entity_updates);
+        self.tracking_events();
+        self.forget_removed();
         self.level.entities.store.clear_changes();
         self.send_tracked(compute, global);
         self.survival.deliver_later(&mut self.level, global, frame);
@@ -147,10 +190,11 @@ impl ServerWorld {
         self.players
             .update_player_attributes(&mut self.level.entities);
         self.players.sprint_attributes(&mut self.level.entities);
+        soulshale_game::survival::velocity_events(&mut self.level);
         self.entity_updates.clear();
-        let entities = &self.level.entities;
+        let (entities, seen) = self.level.entities.tracking_parts();
         let input = TrackerInput {
-            entities: &entities.store,
+            entities: entities.store,
             viewers: &self.viewers,
             chunk_pending: &|player, chunk| WorldPlayers::chunk_pending(entities, player, chunk),
             moved_viewers: &[],
@@ -161,7 +205,7 @@ impl ServerWorld {
         };
         self.survival
             .tracker
-            .send_changes(&input, &mut self.entity_updates);
+            .send_changes(&input, seen, &mut self.entity_updates);
         self.level.entities.store.clear_sync_flags();
         self.fan_out.attributes = self.players.take_due_attributes(
             &mut self.level.entities,
@@ -169,6 +213,7 @@ impl ServerWorld {
         );
         self.send_tracked(compute, global);
         self.fan_out.attributes.clear();
+        self.level.entities.store.clear_forced_data();
         soulshale_game::minecart::steps_sent(
             &mut self.level.entities,
             self.entity_updates.steps_sent(),
@@ -213,7 +258,9 @@ impl ServerWorld {
         if !self.level.entities.store.changes().is_empty() && self.survival.tracker.pairs_at_once()
         {
             self.entity_updates.clear();
-            let entities = &self.level.entities;
+            self.fan_out
+                .paired_at_entry(&self.level.entities, adopted.iter().map(|(id, _)| id));
+            let (entities, seen) = self.level.entities.tracking_parts();
             // The players `tickDeath` removed since the viewers were collected.
             self.viewers.retain(|v| {
                 entities
@@ -221,7 +268,7 @@ impl ServerWorld {
                     .is_none_or(|p| !p.survival.removed)
             });
             let input = TrackerInput {
-                entities: &entities.store,
+                entities: entities.store,
                 viewers: &self.viewers,
                 chunk_pending: &|player, chunk| {
                     WorldPlayers::chunk_pending(entities, player, chunk)
@@ -233,8 +280,10 @@ impl ServerWorld {
                 fork: &|n, job| compute.for_each(n, job),
             };
             let tracker = &mut *self.survival.tracker;
-            adopt(tracker, &input, &adopted, &mut self.entity_updates);
-            tracker.pair_changes(&input, &mut self.entity_updates);
+            adopt(tracker, &input, seen, &adopted, &mut self.entity_updates);
+            tracker.pair_changes(&input, seen, &mut self.entity_updates);
+            self.tracking_events();
+            self.forget_removed();
             self.level.entities.store.clear_changes();
             self.send_tracked(compute, global);
         }
@@ -245,7 +294,6 @@ impl ServerWorld {
         WorldPlayers::send_entity_updates(
             &self.level.entities,
             &self.entity_updates,
-            &*self.survival.tracker,
             compute,
             &mut self.fan_out,
             &global.plugin.packet_tap,
@@ -257,10 +305,11 @@ impl ServerWorld {
 fn adopt(
     tracker: &mut dyn soulshale_world::tracking::EntityTracker,
     input: &TrackerInput<'_>,
+    seen: &mut soulshale_world::tracking::SeenBy,
     adopted: &[(EntityId, soulshale_game::entities::Pairing)],
     out: &mut soulshale_world::tracking::TrackerOutput,
 ) {
     for (id, pairing) in adopted {
-        tracker.adopt(input, (*id, &pairing.viewers, &pairing.spawn), out);
+        tracker.adopt(input, seen, (*id, &pairing.viewers, &pairing.spawn), out);
     }
 }

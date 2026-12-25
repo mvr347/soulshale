@@ -4,6 +4,7 @@
 //! The pieces are built by `JigsawPlacement` ([`super::kinds::jigsaw`]); the `Beardifier`
 //! reads them through [`super::StructurePiece::pool_element`].
 
+use soulshale_data::names;
 use std::sync::Arc;
 
 use soulshale_base::{BlockPos, ChunkPos};
@@ -108,7 +109,7 @@ impl PoolElementStructurePiece {
         liquid_settings: LiquidSettings,
     ) -> Self {
         Self {
-            base: PieceBase::new("minecraft:jigsaw", 0, bounding_box),
+            base: PieceBase::new(names::block::JIGSAW, 0, bounding_box),
             element,
             position,
             ground_level_delta,
@@ -136,7 +137,7 @@ impl StructurePiece for PoolElementStructurePiece {
 
     /// `postProcess`: `place(level, ..., chunkBB, referencePos, keepJigsaws = false)`.
     fn post_process(
-        &mut self,
+        &self,
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &mut BoundingBox,
         _chunk_pos: ChunkPos,

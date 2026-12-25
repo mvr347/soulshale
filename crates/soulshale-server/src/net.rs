@@ -1,6 +1,7 @@
 //! The network as the server sees it: data packs for the configuration phase, the built-in
 //! network pipeline, and joined connections entering the game.
 
+use soulshale_data::names;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -83,7 +84,7 @@ pub(crate) fn level_info(
     LevelInfo {
         levels,
         dimension: Identifier::new(dimension).unwrap_or_else(|_| Identifier::vanilla("overworld")),
-        dimension_type: i32::try_from(registry_index(packs, "minecraft:dimension_type", kind))
+        dimension_type: i32::try_from(registry_index(packs, names::registry::DIMENSION_TYPE, kind))
             .unwrap_or(0),
         is_flat,
         sea_level,
@@ -186,7 +187,14 @@ pub(crate) fn load_world_packs(
     let Some(root) = vanilla_root(pack, &cache)? else {
         return Ok(None);
     };
-    let selected = crate::packs::select(Some(root), level_dir, &cache, initial, Vec::new(), false);
+    let selected = crate::packs::select(
+        Some(root),
+        level_dir,
+        &cache,
+        initial,
+        Default::default(),
+        false,
+    );
     let packs = soulshale_datapack::load_opened(&selected.opened)
         .map_err(|e| StartError::Io(format!("data packs: {e}")))?;
     Ok(Some(packs))
@@ -243,7 +251,7 @@ pub(crate) fn prepare(
             &properties.initial_enabled_packs,
             &properties.initial_disabled_packs,
         ),
-        plugins.data_packs(),
+        (plugins.data_packs(), plugins.deferred_packs()),
         safe_mode,
     );
     phases.lap("select packs");
@@ -261,7 +269,7 @@ pub(crate) fn prepare(
     });
     let with_raw = config.profile != soulshale_config::Profile::Vanilla;
     let extra: &[(&str, &str, &serde_json::Value)] = if with_raw {
-        &[("minecraft:chat_type", RAW_CHAT_TYPE, &raw_chat_type)]
+        &[(names::registry::CHAT_TYPE, RAW_CHAT_TYPE, &raw_chat_type)]
     } else {
         &[]
     };
@@ -316,33 +324,38 @@ pub(crate) fn prepare(
         })
         .collect();
     let chat_type = |name: &str| {
-        i32::try_from(registry_index(packs.as_ref(), "minecraft:chat_type", name)).unwrap_or(0)
+        i32::try_from(registry_index(
+            packs.as_ref(),
+            names::registry::CHAT_TYPE,
+            name,
+        ))
+        .unwrap_or(0)
     };
     let chat_types = crate::global::ChatTypes {
-        chat: chat_type("minecraft:chat"),
-        say_command: chat_type("minecraft:say_command"),
-        msg_incoming: chat_type("minecraft:msg_command_incoming"),
-        msg_outgoing: chat_type("minecraft:msg_command_outgoing"),
-        emote_command: chat_type("minecraft:emote_command"),
-        team_msg_incoming: chat_type("minecraft:team_msg_command_incoming"),
-        team_msg_outgoing: chat_type("minecraft:team_msg_command_outgoing"),
+        chat: chat_type(names::chat_type::CHAT),
+        say_command: chat_type(names::chat_type::SAY_COMMAND),
+        msg_incoming: chat_type(names::chat_type::MSG_COMMAND_INCOMING),
+        msg_outgoing: chat_type(names::chat_type::MSG_COMMAND_OUTGOING),
+        emote_command: chat_type(names::chat_type::EMOTE_COMMAND),
+        team_msg_incoming: chat_type(names::chat_type::TEAM_MSG_COMMAND_INCOMING),
+        team_msg_outgoing: chat_type(names::chat_type::TEAM_MSG_COMMAND_OUTGOING),
         // Appended after the packs' chat types (`from_packs_with`) unless a pack has it.
         raw: packs
             .as_ref()
-            .and_then(|p| p.registry("minecraft:chat_type"))
+            .and_then(|p| p.registry(names::registry::CHAT_TYPE))
             .filter(|_| with_raw)
             .map(|r| r.id_of(RAW_CHAT_TYPE).unwrap_or(r.entries().len()))
             .and_then(|i| i32::try_from(i).ok()),
     };
     let registries = [
-        "minecraft:timeline",
-        "minecraft:world_clock",
-        "minecraft:enchantment",
-        "minecraft:dialog",
-        "minecraft:worldgen/biome",
+        names::registry::TIMELINE,
+        names::registry::WORLD_CLOCK,
+        names::registry::ENCHANTMENT,
+        names::registry::DIALOG,
+        names::registry::WORLDGEN_BIOME,
         // Checked by command arguments (`ResourceArgument`, `/locate structure`).
-        "minecraft:damage_type",
-        "minecraft:worldgen/structure",
+        names::registry::DAMAGE_TYPE,
+        names::registry::WORLDGEN_STRUCTURE,
     ]
     .into_iter()
     .map(|name| {
@@ -368,18 +381,27 @@ pub(crate) fn prepare(
     })
 }
 
-/// Vanilla's `en_us.json` (`Language.loadDefault`), for texts of the console and RCON. Without
-/// it, translation keys are shown.
+/// Vanilla's `en_us.json` with its `deprecated.json` applied (`Language.loadDefault`), for texts
+/// of the console and RCON. Without it, translation keys are shown.
 fn load_language(root: &Path, pack: &VanillaPack) -> soulshale_protocol::text::Language {
     let jar = match pack {
         VanillaPack::Jar(jar) => Some(jar.as_path()),
         VanillaPack::Download | VanillaPack::None => None,
     };
+    let read =
+        |path: &Path| soulshale_platform::fs::read_to_string(path).map_err(|e| e.to_string());
     let text = soulshale_datapack::vanilla::ensure_language(root, jar)
         .map_err(|e| e.to_string())
-        .and_then(|path| soulshale_platform::fs::read_to_string(&path).map_err(|e| e.to_string()))
-        .and_then(|text| {
-            soulshale_protocol::text::Language::from_json(&text).map_err(|e| e.to_string())
+        .and_then(|(en_us, deprecated)| {
+            let deprecated = read(&deprecated).unwrap_or_else(|e| {
+                log::warn!("Vanilla's deprecated translation keys unavailable: {e}");
+                "{}".to_owned()
+            });
+            Ok((read(&en_us)?, deprecated))
+        })
+        .and_then(|(en_us, deprecated)| {
+            soulshale_protocol::text::Language::from_json_with_deprecated(&en_us, &deprecated)
+                .map_err(|e| e.to_string())
         });
     match text {
         Ok(language) => language,
@@ -412,6 +434,10 @@ pub(crate) struct NetState {
     pub(crate) updates: Option<crate::updates::Updates>,
     /// The embedder's status events, for the tunnel's states.
     pub(crate) events: crate::events::Events,
+    /// The server owner's stand-in blocks for older clients (`multiversion-blocks.toml`).
+    pub(crate) stand_ins: soulshale_multiversion::StandIns,
+    /// The resource packs of single client versions (`multiversion-resource-packs.toml`).
+    pub(crate) resource_packs: soulshale_net::ResourcePacks,
 }
 
 impl NetState {
@@ -425,12 +451,12 @@ impl NetState {
         (listen, inherited): (bool, Option<soulshale_net::Inherited>),
         enforces_secure_chat: bool,
         language: Arc<soulshale_protocol::text::Language>,
-        tap: Arc<soulshale_protocol::tap::PacketTap>,
-        io_threads: usize,
-        (on_idle, status_hook): (
-            Option<soulshale_net::IdleHook>,
-            Option<Arc<dyn soulshale_net::StatusHook>>,
+        (tap, http_plugins): (
+            Arc<soulshale_protocol::tap::PacketTap>,
+            Arc<soulshale_net::http::HttpPlugins>,
         ),
+        (io_threads, auto_level): (usize, i32),
+        (on_idle, hooks): (Option<soulshale_net::IdleHook>, soulshale_net::Hooks),
         tick_gate: Option<Arc<soulshale_net::TickGate>>,
         handed: Option<soulshale_net::handover::Package>,
     ) -> Result<NetState, StartError> {
@@ -448,10 +474,14 @@ impl NetState {
             std::net::SocketAddr::from(([127, 0, 0, 1], 0))
         };
         let security = &config.server.security;
-        // `network.compression-level`: `auto` needs a second network thread, so a slower
-        // level holds up no other connection.
+        let stand_ins = soulshale_multiversion::StandIns::default();
+        load_stand_ins(dir, &stand_ins);
+        let resource_packs = soulshale_net::ResourcePacks::default();
+        crate::admin::load_resource_packs(dir, p, &resource_packs);
+        // `network.compression-level`: `auto` (from `auto_level`) needs a second network
+        // thread, so a slower level holds up no other connection.
         let (compression_level, auto_compression) = match config.server.network.compression_level {
-            AutoOr::Auto => (NetConfig::default().compression_level, io_threads > 1),
+            AutoOr::Auto => (auto_level, io_threads > 1),
             AutoOr::Value(level) => (i32::from(level), false),
         };
         // Bedrock on the Java port: TCP belongs to the Java listener, which hands the Bedrock
@@ -497,7 +527,8 @@ impl NetState {
             multiversion: soulshale_multiversion::Accepted::parse(
                 &config.server.multiversion.versions,
             )
-            .map_err(|e| StartError::Io(format!("soulshale.toml multiversion.versions: {e}")))?,
+            .map_err(|e| StartError::Io(format!("soulshale.toml multiversion.versions: {e}")))?
+            .with_stand_ins(stand_ins.clone()),
             enable_status: p.enable_status,
             rate_limit: u32::try_from(p.rate_limit).unwrap_or(0),
             rate_limits: soulshale_net::RateLimit::buckets(
@@ -513,6 +544,7 @@ impl NetState {
             write_timeout: std::time::Duration::from_secs(u64::from(security.write_timeout)),
             log_ips: p.log_ips,
             resource_pack: crate::admin::resource_pack(p),
+            resource_packs: resource_packs.clone(),
             server_links: crate::admin::server_links(p),
             code_of_conduct: if p.enable_code_of_conduct {
                 crate::admin::codes_of_conduct(dir).map_err(StartError::Io)?
@@ -520,13 +552,15 @@ impl NetState {
                 std::collections::BTreeMap::new()
             },
             tap,
+            http_plugins: Some(http_plugins),
             on_idle,
-            status_hook,
+            status_hook: hooks.status,
+            configure_hook: hooks.configure,
             tick_gate,
             ..NetConfig::default()
         };
         warn_unprotected_bungee(&net);
-        if net.forwarding_secret.is_some() && net.allow_direct_connections && !net.online_mode {
+        if direct_players_unverified(&net) {
             log::warn!(
                 "proxy.allow-direct-connections is on while online-mode=false: players who \
                  connect directly can join under any name"
@@ -576,6 +610,8 @@ impl NetState {
             tunnel: None,
             updates: None,
             events: crate::events::Events::default(),
+            stand_ins,
+            resource_packs,
         };
         Ok(state)
     }
@@ -703,6 +739,14 @@ fn start_bedrock(
         identity_file: Some("bedrock-identity.key".into()),
         language,
         log_ips: p.log_ips,
+        lan_discovery: lan_discovery(b.lan_discovery, &b.lan_discovery_bind),
+        attack_indicator: match b.attack_indicator {
+            soulshale_config::AttackIndicator::ActionBar => {
+                soulshale_bedrock::AttackIndicator::ActionBar
+            }
+            soulshale_config::AttackIndicator::Title => soulshale_bedrock::AttackIndicator::Title,
+            soulshale_config::AttackIndicator::Off => soulshale_bedrock::AttackIndicator::Off,
+        },
         ..soulshale_bedrock::BedrockConfig::default()
     };
     let frontend = soulshale_bedrock::Frontend::start_inherited(
@@ -717,20 +761,49 @@ fn start_bedrock(
     Ok((frontend, status))
 }
 
+/// `bedrock.lan-discovery-bind` when `bedrock.lan-discovery` is on (an address alone means port
+/// 7551); a warning and off for an invalid one.
+fn lan_discovery(on: bool, bind: &str) -> Option<std::net::SocketAddr> {
+    if !on {
+        return None;
+    }
+    let bind = bind.trim();
+    let parsed = bind.parse().ok().or_else(|| {
+        let ip: std::net::IpAddr = bind.trim_matches(['[', ']']).parse().ok()?;
+        Some(std::net::SocketAddr::new(ip, 7551))
+    });
+    if parsed.is_none() {
+        log::warn!(
+            "soulshale.toml bedrock.lan-discovery-bind is not an address; LAN discovery is off"
+        );
+    }
+    parsed
+}
+
 /// `proxy.trusted-proxies`: the valid entries; a warning for each invalid one.
 fn trusted_proxies(list: &[String]) -> Vec<soulshale_net::IpNet> {
     list.iter()
-        .filter_map(|entry| {
+        .enumerate()
+        .filter_map(|(i, entry)| {
             let net = soulshale_net::IpNet::parse(entry);
             if net.is_none() {
                 log::warn!(
-                    "soulshale.toml proxy.trusted-proxies: {entry:?} is not an address or \
-                     network; ignored"
+                    "soulshale.toml proxy.trusted-proxies: entry {} is not an address or \
+                     network; ignored",
+                    i + 1
                 );
             }
             net
         })
         .collect()
+}
+
+/// Whether players who bypass the proxy can join under any name: forwarding is on, direct
+/// connections are allowed and `online-mode` does not check them.
+fn direct_players_unverified(net: &NetConfig) -> bool {
+    (net.forwarding_secret.is_some() || net.bungee_forwarding)
+        && net.allow_direct_connections
+        && !net.online_mode
 }
 
 /// `BungeeCord` forwarding without a token or a trusted-proxy list takes any player's identity
@@ -755,6 +828,26 @@ fn warn_unprotected_bungee(net: &NetConfig) {
     );
 }
 
+/// `loadGameTypes`: the saved game mode, else (or with `force-gamemode`) the default one.
+pub(crate) fn join_game_mode(
+    saved: Option<&soulshale_storage::player_data::PlayerData>,
+    default_mode: soulshale_config::GameMode,
+    force: bool,
+) -> soulshale_config::GameMode {
+    let saved_mode = saved.and_then(|s| match s.game_mode {
+        0 => Some(soulshale_config::GameMode::Survival),
+        1 => Some(soulshale_config::GameMode::Creative),
+        2 => Some(soulshale_config::GameMode::Adventure),
+        3 => Some(soulshale_config::GameMode::Spectator),
+        _ => None,
+    });
+    if force {
+        default_mode
+    } else {
+        saved_mode.unwrap_or(default_mode)
+    }
+}
+
 /// Turns a joined connection into an arrival for a world.
 pub(crate) fn arrival(
     joined: Joined,
@@ -762,24 +855,12 @@ pub(crate) fn arrival(
     default_mode: soulshale_config::GameMode,
     properties: &soulshale_config::ServerProperties,
 ) -> (Arrival, Arc<dyn PacketSink>) {
-    let force_game_mode = properties.force_gamemode;
     let sink: Arc<dyn PacketSink> = Arc::new(NetSink::new(
         joined.outbound,
         joined.latency,
         joined.injector,
     ));
-    let saved_mode = saved.as_ref().and_then(|s| match s.game_mode {
-        0 => Some(soulshale_config::GameMode::Survival),
-        1 => Some(soulshale_config::GameMode::Creative),
-        2 => Some(soulshale_config::GameMode::Adventure),
-        3 => Some(soulshale_config::GameMode::Spectator),
-        _ => None,
-    });
-    let game_mode = if force_game_mode {
-        default_mode
-    } else {
-        saved_mode.unwrap_or(default_mode)
-    };
+    let game_mode = join_game_mode(saved.as_ref(), default_mode, properties.force_gamemode);
     let profile = GameProfile {
         name: joined.profile.name.clone(),
         properties: joined
@@ -823,4 +904,32 @@ impl crate::server::Server {
     pub fn connections(&self) -> Option<soulshale_net::Connections> {
         self.network().map(Network::connections)
     }
+}
+
+/// Reads the server owner's stand-in blocks for older clients (`multiversion-blocks.toml` next
+/// to `soulshale.toml`; without it only the built-in ones apply) into `stand_ins`, for the
+/// clients that join from now on. Returns the warnings about skipped entries, also logged.
+pub(crate) fn load_stand_ins(
+    dir: &Path,
+    stand_ins: &soulshale_multiversion::StandIns,
+) -> Vec<String> {
+    let path = dir.join(soulshale_multiversion::STAND_INS_FILE);
+    let warnings = match soulshale_platform::fs::read_to_string(&path) {
+        Ok(text) => stand_ins.load(&text),
+        Err(e) => {
+            stand_ins.clear();
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "{} cannot be read, only the built-in stand-ins apply: {e}",
+                    path.display()
+                )]
+            }
+        }
+    };
+    for w in &warnings {
+        log::warn!("{w}");
+    }
+    warnings
 }

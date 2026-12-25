@@ -17,6 +17,7 @@ pub mod wolf;
 
 use soulshale_base::BlockPos;
 use soulshale_base::random::{LegacyRandom, RandomSource};
+use soulshale_data::names;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{Dimensions, EntityId};
@@ -108,7 +109,7 @@ pub fn is_horse(kind: Kind) -> bool {
 /// The registry name of a stack's item (`minecraft:bone`).
 pub fn item_name(stack: &ItemStack) -> &'static str {
     if stack.is_empty() {
-        return "minecraft:air";
+        return names::item::AIR;
     }
     item::item_id(stack).name()
 }
@@ -229,11 +230,6 @@ pub fn food_nutrition(stack: &ItemStack) -> Option<f32> {
     item::item_id(stack).info().food.map(|f| f.nutrition as f32)
 }
 
-/// Whether the stack is food (`DataComponents.FOOD`).
-pub fn is_food_item(stack: &ItemStack) -> bool {
-    food_nutrition(stack).is_some()
-}
-
 /// `TamableAnimal.tame(player)`: owner, tame flag and persistence.
 pub fn tame_by(m: &mut MobData, owner: u128) {
     crate::mob::tame::tame(m, owner);
@@ -241,8 +237,14 @@ pub fn tame_by(m: &mut MobData, owner: u128) {
 
 /// `AgeableMob.finalizeSpawn` with `AgeableMobGroupData(shouldSpawnBaby, chance)`: later
 /// members of a spawn group may be babies.
-pub fn ageable_group(m: &mut MobData, ctx: &SpawnContext<'_>, spawn_baby: bool, chance: f32) {
-    if spawn_baby && ctx.group_index > 0 && m.random.next_float() <= chance {
+pub fn ageable_group(
+    m: &mut MobData,
+    ctx: &SpawnContext<'_>,
+    spawn_baby: bool,
+    chance: f32,
+    random: &mut crate::mob::fam::SpawnRandom,
+) {
+    if spawn_baby && ctx.group_index > 0 && random.next_float() <= chance {
         m.age = crate::mob::age_lock::baby_start_age(m.kind);
         m.baby = true;
     }
@@ -282,9 +284,9 @@ pub fn save_attributes(m: &MobData, out: &mut Compound) {
         list.push(Tag::Compound(c));
     };
     let base = m.base_attrs.as_deref().unwrap_or(&m.attrs);
-    push("minecraft:max_health", base.max_health);
-    push("minecraft:movement_speed", base.movement_speed);
-    push("minecraft:jump_strength", base.jump_strength);
+    push(names::attribute::MAX_HEALTH, base.max_health);
+    push(names::attribute::MOVEMENT_SPEED, base.movement_speed);
+    push(names::attribute::JUMP_STRENGTH, base.jump_strength);
     out.insert("attributes", soulshale_nbt::List(list));
 }
 
@@ -450,16 +452,16 @@ impl FamilyHooks for Hooks {
             k if is_horse(k) => horse::ambient_sound(m),
             Kind::Wolf => wolf::ambient_sound(game_data, m),
             Kind::Cat => feline::cat_ambient_sound(game_data, m),
-            Kind::Ocelot => Some("minecraft:entity.ocelot.ambient"),
-            Kind::Parrot => Some("minecraft:entity.parrot.ambient"),
+            Kind::Ocelot => Some(names::sound_event::ENTITY_OCELOT_AMBIENT),
+            Kind::Parrot => Some(names::sound_event::ENTITY_PARROT_AMBIENT),
             Kind::Fox => fox::ambient_sound(m),
             Kind::Panda => panda::ambient_sound(m),
             Kind::PolarBear => Some(if m.baby {
-                "minecraft:entity.polar_bear.ambient_baby"
+                names::sound_event::ENTITY_POLAR_BEAR_AMBIENT_BABY
             } else {
-                "minecraft:entity.polar_bear.ambient"
+                names::sound_event::ENTITY_POLAR_BEAR_AMBIENT
             }),
-            Kind::Rabbit => Some("minecraft:entity.rabbit.ambient"),
+            Kind::Rabbit => Some(names::sound_event::ENTITY_RABBIT_AMBIENT),
             k => Some(k.default_sound(DefaultSound::Ambient)),
         }
     }
@@ -469,8 +471,8 @@ impl FamilyHooks for Hooks {
             k if is_horse(k) => horse::hurt_sound(m),
             Kind::Wolf => wolf::hurt_sound(game_data, m),
             Kind::Cat => feline::cat_sound(game_data, m, "hurt"),
-            Kind::Parrot => "minecraft:entity.parrot.hurt",
-            Kind::Panda => "minecraft:entity.panda.hurt",
+            Kind::Parrot => names::sound_event::ENTITY_PARROT_HURT,
+            Kind::Panda => names::sound_event::ENTITY_PANDA_HURT,
             k => k.default_sound(DefaultSound::Hurt),
         }
     }
@@ -611,20 +613,21 @@ impl FamilyHooks for Hooks {
         game_data: Option<&soulshale_gamedata::GameData>,
         m: &mut MobData,
         ctx: &mut SpawnContext<'_>,
+        random: &mut crate::mob::fam::SpawnRandom,
     ) {
         match m.kind {
             k if is_horse(k) && !matches!(k, Kind::Llama | Kind::TraderLlama) => {
-                horse::finalize_spawn(game_data, m, ctx);
+                horse::finalize_spawn(game_data, m, ctx, random);
             }
-            Kind::Llama | Kind::TraderLlama => llama::finalize_spawn(m, ctx),
-            Kind::Wolf => wolf::finalize_spawn(game_data, m, ctx),
-            Kind::Cat | Kind::Ocelot => feline::finalize_spawn(game_data, m, ctx),
-            Kind::Parrot => parrot::finalize_spawn(m, ctx),
-            Kind::Fox => fox::finalize_spawn(m, ctx),
-            Kind::Panda => panda::finalize_spawn(m, ctx),
-            Kind::PolarBear => polar_bear::finalize_spawn(m, ctx),
-            Kind::Rabbit => rabbit::finalize_spawn(m, ctx),
-            _ => ageable_group(m, ctx, true, 0.05),
+            Kind::Llama | Kind::TraderLlama => llama::finalize_spawn(m, ctx, random),
+            Kind::Wolf => wolf::finalize_spawn(game_data, m, ctx, random),
+            Kind::Cat | Kind::Ocelot => feline::finalize_spawn(game_data, m, ctx, random),
+            Kind::Parrot => parrot::finalize_spawn(m, ctx, random),
+            Kind::Fox => fox::finalize_spawn(m, ctx, random),
+            Kind::Panda => panda::finalize_spawn(m, ctx, random),
+            Kind::PolarBear => polar_bear::finalize_spawn(m, ctx, random),
+            Kind::Rabbit => rabbit::finalize_spawn(m, ctx, random),
+            _ => ageable_group(m, ctx, true, 0.05, random),
         }
     }
 
@@ -655,6 +658,7 @@ impl FamilyHooks for Hooks {
         match t.mob_ref().kind {
             k if is_horse(k) => horse::ai_step_start(t),
             Kind::Parrot => parrot::ai_step_start(t),
+            Kind::Fox => fox::ai_step_start(t),
             _ => {}
         }
     }
@@ -750,9 +754,7 @@ impl FamilyHooks for Hooks {
         let Some(kind) = h.ents.mob(h.target).map(|m| m.kind) else {
             return;
         };
-        if is_horse(kind) {
-            horse::on_die(h);
-        } else if kind == Kind::Fox {
+        if kind == Kind::Fox {
             fox::on_die(h);
         }
     }
@@ -767,11 +769,11 @@ impl FamilyHooks for Hooks {
                 };
                 crate::mob::equipment::pick_up_items(t, &rules, Some(fox::pick_up), reach);
             }
-            Kind::Panda if !t.mob_ref().baby => {
-                let rules = panda::pickup_rules();
+            Kind::Panda => {
+                let rules = crate::mob::equipment::PickupRules::default();
                 crate::mob::equipment::pick_up_items(t, &rules, Some(panda::pick_up), reach);
             }
-            _ => {}
+            _ => crate::mob::equipment::pick_up_any(t),
         }
     }
 
@@ -1094,7 +1096,7 @@ impl FamilyHooks for Hooks {
 
 /// `ClimbOnTopOfPowderSnowGoal.canUse`: in powder snow (this or the last tick), a
 /// `#powder_snow_walkable_mobs` kind, with powder snow or no collision above.
-fn climb_powder_snow_can_use(t: &Tick<'_, '_>) -> bool {
+pub(crate) fn climb_powder_snow_can_use(t: &Tick<'_, '_>) -> bool {
     let m = t.mob_ref();
     if !(m.was_in_powder_snow || m.in_powder_snow)
         || !crate::status::entity_in_tag(

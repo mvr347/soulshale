@@ -1,6 +1,7 @@
 //! Explosion requests and the world actions mob ticks hand back to the level.
 
 use crate::actions::{DecorationActions, EnchantActions, Game, MinecartActions};
+use soulshale_data::names;
 
 use super::nbt;
 use soulshale_base::BlockPos;
@@ -132,6 +133,9 @@ impl WorldAction {
             WorldAction::DestroyBlockBy(pos, drop, id) => {
                 level.destroy_block(pos, drop, Some(id));
             }
+            WorldAction::DragonWalls(dragon, ref parts) => {
+                crate::mob::boss::dragon::walls::break_walls(level, dragon, parts);
+            }
             WorldAction::PiglinAnger(player) => {
                 level.output().piglin_anger.push((player, true));
             }
@@ -161,6 +165,15 @@ impl WorldAction {
             WorldAction::RingBell(pos, entity) => {
                 crate::block::bell::attempt_to_ring(level, entity, pos, None);
             }
+            WorldAction::PopResource(pos, ref stack) => {
+                crate::block::drops::pop_resource(level, pos, stack.clone());
+            }
+            WorldAction::PickGlowBerries(pos, by) => {
+                let state = level.block(pos);
+                if state.get(soulshale_data::block::property::BERRIES) == Some(true) {
+                    crate::block::interact::cave_vines_use(level, Some(by), 0, state, pos);
+                }
+            }
             WorldAction::EnterHive {
                 hive,
                 bee,
@@ -185,9 +198,10 @@ impl WorldAction {
             }
             WorldAction::TrampleTurtleEgg {
                 pos,
+                by,
                 can_destroy,
                 randomness,
-            } => crate::block::eggs::trample_turtle_egg(level, pos, can_destroy, randomness),
+            } => crate::block::eggs::trample_turtle_egg(level, pos, by, can_destroy, randomness),
             WorldAction::SetDoorOpen(pos, open, source) => {
                 crate::block::redstone::set_door_open(level, pos, open, source);
             }
@@ -211,9 +225,9 @@ fn set_statue_name(level: &mut crate::state::Level, pos: BlockPos, name: Option<
         level.block_entity_mut(pos)
     {
         let mut components = c.take().map(|b| *b).unwrap_or_default();
-        components.remove("minecraft:custom_name");
+        components.remove(names::data_component_type::CUSTOM_NAME);
         if let Some(tag) = name.and_then(nbt::component_tag) {
-            components.insert("minecraft:custom_name", tag);
+            components.insert(names::data_component_type::CUSTOM_NAME, tag);
         }
         *c = (!components.is_empty()).then(|| Box::new(components));
         level.block_entity_changed(pos);

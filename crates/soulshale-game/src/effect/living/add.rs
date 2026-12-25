@@ -156,16 +156,15 @@ pub(super) fn add_bare(
         return false;
     }
     let gate = bare::Gate::of(ents, id, source);
-    if gate.is_some()
-        && let Some(fx) = ents.effects_mut(id)
-    {
-        fx.set_cause(cause);
-    }
     if ents.mob(id).is_some() {
         let Some(m) = bare::Holder::of(ents, id, gate.as_ref()) else {
             return false;
         };
-        return active::add_from(&mut BareMobHost { m, kind, gate }, new, source);
+        let mut host = BareMobHost { m, kind, gate };
+        if host.wants_effect_changes() {
+            host.effects().set_cause(cause);
+        }
+        return active::add_from(&mut host, new, source);
     }
     let Some(at) = ents.store.get(id).map(|e| (e.network_id().0, e.pos())) else {
         return false;
@@ -174,6 +173,9 @@ pub(super) fn add_bare(
         return false;
     };
     let mut host = BareHost { player, gate };
+    if host.wants_effect_changes() {
+        host.effects().set_cause(cause);
+    }
     let changed = active::add_from(&mut host, new, source);
     if let Some(data) = ents.player_mut(id) {
         send_now(data, at);
@@ -261,11 +263,25 @@ pub fn add_to_entity_by(
 /// effect first while plugins listen; the sync follows with the entity's next tick. Returns
 /// whether any effect was removed.
 pub fn remove_queued(ents: &mut Entities, id: EntityId, only: Option<MobEffect>) -> bool {
+    remove_bare(ents, id, only, active::effect_cause::COMMAND)
+}
+
+/// `removeEffect(effect, cause)` (`effect_cause`) on a player or mob outside its tick, as
+/// [`remove_queued`].
+pub fn remove_detached_by(
+    ents: &mut Entities,
+    id: EntityId,
+    effect: MobEffect,
+    cause: u32,
+) -> bool {
+    remove_bare(ents, id, Some(effect), cause)
+}
+
+fn remove_bare(ents: &mut Entities, id: EntityId, only: Option<MobEffect>, cause: u32) -> bool {
     let Some(kind) = ents.store.get(id).map(|e| e.kind()) else {
         return false;
     };
     let gate = bare::Gate::of(ents, id, None);
-    let cause = active::effect_cause::COMMAND;
     let remove = |host: &mut dyn EffectHost| match only {
         Some(effect) => active::remove_by(host, effect, cause),
         None => active::clear_by(host, cause),

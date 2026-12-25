@@ -33,6 +33,15 @@ pub struct WindBurst {
     pub sound: &'static str,
 }
 
+/// The blocks a part of an ender dragon touches within its box `from..=to`, but for those that
+/// stop it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WallPart {
+    pub from: BlockPos,
+    pub to: BlockPos,
+    pub blocks: Vec<BlockPos>,
+}
+
 /// A change of the world a mob tick causes; applied right after that entity's tick (see
 /// `docs/architecture/world-access.md`). Reads of the same tick that must see it go through
 /// [`Tick::block`].
@@ -104,6 +113,10 @@ pub enum WorldAction {
     BurningInCauldron(BlockPos),
     /// `BellBlock.attemptToRing(entity, level, pos, null)`.
     RingBell(BlockPos, Option<EntityId>),
+    /// `Block.popResource(level, pos, stack)`.
+    PopResource(BlockPos, crate::item::ItemStack),
+    /// `CaveVines.use(entity, …)`: the entity picks the glow berries of the vine.
+    PickGlowBerries(BlockPos, EntityId),
     /// `BoneMealItem.growCrop` on the block (a villager's bone meal).
     BoneMeal(BlockPos),
     /// `ServerLevel.sendParticles`.
@@ -135,6 +148,7 @@ pub enum WorldAction {
     /// turtle eggs; `can_destroy` is `canDestroyEgg`.
     TrampleTurtleEgg {
         pos: BlockPos,
+        by: EntityId,
         can_destroy: bool,
         randomness: i32,
     },
@@ -143,6 +157,9 @@ pub enum WorldAction {
     TrampleFarmland(BlockPos, EntityId, Option<Vec3>),
     /// `destroyBlock(pos, drop, breaker)` (ravagers in crops).
     DestroyBlockBy(BlockPos, bool, EntityId),
+    /// The blocks the head, neck and body of an ender dragon touch go
+    /// (`EnderDragon.checkWalls`).
+    DragonWalls(EntityId, Box<[WallPart; 3]>),
     /// `PiglinAi.angerNearbyPiglins(player, true)` of a chest vehicle the player opened or
     /// broke: queued like the block containers' ([`crate::level::LevelOutput::piglin_anger`]).
     PiglinAnger(EntityId),

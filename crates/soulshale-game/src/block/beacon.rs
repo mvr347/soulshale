@@ -2,6 +2,7 @@
 //! ticks, the effects they give and the beacon's power selection.
 
 use crate::actions::{EffectActions, Game};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos};
@@ -210,7 +211,7 @@ pub fn tick(level: &mut Level, pos: BlockPos, _state: BlockState) {
         }
         if b.levels > 0 && b.beam_sections > 0 {
             apply_effects(level, pos, (b.levels, b.range), b.primary, b.secondary);
-            play(level, pos, "minecraft:block.beacon.ambient");
+            play(level, pos, names::sound_event::BLOCK_BEACON_AMBIENT);
         }
     }
     if b.last_check_y >= last_set_block {
@@ -233,7 +234,7 @@ pub fn tick(level: &mut Level, pos: BlockPos, _state: BlockState) {
             });
         }
         if !was_active && active {
-            play(level, pos, "minecraft:block.beacon.activate");
+            play(level, pos, names::sound_event::BLOCK_BEACON_ACTIVATE);
             // `CONSTRUCT_BEACON` for the players near the base.
             let (fx, fy, fz) = (f64::from(x), f64::from(y), f64::from(z));
             let area = Aabb::new(
@@ -258,7 +259,7 @@ pub fn tick(level: &mut Level, pos: BlockPos, _state: BlockState) {
                 );
             }
         } else if was_active && !active {
-            play(level, pos, "minecraft:block.beacon.deactivate");
+            play(level, pos, names::sound_event::BLOCK_BEACON_DEACTIVATE);
         }
     }
     if let Some(BlockEntity::Beacon(slot)) = level.block_entity_mut(pos) {
@@ -385,77 +386,66 @@ fn apply_effects(
     }
 }
 
-/// `BeaconMenu.updateEffects` from `set_beacon` of `player`: with an item in the payment slot
-/// and valid powers for the beacon's tier, the powers are set and the payment is used up.
-/// Returns false for a request Vanilla refuses (no payment, powers the tier cannot give: the
-/// player is kicked); a plugin that cancels it leaves everything as it was and returns true.
-pub fn update_effects(
-    level: &mut Level,
+/// The powers of a `set_beacon` for the beacon at `pos`, `None` for a request Vanilla refuses
+/// (no `payment`, powers the tier cannot give).
+pub fn requested_effects(
+    level: &Level,
     pos: BlockPos,
-    player: u128,
-    payment: &mut crate::item::ItemStack,
+    payment: &crate::item::ItemStack,
     primary: Option<i32>,
     secondary: Option<i32>,
-) -> bool {
-    if payment.is_empty() {
-        return false;
-    }
-    let mut primary = primary.and_then(MobEffect::from_id);
-    let mut secondary = secondary.and_then(MobEffect::from_id);
+) -> Option<(Option<MobEffect>, Option<MobEffect>)> {
+    let (primary, secondary) = (
+        primary.and_then(MobEffect::from_id),
+        secondary.and_then(MobEffect::from_id),
+    );
     let Some(BlockEntity::Beacon(b)) = level.block_entity(pos) else {
-        return false;
+        return None;
     };
-    if !validate_effects(primary, secondary, b.levels) {
-        return false;
-    }
-    // Paper's `PlayerChangeBeaconEffectEvent`: cancelled, nothing changes and the payment
-    // stays; plugins may change the powers and keep the payment.
-    let mut consume = true;
-    if let Some(hooks) = level.hooks_for(crate::hooks::EventKind::BeaconEffect) {
-        let (p, s) = (primary.map(MobEffect::key), secondary.map(MobEffect::key));
-        let Some((p, s, c)) = crate::inventory_events::beacon_effect(
-            &*hooks,
-            player,
-            pos,
-            p.as_deref(),
-            s.as_deref(),
-        ) else {
-            return true;
-        };
-        primary = p.as_deref().and_then(MobEffect::by_name);
-        secondary = s.as_deref().and_then(MobEffect::by_name);
-        consume = c;
-    }
+    (!payment.is_empty() && validate_effects(primary, secondary, b.levels))
+        .then_some((primary, secondary))
+}
+
+/// `beaconData.set` of both powers: `filterEffect` keeps only beacon powers; setting the
+/// primary power plays the selection sound while the beam shines. `false` when the beacon is
+/// gone.
+pub fn set_effects(
+    level: &mut Level,
+    pos: BlockPos,
+    primary: Option<MobEffect>,
+    secondary: Option<MobEffect>,
+) -> bool {
     let Some(BlockEntity::Beacon(b)) = level.block_entity_mut(pos) else {
         return false;
     };
-    // `beaconData.set`: `filterEffect` keeps only beacon powers; setting the primary power
-    // plays the selection sound while the beam shines.
     let beam = b.beam_sections > 0;
     b.primary = filter(primary);
     b.secondary = filter(secondary);
     if beam {
-        play(level, pos, "minecraft:block.beacon.power_select");
-    }
-    if consume {
-        payment.shrink(1);
+        play(level, pos, names::sound_event::BLOCK_BEACON_POWER_SELECT);
     }
     level.block_entity_changed(pos);
     true
 }
 
-/// `BeaconBlockEntity.setRemoved`: the deactivation sound.
+/// `BeaconBlockEntity.setRemoved`: the deactivation event, also of a beacon that never shone
+/// (as Paper), with the block that took its place; then the sound.
 pub fn removed(level: &mut Level, pos: BlockPos) {
-    if matches!(level.block_entity(pos), Some(BlockEntity::Beacon(b)) if b.levels > 0) {
-        super::hook_events::fire(level, crate::hooks::EventKind::BeaconDeactivate, |base| {
-            crate::hooks::Event {
-                pos,
-                state: Some(level.block(pos)),
-                ..base
-            }
-        });
+    if level
+        .hooks_for(crate::hooks::EventKind::BeaconDeactivate)
+        .is_some()
+    {
+        // The handlers may read the new block's data, which comes later otherwise.
+        level.block_entity_placed(level.block(pos), pos);
     }
-    play(level, pos, "minecraft:block.beacon.deactivate");
+    super::hook_events::fire(level, crate::hooks::EventKind::BeaconDeactivate, |base| {
+        crate::hooks::Event {
+            pos,
+            state: Some(level.block(pos)),
+            ..base
+        }
+    });
+    play(level, pos, names::sound_event::BLOCK_BEACON_DEACTIVATE);
 }
 
 impl Conduit {
@@ -486,9 +476,9 @@ pub fn conduit_tick(level: &mut Level, pos: BlockPos, _state: BlockState) {
         c.frame = frame.unwrap_or(0);
         if active != c.active {
             let sound = if active {
-                "minecraft:block.conduit.activate"
+                names::sound_event::BLOCK_CONDUIT_ACTIVATE
             } else {
-                "minecraft:block.conduit.deactivate"
+                names::sound_event::BLOCK_CONDUIT_DEACTIVATE
             };
             play(level, pos, sound);
         }
@@ -501,12 +491,12 @@ pub fn conduit_tick(level: &mut Level, pos: BlockPos, _state: BlockState) {
     }
     if c.active {
         if game_time % 80 == 0 {
-            play(level, pos, "minecraft:block.conduit.ambient");
+            play(level, pos, names::sound_event::BLOCK_CONDUIT_AMBIENT);
         }
         if game_time > c.next_ambient {
             let extra = level.random().next_int_bounded(40);
             c.next_ambient = game_time + 60 + i64::from(extra);
-            play(level, pos, "minecraft:block.conduit.ambient.short");
+            play(level, pos, names::sound_event::BLOCK_CONDUIT_AMBIENT_SHORT);
         }
     }
     if let Some(BlockEntity::Conduit(slot)) = level.block_entity_mut(pos) {
@@ -676,9 +666,9 @@ fn conduit_attack(level: &mut Level, pos: BlockPos, c: &mut Conduit) {
     if let Some(id) = target
         && let Some(p) = level.entities.store.get(id).map(|e| e.pos())
     {
-        let sound = crate::block::sound_id("minecraft:block.conduit.attack.target");
+        let sound = crate::block::sound_id(names::sound_event::BLOCK_CONDUIT_ATTACK_TARGET);
         level.play_sound(None, p.x, p.y, p.z, sound, SOUND_BLOCKS, 1.0, 1.0);
-        level.output().magic_hurts.push((id, 4.0));
+        level.output().magic_hurts.push((pos, id, 4.0));
     }
     c.target = target.and_then(|id| level.entities.store.get(id).map(|e| e.uuid()));
     if c.target != previous {

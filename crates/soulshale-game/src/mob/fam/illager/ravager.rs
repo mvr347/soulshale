@@ -2,6 +2,7 @@
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::super::super::common;
@@ -85,7 +86,7 @@ pub fn ai_step(t: &mut Tick<'_, '_>) {
         // `stunEffect` rolls its particles.
         let _ = t.mob().random.next_int_bounded(6);
         if st(t.mob_ref()).stunned_tick == 0 {
-            sound(t, "minecraft:entity.ravager.roar", 1.0, 1.0);
+            sound(t, names::sound_event::ENTITY_RAVAGER_ROAR, 1.0, 1.0);
             st_mut(t.mob()).roar_tick = 20;
         }
     }
@@ -151,7 +152,7 @@ pub fn blocked_by_item(t: &mut Tick<'_, '_>, defender: EntityId) {
     }
     if t.mob().random.next_double() < 0.5 {
         st_mut(t.mob()).stunned_tick = 40;
-        sound(t, "minecraft:entity.ravager.stunned", 1.0, 1.0);
+        sound(t, names::sound_event::ENTITY_RAVAGER_STUNNED, 1.0, 1.0);
         let id = t.id;
         living::entity_event(t, id, 39);
         // `defender.push(this)`.
@@ -170,12 +171,12 @@ pub fn blocked_by_item(t: &mut Tick<'_, '_>, defender: EntityId) {
             za = za * pow * f64::from(0.05_f32);
             if let Some(mut e) = t.ents.store.get_mut(defender) {
                 let v = e.as_ref().velocity();
-                e.set_velocity(Vec3::new(v.x - xa, v.y, v.z - za));
+                e.set_velocity(Vec3::new(v.x - xa, v.y + 0.0, v.z - za));
                 e.set_flags(EntityFlags::HAS_IMPULSE, true);
             }
             if t.ents.passengers_of(id).is_empty() {
                 let v = t.velocity();
-                t.set_velocity(Vec3::new(v.x + xa, v.y, v.z + za));
+                t.set_velocity(Vec3::new(v.x + xa, v.y + 0.0, v.z + za));
                 t.core_mut().set_flags(EntityFlags::HAS_IMPULSE, true);
             }
         }
@@ -207,6 +208,6 @@ pub fn do_hurt_target(t: &mut Tick<'_, '_>, target: EntityId) -> bool {
     st_mut(t.mob()).attack_tick = 10;
     let id = t.id;
     living::entity_event(t, id, 4);
-    sound(t, "minecraft:entity.ravager.attack", 1.0, 1.0);
+    sound(t, names::sound_event::ENTITY_RAVAGER_ATTACK, 1.0, 1.0);
     combat::base_mob_attack(t.level.game_data(), t, target)
 }

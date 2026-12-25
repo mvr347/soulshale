@@ -1,4 +1,5 @@
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::block::BlockState;
 use soulshale_gamedata::explosion::{BlockInteraction, ExplosionLook};
 use soulshale_world::entity::EntityId;
 
@@ -13,6 +14,12 @@ pub(crate) struct PendingBlast {
     pub(crate) radius: f32,
     pub(crate) center: Vec3,
     pub(crate) fire: bool,
+    /// The block that exploded, as it was.
+    pub(crate) block: Option<(BlockPos, BlockState)>,
+    /// The source leaves the level once this explosion is over ([`Level::despawn_exploded`]).
+    ///
+    /// [`Level::despawn_exploded`]: crate::state::Level::despawn_exploded
+    pub(crate) source_leaves: bool,
 }
 
 /// Reused buffers of a level's explosions and the per-tick exposure cache.
@@ -70,6 +77,8 @@ pub struct ExplosionHurt {
     pub wind: bool,
     /// `badRespawnPointExplosion` instead of `explosion`.
     pub bad_respawn_point: bool,
+    /// The block that exploded, as it was.
+    pub block: Option<(BlockPos, BlockState)>,
     /// The damage type of an enchantment's explosion, see [`ExplosionStyle::damage`].
     pub damage: Option<(soulshale_item::damage::DamageKind, bool)>,
     /// The dragon part hit (`EnderDragonPart.hurtServer`), when `target` is a dragon hit

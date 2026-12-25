@@ -8,6 +8,7 @@
 )]
 
 use crate::actions::{ArmorStand, ExperienceOrbActions, Game};
+use soulshale_data::names;
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{Aabb, BlockPos, Vec3};
@@ -18,10 +19,12 @@ use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{EntityFlags, EntityId, NewEntity, Rotation};
 
 use super::{MobContext, Tick, atan2_deg};
+use crate::hook_events::Shot;
 use crate::output::play_sound;
 use crate::state::Entities;
 use crate::state::Level;
 use crate::state::context::Env;
+use crate::state::motion::FluidTracking;
 
 mod spawned;
 use spawned::queue_projectile_spawned;
@@ -36,6 +39,18 @@ pub mod plugin_hit;
 /// Whether `kind` is an arrow (`Arrow` or `SpectralArrow`).
 pub fn is_arrow_kind(kind: soulshale_data::entity::EntityTypeId) -> bool {
     kind == entity_ids::ARROW || kind == entity_ids::SPECTRAL_ARROW
+}
+
+/// Whether `kind` is a `Projectile` (arrows, tridents, thrown items and potions, fireballs,
+/// skulls, wind charges, llama spit, shulker bullets, fishing hooks, fireworks): Paper fires
+/// `ProjectileLaunchEvent` when one is added to the world.
+pub fn is_projectile_kind(kind: soulshale_data::entity::EntityTypeId) -> bool {
+    use crate::mob::missile::MissileKind;
+    is_arrow_kind(kind)
+        || kind == entity_ids::WITHER_SKULL
+        || kind == entity_ids::DRAGON_FIREBALL
+        || MissileKind::of(kind)
+            .is_some_and(|k| !matches!(k, MissileKind::EvokerFangs | MissileKind::EyeOfEnder))
 }
 
 pub use crate::state::mob::projectile::{ArrowData, StuckArrows};
@@ -64,9 +79,8 @@ impl ArrowData {
             random_state,
             knockback: 0.0,
             fire: 0,
-            touching_water: false,
-            fluid_tracked: false,
-            item,
+            fluids: FluidTracking::default(),
+            item: crate::state::cut::Tracked::new(item),
             in_ground_time: 0,
             spectral_duration: 200,
             has_been_shot: false,
@@ -74,7 +88,7 @@ impl ArrowData {
             pierced: Vec::new(),
             pierced_killed: Vec::new(),
             crossbow_sound: false,
-            weapon: None,
+            weapon: crate::state::cut::Tracked::new(None),
             last_deflected: None,
         }
     }
@@ -102,7 +116,7 @@ pub fn arrow_of(
 ) -> (soulshale_data::entity::EntityTypeId, crate::item::ItemStack) {
     let mut item = ammo.clone();
     item.count = 1;
-    let kind = if crate::item::item_id(ammo).name() == "minecraft:spectral_arrow" {
+    let kind = if crate::item::item_id(ammo).name() == names::item::SPECTRAL_ARROW {
         entity_ids::SPECTRAL_ARROW
     } else {
         entity_ids::ARROW
@@ -154,9 +168,10 @@ pub fn shoot(
 /// `BowItem.releaseUsing` / `ProjectileWeaponItem.shoot` of one arrow: spawns it at `start`
 /// flying along `dir` with `power` and `uncertainty`, fired from `weapon` (Flame sets it on
 /// fire; Power and Punch apply at the hit), with the shooter's `movement` added after the
-/// spread (`shootFromRotation`). Dispensers and other shooters use it too. An
-/// `owner` shooting a `weapon` asks Bukkit's `EntityShootBowEvent` first: `None` when a plugin
-/// cancelled the shot.
+/// spread (`shootFromRotation`). Dispensers and other shooters use it too. An `owner` shooting
+/// a `weapon` asks Bukkit's `EntityShootBowEvent` first, with the force that comes with the
+/// weapon (a bow's draw, not the arrow's speed). `crossbow`: the pierce level of a crossbow's
+/// arrow.
 #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub fn shoot_arrow(
     seeds: &crate::seeds::Seeds,
@@ -168,11 +183,13 @@ pub fn shoot_arrow(
     dir: Vec3,
     (power, uncertainty, movement): (f32, f32, Vec3),
     owner: Option<EntityId>,
-    weapon: Option<&crate::item::ItemStack>,
+    weapon: Option<(&crate::item::ItemStack, f32)>,
     ammo: &crate::item::ItemStack,
     crit: bool,
     pickup: u8,
-) -> Option<EntityId> {
+    crossbow: Option<u8>,
+) -> Shot {
+    let (weapon, force) = weapon.map_or((None, 0.0), |(w, force)| (Some(w), force));
     // The arrow's own random (its constructor), then `shoot` draws the spread from it.
     let mut own = LegacyRandom::new(crate::seeds::new_entity_seed(seeds));
     let uuid = crate::seeds::new_uuid(seeds);
@@ -181,37 +198,74 @@ pub fn shoot_arrow(
     let (kind, item) = arrow_of(ammo);
     let mut data = ArrowData::shot(owner, 2.0, pickup, own.state(), item);
     data.crit = crit;
-    data.weapon = weapon.cloned();
-    if let Some(w) = weapon {
-        // Flame (`onProjectileSpawned`); Power and Punch apply at the hit.
-        if super::attack::combat_data(game_data)
-            .enchants
-            .projectile_ignite(w)
-            .is_some()
-        {
-            // `igniteForSeconds(100)`.
-            data.fire = 2000;
-        }
-    }
-    if let (Some(owner), Some(weapon)) = (owner, weapon)
-        && !crate::hook_events::shoot_bow_of(ents, owner, weapon, ammo, (uuid, kind.name()), power)
-    {
-        return None;
+    *data.weapon = weapon.cloned();
+    if let Some(pierce) = crossbow {
+        data.pierce_level = pierce;
+        data.crossbow_sound = true;
     }
     let mut new = NewEntity::new(kind, network_ids.next(), uuid, start);
     new.velocity = velocity;
     new.rot = rot;
     new.flags = EntityFlags::HAS_IMPULSE;
-    if data.fire > 0 {
-        new.flags.set(EntityFlags::ON_FIRE, true);
+    let id = ents.make_arrow(new, data);
+    let shot = shoot_made(ents, level, id, owner, weapon.map(|w| (w, force)), ammo);
+    if shot == Shot::Flies(id) {
+        flame(game_data, ents, id, weapon);
+        queue_projectile_spawned(game_data, ents, id, ammo, weapon);
     }
-    let id = ents.spawn_arrow(new, data);
-    ents.launched(level, id, owner);
-    queue_projectile_spawned(game_data, ents, id, ammo, weapon);
-    Some(id)
+    shot
 }
 
-/// `AbstractSkeleton.performRangedAttack`.
+/// The shot of the projectile `id`, made but not added: Bukkit's `EntityShootBowEvent` of an
+/// `owner` with a `weapon` (and its force), then `Projectile.spawnProjectile`.
+pub(crate) fn shoot_made(
+    ents: &mut Entities,
+    level: Option<&Level>,
+    id: EntityId,
+    owner: Option<EntityId>,
+    weapon: Option<(&crate::item::ItemStack, f32)>,
+    ammo: &crate::item::ItemStack,
+) -> Shot {
+    if let (Some(owner), Some((weapon, force))) = (owner, weapon) {
+        let shot = crate::hook_events::shoot_bow_of(ents, level, owner, weapon, ammo, id, force);
+        if shot != Shot::Flies(id) {
+            return shot;
+        }
+    }
+    crate::gameplay_actions::added_to_world(ents, id);
+    if ents.launched(level, id, owner) {
+        Shot::Flies(id)
+    } else {
+        Shot::Removed
+    }
+}
+
+/// Flame of `weapon` on the arrow `id` just added (`onProjectileSpawned`); Power and Punch
+/// apply at the hit.
+fn flame(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    id: EntityId,
+    weapon: Option<&crate::item::ItemStack>,
+) {
+    if weapon.is_none_or(|w| {
+        super::attack::combat_data(game_data)
+            .enchants
+            .projectile_ignite(w)
+            .is_none()
+    }) {
+        return;
+    }
+    if let Some(a) = ents.arrow_mut(id) {
+        // `igniteForSeconds(100)`.
+        a.fire = a.fire.max(2000);
+    }
+    if let Some(mut e) = ents.store.get_mut(id) {
+        e.set_flags(EntityFlags::ON_FIRE, true);
+    }
+}
+
+/// `AbstractSkeleton.performRangedAttack` with the bow's draw `power`.
 pub fn skeleton_shoot(t: &mut Tick<'_, '_>, target: EntityId, power: f32) {
     let Some(o) = t.other(target) else {
         return;
@@ -306,23 +360,7 @@ pub fn skeleton_shoot(t: &mut Tick<'_, '_>, target: EntityId, power: f32) {
     // `igniteForSeconds(100)` of the wither skeleton's arrow.
     data.fire = if fire { 2000 } else { 0 };
     data.pierce_level = u8::try_from(pierce.clamp(0, 127)).unwrap_or(0);
-    if let Some(w) = &weapon {
-        // Flame (`onProjectileSpawned`); Power and Punch apply at the hit.
-        if super::attack::combat_data(t.level.game_data())
-            .enchants
-            .projectile_ignite(w)
-            .is_some()
-        {
-            // `igniteForSeconds(100)`.
-            data.fire = 2000;
-        }
-    }
-    if let Some(w) = &weapon
-        && !crate::hook_events::shoot_bow_of(t.ents, id, w, &ammo, (uuid, kind.name()), 1.6)
-    {
-        return;
-    }
-    data.weapon = weapon;
+    (*data.weapon).clone_from(&weapon);
     let mut new = NewEntity::new(kind, t.level.network_ids().next(), uuid, start);
     new.velocity = velocity;
     new.rot = rot;
@@ -330,14 +368,26 @@ pub fn skeleton_shoot(t: &mut Tick<'_, '_>, target: EntityId, power: f32) {
     if data.fire > 0 {
         new.flags.set(EntityFlags::ON_FIRE, true);
     }
-    let arrow = t.ents.spawn_arrow(new, data);
-    t.ents.launched(Some(t.level), arrow, Some(id));
-    let weapon = t.ents.arrow(arrow).and_then(|a| a.weapon.clone());
-    queue_projectile_spawned(t.level.game_data(), t.ents, arrow, &ammo, weapon.as_ref());
-    run_projectile_spawned(t.level, t.ents, t.env, t.cx);
+    let arrow = t.ents.make_arrow(new, data);
+    let shot = shoot_made(
+        t.ents,
+        Some(t.level),
+        arrow,
+        Some(id),
+        weapon.as_ref().map(|w| (w, power)),
+        &ammo,
+    );
+    if shot == Shot::Cancelled {
+        return;
+    }
+    if shot == Shot::Flies(arrow) {
+        flame(t.level.game_data(), t.ents, arrow, weapon.as_ref());
+        queue_projectile_spawned(t.level.game_data(), t.ents, arrow, &ammo, weapon.as_ref());
+        run_projectile_spawned(t.level, t.ents, t.env, t.cx);
+    }
     let m = t.mob();
     let pitch = 1.0 / (m.random.next_float() * 0.4 + 0.8);
-    super::kinds::play_sound(t, "minecraft:entity.skeleton.shoot", 1.0, pitch);
+    super::kinds::play_sound(t, names::sound_event::ENTITY_SKELETON_SHOOT, 1.0, pitch);
 }
 
 /// `Entity.canBeHitByProjectile` (alive and `isPickable`): living entities but marker armor
@@ -433,12 +483,30 @@ pub fn outside_owner_range(ents: &Entities, owner: Option<EntityId>, probe: &Aab
 }
 
 impl StuckArrows {
-    /// The countdowns of `LivingEntity.tick`: one arrow, then one stinger falls out after
-    /// `20 * (30 - count)` ticks. Returns whether a count changed.
-    pub fn tick(&mut self) -> bool {
-        let arrows = Self::countdown(&mut self.count, &mut self.remove_time);
-        let stingers = Self::countdown(&mut self.stingers, &mut self.remove_stinger_time);
-        arrows || stingers
+    /// The arrows' countdown of `LivingEntity.tick`: one arrow falls out after
+    /// `20 * (30 - count)` ticks. Returns the count it is about to go to (`setArrowCount`,
+    /// [`Self::set_arrows`]); the count itself stays.
+    pub fn tick_arrows(&mut self) -> Option<i32> {
+        let mut count = self.count;
+        Self::countdown(&mut count, &mut self.remove_time).then_some(count)
+    }
+
+    /// The stingers' countdown of `LivingEntity.tick`, after the arrows'. Returns whether the
+    /// count changed.
+    pub fn tick_stingers(&mut self) -> bool {
+        Self::countdown(&mut self.stingers, &mut self.remove_stinger_time)
+    }
+
+    /// `setArrowCount` with what its event decided (`None`: cancelled). Returns whether the
+    /// count changed.
+    pub fn set_arrows(&mut self, count: Option<i32>) -> bool {
+        match count {
+            Some(count) if count != self.count => {
+                self.count = count;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Nothing stuck and no countdown a plugin set.
@@ -446,12 +514,12 @@ impl StuckArrows {
         *self == StuckArrows::default()
     }
 
-    fn countdown(count: &mut u16, time: &mut i16) -> bool {
+    fn countdown(count: &mut i32, time: &mut i16) -> bool {
         if *count == 0 {
             return false;
         }
         if *time <= 0 {
-            *time = 20 * (30 - i16::try_from(*count).unwrap_or(i16::MAX).min(30));
+            *time = 20 * (30 - i16::try_from((*count).min(30)).unwrap_or(30));
         }
         *time -= 1;
         if *time <= 0 {
@@ -479,17 +547,29 @@ pub fn add_stinger(ents: &mut Entities, id: EntityId) {
     }
 }
 
-/// `setArrowCount(getArrowCount() + 1)` of a living entity.
-fn add_stuck_arrow(ents: &mut Entities, id: EntityId) {
-    if ents.mob(id).is_some() {
-        if let Some(kinds) = ents.kinds_of_mut(id) {
-            let a = kinds.stuck_arrows.entry(id).or_default();
-            a.count = a.count.saturating_add(1);
-        }
-    } else if let Some(p) = ents.player_mut(id) {
-        p.survival.arrows.count = p.survival.arrows.count.saturating_add(1);
+/// `setArrowCount(getArrowCount() + 1)` of a living entity, with Bukkit's
+/// `ArrowBodyCountChangeEvent`.
+fn add_stuck_arrow(level: &Level, ents: &mut Entities, id: EntityId) {
+    let old = if ents.mob(id).is_some() {
+        ents.kinds_of(id)
+            .and_then(|k| k.stuck_arrows.get(&id))
+            .map_or(0, |a| a.count)
+    } else if let Some(p) = ents.player(id) {
+        p.survival.arrows.count
     } else {
         return;
+    };
+    let new = old.saturating_add(1);
+    let new = crate::gameplay_actions::arrow_body_count_of(level, ents, id, old, new);
+    let Some(new) = new.filter(|&new| new != old) else {
+        return;
+    };
+    if ents.mob(id).is_some() {
+        if let Some(kinds) = ents.kinds_of_mut(id) {
+            kinds.stuck_arrows.entry(id).or_default().count = new;
+        }
+    } else if let Some(p) = ents.player_mut(id) {
+        p.survival.arrows.count = new;
     }
     if let Some(mut e) = ents.store.get_mut(id) {
         e.mark_data_dirty();
@@ -527,17 +607,32 @@ pub fn inside_blocks(
     });
 }
 
-/// `Entity.baseTick` updates fluid contact and applies currents after flight.
-pub(super) fn flight_fluids(
+/// `Entity.updateFluidInteraction` of a projectile whose box is `aabb`: falling into water
+/// splashes (`doWaterSplashEffect`, with draws from its own random), then flowing water and
+/// lava push it unless it is not `pushed` (`isPushedByFluid`: an arrow in the ground).
+#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
+pub fn flight_fluids(
     level: &Level,
-    aabb: Aabb,
-    pos: Vec3,
+    env: &mut Env<'_>,
+    (id, kind): (EntityId, soulshale_data::entity::EntityTypeId),
+    (pos, aabb): (Vec3, Aabb),
     velocity: &mut Vec3,
-    was_tracked: bool,
+    fluids: &mut FluidTracking,
+    random: &mut LegacyRandom,
     pushed: bool,
-) -> (bool, bool) {
+) {
     let (contact, currents) =
         super::living::fluid_currents(level, crate::survival::blocks::fluid_facts(), aabb, pos);
+    let was_tracked = fluids.tracked;
+    if fluids.update(&contact) {
+        let splash = super::living::water_splash_draws(random, *velocity, kind.info().width, 0.2);
+        let source = if kind == entity_ids::SHULKER_BULLET {
+            SoundSource::Hostile
+        } else {
+            SoundSource::Neutral
+        };
+        super::living::splash_effects(env.out, env.seeds, id, pos, source, splash);
+    }
     if pushed {
         *velocity = currents.apply(
             *velocity,
@@ -546,7 +641,45 @@ pub(super) fn flight_fluids(
             Game::lava_current_scale(level),
         );
     }
-    (contact.in_water(), contact.tracked())
+}
+
+/// [`flight_fluids`] of a projectile where it is now in the store, with the state of its own
+/// random.
+pub fn stored_flight_fluids(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    id: EntityId,
+    (mut fluids, random_state): (FluidTracking, i64),
+    pushed: bool,
+) -> (FluidTracking, i64) {
+    let Some(e) = ents.store.get(id) else {
+        return (fluids, random_state);
+    };
+    let (kind, pos, old) = (e.kind(), e.pos(), e.velocity());
+    let mut aabb = e.aabb();
+    if kind == entity_ids::WIND_CHARGE || kind == entity_ids::BREEZE_WIND_CHARGE {
+        // `AbstractWindCharge.makeBoundingBox`: around the charge, not on top of its position.
+        aabb = aabb.offset(0.0, -f64::from(0.15_f32), 0.0);
+    }
+    let mut velocity = old;
+    let mut random = LegacyRandom::from_state(random_state);
+    flight_fluids(
+        level,
+        env,
+        (id, kind),
+        (pos, aabb),
+        &mut velocity,
+        &mut fluids,
+        &mut random,
+        pushed,
+    );
+    if velocity != old
+        && let Some(mut e) = ents.store.get_mut(id)
+    {
+        e.set_velocity(velocity);
+    }
+    (fluids, random.state())
 }
 
 pub use crate::state::mob::projectile::BubbleDrag;
@@ -556,6 +689,7 @@ pub use crate::state::mob::projectile::BubbleDrag;
 /// `None`, those in its box (`ThrowableProjectile.handleFirstTickBubbleColumn`). Each pushes the
 /// motion up or down, more on the column's top (`onAboveBubbleColumn`, with splash and bubble
 /// particles drawn from the level's `random`) than inside it (`onInsideBubbleColumn`).
+/// On the way it also keeps the throwable's `fallDistance` ([`update_fall`]).
 pub fn bubble_columns(
     level: &Level,
     ents: &mut Entities,
@@ -567,11 +701,14 @@ pub fn bubble_columns(
 ) {
     use soulshale_base::math::floor;
     use soulshale_data::block::ids::BUBBLE_COLUMN;
+    let fast_fall = fall_distance(ents, id).is_some_and(|f| *f > 2.5);
     let Some(e) = ents.store.get(id) else {
         return;
     };
     let (pos, dims, aabb) = (e.pos(), e.dims(), e.aabb());
     let mut v = e.velocity();
+    // `resetFallDistance` on the way: bubble columns, powder snow and cobwebs (`entityInside`).
+    let mut fall_reset = false;
     let bubble =
         |at: BlockPos, down: bool, v: &mut Vec3, random: &mut LegacyRandom, cx: &mut MobContext| {
             let above = level.block(BlockPos::new(at.x, at.y + 1, at.z));
@@ -599,10 +736,11 @@ pub fn bubble_columns(
                 blocks: &view,
                 facts: None,
                 dims,
-                fast_fall: false,
+                fast_fall,
             };
             walker.walk(&way, |cell| {
                 if cell.in_block && cell.precise && cell.state.block() == BUBBLE_COLUMN {
+                    fall_reset = true;
                     bubble(cell.pos, drag_down(cell.state), &mut v, random, cx);
                 } else if cell.in_block
                     && cell.state.block() == soulshale_data::block::ids::HONEY_BLOCK
@@ -611,10 +749,16 @@ pub fn bubble_columns(
                 } else if cell.in_block
                     && cell.state.block() == soulshale_data::block::ids::POWDER_SNOW
                 {
+                    fall_reset = true;
                     snowflakes(random, cx, pos, v, cell.pos.y);
+                } else if cell.in_block && cell.state.block() == soulshale_data::block::ids::COBWEB
+                {
+                    fall_reset = true;
                 }
                 true
             });
+            // `onInsideBlock`: the centre passes a `#fall_damage_resetting` block.
+            fall_reset |= super::physics::passes_fall_resetting(level, from, pos);
         }
         None => {
             // `findBlocksIn(getBoundingBox())`: Y, then Z, then X.
@@ -624,6 +768,7 @@ pub fn bubble_columns(
                         let at = BlockPos::new(x, y, z);
                         let state = level.block(at);
                         if state.block() == BUBBLE_COLUMN {
+                            fall_reset = true;
                             bubble(at, drag_down(state), &mut v, random, cx);
                         }
                     }
@@ -635,6 +780,46 @@ pub fn bubble_columns(
         && let Some(mut entity) = ents.store.get_mut(id)
     {
         entity.set_velocity(v);
+    }
+    update_fall(ents, id, from.map(|from| pos.y - from.y), fall_reset);
+}
+
+/// `fallDistance` of a throwable (a missile or a thrown potion).
+fn fall_distance(ents: &mut Entities, id: EntityId) -> Option<&mut f64> {
+    if ents.missile(id).is_some() {
+        return ents.missile_mut(id).map(|d| &mut d.fall_distance);
+    }
+    match ents.special_mut(id)? {
+        crate::mob::boss::special::SpecialData::ThrownPotion(p) => Some(&mut p.fall_distance),
+        _ => None,
+    }
+}
+
+/// `applyEffectsFromBlocks`' `updateFallDistanceAndCheckFallDamage` of a throwable that moved
+/// `from` by `fall_y` (`None`: it did not move): a reset on the way ends the fall before this
+/// move adds to it; water the last `baseTick` saw ends it (`getFallDistanceMultiplier`).
+/// Throwables never stand on the ground, so they never land.
+fn update_fall(ents: &mut Entities, id: EntityId, moved: Option<f64>, reset: bool) {
+    let water = match ents.missile(id) {
+        Some(d) => d.fluids.in_water,
+        None => matches!(
+            ents.special(id),
+            Some(crate::mob::boss::special::SpecialData::ThrownPotion(p)) if p.fluids.in_water
+        ),
+    };
+    let Some(fall) = fall_distance(ents, id) else {
+        return;
+    };
+    if reset {
+        *fall = 0.0;
+    }
+    if let Some(y) = moved
+        && y < 0.0
+    {
+        *fall -= y;
+    }
+    if water {
+        *fall = 0.0;
     }
 }
 
@@ -656,10 +841,10 @@ fn bubble_column_particles(random: &mut LegacyRandom, cx: &mut MobContext, pos: 
     let (x, y, z) = (f64::from(pos.x), f64::from(pos.y + 1), f64::from(pos.z));
     for _ in 0..2 {
         let at = Vec3::new(x + random.next_double(), y, z + random.next_double());
-        cx.send_particles(simple("minecraft:splash"), at, 1, Vec3::ZERO, 1.0);
+        cx.send_particles(simple(names::particle_type::SPLASH), at, 1, Vec3::ZERO, 1.0);
         let at = Vec3::new(x + random.next_double(), y, z + random.next_double());
         cx.send_particles(
-            simple("minecraft:bubble"),
+            simple(names::particle_type::BUBBLE),
             at,
             1,
             Vec3::new(0.0, 0.01, 0.0),
@@ -683,15 +868,16 @@ fn in_rain(level: &Level, pos: Vec3) -> bool {
 /// The fire part of an arrow's `applyEffectsFromBlocks` on the way `from` → `to`: fire blocks
 /// (`BaseFireBlock.fireIgnite`) and lava (`lavaIgnite`) set it burning, water and powder snow
 /// (`EXTINGUISH`) and rain put it out with the extinguish sound (from the arrow's random);
-/// behind Paper's `EntityInsideBlockEvent` where `veto` is set.
+/// behind Paper's `EntityInsideBlockEvent`. A burning arrow melts the powder snow and lowers
+/// the cauldron it goes out in where it may (`Projectile.mayInteract`).
 fn fire_effects(
-    level: &Level,
+    (level, ents): (&Level, &Entities),
+    id: EntityId,
     a: &mut ArrowData,
     random: &mut LegacyRandom,
     env: &mut Env<'_>,
     cx: &mut MobContext,
     (start_box, from, to, v): (Aabb, Vec3, Vec3, Vec3),
-    veto: Option<impl Fn(&crate::survival::inside::Cell) -> bool>,
 ) {
     let facts = crate::survival::blocks::fluid_facts();
     let dims = soulshale_world::entity::Dimensions {
@@ -706,7 +892,7 @@ fn fire_effects(
         (dims, false),
         &way,
         None,
-        veto,
+        crate::gameplay_actions::inside_veto_of(level, ents, id),
         |cell| {
             if cell.state.block() == soulshale_data::block::ids::POWDER_SNOW {
                 snowflakes(env.random, cx, to, v, cell.pos.y);
@@ -717,6 +903,13 @@ fn fire_effects(
         return;
     }
     let previous = a.fire;
+    let griefing = env.rules.bool(crate::rules::Rule::MOB_GRIEFING);
+    let owner = a.owner;
+    let may_interact = |pos: BlockPos| match owner {
+        Some(o) if ents.player(o).is_some() => level.may_interact(o, pos),
+        Some(_) => griefing,
+        None => true,
+    };
     for step in inside.steps() {
         if step.fire.is_some() {
             if a.fire < 0 {
@@ -730,6 +923,22 @@ fn fire_effects(
             a.fire = a.fire.max(300);
         }
         if step.extinguish {
+            if a.fire > 0 {
+                if let Some(snow) = step.melt_snow
+                    && griefing
+                    && may_interact(snow)
+                    && crate::hook_events::change_block_of(level, ents, id, snow, BlockState::AIR)
+                {
+                    cx.actions
+                        .push(super::WorldAction::DestroyBlock(snow, false));
+                }
+                if let Some(cauldron) = step.cauldron
+                    && may_interact(cauldron)
+                {
+                    cx.actions
+                        .push(super::WorldAction::BurningInCauldron(cauldron));
+                }
+            }
             a.fire = a.fire.min(0);
         }
     }
@@ -743,7 +952,7 @@ fn fire_effects(
             env.out,
             None,
             to,
-            "minecraft:entity.generic.extinguish_fire",
+            names::sound_event::ENTITY_GENERIC_EXTINGUISH_FIRE,
             SoundSource::Neutral,
             0.7,
             pitch,
@@ -769,10 +978,21 @@ pub fn is_arrow_or_wind_charge(ents: &Entities, id: EntityId) -> bool {
 
 fn hit_sound(a: &ArrowData) -> &'static str {
     if a.crossbow_sound {
-        "minecraft:item.crossbow.hit"
+        names::sound_event::ITEM_CROSSBOW_HIT
     } else {
-        "minecraft:entity.arrow.hit"
+        names::sound_event::ENTITY_ARROW_HIT
     }
+}
+
+/// `ProjectileUtil.rotateTowardsMovement(this, 0.2F)` of fireballs, wither skulls and wind charges:
+/// other angles than those of an arrow's flight ([`lerp_rotation`]).
+pub fn rotate_towards_movement(rot: &mut Rotation, v: Vec3) {
+    if v.x * v.x + v.y * v.y + v.z * v.z == 0.0 {
+        return;
+    }
+    let horizontal = (v.x * v.x + v.z * v.z).sqrt();
+    rot.y_rot = lerp_rotation(rot.y_rot, atan2_deg(v.z, v.x) as f32 + 90.0);
+    rot.x_rot = lerp_rotation(rot.x_rot, atan2_deg(horizontal, v.y) as f32 - 90.0);
 }
 
 /// `Projectile.lerpRotation`.
@@ -824,8 +1044,8 @@ fn weapon_hit_values(
     ents: &crate::state::Entities,
     env: &mut crate::state::context::Env<'_>,
     weapon: &crate::item::ItemStack,
-    kind: soulshale_data::entity::EntityTypeId,
-    owner: EntityId,
+    source: &crate::state::damage::DamageSource,
+    pos: Vec3,
     target: EntityId,
     base_damage: f64,
 ) -> (f64, f32) {
@@ -834,24 +1054,18 @@ fn weapon_hit_values(
         &soulshale_gamedata::enchant::Enchantments,
         &dyn soulshale_gamedata::predicate::EntityTags,
     ) = (&combat.enchants, combat);
-    let arrow = soulshale_gamedata::predicate::EntityFacts {
-        kind: Some(kind),
-        ..soulshale_gamedata::predicate::EntityFacts::default()
-    };
-    let cx = soulshale_gamedata::enchant::EnchantContext {
-        types: env.types,
-        tags,
-        this: super::attack::facts(env.data, ents, target),
-        attacker: super::attack::facts(env.data, ents, owner),
-        direct_attacker: Some(arrow),
-        attacking_player: None,
-        source: None,
-        raining: false,
-        thundering: false,
-        location: None,
-        enchantment_active: None,
-        block_state: None,
-    };
+    if enchants.of(weapon).next().is_none() {
+        return (f64::from(base_damage as f32), 0.0);
+    }
+    let world = crate::loot::EnchantWorld::new(env.level, ents);
+    let mut cx = super::attack::damage_context(&world, env.data, env.types, tags, target, source);
+    // The arrow is at the hit, its stored position still at the start of the tick.
+    if let Some(arrow) = &mut cx.direct_attacker {
+        arrow.pos = Some(pos);
+    }
+    if let Some(s) = &mut cx.source {
+        s.direct = cx.direct_attacker;
+    }
     let damage = enchants.modify_damage(env.data, weapon, &cx, env.random, base_damage as f32);
     let knockback = enchants.modify_knockback(env.data, weapon, &cx, env.random, 0.0);
     (f64::from(damage), knockback)

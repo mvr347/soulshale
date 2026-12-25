@@ -5,11 +5,13 @@
 //! Per player the work is bounded: a view change touches only the chunks entering or leaving,
 //! and one tick sends at most the client's desired batch size (at most 64 chunks).
 
+mod whole;
+
 use soulshale_base::java_long_set::{JavaLongSet, least_k};
 use std::sync::Arc;
 
 use soulshale_base::ChunkPos;
-use soulshale_base::hash::FxHashSet;
+use soulshale_base::hash::{FxHashMap, FxHashSet};
 use soulshale_protocol::SharedPacket;
 use soulshale_protocol::packets::play::clientbound::{
     ChunkBatchFinished, ChunkBatchStart, ForgetLevelChunk, SetChunkCacheCenter,
@@ -45,6 +47,9 @@ const MIN_SPLIT_BATCH: usize = 2;
 /// The most sent and forgotten chunks [`PlayerChunks::take_reported`] keeps between two
 /// player ticks.
 const MAX_REPORTED: usize = 4096;
+/// Capacity of an emptied set of pending chunks that is kept: the chunks of a step of the
+/// view fit, those of a whole view (a join) are given back once sent.
+const KEPT_SET: usize = 128;
 
 /// Where chunk packets come from: the world runtime, or a placeholder generator until it
 /// exists. Packets are encoded once per chunk and shared by all players that receive it.
@@ -169,16 +174,19 @@ impl PlayerChunks {
             batch_quota: 0.0,
             unacknowledged_batches: 0,
             max_unacknowledged_batches: 1,
+            sent_batches: 0,
+            whole: FxHashMap::default(),
+            editing: None,
             scratch: Vec::new(),
             sent_radius: None,
             motion: (0, 0),
             still_ticks: 0,
             fast_fill: false,
             min_rate: 0.0,
+            floor: crate::state::player::chunk_floor::ChunkFloor::default(),
             max_moving_rate: 0.0,
             sent_light: Vec::new(),
             reported: Vec::new(),
-            entity_overrides: soulshale_base::hash::FxHashMap::default(),
         }
     }
 
@@ -188,8 +196,11 @@ impl PlayerChunks {
     /// batch-size estimate settles sooner. `min-chunks-per-tick`:
     /// each tick the player gets at least that many chunks (as far as ready), even when its
     /// client asks for fewer: the Vanilla client takes the time its chunks spend on a slow link
-    /// for its own work and asks for a fraction of what the link carries. A congested
-    /// connection still gets nothing until it drained. `player-max-send-rate` (chunks per
+    /// for its own work and asks for a fraction of what the link carries. The floor holds only
+    /// while the client confirmed every earlier batch, and only as much of it as the connection
+    /// carries without a queue
+    /// ([`ChunkFloor`](crate::state::player::chunk_floor::ChunkFloor)); a congested
+    /// connection gets nothing until it drained. `player-max-send-rate` (chunks per
     /// second): the most chunks a view that moves gets (Paper's per-player send rate).
     pub fn set_pacing(&mut self, rules: &soulshale_config::ChunkRules) {
         self.fast_fill = rules.fast_view_fill;
@@ -366,6 +377,8 @@ impl PlayerChunks {
         self.check_all = false;
         self.sent_radius = None;
         self.sent_light.clear();
+        self.whole.clear();
+        self.editing = None;
     }
 
     /// A chunk entered the view: it waits to be sent, its readiness is checked with the next
@@ -441,6 +454,9 @@ impl PlayerChunks {
         }
         // A chunk waiting to go out again is still on the client.
         let refreshing = !self.refreshing.is_empty() && self.refreshing.remove(&pos);
+        if !self.whole.is_empty() {
+            self.whole.remove(&pos);
+        }
         self.ordered.remove(pos.as_long());
         if !self.pending.remove(&pos) || refreshing {
             sink.send(&ForgetLevelChunk { pos: pos.as_long() });
@@ -481,7 +497,14 @@ impl PlayerChunks {
         if self.unacknowledged_batches >= self.max_unacknowledged_batches || sink.is_congested() {
             return;
         }
-        let mut rate = self.desired_chunks_per_tick.max(self.min_rate);
+        // The floor adds a batch only once the client confirmed every earlier one, so at most
+        // one of its batches is on the way and queues ahead of other packets.
+        let floor = if self.unacknowledged_batches == 0 {
+            self.floor.rate(self.min_rate)
+        } else {
+            0.0
+        };
+        let mut rate = self.desired_chunks_per_tick.max(floor);
         if self.max_moving_rate > 0.0 && self.focus().is_some() {
             rate = rate.min(self.max_moving_rate);
         }
@@ -525,6 +548,12 @@ impl PlayerChunks {
         self.order_ready(source);
         let chosen = &mut self.scratch;
         chosen.extend(self.ordered.iter().map(ChunkPos::from_long));
+        if let Some(editing) = self.editing
+            && self.whole.contains_key(&editing)
+            && self.refreshing.contains(&editing)
+        {
+            chosen.retain(|&pos| pos != editing);
+        }
         // Before the client's first answer: everything ready around the spawn at once.
         let first = self.max_unacknowledged_batches == 1;
         if self.fast_fill && first {
@@ -586,8 +615,15 @@ impl PlayerChunks {
     pub fn send_chosen_chunks(&mut self, source: &dyn ChunkSource, sink: &dyn PacketSink) {
         let mut chosen = std::mem::take(&mut self.scratch);
         let mut packets = Vec::with_capacity(chosen.len());
+        // Chunks full of block entity data are large: what does not fit waits for a later batch.
+        let (queued, limit) = sink.backlog();
+        let mut room = limit.saturating_sub(limit / 4).saturating_sub(queued);
         for &pos in &chosen {
             if let Some(packet) = source.chunk_packet_for(pos, sink) {
+                if packet.len() > room && !packets.is_empty() {
+                    break;
+                }
+                room = room.saturating_sub(packet.len());
                 self.pending.remove(&pos);
                 if !self.unchecked.is_empty() {
                     self.unchecked.remove(&pos);
@@ -597,7 +633,7 @@ impl PlayerChunks {
                     self.refreshing.remove(&pos);
                 }
                 self.sent_radius = None;
-                packets.push(packet);
+                packets.push((pos, packet));
                 if self.reported.len() < MAX_REPORTED {
                     self.reported.push((pos, true));
                 }
@@ -609,6 +645,7 @@ impl PlayerChunks {
         }
         chosen.clear();
         self.scratch = chosen;
+        self.release_sent_sets();
         if packets.is_empty() {
             return;
         }
@@ -620,10 +657,18 @@ impl PlayerChunks {
             1
         };
         let size = packets.len().div_ceil(batches);
+        let now = soulshale_platform::time::now();
         for batch in packets.chunks(size) {
             self.unacknowledged_batches = self.unacknowledged_batches.saturating_add(1);
+            self.sent_batches = self.sent_batches.wrapping_add(1);
+            if !self.whole.is_empty() {
+                for &(pos, _) in batch {
+                    self.whole_sent(pos, self.sent_batches);
+                }
+            }
+            self.floor.sent(now);
             sink.send(&ChunkBatchStart);
-            for packet in batch {
+            for (_, packet) in batch {
                 sink.send_shared(packet);
             }
             let count = i32::try_from(batch.len()).unwrap_or(i32::MAX);
@@ -633,19 +678,35 @@ impl PlayerChunks {
         self.batch_quota -= f32::from(count);
     }
 
+    /// Once every pending chunk went out, gives back the sets a large burst (the view of a
+    /// join) grew; the few chunks of a step keep theirs. Only their order of iteration could
+    /// differ, and every reader sorts what it takes from them.
+    fn release_sent_sets(&mut self) {
+        // Emptied by every readiness check: a join's view need not wait for the last chunk.
+        if self.unchecked.is_empty() && self.unchecked.capacity() > KEPT_SET {
+            self.unchecked = FxHashSet::default();
+        }
+        if !self.pending.is_empty() {
+            return;
+        }
+        // `unchecked` and `refreshing` only hold pending chunks.
+        for set in [&mut self.pending, &mut self.unchecked, &mut self.refreshing] {
+            if set.is_empty() && set.capacity() > KEPT_SET {
+                *set = FxHashSet::default();
+            }
+        }
+    }
+
     /// Whether the chunk packet sent since the last light broadcast holds the light of the
     /// light change with `stamp` already: its light update would repeat what the client has.
     pub fn has_light(&self, pos: ChunkPos, stamp: u64) -> bool {
         self.sent_light.iter().any(|&(p, s)| p == pos && s == stamp)
     }
 
-    /// After a light broadcast: the chunks sent until then need no record.
-    pub fn clear_sent_light(&mut self) {
-        self.sent_light.clear();
-    }
-
     /// `onChunkBatchReceivedByClient`.
     pub fn batch_received(&mut self, desired_chunks_per_tick: f32) {
+        self.floor
+            .confirmed(soulshale_platform::time::now(), self.min_rate);
         self.unacknowledged_batches = self.unacknowledged_batches.saturating_sub(1).max(0);
         self.desired_chunks_per_tick = if desired_chunks_per_tick.is_nan() {
             MIN_CHUNKS_PER_TICK

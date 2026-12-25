@@ -65,7 +65,7 @@ decl! {
             pub header: EventHeader,
             /// The client's address.
             pub address: Str,
-            /// The host name and port the client connected to.
+            /// The host name and port the client connected to (e.g. `mc.example.org:25565`).
             pub hostname: Str,
             /// The client's protocol version.
             pub client_protocol: i32,
@@ -93,6 +93,9 @@ decl! {
             pub version_out: *const TextOut,
             /// The protocol version the client compares with its own; changeable.
             pub protocol: i32,
+            /// Since 1.46. `hostname` with the host exactly as the client sent it, up to a NUL
+            /// ([`LoginEvent::handshake_host`](crate::events::LoginEvent::handshake_host)).
+            pub handshake_host: Str,
         }
         /// `TICK_START` and `TICK_END`. Since 1.30.
         pub struct TickEvent {
@@ -114,6 +117,30 @@ decl! {
             pub plugin: Str,
             /// Its version.
             pub version: Str,
+        }
+        /// `PLUGIN_API_ADDED` and `PLUGIN_API_REMOVED`. Since 1.65.
+        pub struct PluginApiEvent {
+            /// Header (not cancellable).
+            pub header: EventHeader,
+            /// The name of the API (`shop`, `shop:orders`).
+            pub name: Str,
+            /// The id of the plugin that offers it.
+            pub plugin: Str,
+            /// Its major version.
+            pub major: u32,
+            /// Its minor version.
+            pub minor: u32,
+        }
+        /// `HANDLERS_CHANGED`. Since 1.66.
+        pub struct HandlersEvent {
+            /// Header (not cancellable).
+            pub header: EventHeader,
+            /// The kind of the plugin event.
+            pub kind: u32,
+            /// Non-zero when another plugin has an armed handler for it now.
+            pub handled: Bool,
+            /// The name of the plugin event.
+            pub name: Str,
         }
         /// `RESOURCES_RELOADED`. Since 1.30.
         pub struct ReloadEvent {

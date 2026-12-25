@@ -3,6 +3,7 @@
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
 use soulshale_base::jcast;
+use soulshale_data::names;
 
 impl ServerWorld {
     /// What this world does for the running session at the start of its tick
@@ -18,16 +19,18 @@ impl ServerWorld {
             .diagnostics
             .session
             .duties(self.id(), self.dimension());
-        let overworld = self.dimension() == "minecraft:overworld";
+        let overworld = self.dimension() == names::dimension::OVERWORLD;
         if let Some(target) = duties.snapshot {
-            self.save(true, false);
+            self.save(true, false, true);
             // The saved data is written in the background: the copy needs it on disk.
             self.data.flush();
             let start = overworld.then(|| self.session_start(global));
-            global
-                .diagnostics
-                .session
-                .snapshot(self.level.chunks.info(), &target, start.as_ref());
+            global.diagnostics.session.snapshot(
+                self.level.chunks.info(),
+                &target,
+                start.as_ref(),
+                global.world.level.writer().journal().map(AsRef::as_ref),
+            );
         }
         let Some(part) = duties.checkpoint else {
             return;
@@ -67,7 +70,7 @@ impl ServerWorld {
 
     /// The state of the world a session recording keeps besides its chunks.
     pub(super) fn session_start(&self, global: &Global) -> crate::session_recording::SessionStart {
-        let day_time = global.world.level.clocks().overworld_ticks();
+        let day_time = self.level.values.clocks().overworld_ticks();
         let weather = &self.survival.weather;
         crate::session_recording::SessionStart {
             seed: self.level.chunks.info().seed,
@@ -80,7 +83,7 @@ impl ServerWorld {
             } else {
                 "clear"
             },
-            difficulty: match global.world.level.difficulty() {
+            difficulty: match self.level.values.difficulty() {
                 soulshale_game::survival::Difficulty::Peaceful => "peaceful",
                 soulshale_game::survival::Difficulty::Easy => "easy",
                 soulshale_game::survival::Difficulty::Normal => "normal",
@@ -105,7 +108,7 @@ impl ServerWorld {
         let spawn = global.world.level.spawn().map(|s| {
             serde_json::json!({"dimension": s.dimension, "pos": s.pos, "yaw": s.yaw, "pitch": s.pitch})
         });
-        let rules = global.world.level.rules();
+        let rules = &self.level.values.rules;
         let changed: serde_json::Map<String, serde_json::Value> = RULES
             .iter()
             .filter_map(|info| {
@@ -119,7 +122,6 @@ impl ServerWorld {
                 })
             })
             .collect();
-        drop(rules);
         let border = &self.level.border;
         let packs = global.systems.packs.repository().selected().to_vec();
         serde_json::json!({

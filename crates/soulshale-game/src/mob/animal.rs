@@ -10,6 +10,7 @@
 )]
 
 use crate::actions::{ExperienceOrbActions, Game, MinecartActions, PlayerActions, RidingActions};
+use soulshale_data::names;
 
 use crate::hooks::codes::spawn_reason;
 use soulshale_base::{Vec3, random::RandomSource};
@@ -520,7 +521,7 @@ pub fn use_item(ents: &mut Entities, player: EntityId, hand: Hand) {
     }
     let i = hand_index(ents, player, hand);
     if let Some(p) = ents.player_mut(player)
-        && let Some(s) = p.inventory.get_mut(i)
+        && let Some(s) = p.inventory.used_mut(i)
     {
         s.shrink(1);
     }
@@ -559,7 +560,6 @@ fn fill_held_with(
 ) {
     let creative = infinite(ents, player);
     let i = hand_index(ents, player, hand);
-    let pos = ents.store.get(player).map_or(Vec3::ZERO, |e| e.pos());
     let Some(p) = ents.player_mut(player) else {
         return;
     };
@@ -571,25 +571,16 @@ fn fill_held_with(
         }
         return;
     }
+    if let Some(s) = p.inventory.used_mut(i) {
+        s.shrink(1);
+    }
     let Some(s) = p.inventory.get_mut(i) else {
         return;
     };
-    s.shrink(1);
     if s.is_empty() {
         *s = filled;
     } else if !p.inventory.add(None, &mut filled, false) {
-        // `drop(filled, false)`: it falls in front of the player.
-        let (uuid, y_rot, _, item_random) = crate::seeds::new_item_entity(env.seeds);
-        env.out.push(Effect::DropItem {
-            dropper: None,
-            random: item_random,
-            uuid,
-            pos: pos + Vec3::new(0.0, 1.32, 0.0),
-            velocity: Vec3::new(0.0, 0.1, 0.0),
-            y_rot,
-            pickup_delay: 40,
-            stack: filled,
-        });
+        Game::drop_from_player(ents, env, player, filled, false);
     }
 }
 
@@ -635,17 +626,16 @@ pub fn interact_on(
                 return Interaction::Pass;
             }
             Game::open_container(ents, env, cx, player, target);
-            // `PiglinAi.angerNearbyPiglins(player, true)`.
-            super::fam::brainy::piglin::anger_nearby_piglins(level, ents, env, cx, player, true);
+            chest_vehicle_opened(level, ents, env, cx, player, target);
             return Interaction::Success;
         }
         return Interaction::Pass;
     }
     if let Some(kind) = ents.minecart(target).map(|m| m.kind) {
         let r = Game::minecart_interact(ents, env, cx, player, target, hand, sneaking);
-        // `MinecartChest.interact`: `PiglinAi.angerNearbyPiglins(player, true)`.
+        // `MinecartChest.interact`.
         if kind == crate::state::minecart::MinecartKind::Chest && r.consumes() {
-            super::fam::brainy::piglin::anger_nearby_piglins(level, ents, env, cx, player, true);
+            chest_vehicle_opened(level, ents, env, cx, player, target);
         }
         return r;
     }
@@ -673,6 +663,21 @@ pub fn interact_on(
         return item_interact(ents, env, player, target, hand, &stack);
     }
     Interaction::Pass
+}
+
+/// What follows a player opening a chest minecart or chest boat:
+/// `gameEvent(CONTAINER_OPEN, player)` and `PiglinAi.angerNearbyPiglins(player, true)`.
+pub fn chest_vehicle_opened(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    cx: &mut MobContext,
+    player: EntityId,
+    vehicle: EntityId,
+) {
+    let event = crate::game_events::events().container_open;
+    entity_game_event(ents, env, vehicle, event, Some(player));
+    super::fam::brainy::piglin::anger_nearby_piglins(level, ents, env, cx, player, true);
 }
 
 /// `entity.gameEvent(event, source)`: at the entity's position.
@@ -717,7 +722,7 @@ fn mob_interact(
         let event = crate::game_events::events().entity_interact;
         entity_game_event(ents, env, target, event, Some(player));
     };
-    if name == "minecraft:name_tag" {
+    if name == names::item::NAME_TAG {
         let r = name_tag(ents, player, target, hand, stack);
         if r.consumes() {
             interacted(ents, env);
@@ -784,10 +789,10 @@ fn own_interact(
             ) =>
         {
             // `Creeper.mobInteract`: the igniter's sound (not for the player), then `ignite`.
-            let sound = if name == "minecraft:fire_charge" {
-                "minecraft:item.firecharge.use"
+            let sound = if name == names::item::FIRE_CHARGE {
+                names::sound_event::ITEM_FIRECHARGE_USE
             } else {
-                "minecraft:item.flintandsteel.use"
+                names::sound_event::ITEM_FLINTANDSTEEL_USE
             };
             let Some(pos) = ents.store.get(target).map(|e| e.pos()) else {
                 return Interaction::Pass;
@@ -827,13 +832,16 @@ fn own_interact(
                 hurt_held(ents, env, player, hand, 1);
             } else {
                 let i = hand_index(ents, player, hand);
-                if let Some(s) = ents.player_mut(player).and_then(|p| p.inventory.get_mut(i)) {
+                if let Some(s) = ents
+                    .player_mut(player)
+                    .and_then(|p| p.inventory.used_mut(i))
+                {
                     s.shrink(1);
                 }
             }
             return Interaction::Success;
         }
-        Kind::Cow if name == "minecraft:bucket" && !ents.mob(target).is_some_and(|m| m.baby) => {
+        Kind::Cow if name == names::item::BUCKET && !ents.mob(target).is_some_and(|m| m.baby) => {
             // `AbstractCow.mobInteract`: the milk sound is the player's own (`player.playSound`:
             // its client plays it, the others hear it).
             if let Some(pos) = ents.store.get(player).map(|e| e.pos()) {
@@ -842,22 +850,22 @@ fn own_interact(
                     env.out,
                     Some(player),
                     pos,
-                    "minecraft:entity.cow.milk",
+                    names::sound_event::ENTITY_COW_MILK,
                     SoundSource::Players,
                     1.0,
                     1.0,
                     seed,
                 );
             }
-            if let Some(milk) = soulshale_data::registry::ITEM.id("minecraft:milk_bucket") {
+            if let Some(milk) = soulshale_data::registry::ITEM.id(names::item::MILK_BUCKET) {
                 fill_held(ents, env, player, hand, ItemStack::new(milk, 1));
             }
             return Interaction::Success;
         }
-        Kind::Sheep if name == "minecraft:shears" => {
+        Kind::Sheep if name == names::item::SHEARS => {
             let ready = ents
                 .mob(target)
-                .is_some_and(|m| m.is_alive() && !m.sheared && !m.baby);
+                .is_some_and(|m| m.is_alive() && !*m.sheared && !m.baby);
             // Bukkit's `PlayerShearEntityEvent`: cancelled, nothing happens.
             if ready
                 && crate::gameplay_actions::player_shear(
@@ -890,7 +898,7 @@ fn own_interact(
             if r.consumes() {
                 return r;
             }
-            if name == "minecraft:saddle" {
+            if name == names::item::SADDLE {
                 return equip_saddle(ents, env, player, target, hand);
             }
             return Interaction::Pass;
@@ -933,9 +941,9 @@ fn use_player_item(
 ) {
     let axolotl = ents.mob(target).is_some_and(|m| m.kind == Kind::Axolotl);
     if axolotl
-        && Some(stack.item) == soulshale_data::registry::ITEM.id("minecraft:tropical_fish_bucket")
+        && Some(stack.item) == soulshale_data::registry::ITEM.id(names::item::TROPICAL_FISH_BUCKET)
     {
-        if let Some(id) = soulshale_data::registry::ITEM.id("minecraft:water_bucket") {
+        if let Some(id) = soulshale_data::registry::ITEM.id(names::item::WATER_BUCKET) {
             fill_held(ents, env, player, hand, ItemStack::new(id, 1));
         }
     } else {
@@ -953,7 +961,7 @@ fn use_item_with_remainder(ents: &mut Entities, env: &mut Env<'_>, player: Entit
     let i = hand_index(ents, player, hand);
     let mut extra = None;
     if let Some(p) = ents.player_mut(player)
-        && let Some(s) = p.inventory.get_mut(i)
+        && let Some(s) = p.inventory.used_mut(i)
     {
         let remainder = soulshale_item::consumable::use_remainder(s);
         let before = s.count;
@@ -1011,12 +1019,13 @@ pub fn animal_interact(
     if age == 0 && can_fall_in_love {
         use_player_item(ents, env, player, target, hand, stack);
         // Bukkit's `EntityEnterLoveModeEvent`: cancelled, the food is eaten without love.
-        let ticks = match crate::gameplay_actions::fire(
-            ents,
-            crate::gameplay_actions::action::ENTER_LOVE_MODE,
-            target,
-            |a| a.other_of(ents, Some(player)).value(600),
-        ) {
+        let action = crate::gameplay_actions::action::ENTER_LOVE_MODE;
+        let build = |a: crate::gameplay_actions::Action| a.other_of(ents, Some(player)).value(600);
+        let fired = match env.hook_world.level {
+            Some(level) => crate::gameplay_actions::fire_split(level, ents, action, target, build),
+            None => crate::gameplay_actions::fire(ents, action, target, build),
+        };
+        let ticks = match fired {
             Some(f) if f.cancelled => None,
             Some(f) => Some(i32::try_from(f.value).unwrap_or(600)),
             None => Some(600),
@@ -1077,7 +1086,7 @@ pub fn eating_sound(ents: &mut Entities, env: &mut Env<'_>, target: EntityId) {
                 ents,
                 None,
                 target,
-                "minecraft:entity.frog.eat",
+                names::sound_event::ENTITY_FROG_EAT,
                 SoundSource::Neutral,
                 2.0,
                 1.0,
@@ -1106,7 +1115,7 @@ pub(crate) fn shear_sheep(
         ents,
         None,
         target,
-        "minecraft:entity.sheep.shear",
+        names::sound_event::ENTITY_SHEEP_SHEAR,
         source,
         1.0,
         1.0,
@@ -1116,7 +1125,7 @@ pub(crate) fn shear_sheep(
     };
     // `dropFromShearingLootTable` while the sheep still has its wool.
     let params = super::fam::brainy::InteractionParams::Shearing(tool);
-    let table = "minecraft:shearing/sheep";
+    let table = names::loot_table::SHEARING_SHEEP;
     let drops = super::fam::brainy::interaction_loot(
         level, ents, env.types, env.random, target, table, &params,
     );
@@ -1147,7 +1156,7 @@ pub(crate) fn shear_sheep(
         }
     }
     if let Some(m) = ents.mob_mut(target) {
-        m.sheared = true;
+        *m.sheared = true;
     }
     if let Some(mut e) = ents.store.get_mut(target) {
         e.mark_data_dirty();
@@ -1296,7 +1305,7 @@ fn equip_on_target(
     // `itemStack.split(1)`: taken from the hand in creative too.
     let i = hand_index(ents, player, hand);
     if let Some(p) = ents.player_mut(player)
-        && let Some(s) = p.inventory.get_mut(i)
+        && let Some(s) = p.inventory.used_mut(i)
     {
         s.shrink(1);
     }

@@ -564,3 +564,73 @@ fn data_pack() {
     }
     assert_none(&errors);
 }
+
+/// The plugin SDK's names (`crates/soulshale-keys/names.txt`) are those of the pinned version:
+/// `cargo xtask keys` writes them.
+#[test]
+fn plugin_sdk_names_are_current() {
+    use soulshale_datagen::codegen::names::{Names, keys_file};
+    let path = workspace_root().join("crates/soulshale-keys/names.txt");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let names = Names::read(std::path::Path::new(soulshale_data::VANILLA_DATA_DIR))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let new = keys_file(&names, soulshale_data::version::VERSION_ID, &old)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        new == old,
+        "{} is not the pinned version's: run `cargo xtask keys`",
+        path.display()
+    );
+}
+
+/// Every goal has a class Vanilla has, and every mob starts with Vanilla's goals and priorities.
+#[test]
+fn mob_goals() {
+    use soulshale_game::mob::{GOAL_CLASSES, Kind, MobData, Slot, class_of};
+
+    let golden = golden("mob_goals");
+    let names = |v: &Value| -> Vec<String> {
+        let list = v.as_array().expect("a list of names");
+        list.iter()
+            .map(|n| n.as_str().expect("a name").to_owned())
+            .collect()
+    };
+    let mut errors = Vec::new();
+    let classes: BTreeSet<String> = names(&golden["classes"]).into_iter().collect();
+    let mut keys = BTreeSet::new();
+    for c in GOAL_CLASSES {
+        if !classes.contains(c.name) {
+            errors.push(format!("{}: no goal class of Vanilla", c.name));
+        }
+        if !keys.insert(c.path) {
+            errors.push(format!("{}: used twice", c.path));
+        }
+    }
+    let mobs = golden["mobs"].as_object().expect("the mobs");
+    for (id, expected) in mobs {
+        let kind = Kind::ALL
+            .iter()
+            .copied()
+            .find(|k| id.strip_prefix("minecraft:") == Some(k.name()));
+        let Some(kind) = kind else {
+            errors.push(format!("{id}: no kind"));
+            continue;
+        };
+        let mob = MobData::new(kind, 0);
+        let ours = |slots: &[Slot]| {
+            let mut out: Vec<String> = slots
+                .iter()
+                .filter_map(|s| Some(format!("{} {}", s.priority, class_of(&mob, &s.goal)?.name)))
+                .collect();
+            out.sort_unstable();
+            out
+        };
+        for (field, slots) in [("goals", &mob.goals.slots), ("targets", &mob.targets.slots)] {
+            let (ours, vanilla) = (ours(slots), names(&expected[field]));
+            if ours != vanilla {
+                errors.push(format!("{id} {field}: {ours:?}, Vanilla {vanilla:?}"));
+            }
+        }
+    }
+    assert_none(&errors);
+}

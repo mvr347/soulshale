@@ -7,6 +7,7 @@ use crate::hooks::EventKind;
 use crate::hooks::stat_events::StatEventsExt as _;
 use crate::hooks::{Event, GameHooks, HookWorld, Place, item_snbt};
 use crate::item::ItemStack;
+use soulshale_data::names;
 
 pub use crate::hooks::codes::{exhaustion_reason, toggle_kind};
 
@@ -24,7 +25,7 @@ pub fn exhaustion(
     }
     let mut ev = Event {
         entity: player,
-        entity_type: "minecraft:player".to_owned(),
+        entity_type: names::entity_type::PLAYER.to_owned(),
         cause: reason,
         amount: f64::from(amount),
         ..Event::new(EventKind::EntityExhaustion)
@@ -63,13 +64,15 @@ impl<'a> ItemOwner<'a> {
             hooks,
             world,
             uuid,
-            kind: "minecraft:player",
+            kind: names::entity_type::PLAYER,
         }
     }
 
     /// The entity `id` of `entities`; `None` while no plugin listens to the item events.
+    /// Plugins read the entities from `entities`, which may be out of `world`'s level (the
+    /// actions and ticks lend them), so the owner and the others are found in its events.
     pub fn of(
-        entities: &crate::state::Entities,
+        entities: &'a crate::state::Entities,
         hooks: &'a dyn GameHooks,
         world: HookWorld<'a>,
         id: soulshale_world::entity::EntityId,
@@ -80,14 +83,17 @@ impl<'a> ItemOwner<'a> {
         let e = entities.store.get(id)?;
         Some(ItemOwner {
             hooks,
-            world,
+            world: HookWorld {
+                entities: Some(entities),
+                ..world
+            },
             uuid: e.uuid(),
             kind: e.kind().name(),
         })
     }
 
     fn is_player(&self) -> bool {
-        self.kind == "minecraft:player"
+        self.kind == names::entity_type::PLAYER
     }
 }
 
@@ -116,40 +122,85 @@ pub fn item_damage(
         extra: i64::from(original),
         ..Event::new(EventKind::ItemDamage)
     };
-    o.hooks.event(o.world, &mut ev);
+    o.hooks.item_damage(o.world, &mut ev, stack);
+    damage_left(&ev)
+}
+
+/// The durability the handlers of an item damage event left it to lose; below 0 repairs, as on
+/// Paper.
+fn damage_left(ev: &Event) -> i32 {
+    const MOST: i64 = 1 << 30;
     if ev.cancelled {
         0
     } else {
-        i32::try_from(ev.value.max(0)).unwrap_or(i32::MAX)
+        i32::try_from(ev.value.clamp(-MOST, MOST)).unwrap_or(0)
     }
 }
 
-/// Applies a durability change with `apply` (whether the stack broke) and fires Bukkit's
-/// `PlayerItemBreakEvent` (players only) with the stack as it was before it broke.
-pub fn apply_damage(
-    owner: Option<ItemOwner<'_>>,
-    stack: &mut ItemStack,
-    apply: impl FnOnce(&mut ItemStack) -> bool,
-) -> bool {
-    let before = owner
-        .filter(|o| o.is_player() && o.hooks.wants(EventKind::ItemBreak))
-        .map(|o| (o, stack.clone()));
-    let broke = apply(stack);
-    if broke && let Some((o, before)) = before {
+/// `stack` after it lost what the handlers of its damage event `ev` left: what its slot holds
+/// then (the empty stack when it broke), and what it holds instead when this loss does not break
+/// it (`hurtWithoutBreaking`). `None` when it lost nothing.
+pub fn worn(stack: &ItemStack, ev: &Event) -> Option<[ItemStack; 2]> {
+    let damage = damage_left(ev);
+    if damage == 0 {
+        return None;
+    }
+    let now = crate::item::damage(stack).saturating_add(damage);
+    let after = |now| {
+        let mut stack = stack.clone();
+        crate::item::set_damage(&mut stack, now);
+        if now >= crate::item::max_damage(&stack) {
+            stack.shrink(1);
+        }
+        if stack.is_empty() {
+            ItemStack::default()
+        } else {
+            stack
+        }
+    };
+    Some([
+        after(now),
+        after(now.min(crate::item::max_damage(stack) - 1)),
+    ])
+}
+
+/// `stack` as it is before a durability change, kept while a plugin listens to Bukkit's
+/// `PlayerItemBreakEvent` ([`broke_in`]).
+pub fn before_break(hooks: &dyn GameHooks, stack: &ItemStack) -> Option<ItemStack> {
+    hooks.wants(EventKind::ItemBreak).then(|| stack.clone())
+}
+
+/// Bukkit's `PlayerItemBreakEvent` of the player `id` of `entities` when its item `broke`,
+/// with the stack [`before_break`] kept; fired once the item is changed, so plugins read the
+/// player and its inventory in `entities`.
+pub fn broke_in(
+    entities: &crate::state::Entities,
+    hooks: &dyn GameHooks,
+    world: HookWorld<'_>,
+    id: soulshale_world::entity::EntityId,
+    before: Option<ItemStack>,
+    broke: bool,
+) {
+    if broke
+        && let Some(before) = before
+        && let Some(o) = ItemOwner::of(entities, hooks, world, id).filter(ItemOwner::is_player)
+    {
         item_break(o, &before);
     }
-    broke
 }
 
-/// Bukkit's `PlayerItemBreakEvent`: `stack` (as it was) of `owner` broke.
+/// Bukkit's `PlayerItemBreakEvent`: `stack` (as it was) of `owner` broke. The event has it at
+/// its most damage, as on Paper.
 pub fn item_break(owner: ItemOwner<'_>, stack: &ItemStack) {
     if !owner.hooks.wants(EventKind::ItemBreak) {
         return;
     }
+    let mut worn = stack.clone();
+    crate::item::set_damage(&mut worn, crate::item::max_damage(stack));
     let mut ev = Event {
         entity: owner.uuid,
         entity_type: owner.kind.to_owned(),
-        item: item_snbt(stack),
+        item: item_snbt(&worn),
         ..Event::new(EventKind::ItemBreak)
     };
     owner.hooks.event(owner.world, &mut ev);
@@ -174,7 +225,7 @@ pub fn item_mend(
     }
     let mut ev = Event {
         entity: player,
-        entity_type: "minecraft:player".to_owned(),
+        entity_type: names::entity_type::PLAYER.to_owned(),
         other: orb,
         item: item_snbt(stack),
         cause: slot,
@@ -208,7 +259,7 @@ pub fn level_change(hooks: &dyn GameHooks, world: HookWorld<'_>, player: u128, o
     }
     let mut ev = Event {
         entity: player,
-        entity_type: "minecraft:player".to_owned(),
+        entity_type: names::entity_type::PLAYER.to_owned(),
         value: i64::from(old),
         extra: i64::from(new),
         ..Event::new(EventKind::PlayerLevelChange)
@@ -441,7 +492,7 @@ pub fn player_event(
     }
     let mut event = crate::hooks::Event {
         entity: player,
-        entity_type: "minecraft:player".to_owned(),
+        entity_type: names::entity_type::PLAYER.to_owned(),
         ..crate::hooks::Event::new(kind)
     };
     fill(&mut event);
@@ -459,9 +510,29 @@ pub fn uuid_in(
     };
     world
         .entities
-        .or(world.level.map(|l| &l.entities))
+        .or(world.level.map(|l| &*l.entities))
         .and_then(|e| e.store.get(id))
         .map_or(0, |e| e.uuid())
+}
+
+/// The sound of a death as the plugins' death event left it.
+pub fn death_sound(
+    env: &mut crate::state::context::Env<'_>,
+    except: Option<soulshale_world::entity::EntityId>,
+    pos: soulshale_base::Vec3,
+    sound: &crate::hooks::DeathSound,
+) {
+    let seed = crate::output::sound_seed(env.seeds);
+    crate::output::play_sound(
+        env.out,
+        except,
+        pos,
+        &sound.name,
+        sound.source,
+        sound.volume,
+        sound.pitch,
+        seed,
+    );
 }
 
 /// The experience a dead player (`dead`) drops at `pos`, with the killer's UUID as the trigger.

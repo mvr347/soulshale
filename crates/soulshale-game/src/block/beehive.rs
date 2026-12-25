@@ -14,6 +14,7 @@
 )]
 
 use crate::actions::{Game, MobActions, MobKinds, MobNbt, MobWildlife, Spawn};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
@@ -199,7 +200,7 @@ fn decode_bees(mut data: &[u8]) -> Option<Vec<Occupant>> {
     let mut out = Vec::with_capacity(count.min(MAX_OCCUPANTS));
     for _ in 0..count {
         let kind = EntityTypeId(u16::try_from(varint(&mut data)?).ok()?);
-        let mut budget = soulshale_nbt::Budget::network();
+        let mut budget = soulshale_nbt::Budget::input(data.len());
         let tag = soulshale_nbt::read::read_network(&mut data, &mut budget).ok()??;
         let Tag::Compound(mut entity_data) = tag else {
             return None;
@@ -288,6 +289,14 @@ fn set_changed(level: &mut Level, pos: BlockPos, state: BlockState) {
     level.block_entities.touch(pos.chunk());
     if !state.is_air() {
         level.update_neighbour_for_output_signal(pos, state.block());
+    }
+}
+
+/// `storeBee` for each of the saved `bees` a growing tree puts into its nest at `pos`.
+pub fn store_bees(level: &mut Level, pos: BlockPos, bees: &[Tag]) {
+    if let Some(BlockEntity::Beehive(h)) = level.block_entity_mut(pos) {
+        let bees = bees.iter().filter_map(Tag::as_compound);
+        h.stored.extend(bees.filter_map(Occupant::load));
     }
 }
 
@@ -662,7 +671,7 @@ pub fn anger_nearby_bees(level: &mut Level, pos: BlockPos) {
         return;
     }
     for id in bees {
-        if level.entities.mob(id).is_some_and(|m| m.target.is_none()) {
+        if !Game::mob_has_target(&level.entities, level.spawner_env.difficulty, id) {
             let i = level.random().next_int_bounded(players.len() as i32);
             let target = players[usize::try_from(i).unwrap_or(0)];
             // `bee.setTarget`: `asValidTarget` drops a creative player.
@@ -695,7 +704,7 @@ pub fn release_bees_and_reset_honey_level(
 
 /// The honeycomb a full hive drops (`minecraft:harvest/beehive`).
 fn honeycomb_drops(level: &mut Level, state: BlockState) -> Vec<ItemStack> {
-    const TABLE: &str = "minecraft:harvest/beehive";
+    const TABLE: &str = names::loot_table::HARVEST_BEEHIVE;
     if !level.game_data().is_some_and(|d| d.loot.has_table(TABLE)) {
         return vec![ItemStack::new(items::HONEYCOMB.0, 3)];
     }
@@ -705,7 +714,7 @@ fn honeycomb_drops(level: &mut Level, state: BlockState) -> Vec<ItemStack> {
 /// `dropHoneycomb`: the drops of `minecraft:harvest/beehive` (three honeycombs; without the
 /// table, unit tests, those three).
 pub fn drop_honeycomb(level: &mut Level, pos: BlockPos, state: BlockState) {
-    const TABLE: &str = "minecraft:harvest/beehive";
+    const TABLE: &str = names::loot_table::HARVEST_BEEHIVE;
     if !level.game_data().is_some_and(|d| d.loot.has_table(TABLE)) {
         super::drops::pop_resource(level, pos, ItemStack::new(items::HONEYCOMB.0, 3));
         return;
@@ -829,7 +838,7 @@ pub fn player_destroy(
     };
     let prevents = level.game_data().is_some_and(|d| {
         let set = d.holder_set(
-            "minecraft:enchantment",
+            names::registry::ENCHANTMENT,
             "#minecraft:prevents_bee_spawns_when_mining",
         );
         crate::item::enchantments(tool)

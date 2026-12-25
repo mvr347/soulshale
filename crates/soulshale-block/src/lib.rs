@@ -37,7 +37,7 @@ pub use direction::{
 };
 pub use faces::{face_covers, face_full, is_shape_full_block, shape_is_empty};
 pub use fluids::{fluid_lava, fluid_water};
-pub use geometry::{is_full_block, merged_face_occludes};
+pub use geometry::{is_face_empty, is_full_block, merged_face_occludes};
 pub use nbt::read_block_state;
 pub use portal::{HorizontalAxis, MAX_PORTAL_SIZE, PortalShape, is_frame, relative_n};
 pub use props::{
@@ -46,7 +46,7 @@ pub use props::{
     wall_side_property, wire_properties, wire_side_property, with_properties_of,
 };
 pub use set::BlockSet;
-pub use survive::{redstone_wire_can_survive_on, scaffolding_distance};
+pub use survive::{redstone_wire_can_survive_on, scaffolding_distance, supports_frogspawn};
 #[cfg(feature = "embedding")]
 pub use tables::retire;
 pub use tables::{BlockTags, FluidTags, LoadedTags, Tags, can_burn, init, tags};
@@ -101,6 +101,11 @@ pub trait BlockLevel {
 
     /// `getBlockTicks().hasScheduledTick(pos, block)`.
     fn has_block_tick(&self, pos: BlockPos, block: BlockId) -> bool;
+
+    /// Whether the plant at `pos`, which cannot stay there, goes (plugins may keep it).
+    fn plant_goes(&mut self, _pos: BlockPos) -> bool {
+        true
+    }
 
     /// The collision boxes (relative to `pos`) of the moving piston at `pos`, from its block
     /// entity (`PistonMovingBlockEntity.getCollisionShape`); none without one.

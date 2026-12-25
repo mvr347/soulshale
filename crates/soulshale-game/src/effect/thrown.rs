@@ -11,13 +11,13 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
-use crate::actions::{
-    ExperienceOrbActions, Game, MobActions, MobMissile, MobProjectile, SpearActions,
-};
+use crate::actions::{Game, MobActions, MobMissile, MobProjectile, SpearActions};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
 use soulshale_block::StateExt;
+use soulshale_data::block::BlockState;
 use soulshale_data::block::property::LIT;
 use soulshale_data::entity::{EntityTypeId, ids};
 use soulshale_nbt::{Compound, Tag};
@@ -46,8 +46,8 @@ pub fn is_thrown_potion(kind: EntityTypeId) -> bool {
 /// The entity type a potion item is thrown as, if it is throwable.
 pub fn kind_of(stack: &ItemStack) -> Option<EntityTypeId> {
     match soulshale_data::registry::ITEM.name(stack.item)? {
-        "minecraft:splash_potion" => Some(ids::SPLASH_POTION),
-        "minecraft:lingering_potion" => Some(ids::LINGERING_POTION),
+        names::item::SPLASH_POTION => Some(ids::SPLASH_POTION),
+        names::item::LINGERING_POTION => Some(ids::LINGERING_POTION),
         _ => None,
     }
 }
@@ -83,10 +83,13 @@ pub fn spawn_shot(
         SpecialData::ThrownPotion(Box::new(ThrownPotion {
             owner: None,
             owner_uuid: None,
-            stack: potion,
+            stack: potion.into(),
             left_owner: false,
             tick_count: 0,
             has_been_shot: false,
+            fall_distance: 0.0,
+            fluids: crate::state::motion::FluidTracking::default(),
+            random_state: own.state(),
         })),
     );
     ents.launched(level, id, None).then_some(id)
@@ -108,12 +111,16 @@ pub fn throw(
     let known_movement = Game::known_movement(ents, thrower);
     let e = ents.store.get(thrower)?;
     let (pos, rot, flags) = (e.pos(), e.rot(), e.flags());
-    let eye = f64::from(e.dims().height / 1.8 * 1.62);
+    // `getEyeY()`: the pose's eye height (a crouching thrower's is 1.27, not 1.5 / 1.8 * 1.62).
+    let eye = crate::player_size::player_eye_height(ents, thrower);
     let (sound, source) = if kind == ids::SPLASH_POTION {
-        ("minecraft:entity.splash_potion.throw", SoundSource::Players)
+        (
+            names::sound_event::ENTITY_SPLASH_POTION_THROW,
+            SoundSource::Players,
+        )
     } else {
         (
-            "minecraft:entity.lingering_potion.throw",
+            names::sound_event::ENTITY_LINGERING_POTION_THROW,
             SoundSource::Neutral,
         )
     };
@@ -157,10 +164,13 @@ pub fn throw(
         SpecialData::ThrownPotion(Box::new(ThrownPotion {
             owner: Some(thrower),
             owner_uuid,
-            stack: potion,
+            stack: potion.into(),
             left_owner: false,
             tick_count: 0,
             has_been_shot: false,
+            fall_distance: 0.0,
+            fluids: crate::state::motion::FluidTracking::default(),
+            random_state: own.state(),
         })),
     );
     if !ents.launched(level, id, Some(thrower)) {
@@ -213,6 +223,7 @@ pub fn tick(t: &mut SpecialTick<'_, '_>) {
     p.owner = found;
     p.tick_count = p.tick_count.saturating_add(1);
     let (owner, left_owner, tick_count) = (p.owner, p.left_owner, p.tick_count);
+    let in_water = p.fluids.in_water;
     if !t.level.is_loaded(BlockPos::containing(pos.x, pos.y, pos.z)) {
         return;
     }
@@ -224,12 +235,12 @@ pub fn tick(t: &mut SpecialTick<'_, '_>) {
     }
     // `applyGravity`, `applyInertia`.
     v = v + Vec3::new(0.0, -0.05, 0.0);
-    // `isInWater()`: water reaches into the box (where the last tick's `baseTick` saw it).
-    let in_water = Game::touching_water(t.level, &aabb);
+    // `isInWater()`: what the last tick's `baseTick` saw.
     v = v * f64::from(if in_water { 0.8_f32 } else { 0.99_f32 });
     // `ProjectileUtil.getHitResultOnMoveVector`.
     let to = pos + v;
-    let block_hit = physics::clip(t.level as &dyn Blocks, pos, to);
+    let falling = thrown_mut(t.ents, id).is_some_and(|p| p.fall_distance > 2.5);
+    let block_hit = physics::clip_projectile(t.level as &dyn Blocks, pos, to, falling);
     let end = block_hit.map_or(to, |(_, p)| p);
     let m = margin(tick_count);
     let area = aabb.expand_towards(v.x, v.y, v.z).inflate(1.0, 1.0, 1.0);
@@ -300,6 +311,7 @@ pub fn tick(t: &mut SpecialTick<'_, '_>) {
             p.left_owner = left;
         }
     }
+    Game::update_special_fluids(t);
     if hit.is_none() {
         return;
     }
@@ -370,8 +382,23 @@ fn on_hit(
         Game::aim_deflect(t.ents, target, owner, owner);
     }
     Game::land_event(t.env.out, t.level, id, owner, block.map(|(b, _)| b), at);
+    let broken = super::cloud::PotionBreak {
+        potion: id,
+        owner,
+        stack: &stack,
+        aabb: potion_box,
+        margin,
+        entity: hit_entity,
+        block,
+    };
+    // Its event comes before the water does anything, also to the fire around.
+    let water = super::cloud::water_splash(t.level, t.ents, t.env.data, &broken);
     if let Some((pos, face)) = block
-        && PotionContents::of_stack(&stack).is_in(t.level.game_data(), "minecraft:douses_fire")
+        && water.is_some()
+        && PotionContents::of_stack(&stack).is_in(
+            t.level.game_data(),
+            soulshale_data::tags::potion::DOUSES_FIRE.name(),
+        )
     {
         // `douseFire` around the block in front of the hit face.
         let at = pos.relative(face);
@@ -386,19 +413,8 @@ fn on_hit(
             douse_fire(t, at.relative(d), owner);
         }
     }
-    super::cloud::potion_hit(
-        t.level,
-        t.ents,
-        t.env,
-        t.cx,
-        Some(id),
-        owner,
-        &stack,
-        potion_box,
-        margin,
-        hit_entity,
-    );
-    t.cx.discarded.push(id);
+    super::cloud::potion_hit(t.level, t.ents, t.env, t.cx, &broken, water);
+    t.cx.discard_hit(id);
 }
 
 /// `AbstractThrownPotion.douseFire`: fire goes out, lit candles and campfires are put out.
@@ -407,9 +423,18 @@ fn douse_fire(t: &mut SpecialTick<'_, '_>, pos: BlockPos, owner: Option<EntityId
     let state = t.level.block(pos);
     let blocks = &soulshale_block::tags().blocks;
     let lit = state.get(LIT) == Some(true);
+    let (level, id) = (t.level, t.id);
+    let allowed =
+        |ents: &Entities, state| crate::hook_events::change_block_of(level, ents, id, pos, state);
     if state.is(block_ids::FIRE) || state.is(block_ids::SOUL_FIRE) {
+        if !allowed(t.ents, BlockState::AIR) {
+            return;
+        }
         t.cx.actions.push(WorldAction::DestroyBlock(pos, false));
     } else if lit && (blocks.candles.contains(state) || blocks.candle_cakes.contains(state)) {
+        if !allowed(t.ents, state.set(LIT, false)) {
+            return;
+        }
         // `AbstractCandleBlock.extinguish`.
         if let Some(off) = state.with(LIT, false) {
             t.cx.actions
@@ -425,13 +450,16 @@ fn douse_fire(t: &mut SpecialTick<'_, '_>, pos: BlockPos, owner: Option<EntityId
                 f64::from(pos.y) + 0.5,
                 f64::from(pos.z) + 0.5,
             ),
-            "minecraft:block.candle.extinguish",
+            names::sound_event::BLOCK_CANDLE_EXTINGUISH,
             SoundSource::Blocks,
             1.0,
             1.0,
             seed,
         );
     } else if lit && blocks.campfires.contains(state) {
+        if !allowed(t.ents, state.set(LIT, false)) {
+            return;
+        }
         // The extinguish level event, `CampfireBlock.douse` (`BLOCK_CHANGE` by the owner),
         // then unlit.
         t.cx.actions.push(WorldAction::LevelEvent(1009, pos, 0));
@@ -497,9 +525,9 @@ pub fn load(kind: EntityTypeId, tag: &Compound) -> ThrownPotion {
     };
     let stack = if stack.is_empty() {
         let name = if kind == ids::LINGERING_POTION {
-            "minecraft:lingering_potion"
+            names::item::LINGERING_POTION
         } else {
-            "minecraft:splash_potion"
+            names::item::SPLASH_POTION
         };
         ItemStack::new(soulshale_data::registry::ITEM.id(name).unwrap_or(0), 1)
     } else {
@@ -508,10 +536,13 @@ pub fn load(kind: EntityTypeId, tag: &Compound) -> ThrownPotion {
     ThrownPotion {
         owner: None,
         owner_uuid,
-        stack,
+        stack: stack.into(),
         left_owner: tag.get_bool_or("LeftOwner", false),
         tick_count: 0,
         has_been_shot: tag.get_bool_or("HasBeenShot", false),
+        fall_distance: 0.0,
+        fluids: crate::state::motion::FluidTracking::default(),
+        random_state: 0,
     }
 }
 
@@ -530,10 +561,15 @@ pub(crate) fn enderman_potion_hurts(
     }
     let hurts = match ents.special(id) {
         Some(crate::state::mob::boss::special::SpecialData::ThrownPotion(p)) => {
-            crate::effect::potion::PotionContents::of_stack(&p.stack)
-                .is_in(data, "minecraft:hurts_water_sensitive_entities")
+            crate::effect::potion::PotionContents::of_stack(&p.stack).is_in(
+                data,
+                soulshale_data::tags::potion::HURTS_WATER_SENSITIVE_ENTITIES.name(),
+            )
         }
         _ => false,
     };
     Some(hurts)
 }
+
+#[cfg(test)]
+mod tests;

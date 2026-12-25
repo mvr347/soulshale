@@ -15,7 +15,9 @@ pub(crate) mod boss;
 pub(crate) mod brain;
 pub(crate) mod combat;
 pub(crate) mod common;
+pub(crate) mod consume;
 pub(crate) mod conversion;
+mod cut_watch;
 pub(crate) mod entity_nbt;
 pub(crate) mod equipment;
 pub(crate) mod fam;
@@ -25,10 +27,12 @@ pub(crate) mod item_components;
 pub(crate) mod kinds;
 pub(crate) mod living;
 pub(crate) mod missile;
+pub(crate) mod missile_fire;
 pub(crate) mod movement;
 pub(crate) mod nav;
 pub(crate) mod nbt;
 use crate::actions::{ArmorStand, Game, RidingActions};
+use soulshale_data::names;
 
 pub(crate) use crate::nearby;
 pub(crate) mod path;
@@ -36,8 +40,10 @@ pub(crate) use crate::physics;
 pub(crate) mod projectile;
 pub(crate) mod randompos;
 pub(crate) mod spawn;
+pub(crate) mod steps;
 pub(crate) mod structures;
 pub(crate) mod supporting;
+pub use supporting::set_on_ground;
 pub(crate) mod tame;
 pub(crate) mod teleport;
 pub(crate) mod variants;
@@ -57,6 +63,9 @@ use crate::survival::blocks::FluidContact;
 
 pub use fam::Family;
 pub use fam::undead::cubes::Archetypes as SulfurArchetypes;
+pub use fam::undead::zombies::{
+    cure_effects, cure_time, is_zombie, loaded_cure_effects, start_curing, stop_curing,
+};
 pub use kinds::Kind;
 pub use soulshale_world::entity::Dimensions;
 
@@ -66,12 +75,14 @@ mod world_action;
 pub use activation::{
     Activation, ActivationSettings, Decision, Dynamic, WakeUp, age as activation_age,
 };
-pub use animal::{Interaction, can_use_slot, held, interact_on, item_picked_up};
+pub use animal::{
+    Interaction, can_use_slot, chest_vehicle_opened, held, interact_on, item_picked_up,
+};
 pub use arrow_pickup::take as arrow_pickup_take;
 pub use attack::{
     PacketAttack, SavedPose, attack_strength_delay, attack_strength_scale,
     equipment as attack_equipment, facts as attack_facts, hit_block_effects, player_attack,
-    survival_attack_strength, with_attack_pose,
+    step_player_hurt, survival_attack_strength, with_attack_pose,
 };
 pub use boss::dragon::crystal::kill_crystal;
 pub use boss::dragon::fight::{DragonFight, PluginAct, use_end_crystal};
@@ -88,12 +99,13 @@ pub use brain::behavior::swing as behavior_swing;
 pub use brain::{MemValue, MemoryType, brain};
 pub use combat::{
     MobHurt, attacker_name, blame_and_die, combat_tracker, custom_name_of, entity_source,
-    hurt as combat_hurt, mob_attack, own_type_name_key, source_names,
+    hurt as combat_hurt, mob_attack, own_type_name, source_names,
 };
 pub use common::{CommonGoal, target_anger_on_load, tell_neutral_mobs_player_died};
 pub use entity_nbt::{
     get_float as nbt_get_float, get_int as nbt_get_int, last_hurt_by_mob_uuid, load_base,
-    motion as nbt_motion, rotation as nbt_rotation, save_full as nbt_save_full, vec3 as nbt_vec3,
+    modifier_tag as nbt_modifier, motion as nbt_motion, rotation as nbt_rotation,
+    save_full as nbt_save_full, vec3 as nbt_vec3,
 };
 pub use equipment::{save_equipment, tracking_update};
 pub use fam::brainy::armadillo::{is_scared as armadillo_is_scared, roll_out, roll_up};
@@ -107,6 +119,7 @@ pub use fam::classic::{creeper, creeper_mut, enderman};
 pub use fam::companion::llama::leave_caravan;
 pub use fam::companion::panda::{PandaState, is_scared as panda_is_scared};
 pub use fam::companion::{st as companion_st, st_mut as companion_st_mut};
+pub use fam::illager::missiles::aim_bullet;
 pub use fam::illager::patrol::{PatrolInput, PatrolSpawner, patrol_spawner_tick};
 pub use fam::illager::witch::drink as witch_drink;
 pub use fam::illager::{is_raider, st as illager_st, st_mut as illager_st_mut};
@@ -124,6 +137,7 @@ pub use fam::undead::cubes::{
 pub use fam::undead::phantom::{PhantomSpawner, phantom_spawner_tick};
 pub use fam::undead::set_baby;
 pub use fam::undead::skeletons::powder_snow_ticks;
+pub use fam::village::ai::prepare_villager_beds;
 pub use fam::village::conversions::zombify as conversions_zombify;
 pub use fam::village::merchant::{
     OpenTradeError, offers_of, open_for_plugin, open_named_trade, restock as merchant_restock,
@@ -146,15 +160,16 @@ pub use fam::wildlife::fish::max_school_size;
 pub use fam::wildlife::{st as wildlife_st, st_mut as wildlife_st_mut};
 pub use fam::{FamGoal, SpawnContext, SpawnReason, perform_ranged_attack};
 pub use goals::plugin as plugin_goals;
-pub use goals::{Goal, MeleeKind, Slot};
-pub use item_components::entity_component;
+pub use goals::{GOAL_CLASSES, Goal, GoalClass, MeleeKind, Slot, class_of};
+pub use item_components::{class_components, entity_component};
 pub use kinds::{
     FarmClimate, experience_reward, explode_creeper, finalize_spawn, max_head_x_rot,
     mob_dimensions, teleport_randomly, teleport_towards,
 };
 pub use living::sun_burn::is_sun_burn_tick;
 pub use living::{
-    check_despawn_idle, despawns_in_peaceful, fluid_currents, player_ai_step_end, player_touch_area,
+    FluidTracking, check_despawn_idle, despawns_in_peaceful, fluid_currents, player_ai_step_end,
+    player_touch_area,
 };
 pub use missile::{
     MissileData, MissileKind, apply as missile_apply, is_missile_kind, resolve_owner,
@@ -179,9 +194,10 @@ pub use projectile::{
 #[cfg(feature = "embedding")]
 pub use spawn::retire;
 pub use spawn::{
-    BiomeSpawns, CatSpawner, Category, PreparedMob, SpawnEntry, SpawnInput, SpawnLimits,
-    SpawnTable, Spawner, StructureOverride, allowed_in_peaceful, cat_spawner_tick, due_categories,
-    install_table, prepare_mob, spawn_for_chunk_generation, tick as spawn_tick, tick_tiled,
+    BiomeSpawns, CatSpawner, Category, GeneratedMobs, PreparedMob, SpawnEntry, SpawnInput,
+    SpawnLimits, SpawnTable, Spawner, StructureOverride, allowed_in_peaceful, cat_spawner_tick,
+    due_categories, install_table, prepare_mob, region_random_factory, spawn_for_chunk_generation,
+    tick as spawn_tick, tick_tiled,
 };
 pub use structures::{StructureIndex, chunk_structures};
 pub use tame::{
@@ -202,25 +218,25 @@ impl Attrs {
     pub fn of(kind: EntityTypeId) -> Attrs {
         let value = |name: &str| type_attribute(kind, name);
         Attrs {
-            max_health: value("minecraft:max_health"),
-            movement_speed: value("minecraft:movement_speed"),
-            flying_speed: value("minecraft:flying_speed"),
-            follow_range: value("minecraft:follow_range"),
-            attack_damage: value("minecraft:attack_damage"),
-            attack_knockback: value("minecraft:attack_knockback"),
-            armor: value("minecraft:armor"),
-            armor_toughness: value("minecraft:armor_toughness"),
-            knockback_resistance: value("minecraft:knockback_resistance"),
-            step_height: value("minecraft:step_height"),
-            jump_strength: value("minecraft:jump_strength"),
-            gravity: value("minecraft:gravity"),
-            safe_fall_distance: value("minecraft:safe_fall_distance"),
-            fall_damage_multiplier: value("minecraft:fall_damage_multiplier"),
-            water_movement_efficiency: value("minecraft:water_movement_efficiency"),
-            movement_efficiency: value("minecraft:movement_efficiency"),
-            friction_modifier: value("minecraft:friction_modifier"),
-            air_drag_modifier: value("minecraft:air_drag_modifier"),
-            explosion_knockback_resistance: value("minecraft:explosion_knockback_resistance"),
+            max_health: value(names::attribute::MAX_HEALTH),
+            movement_speed: value(names::attribute::MOVEMENT_SPEED),
+            flying_speed: value(names::attribute::FLYING_SPEED),
+            follow_range: value(names::attribute::FOLLOW_RANGE),
+            attack_damage: value(names::attribute::ATTACK_DAMAGE),
+            attack_knockback: value(names::attribute::ATTACK_KNOCKBACK),
+            armor: value(names::attribute::ARMOR),
+            armor_toughness: value(names::attribute::ARMOR_TOUGHNESS),
+            knockback_resistance: value(names::attribute::KNOCKBACK_RESISTANCE),
+            step_height: value(names::attribute::STEP_HEIGHT),
+            jump_strength: value(names::attribute::JUMP_STRENGTH),
+            gravity: value(names::attribute::GRAVITY),
+            safe_fall_distance: value(names::attribute::SAFE_FALL_DISTANCE),
+            fall_damage_multiplier: value(names::attribute::FALL_DAMAGE_MULTIPLIER),
+            water_movement_efficiency: value(names::attribute::WATER_MOVEMENT_EFFICIENCY),
+            movement_efficiency: value(names::attribute::MOVEMENT_EFFICIENCY),
+            friction_modifier: value(names::attribute::FRICTION_MODIFIER),
+            air_drag_modifier: value(names::attribute::AIR_DRAG_MODIFIER),
+            explosion_knockback_resistance: value(names::attribute::EXPLOSION_KNOCKBACK_RESISTANCE),
         }
     }
 }
@@ -246,17 +262,17 @@ pub fn tempt_range(kind: EntityTypeId) -> f64 {
         (0..soulshale_data::entity::ENTITY_TYPES.len())
             .map(|i| {
                 let id = EntityTypeId(u16::try_from(i).unwrap_or(u16::MAX));
-                type_attribute(id, "minecraft:tempt_range")
+                type_attribute(id, names::attribute::TEMPT_RANGE)
             })
             .collect()
     });
     ranges.get(usize::from(kind.0)).copied().unwrap_or(10.0)
 }
 
-/// The `SimpleContainer` of a mob that has one (`InventoryCarrier`), as `getSlot(300 + i)`
-/// reaches it: villagers and wandering traders (8 slots), pillagers (5), allays (1).
+/// The `SimpleContainer` of a mob that has one (`InventoryCarrier`): villagers, wandering traders
+/// and piglins (8 slots), pillagers (5), allays (1). `getSlot(300 + i)` reaches all but the allays'.
 pub fn inventory(m: &MobData) -> Option<&[crate::item::ItemStack]> {
-    static EMPTY: [crate::item::ItemStack; 5] = [const { crate::item::ItemStack::EMPTY }; 5];
+    static EMPTY: [crate::item::ItemStack; 8] = [const { crate::item::ItemStack::EMPTY }; 8];
     match m.kind {
         Kind::Villager | Kind::WanderingTrader => {
             Some(&fam::village::state(m).merchant.inventory[..])
@@ -265,11 +281,15 @@ pub fn inventory(m: &MobData) -> Option<&[crate::item::ItemStack]> {
             fam::mount::State::Allay(a) => Some(std::slice::from_ref(&a.inventory)),
             _ => Some(&EMPTY[..1]),
         },
+        Kind::Piglin => {
+            let items = &fam::brainy::state(m).inventory[..];
+            Some(if items.is_empty() { &EMPTY } else { items })
+        }
         Kind::Pillager => Some(
             fam::illager::st(m)
                 .inventory
                 .as_deref()
-                .map_or(&EMPTY[..], |i| &i[..]),
+                .map_or(&EMPTY[..5], |i| &i[..]),
         ),
         _ => None,
     }
@@ -284,6 +304,13 @@ pub fn inventory_mut(m: &mut MobData) -> Option<&mut [crate::item::ItemStack]> {
         Kind::Allay => Some(std::slice::from_mut(
             &mut fam::mount::allay::allay_mut(m).inventory,
         )),
+        Kind::Piglin => {
+            let items = &mut fam::brainy::state_mut(m).inventory;
+            if items.is_empty() {
+                items.resize(8, crate::item::ItemStack::EMPTY);
+            }
+            Some(&mut items[..])
+        }
         Kind::Pillager => Some(
             &mut fam::illager::st_mut(m)
                 .inventory
@@ -310,7 +337,17 @@ pub fn constructor_y_rot(seed: i64) -> f32 {
     LegacyRandom::new(seed).next_float() * CONSTRUCTOR_YAW_SCALE
 }
 
+/// `remove_cause::DISCARD` as a mob keeps it.
+#[allow(clippy::cast_possible_truncation, reason = "the codes are below 256")]
+const DISCARDED: u8 = crate::gameplay_actions::remove_cause::DISCARD as u8;
+
 impl MobData {
+    /// `discard(cause)` (`remove_cause`): the world takes the mob out after its tick.
+    pub fn remove_for(&mut self, cause: u32) {
+        self.removed = true;
+        self.removed_for = u8::try_from(cause).unwrap_or(DISCARDED);
+    }
+
     /// A fresh mob of `kind` (`EntityType.create` without `finalizeSpawn`).
     pub fn new(kind: Kind, seed: i64) -> MobData {
         let attrs = Attrs::of(kind.type_id());
@@ -330,7 +367,7 @@ impl MobData {
             death_time: 0,
             dead: false,
             removed: false,
-            despawned: false,
+            removed_for: DISCARDED,
             killed: false,
             no_action_time: 0,
             fall_distance: 0.0,
@@ -357,6 +394,7 @@ impl MobData {
             last_damage_cause: None,
             last_hurt_by_player: None,
             last_hurt_by_player_time: 0,
+            last_hurt_by_remote: None,
             last_hurt_by_mob: None,
             last_hurt_by_mob_time: 0,
             last_hurt_mob: None,
@@ -386,7 +424,7 @@ impl MobData {
             last_known_pos: None,
             known_speed: Vec3::ZERO,
             stabbed: Vec::new(),
-            sheared: false,
+            sheared: crate::state::cut::Tracked::new(false),
             climbing: false,
             goal_path: None,
             // Chickens, cows and pigs start as the temperate variant (registry index 1).
@@ -640,15 +678,43 @@ impl Default for MobSettings {
 }
 
 impl MobContext {
+    /// `discard(cause)` (`remove_cause`): plugins see the entity go for it, as on Paper.
+    pub fn discard_for(&mut self, id: EntityId, cause: u32) {
+        self.discarded.push(id);
+        self.discard_causes.insert(id, cause);
+    }
+
+    /// `discard` of a projectile that hit something (`onHit`, `onHitEntity`): plugins see the
+    /// removal cause `HIT`, as on Paper.
+    pub fn discard_hit(&mut self, id: EntityId) {
+        self.discard_for(id, crate::gameplay_actions::remove_cause::HIT);
+    }
+
     /// Despawns the entities the tick discarded.
-    pub fn despawn_removed(&mut self, ents: &mut crate::state::Entities) {
+    pub fn despawn_removed(
+        &mut self,
+        level: Option<&crate::state::Level>,
+        ents: &mut crate::state::Entities,
+    ) {
+        use crate::state::entities::LeftBehind;
         for d in std::mem::take(&mut self.discarded) {
             let cause = self
                 .discard_causes
                 .remove(&d)
+                .or_else(|| ents.mob(d).map(|m| u32::from(m.removed_for)))
                 .unwrap_or(crate::gameplay_actions::remove_cause::DISCARD);
-            ents.despawn_for(d, cause);
+            let killed = ents.store.get(d).filter(|_| self.killed.contains(&d));
+            let died = killed.map(|e| LeftBehind::Event {
+                event: crate::game_events::events().entity_die,
+                source: d,
+                uuid: e.uuid(),
+                at: e.pos(),
+                radius: None,
+            });
+            ents.despawn_in(level, d, cause);
+            ents.left_behind.extend(died);
         }
+        self.killed.clear();
     }
 
     /// `ServerLevel.sendParticles(particle, x, y, z, count, xDist, yDist, zDist, speed)`.
@@ -902,7 +968,9 @@ pub fn tick(
     cx: &mut MobContext,
     id: EntityId,
 ) {
+    let watch = cut_watch::TickWatch::start(ents, env.out, &cx.actions);
     ents.with_ticking_mob(id, |ents| tick_inner(level, ents, env, cx, id));
+    watch.finish(ents, env.out, &cx.actions, id);
 }
 
 fn tick_inner(
@@ -983,7 +1051,9 @@ pub fn think(
     cx: &mut MobContext,
     id: EntityId,
 ) {
+    let watch = cut_watch::TickWatch::start(ents, env.out, &cx.actions);
     ents.with_ticking_mob(id, |ents| think_inner(level, ents, env, cx, id));
+    watch.finish(ents, env.out, &cx.actions, id);
 }
 
 fn think_inner(
@@ -1044,5 +1114,6 @@ mod size_tests {
         );
     }
 
-    const LIMIT: usize = 1872;
+    /// With the journal cut's change bits of the equipment and `sheared` (every mob's).
+    const LIMIT: usize = 1888;
 }

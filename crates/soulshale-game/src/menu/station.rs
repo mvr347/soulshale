@@ -1,7 +1,7 @@
 //! The loom (`LoomMenu`), cartography table (`CartographyTableMenu`), crafter (`CrafterMenu`)
 //! and lectern (`LecternMenu`) menus.
 
-use crate::hooks::EventKind;
+use crate::hooks::{EventKind, codes};
 use soulshale_base::BlockPos;
 use soulshale_data::block::BlockKind;
 use soulshale_data::item::ids as items;
@@ -16,6 +16,9 @@ use crate::item::{self, ItemStack};
 use crate::level::BlockEntity;
 pub use soulshale_gamedata::banner::BannerPatterns;
 pub use soulshale_item::components::dye_color;
+
+/// The menu slot of a crafter's result: behind its grid and the player's slots.
+const CRAFTER_RESULT: usize = 45;
 
 /// `BannerBlockEntity.MAX_PATTERNS`.
 const MAX_PATTERNS: usize = 6;
@@ -152,7 +155,7 @@ impl ContainerView<'_> {
                 .and_then(|d| {
                     d.banner_patterns
                         .tags
-                        .get("minecraft:no_item_required")
+                        .get(soulshale_data::tags::banner_pattern::NO_ITEM_REQUIRED.name())
                         .cloned()
                 })
                 .unwrap_or_default();
@@ -160,14 +163,16 @@ impl ContainerView<'_> {
         provided_patterns(data, pattern).unwrap_or_default()
     }
 
-    /// `LoomMenu.slotsChanged` with `PREPARE_RESULT`.
+    /// `LoomMenu.slotsChanged` with `PREPARE_RESULT`, which Paper fires only with a banner and
+    /// a dye in the loom.
     pub(super) fn loom_changed(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
-        self.loom_update(game_data);
-        self.prepare_result();
+        if self.loom_update(game_data) {
+            self.prepare_result();
+        }
     }
 
-    /// `LoomMenu.slotsChanged`.
-    fn loom_update(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
+    /// `LoomMenu.slotsChanged`: whether the loom holds a banner and a dye.
+    fn loom_update(&mut self, game_data: Option<&soulshale_gamedata::GameData>) -> bool {
         let banner = self.station_local(0);
         let dye = self.station_local(1);
         let pattern = self.station_local(2);
@@ -175,7 +180,7 @@ impl ContainerView<'_> {
             self.station_set_local(3, ItemStack::EMPTY);
             self.menu.recipes.clear();
             self.set_selected(-1);
-            return;
+            return false;
         }
         let selected = self.selected();
         let valid = usize::try_from(selected).is_ok_and(|i| i < self.menu.recipes.len());
@@ -216,6 +221,7 @@ impl ContainerView<'_> {
             }
             None => self.station_set_local(3, ItemStack::EMPTY),
         }
+        true
     }
 
     /// `LoomMenu.setupResultSlot`.
@@ -273,7 +279,27 @@ impl ContainerView<'_> {
         self.take_sound("ui.loom.take_result");
     }
 
+    /// What a grindstone at its place gives for a taken result: experience and its sound.
+    pub(super) fn grindstone_reward(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
+        let pos = self.menu.pos;
+        let mut xp = super::workstation::grindstone_experience(game_data, self);
+        if let Some(hooks) = self.level.hooks_for(crate::hooks::EventKind::BlockExp) {
+            xp = super::crafting::block_exp(&*hooks, self, xp);
+        }
+        let at = crate::block::furnace::center(pos);
+        let cause = crate::output::orb_cause(
+            crate::hooks::codes::xp_orb_reason::GRINDSTONE,
+            0,
+            self.menu.player,
+        );
+        self.level.award_experience_by(at, xp, cause);
+        self.level.level_event(None, 1042, pos, 0);
+    }
+
     fn take_sound(&mut self, sound: &str) {
+        if self.menu.placeless {
+            return;
+        }
         let time = self.level.game_time();
         if self.menu.last_sound != time {
             let pos = self.menu.pos;
@@ -441,33 +467,151 @@ impl ContainerView<'_> {
         }
     }
 
-    /// `CrafterMenu.refreshRecipeResult` when the grid changed.
-    pub(super) fn crafter_changed(&mut self, data: Option<&soulshale_gamedata::GameData>) {
-        let items = match self.menu.storage {
+    /// The grid of the crafter's menu.
+    fn crafter_items(&self) -> Option<&[ItemStack]> {
+        match self.menu.storage {
             Storage::Block(pos) => match self.level.block_entity(pos) {
-                Some(BlockEntity::Crafter(c)) => &c.items[..],
-                _ => return,
+                Some(BlockEntity::Crafter(c)) => Some(&c.items[..]),
+                _ => None,
             },
-            Storage::Local if self.menu.local.len() == 9 => &self.menu.local[..],
-            _ => return,
+            Storage::Local if self.menu.local.len() == 9 => Some(&self.menu.local[..]),
+            _ => None,
+        }
+    }
+
+    /// What a crafter makes of `items`.
+    fn crafter_result(
+        &self,
+        data: Option<&soulshale_gamedata::GameData>,
+        items: &[ItemStack],
+    ) -> ItemStack {
+        let input = crate::recipe::CraftingInput::of(3, 3, items);
+        data.and_then(|d| {
+            d.recipes
+                .crafting_for_in(&input, &|m| {
+                    crate::map::info(self.level, m).map(|i| i.scale)
+                })
+                .map(|r| d.recipes.assemble(data, r, &input))
+        })
+        .unwrap_or_default()
+    }
+
+    /// The hooks a crafter's menu asks at every `refreshRecipeResult` (Bukkit's
+    /// `PrepareItemCraftEvent`).
+    fn crafter_hooks(&self) -> Option<std::sync::Arc<dyn crate::hooks::GameHooks + Send>> {
+        if !self.menu.plugin && !matches!(self.menu.storage, Storage::Block(_)) {
+            return None;
+        }
+        self.level.hooks_for(crate::hooks::EventKind::CraftPrepare)
+    }
+
+    /// The result slot's stack: a plugin menu's `local` slots are its grid.
+    pub(super) fn crafter_result_mut(&mut self) -> Option<&mut ItemStack> {
+        if self.menu.plugin {
+            Some(&mut self.menu.preview)
+        } else {
+            self.menu.local.first_mut()
+        }
+    }
+
+    /// The constructor of `CrafterMenu`: the result, then every filled slot as a changed one
+    /// (`addSlotListener` broadcasts). Without listening plugins the result alone.
+    pub(super) fn crafter_built(&mut self) {
+        if let Some(hooks) = self.crafter_hooks() {
+            let opening = codes::craft_prepare::OPENING;
+            self.crafter_prepare(&*hooks, opening);
+            self.menu.crafter_seen = vec![ItemStack::EMPTY; self.menu.slot_count()];
+            self.crafter_ask(&*hooks, opening);
+        }
+    }
+
+    /// `CrafterMenu.slotChanged` of every slot that changed since the last time, in slot
+    /// order: each refreshes the result, which plugins see and may change.
+    pub(super) fn crafter_slots_changed(&mut self) {
+        if self.menu.preparing {
+            return;
+        }
+        let Some(hooks) = self.crafter_hooks() else {
+            self.menu.crafter_seen.clear();
+            return;
+        };
+        let slots = self.menu.slot_count();
+        if self.menu.crafter_seen.len() != slots {
+            // Plugins listen since the menu is open.
+            self.menu.crafter_seen = (0..slots).map(|i| self.item(i).clone()).collect();
+            return;
+        }
+        self.crafter_ask(&*hooks, 0);
+    }
+
+    /// `triggerSlotListeners`: [`Self::crafter_prepare`] once for every slot that changed.
+    fn crafter_ask(&mut self, hooks: &dyn crate::hooks::GameHooks, flags: u32) {
+        for slot in 0..self.menu.slot_count() {
+            let now = self.item(slot);
+            let Some(seen) = self.menu.crafter_seen.get(slot) else {
+                break;
+            };
+            if crate::item::matches(seen, now) {
+                continue;
+            }
+            let now = now.clone();
+            if let Some(seen) = self.menu.crafter_seen.get_mut(slot) {
+                *seen = now;
+            }
+            self.crafter_prepare(hooks, flags);
+        }
+    }
+
+    /// `CrafterMenu.refreshRecipeResult` with listening plugins: the result of the grid as it
+    /// is now, as their handlers leave it. They get the menu lent and may change it.
+    fn crafter_prepare(&mut self, hooks: &dyn crate::hooks::GameHooks, flags: u32) {
+        let data = self.level.game_data_arc().cloned();
+        let Some(result) = self
+            .crafter_items()
+            .map(|items| self.crafter_result(data.as_deref(), items))
+        else {
+            return;
+        };
+        if let Some(slot) = self.crafter_result_mut() {
+            *slot = result;
+        }
+        self.menu.crafter_grid.clear();
+        let shared = self.menu.shared.is_some().then(|| self.menu.local.clone());
+        self.menu.preparing = true;
+        let player = self.menu.player;
+        let flags = flags | codes::craft_prepare::CRAFTER;
+        let data = data.as_deref();
+        let new = super::craft_prepare_event_lent(data, hooks, player, self, flags, |view| {
+            (
+                view.item(CRAFTER_RESULT),
+                (view.crafter_items().unwrap_or_default(), 3, 3),
+            )
+        });
+        self.menu.preparing = false;
+        if let Some(before) = shared {
+            super::container::plugin::settle(self.menu, &before);
+        }
+        if let (Some(new), Some(slot)) = (new, self.crafter_result_mut()) {
+            *slot = new;
+        }
+    }
+
+    /// `CrafterMenu.refreshRecipeResult` when the grid changed. While plugins listen, the
+    /// next broadcast does it ([`Self::crafter_slots_changed`]).
+    pub(super) fn crafter_changed(&mut self, data: Option<&soulshale_gamedata::GameData>) {
+        if self.crafter_hooks().is_some() {
+            return;
+        }
+        let Some(items) = self.crafter_items() else {
+            return;
         };
         if self.menu.crafter_grid.as_slice() == items {
             return;
         }
-        self.menu.crafter_grid = items.to_vec();
-        let input = crate::recipe::CraftingInput::of(3, 3, items);
-        let result = data
-            .and_then(|d| {
-                d.recipes
-                    .crafting_for_in(&input, &|m| {
-                        crate::map::info(self.level, m).map(|i| i.scale)
-                    })
-                    .map(|r| d.recipes.assemble(data, r, &input))
-            })
-            .unwrap_or_default();
-        if self.menu.plugin {
-            self.menu.preview = result;
-        } else if let Some(slot) = self.menu.local.first_mut() {
+        let items = items.to_vec();
+        let result = self.crafter_result(data, &items);
+        self.menu.crafter_grid = items;
+        if let Some(slot) = self.crafter_result_mut() {
             *slot = result;
         }
     }
@@ -504,46 +648,7 @@ impl ContainerView<'_> {
     /// `LecternMenu.clickMenuButton`.
     pub(super) fn lectern_button(&mut self, id: i32, drops: &mut Vec<Drop>) -> bool {
         if self.menu.storage == Storage::Local {
-            let Some(shared) = self.menu.shared.clone() else {
-                return false;
-            };
-            let Some(page) = self.menu.data.first_mut() else {
-                return false;
-            };
-            let mut items = shared.lock();
-            if items.version != self.menu.shared_version {
-                return false;
-            }
-            let Some(book) = items.items.first_mut().filter(|s| !s.is_empty()) else {
-                return false;
-            };
-            match id {
-                1 | 2 | 100.. => {
-                    let next = match id {
-                        1 => page.saturating_sub(1),
-                        2 => page.saturating_add(1),
-                        _ => id - 100,
-                    };
-                    *page = next.clamp(0, (crate::block::lectern::page_count(book) - 1).max(0));
-                }
-                3 if self.menu.may_build => {
-                    let mut taken = std::mem::take(book);
-                    if let Some(owners) = &mut items.contributions {
-                        owners[0].clear();
-                    }
-                    items.version += 1;
-                    drop(items);
-                    super::container::plugin::pull(self.menu);
-                    if !self.inv.add(None, &mut taken, false) || !taken.is_empty() {
-                        drops.push(Drop {
-                            stack: taken,
-                            thrown: false,
-                        });
-                    }
-                }
-                _ => return false,
-            }
-            return true;
+            return self.shared_lectern_button(id, drops);
         }
         let Storage::Block(pos) = self.menu.storage else {
             return false;
@@ -562,7 +667,7 @@ impl ContainerView<'_> {
                 let new = if id == 1 { p - 1 } else { p + 1 };
                 // Paper's `PlayerLecternPageChangeEvent`: plugins may cancel the turn or
                 // change the new page.
-                let Some((new, _)) = self.lectern_event(EventKind::LecternPage, pos, p, new) else {
+                let Some(new) = self.lectern_event(EventKind::LecternPage, pos, p, new) else {
                     return false;
                 };
                 crate::block::lectern::set_page(self.level, pos, new);
@@ -580,9 +685,10 @@ impl ContainerView<'_> {
                 {
                     return false;
                 }
+                // The book as the handlers left it, none when they took it or the lectern.
                 let mut book = crate::block::lectern::remove_book(self.level, pos);
                 crate::block::container::set_changed(self.level, pos);
-                if !self.inv.add(None, &mut book, false) {
+                if !book.is_empty() && !self.inv.add(None, &mut book, false) {
                     drops.push(Drop {
                         stack: book,
                         thrown: false,
@@ -594,24 +700,89 @@ impl ContainerView<'_> {
         }
     }
 
+    /// [`Self::lectern_button`] of a menu over a plugin container. The handlers run without its
+    /// lock: the book is the one it holds after them.
+    fn shared_lectern_button(&mut self, id: i32, drops: &mut Vec<Drop>) -> bool {
+        let Some(shared) = self.menu.shared.clone() else {
+            return false;
+        };
+        if shared.version() != self.menu.shared_version || self.item(0).is_empty() {
+            return false;
+        }
+        let page = self.menu.data.first().copied().unwrap_or(0);
+        let (kind, new) = match id {
+            1 => (Some(EventKind::LecternPage), page.saturating_sub(1)),
+            2 => (Some(EventKind::LecternPage), page.saturating_add(1)),
+            3 if self.menu.may_build => (Some(EventKind::LecternTake), page),
+            100.. => (None, id - 100),
+            _ => return false,
+        };
+        let mut turned = Some(new);
+        if let Some(kind) = kind {
+            let before = self.menu.local.clone();
+            turned = self.lectern_event(kind, self.menu.pos, page, new);
+            super::container::plugin::settle(self.menu, &before);
+        }
+        let Some(new) = turned else {
+            return false;
+        };
+        if id != 3 {
+            let last = crate::block::lectern::page_count(self.item(0)) - 1;
+            if let Some(page) = self.menu.data.first_mut() {
+                *page = new.clamp(0, last.max(0));
+            }
+            return true;
+        }
+        // None when the handlers took it.
+        let mut taken = super::container::plugin::locked(self, true, |view| {
+            view.menu
+                .local
+                .first_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        });
+        if taken.is_empty() {
+            return true;
+        }
+        if !self.inv.add(None, &mut taken, false) || !taken.is_empty() {
+            drops.push(Drop {
+                stack: taken,
+                thrown: false,
+            });
+        }
+        true
+    }
+
     /// A lectern event (`kind`) of this menu's player at the lectern `pos` on `page`, turning
-    /// to `new_page`: what [`inventory_events::lectern`] gives, `Some` when no plugin listens.
+    /// to `new_page`: the new page, `None` when cancelled or when the handlers, which may change
+    /// the lectern and the inventory at once, left another block entity there.
     fn lectern_event(
-        &self,
+        &mut self,
         kind: crate::hooks::EventKind,
         pos: BlockPos,
         page: i32,
         new_page: i32,
-    ) -> Option<(i32, Option<ItemStack>)> {
+    ) -> Option<i32> {
         let Some(hooks) = self.level.hooks_for(kind) else {
-            return Some((new_page, None));
+            return Some(new_page);
         };
-        let book = match self.level.block_entity(pos) {
-            Some(BlockEntity::Lectern(l)) => l.book.clone(),
+        let book = match (self.menu.storage, self.level.block_entity(pos)) {
+            (Storage::Local, _) => self.item(0).clone(),
+            (_, Some(BlockEntity::Lectern(l))) => l.book.clone(),
             _ => ItemStack::EMPTY,
         };
-        let world = crate::hooks::HookWorld::of(self.level);
+        let before = self.level.block_entity_identity(pos);
         let player = self.menu.player;
-        inventory_events::lectern(&*hooks, world, kind, player, pos, &book, page, new_page)
+        let (new, _) = inventory_events::lectern(
+            |ev| hooks.event_lent(crate::hooks::HookWorld::NONE, ev, player, self),
+            kind,
+            player,
+            pos,
+            &book,
+            (page, new_page),
+        )?;
+        let same =
+            self.menu.storage == Storage::Local || self.level.block_entity_identity(pos) == before;
+        same.then_some(new)
     }
 }

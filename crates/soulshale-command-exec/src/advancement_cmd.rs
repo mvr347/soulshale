@@ -43,11 +43,12 @@ fn advancements(set: &Advancements, index: u32, mode: AdvancementMode) -> Vec<u3
     out
 }
 
-/// `Action.perform`/`performCriterion` on one player of `level`: the advancements (or the one
-/// criterion) that changed, then the rewards of the completed ones. `show` is false for
-/// `grant everything`, which sends its changes without toasts.
+/// `Action.perform`/`performCriterion` on one player of `env`'s level: the advancements (or
+/// the one criterion) that changed, each completed one rewarded right after it, as Vanilla's
+/// `award` does. `show` is false for `grant everything`, which sends its changes without
+/// toasts.
 pub fn perform_on(
-    level: &mut Level,
+    env: &mut Env<'_>,
     id: EntityId,
     action: Grant,
     list: &[u32],
@@ -61,36 +62,97 @@ pub fn perform_on(
             soulshale_game::hooks::EventKind::PlayerAdvancementRevoke,
         ]
         .iter()
-        .any(|&k| level.hooks_for(k).is_some());
+        .any(|&k| env.level.hooks_for(k).is_some());
     if watch {
-        return revoke_with_events(level, id, list, criterion, show);
+        return revoke_with_events(env.level, id, list, criterion, show);
     }
-    let Some(player) = level.entities.player_mut(id) else {
-        return 0;
-    };
-    let sink = Arc::clone(&player.connection.sink);
-    let advancements = &mut player.advancements;
-    let flush = |advancements: &mut soulshale_game::advancements::PlayerAdvancements, show| {
-        if let Some(packet) = advancements.flush(show) {
-            sink.send(&packet);
-        }
-    };
     if !show {
-        flush(advancements, true);
+        flush(env.level, id, true);
     }
     let mut count = 0i32;
+    let hooks = env.level.hooks().cloned();
     for &index in list {
+        if let (Some(hooks), Grant::Grant) = (hooks.as_deref(), action) {
+            let Some(changed) = grant_in(env.level, id, index, criterion, hooks) else {
+                break;
+            };
+            count = count.saturating_add(i32::from(changed));
+            if env
+                .level
+                .entities
+                .player(id)
+                .is_some_and(|p| p.advancements.has_completed())
+            {
+                env.frame.grant_rewards(env, id);
+            }
+            continue;
+        }
+        let Some(player) = env.level.entities.player_mut(id) else {
+            break;
+        };
+        let advancements = &mut player.advancements;
         let changed = match (criterion, action) {
             (Some(c), Grant::Grant) => advancements.award(index, c),
             (Some(c), Grant::Revoke) => advancements.revoke(index, c),
             (None, action) => advancements.perform(action, index),
         };
         count = count.saturating_add(i32::from(changed));
+        if advancements.has_completed() {
+            env.frame.grant_rewards(env, id);
+        }
     }
     if !show {
-        flush(advancements, false);
+        flush(env.level, id, false);
     }
     count
+}
+
+/// The grant of `criterion` (all criteria for `None`) of the advancement `index` to the player
+/// `id` with plugins loaded: their award events see the world with the player in it. `None`
+/// when the player is gone.
+fn grant_in(
+    level: &mut Level,
+    id: EntityId,
+    index: u32,
+    criterion: Option<u16>,
+    hooks: &(dyn soulshale_game::hooks::GameHooks + Send),
+) -> Option<bool> {
+    let uuid = level.entities.store.get(id)?.uuid();
+    let row = level.entities.player_row(id)?;
+    let mut players = level.entities.lend_players();
+    let changed = players.get_mut(row).map(|player| {
+        let soulshale_game::player::PlayerData {
+            advancements,
+            inventory,
+            survival,
+            connection,
+            game_mode,
+            ..
+        } = player;
+        let attributes = soulshale_game::player::lent_attributes(
+            uuid, *game_mode, survival, inventory, connection,
+        );
+        let world = soulshale_game::hooks::HookWorld::of(level)
+            .with_player(uuid, inventory)
+            .with_attributes(Some(attributes));
+        let site = soulshale_game::hooks::AwardIn(hooks, world);
+        let events = Some(&site as &dyn soulshale_game::advancements::AwardWorld);
+        match criterion {
+            Some(c) => advancements.award_in(index, c, events),
+            None => advancements.perform_in(Grant::Grant, index, events),
+        }
+    });
+    level.entities.restore_players(players);
+    changed
+}
+
+/// `flushDirty` of the player `id`'s progress (`show`: with toasts).
+fn flush(level: &mut Level, id: EntityId, show: bool) {
+    if let Some(player) = level.entities.player_mut(id)
+        && let Some(packet) = player.advancements.flush(show)
+    {
+        player.connection.sink.send(&packet);
+    }
 }
 
 /// Per advancement before a revoke: its index, id, whether it is done, and its criteria with
@@ -227,30 +289,27 @@ pub fn advancement(
     for player in &players {
         let here = env.at_target(player, |env, player| {
             let id = player.entity?;
-            let count = perform_on(env.level, id, action, &list, criterion_index, show);
-            env.frame.grant_rewards(env, id);
-            Some(count)
+            Some(perform_on(env, id, action, &list, criterion_index, show))
         });
         let count = if let Some(count) = here {
             count
         } else {
             let (uuid, targets) = (player.uuid, list.clone());
-            env.frame.run_in_world(player.world, move |w| {
+            env.frame.change_in_world(player.world, uuid, move |w| {
                 let world = w.id();
                 let (level, frame) = w.level_and_frame();
                 let global = frame.parts();
                 let Some(id) = select::find_uuid(&level.entities, uuid) else {
                     return;
                 };
-                perform_on(level, id, action, &targets, criterion_index, show);
                 let mut env = Env {
                     frame,
                     level,
                     global: &global,
                     world,
-                    others: Vec::new(),
+                    others: crate::OtherLevels::none(),
                 };
-                frame.grant_rewards(&mut env, id);
+                perform_on(&mut env, id, action, &targets, criterion_index, show);
             });
             if criterion_index.is_some() {
                 1

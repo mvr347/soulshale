@@ -1,6 +1,7 @@
 //! A player's connection as the world sees it, and the play packet handlers of milestone 1
 //! (Vanilla's `ServerGamePacketListenerImpl`).
 
+use soulshale_data::names;
 use std::sync::{Arc, Mutex};
 
 use soulshale_base::Vec3;
@@ -28,6 +29,8 @@ use super::movement::{Body, Kick, MoveContext, MoveRequest, Movement};
 use super::play::{Digging, PlayContext};
 use super::sink::PacketSink;
 use super::{ClientInformation, MainHand};
+use crate::inventory::PlayerInventory;
+use crate::item::ItemStack;
 use soulshale_base::BlockPos;
 use soulshale_protocol::packets::play::clientbound::SetHeldSlot;
 use soulshale_protocol::packets::play::serverbound::Hand;
@@ -36,6 +39,7 @@ mod chat_state;
 mod guard;
 mod handlers;
 mod order;
+mod throws;
 
 pub use chat_state::{AdminRequest, ChatContext, ChatRequest, PlayerChatState, SignedCommand};
 pub use guard::InteractionGuard;
@@ -66,9 +70,57 @@ pub use crate::state::player::connection::{
 impl HeldAt {
     /// The hands with `slot` selected and nothing swapped since.
     pub fn new(slot: usize) -> Self {
-        Self {
-            slot,
-            swapped: None,
+        let mut now = [0; 10];
+        for (at, i) in now.iter_mut().zip(0..) {
+            *at = i;
+        }
+        Self { slot, now }
+    }
+
+    /// Moves the stacks back to where they were when the use was sent; [`Self::redo_swaps`]
+    /// moves them on again.
+    pub fn undo_swaps(&self, inventory: &mut PlayerInventory) {
+        self.move_stacks(inventory, |then, now| (now, then));
+    }
+
+    /// The swaps [`Self::undo_swaps`] took back, on whatever the slots hold now.
+    pub fn redo_swaps(&self, inventory: &mut PlayerInventory) {
+        self.move_stacks(inventory, |then, now| (then, now));
+    }
+
+    fn move_stacks(
+        &self,
+        inventory: &mut PlayerInventory,
+        way: fn(usize, usize) -> (usize, usize),
+    ) {
+        let places = || self.now.iter().map(|&now| usize::from(now)).enumerate();
+        if places().all(|(then, now)| then == now) {
+            return;
+        }
+        let hotbar = usize::from(Self::OFFHAND);
+        let mut stacks = [const { ItemStack::EMPTY }; 10];
+        let mut hands = inventory.items.iter_mut().take(hotbar).collect::<Vec<_>>();
+        hands.push(&mut inventory.offhand);
+        for (stack, hand) in stacks.iter_mut().zip(&mut hands) {
+            std::mem::swap(stack, *hand);
+        }
+        // `now` holds every place once, so each stack goes to a place of its own.
+        for (then, now) in places() {
+            let (from, to) = way(then, now);
+            if let (Some(stack), Some(hand)) = (stacks.get_mut(from), hands.get_mut(to)) {
+                std::mem::swap(stack, *hand);
+            }
+        }
+    }
+
+    /// The hotbar slot `slot` was swapped with the offhand.
+    fn swapped(&mut self, slot: usize) {
+        for at in &mut self.now {
+            if usize::from(*at) == slot {
+                *at = Self::OFFHAND;
+            } else if *at == Self::OFFHAND {
+                *at = u8::try_from(slot).unwrap_or(Self::OFFHAND);
+            }
         }
     }
 }
@@ -92,11 +144,7 @@ impl EntityAction {
         | EntityAction::StartUsing(_, held)
         | EntityAction::ReleaseUseItem { held, .. } = self
         {
-            held.swapped = if held.swapped == Some(slot) {
-                None
-            } else {
-                Some(slot)
-            };
+            held.swapped(slot);
         }
     }
 }
@@ -133,6 +181,23 @@ pub fn effective_view_distance(client: &ClientInformation, server_view_distance:
     i32::from(client.view_distance).clamp(2, server_view_distance.max(2))
 }
 
+impl ClientInformation {
+    /// What stands for client settings that are elsewhere.
+    pub(crate) fn none() -> ClientInformation {
+        ClientInformation {
+            language: String::new(),
+            view_distance: 0,
+            model_customisation: 0,
+            main_hand: MainHand::Right,
+            allows_listing: false,
+            chat_visibility: ChatVisibility::Full,
+            chat_colors: false,
+            text_filtering: false,
+            particle_status: soulshale_protocol::packets::common::ParticleStatus::All,
+        }
+    }
+}
+
 impl From<&ClientInfo> for ClientInformation {
     /// Takes over what the server uses; a negative view distance counts as 0 (it is clamped
     /// to at least 2 where it is used).
@@ -154,16 +219,44 @@ impl From<&ClientInfo> for ClientInformation {
     }
 }
 
-impl crate::hooks::LentConnection {
-    /// Current values for a synchronous play callback.
+impl crate::hooks::SeenConnection {
+    /// What the handlers of an event read of `connection` now.
     pub fn new(connection: &Connection, flying: bool) -> Self {
         Self {
             input: connection.vehicle.input,
             flying,
             teleport: connection.movement.pending_teleport().map(|(id, _)| id),
+            next_teleport: connection.movement.last_teleport(),
             loaded: connection.movement.has_client_loaded(),
             view_distance: connection.paper.view_distance,
             simulation_distance: connection.paper.simulation_distance,
+        }
+    }
+}
+
+impl crate::hooks::LentConnection {
+    /// Current values for a synchronous play callback.
+    pub fn new(connection: &Connection, flying: bool) -> Self {
+        Self {
+            seen: crate::hooks::SeenConnection::new(connection, flying),
+            teleport_to: connection.movement.pending_teleport().map(|(_, pos)| pos),
+            changing_dimension: connection.movement.is_changing_dimension(),
+            passenger: connection.movement.passenger,
+            known_movement: connection.movement.known_movement,
+            camera: connection.camera,
+            last_action: connection.last_action,
+            sprint_changes: connection.sprint_changes,
+            kind: (
+                connection.chunks.is_memory_connection(),
+                connection.is_virtual,
+            ),
+            paper: (
+                connection.paper.transferred,
+                connection.paper.jumping,
+                connection.paper.no_jump_delay,
+                connection.paper.flying_fall_damage,
+            ),
+            body: None,
         }
     }
 }
@@ -343,6 +436,7 @@ impl Connection {
     ) -> Result<(), Kick> {
         if let Some(connection) = &mut play.connection {
             *connection = crate::hooks::LentConnection::new(self, state.flying);
+            connection.body = Some(state.body);
         }
         // Bukkit's `PlayerMoveEvent`: where the player was before a movement packet, or before
         // an accepted teleport whose reported rotation turns the player (as on Paper).
@@ -383,8 +477,9 @@ impl Connection {
     ) -> Result<(), Kick> {
         let sink = self.sink.as_ref();
         let (hooks, uuid) = (play.hooks, play.actor.uuid);
-        let fail_move = move |cause: u32, from: Vec3, to: Vec3| {
-            crate::gameplay_actions::fail_move(hooks, uuid, cause, from, to)
+        let world: &PlayContext<'_> = play;
+        let fail_move = move |failed: super::movement::FailedMove| {
+            failed.ask(hooks, || world.hook_world(), uuid)
         };
         let (level, me) = (play.level.level(), play.actor.entity);
         let solids = move |area: &soulshale_base::Aabb, out: &mut Vec<soulshale_base::Aabb>| {
@@ -393,7 +488,7 @@ impl Connection {
             }
         };
         let resend_block = move |pos: soulshale_base::BlockPos, sink: &dyn PacketSink| {
-            if let Some(level) = level {
+            if let Some(level) = level.filter(|l| !l.hides_block(pos)) {
                 sink.send(
                     &soulshale_protocol::packets::play::clientbound::BlockUpdate {
                         pos,
@@ -492,8 +587,14 @@ impl Connection {
             }
             ServerboundPlay::MoveVehicle(p) => {
                 let target = self.movement.vehicle_target(&p, ctx)?;
-                if self.movement.has_client_loaded() {
+                if !self
+                    .movement
+                    .update_awaiting_teleport(&mut state.body, sink)
+                    && self.movement.has_client_loaded()
+                {
                     self.vehicle.moved = Some((target.0, target.1, target.2, p.on_ground));
+                    self.vehicle.held =
+                        super::Movement::lacks_terrain(ctx, state.body.pos, target.0);
                     self.vehicle.too_fast_exempt = ctx.too_fast_exempt;
                 }
             }
@@ -708,14 +809,16 @@ impl Connection {
                         Hand::MainHand => play.inventory.selected_item(),
                         Hand::OffHand => &play.inventory.offhand,
                     };
-                    if !stack.is_empty() {
+                    let before = stack.clone();
+                    if !before.is_empty() {
                         let y_rot = crate::player::movement::wrap_degrees(p.y_rot);
                         let x_rot = crate::player::movement::wrap_degrees(p.x_rot);
                         if x_rot != state.body.x_rot || y_rot != state.body.y_rot {
                             crate::player::movement::snap_rotation(&mut state.body, y_rot, x_rot);
+                            // Plugins see where it looks now while they decide the use.
+                            play.turn(&state.body);
                         }
                     }
-                    let before = stack.clone();
                     let handled = self
                         .play
                         .use_item(play, p.hand, p.sequence, p.y_rot, p.x_rot);
@@ -727,7 +830,9 @@ impl Connection {
                         Hand::MainHand => play.inventory.selected_item(),
                         Hand::OffHand => &play.inventory.offhand,
                     };
-                    if handled && (denied || !crate::item::matches(&before, after)) {
+                    if handled && denied {
+                        super::play::resync(play, self.sink.as_ref());
+                    } else if handled && !crate::item::matches(&before, after) {
                         play.inventory.send_all(self.sink.as_ref());
                     }
                     if !handled && self.entity_actions.len() < 16 {
@@ -745,13 +850,25 @@ impl Connection {
             ServerboundPlay::Punch(_) => {
                 // Bukkit's `PlayerInteractEvent` `LEFT_CLICK_AIR`: cancelled, nobody sees the
                 // swing.
-                let swing = !play.hooks.wants(crate::hooks::EventKind::PlayerInteract)
-                    || play.interact_event(
+                let swing = !play
+                    .interact_in_packet(
                         crate::hooks::codes::interact::LEFT_CLICK_AIR,
                         Hand::MainHand,
                         None,
-                    );
-                if swing && Self::arm_swing_event(play) {
+                        Some(super::play::PacketMotion {
+                            movement: &mut self.movement,
+                            body: &mut state.body,
+                            sink: self.sink.as_ref(),
+                        }),
+                        crate::hooks::Click::default(),
+                    )
+                    .cancelled;
+                let motion = super::play::PacketMotion {
+                    movement: &mut self.movement,
+                    body: &mut state.body,
+                    sink: self.sink.as_ref(),
+                };
+                if swing && Self::arm_swing_event(play, motion) {
                     // `handlePunch`: the main hand's `attack_animation`.
                     play.swings
                         .push((Hand::MainHand, crate::player::play::Swing::Attack));
@@ -856,11 +973,17 @@ impl Connection {
                 inventory::select_bundle_item(p.slot_id, p.selected_item_index, play);
             }
             ServerboundPlay::ContainerButtonClick(p) => {
-                self.container_button(p.container_id, p.button_id, play);
+                play.acting(|play| self.container_button(p.container_id, p.button_id, play));
             }
-            ServerboundPlay::RenameItem(p) => self.rename_item(&p.name, play),
-            ServerboundPlay::SelectTrade(p) => self.select_trade(p.item, play),
-            ServerboundPlay::SetBeacon(p) => self.set_beacon(p.primary, p.secondary, play)?,
+            ServerboundPlay::RenameItem(p) => {
+                play.acting(|play| self.rename_item(&p.name, play));
+            }
+            ServerboundPlay::SelectTrade(p) => {
+                play.acting(|play| self.select_trade(p.item, play));
+            }
+            ServerboundPlay::SetBeacon(p) => {
+                play.acting(|play| self.set_beacon(p.primary, p.secondary, play))?;
+            }
             ServerboundPlay::ContainerSlotStateChanged(p) => {
                 self.container_slot_state(p.slot_id, p.container_id, p.new_state, play);
             }
@@ -882,10 +1005,13 @@ impl Connection {
                 // `handleSignUpdate`: the editing player sets one side of a loaded sign.
                 let pos = p.pos;
                 let uuid = play.actor.uuid;
+                self.play.sign_editor = None;
                 if let Some(level) = play.level.level_mut()
                     && level.is_loaded(pos)
+                    && !crate::block::sign::update_text(level, pos, uuid, p.front, &p.lines)
                 {
-                    crate::block::sign::update_text(level, pos, uuid, p.front, &p.lines);
+                    let what = "A player just tried to change a non-editable sign";
+                    self.movement.warnings.warn(what, format_args!("{what}"));
                 }
             }
             ServerboundPlay::SetCommandBlock(p) => {
@@ -897,10 +1023,10 @@ impl Connection {
                 });
             }
             ServerboundPlay::SetStructureBlock(p) => {
-                self.technical(play, |l, e| technical::structure_block::handle(l, p, e));
+                self.technical(play, |l, e| technical::structure_block::handle(l, *p, e));
             }
             ServerboundPlay::SetJigsawBlock(p) => {
-                self.technical(play, |l, e| technical::jigsaw::handle(l, p, e));
+                self.technical(play, |l, e| technical::jigsaw::handle(l, *p, e));
             }
             ServerboundPlay::JigsawGenerate(p) => {
                 self.technical(play, |l, e| technical::jigsaw::handle_generate(l, &p, e));
@@ -909,7 +1035,7 @@ impl Connection {
                 self.technical(play, |l, e| technical::test_block::handle(l, p, e));
             }
             ServerboundPlay::TestInstanceBlockAction(p) => {
-                self.technical(play, |l, e| technical::test_instance::handle(l, p, e));
+                self.technical(play, |l, e| technical::test_instance::handle(l, *p, e));
             }
             // `handlePlayerAbilities`.
             ServerboundPlay::PlayerAbilities(p) => {
@@ -1087,7 +1213,9 @@ impl Connection {
                 })
             };
             let before = match name {
-                "minecraft:written_book" | "minecraft:lectern" => [had_book(at), had_book(placed)],
+                names::item::WRITTEN_BOOK | names::block_entity_type::LECTERN => {
+                    [had_book(at), had_book(placed)]
+                }
                 _ => [false; 2],
             };
             self.play.handle_use_item_on(
@@ -1102,7 +1230,7 @@ impl Connection {
                 }),
             );
             // `LecternBlockEntity.setBook` resolves a written book for the player.
-            if name == "minecraft:written_book"
+            if name == names::item::WRITTEN_BOOK
                 && !before[0]
                 && let Some(level) = play.level.level_mut()
                 && let Some(crate::level::BlockEntity::Lectern(l)) = level.block_entity(at)
@@ -1110,7 +1238,7 @@ impl Connection {
             {
                 self.chat.requests.push(ChatRequest::ResolveLecternBook(at));
             }
-            if name == "minecraft:lectern"
+            if name == names::block_entity_type::LECTERN
                 && let Some(level) = play.level.level_mut()
             {
                 for (pos, had) in [(at, before[0]), (placed, before[1])] {
@@ -1197,7 +1325,10 @@ impl Connection {
                     play.inventory.selected = slot;
                 }
             }
-            _ => log::warn!("{} tried to set an invalid carried item", chat.name),
+            _ => self.movement.warnings.warn(
+                "A player tried to set an invalid carried item",
+                format_args!("{} tried to set an invalid carried item", chat.name),
+            ),
         }
     }
 }
@@ -1216,29 +1347,39 @@ fn close_container(play: &mut PlayContext<'_>) {
             spectator: play.actor.game_mode == soulshale_config::GameMode::Spectator,
             infinite,
             disconnected: false,
+            dead: false,
+            enchantment_seed: 0,
+            luck: 0.0,
         };
-        if let Some(level) = play.level.level_mut() {
-            crate::menu::container::close(play.inventory, level, who, play.drops, None);
-        }
+        play.acting(|play| {
+            if let Some(level) = play.level.level_mut() {
+                crate::menu::container::close(play.inventory, level, who, play.drops, None);
+            }
+        });
     } else {
         // Bukkit's `InventoryCloseEvent` of the player's own inventory.
-        if let Some(level) = play.level.level_mut()
-            && let Some(hooks) = level.hooks_for(crate::hooks::EventKind::InventoryClose)
-        {
+        play.acting(|play| {
+            let Some(level) = play.level.level_mut() else {
+                return;
+            };
+            let Some(hooks) = level.hooks_for(crate::hooks::EventKind::InventoryClose) else {
+                return;
+            };
             let uuid = play.actor.uuid;
             let mut ev = crate::hooks::Event {
                 entity: uuid,
-                key: "minecraft:inventory".to_owned(),
+                key: names::creative_mode_tab::INVENTORY.to_owned(),
                 flags: crate::hooks::codes::menu_flag::CLIENT,
                 ..crate::hooks::Event::new(crate::hooks::EventKind::InventoryClose)
             };
-            let world = crate::hooks::HookWorld {
-                player: Some((uuid, &*play.inventory)),
-                attributes: None,
-                ..crate::hooks::HookWorld::of(level)
+            let mut menu = crate::player::acting::OwnMenu {
+                inventory: &mut *play.inventory,
+                level,
             };
-            hooks.event(world, &mut ev);
-        }
+            hooks.event_lent(crate::hooks::HookWorld::NONE, &mut ev, uuid, &mut menu);
+        });
+        // Read live: a handler may have changed the game mode.
+        let infinite = play.actor.game_mode == soulshale_config::GameMode::Creative;
         play.inventory.close(infinite, play.drops);
     }
     play.slot_changes();
@@ -1300,16 +1441,18 @@ fn clone_item(block: soulshale_data::block::BlockId) -> u16 {
     }
     let name = block.name();
     let mapped = match name {
-        "minecraft:attached_pumpkin_stem" | "minecraft:pumpkin_stem" => "minecraft:pumpkin_seeds",
-        "minecraft:attached_melon_stem" | "minecraft:melon_stem" => "minecraft:melon_seeds",
-        "minecraft:bamboo_sapling" => "minecraft:bamboo",
-        "minecraft:kelp_plant" => "minecraft:kelp",
-        "minecraft:weeping_vines_plant" => "minecraft:weeping_vines",
-        "minecraft:twisting_vines_plant" => "minecraft:twisting_vines",
-        "minecraft:cave_vines" | "minecraft:cave_vines_plant" => "minecraft:glow_berries",
-        "minecraft:tall_seagrass" => "minecraft:seagrass",
-        "minecraft:potted_azalea_bush" => "minecraft:azalea",
-        "minecraft:potted_flowering_azalea_bush" => "minecraft:flowering_azalea",
+        names::block::ATTACHED_PUMPKIN_STEM | names::block::PUMPKIN_STEM => {
+            names::item::PUMPKIN_SEEDS
+        }
+        names::block::ATTACHED_MELON_STEM | names::block::MELON_STEM => names::item::MELON_SEEDS,
+        names::block::BAMBOO_SAPLING => names::item::BAMBOO,
+        names::block::KELP_PLANT => names::item::KELP,
+        names::block::WEEPING_VINES_PLANT => names::item::WEEPING_VINES,
+        names::block::TWISTING_VINES_PLANT => names::item::TWISTING_VINES,
+        names::block::CAVE_VINES | names::block::CAVE_VINES_PLANT => names::item::GLOW_BERRIES,
+        names::block::TALL_SEAGRASS => names::item::SEAGRASS,
+        names::block::POTTED_AZALEA_BUSH => names::item::AZALEA,
+        names::block::POTTED_FLOWERING_AZALEA_BUSH => names::item::FLOWERING_AZALEA,
         _ => match name.strip_prefix("minecraft:potted_") {
             Some(plant) => {
                 return soulshale_data::block::BlockId::by_name(plant)

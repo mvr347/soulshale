@@ -28,6 +28,15 @@ fn missing(name: &str) -> CommandError {
     )
 }
 
+/// The error of a loot evaluation: a bundle weight overflow fails as Vanilla's unexpected
+/// `ArithmeticException`, anything else is an invalid definition.
+fn loot_error(e: String) -> CommandError {
+    if e == soulshale_game::loot::CONTENTS_OVERFLOW {
+        return CommandError::new("command.failed", vec![]);
+    }
+    CommandError::new("command.exception", vec![ErrArg::Str(e)])
+}
+
 /// A `ResourceOrIdArgument` value of `name`: the id or the inline definition as JSON.
 pub fn resource_or_inline(
     args: &Args,
@@ -84,8 +93,9 @@ pub fn with_context<R>(
         let w = level.weather();
         (w.rain(), w.thunder())
     });
+    let values = level.values.clone();
     let environment = |attribute: u16, origin: Option<Vec3>| {
-        let clocks = global.world.level.clocks();
+        let clocks = values.clocks();
         let clock_ticks = |clock: usize| clocks.total_ticks(clock);
         data.environment.float_value(
             attribute,
@@ -179,7 +189,7 @@ pub fn apply_modifier(
             rng,
         )
     })
-    .map_err(|e| CommandError::new("command.exception", vec![ErrArg::Str(e)]))?;
+    .map_err(loot_error)?;
     let max = soulshale_game::item::max_stack_size(&out);
     if out.count > max {
         out.count = max;
@@ -195,16 +205,56 @@ pub fn score_of(
     id: EntityId,
     objective: &str,
 ) -> Option<i32> {
-    let holder = match entities.player(id) {
-        Some(p) => p.profile.name.clone(),
-        None => soulshale_protocol::types::Uuid(entities.store.get(id)?.uuid()).to_string(),
+    let board = global.systems.game.scoreboard();
+    if let Some(p) = entities.player(id) {
+        return board.score(&p.profile.name, objective).map(|s| s.value);
+    }
+    let uuid = soulshale_protocol::types::Uuid(entities.store.get(id)?.uuid()).text();
+    board.score(uuid.as_str(), objective).map(|s| s.value)
+}
+
+/// A named predicate as [`soulshale_gamedata::loot::ScoreChecks`] ([`test_predicate`] with
+/// its bounds evaluated once), when it is one.
+pub fn score_checks(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    global: &crate::Parts<'_>,
+    id: &str,
+) -> Option<soulshale_gamedata::loot::ScoreChecks> {
+    let data = &*global.world.game();
+    let named_score = |holder: &str, objective: &str| named_score(global, holder, objective);
+    let ctx = LootContext {
+        named_score: Some(&named_score),
+        ..LootContext::empty()
     };
-    global
-        .systems
-        .game
-        .scoreboard()
-        .score(&holder, objective)
-        .map(|s| s.value)
+    // The bounds read no random; a test of them in [`test_predicate`] draws none either.
+    let mut rng = soulshale_base::random::LegacyRandom::new(0);
+    data.loot.score_checks(game_data, id, &ctx, &mut rng)
+}
+
+/// [`soulshale_gamedata::loot::ScoreChecks::test`] with `this` as the entity: the scores of
+/// [`score_of`], its holder name made once.
+pub fn test_score_checks(
+    checks: &soulshale_gamedata::loot::ScoreChecks,
+    global: &crate::Parts<'_>,
+    entities: &soulshale_game::entities::Entities,
+    this: Option<EntityId>,
+) -> bool {
+    let Some(id) = this else {
+        return false;
+    };
+    let board = global.systems.game.scoreboard();
+    if let Some(p) = entities.player(id) {
+        return checks.test(|objective| board.score(&p.profile.name, objective).map(|s| s.value));
+    }
+    let uuid = entities
+        .store
+        .get(id)
+        .map(|e| soulshale_protocol::types::Uuid(e.uuid()).text());
+    checks.test(|objective| {
+        uuid.as_ref()
+            .and_then(|u| board.score(u.as_str(), objective))
+            .map(|s| s.value)
+    })
 }
 
 /// The score of a holder name in an objective (`score` providers with a `fixed` name).
@@ -238,10 +288,30 @@ pub fn test_predicate(
     this: Option<EntityId>,
     origin: Vec3,
     weather: (bool, bool),
-    predicate: &(Option<String>, Option<serde_json::Value>),
+    predicate: (Option<&str>, Option<&serde_json::Value>),
     rng: &mut dyn LootRandom,
 ) -> Result<bool, String> {
     let data = &*global.world.game();
+    let score = |id: EntityId, objective: &str| score_of(global, entities, id, objective);
+    let named_score = |holder: &str, objective: &str| named_score(global, holder, objective);
+    if predicate.1.is_none()
+        && predicate
+            .0
+            .is_some_and(|id| data.loot.reads_only_scores(id))
+    {
+        // Only scores: no entity facts and no level to build.
+        let ctx = LootContext {
+            origin: Some(origin),
+            this_entity: this,
+            weather: Some(weather),
+            score: Some(&score),
+            named_score: Some(&named_score),
+            ..LootContext::empty()
+        };
+        return data
+            .loot
+            .test_predicate(game_data, predicate.0, None, &ctx, rng);
+    }
     let no_level = |_: &str| 0;
     let entity = this
         .and_then(|id| soulshale_game::mob::attack_facts(game_data, entities, id))
@@ -258,8 +328,6 @@ pub fn test_predicate(
         });
     let item_in_tag = |item: u16, tag: &str| data.item_in_tag(item, tag);
     let holder_set = |registry: &str, entry: &str| data.holder_set(registry, entry);
-    let score = |id: EntityId, objective: &str| score_of(global, entities, id, objective);
-    let named_score = |holder: &str, objective: &str| named_score(global, holder, objective);
     let storage = |id: &str, path: &NbtPath| stored_number(global, id, path);
     // `LocationCheck`: the block at the origin moved by the offset, if loaded.
     let at = BlockPos::containing(origin.x, origin.y, origin.z);
@@ -290,21 +358,12 @@ pub fn test_predicate(
                 world: Some(world),
                 ..ctx
             };
-            data.loot.test_predicate(
-                game_data,
-                predicate.0.as_deref(),
-                predicate.1.as_ref(),
-                &ctx,
-                rng,
-            )
+            data.loot
+                .test_predicate(game_data, predicate.0, predicate.1, &ctx, rng)
         }),
-        None => data.loot.test_predicate(
-            game_data,
-            predicate.0.as_deref(),
-            predicate.1.as_ref(),
-            &ctx,
-            rng,
-        ),
+        None => data
+            .loot
+            .test_predicate(game_data, predicate.0, predicate.1, &ctx, rng),
     }
 }
 
@@ -375,15 +434,13 @@ fn roll_arg(
     };
     let mut out = Vec::new();
     let result = with_context(env, params, |data, ctx, rng| match (&id, &inline) {
-        (Some(id), _) => {
-            data.loot
-                .roll_keeping_empty(Some(data), id, ctx, rng, &mut out);
-            Ok(())
-        }
+        (Some(id), _) => data
+            .loot
+            .roll_keeping_empty(Some(data), id, ctx, rng, &mut out),
         (None, Some(json)) => data.loot.roll_inline(Some(data), json, ctx, rng, &mut out),
         (None, None) => Ok(()),
     });
-    result.map_err(|e| CommandError::new("command.exception", vec![ErrArg::Str(e)]))?;
+    result.map_err(loot_error)?;
     Ok(out)
 }
 
@@ -550,6 +607,7 @@ fn kill_drops(
             attacker: this,
             direct_attacker: this,
             attacking_player: this.filter(|&k| ents.player(k).is_some()),
+            ..Default::default()
         },
     };
     let sequence = data.loot.random_sequence(&table).map(str::to_owned);
@@ -563,8 +621,9 @@ fn kill_drops(
     let mut out = Vec::new();
     with_context(env, params, |data, ctx, rng| {
         data.loot
-            .roll_keeping_empty(Some(data), &table, ctx, rng, &mut out);
-    });
+            .roll_keeping_empty(Some(data), &table, ctx, rng, &mut out)
+    })
+    .map_err(loot_error)?;
     Ok((out, Some(table)))
 }
 
@@ -620,27 +679,24 @@ fn output(
             // `Inventory.add` takes no empty stack.
             for drop in drops.iter().filter(|d| !d.is_empty()) {
                 for player in &players {
-                    let stack = drop.clone();
-                    let added = if let Some((level, id)) = env.target_level(player) {
-                        let Some(p) = level.entities.player_mut(id) else {
-                            continue;
+                    let add =
+                        |level: &mut soulshale_game::level::Level, id, mut stack: ItemStack| {
+                            let Some(p) = level.entities.player_mut(id) else {
+                                return false;
+                            };
+                            let infinite = p.game_mode == soulshale_config::GameMode::Creative;
+                            let added = p.inventory.add(None, &mut stack, infinite);
+                            send_inventory(&mut level.entities, id);
+                            added
                         };
-                        let infinite = p.game_mode == soulshale_config::GameMode::Creative;
-                        let mut s = stack;
-                        let added = p.inventory.add(None, &mut s, infinite);
-                        send_inventory(&mut level.entities, id);
-                        added
-                    } else {
+                    let here = env.in_target(player, |level, id| add(level, id, drop.clone()));
+                    let added = here.unwrap_or_else(|| {
+                        let stack = drop.clone();
                         items::on_player(env, player, move |level, id| {
-                            if let Some(p) = level.entities.player_mut(id) {
-                                let infinite = p.game_mode == soulshale_config::GameMode::Creative;
-                                let mut s = stack;
-                                p.inventory.add(None, &mut s, infinite);
-                                send_inventory(&mut level.entities, id);
-                            }
+                            add(level, id, stack);
                         });
                         true
-                    };
+                    });
                     if added {
                         used.track(drop, 1);
                     }
@@ -746,19 +802,18 @@ fn output(
                 .copied()
                 .map_or(drops.len(), |n| usize::try_from(n).unwrap_or(0));
             for t in &targets {
-                let Some(id) = t.entity else {
-                    continue;
-                };
-                for i in 0..count {
-                    let add = drops.get(i).cloned().unwrap_or_default();
-                    let index = start.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
-                    if let Some(slot) = items::entity_slot(&env.level.entities, id, index)
-                        && items::slot_set(env.level, id, slot, add.clone())
-                    {
-                        used.track(&add, 1);
+                let _ = env.in_target(t, |level, id| {
+                    for i in 0..count {
+                        let add = drops.get(i).cloned().unwrap_or_default();
+                        let index = start.saturating_add(i32::try_from(i).unwrap_or(i32::MAX));
+                        if let Some(slot) = items::entity_slot(&level.entities, id, index)
+                            && items::slot_set(level, id, slot, add.clone())
+                        {
+                            used.track(&add, 1);
+                        }
                     }
-                }
-                items::sync_inventory(&mut env.level.entities, id);
+                    items::sync_inventory(&mut level.entities, id);
+                });
             }
         }
     }

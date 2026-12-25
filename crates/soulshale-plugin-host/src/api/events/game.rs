@@ -3,12 +3,12 @@
 //! changes of the handlers go back.
 
 use soulshale_abi::events::{self as ev, event};
-use soulshale_abi::{BlockPos, Items, ItemsMut, Uuid, Vec3};
+use soulshale_abi::{BlockPos, Items, ItemsMut, Uuid, Vec3, item_stack};
 
 use super::convert::{Conv, ItemsSlot, from_location};
 use super::text::{json_numbers, json_strings, positions, positions_text};
 use crate::events::bus::{Handlers, record};
-use crate::events::{GameEvent, NewText, TextSlot};
+use crate::events::{GameEvent, NewText, PlannedBlocks, TextSlot};
 
 fn u(id: u128) -> Uuid {
     Uuid::from_u128(id)
@@ -42,6 +42,17 @@ fn count(v: i64) -> u32 {
     u32::try_from(v).unwrap_or(0)
 }
 
+/// A code the game carries in an event's `amount`.
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a small whole number"
+)]
+fn whole(v: f64) -> u32 {
+    v as u32
+}
+
 /// Builds the record of `e.kind`, runs `h` on it and takes back the handlers' changes.
 pub(crate) fn fire(
     e: &mut GameEvent<'_>,
@@ -59,7 +70,7 @@ pub(crate) fn fire(
         // Entities, projectiles and vehicles.
         2..=4 => entity(e, text, c, conv, h),
         5 => block(e, text, c, conv, h),
-        6 => inventory(e, c, conv, h),
+        6 => inventory(e, text, c, conv, h),
         7 => world(e, c, conv, h),
         _ => false,
     };
@@ -362,9 +373,10 @@ fn entity(
             );
         }
         k::ENTITY_EXPLODE => explode(e, text, c, conv, h),
+        k::EXPLOSION_BLOCKS => explosion_blocks(e, c, conv, h),
         k::ENTITY_PICKUP_ITEM => {
             let item = conv.item(e.item);
-            record!(
+            let r = record!(
                 h,
                 c,
                 event::ENTITY_PICKUP_ITEM,
@@ -372,9 +384,11 @@ fn entity(
                     entity,
                     item_entity: u(e.other),
                     item,
-                    count: count(e.value)
+                    count: count(e.value),
+                    animation: count(e.extra),
                 }
             );
+            e.extra = i64::from(r.animation);
         }
         k::ENTITY_TAME => {
             record!(
@@ -583,9 +597,44 @@ fn explode(
     }
 }
 
+/// `EXPLOSION_BLOCKS`: the blocks with a flag each, which come back in the list itself.
+fn explosion_blocks(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>) {
+    let (world, source_state) = (conv.world(e.world), conv.state_or(e.block_state, e.state));
+    let source_kind = Conv::key(e.entity_type);
+    let mut none = PlannedBlocks::default();
+    let planned = e.blocks.as_deref_mut().unwrap_or(&mut none);
+    #[allow(clippy::cast_possible_truncation, reason = "a chance")]
+    let drop_chance = e.amount as f32;
+    let r = record!(
+        h,
+        c,
+        event::EXPLOSION_BLOCKS,
+        ev::ExplosionBlocksEvent {
+            world,
+            source: u(e.entity),
+            source_kind,
+            source_pos: pos(e.pos),
+            source_state,
+            center: v3(e.to.pos),
+            effect: e.cause,
+            drop_chance,
+            blocks: Items::new(&planned.blocks),
+            destroy: ItemsMut {
+                ptr: planned.keep.as_mut_ptr(),
+                len: planned.keep.len()
+            },
+        }
+    );
+    e.amount = f64::from(r.drop_chance);
+    // The list is outside the record: a change in it counts as the record's change.
+    if planned.keep.contains(&0) {
+        crate::events::bus::note_out_write();
+    }
+}
+
 fn block(
     e: &mut GameEvent<'_>,
-    text: &TextSlot,
+    text: &mut TextSlot,
     c: &mut bool,
     conv: &mut Conv,
     h: Handlers<'_>,
@@ -616,6 +665,8 @@ fn block(
         k::BLOCK_DROP => {
             let (state, drops) = (conv.state_or(e.block_state, e.state), conv.items(e.item));
             let slot = conv.items_slot();
+            let entities: Vec<Uuid> = e.entities.iter().map(|&id| u(id)).collect();
+            let mut add = vec![1u8; entities.len()];
             let r = record!(
                 h,
                 c,
@@ -629,9 +680,18 @@ fn block(
                     drops: Items::new(&drops),
                     drops_out: slot.record(),
                     experience: int(e.value),
+                    entities: Items::new(&entities),
+                    add: ItemsMut {
+                        ptr: add.as_mut_ptr(),
+                        len: add.len()
+                    },
                 }
             );
             e.value = i64::from(r.experience);
+            if add.contains(&0) {
+                let add = add.iter().map(|&a| if a == 0 { '0' } else { '1' });
+                text.set(NewText::Plain(add.collect()));
+            }
             take_items(e, slot);
         }
         k::BLOCK_GROW
@@ -641,6 +701,7 @@ fn block(
         | k::LEAVES_DECAY
         | k::BLOCK_BURN => {
             let kind = e.kind;
+            let source = change_source(e);
             let (old_state, new_state) = (
                 conv.state_or(e.key_state, e.key),
                 conv.state_or(e.block_state, e.state),
@@ -653,7 +714,8 @@ fn block(
                     world,
                     pos: at,
                     old_state,
-                    new_state
+                    new_state,
+                    source
                 }
             );
         }
@@ -685,7 +747,9 @@ fn block(
                     pos: at,
                     cause: e.cause,
                     entity: u(e.entity),
-                    player: u(e.player)
+                    player: u(e.player),
+                    has_source: u32::from(e.flags & 1 != 0),
+                    source: block_of(e.from.pos)
                 }
             );
         }
@@ -725,6 +789,17 @@ fn block(
         _ => return block_more(e, text, c, conv, h),
     }
     true
+}
+
+/// `BlockChangeEvent.source`: the fire that burns the block or the block that spreads there,
+/// else the block itself.
+fn change_source(e: &GameEvent<'_>) -> soulshale_abi::BlockPos {
+    use soulshale_abi::events::event as k;
+    if matches!(e.kind, k::BLOCK_BURN | k::BLOCK_SPREAD) {
+        block_of(e.from.pos)
+    } else {
+        pos(e.pos)
+    }
 }
 
 fn block_more(
@@ -786,9 +861,14 @@ fn block_more(
                     world,
                     pos: at,
                     state,
-                    item
+                    item,
+                    velocity: v3(e.to.pos)
                 }
             );
+            let velocity = [r.velocity.x, r.velocity.y, r.velocity.z];
+            if velocity.iter().all(|v| v.is_finite()) {
+                e.to.pos = velocity;
+            }
             take_item(e, conv, before.as_deref(), r.item);
         }
         _ => return false,
@@ -863,6 +943,7 @@ fn world(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>) 
             e.value = r.ticks;
         }
         k::PORTAL_CREATE => {
+            let (blocks, states) = super::text::blocks_with_states(e.text);
             record!(
                 h,
                 c,
@@ -870,15 +951,17 @@ fn world(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>) 
                 ev::PortalCreateEvent {
                     world,
                     pos: pos(e.pos),
-                    entity: u(e.entity)
+                    entity: u(e.entity),
+                    blocks: Items::new(&blocks),
+                    states: Items::new(&states)
                 }
             );
         }
-        k::WORLD_LOAD | k::WORLD_UNLOAD => {
-            let kind = if e.kind == k::WORLD_LOAD {
-                event::WORLD_LOAD
-            } else {
-                event::WORLD_UNLOAD
+        k::WORLD_INIT | k::WORLD_LOAD | k::WORLD_UNLOAD => {
+            let kind = match e.kind {
+                k::WORLD_INIT => event::WORLD_INIT,
+                k::WORLD_LOAD => event::WORLD_LOAD,
+                _ => event::WORLD_UNLOAD,
             };
             record!(
                 h,
@@ -911,7 +994,13 @@ fn world(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>) 
     true
 }
 
-fn inventory(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>) -> bool {
+fn inventory(
+    e: &mut GameEvent<'_>,
+    text: &mut TextSlot,
+    c: &mut bool,
+    conv: &mut Conv,
+    h: Handlers<'_>,
+) -> bool {
     use soulshale_abi::events::event as k;
     let (player, menu_type) = (u(e.entity), e2_str(e.key));
     match e.kind {
@@ -951,12 +1040,21 @@ fn inventory(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'
                     item,
                     cursor,
                     flags: e.flags,
+                    action: whole(e.amount),
                 }
             );
         }
         k::INVENTORY_DRAG => {
             let (slots, cursor) = (json_numbers(e.text), conv.item(e.other_item));
-            record!(
+            // The slots' stacks, then what is left on the cursor.
+            let mut results = conv.items(e.item);
+            let rest = if results.len() > slots.len() {
+                results.pop().unwrap_or(item_stack::EMPTY)
+            } else {
+                item_stack::EMPTY
+            };
+            let before = conv.snbt(rest);
+            let r = record!(
                 h,
                 c,
                 event::INVENTORY_DRAG,
@@ -967,8 +1065,11 @@ fn inventory(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'
                     drag: count(e.extra),
                     cursor,
                     flags: e.flags,
+                    results: Items::new(&results),
+                    rest,
                 }
             );
+            take_item(e, conv, before.as_deref(), r.rest);
         }
         k::CRAFT_PREPARE => {
             let result = conv.item(e.item);
@@ -980,7 +1081,8 @@ fn inventory(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'
                 ev::CraftPrepareEvent {
                     player,
                     recipe: e2_str(e.key),
-                    result
+                    result,
+                    flags: e.flags
                 }
             );
             take_item(e, conv, before.as_deref(), r.result);
@@ -996,7 +1098,22 @@ fn inventory(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'
                     recipe: e2_str(e.key),
                     result,
                     click: e.cause,
-                    button: int(e.extra)
+                    button: int(e.extra),
+                    action: whole(e.amount),
+                }
+            );
+        }
+        k::ITEM_CRAFTED => {
+            let item = conv.item(e.item);
+            record!(
+                h,
+                c,
+                event::ITEM_CRAFTED,
+                ev::PlayerItemEvent {
+                    player,
+                    item,
+                    hand: 0,
+                    entity: u(e.other)
                 }
             );
         }
@@ -1017,12 +1134,18 @@ fn inventory(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'
             e.value = i64::from(r.cost);
             take_item(e, conv, before.as_deref(), r.result);
         }
-        _ => return furnace(e, c, conv, h),
+        _ => return furnace(e, text, c, conv, h),
     }
     true
 }
 
-fn furnace(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>) -> bool {
+fn furnace(
+    e: &mut GameEvent<'_>,
+    text: &mut TextSlot,
+    c: &mut bool,
+    conv: &mut Conv,
+    h: Handlers<'_>,
+) -> bool {
     use soulshale_abi::events::event as k;
     let (world, at, player) = (conv.world(e.world), pos(e.pos), u(e.entity));
     match e.kind {
@@ -1042,7 +1165,8 @@ fn furnace(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>
                     pos: at,
                     state,
                     input,
-                    result
+                    result,
+                    recipe: e2_str(e.key),
                 }
             );
             take_item(e, conv, before.as_deref(), r.result);
@@ -1078,9 +1202,23 @@ fn furnace(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>
             );
             e.value = i64::from(r.experience);
         }
+        k::BLOCK_EXP => {
+            let r = record!(
+                h,
+                c,
+                event::BLOCK_EXP,
+                ev::BlockExpEvent {
+                    world,
+                    pos: at,
+                    player,
+                    experience: int(e.value)
+                }
+            );
+            e.value = i64::from(r.experience);
+        }
         k::INVENTORY_MOVE_ITEM => {
             let item = conv.item(e.item);
-            record!(
+            let r = record!(
                 h,
                 c,
                 event::INVENTORY_MOVE_ITEM,
@@ -1089,13 +1227,19 @@ fn furnace(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>
                     from: v3(e.from.pos),
                     to: v3(e.to.pos),
                     minecart: player,
-                    item
+                    item,
+                    pushed: u32::from(e.value != 0)
                 }
             );
+            // Only another stack counts: hoppers fire this too often to compare SNBT.
+            if r.item != item {
+                e.item_out = Some(conv.snbt(r.item).unwrap_or_else(|| "{}".to_owned()));
+            }
         }
         k::ENCHANT_ITEM => {
             let item = conv.item(e.item);
-            record!(
+            let before = conv.snbt(item);
+            let r = record!(
                 h,
                 c,
                 event::ENCHANT_ITEM,
@@ -1104,12 +1248,16 @@ fn furnace(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>
                     pos: at,
                     item,
                     cost: int(e.value),
-                    enchantments: e2_str(e.text)
+                    enchantments: e2_str(e.text),
+                    button: int(e.extra),
+                    enchantments_out: text.out(),
                 }
             );
+            e.value = i64::from(r.cost);
+            take_item(e, conv, before.as_deref(), r.item);
         }
         k::BREW => {
-            let results = conv.items(e.item);
+            let results = conv.slots(e.item);
             let slot = conv.items_slot();
             record!(
                 h,

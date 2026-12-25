@@ -1,16 +1,25 @@
 //! Players: [`Player`] for what any thread may do, [`PlayerMut`] on the player's owner.
 
+use soulshale_abi::advancements::ToastSpec;
+use soulshale_abi::client::server_link;
 use soulshale_abi::players::{
-    ClientInfo, ParticleSpec, PlayerInfo, PlayerPosition, PlayerState, SoundSpec, TitleSpec,
+    ChatSpec, ClientInfo, ClientMod, ParticleSpec, PlayerInfo, PlayerPosition, PlayerState,
+    ResourcePackSpec, SoundSpec, TitleSpec,
 };
 use soulshale_abi::{self as abi, Location, Uuid, Vec3};
 
 use crate::ctx::Ctx;
 use crate::entity::EntityMut;
+use crate::entity_view::EntityView;
 use crate::error::Result;
+use crate::event::ResourcePack;
 use crate::item::ItemStack;
+use crate::key::Key;
+use crate::props::Props;
 use crate::raw;
+use crate::slots::Permission;
 use crate::text::Text;
+use crate::world::spawn_spec;
 
 /// An online player by UUID: messages, titles, sounds, kicks; usable from any thread and
 /// cheap to keep. What it does on the player's owner is on [`PlayerMut`].
@@ -65,6 +74,17 @@ impl Player {
         raw::players::info(self.0)
     }
 
+    /// The hand currently using an item (one of `hand`), or none while idle.
+    pub fn item_use_hand(&self) -> Result<Option<u32>> {
+        raw::players::item_use_hand(self.0).map(|hand| u32::try_from(hand).ok())
+    }
+
+    /// The mods its client says it has (`minecraft:mod_list`), by id with their properties (each
+    /// copied out by `f`); `NOT_FOUND` when it sent no list.
+    pub fn client_mods(&self, mut f: impl FnMut(&ClientMod)) -> Result<()> {
+        raw::players::client_mods(self.0, &mut |m| f(m))
+    }
+
     /// Its client: edition, protocol, version, brand, address (copied out).
     pub fn client(&self, f: impl FnOnce(&ClientInfo)) -> Result<()> {
         let mut f = Some(f);
@@ -102,7 +122,8 @@ impl Player {
             stay_ticks: stay,
             fade_out_ticks: fade_out,
         };
-        raw::players::send_title(self.0, &spec)
+        // SAFETY: every pointer in the record is borrowed for the call.
+        unsafe { raw::players::send_title(self.0, &spec) }
     }
 
     /// Sets the header and footer of its tab list.
@@ -110,7 +131,8 @@ impl Player {
         raw::players::set_tab_list(self.0, header, footer)
     }
 
-    /// Plays a sound for it (`source` from [`abi::players::sound_source`]).
+    /// Plays a sound for it (`source` from [`abi::players::sound_source`]);
+    /// [`Player::play_sound`] takes a [`Sound`](crate::Sound).
     pub fn sound(
         &self,
         sound: &str,
@@ -128,7 +150,8 @@ impl Player {
             pitch,
             seed: 0,
         };
-        raw::players::play_sound(self.0, &spec)
+        // SAFETY: every pointer in the record is borrowed for the call.
+        unsafe { raw::players::play_sound(self.0, &spec) }
     }
 
     /// Stops sounds (empty name: all of the source).
@@ -136,7 +159,7 @@ impl Player {
         raw::players::stop_sound(self.0, sound, source)
     }
 
-    /// Shows particles to it.
+    /// Shows particles to it; [`Player::show_particles`] takes [`Particles`](crate::Particles).
     pub fn particles(
         &self,
         particle: &str,
@@ -154,7 +177,93 @@ impl Player {
             count,
             force: 0,
         };
-        raw::players::spawn_particle(self.0, &spec)
+        // SAFETY: every pointer in the record is borrowed for the call.
+        unsafe { raw::players::spawn_particle(self.0, &spec) }
+    }
+
+    /// Shows it a toast like a completed advancement's, without an advancement (`frame` from
+    /// [`abi::advancements::advancement_frame`]).
+    pub fn toast(&self, icon: &ItemStack, title: &Text, frame: u32) -> Result<()> {
+        let spec = ToastSpec {
+            size: abi::size_of::<ToastSpec>(),
+            icon: icon.handle(),
+            title: title.raw(),
+            frame,
+        };
+        // SAFETY: every pointer in the record is borrowed for the call.
+        unsafe { raw::advancements::toast(self.0, &spec) }
+    }
+
+    /// Sends an unsigned chat message its client shows as chat of a chat type
+    /// (`minecraft:chat`, a data pack's), with the sender's name and, for types that show one
+    /// (`minecraft:msg_command_incoming`), the target's.
+    pub fn send_chat(
+        &self,
+        chat_type: &str,
+        message: &Text,
+        sender: &Text,
+        target: Option<&Text>,
+    ) -> Result<()> {
+        let none = Text::default();
+        let spec = ChatSpec {
+            size: abi::size_of::<ChatSpec>(),
+            chat_type: abi::Str::new(chat_type),
+            message: message.raw(),
+            sender: sender.raw(),
+            target: target.unwrap_or(&none).raw(),
+        };
+        // SAFETY: every pointer in the record is borrowed for the call.
+        unsafe { raw::players::send_chat(self.0, &spec) }
+    }
+
+    /// Asks its client to load a resource pack; the answers come as
+    /// [`PlayerResourcePack`](crate::event::PlayerResourcePack).
+    pub fn push_resource_pack(&self, pack: &ResourcePack<'_>) -> Result<()> {
+        let none = Text::default();
+        let spec = ResourcePackSpec {
+            size: abi::size_of::<ResourcePackSpec>(),
+            id: pack.id,
+            url: abi::Str::new(pack.url),
+            hash: abi::Str::new(pack.hash),
+            prompt: pack.prompt.unwrap_or(&none).raw(),
+            required: abi::Bool::from(pack.required),
+        };
+        // SAFETY: every pointer in the record is borrowed for the call.
+        unsafe { raw::players::push_resource_pack(self.0, &spec) }
+    }
+
+    /// Unloads a resource pack by its id from its client; `None` unloads all.
+    pub fn pop_resource_pack(&self, id: Option<Uuid>) -> Result<()> {
+        raw::players::pop_resource_pack(self.0, id.unwrap_or(Uuid::NIL), id.is_none())
+    }
+
+    /// Sets the links of its pause menu.
+    pub fn server_links(&self, links: &[ServerLink<'_>]) -> Result<()> {
+        let none = Text::default();
+        let links: Vec<abi::client::ServerLink> = links
+            .iter()
+            .map(|link| {
+                let (kind, label) = match link.label {
+                    LinkLabel::Known(kind) => (kind, &none),
+                    LinkLabel::Custom(label) => (server_link::CUSTOM, label),
+                };
+                abi::client::ServerLink {
+                    kind,
+                    label: label.raw(),
+                    url: abi::Str::new(link.url),
+                }
+            })
+            .collect();
+        // SAFETY: every pointer in the record is borrowed for the call.
+        unsafe { raw::client::server_links(self.0, &links) }
+    }
+
+    /// Adds, removes or replaces the extra words its client completes in chat (`action` from
+    /// [`abi::client::completion_action`]).
+    pub fn chat_completions(&self, action: u32, words: &[&str]) -> Result<()> {
+        let words: Vec<abi::Str> = words.iter().map(|word| abi::Str::new(word)).collect();
+        // SAFETY: every pointer in the record is borrowed for the call.
+        unsafe { raw::client::chat_completions(self.0, action, &words) }
     }
 
     /// Kicks it.
@@ -175,6 +284,20 @@ impl Player {
     /// Whether it has a permission node.
     pub fn has_permission(&self, node: &str) -> Result<bool> {
         raw::commands::has_permission(self.0, node)
+    }
+
+    /// Whether a permission node was allowed or denied to it on purpose, also through a wildcard,
+    /// a group or a parent node; [`Permission::Undefined`] when nobody set it and
+    /// [`Player::has_permission`] answers by a default (operator status and the defaults of
+    /// nodes never count as set). An error when the permission plugin fails: do not take it as
+    /// undefined.
+    pub fn permission_state(&self, node: &str) -> Result<Permission> {
+        use soulshale_abi::commands::permission;
+        Ok(match raw::commands::permission_state(self.0, node)? {
+            permission::ALLOW => Permission::Allow,
+            permission::DENY => Permission::Deny,
+            _ => Permission::Undefined,
+        })
     }
 
     /// Sends it a message on a plugin channel.
@@ -208,19 +331,81 @@ impl Player {
     pub fn send_packet(&self, body: &[u8]) -> Result<()> {
         raw::network::send(self.0, body, 0)
     }
+
+    /// Shows it the real entity with network id `entity` ([`crate::prop::NETWORK_ID`]) as
+    /// `view` says; [`EntityView::default`] shows it as it is again. A new view of this plugin
+    /// replaces its old one.
+    pub fn entity_view(&self, entity: i32, view: &EntityView) -> Result<()> {
+        raw::client::entity_view(self.0, entity, &view.nbt()?)
+    }
+}
+
+/// A link of the pause menu ([`Player::server_links`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ServerLink<'a> {
+    label: LinkLabel<'a>,
+    url: &'a str,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LinkLabel<'a> {
+    Known(u32),
+    Custom(&'a Text),
+}
+
+impl<'a> ServerLink<'a> {
+    /// A link with one of the client's own labels ([`abi::client::server_link`]).
+    pub const fn known(kind: u32, url: &'a str) -> ServerLink<'a> {
+        ServerLink {
+            label: LinkLabel::Known(kind),
+            url,
+        }
+    }
+
+    /// A link with a label of its own.
+    pub const fn custom(label: &'a Text, url: &'a str) -> ServerLink<'a> {
+        ServerLink {
+            label: LinkLabel::Custom(label),
+            url,
+        }
+    }
 }
 
 /// A player on the owner of the context: its movement state, statistics, advancements,
-/// inventory and menus; as an entity through [`PlayerMut::entity`].
+/// inventory and menus; as an entity through [`PlayerMut::entity`], whose methods it has too
+/// (`ctx.player(p).health()`).
 #[derive(Clone, Copy, Debug)]
 pub struct PlayerMut<'c> {
     ctx: &'c Ctx<'c>,
     uuid: Uuid,
+    entity: EntityMut<'c>,
+}
+
+impl<'c> std::ops::Deref for PlayerMut<'c> {
+    type Target = EntityMut<'c>;
+
+    fn deref(&self) -> &EntityMut<'c> {
+        &self.entity
+    }
+}
+
+impl Props for PlayerMut<'_> {
+    fn prop(&self, prop: u32) -> Result<crate::Value> {
+        self.entity.get(prop)
+    }
+
+    fn set_prop(&self, prop: u32, value: &crate::Value) -> Result<()> {
+        self.entity.set(prop, value)
+    }
 }
 
 impl<'c> PlayerMut<'c> {
     pub(crate) fn new(ctx: &'c Ctx<'c>, uuid: Uuid) -> Self {
-        PlayerMut { ctx, uuid }
+        PlayerMut {
+            ctx,
+            uuid,
+            entity: EntityMut::new(ctx, uuid),
+        }
     }
 
     /// The player for calls from any thread.
@@ -230,7 +415,7 @@ impl<'c> PlayerMut<'c> {
 
     /// The player as an entity.
     pub fn entity(&self) -> EntityMut<'c> {
-        EntityMut::new(self.ctx, self.uuid)
+        self.entity
     }
 
     /// Its movement state as the server sees it.
@@ -243,6 +428,24 @@ impl<'c> PlayerMut<'c> {
         raw::players::resend_inventory(self.ctx, self.uuid)
     }
 
+    /// Drops `count` items from an inventory slot (0 to 42) as one item entity at `at`; its
+    /// UUID. The slot must still hold `expected`, else nothing happens. `nbt` is the entity's data
+    /// as `/summon` takes it, with the dropped stack as its `Item`.
+    pub fn drop_slot(
+        &self,
+        slot: u32,
+        expected: &ItemStack,
+        count: u32,
+        at: Vec3,
+        nbt: &str,
+    ) -> Result<Uuid> {
+        let kind = Key::named(crate::keys::entity_type::ITEM)?;
+        let spec = spawn_spec(kind, at, (0.0, 0.0), nbt);
+        let expected = expected.handle();
+        // SAFETY: every pointer in the record is borrowed for the call.
+        unsafe { raw::entities::drop_slot(self.ctx, self.uuid, slot, expected, count, &spec) }
+    }
+
     /// Requests a respawn as the client would after death.
     pub fn request_respawn(&self) -> Result<()> {
         raw::players::request_respawn(self.ctx, self.uuid)
@@ -253,7 +456,7 @@ impl<'c> PlayerMut<'c> {
         raw::players::move_now(self.ctx, self.uuid, to)
     }
 
-    /// The entity the player spectates.
+    /// The entity the player spectates; `NotFound` for the player's own view.
     pub fn spectator_target(&self) -> Result<Uuid> {
         raw::players::spectator_target(self.ctx, self.uuid)
     }
@@ -266,6 +469,13 @@ impl<'c> PlayerMut<'c> {
     /// Sets a statistic.
     pub fn set_statistic(&self, name: &str, value: i32) -> Result<()> {
         raw::players::set_statistic(self.ctx, self.uuid, name, value)
+    }
+
+    /// Every statistic and obtained advancement criterion in one call, as a JSON object:
+    /// `{"stats": {"minecraft.custom:minecraft.jump": 12}, "advancements":
+    /// {"minecraft:story/root": {"crafting_table": 1766456000000}}}` (epoch milliseconds).
+    pub fn records(&self) -> Result<String> {
+        raw::players::records(self.ctx, self.uuid)
     }
 
     /// Whether it has an advancement.
@@ -302,54 +512,9 @@ impl<'c> PlayerMut<'c> {
     pub fn close_menu(&self) -> Result<()> {
         raw::inventories::close_menu(self.ctx, self.uuid)
     }
-}
 
-/// A menu: a container type, a title and its stacks. Clicks arrive as
-/// [`InventoryClick`](crate::event::InventoryClick) events.
-#[derive(Debug)]
-pub struct Menu {
-    kind: String,
-    title: Text,
-    items: Vec<(u32, ItemStack)>,
-}
-
-impl Menu {
-    /// A menu of a type (`minecraft:generic_9x3`) with a title.
-    pub fn new(menu_type: &str, title: Text) -> Menu {
-        Menu {
-            kind: menu_type.to_owned(),
-            title,
-            items: Vec::new(),
-        }
-    }
-
-    /// Puts a stack into a slot.
-    #[must_use]
-    pub fn set(mut self, slot: u32, stack: ItemStack) -> Menu {
-        self.items.retain(|(s, _)| *s != slot);
-        self.items.push((slot, stack));
-        self
-    }
-
-    fn open(&self, ctx: &Ctx<'_>, player: Uuid) -> Result<u32> {
-        let items: Vec<abi::inventories::SlotItem> = self
-            .items
-            .iter()
-            .map(|(slot, stack)| abi::inventories::SlotItem {
-                slot: *slot,
-                stack: stack.handle(),
-            })
-            .collect();
-        let spec = abi::inventories::MenuSpec {
-            size: soulshale_abi::size_of::<abi::inventories::MenuSpec>(),
-            menu_type: abi::Str::new(&self.kind),
-            title: self.title.raw(),
-            items: abi::Items::new(&items),
-            container: 0,
-            bound: 0,
-            block: abi::BlockPos { x: 0, y: 0, z: 0 },
-            offers: abi::Str::EMPTY,
-        };
-        raw::inventories::open_menu(ctx, player, &spec)
+    /// Its open menu: cursor, title, data slots, anvil and merchant.
+    pub fn menu(&self) -> crate::menu::OpenMenu<'c> {
+        crate::menu::OpenMenu::new(self.ctx, self.uuid)
     }
 }

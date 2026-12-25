@@ -1,13 +1,18 @@
 //! `NoiseGeneratorSettings` and `NoiseRouter` from `worldgen/noise_settings`.
 
+use std::sync::Arc;
+
 use serde_json::Value;
+use soulshale_chunk::slots::{DensitySource, PluginDensity};
 use soulshale_data::block::BlockState;
+use soulshale_data::names;
 use soulshale_datapack::LoadedPacks;
 
 use crate::Error;
 use crate::biome::climate::{Parameter, parameter_bounds};
 use crate::blocks::parse_block_state;
-use crate::density::{DensityFunction, DensityParser};
+use crate::density::{DensityFunction, DensityParser, External, ExternalDensity};
+use crate::volume::DensityVolume;
 
 /// `NoiseRouter`: the density functions the generator samples.
 #[derive(Clone, Debug)]
@@ -62,6 +67,9 @@ pub struct NoiseGeneratorSettings {
     /// `spawn_target`: where `NoiseSpawnFinder` looks for the dimension origin (empty: chunk
     /// 0, 0).
     pub spawn_target: Vec<SpawnTargetPoint>,
+    /// `worldgen/density_function` entries (by id) the generator compiles a plugin's function
+    /// for wherever a function references them ([`Self::replace_densities`]).
+    pub replaced: Vec<(String, DensityFunction)>,
 }
 
 fn field<'v>(json: &'v Value, name: &str) -> Result<&'v Value, Error> {
@@ -97,7 +105,7 @@ impl NoiseGeneratorSettings {
     /// The `worldgen/noise_settings` entry `id` of `packs`.
     pub fn load(packs: &LoadedPacks, id: &str) -> Result<Self, Error> {
         let entry = packs
-            .registry("minecraft:worldgen/noise_settings")
+            .registry(names::registry::WORLDGEN_NOISE_SETTINGS)
             .and_then(|r| r.get(id))
             .ok_or_else(|| Error::new(format!("unknown noise settings {id}")))?;
         let json: Value = serde_json::from_str(entry.json.get())
@@ -190,6 +198,108 @@ impl NoiseGeneratorSettings {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             spawn_target,
+            replaced: Vec::new(),
         })
+    }
+
+    /// Makes the generator sample a plugin's `densities` instead of the named functions they
+    /// replace: a field of the noise router or of the aquifers here, a
+    /// `worldgen/density_function` entry of `packs` wherever a function the generator compiles
+    /// references it (the ore veins' too). A density that wraps ([`PluginDensity::wraps`]) gets
+    /// the replaced function's values. An error for an unknown router field or entry, an
+    /// aquifer field of settings without aquifers, a target given twice or invalid bounds.
+    pub fn replace_densities(
+        &mut self,
+        packs: &LoadedPacks,
+        densities: &[PluginDensity],
+    ) -> Result<(), Error> {
+        let mut parser = DensityParser::new(packs);
+        for (i, density) in densities.iter().enumerate() {
+            let err = |what: &str| {
+                Error::new(format!(
+                    "plugin density function {} for {}: {what}",
+                    density.function, density.target
+                ))
+            };
+            if densities[..i].iter().any(|d| d.target == density.target) {
+                return Err(err("the target is replaced twice"));
+            }
+            let external = External::new(
+                &density.function,
+                Arc::new(PluginSampler(Arc::clone(&density.source))),
+                density.min,
+                density.max,
+                density.axes,
+            )
+            .ok_or_else(|| err("invalid bounds"))?;
+            let replace = |replaced: &DensityFunction| {
+                if density.wraps {
+                    DensityFunction::wrapping(external.clone(), replaced.clone())
+                } else {
+                    DensityFunction::external(external.clone())
+                }
+            };
+            let router = &mut self.router;
+            let field = match density.target.as_str() {
+                "temperature" => &mut router.temperature,
+                "vegetation" => &mut router.vegetation,
+                "continents" => &mut router.continents,
+                "erosion" => &mut router.erosion,
+                "depth" => &mut router.depth,
+                "ridges" => &mut router.ridges,
+                "chunk_surface_level" => &mut router.chunk_surface_level,
+                "final_density" => &mut router.final_density,
+                "barrier"
+                | "fluid_level_floodedness"
+                | "fluid_level_spread"
+                | "lava"
+                | "exclusion"
+                | "surface_level" => {
+                    let aquifers = self
+                        .aquifers
+                        .as_mut()
+                        .ok_or_else(|| err("the noise settings have no aquifers"))?;
+                    match density.target.as_str() {
+                        "barrier" => &mut aquifers.barrier,
+                        "fluid_level_floodedness" => &mut aquifers.fluid_level_floodedness,
+                        "fluid_level_spread" => &mut aquifers.fluid_level_spread,
+                        "lava" => &mut aquifers.lava,
+                        "exclusion" => &mut aquifers.exclusion,
+                        _ => &mut aquifers.surface_level,
+                    }
+                }
+                id if id.contains(':') => {
+                    packs
+                        .registry(names::registry::WORLDGEN_DENSITY_FUNCTION)
+                        .and_then(|r| r.get(id))
+                        .ok_or_else(|| err("no such density function"))?;
+                    let entry = parser.entry(id)?;
+                    self.replaced.push((id.to_owned(), replace(&entry)));
+                    continue;
+                }
+                _ => return Err(err("no such noise router field")),
+            };
+            *field = replace(field);
+        }
+        Ok(())
+    }
+}
+
+/// A plugin's density function as the density program samples it.
+#[derive(Debug)]
+struct PluginSampler(Arc<dyn DensitySource>);
+
+impl ExternalDensity for PluginSampler {
+    fn sample_volume(&self, out: &mut [f32], v: &DensityVolume) {
+        self.0.sample(
+            [v.min_x, v.min_y, v.min_z],
+            [v.step_x, v.step_y, v.step_z],
+            [v.size_x, v.size_y, v.size_z],
+            out,
+        );
+    }
+
+    fn failed(&self) -> bool {
+        self.0.failed()
     }
 }

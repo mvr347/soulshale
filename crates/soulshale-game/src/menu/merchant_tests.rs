@@ -126,7 +126,7 @@ fn a_trade_pays_uses_the_offer_and_gives_experience() {
     );
     if let Some(m) = level.entities.mob_mut(id) {
         let s = village::state_mut(m);
-        s.merchant.offers = Some(MerchantOffers(vec![offer]));
+        *s.merchant.offers = Some(MerchantOffers(vec![offer]));
         s.merchant.trading_player = Some(id);
     }
     let mut inv = PlayerInventory::default();
@@ -253,6 +253,9 @@ fn closing_a_plugin_trade_lends_final_uses_and_returns_only_unspent_items() {
         spectator: false,
         infinite: false,
         disconnected: false,
+        dead: false,
+        enchantment_seed: 0,
+        luck: 0.0,
     };
     super::close(&mut inv, &mut level, who, &mut drops, None);
     assert_eq!(capture.0.get(), Some(&1));

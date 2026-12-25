@@ -27,6 +27,8 @@ pub(crate) struct Tag {
     pub(crate) id: String,
     /// `<id>\t<sha256>\n`, written as is from a signal handler.
     line: Box<[u8]>,
+    /// How often this build stopped ([`Tag::stop`]).
+    stops: AtomicU32,
 }
 
 impl Tag {
@@ -35,7 +37,19 @@ impl Tag {
         Box::leak(Box::new(Tag {
             id: id.to_owned(),
             line: format!("{id}\t{sha256}\n").into_bytes().into_boxed_slice(),
+            stops: AtomicU32::new(0),
         }))
+    }
+
+    /// Notes that the build stopped: what it registered goes, and what it still has queued must
+    /// register nothing any more ([`crate::api::calling_build_stopped`]).
+    pub(crate) fn stop(&self) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How often it stopped so far: a plugin that is restarted keeps its build.
+    pub(crate) fn stops(&self) -> u32 {
+        self.stops.load(Ordering::SeqCst)
     }
 }
 
@@ -43,7 +57,12 @@ impl Tag {
 #[derive(Debug)]
 struct Slot {
     thread: String,
+    /// The thread's doorbell: a thread waiting for a lock this thread holds hands its call to
+    /// it there ([`waker_of`]).
+    waker: soulshale_handover::Waker,
     plugin: AtomicPtr<Tag>,
+    /// Every plugin the thread is in, outermost first ([`threads_in`]).
+    chain: [AtomicPtr<Tag>; abi::limits::MAX_CALL_DEPTH as usize],
     /// Ticks (or world tasks) the thread runs right now; written by the thread only.
     ticking: AtomicU32,
 }
@@ -62,7 +81,9 @@ fn slot() -> &'static Slot {
         let thread = std::thread::current();
         let slot: &'static Slot = Box::leak(Box::new(Slot {
             thread: thread.name().unwrap_or("unnamed").to_owned(),
+            waker: soulshale_handover::waker(),
             plugin: AtomicPtr::new(ptr::null_mut()),
+            chain: [const { AtomicPtr::new(ptr::null_mut()) }; _],
             ticking: AtomicU32::new(0),
         }));
         SLOTS
@@ -72,6 +93,17 @@ fn slot() -> &'static Slot {
         cell.set(Some(slot));
         slot
     })
+}
+
+/// The doorbell of the thread with this token (`soulshale_handover::thread_token`), when it
+/// called a plugin already: the holder of a plugin's lock did.
+pub(crate) fn waker_of(token: u64) -> Option<soulshale_handover::Waker> {
+    SLOTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|slot| slot.waker.token().get() == token)
+        .map(|slot| slot.waker.clone())
 }
 
 /// Marks this thread as inside `tag` until dropped.
@@ -86,6 +118,9 @@ pub(crate) struct Entered {
 impl Drop for Entered {
     fn drop(&mut self) {
         self.slot.plugin.store(self.previous, Ordering::Release);
+        if let Some(place) = self.slot.chain.get(self.depth) {
+            place.store(ptr::null_mut(), Ordering::Release);
+        }
         ENTERED.with_borrow_mut(|tags| tags.truncate(self.depth));
     }
 }
@@ -108,9 +143,8 @@ pub(crate) enum Refused {
     Reentered,
     /// [`abi::limits::MAX_CALL_DEPTH`] calls are nested already.
     TooDeep,
-    /// The serialized plugin runs on a thread that waits, directly or through other threads,
-    /// for a plugin this thread is in: waiting would deadlock (never returned by [`enter`]).
-    Deadlock,
+    /// The plugin cannot run nested in its own call, and that call waits for this one.
+    InUse,
 }
 
 /// Enters a plugin on this thread. Refused when the thread is inside it already (a host
@@ -131,7 +165,18 @@ pub(crate) fn enter(tag: &'static Tag, nested: bool) -> Result<Entered, Refused>
         tags.push(tag.expose_provenance());
         Ok(depth)
     })?;
-    let previous = slot.plugin.swap(tag, Ordering::AcqRel);
+    if let Some(place) = slot.chain.get(depth) {
+        place.store(tag, Ordering::Relaxed);
+    }
+    // Sequentially consistent with the plugin's `enabled` flag: either the call that follows
+    // sees that the plugin was stopped, or `threads_in` sees the call. In a call that nests
+    // directly into one of the same plugin the outer one is seen already (only this thread
+    // writes its slot).
+    let previous = if slot.plugin.load(Ordering::Relaxed) == tag {
+        tag
+    } else {
+        slot.plugin.swap(tag, Ordering::SeqCst)
+    };
     Ok(Entered {
         slot,
         previous,
@@ -139,21 +184,10 @@ pub(crate) fn enter(tag: &'static Tag, nested: bool) -> Result<Entered, Refused>
     })
 }
 
-/// The ids of the plugins whose calls are running on this thread, outermost first.
-pub(crate) fn current_chain() -> Vec<String> {
-    ENTERED.with_borrow(|tags| {
-        tags.iter()
-            .map(|&addr| {
-                // SAFETY: entries are exposed addresses of leaked tags, never freed.
-                let tag = unsafe { &*ptr::with_exposed_provenance::<Tag>(addr) };
-                tag.id.clone()
-            })
-            .collect()
-    })
-}
-
-/// The plugin the current thread is in, if any.
-pub fn current_plugin() -> Option<String> {
+/// The plugin whose callback the current thread is in, if any. Not the caller of a host function:
+/// a queued write runs after its callback ([`crate::api::calling_plugin_id`]).
+#[cfg(test)]
+pub(crate) fn current_plugin() -> Option<String> {
     let slot = SLOT.with(Cell::get)?;
     // SAFETY: tags are leaked and never freed.
     unsafe { slot.plugin.load(Ordering::Acquire).as_ref() }.map(|t| t.id.clone())
@@ -171,6 +205,26 @@ pub fn active_plugins() -> Vec<(String, String)> {
             let tag = unsafe { slot.plugin.load(Ordering::Acquire).as_ref() }?;
             Some((slot.thread.clone(), tag.id.clone()))
         })
+        .collect()
+}
+
+/// The names of the threads that run a call into the plugin of `tag` right now, also below
+/// calls into other plugins.
+pub(crate) fn threads_in(tag: &'static Tag) -> Vec<String> {
+    let inside = |slot: &&&'static Slot| {
+        let innermost = slot.plugin.load(Ordering::SeqCst);
+        ptr::eq(innermost, tag)
+            || slot
+                .chain
+                .iter()
+                .any(|place| ptr::eq(place.load(Ordering::Acquire), tag))
+    };
+    SLOTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(inside)
+        .map(|slot| slot.thread.clone())
         .collect()
 }
 

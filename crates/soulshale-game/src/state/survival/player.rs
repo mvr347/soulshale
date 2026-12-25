@@ -123,6 +123,9 @@ pub struct Survival {
     pub portal: crate::state::portal::PortalState,
     /// The player's box at the end of the last tick, for portals touched on the way.
     pub(crate) last_box: Option<soulshale_base::Aabb>,
+    /// A player's attack fired this hit player's `PlayerVelocityEvent` already
+    /// (`velocity::hurt_marked`): the tracker's does not fire again.
+    pub(crate) velocity_fired: bool,
     /// `attackStrengthTicker`.
     pub attack_ticker: i32,
     /// `takeXpDelay`: ticks until the next experience orb can be taken.
@@ -151,14 +154,13 @@ pub struct Survival {
     pub world_actions: Vec<crate::state::mob::world_action::WorldAction>,
     /// Frost Walker and Soul Speed (`lastPos`, active location-based effects).
     pub location: crate::state::enchant::location::LocationState,
-    /// The equipment's and the location-based enchantments' attribute modifiers as last sent
-    /// to the client (`collectEquipmentChanges`).
+    /// Equipment and location modifiers from `collectEquipmentChanges`, minus broken items.
     pub equipment_modifiers: soulshale_item::effect::attribute::Modifiers,
     /// The attribute instances a command or plugin changed (`AttributeMap`): their base
     /// values and permanent modifiers, saved as `attributes`; the values live in the effects'
     /// modifiers.
     pub attributes: crate::state::mob::entity_nbt::NbtAttributes,
-    /// The location-based modifiers changed: the attributes are synced again.
+    /// Equipment or location modifiers changed before the next attribute sync.
     pub equipment_dirty: bool,
     /// Whether the interaction ranges carry the creative mode modifiers as last sent; `None`
     /// before the player's first tick created their instances.
@@ -186,12 +188,26 @@ pub struct Survival {
     pub swing: Option<(i32, i32)>,
     /// `spawnExtraParticlesOnFall`: the next landing bursts block particles (mace smash).
     pub spawn_extra_particles_on_fall: bool,
-    /// `lastHurtByMob` with the tick it hit (`lastHurtByMobTimestamp`).
-    pub last_hurt_by_mob: Option<(soulshale_world::entity::EntityId, i32)>,
+    /// `lastDamageSource`'s type and its game time (`lastDamageStamp`).
+    pub last_damage: Option<(crate::state::damage::DamageKind, i64)>,
+    /// `lastHurtByMob` with the tick it hit (`lastHurtByMobTimestamp`): its id in the player's
+    /// world, `None` while it is not found there (ids of the world the player left may belong
+    /// to other entities here, see [`crate::survival::player::left_world`]).
+    pub last_hurt_by_mob: Option<(Option<EntityId>, i32)>,
     /// The UUID of `lastHurtByMob` (its `EntityReference`): saved also while the mob is gone.
     pub last_hurt_by_mob_uuid: u128,
-    /// `lastHurtByPlayer` with the ticks it is still remembered (`lastHurtByPlayerMemoryTime`).
-    pub last_hurt_by_player: Option<(soulshale_world::entity::EntityId, i32)>,
+    /// `lastHurtByPlayer` with the ticks it is still remembered (`lastHurtByPlayerMemoryTime`),
+    /// its id like `last_hurt_by_mob`'s.
+    pub last_hurt_by_player: Option<(Option<EntityId>, i32)>,
+    /// The UUID of `lastHurtByPlayer` (its `EntityReference`).
+    pub last_hurt_by_player_uuid: u128,
+    /// Which player objects `lastHurtByMob` and `lastHurtByPlayer` are
+    /// ([`crate::state::presence::life`]; 0: not a player, or only known by UUID): an
+    /// `EntityReference` keeps the player itself, also in another world.
+    pub last_hurt_by_lives: (u64, u64),
+    /// The worlds `lastHurtByMob` and `lastHurtByPlayer` are in while they are not in the
+    /// player's ([`crate::survival::player::forget_last_hurt_by_mob`] finds them there).
+    pub last_hurt_by_elsewhere: (Option<u16>, Option<u16>),
     /// The display names of `lastHurtByMob` and `lastHurtByPlayer` (`getKillCredit` of the
     /// death message).
     pub last_hurt_by_names: (Option<Component>, Option<Component>),
@@ -255,9 +271,17 @@ pub struct Survival {
     /// ground state (the client's moves, the server's own vertical moves), read by
     /// `getOnPos` (step sounds, sprint particles, fall damage, friction).
     pub supporting: crate::state::motion::SupportingBlock,
-    /// A plugin decided at the last death whether the inventory stays (else the game rule at
-    /// the respawn decides, as in Vanilla).
+    /// Decided at the last death whether the inventory stays: by a plugin, or by the world's
+    /// rule where each world has its own (else the game rule at the respawn decides, as in
+    /// Vanilla).
     pub keep_inventory_override: Option<bool>,
+    /// Decided at the last death by a plugin: what becomes of the level and experience.
+    pub death_levels: crate::event::LevelFate,
+    /// `Entity.invulnerable` (the `Invulnerable` tag a plugin or command set); a new player
+    /// after a death starts without it.
+    pub invulnerable: bool,
+    /// `Entity.DATA_SILENT` (the `Silent` tag).
+    pub silent: bool,
     /// `Entity.lastKnownPosition`: where `computeSpeed` saw the player last.
     pub last_known_pos: Option<Vec3>,
     /// `Entity.lastKnownSpeed`: the movement between the starts of the last two base ticks
@@ -370,8 +394,9 @@ pub(crate) mod ahead {
         /// The collision of the server's step and its result: the motion after backing off from
         /// edges and the collided movement.
         pub(crate) step: Option<(StepKey, (Vec3, Vec3))>,
-        /// `noCollision` of the desired pose's box.
-        pub(crate) fits: Option<([u64; 6], bool)>,
+        /// `noCollision` of the desired pose's box, with whether powder snow collided (a fall
+        /// of more than 2.5).
+        pub(crate) fits: Option<([u64; 6], bool, bool)>,
         /// The walk's movements (kept for its capacity).
         pub(crate) way: Vec<crate::state::motion::Movement>,
     }

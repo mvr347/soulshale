@@ -44,6 +44,7 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use soulshale_base::hash::FxHashMap;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -63,6 +64,8 @@ mod eval_num;
 pub use eval_num::*;
 mod parse;
 mod parse_func;
+mod scores_only;
+pub use scores_only::ScoreChecks;
 mod tables;
 mod validate;
 
@@ -449,6 +452,7 @@ impl<'a> BlockLootContext<'a> {
             attacking_player: self.entity.and_then(|e| e.ids.attacking_player),
             block_entity_nbt: self.block_entity_nbt,
             world: self.world,
+            luck: self.entity.map_or(0.0, |e| e.ids.attacking_player_luck),
             ..LootContext::empty()
         }
     }
@@ -477,6 +481,8 @@ pub struct LootEntities {
     pub attacker: Option<soulshale_world::entity::EntityId>,
     pub direct_attacker: Option<soulshale_world::entity::EntityId>,
     pub attacking_player: Option<soulshale_world::entity::EntityId>,
+    /// `withLuck(killerPlayer.getLuck())` of that player.
+    pub attacking_player_luck: f32,
 }
 
 impl fmt::Debug for EntityLootContext<'_> {
@@ -511,15 +517,17 @@ pub struct LootTables {
     predicates: Vec<Cond>,
     /// Named item modifiers (`data/<ns>/item_modifier/`), referenced by index.
     modifiers: Vec<Func>,
+    /// Whether each named predicate reads only scores ([`LootTables::reads_only_scores`]).
+    scores_only: Box<[bool]>,
     /// Predicate and item modifier indices by id.
-    predicate_ids: HashMap<String, u32>,
-    modifier_ids: HashMap<String, u32>,
+    predicate_ids: FxHashMap<String, u32>,
+    modifier_ids: FxHashMap<String, u32>,
     /// Named number providers (`data/<ns>/context_int_provider/`,
     /// `context_float_provider/`), referenced by index, and their indices by id.
     int_providers: Vec<IntProvider>,
     float_providers: Vec<FloatProvider>,
-    int_ids: HashMap<String, u32>,
-    float_ids: HashMap<String, u32>,
+    int_ids: FxHashMap<String, u32>,
+    float_ids: FxHashMap<String, u32>,
     /// The JSON of the named predicates (advancement predicates refer to them by id).
     predicate_json: HashMap<String, Value>,
     /// Files that failed to parse, with the reason.
@@ -598,6 +606,15 @@ enum ItemSet {
     Tag(Box<str>),
 }
 
+/// `damage_source_properties`: the light predicate on the facts of entity loot and, for an
+/// entity with parts it does not cover, Vanilla's full one through [`LootContext::world`].
+#[derive(Clone, Debug)]
+struct DamageSourceCheck {
+    light: crate::predicate::DamageSourcePredicate,
+    direct: Option<crate::advancements::predicate::EntityPredicate>,
+    cause: Option<crate::advancements::predicate::EntityPredicate>,
+}
+
 #[derive(Debug)]
 enum Cond {
     /// A named predicate (index into [`LootTables::predicates`]).
@@ -632,7 +649,7 @@ enum Cond {
     /// `entity_properties` on `this` with an empty predicate.
     ThisPresent,
     KilledByPlayer,
-    DamageSource(Box<crate::predicate::DamageSourcePredicate>),
+    DamageSource(Box<DamageSourceCheck>),
     /// `weather_check`.
     Weather {
         raining: Option<bool>,
@@ -1163,6 +1180,9 @@ struct Eval<'t, 'x> {
     /// Empty results (a `discard` modifier) stay in the output as empty stacks, as
     /// `LootTable.getRandomItems` passes them on (`/loot`).
     keep_empty: bool,
+    /// A modifier failed as Vanilla's throws (a bundle weight overflow): the evaluation
+    /// stops and its results are dropped.
+    failed: bool,
 }
 
 /// An item modifier (`LootItemFunction`, a list is a sequence) parsed on its own.
@@ -1210,6 +1230,7 @@ impl<'a> LootEval<'a> {
             depth: 0,
             allow_additional_cost: self.additional_cost_allowed,
             keep_empty: false,
+            failed: false,
         }
     }
 }
@@ -1244,7 +1265,12 @@ impl LootFunction {
     ) {
         let mut out = Vec::new();
         let mut e = eval.eval(&mut out);
+        let before = stack.clone();
         e.apply(data, &self.0, stack);
+        if e.failed {
+            log::warn!("loot: an item modifier failed (bundle weight overflow)");
+            *stack = before;
+        }
     }
 }
 

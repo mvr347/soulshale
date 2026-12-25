@@ -11,6 +11,7 @@
 )]
 
 use crate::actions::{Game, RaidActions};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
@@ -117,20 +118,6 @@ fn snow_golem_melts(level: &crate::state::Level, pos: BlockPos) -> bool {
         .unwrap_or(level.settings.snow_golem_melts)
 }
 
-/// `ENTITY_BLOCK_FORM` (Bukkit's `EntityBlockFormEvent`) for a snow golem's snow at `pos`.
-fn snow_form_allowed(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
-    let level: &crate::state::Level = t.level;
-    crate::block::hook_events::passes(level, crate::hooks::EventKind::EntityBlockForm, |base| {
-        crate::hooks::Event {
-            pos,
-            key: crate::block::hook_events::state_text(level.block(pos)),
-            state: Some(ids::SNOW.default_state()),
-            entity: t.ents.store.get(t.id).map_or(0, |e| e.uuid()),
-            ..base
-        }
-    })
-}
-
 /// `SnowGolem.aiStep`: one fire damage per tick where snow golems melt (hot biomes, the
 /// Nether), then a snow trail where it walks (with mob griefing).
 pub(super) fn snow_ai_step(t: &mut Tick<'_, '_>) {
@@ -154,7 +141,10 @@ pub(super) fn snow_ai_step(t: &mut Tick<'_, '_>) {
         let z = soulshale_base::math::floor(p.z + f64::from((i / 2 % 2 * 2 - 1) as f32 * 0.25));
         let pos = BlockPos::new(x, y, z);
         // The four positions can be the same block: a later one sees the snow placed before.
-        if t.block(pos).is_air() && t.level.can_survive(snow, pos) && snow_form_allowed(t, pos) {
+        if t.block(pos).is_air()
+            && t.level.can_survive(snow, pos)
+            && crate::block::hook_events::entity_may_form(t.level, t.ents, t.id, pos, snow)
+        {
             t.cx.actions.push(WorldAction::SetBlock(pos, snow, 3));
             let at = Vec3::new(
                 f64::from(pos.x) + 0.5,
@@ -182,12 +172,13 @@ pub(super) fn snow_ranged_attack(t: &mut Tick<'_, '_>, target: EntityId) {
     let (velocity, rot) =
         super::snowball::shoot(&mut own, Vec3::new(xd, yd + yo - start.y, zd), 1.6, 12.0);
     let mut data = MissileData::new(MissileKind::Snowball);
-    data.item = crate::mob::equipment::stack("minecraft:snowball");
+    *data.item = crate::mob::equipment::stack(names::entity_type::SNOWBALL);
+    data.random_state = own.state();
     crate::mob::missile::spawn_shot(t, start, velocity, rot, data);
     let r = t.mob().random.next_float();
     kinds::play_sound(
         t,
-        "minecraft:entity.snow_golem.shoot",
+        names::sound_event::ENTITY_SNOW_GOLEM_SHOOT,
         1.0,
         0.4 / (r * 0.4 + 0.8),
     );
@@ -195,10 +186,10 @@ pub(super) fn snow_ranged_attack(t: &mut Tick<'_, '_>, target: EntityId) {
 
 /// `SnowGolem.mobInteract`: shears take the pumpkin off.
 pub(super) fn snow_interact(ix: &mut Interact<'_, '_>) -> Interaction {
-    if crate::item::item_id(ix.stack).name() != "minecraft:shears" {
+    if crate::item::item_id(ix.stack).name() != names::item::SHEARS {
         return Interaction::Pass;
     }
-    if !ix.ents.mob(ix.target).is_some_and(|m| st(m).pumpkin)
+    if !ix.ents.mob(ix.target).is_some_and(|m| *st(m).pumpkin)
         || !crate::gameplay_actions::shear_ok(ix)
     {
         return Interaction::Pass;
@@ -238,20 +229,20 @@ pub(crate) fn snow_shear(
         ents,
         None,
         target,
-        "minecraft:entity.snow_golem.shear",
+        names::sound_event::ENTITY_SNOW_GOLEM_SHEAR,
         source,
         1.0,
         1.0,
     );
     let eye = ents.mob(target).map_or(1.7, crate::mob::eye_height);
     if let Some(m) = ents.mob_mut(target) {
-        st_mut(m).pumpkin = false;
+        *st_mut(m).pumpkin = false;
     }
     if let Some(mut e) = ents.store.get_mut(target) {
         e.mark_data_dirty();
     }
     let params = crate::mob::fam::brainy::InteractionParams::Shearing(tool);
-    let table = "minecraft:shearing/snow_golem";
+    let table = names::loot_table::SHEARING_SNOW_GOLEM;
     let drops = crate::mob::fam::brainy::interaction_loot(
         level, ents, env.types, env.random, target, table, &params,
     );
@@ -307,7 +298,7 @@ pub(super) fn iron_hurt_target(t: &mut Tick<'_, '_>, target: EntityId) -> bool {
         crate::mob::attack::post_attack_effects(t.level, t.ents, t.env, t.cx, target, &source);
     }
     if t.exists() {
-        kinds::play_sound(t, "minecraft:entity.iron_golem.attack", 1.0, 1.0);
+        kinds::play_sound(t, names::sound_event::ENTITY_IRON_GOLEM_ATTACK, 1.0, 1.0);
     }
     hurt
 }
@@ -342,7 +333,7 @@ pub(super) fn iron_after_hurt(h: &mut Hurt<'_, '_>, amount: f32) {
             h.ents,
             h.env,
             h.target,
-            "minecraft:entity.iron_golem.damage",
+            names::sound_event::ENTITY_IRON_GOLEM_DAMAGE,
             SoundSource::Neutral,
             1.0,
         );
@@ -351,7 +342,7 @@ pub(super) fn iron_after_hurt(h: &mut Hurt<'_, '_>, amount: f32) {
 
 /// `IronGolem.mobInteract`: an iron ingot heals 25.
 pub(super) fn iron_interact(ix: &mut Interact<'_, '_>) -> Interaction {
-    if crate::item::item_id(ix.stack).name() != "minecraft:iron_ingot" {
+    if crate::item::item_id(ix.stack).name() != names::item::IRON_INGOT {
         return Interaction::Pass;
     }
     let Some(m) = ix.ents.mob_mut(ix.target) else {
@@ -371,7 +362,7 @@ pub(super) fn iron_interact(ix: &mut Interact<'_, '_>) -> Interaction {
         ix.ents,
         ix.env,
         ix.target,
-        "minecraft:entity.iron_golem.repair",
+        names::sound_event::ENTITY_IRON_GOLEM_REPAIR,
         SoundSource::Neutral,
         pitch,
     );
@@ -670,7 +661,8 @@ fn offer_flower_can_use(t: &mut Tick<'_, '_>, target: &mut Option<EntityId>) -> 
             continue;
         };
         let d = pos.distance_to_sqr(p);
-        if d > 36.0 || !living::has_line_of_sight(t, id) {
+        let visible = (6.0 * crate::mob::brain::sensing::visibility_percent(t, id)).max(2.0);
+        if d > visible * visible || !living::has_line_of_sight(t, id) {
             continue;
         }
         if best.is_none_or(|(b, _)| d < b) {
@@ -713,12 +705,14 @@ fn give_flower(t: &mut Tick<'_, '_>, id: EntityId) {
     {
         return;
     }
-    m.equipment.set(
+    let equipped = crate::equip::mob_set_slot(
+        m,
         crate::item::EquipmentSlot::Saddle,
-        crate::mob::equipment::stack("minecraft:poppy"),
+        crate::mob::equipment::stack(names::item::POPPY),
     );
     m.equipment
         .set_guaranteed_drop(crate::item::EquipmentSlot::Saddle);
+    equipped.emit_to(t.ents, t.env.out, id);
     if let Some(mut e) = t.ents.store.get_mut(id) {
         e.mark_data_dirty();
     }

@@ -9,6 +9,9 @@ use soulshale_protocol::components::ids;
 
 use crate::io::{self, Reader, Result};
 
+mod tags;
+pub use tags::Tags;
+
 /// The entries of a little-endian NBT compound (Bedrock item user data), without the end tag.
 #[derive(Debug, Default)]
 struct Nbt(Vec<u8>);
@@ -242,78 +245,6 @@ impl Enchantments {
     pub fn java(&self, bedrock: u8) -> Option<i32> {
         let i = self.ids.iter().position(|&b| b == Some(bedrock))?;
         i32::try_from(i).ok()
-    }
-}
-
-/// Most tags and entries per tag kept from `update_tags`.
-const MAX_TAGS: usize = 4096;
-const MAX_TAG_ENTRIES: usize = 4096;
-
-/// The server's tags the item translation needs (`update_tags`): block tags for the
-/// can-place-on and can-break lists and the bundle items (`minecraft:bundles`, their contents
-/// are a Bedrock container). One copy is shared by all sessions with the same tags.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Tags {
-    blocks: rustc_hash::FxHashMap<Box<str>, Box<[u16]>>,
-    /// Item tags (recipes name them).
-    items: rustc_hash::FxHashMap<Box<str>, Box<[u16]>>,
-    bundles: Box<[u16]>,
-}
-
-impl Tags {
-    /// The tags of an `update_tags` packet; `None` if it has no block or item tags.
-    pub fn from_update(
-        registries: &[soulshale_protocol::packets::common::RegistryTags],
-    ) -> Option<Self> {
-        let find = |name: &str| registries.iter().find(|r| r.registry.as_str() == name);
-        let (blocks, items) = (find("minecraft:block"), find("minecraft:item"));
-        if blocks.is_none() && items.is_none() {
-            return None;
-        }
-        let ids = |e: &[i32]| -> Box<[u16]> {
-            e.iter()
-                .take(MAX_TAG_ENTRIES)
-                .filter_map(|&i| u16::try_from(i).ok())
-                .collect()
-        };
-        Some(Self {
-            blocks: blocks
-                .map(|r| {
-                    r.tags
-                        .iter()
-                        .take(MAX_TAGS)
-                        .map(|t| (Box::from(t.name.as_str()), ids(&t.entries.0)))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            items: items
-                .map(|r| {
-                    r.tags
-                        .iter()
-                        .take(MAX_TAGS)
-                        .map(|t| (Box::from(t.name.as_str()), ids(&t.entries.0)))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            bundles: items
-                .and_then(|r| {
-                    r.tags
-                        .iter()
-                        .find(|t| t.name.as_str() == "minecraft:bundles")
-                })
-                .map(|t| ids(&t.entries.0))
-                .unwrap_or_default(),
-        })
-    }
-
-    /// The Java items of an item tag (none if unknown).
-    pub fn item_tag(&self, name: &str) -> &[u16] {
-        self.items.get(name).map_or(&[], |items| items)
-    }
-
-    /// Whether a Java item is a bundle.
-    pub fn is_bundle(&self, item: u16) -> bool {
-        self.bundles.contains(&item)
     }
 }
 
@@ -948,6 +879,8 @@ pub struct Items {
     lore_component: Option<u16>,
     /// Bedrock item names by Bedrock item id (`item_registry`).
     names: rustc_hash::FxHashMap<i16, Box<str>>,
+    /// Bedrock items several Java items map to (told apart by the metadata: beds, banners).
+    shared: rustc_hash::FxHashSet<i16>,
     /// Bedrock id of the shield (its user data carries the blocking tick).
     shield: i16,
     /// Java tipped arrow, potion, splash potion and lingering potion: their metadata is the
@@ -1053,6 +986,12 @@ impl Items {
             item("minecraft:lingering_potion"),
         ];
         let names = registry_names(registry);
+        let mut seen = rustc_hash::FxHashSet::default();
+        let shared = to_bedrock
+            .iter()
+            .filter(|&&(id, _)| id != 0 && !seen.insert(id))
+            .map(|&(id, _)| id)
+            .collect();
         let lodestone_compass = names
             .iter()
             .find(|(_, n)| &***n == "minecraft:lodestone_compass")
@@ -1064,6 +1003,7 @@ impl Items {
             damage_component,
             lore_component,
             names,
+            shared,
             shield,
             potions,
             lodestone_compass,
@@ -1084,6 +1024,22 @@ impl Items {
         let (id, meta) = self.bedrock(java);
         (id != 0).then_some(())?;
         Some((self.names.get(&id)?, meta))
+    }
+
+    /// The Bedrock name and metadata a recipe ingredient of a Java item names: any metadata
+    /// (32767) unless several Java items share the Bedrock item. The mappings keep legacy
+    /// metadata of flattened items (birch planks 2) that Bedrock's own stacks of them, e.g.
+    /// from the creative inventory, do not have (0).
+    pub fn ingredient(&self, java: u16) -> Option<(&str, u16)> {
+        let (name, meta) = self.name(java)?;
+        let shared = self.shared.contains(&self.bedrock(java).0);
+        Some((name, if shared { meta } else { 32767 }))
+    }
+
+    /// Whether the Bedrock item registry has an item of this name.
+    #[cfg(test)]
+    pub fn knows(&self, name: &str) -> bool {
+        self.names.values().any(|n| &**n == name)
     }
 
     /// The Java stack (count 1) of a creative item network id, with the components of its
@@ -1446,13 +1402,26 @@ pub fn tracking_handle(dim: i32, pos: [i32; 3]) -> i32 {
     i32::try_from(h.finish() & 0x3fff_ffff).unwrap_or(0) | 1
 }
 
-/// An `ItemInstance` as read from the client (user data skipped).
+/// Whether the stack is a loaded crossbow (`charged_projectiles`).
+pub fn is_charged(stack: &ItemStack) -> bool {
+    stack
+        .component(ids::CHARGED_PROJECTILES)
+        .is_some_and(|raw| {
+            soulshale_protocol::codec::Reader::new(raw)
+                .varint()
+                .is_ok_and(|n| n > 0)
+        })
+}
+
+/// An `ItemInstance` as read from the client (of the user data only [`Instance::charged`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Instance {
     pub id: i16,
     pub count: u16,
     pub meta: u32,
     pub net_id: i32,
+    /// A loaded crossbow (`chargedItem` in the user data).
+    pub charged: bool,
 }
 
 /// Reads an `ItemInstance`.
@@ -1474,12 +1443,14 @@ pub fn read_instance(r: &mut Reader<'_>) -> Result<Instance> {
     let meta = r.varu32()?;
     let net_id = if r.bool()? { r.vari32()? } else { 0 };
     let _block = r.varu32()?;
-    r.bytes("item user data", 1 << 16)?;
+    let user = r.bytes("item user data", 1 << 16)?;
+    let tag = b"chargedItem";
     Ok(Instance {
         id,
         count,
         meta,
         net_id,
+        charged: user.windows(tag.len()).any(|w| w == tag),
     })
 }
 

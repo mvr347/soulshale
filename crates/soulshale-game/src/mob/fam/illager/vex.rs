@@ -7,6 +7,7 @@
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::EntityFlags;
 
@@ -38,13 +39,14 @@ pub fn finalize_spawn(
     data: Option<&soulshale_gamedata::GameData>,
     m: &mut MobData,
     ctx: &mut SpawnContext<'_>,
+    random: &mut crate::mob::fam::SpawnRandom,
 ) {
     m.equipment.set(
         EquipmentSlot::MainHand,
-        equipment::stack("minecraft:iron_sword"),
+        equipment::stack(names::item::IRON_SWORD),
     );
     m.equipment.set_drop_chance(EquipmentSlot::MainHand, 0.0);
-    equipment::populate_default_enchantments(data, m, ctx.special_multiplier);
+    equipment::populate_default_enchantments(data, m, ctx.special_multiplier, random);
 }
 
 /// `Vex.tick` before `super.tick()`.
@@ -55,12 +57,12 @@ pub fn before_tick(_t: &mut Tick<'_, '_>) {}
 pub fn after_tick(t: &mut Tick<'_, '_>) {
     t.core_mut().set_flags(EntityFlags::NO_GRAVITY, true);
     let s = st_mut(t.mob());
-    let Some(life) = s.life_ticks.as_mut() else {
+    if !s.limited_life {
         return;
-    };
-    *life -= 1;
-    if *life <= 0 {
-        *life = 20;
+    }
+    s.life_ticks = s.life_ticks.wrapping_sub(1);
+    if s.life_ticks <= 0 {
+        s.life_ticks = 20;
         let source = DamageSource::of(t.env.types.starve);
         let id = t.id;
         combat::hurt(t.level, t.ents, t.env, t.cx, id, source, 1.0);
@@ -152,7 +154,7 @@ pub fn charge_start(t: &mut Tick<'_, '_>) {
             .set_wanted_position(Vec3::new(o.pos.x, o.eye_y, o.pos.z), 1.0);
     }
     set_charging(t, true);
-    sound(t, "minecraft:entity.vex.charge", 1.0, 1.0);
+    sound(t, names::sound_event::ENTITY_VEX_CHARGE, 1.0, 1.0);
 }
 
 pub fn charge_tick(t: &mut Tick<'_, '_>) {
@@ -230,11 +232,20 @@ fn owner(t: &mut Tick<'_, '_>) -> Option<soulshale_world::entity::EntityId> {
     found
 }
 
+/// `Targeting.getTarget()` of the owner.
+fn owner_target(
+    t: &Tick<'_, '_>,
+    owner: soulshale_world::entity::EntityId,
+) -> Option<soulshale_world::entity::EntityId> {
+    let target = t.ents.mob(owner)?.target;
+    target.filter(|_| goals::has_target(t.ents, t.env.difficulty, owner))
+}
+
 pub fn copy_owner_can_use(t: &mut Tick<'_, '_>) -> bool {
     let Some(owner) = owner(t) else {
         return false;
     };
-    let Some(target) = t.ents.mob(owner).and_then(|m| m.target) else {
+    let Some(target) = owner_target(t, owner) else {
         return false;
     };
     // `canAttack(target, forNonCombat ignoring sight)`.
@@ -242,7 +253,7 @@ pub fn copy_owner_can_use(t: &mut Tick<'_, '_>) -> bool {
 }
 
 pub fn copy_owner_start(t: &mut Tick<'_, '_>, state: &mut TargetState) {
-    let target = owner(t).and_then(|o| t.ents.mob(o)).and_then(|m| m.target);
+    let target = owner(t).and_then(|o| owner_target(t, o));
     goals::set_target(t, target);
     state.unseen_ticks = 0;
 }
@@ -251,8 +262,8 @@ pub fn save(s: &State, out: &mut Compound) {
     if let Some(p) = s.bound_origin {
         out.insert("bound_pos", vec![p.x, p.y, p.z]);
     }
-    if let Some(life) = s.life_ticks {
-        out.insert("life_ticks", life);
+    if s.limited_life {
+        out.insert("life_ticks", s.life_ticks);
     }
     if let Some(u) = s.owner {
         out.insert("owner", Tag::uuid(u));
@@ -264,6 +275,8 @@ pub fn load(s: &mut State, tag: &Compound) {
         Some(Tag::IntArray(v)) if v.len() == 3 => Some(BlockPos::new(v[0], v[1], v[2])),
         _ => None,
     };
-    s.life_ticks = crate::mob::entity_nbt::get_int(tag, "life_ticks");
+    let life = crate::mob::entity_nbt::get_int(tag, "life_ticks");
+    s.limited_life = life.is_some();
+    s.life_ticks = life.unwrap_or(s.life_ticks);
     s.owner = tag.get_uuid("owner");
 }

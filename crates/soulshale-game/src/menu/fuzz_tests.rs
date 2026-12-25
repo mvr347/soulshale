@@ -39,6 +39,9 @@ const WHO: Opener = Opener {
     spectator: false,
     infinite: false,
     disconnected: false,
+    dead: false,
+    enchantment_seed: 0,
+    luck: 0.0,
 };
 
 fn weight(s: &Scenario, id: u16) -> i64 {
@@ -81,7 +84,7 @@ fn total(s: &Scenario, inv: &PlayerInventory, level: &Level, pos: BlockPos, drop
         _ => {}
     }
     all.extend(drops.iter().map(|d| &d.stack));
-    all.extend(level.entities.all_items().map(|(_, d)| &d.stack));
+    all.extend(level.entities.all_items().map(|(_, d)| &*d.stack));
     all.into_iter()
         .filter(|st| !st.is_empty())
         .map(|st| i64::from(st.count) * weight(s, st.item))
@@ -287,7 +290,7 @@ fn filled_map(id: i32, count: i32) -> ItemStack {
 }
 
 /// A writable book with `pages` pages.
-fn book(pages: i32) -> ItemStack {
+pub(super) fn book(pages: i32) -> ItemStack {
     let mut value = Vec::new();
     write_varint(&mut value, pages);
     for _ in 0..pages {

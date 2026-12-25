@@ -1,6 +1,7 @@
 //! Values of event records from what the server fires: keys, block states, worlds and
 //! item stacks. Item stacks made for a dispatch are released when it ends.
 
+use std::cell::OnceCell;
 use std::ffi::c_void;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
@@ -14,33 +15,47 @@ use soulshale_nbt::Tag;
 use crate::api::{BlocksGlobal, Caller, ItemsGlobal, Result, WorldsGlobal, keys};
 use crate::{Inner, Plugin};
 
+/// The server and the plugin conversions are made for, when both exist.
+type Resolved = (Option<Arc<dyn crate::ServerHost>>, Option<Arc<Plugin>>);
+
 /// Converts values for the records of one dispatch, on behalf of the first listening
 /// plugin.
-pub(crate) struct Conv {
-    server: Option<Arc<dyn crate::ServerHost>>,
-    plugin: Option<Arc<Plugin>>,
+pub(crate) struct Conv<'a> {
+    inner: &'a Inner,
+    /// The local id of the plugin the conversions are made for.
+    plugin: u32,
+    /// The server and that plugin, looked up at the first conversion that needs them: most
+    /// dispatches convert nothing through the server.
+    resolved: OnceCell<Resolved>,
     here: Option<WorldHandle>,
     worlds: Option<Vec<WorldHandle>>,
     made: Vec<ItemStack>,
 }
 
-impl Conv {
+impl<'a> Conv<'a> {
     /// A converter for a dispatch in world `here` (when the dispatch has a world).
-    pub(crate) fn new(inner: &Inner, plugin: u32, here: Option<WorldHandle>) -> Conv {
+    pub(crate) fn new(inner: &'a Inner, plugin: u32, here: Option<WorldHandle>) -> Conv<'a> {
         Conv {
-            server: inner.server().cloned(),
-            plugin: inner.plugin(plugin),
+            inner,
+            plugin,
+            resolved: OnceCell::new(),
             here,
             worlds: None,
             made: Vec::new(),
         }
     }
 
+    fn resolved(&self) -> &Resolved {
+        self.resolved
+            .get_or_init(|| (self.inner.server().cloned(), self.inner.plugin(self.plugin)))
+    }
+
     fn with<R>(
         &self,
         f: impl FnOnce(&dyn crate::api::Server, &Caller<'_>) -> Result<R>,
     ) -> Option<R> {
-        let (server, plugin) = (self.server.as_ref()?, self.plugin.as_ref()?);
+        let (server, plugin) = self.resolved();
+        let (server, plugin) = (server.as_ref()?, plugin.as_ref()?);
         f(server.api(), &Caller::new(plugin)).ok()
     }
 
@@ -62,8 +77,15 @@ impl Conv {
         if text.is_empty() {
             return block_state::NONE;
         }
-        self.with(|server, caller| BlocksGlobal::parse_state(server, caller, text))
-            .unwrap_or(block_state::NONE)
+        let parse = |server: &dyn crate::api::Server, caller: &Caller<'_>| {
+            BlocksGlobal::parse_state(server, caller, text)
+        };
+        // As for a plugin's own call: the constants answer it where the server has some.
+        match (&self.inner.settings.constants, &self.resolved().1) {
+            (Some(constants), Some(plugin)) => parse(&*constants.0, &Caller::new(plugin)).ok(),
+            _ => self.with(parse),
+        }
+        .unwrap_or(block_state::NONE)
     }
 
     /// A stack made from SNBT for this dispatch; [`item_stack::EMPTY`] for none.
@@ -106,13 +128,19 @@ impl Conv {
 
     /// The stacks of an SNBT list made for this dispatch.
     pub(crate) fn items(&mut self, snbt: &str) -> Vec<ItemStack> {
+        let mut all = self.slots(snbt);
+        all.retain(|&s| s != item_stack::EMPTY);
+        all
+    }
+
+    /// The stacks of an SNBT list of slots, the empty ones in their place.
+    pub(crate) fn slots(&mut self, snbt: &str) -> Vec<ItemStack> {
         let Ok(Tag::List(list)) = soulshale_nbt::snbt::parse(snbt) else {
             return Vec::new();
         };
         list.0
             .iter()
             .map(|tag| self.item(&soulshale_nbt::snbt::to_string(tag)))
-            .filter(|&s| s != item_stack::EMPTY)
             .collect()
     }
 
@@ -152,9 +180,10 @@ impl Conv {
 
     /// A slot for handlers that replace a list of stacks, read back as an SNBT list.
     pub(crate) fn items_slot(&self) -> ItemsSlot {
+        let (server, plugin) = self.resolved();
         let mut data = Box::new(ItemsData {
-            server: self.server.clone(),
-            plugin: self.plugin.clone(),
+            server: server.clone(),
+            plugin: plugin.clone(),
             value: None,
         });
         ItemsSlot {
@@ -179,7 +208,7 @@ pub(crate) fn from_location(l: abi::Location) -> crate::Location {
     }
 }
 
-impl Drop for Conv {
+impl Drop for Conv<'_> {
     fn drop(&mut self) {
         let made = std::mem::take(&mut self.made);
         for stack in made {

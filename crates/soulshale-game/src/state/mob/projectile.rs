@@ -3,7 +3,7 @@ use soulshale_data::block::BlockState;
 use soulshale_world::entity::EntityId;
 
 /// The kind data of an arrow or spectral arrow.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, soulshale_macros::CutTracked)]
 pub struct ArrowData {
     pub owner: Option<EntityId>,
     /// The owner's UUID (`EntityReference`): the owner is looked up again by it every tick,
@@ -27,13 +27,11 @@ pub struct ArrowData {
     /// `remainingFireTicks`: a burning arrow (Flame, wither skeletons, lava, fire) sets what
     /// it hits on fire for 5 seconds.
     pub fire: i32,
-    /// `wasTouchingWater`: the water contact `baseTick` found at the end of the last flying
-    /// tick (`isInWater`).
-    pub touching_water: bool,
-    pub fluid_tracked: bool,
+    /// The fluid contact `baseTick` found at the end of the last flying tick.
+    pub fluids: crate::state::motion::FluidTracking,
     /// The item it is picked up as (`pickupItemStack`): an arrow, a tipped arrow with its
     /// `potion_contents`, or a spectral arrow.
-    pub item: crate::item::ItemStack,
+    pub item: crate::state::cut::Tracked<crate::item::ItemStack>,
     /// `inGroundTime`.
     pub in_ground_time: i32,
     /// The glowing ticks of a spectral arrow (`duration`).
@@ -51,7 +49,7 @@ pub struct ArrowData {
     /// `entity.arrow.hit`.
     pub crossbow_sound: bool,
     /// The bow or crossbow it was shot from (`firedFromWeapon`).
-    pub weapon: Option<crate::item::ItemStack>,
+    pub weapon: crate::state::cut::Tracked<Option<crate::item::ItemStack>>,
     /// `Projectile.lastDeflectedBy`.
     pub last_deflected: Option<EntityId>,
 }
@@ -60,10 +58,11 @@ pub struct ArrowData {
 /// `removeStingerTime`: the arrows and bee stingers stuck in a living entity's body.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StuckArrows {
-    pub count: u16,
+    /// Never negative (`setArrowCount` refuses it); Paper takes any count up to `i32::MAX`.
+    pub count: i32,
     /// At most `20 * 30` ticks.
     pub remove_time: i16,
-    pub stingers: u16,
+    pub stingers: i32,
     pub remove_stinger_time: i16,
 }
 

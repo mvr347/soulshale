@@ -2,11 +2,14 @@
 //! touches (Vanilla's `EntityFluidInteraction`, `Entity.isInWall`, `checkInsideBlocks`).
 
 pub(crate) use crate::contact_inside::fluid_height;
+use crate::state::motion::FluidTracking;
+use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
 use soulshale_data::block::property::{AGE, EXTENDED, LIT, THICKNESS, VERTICAL_DIRECTION};
 use soulshale_data::block::values::DripstoneThickness;
 use soulshale_data::block::{BlockId, BlockState, flags};
 use soulshale_data::fluid::FluidState;
+use soulshale_data::names;
 
 pub use crate::state::survival::blocks::{
     BlockAccess, BlockFacts, FluidContact, Inside, InsideAhead, InsidePortals, StepEffects,
@@ -91,8 +94,8 @@ impl BlockFacts {
         causes_suffocation: &[u32],
         climbable: &[u32],
         trapdoors: &[u32],
-        water: [u16; 2],
-        lava: [u16; 2],
+        water: u16,
+        lava: u16,
     ) -> BlockFacts {
         let set = |ids: &[u32]| {
             let mut v = vec![false; soulshale_data::block::BLOCK_COUNT];
@@ -119,8 +122,8 @@ impl BlockFacts {
             &[],
             &[],
             &[],
-            [fluid("minecraft:water"), fluid("minecraft:flowing_water")],
-            [fluid("minecraft:lava"), fluid("minecraft:flowing_lava")],
+            fluid(names::fluid::WATER),
+            fluid(names::fluid::LAVA),
         )
     }
 
@@ -152,12 +155,12 @@ impl BlockFacts {
 
     /// Whether a fluid state is water (`FluidTags.WATER`).
     pub fn is_water(&self, fluid: FluidState) -> bool {
-        !fluid.is_empty() && self.water.contains(&fluid.info().fluid)
+        !fluid.is_empty() && fluid.info().fluid == self.water
     }
 
     /// Whether a fluid state is lava (`FluidTags.LAVA`).
     pub fn is_lava(&self, fluid: FluidState) -> bool {
-        !fluid.is_empty() && self.lava.contains(&fluid.info().fluid)
+        !fluid.is_empty() && fluid.info().fluid == self.lava
     }
 
     /// `BlockState.isSuffocating`: in `#causes_suffocation` with a full collision cube, or one
@@ -256,6 +259,49 @@ impl FluidContact {
     pub fn tracked(&self) -> bool {
         self.in_water() || self.in_lava() || self.eye_in_water || self.eye_in_lava
     }
+}
+
+impl FluidTracking {
+    /// `updateFluidInteraction` found `contact`: whether the entity fell into water and splashes
+    /// (`forEnteredFluids`, never in its first tick).
+    pub fn update(&mut self, contact: &FluidContact) -> bool {
+        let entered = contact.in_water() && !self.in_water && self.ticked;
+        *self = FluidTracking {
+            ticked: true,
+            in_water: contact.in_water(),
+            tracked: contact.tracked(),
+        };
+        entered
+    }
+}
+
+/// The draws of `Entity.doWaterSplashEffect` for an entity of `width` moving with `v`: the
+/// volume and the pitch of the splash sound, then the bubble and splash particles (the
+/// server adds none, but they draw from the entity's random). `modifier` is 0.2, or 0.9
+/// when a passenger controls the entity.
+#[allow(clippy::cast_possible_truncation, reason = "Vanilla's `(float)` cast")]
+pub fn water_splash_draws(
+    random: &mut impl RandomSource,
+    v: Vec3,
+    width: f32,
+    modifier: f32,
+) -> (f32, f32) {
+    let point_two = f64::from(0.2_f32);
+    let volume = ((v.x * v.x * point_two + v.y * v.y + v.z * v.z * point_two).sqrt() as f32
+        * modifier)
+        .min(1.0);
+    let pitch = 1.0 + (random.next_float() - random.next_float()) * 0.4;
+    // The bubbles' x, z and y speed, then the splashes' x and z.
+    for draws in [3, 2] {
+        let mut i = 0_u16;
+        while f32::from(i) < 1.0 + width * 20.0 {
+            for _ in 0..draws {
+                random.next_double();
+            }
+            i += 1;
+        }
+    }
+    (volume, pitch)
 }
 
 fn floor(v: f64) -> i32 {
@@ -476,7 +522,8 @@ pub fn inside_blocks(
 
 /// Whether the block of `state` has an `entityInside` of its own that [`inside_blocks`] works
 /// out rather than a `Level` behaviour: fire, cactus, cobwebs, sweet berry bushes, powder
-/// snow, honey, bubble columns, wither roses, campfires, eyeblossoms and crops. Paper's
+/// snow, honey, bubble columns, wither roses, campfires, eyeblossoms, crops and filled
+/// cauldrons. Paper's
 /// `EntityInsideBlockEvent` of these fires in [`inside_blocks_vetoed`], of the others in
 /// `Level::entity_inside`.
 pub fn acts_inside(state: BlockState) -> bool {
@@ -495,6 +542,8 @@ pub fn acts_inside(state: BlockState) -> bool {
             | K::WitherRoseBlock
             | K::CampfireBlock
             | K::EyeblossomBlock
+            | K::LavaCauldronBlock
+            | K::LayeredCauldronBlock
     ) || matches!(
         class_of_block(state.block()),
         Class::Crop | Class::PitcherCrop
@@ -656,10 +705,15 @@ impl Fold {
             step.cauldron.get_or_insert(pos);
         }
         match block.info().kind {
-            soulshale_data::block::BlockKind::CactusBlock => out.cactus = true,
+            soulshale_data::block::BlockKind::CactusBlock => {
+                out.cactus.get_or_insert(pos);
+            }
             soulshale_data::block::BlockKind::SweetBerryBushBlock => {
                 let grown = state.get(AGE).unwrap_or(0) != 0;
                 out.berry_bush = Some(out.berry_bush.unwrap_or(false) || grown);
+                if grown {
+                    out.grown_bush.get_or_insert(pos);
+                }
             }
             soulshale_data::block::BlockKind::CampfireBlock if state.flag(LIT) => {
                 let damage = if block == soulshale_data::block::ids::SOUL_CAMPFIRE {
@@ -667,7 +721,7 @@ impl Fold {
                 } else {
                     1.0
                 };
-                out.campfire.get_or_insert(damage);
+                out.campfire.get_or_insert((pos, damage));
             }
             soulshale_data::block::BlockKind::WitherRoseBlock => out.wither_rose = true,
             soulshale_data::block::BlockKind::EyeblossomBlock => {
@@ -766,26 +820,67 @@ pub fn swept_box(now: Aabb, last: Option<Aabb>) -> Aabb {
 
 /// The portal blocks inside `swept`, the box an entity covered on its way this tick.
 pub fn inside_portals(blocks: &dyn BlockAccess, swept: Aabb) -> InsidePortals {
-    use soulshale_data::block::ids;
+    use crate::state::portal::PortalKind;
     let b = portal_box(swept);
     let mut out = InsidePortals::default();
     for pos in cells(b) {
         let Some(state) = blocks.block_state(pos) else {
             continue;
         };
-        let block = state.block();
-        if block == ids::NETHER_PORTAL {
-            out.nether.get_or_insert(pos);
-        } else if block == ids::END_GATEWAY {
-            out.gateway.get_or_insert(pos);
-        } else if block == ids::END_PORTAL {
-            let y = f64::from(pos.y);
-            if b.min_y < y + 0.75 && b.max_y > y + 0.375 {
+        match portal_touched(state, pos, &b) {
+            Some(PortalKind::Nether) => {
+                out.nether.get_or_insert(pos);
+            }
+            Some(PortalKind::Gateway) => {
+                out.gateway.get_or_insert(pos);
+            }
+            Some(PortalKind::End) => {
                 out.end.get_or_insert(pos);
             }
+            None => {}
         }
     }
     out
+}
+
+/// Every portal block of `kind` inside `swept`, in the order of [`inside_portals`]: each one's
+/// `entityInside` runs (Bukkit's `EntityPortalEnterEvent` fires for each).
+pub fn portal_blocks(
+    blocks: &dyn BlockAccess,
+    swept: Aabb,
+    kind: crate::state::portal::PortalKind,
+) -> Vec<BlockPos> {
+    let b = portal_box(swept);
+    cells(b)
+        .filter(|&pos| {
+            blocks
+                .block_state(pos)
+                .is_some_and(|state| portal_touched(state, pos, &b) == Some(kind))
+        })
+        .collect()
+}
+
+/// The portal `state` at `pos` is for the box `b` touching its cell: nether portals and End
+/// gateways fill their block, End portals only the slab between 6 and 12 pixels.
+#[inline]
+fn portal_touched(
+    state: BlockState,
+    pos: BlockPos,
+    b: &Aabb,
+) -> Option<crate::state::portal::PortalKind> {
+    use crate::state::portal::PortalKind;
+    use soulshale_data::block::ids;
+    let block = state.block();
+    if block == ids::NETHER_PORTAL {
+        Some(PortalKind::Nether)
+    } else if block == ids::END_GATEWAY {
+        Some(PortalKind::Gateway)
+    } else if block == ids::END_PORTAL {
+        let y = f64::from(pos.y);
+        (b.min_y < y + 0.75 && b.max_y > y + 0.375).then_some(PortalKind::End)
+    } else {
+        None
+    }
 }
 
 /// `Entity.getTicksRequiredToFreeze`.

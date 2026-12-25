@@ -101,7 +101,7 @@ pub(super) fn spawn_ominous_item_spawner(level: &mut Level, pos: BlockPos) {
         new,
         crate::state::mob::boss::special::SpecialData::OminousItemSpawner(Box::new(
             OminousItemSpawner {
-                item,
+                item: item.into(),
                 spawn_item_after_ticks: after,
                 tick_count: 0,
             },
@@ -200,6 +200,7 @@ fn position_to_spawn_item_spawner(level: &mut Level, pos: BlockPos) -> Option<Ve
 /// `entity_place` game event of the new entity, and the spawner dies (`entity_die`).
 pub fn tick_item_spawner(level: &mut Level, id: EntityId) {
     use crate::state::mob::boss::special::SpecialData;
+    crate::entity_fire::tick_base_only(&mut level.entities, id);
     let Some(SpecialData::OminousItemSpawner(s)) = level.entities.special_mut(id) else {
         return;
     };
@@ -223,7 +224,7 @@ pub fn tick_item_spawner(level: &mut Level, id: EntityId) {
         return;
     }
     let item = match level.entities.special_mut(id) {
-        Some(SpecialData::OminousItemSpawner(s)) => std::mem::take(&mut s.item),
+        Some(SpecialData::OminousItemSpawner(s)) => std::mem::take(&mut *s.item),
         _ => ItemStack::EMPTY,
     };
     if !item.is_empty() {
@@ -235,7 +236,7 @@ pub fn tick_item_spawner(level: &mut Level, id: EntityId) {
                 let shot = super::super::dispenser::spawn_projectile_item(
                     level,
                     pos,
-                    Direction::Down,
+                    (Direction::Down, Vec3::new(0.0, -1.0, 0.0)),
                     &item,
                     power,
                     uncertainty,
@@ -273,7 +274,7 @@ pub fn tick_item_spawner(level: &mut Level, id: EntityId) {
         pos,
         crate::output::GameEventContext::of(Some(id)),
     );
-    level.entities.despawn(id);
+    level.despawn_for(id, crate::gameplay_actions::remove_cause::DEATH);
 }
 
 /// The synched data of an ominous item spawner: `DATA_ITEM` (8).
@@ -305,7 +306,8 @@ pub fn load_item_spawner(tag: &Compound) -> OminousItemSpawner {
         item: tag
             .get("item")
             .and_then(Tag::as_compound)
-            .map_or(ItemStack::EMPTY, soulshale_item::item_nbt::stack_from_nbt),
+            .map_or(ItemStack::EMPTY, soulshale_item::item_nbt::stack_from_nbt)
+            .into(),
         spawn_item_after_ticks: match tag.get("spawn_item_after_ticks") {
             Some(Tag::Long(v)) => *v,
             _ => 0,

@@ -7,7 +7,8 @@
 )]
 
 use soulshale_base::random::RandomSource;
-use soulshale_base::{BlockPos, Vec3};
+use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_data::names;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{EntityFlags, EntityId, Pose};
@@ -313,18 +314,14 @@ pub fn finalize_spawn(
     data: Option<&soulshale_gamedata::GameData>,
     m: &mut MobData,
     ctx: &mut SpawnContext<'_>,
+    random: &mut crate::mob::fam::SpawnRandom,
 ) {
-    if let Some(v) = crate::mob::variants::pick(
-        data,
-        crate::mob::variants::Variant::Frog,
-        ctx,
-        &mut m.random,
-    ) {
+    if let Some(v) =
+        crate::mob::variants::pick(data, crate::mob::variants::Variant::Frog, ctx, random)
+    {
         state_mut(m).variant = v;
     }
-    let mut r = m.random.clone();
-    init_memories(m, &mut r);
-    m.random = r;
+    init_memories(m, random);
 }
 
 /// `FrogAi.updateActivity` / `TadpoleAi.updateActivity`.
@@ -422,7 +419,7 @@ pub fn tadpole_flop(t: &mut Tick<'_, '_>) {
         t.set_velocity(Vec3::new(v.x + dx, v.y + f64::from(0.4_f32), v.z + dz));
         t.core_mut().set_flags(EntityFlags::ON_GROUND, false);
         t.core_mut().set_flags(EntityFlags::HAS_IMPULSE, true);
-        super::make_sound(t, "minecraft:entity.tadpole.flop");
+        super::make_sound(t, names::sound_event::ENTITY_TADPOLE_FLOP);
     }
 }
 
@@ -484,7 +481,7 @@ fn set_tadpole_age(t: &mut Tick<'_, '_>, age: i32) {
         }
         sound_at(
             t,
-            "minecraft:entity.tadpole.grow_up",
+            names::sound_event::ENTITY_TADPOLE_GROW_UP,
             SoundSource::Neutral,
             0.15,
             1.0,
@@ -556,7 +553,7 @@ pub fn save(m: &MobData, out: &mut Compound) {
         out.insert("FromBucket", s.from_bucket);
         return;
     }
-    let v = crate::mob::variants::entry_name("minecraft:frog_variant", s.variant, || {
+    let v = crate::mob::variants::entry_name(names::registry::FROG_VARIANT, s.variant, || {
         let v = usize::try_from(s.variant)
             .ok()
             .and_then(|i| VARIANTS.get(i))
@@ -575,7 +572,7 @@ pub fn load(m: &mut MobData, tag: &Compound) {
         return;
     }
     if let Some(Tag::String(v)) = tag.get("variant")
-        && let Some(i) = crate::mob::variants::entry_id("minecraft:frog_variant", v, |name| {
+        && let Some(i) = crate::mob::variants::entry_id(names::registry::FROG_VARIANT, v, |name| {
             VARIANTS.iter().position(|n| *n == name)
         })
     {
@@ -747,7 +744,7 @@ pub fn tick(b: &mut Behavior, t: &mut Tick<'_, '_>, _now: i64) {
                     if bh::dist_sqr(t, target).sqrt() < 1.75 {
                         super::entity_sound_at(
                             t,
-                            "minecraft:entity.frog.tongue",
+                            names::sound_event::ENTITY_FROG_TONGUE,
                             SoundSource::Neutral,
                             2.0,
                             1.0,
@@ -791,11 +788,12 @@ pub fn tick(b: &mut Behavior, t: &mut Tick<'_, '_>, _now: i64) {
     }
 }
 
-/// `ShootTongue.eatEntity`: the frog bites; a killed slime or magma cube drops a froglight.
+/// `ShootTongue.eatEntity`: the frog bites; what it kills is gone at once (a magma cube's
+/// froglight is in its loot table).
 fn eat_entity(t: &mut Tick<'_, '_>) {
     super::entity_sound_at(
         t,
-        "minecraft:entity.frog.eat",
+        names::sound_event::ENTITY_FROG_EAT,
         SoundSource::Neutral,
         2.0,
         1.0,
@@ -806,36 +804,13 @@ fn eat_entity(t: &mut Tick<'_, '_>) {
     if !bh::is_alive(t, target) {
         return;
     }
-    let target_kind = t.ents.mob(target).map(|m| m.kind);
     crate::mob::combat::mob_attack(t.level.game_data(), t, target);
     if !t.exists() {
         return;
     }
     if !bh::is_alive(t, target) {
-        // `MagmaCube`/`Slime` killed by a frog drop a froglight by the frog's variant.
-        if target_kind == Some(Kind::MagmaCube) {
-            let light = match state(t.mob_ref()).variant {
-                0 => "minecraft:verdant_froglight",
-                2 => "minecraft:pearlescent_froglight",
-                _ => "minecraft:ochre_froglight",
-            };
-            if let Some(p) = bh::entity_pos(t, target) {
-                let (uuid, y_rot, velocity, item_random) =
-                    crate::seeds::new_item_entity(&t.level.seeds);
-                t.env.out.push(crate::output::Effect::DropItem {
-                    dropper: None,
-                    random: item_random,
-                    uuid,
-                    pos: p,
-                    velocity,
-                    y_rot,
-                    pickup_delay: 10,
-                    stack: crate::mob::equipment::stack(light),
-                });
-            }
-        }
         if let Some(m) = t.ents.mob_mut(target) {
-            m.removed = true;
+            m.remove_for(crate::gameplay_actions::remove_cause::DEATH);
         }
         t.cx.discarded.push(target);
     }
@@ -860,23 +835,33 @@ pub fn trigger(b: &mut Behavior, t: &mut Tick<'_, '_>, now: i64) -> bool {
                 return false;
             }
             let below = BlockPos::new(t.block_pos().x, t.block_pos().y - 1, t.block_pos().z);
-            let tags = crate::block::block_tags();
             for (dx, dz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
                 let rel = BlockPos::new(below.x + dx, below.y, below.z + dz);
                 let state = t.level.block(rel);
-                let supports =
-                    crate::mob::is_water(state) || tags.supports_frogspawn.contains(state);
-                if state.collision_shape().is_empty() && supports {
+                if soulshale_block::is_face_empty(state.collision_shape(), Direction::Up)
+                    && soulshale_block::supports_frogspawn(state)
+                {
                     let spawn = BlockPos::new(rel.x, rel.y + 1, rel.z);
                     if t.level.block(spawn).is_air()
-                        && let Some(id) = soulshale_data::registry::BLOCK.id("minecraft:frogspawn")
+                        && let Some(id) =
+                            soulshale_data::registry::BLOCK.id(names::block::FROGSPAWN)
                     {
                         let block = soulshale_data::block::BlockId(id).default_state();
+                        if !t.may_change_block(spawn, block) {
+                            brain::brain(t).erase(M::IsPregnant);
+                            return true;
+                        }
                         t.cx.actions
                             .push(crate::mob::WorldAction::SetBlock(spawn, block, 3));
+                        crate::mob::living::post_game_event(
+                            t,
+                            crate::game_events::events().block_place,
+                            crate::game_events::center(spawn),
+                            Some(block),
+                        );
                         super::entity_sound_at(
                             t,
-                            "minecraft:entity.frog.lay_spawn",
+                            names::sound_event::ENTITY_FROG_LAY_SPAWN,
                             SoundSource::Blocks,
                             1.0,
                             1.0,
@@ -893,7 +878,7 @@ pub fn trigger(b: &mut Behavior, t: &mut Tick<'_, '_>, now: i64) -> bool {
             speed,
             next_ok,
         } => {
-            if crate::mob::is_water(t.level.block(t.block_pos())) {
+            if crate::physics::is_water_source(t.level.block(t.block_pos())) {
                 return false;
             }
             if now < *next_ok {
@@ -919,7 +904,9 @@ pub fn trigger(b: &mut Behavior, t: &mut Tick<'_, '_>, now: i64) -> bool {
                 for (dx, dz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
                     let side = BlockPos::new(p.x + dx, p.y, p.z + dz);
                     let below = BlockPos::new(side.x, side.y - 1, side.z);
-                    if t.level.block(side).is_air() && crate::mob::is_water(t.level.block(below)) {
+                    if t.level.block(side).is_air()
+                        && crate::physics::is_water_source(t.level.block(below))
+                    {
                         found = Some(p);
                         return true;
                     }

@@ -3,9 +3,11 @@
 
 use soulshale_abi::worlds::{ClockInfo, PoiHit, poi_occupancy, query_limits};
 use soulshale_abi::{BlockPos as AbiPos, Key, Value, status};
-use soulshale_game::level::Level;
+use soulshale_game::entities::Entities;
+use soulshale_game::level::{Level, WorldValues};
 use soulshale_game::poi::Occupancy;
 use soulshale_plugin_host::api::{Error, Result, keys};
+use soulshale_server_state::WorldId;
 
 use super::PluginWorld;
 use super::entity_gaps::{boolean, flag};
@@ -16,20 +18,21 @@ fn at(pos: AbiPos) -> soulshale_base::BlockPos {
 }
 
 /// Whether the world is hardcore (`LevelData.isHardcore`), as its players see it.
-pub(super) fn hardcore(w: &PluginWorld<'_>) -> Value {
-    flag(w.0.hardcore())
+pub(super) fn hardcore(w: &PluginWorld<'_>) -> Result<Value> {
+    Ok(flag(w.0.ports()?.hardcore()))
 }
 
 /// `World.setHardcore`: players who join or respawn see the new flag; a hardcore death
 /// respawns as a spectator.
 pub(super) fn set_hardcore(w: &mut PluginWorld<'_>, value: &Value) -> Result<()> {
-    w.0.set_hardcore(boolean(value).map_err(|_| Error::invalid("not a boolean"))?);
+    w.0.ports_mut()?
+        .set_hardcore(boolean(value).map_err(|_| Error::invalid("not a boolean"))?);
     Ok(())
 }
 
 /// `PoiManager.findAllClosestFirstWithType` over the loaded POI sections.
 pub(super) fn poi(
-    level: &Level,
+    entities: &Entities,
     center: AbiPos,
     radius: i32,
     occupancy: u32,
@@ -45,7 +48,7 @@ pub(super) fn poi(
         _ => return Err(Error::invalid("unknown occupancy")),
     };
     let radius = radius.min(query_limits::MAX_POI_RADIUS.cast_signed());
-    let hits = level.entities.poi.find_all_closest_first_with_type(
+    let hits = entities.poi.find_all_closest_first_with_type(
         |_| true,
         |_| true,
         at(center),
@@ -65,21 +68,18 @@ pub(super) fn poi(
     Ok(())
 }
 
-fn clock_index(global: &dyn PluginFrame, clock: Key) -> Result<usize> {
+fn clock_index(values: &WorldValues, clock: Key) -> Result<usize> {
     let id = keys::require(clock)?;
-    global
-        .parts()
-        .world
-        .level
+    values
         .clocks()
         .index(id)
         .ok_or_else(|| Error::not_found("no such world clock"))
 }
 
 /// A world clock (`WorldClockManager`).
-pub(super) fn clock(global: &dyn PluginFrame, clock: Key) -> Result<ClockInfo> {
-    let index = clock_index(global, clock)?;
-    let clocks = global.parts().world.level.clocks();
+pub(super) fn clock(values: &WorldValues, clock: Key) -> Result<ClockInfo> {
+    let index = clock_index(values, clock)?;
+    let clocks = values.clocks();
     let c = clocks
         .clocks
         .get(index)
@@ -92,32 +92,38 @@ pub(super) fn clock(global: &dyn PluginFrame, clock: Key) -> Result<ClockInfo> {
     })
 }
 
-/// Sets a world clock as `/time set`, `/time rate` and `/time pause` do, and sends it to the
-/// players.
-pub(super) fn set_clock(global: &dyn PluginFrame, clock: Key, info: &ClockInfo) -> Result<()> {
+/// Sets a clock of `world` as `/time set`, `/time rate` and `/time pause` do, and sends it to
+/// the players.
+pub(super) fn set_clock(
+    global: &dyn PluginFrame,
+    world: WorldId,
+    clock: Key,
+    info: &ClockInfo,
+) -> Result<()> {
     if (info.size as usize) < std::mem::size_of::<ClockInfo>() {
         return Err(Error::invalid("the clock record is too small"));
     }
     if !info.rate.is_finite() || info.rate <= 0.0 {
         return Err(Error::invalid("the rate must be above 0"));
     }
-    let index = clock_index(global, clock)?;
+    let parts = global.parts();
+    let values = parts.world.values(world);
+    let index = clock_index(values, clock)?;
     {
-        let mut clocks = global.parts().world.level.clocks();
+        let mut clocks = values.clocks();
         clocks.set_total_ticks(index, info.total_ticks);
         if let Some(c) = clocks.clocks.get_mut(index) {
             c.rate = info.rate;
             c.paused = info.paused != 0;
         }
     }
-    soulshale_command_exec::clock_changed(&global.parts(), index);
+    soulshale_command_exec::clock_changed(&parts, world, index);
     Ok(())
 }
 
 /// `StructureManager.getStructureWithPieceAt` for one structure, from the structure starts
 /// of the loaded chunks.
-pub(super) fn structure_at(w: &PluginWorld<'_>, pos: AbiPos, structure: &str) -> Result<bool> {
-    let level = w.0.level();
+pub(super) fn structure_at(level: &Level, pos: AbiPos, structure: &str) -> Result<bool> {
     let pos = at(pos);
     let name = level
         .generation

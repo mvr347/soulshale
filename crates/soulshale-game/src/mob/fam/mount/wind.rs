@@ -10,6 +10,7 @@
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_nbt::Compound;
 use soulshale_world::entity::{EntityId, Rotation};
 
@@ -80,6 +81,7 @@ pub fn player_throw(
     let eye = crate::mob::missile::eye_height(ents, player);
     if crate::mob::missile::spawn_from_rotation(
         env.seeds,
+        env.hook_world.level,
         ents,
         network_ids,
         player,
@@ -99,7 +101,7 @@ pub fn player_throw(
         env.out,
         None,
         pos,
-        "minecraft:entity.wind_charge.throw",
+        names::sound_event::ENTITY_WIND_CHARGE_THROW,
         soulshale_protocol::packets::play::clientbound::SoundSource::Neutral,
         0.5,
         pitch,
@@ -132,9 +134,11 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
         return;
     };
     // Above the build height plus 30: it bursts.
-    if pos.y > f64::from(t.level.max_y() + 30) {
+    if crate::mob::missile::too_high(t.level, pos) {
         burst(t, pos);
         discard(t);
+        t.cx.discard_causes
+            .insert(t.id, crate::gameplay_actions::remove_cause::OUT_OF_WORLD);
         return;
     }
     // `getOwner`: never a removed entity (then the charge flies on without an owner; the
@@ -176,14 +180,13 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
     // `rotateTowardsMovement(this, 0.2)`.
     if let Some(mut e) = t.ents.store.get_mut(t.id) {
         let mut rot = e.as_ref().rot();
-        let target = rotation_of(velocity);
-        rot.y_rot += (target.y_rot - rot.y_rot) * 0.2;
-        rot.x_rot += (target.x_rot - rot.x_rot) * 0.2;
+        crate::mob::projectile::rotate_towards_movement(&mut rot, velocity);
         e.set_rot(rot);
         e.set_pos(new_pos);
     }
     crate::mob::missile::shoot_after_move(t);
     update_left_owner(t, owner, velocity);
+    crate::mob::missile::update_fluids(t);
     if let Some(d) = t.data()
         && d.ints[NO_DEFLECT] > 0
     {
@@ -195,14 +198,14 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
         crate::mob::attack::aim_deflect(t.ents, target, owner, owner);
         on_hit_entity(t, target, owner, new_pos);
         crate::mob::missile::land_event(t.env.out, t.level, t.id, owner, None, hit);
-        discard(t);
+        discard_hit(t);
     } else if let Some((block, at)) = block_hit {
         // `onHitBlock`: `super.onHitBlock`, then the burst a quarter block out of the hit face.
         crate::mob::missile::hit_block(t.level, t.cx, t.id, block, at);
         let normal = face_normal(block, at);
         burst(t, at + normal * 0.25);
         crate::mob::missile::land_event(t.env.out, t.level, t.id, owner, Some(block), at);
-        discard(t);
+        discard_hit(t);
     }
 }
 
@@ -329,7 +332,7 @@ pub(crate) fn forced_hit(t: &mut MissileTick<'_, '_>, target: EntityId, at: Vec3
     crate::mob::attack::aim_deflect(t.ents, target, owner, owner);
     on_hit_entity(t, target, owner, at);
     crate::mob::missile::land_event(t.env.out, t.level, t.id, owner, None, at);
-    discard(t);
+    discard_hit(t);
     true
 }
 
@@ -344,7 +347,7 @@ fn on_hit_entity(t: &mut MissileTick<'_, '_>, target: EntityId, owner: Option<En
             p.survival.last_hurt_mob = living.then_some((target, p.survival.tick_count));
         }
     }
-    let kind = t.env.types.named("minecraft:wind_charge");
+    let kind = t.env.types.wind_charge;
     let mut source = DamageSource::of(kind);
     source.direct = Some(t.id);
     source.cause = owner;
@@ -382,7 +385,7 @@ pub fn explode_now(
         id,
     };
     burst(&mut t, pos);
-    t.cx.discarded.push(id);
+    t.cx.discard_for(id, crate::gameplay_actions::remove_cause::EXPLODE);
     true
 }
 
@@ -393,13 +396,13 @@ fn burst(t: &mut MissileTick<'_, '_>, pos: Vec3) {
         .missile(t.id)
         .is_some_and(|d| d.kind == MissileKind::BreezeWindCharge);
     let (radius, knockback, sound) = if breeze {
-        (3.0, 1.0, "minecraft:entity.breeze.wind_burst")
+        (3.0, 1.0, names::sound_event::ENTITY_BREEZE_WIND_BURST)
     } else {
         // `Optional.of(1.22F)`: a float.
         (
             1.2,
             f64::from(1.22_f32),
-            "minecraft:entity.wind_charge.wind_burst",
+            names::sound_event::ENTITY_WIND_CHARGE_WIND_BURST,
         )
     };
     let id = t.id;
@@ -410,6 +413,13 @@ fn burst(t: &mut MissileTick<'_, '_>, pos: Vec3) {
         knockback,
         sound,
     }));
+}
+
+/// [`discard`] of a charge that hit something: plugins see the removal cause `HIT`.
+fn discard_hit(t: &mut MissileTick<'_, '_>) {
+    discard(t);
+    let hit = crate::gameplay_actions::remove_cause::HIT;
+    t.cx.discard_causes.insert(t.id, hit);
 }
 
 fn discard(t: &mut MissileTick<'_, '_>) {

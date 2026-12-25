@@ -27,19 +27,22 @@ pub fn qualified_key(plugin: &str, key: &str) -> Option<String> {
 /// The full key of persistent data for the plugin whose owner-bound call runs: without a
 /// namespace its id.
 pub fn key(key: &str) -> Result<String> {
-    let id = crate::context::calling_plugin().ok_or_else(Error::wrong_phase)?;
-    let (_, plugin) = crate::Inner::resolve(id).ok_or_else(Error::wrong_phase)?;
-    qualified_key(plugin.id(), key)
+    let plugin = super::calling_build().ok_or_else(Error::wrong_phase)?;
+    key_of(&plugin.id, key)
+}
+
+/// [`key`] for the plugin with the id `plugin`, where no owner-bound call runs.
+pub fn key_of(plugin: &str, key: &str) -> Result<String> {
+    qualified_key(plugin, key)
         .ok_or_else(|| Error::invalid(format!("{key:?} is no valid persistent data key")))
 }
 
-/// The tag of a value; refuses values over [`data_limits::MAX_VALUE`] and bytes that do not fit
-/// the type.
+/// The tag of a value; refuses bytes that do not fit the type.
 pub fn to_tag(value: &DataValue) -> Result<Tag> {
     let bytes = if value.bytes.len == 0 {
         &[][..]
-    } else if value.bytes.ptr.is_null() || value.bytes.len > data_limits::MAX_VALUE as usize {
-        return Err(Error::invalid("the value is too long or null"));
+    } else if value.bytes.ptr.is_null() {
+        return Err(Error::invalid("the value is null"));
     } else {
         // SAFETY: the plugin passes `len` readable bytes, valid for the call.
         unsafe { value.bytes.as_slice() }

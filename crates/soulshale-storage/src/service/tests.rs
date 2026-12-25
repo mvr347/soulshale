@@ -12,6 +12,7 @@ use crate::blocking;
 use crate::compression::Compression;
 use soulshale_base::jcast;
 use soulshale_chunk::store::{Completion, DimensionId};
+use std::path::Path;
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("soulshale-{name}-{}", std::process::id()));
@@ -442,4 +443,410 @@ fn many_threads_many_regions_in(format: WorldFormat) {
     ));
     pool.shutdown();
     soulshale_platform::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn joint_recovery_repeats_targets_after_interrupted_replay() {
+    use crate::{
+        player_data::{MenuReturn, PlayerDataStore, PlayerFiles, PlayerRecordStore},
+        writer::FileWriter,
+    };
+    use soulshale_nbt::{Compound, Tag};
+    use soulshale_platform::fs;
+    for format in [WorldFormat::Anvil, WorldFormat::Soulshale] {
+        let base = temp_dir(&format!("joint-{}", format.name()));
+        let level = base.join("world");
+        let dir = level.join("dimensions/minecraft/overworld");
+        let pool = IoPool::new(1).unwrap();
+        let mut writer = FileWriter::start().unwrap();
+        writer.enable_journal(&base, &level);
+        let mut store =
+            RegionStore::new(dir.clone(), format, StoreSettings::default(), pool.clone());
+        store.staging =
+            crate::journal::Staging::new(store.clone(), &writer, &dir, "minecraft:overworld")
+                .unwrap();
+        let files = PlayerFiles::journaled(&level, writer.journal().unwrap().clone());
+        let players = PlayerDataStore::new(Arc::new(files.clone())).with_writer(writer.clone());
+        let pos = ChunkPos::new(6, 0);
+        let key = RecordKey::entities(DimensionId(0), pos);
+        let logs = |n| Compound::new().with("Inventory", n).with("unknown", 77);
+        let disk = PlayerFiles::new(&level);
+        files.write_data(1, &logs(1)).unwrap();
+        let put = StoreOp::Put {
+            key,
+            meta: RecordMeta::default(),
+            bytes: record(pos, 5),
+        };
+        assert!(matches!(
+            blocking::run(&store, vec![put]).first(),
+            Some(StoreResult::Done)
+        ));
+        assert!(writer.publish_now());
+        let journal = writer.journal().unwrap();
+        let moving = journal.travelling(0, 1);
+        assert!(journal.independent(2).is_ok());
+        assert!(journal.in_transit());
+        assert_eq!(
+            journal.independent(1).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(journal.take_request());
+        drop(moving);
+        assert!(!journal.in_transit());
+        assert!(journal.independent(0).is_err());
+        assert!(writer.publish_now());
+        assert!(journal.independent(0).is_ok());
+        assert!(journal.independent(1).is_ok());
+        assert_eq!(disk.read_data(1).unwrap(), Some(logs(1)));
+        let before = logs(6);
+        let restore = || {
+            players.return_to_live(
+                1,
+                9,
+                Some(|d: &mut crate::player_data::PlayerData| {
+                    d.other.insert("Inventory", 7);
+                }),
+                before.clone(),
+            )
+        };
+        assert_eq!(restore().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(writer.journal().unwrap().take_request());
+        files.write_data(1, &before).unwrap();
+        blocking::run(&store, vec![StoreOp::Delete(key)]);
+        blocking::commit(&store).unwrap();
+        assert_eq!(disk.read_data(1).unwrap(), Some(logs(1)));
+        assert_eq!(files.read_data(1).unwrap(), Some(logs(6)));
+        assert_eq!(blocking::get(&store, &[key])[0].as_ref().unwrap(), &None);
+        // Interrupt after the region delete, before replacing the player. A second
+        // process must also leave the journal intact if replay fails at that point.
+        let player = level
+            .join("players/data")
+            .join(format!("{}.dat", crate::player_data::uuid_string(1)));
+        let old = player.with_extension("before");
+        fs::rename(&player, &old).unwrap();
+        fs::create_dir(&player).unwrap();
+        assert!(!writer.publish_now());
+        drop(store);
+        pool.shutdown();
+        let wal = level.join("soulshale/transfer.redo");
+        assert!(wal.exists());
+        assert!(crate::journal::recover(&base, &level).is_err());
+        assert!(wal.exists());
+        let sealed = fs::read(&wal).unwrap();
+        let mut damaged = sealed.clone();
+        damaged[0] ^= 1;
+        fs::write(&wal, damaged).unwrap();
+        assert_eq!(
+            crate::journal::recover(&base, &level).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(&wal, &sealed[..sealed.len() - 1]).unwrap();
+        assert_eq!(
+            crate::journal::recover(&base, &level).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(&wal, sealed).unwrap();
+        fs::remove_dir(&player).unwrap();
+        fs::rename(old, &player).unwrap();
+        crate::journal::recover(&base, &level).unwrap();
+        crate::journal::recover(&base, &level).unwrap();
+        assert!(!wal.exists());
+        assert_eq!(disk.read_data(1).unwrap(), Some(logs(6)));
+        let pool = IoPool::new(1).unwrap();
+        let store = RegionStore::new(dir, format, StoreSettings::default(), pool.clone());
+        assert_eq!(blocking::get(&store, &[key])[0].as_ref().unwrap(), &None);
+        pool.shutdown();
+        let mut writer = FileWriter::start().unwrap();
+        writer.enable_journal(&base, &level);
+        let players = PlayerDataStore::new(Arc::new(PlayerFiles::journaled(
+            &level,
+            writer.journal().unwrap().clone(),
+        )))
+        .with_writer(writer);
+        for expected in [MenuReturn::Committed, MenuReturn::AlreadyCommitted] {
+            let result = players
+                .return_to_live(
+                    1,
+                    9,
+                    Some(|d: &mut crate::player_data::PlayerData| {
+                        d.other.insert("Inventory", 7);
+                    }),
+                    before.clone(),
+                )
+                .unwrap();
+            assert_eq!(result, expected);
+        }
+        let data = disk.read_data(1).unwrap().unwrap();
+        assert_eq!(data.get("Inventory"), Some(&Tag::Int(7)));
+        assert_eq!(data.get("unknown"), Some(&Tag::Int(77)));
+        let mut writer = FileWriter::start().unwrap();
+        writer.enable_journal(&base, &level);
+        let files = PlayerFiles::journaled(&level, writer.journal().unwrap().clone());
+        files.write_data(2, &logs(3)).unwrap();
+        files
+            .write_data(3, &logs(4).with("Dimension", "minecraft:the_end"))
+            .unwrap();
+        writer
+            .publish_local(0, "minecraft:overworld".into())
+            .unwrap();
+        assert_eq!(disk.read_data(2).unwrap(), Some(logs(3)));
+        assert_eq!(disk.read_data(3).unwrap(), None);
+        assert!(writer.publish_now());
+        assert!(disk.read_data(3).unwrap().is_some());
+        fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+/// A journal changes worlds outside its own world folder only if this server folder wrote it.
+#[test]
+fn a_foreign_journal_does_not_touch_other_worlds() {
+    use crate::{journal, writer::FileWriter};
+    use soulshale_platform::fs;
+    let format = WorldFormat::Soulshale;
+    let pos = ChunkPos::new(0, 0);
+    // A server with a journal that waits: the region of its extra world cannot be written.
+    let home = temp_dir("journal-home");
+    let other = Path::new("other/dimensions/minecraft/other");
+    let pool = IoPool::new(1).unwrap();
+    let open = |dir: PathBuf| RegionStore::new(dir, format, StoreSettings::default(), pool.clone());
+    let blocked = home.join(other).join("region/r.0.0.vwr");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(home.join("other/session.lock"), "").unwrap();
+    let mut writer = FileWriter::start().unwrap();
+    writer.enable_journal(&home, &home.join("world"));
+    let mut store = open(home.join(other));
+    store.staging =
+        journal::Staging::new(store.clone(), &writer, &home.join(other), "minecraft:other")
+            .unwrap();
+    blocking::put(&store, vec![(key(pos), record(pos, 9))]);
+    assert!(!writer.publish_now());
+    let redo = "world/soulshale/transfer.redo";
+    assert!(home.join(redo).exists());
+
+    // Its world folder in another server folder that has a world of that name.
+    let away = temp_dir("journal-away");
+    fs::create_dir_all(away.join("world/soulshale")).unwrap();
+    for file in ["transfer.redo", "server-id"] {
+        let file = Path::new("world/soulshale").join(file);
+        fs::copy(home.join(&file), away.join(&file)).unwrap();
+    }
+    fs::create_dir_all(away.join(other)).unwrap();
+    fs::write(away.join("other/session.lock"), "").unwrap();
+    let theirs = open(away.join(other));
+    blocking::put(&theirs, vec![(key(pos), record(pos, 1))]);
+    blocking::commit(&theirs).unwrap();
+    let version = |base: &Path| {
+        let store = open(base.join(other));
+        let stored = blocking::get(&store, &[key(pos)]).pop().unwrap().unwrap();
+        (0..20).find(|&n| stored.as_ref() == Some(&record(pos, n)))
+    };
+    let error = journal::recover(&away, &away.join("world")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("other"), "{error}");
+    assert_eq!(version(&away), Some(1));
+    // The owner can say that it belongs here.
+    fs::copy(
+        away.join(".soulshale-server-id"),
+        away.join("world/soulshale/server-id"),
+    )
+    .unwrap();
+    journal::recover(&away, &away.join("world")).unwrap();
+    assert_eq!(version(&away), Some(9));
+
+    // At home it is finished as before.
+    fs::remove_dir(&blocked).unwrap();
+    journal::recover(&home, &home.join("world")).unwrap();
+    assert_eq!(version(&home), Some(9));
+    pool.shutdown();
+    for dir in [home, away] {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A file that cannot be written holds back its own records only: the others are published, also
+/// later ones, its newest record waits in the journal, and recovery or the next group writes it.
+#[test]
+fn a_failed_file_does_not_hold_back_other_records() {
+    use crate::{
+        player_data::{PlayerFiles, PlayerRecordStore, uuid_string},
+        writer::FileWriter,
+    };
+    use soulshale_nbt::Compound;
+    use soulshale_platform::fs;
+    for format in [WorldFormat::Anvil, WorldFormat::Soulshale] {
+        let base = temp_dir(&format!("failed-file-{}", format.name()));
+        let level = base.join("world");
+        let dir = level.join("dimensions/minecraft/overworld");
+        let pool = IoPool::new(1).unwrap();
+        let mut writer = FileWriter::start().unwrap();
+        writer.enable_journal(&base, &level);
+        let mut store =
+            RegionStore::new(dir.clone(), format, StoreSettings::default(), pool.clone());
+        store.staging =
+            crate::journal::Staging::new(store.clone(), &writer, &dir, "minecraft:overworld")
+                .unwrap();
+        let files = PlayerFiles::journaled(&level, writer.journal().unwrap().clone());
+        let disk = PlayerFiles::new(&level);
+        let state = |n: i32| Compound::new().with("n", n);
+        let path = |id| {
+            level
+                .join("players/data")
+                .join(format!("{}.dat", uuid_string(id)))
+        };
+        // Player 1 and the region of `bad` cannot be written.
+        let (bad, good) = (ChunkPos::new(0, 0), ChunkPos::new(40, 0));
+        let region = dir.join(format!("region/r.0.0.{}", format.extension()));
+        fs::create_dir_all(path(1)).unwrap();
+        fs::create_dir_all(&region).unwrap();
+        let save = |n: i32| {
+            for id in [1, 2] {
+                files.write_data(id, &state(n)).unwrap();
+            }
+            let n = u8::try_from(n).unwrap();
+            let puts = [bad, good].map(|pos| (key(pos), record(pos, n)));
+            for result in blocking::put(&store, puts.to_vec()) {
+                result.unwrap();
+            }
+        };
+        let on_disk = |pos: ChunkPos| {
+            let store =
+                RegionStore::new(dir.clone(), format, StoreSettings::default(), pool.clone());
+            blocking::get(&store, &[key(pos)]).pop().unwrap()
+        };
+        for n in [1, 2] {
+            save(n);
+            assert!(!writer.publish_now(), "{format:?}");
+            assert_eq!(disk.read_data(2).unwrap(), Some(state(n)), "{format:?}");
+            let version = u8::try_from(n).unwrap();
+            assert_eq!(on_disk(good).unwrap(), Some(record(good, version)));
+            // Served from the journal, also after it was rewritten.
+            assert_eq!(files.read_data(1).unwrap(), Some(state(n)), "{format:?}");
+            assert_eq!(
+                blocking::get(&store, &[key(bad)]).pop().unwrap().unwrap(),
+                Some(record(bad, version))
+            );
+            assert!(writer.health().unsaved().contains("transfer.redo"));
+        }
+        // A crash now: the journal holds the newest state of exactly what is missing.
+        let copy = base.join("copy");
+        let copied = copy.join("world");
+        fs::create_dir_all(copied.join("soulshale")).unwrap();
+        let redo = "soulshale/transfer.redo";
+        fs::copy(level.join(redo), copied.join(redo)).unwrap();
+        crate::journal::recover(&copy, &copied).unwrap();
+        let recovered = PlayerFiles::new(&copied);
+        assert_eq!(recovered.read_data(1).unwrap(), Some(state(2)));
+        assert_eq!(recovered.read_data(2).unwrap(), None);
+
+        fs::remove_dir(path(1)).unwrap();
+        fs::remove_dir(&region).unwrap();
+        assert!(writer.publish_now(), "{format:?}");
+        assert_eq!(writer.health().unwritten(), 0, "{format:?}");
+        assert!(!level.join(redo).exists());
+        assert_eq!(disk.read_data(1).unwrap(), Some(state(2)), "{format:?}");
+        assert_eq!(on_disk(bad).unwrap(), Some(record(bad, 2)), "{format:?}");
+        drop(store);
+        pool.shutdown();
+        fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+/// The players are written without the worlds: the region records wait for the next group, and
+/// a player whose file cannot be written counts as not saved until it is.
+#[test]
+fn players_are_published_without_the_worlds() {
+    use crate::{
+        player_data::{PlayerDataStore, PlayerFiles, uuid_string},
+        writer::FileWriter,
+    };
+    use soulshale_platform::fs;
+    for format in [WorldFormat::Anvil, WorldFormat::Soulshale] {
+        let base = temp_dir(&format!("players-alone-{}", format.name()));
+        let level = base.join("world");
+        let dir = level.join("dimensions/minecraft/overworld");
+        let pool = IoPool::new(1).unwrap();
+        let mut writer = FileWriter::start().unwrap();
+        writer.enable_journal(&base, &level);
+        let mut store =
+            RegionStore::new(dir.clone(), format, StoreSettings::default(), pool.clone());
+        store.staging =
+            crate::journal::Staging::new(store.clone(), &writer, &dir, "minecraft:overworld")
+                .unwrap();
+        let journal = writer.journal().unwrap().clone();
+        let files = PlayerFiles::journaled(&level, journal.clone());
+        let players = PlayerDataStore::new(Arc::new(files)).with_writer(writer.clone());
+        let saved = |id| {
+            let disk = PlayerDataStore::files(&level).load(id).unwrap();
+            disk.map(|data| data.game_mode)
+        };
+        let pos = ChunkPos::new(0, 0);
+        let region = dir.join(format!("region/r.0.0.{}", format.extension()));
+        for result in blocking::put(&store, vec![(key(pos), record(pos, 1))]) {
+            result.unwrap();
+        }
+        players.update(1, |data| data.game_mode = 1);
+        writer.flush();
+        assert!(!players.on_disk(1));
+        assert_eq!(saved(1), None);
+
+        writer.publish_players();
+        writer.flush();
+        assert!(players.on_disk(1));
+        assert_eq!(saved(1), Some(1));
+        assert!(!region.exists(), "{format:?}");
+        assert!(journal.pending(), "the chunk still waits");
+
+        // The file of player 2 cannot be written.
+        let blocked = level
+            .join("players/data")
+            .join(format!("{}.dat", uuid_string(2)));
+        for id in [1, 2] {
+            players.update(id, |data| data.game_mode = 2);
+        }
+        writer.flush();
+        fs::create_dir_all(&blocked).unwrap();
+        writer.publish_players();
+        writer.flush();
+        assert_eq!((saved(1), players.on_disk(1)), (Some(2), true));
+        assert!(!players.on_disk(2));
+        fs::remove_dir(&blocked).unwrap();
+        writer.publish_players();
+        writer.flush();
+        assert_eq!((saved(2), players.on_disk(2)), (Some(2), true));
+        assert_eq!(writer.health().unwritten(), 0);
+        assert!(!region.exists(), "{format:?}");
+
+        assert!(writer.publish_now());
+        assert!(region.exists(), "{format:?}");
+        drop(store);
+        pool.shutdown();
+        fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+/// A small file that cannot be written keeps no group back.
+#[test]
+fn a_failed_small_file_does_not_hold_back_a_group() {
+    use crate::{
+        player_data::{PlayerFiles, PlayerRecordStore},
+        writer::FileWriter,
+    };
+    use soulshale_nbt::Compound;
+    let base = temp_dir("failed-small-file");
+    let level = base.join("world");
+    let mut writer = FileWriter::start().unwrap();
+    writer.enable_journal(&base, &level);
+    let owner = writer.clone();
+    writer.submit(move || {
+        let _ = owner.write_or_keep("statistics", || Err(io::Error::other("no")));
+    });
+    let files = PlayerFiles::journaled(&level, writer.journal().unwrap().clone());
+    let state = Compound::new().with("n", 1);
+    files.write_data(1, &state).unwrap();
+    assert!(writer.publish_now());
+    let disk = PlayerFiles::new(&level);
+    assert_eq!(disk.read_data(1).unwrap(), Some(state));
+    assert!(writer.health().unsaved().contains("statistics"));
+    drop(writer);
+    soulshale_platform::fs::remove_dir_all(&base).unwrap();
 }

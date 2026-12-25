@@ -27,6 +27,7 @@ restarts.
 |---|---|
 | `/soulshale tunnel` (`status`) | Whether the tunnel is on, the address (a click copies it), the relay, and why it waits or was refused. |
 | `/soulshale tunnel on` | Connects to the relay; also after every restart until it is turned off. |
+| `/soulshale tunnel on confirm` | The same for a server with `online-mode=false`, where `on` refuses: through the tunnel anyone on the internet can join under any name, also as an operator, and the connections are not encrypted. |
 | `/soulshale tunnel off` | Disconnects. Players who joined through the tunnel are disconnected. |
 | `/soulshale tunnel name <name>` | An own name: friends join `<name>.tunnel.soulshale.org`. 3 to 32 characters, `a-z`, `0-9` and `-`. The name belongs to your server as long as it comes online now and then; if another server has it, or the relay does not allow it (offensive or impersonating names, or a relay that gives generated names only), the status says so. `/soulshale tunnel name` alone goes back to the name the relay generated. |
 
@@ -41,7 +42,9 @@ shows them as well.
   unchanged. Minecraft encrypts it itself (online mode), so the relay cannot read it.
 - The server sees each player's real address: bans by IP, the whitelist, rate limits and logs
   work as usual. It trusts that address only on connections it opened itself to the relay of
-  its configuration.
+  its configuration. The relay signs each address with a key that only it and your server know,
+  so nobody between them can make one up; the server refuses a connection without a valid
+  signature. Relays of an older version do not sign yet and work as before.
 - The server proves who it is with a key it creates on the first start of the tunnel:
   `tunnel.key` in the server folder. **Keep it with the server** (it is in backups of the
   folder): with the key, the address stays; a new key gets a new address. Do not share it.

@@ -4,6 +4,7 @@
 use soulshale_abi::entities::prop as p;
 use soulshale_abi::{ai::npc_flag, status};
 use soulshale_data::entity::EntityTypeId;
+use soulshale_data::names;
 use soulshale_data::registry::qualify;
 use soulshale_game::effect::attribute::Attribute;
 use soulshale_game::entities::Entities;
@@ -13,6 +14,8 @@ use soulshale_game::player::{GameProfile, ProfileProperty};
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_world::entity::{EntityId, Pose, Rotation};
 use soulshale_world::tracking::{EntityUpdate, TrackerOutput};
+
+use soulshale_plugin_host::api;
 
 use super::PluginWorld;
 use super::entity_ops::spawn_entity;
@@ -58,7 +61,7 @@ const MANNEQUIN_POSES: [Pose; 5] = [
 ];
 
 /// Profile properties from their JSON (`[{"name", "value", "signature"}]`).
-pub(super) fn parse_properties(json: &str) -> Result<Vec<ProfileProperty>> {
+pub fn parse_properties(json: &str) -> Result<Vec<ProfileProperty>> {
     if json.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -110,16 +113,16 @@ fn profile_tag(profile: &GameProfile) -> Tag {
 
 /// `npc_spawn`: a mob (its kind's behaviour, AI per [`npc_flag::AI`]) or a player NPC (a
 /// mannequin with a player's movement speed and attack damage that clients see as a player).
-pub(super) fn spawn_npc(w: &mut PluginWorld<'_>, npc: &NpcSpawn<'_>) -> Result<u128> {
+pub(super) fn spawn_npc(w: &mut PluginWorld<'_>, npc: &NpcSpawn<'_>) -> api::Result<u128> {
     let name = qualify(npc.kind);
-    let player = name == "minecraft:player";
+    let player = name == names::entity_type::PLAYER;
     let kind = if player {
         Kind::Mannequin
     } else {
         Kind::by_name(&name).ok_or(status::INVALID_ARGUMENT)?
     };
     if kind == Kind::ArmorStand || EntityTypeId::by_name(kind.name()).is_none() {
-        return Err(status::INVALID_ARGUMENT);
+        return Err(status::INVALID_ARGUMENT.into());
     }
     let profile = if player {
         Some(GameProfile {
@@ -132,7 +135,7 @@ pub(super) fn spawn_npc(w: &mut PluginWorld<'_>, npc: &NpcSpawn<'_>) -> Result<u
     if let Some(uuid) = npc.uuid
         && any_entity(w.0.entities(), uuid).is_ok()
     {
-        return Err(status::INVALID_ARGUMENT);
+        return Err(status::INVALID_ARGUMENT.into());
     }
     let yaw = npc.yaw;
     let pitch = npc.pitch.clamp(-90.0, 90.0);
@@ -149,7 +152,7 @@ pub(super) fn spawn_npc(w: &mut PluginWorld<'_>, npc: &NpcSpawn<'_>) -> Result<u
         nbt.insert("profile", profile_tag(profile));
         nbt.insert("hide_description", Tag::Byte(1));
     }
-    let uuid = spawn_entity(w, kind.name(), npc.pos, &nbt)?;
+    let uuid = spawn_entity(w, kind.name(), npc.pos, &nbt, true)?;
     let entities = w.0.entities_mut();
     let id = any_entity(entities, uuid)?;
     entities.npcs.insert(
@@ -223,20 +226,19 @@ pub(super) fn set_profile(
     if let Some(m) = entities.mob_mut(id) {
         soulshale_game::decoration::stand_state_mut(m).profile = tag;
     }
-    respawn_for_viewers(w, id);
-    Ok(())
+    respawn_for_viewers(w, id)
 }
 
 /// Sends an entity again to the players that see it (remove, then its spawn with the pairing
 /// data), as a changed skin needs.
-fn respawn_for_viewers(w: &mut PluginWorld<'_>, id: EntityId) {
-    let viewers = w.0.seen_by(id).to_vec();
+fn respawn_for_viewers(w: &mut PluginWorld<'_>, id: EntityId) -> Result<()> {
+    let viewers = w.0.ports()?.seen_by(id).to_vec();
     if viewers.is_empty() {
-        return;
+        return Ok(());
     }
     let entities = w.0.entities();
     let Some(e) = entities.store.get(id) else {
-        return;
+        return Ok(());
     };
     let rot = e.rot();
     let spawn = EntityUpdate::Spawn {
@@ -264,6 +266,7 @@ fn respawn_for_viewers(w: &mut PluginWorld<'_>, id: EntityId) {
             }
         }
     }
+    Ok(())
 }
 
 /// A mob of a UUID: `INVALID_ARGUMENT` for another entity.

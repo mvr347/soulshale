@@ -4,6 +4,7 @@ use crate::actions::{
     EffectActions, ElytraActions, Game, LocationEffects, MobLiving, PortalActions, TridentActions,
 };
 
+use super::client_travel::client_motion;
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
 
@@ -79,7 +80,7 @@ pub fn do_tick(
         std::ops::ControlFlow::Break(result) => result,
         std::ops::ControlFlow::Continue(result) => {
             let result = do_tick_ai(entity, player, env, result, &[]);
-            do_tick_end(entity, player, env, result)
+            do_tick_end(entity, player, env, result, false)
         }
     }
 }
@@ -136,6 +137,27 @@ pub fn do_tick_base(
         }
     }
     Continue(base_tick_after_portal(entity, player, env))
+}
+
+/// The stuck arrows and stingers of `LivingEntity.tick`: a falling arrow goes through
+/// `setArrowCount` and its event (the world lent to it, [`event_world`]).
+fn tick_arrows(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: &mut Env<'_>) {
+    let mut changed = false;
+    if let Some(new) = player.survival.arrows.tick_arrows() {
+        let old = player.survival.arrows.count;
+        let kind =
+            crate::gameplay_actions::kind_of(crate::gameplay_actions::action::ARROW_BODY_COUNT);
+        let uuid = entity.as_ref().uuid();
+        let new = event_world_if(env, entity, player, kind, Some(new), |hooks, world| {
+            let who = (uuid, names::entity_type::PLAYER);
+            crate::gameplay_actions::arrow_body_count(hooks, world, who, old, new)
+        });
+        changed |= player.survival.arrows.set_arrows(new);
+    }
+    changed |= player.survival.arrows.tick_stingers();
+    if changed {
+        entity.mark_data_dirty();
+    }
 }
 
 /// The base tick of a player whose portal took it to another world (`TickResult::Portal`),
@@ -241,10 +263,8 @@ pub fn base_tick_after_portal(
         if s.hurt_time > 0 {
             s.hurt_time -= 1;
         }
-        if s.arrows.tick() {
-            entity.mark_data_dirty();
-        }
     }
+    tick_arrows(entity, player, env);
     if player.survival.is_dead_or_dying() {
         // `tickDeath`.
         let s = &mut player.survival;
@@ -348,6 +368,10 @@ pub fn do_tick_ai(
             s.food.food_level += 1;
         }
     }
+    let paper = &player.connection.paper;
+    if paper.jumping || paper.no_jump_delay != 0 {
+        super::moves::plugin_jump(entity, player, env);
+    }
     if entity.as_ref().flags().contains(EntityFlags::FALL_FLYING) {
         Game::update_fall_flying(entity, player, env);
     }
@@ -374,20 +398,27 @@ pub fn do_tick_ai(
             // A cobweb slows the move (unless a move packet took the multiplier first) and
             // stops the motion: the travel after it starts from none.
             let stuck = player.connection.movement.take_stuck();
+            let velocity = super::travel::travel_velocity(&entity.as_ref(), player, env.blocks);
+            let motion = client_motion(&entity.as_ref(), player, climbing, stuck, velocity);
             let edge_fall = super::client_travel::edge_fall(entity.as_ref().flags(), player);
             let (step, vertical) = server_step(
                 entity,
                 env,
                 solid,
-                stuck,
+                motion.delta,
                 edge_fall,
                 player.survival.fall_distance > 2.5,
             );
-            if stuck.is_some() {
-                entity.set_velocity(Vec3::ZERO);
+            if stuck.is_some()
+                || motion.gliding
+                || entity.as_ref().flags().contains(EntityFlags::SWIMMING)
+            {
+                entity.set_velocity(motion.velocity);
             }
             player.survival.server_step = step;
             player.survival.at_server_step = true;
+            // `Entity.move` replaces the client's `horizontalCollision` (`noPhysics`: none).
+            player.survival.horizontal_collision = (vertical.x || vertical.z) && !spectator;
             // Its way counts for the block effects of the tick like the moves of the packets
             // (a spectator's `noPhysics` move records none).
             if let Some(way) = vertical.way
@@ -411,7 +442,7 @@ pub fn do_tick_ai(
                     Some(vertical.collided),
                 );
             }
-            travel_motion(entity, player, env, vertical, climbing, support_before);
+            travel_motion(entity, player, env, vertical, motion, support_before);
             if vertical.moved && !spectator {
                 entity.set_flags(EntityFlags::ON_GROUND, vertical.below);
             }
@@ -448,12 +479,25 @@ pub fn do_tick_ai(
     result
 }
 
+/// The reset of `attackStrengthTicker` in `Player.tick` when another item is in the main hand
+/// than at the last tick. A world that picks up items after [`do_tick_end`] asks again after
+/// them: Vanilla touches them in `aiStep`, before this.
+pub fn main_hand_changed(player: &mut PlayerData) {
+    let main_hand = player.inventory.selected_item().item;
+    let s = &mut player.survival;
+    if main_hand != s.last_main_hand_item {
+        (s.attack_ticker, s.last_main_hand_item) = (0, main_hand);
+    }
+}
+
 /// [`do_tick`] after `Player.aiStep`: the body turn, the food tick and the health packets.
+/// `plugin_riptide`: a plugin set the riptide flag (`setRiptiding`), which the pose follows.
 pub fn do_tick_end(
     entity: &mut EntityMut<'_>,
     player: &mut PlayerData,
     env: &mut Env<'_>,
     result: TickResult,
+    plugin_riptide: bool,
 ) -> TickResult {
     body::tick_head_turn(entity, &mut player.survival);
     Game::count_fall_fly_ticks(entity, player);
@@ -462,12 +506,8 @@ pub fn do_tick_end(
     }
     // `Player.tick` after `aiStep` (the riptide hit): `attackStrengthTicker`, reset when
     // another item comes into the main hand.
-    let main_hand = player.inventory.selected_item().item;
-    let s = &mut player.survival;
-    s.attack_ticker = s.attack_ticker.saturating_add(1);
-    if main_hand != s.last_main_hand_item {
-        (s.attack_ticker, s.last_main_hand_item) = (0, main_hand);
-    }
+    player.survival.attack_ticker = player.survival.attack_ticker.saturating_add(1);
+    main_hand_changed(player);
     {
         let exempt = player.game_mode == GameMode::Spectator
             || entity.as_ref().flags().contains(EntityFlags::PASSENGER);
@@ -478,9 +518,13 @@ pub fn do_tick_end(
         // `Player.tick` fits the pose where the server's own step took the player;
         // `tickPlayer` puts it back to its client's position only afterwards.
         let step = player.survival.server_step;
+        // `noCollision(player, box)` in the player's context: powder snow after a fall.
+        let fast_fall = player.survival.fall_distance > 2.5;
+        let snow = super::travel::snow_collision(player.survival.fall_distance);
+        // `isAutoSpinAttack`: the living flag of a riptide spin or a plugin's `setRiptiding`.
         Game::update_player_pose(
             entity,
-            player.survival.spin_attack.is_some(),
+            player.survival.spin_attack.is_some() || plugin_riptide,
             player.survival.flying,
             exempt,
             crate::player_size::scale_of(&player.survival.effects.modifiers),
@@ -488,10 +532,12 @@ pub fn do_tick_end(
                 let pos = pos + step;
                 let aabb = super::ahead::pose_box(pos, dims);
                 ahead
-                    .and_then(|a| a.fits(env.blocks, &aabb))
+                    .and_then(|a| a.fits(env.blocks, &aabb, fast_fall))
                     .unwrap_or_else(|| {
-                        // `noCollision(player, box)`: scaffolding at the feet lets it stand.
-                        crate::physics::no_collision_in_context(&blocks, &aabb, pos.y, scratch)
+                        // Scaffolding at the feet lets it stand.
+                        crate::physics::no_collision_in_context(
+                            &blocks, &aabb, pos.y, snow, scratch,
+                        )
                     })
             },
         );
@@ -504,11 +550,14 @@ pub fn do_tick_end(
     let fast = s.food.saturation > 0.0 && s.food.food_level >= 20;
     let regen = env.rules.bool(Rule::NATURAL_HEALTH_REGENERATION);
     let (difficulty, is_hurt, health) = (env.difficulty, s.is_hurt(), s.health);
+    // Vanilla's `FoodData.tick` adds the exhaustion directly; Paper's `causeFoodExhaustion`
+    // skips invulnerable players (`hunger.invulnerable-heal-exhaustion`).
+    let exhausts = env.invulnerable_heal_exhaustion || !s.abilities.invulnerable;
     let action = if crate::hook_events::wants_food(env.hooks) {
         // A copy ticks while the player's own data goes back for the event (its food as before).
         let mut food = player.survival.food.clone();
         let uuid = entity.as_ref().uuid();
-        let action = food.tick_with(difficulty, regen, is_hurt, health, &mut |level| {
+        let action = food.tick_with(difficulty, regen, is_hurt, health, exhausts, &mut |level| {
             event_world(env, entity, player, |hooks, world| {
                 crate::hook_events::food_level(hooks, world, uuid, level, None)
             })
@@ -517,7 +566,7 @@ pub fn do_tick_end(
         action
     } else {
         let food = &mut player.survival.food;
-        food.tick_with(difficulty, regen, is_hurt, health, &mut Some)
+        food.tick_with(difficulty, regen, is_hurt, health, exhausts, &mut Some)
     };
     match action {
         FoodAction::None => {}
@@ -575,6 +624,7 @@ pub fn do_tick_end(
                 env,
                 players: &[],
                 names: &[],
+                attackers: None,
             };
             if crate::status::active::EffectHost::wants_effect_changes(&host) {
                 crate::status::active::EffectHost::effects(&mut host)

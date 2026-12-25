@@ -1,6 +1,7 @@
 //! End cities (`EndCityStructure`, `EndCityPieces`): towers, bridges, houses and the ship,
 //! grown recursively from the base house by the section generators.
 
+use soulshale_data::names;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -24,7 +25,7 @@ use crate::template::structure::RANDOMIZABLE_CONTAINERS;
 use crate::template::{BoundingBox, Rotation, StructureProcessor, StructureTemplate};
 
 /// `BuiltInLootTables.END_CITY_TREASURE`.
-const LOOT_TABLE: &str = "minecraft:chests/end_city_treasure";
+const LOOT_TABLE: &str = names::loot_table::CHESTS_END_CITY_TREASURE;
 
 /// `EndCityPieces.MAX_GEN_DEPTH`.
 const MAX_GEN_DEPTH: i32 = 8;
@@ -224,7 +225,7 @@ impl<R: RandomSource> CityGenerator<'_, R> {
         let parent_depth = pieces[parent].base().gen_depth;
         for child in &mut children {
             child.base_mut().gen_depth = child_tag;
-            if let Some(index) = find_collision_piece_in(pieces, child.bounding_box())
+            if let Some(index) = find_collision_piece_in(pieces, &child.bounding_box())
                 && pieces[index].base().gen_depth != parent_depth
             {
                 return false;
@@ -561,7 +562,7 @@ impl EndCityPiece {
         };
         Self {
             template: TemplatePiece::new(
-                "minecraft:ecp",
+                names::worldgen::structure_piece::ECP,
                 0,
                 name.to_owned(),
                 template,
@@ -601,17 +602,22 @@ impl StructurePiece for EndCityPiece {
     }
 
     fn post_process(
-        &mut self,
+        &self,
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &mut BoundingBox,
         _chunk_pos: ChunkPos,
         reference: BlockPos,
     ) {
         let rotation = self.template.settings.rotation;
-        self.template
-            .place(ctx, chunk_bb, reference, |marker, pos, ctx, chunk_bb| {
+        self.template.place(
+            ctx,
+            chunk_bb,
+            self.template.template_position,
+            reference,
+            |marker, pos, ctx, chunk_bb| {
                 handle_data_marker(rotation, marker, pos, ctx, chunk_bb);
-            });
+            },
+        );
     }
 }
 
@@ -637,7 +643,7 @@ fn handle_data_marker(
                 f64::from(pos.z) + 0.5,
             );
             ctx.level
-                .add_fresh_entity(entity_tag("minecraft:shulker", x, y, z));
+                .add_fresh_entity(entity_tag(names::entity_type::SHULKER, x, y, z));
         } else if marker.starts_with("Elytra") {
             ctx.level
                 .add_fresh_entity(elytra_item_frame(pos, rotation.rotate(Direction::South)));
@@ -669,9 +675,9 @@ fn elytra_item_frame(pos: BlockPos, direction: Direction) -> Compound {
     let y = f64::from(pos.y) + 0.5;
     let z = f64::from(pos.z) + 0.5 - SHIFT_TO_BLOCK_WALL * f64::from(dz);
     let item = Compound::new()
-        .with("id", "minecraft:elytra")
+        .with("id", names::item::ELYTRA)
         .with("count", 1);
-    entity_tag("minecraft:item_frame", x, y, z)
+    entity_tag(names::entity_type::ITEM_FRAME, x, y, z)
         .with("Facing", Tag::Byte(direction as i8))
         .with("Item", item)
         .with(

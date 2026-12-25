@@ -2,6 +2,7 @@
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_world::entity::EntityId;
 
 use super::{Cond, G, Goal as FamGoal, MeleeKind, SpawnContext, common, fam, guard, st, st_mut};
@@ -73,8 +74,12 @@ pub fn register_goals(m: &mut MobData) {
 }
 
 /// `finalizeSpawn`: every bear after the first of a group is a cub.
-pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
-    super::ageable_group(m, ctx, true, 1.0);
+pub fn finalize_spawn(
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+    random: &mut crate::mob::fam::SpawnRandom,
+) {
+    super::ageable_group(m, ctx, true, 1.0, random);
 }
 
 fn set_standing(t: &mut Tick<'_, '_>, on: bool) {
@@ -115,7 +120,7 @@ pub fn before_tick(t: &mut Tick<'_, '_>) {
                     t.ents,
                     t.env,
                     id,
-                    "minecraft:entity.polar_bear.warning",
+                    names::sound_event::ENTITY_POLAR_BEAR_WARNING,
                 );
                 st_mut(t.mob()).warning_sound_ticks = 40;
             }
@@ -150,20 +155,13 @@ fn alert_adults(t: &mut Tick<'_, '_>, by: EntityId) {
         if id == t.id {
             continue;
         }
-        let alerted = t.ents.mob(id).is_some_and(|m| {
-            m.kind == Kind::PolarBear && !m.baby && m.target.is_none() && m.is_alive()
-        });
-        if alerted
-            && crate::mob::goals::target_event(
-                t.ents,
-                id,
-                None,
-                Some(by),
-                crate::hooks::codes::target_reason::RETALIATE,
-            )
-            && let Some(m) = t.ents.mob_mut(id)
-        {
-            m.target = Some(by);
+        let alerted = t
+            .ents
+            .mob(id)
+            .is_some_and(|m| m.kind == Kind::PolarBear && !m.baby)
+            && !crate::mob::goals::has_target(t.ents, t.env.difficulty, id);
+        if alerted {
+            crate::mob::goals::alert_other(t, id, by);
         }
     }
     t.cx.ids = ids;
@@ -180,7 +178,7 @@ pub fn do_hurt_target(t: &mut Tick<'_, '_>, target: EntityId) -> Option<bool> {
 /// over `#polar_bears_spawnable_on_alternate`, elsewhere the animal rules.
 pub fn spawn_rules(level: &Level, pos: BlockPos, reason: SpawnReason) -> bool {
     let alternate = crate::mob::spawn::biome_at(level, pos)
-        .is_some_and(|b| b.is("minecraft:polar_bears_spawn_on_alternate_blocks"));
+        .is_some_and(|b| b.is(soulshale_data::tags::biome::POLAR_BEARS_SPAWN_ON_ALTERNATE_BLOCKS));
     if alternate {
         super::bright_enough(level, pos, reason)
             && super::below_is(

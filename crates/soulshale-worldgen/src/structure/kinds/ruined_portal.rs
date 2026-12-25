@@ -2,6 +2,7 @@
 
 use soulshale_base::jcast;
 use soulshale_data::block::property::PERSISTENT;
+use soulshale_data::names;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -29,23 +30,23 @@ use crate::template::{BoundingBox, Mirror, Rotation, StructureProcessor, Structu
 
 /// `STRUCTURE_LOCATION_PORTALS`.
 const PORTALS: [&str; 10] = [
-    "minecraft:ruined_portal/portal_1",
-    "minecraft:ruined_portal/portal_2",
-    "minecraft:ruined_portal/portal_3",
-    "minecraft:ruined_portal/portal_4",
-    "minecraft:ruined_portal/portal_5",
-    "minecraft:ruined_portal/portal_6",
-    "minecraft:ruined_portal/portal_7",
-    "minecraft:ruined_portal/portal_8",
-    "minecraft:ruined_portal/portal_9",
-    "minecraft:ruined_portal/portal_10",
+    names::structure::RUINED_PORTAL_PORTAL_1,
+    names::structure::RUINED_PORTAL_PORTAL_2,
+    names::structure::RUINED_PORTAL_PORTAL_3,
+    names::structure::RUINED_PORTAL_PORTAL_4,
+    names::structure::RUINED_PORTAL_PORTAL_5,
+    names::structure::RUINED_PORTAL_PORTAL_6,
+    names::structure::RUINED_PORTAL_PORTAL_7,
+    names::structure::RUINED_PORTAL_PORTAL_8,
+    names::structure::RUINED_PORTAL_PORTAL_9,
+    names::structure::RUINED_PORTAL_PORTAL_10,
 ];
 
 /// `STRUCTURE_LOCATION_GIANT_PORTALS`.
 const GIANT_PORTALS: [&str; 3] = [
-    "minecraft:ruined_portal/giant_portal_1",
-    "minecraft:ruined_portal/giant_portal_2",
-    "minecraft:ruined_portal/giant_portal_3",
+    names::structure::RUINED_PORTAL_GIANT_PORTAL_1,
+    names::structure::RUINED_PORTAL_GIANT_PORTAL_2,
+    names::structure::RUINED_PORTAL_GIANT_PORTAL_3,
 ];
 
 /// `RuinedPortalPiece.VerticalPlacement`.
@@ -189,10 +190,11 @@ impl StructureType for RuinedPortalStructure {
             portals: load(&PORTALS),
             giant_portals: load(&GIANT_PORTALS),
             tags: Arc::new(Tags {
-                stairs: parser.block_tag("minecraft:stairs"),
-                slabs: parser.block_tag("minecraft:slabs"),
-                walls: parser.block_tag("minecraft:walls"),
-                features_cannot_replace: parser.block_tag("minecraft:features_cannot_replace"),
+                stairs: parser.block_tag(soulshale_data::tags::block::STAIRS.name()),
+                slabs: parser.block_tag(soulshale_data::tags::block::SLABS.name()),
+                walls: parser.block_tag(soulshale_data::tags::block::WALLS.name()),
+                features_cannot_replace: parser
+                    .block_tag(soulshale_data::tags::block::FEATURES_CANNOT_REPLACE.name()),
             }),
         })
     }
@@ -418,7 +420,7 @@ impl RuinedPortalPiece {
         );
         Self {
             template: TemplatePiece::new(
-                "minecraft:rupo",
+                names::worldgen::structure_piece::RUPO,
                 0,
                 name.to_owned(),
                 template,
@@ -679,7 +681,7 @@ impl StructurePiece for RuinedPortalPiece {
     }
 
     fn post_process(
-        &mut self,
+        &self,
         ctx: &mut PieceContext<'_, '_>,
         chunk_bb: &mut BoundingBox,
         _chunk_pos: ChunkPos,
@@ -693,8 +695,13 @@ impl StructurePiece for RuinedPortalPiece {
             return;
         }
         chunk_bb.encapsulate(&bounding_box);
-        self.template
-            .place(ctx, chunk_bb, reference, |_, _, _, _| {});
+        self.template.place(
+            ctx,
+            chunk_bb,
+            self.template.template_position,
+            reference,
+            |_, _, _, _| {},
+        );
         let (level, random) = (&mut *ctx.level, &mut *ctx.random);
         self.spread_netherrack(random, level);
         self.add_netherrack_drip_columns_below_portal(random, level);

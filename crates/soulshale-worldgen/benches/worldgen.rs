@@ -3,6 +3,11 @@
 //! carvers; the difference of the two terrain benchmarks is the carver step. Every iteration
 //! takes a chunk no earlier iteration touched, so no shared corner cache makes it cheaper.
 //!
+//! `terrain_plugin_densities`: `terrain_noise_surface` with `minecraft:overworld/continents` and
+//! `minecraft:overworld/sloped_cheese` replaced by plugin density functions (`soulshale.slots`
+//! 1.8) that compute Vanilla's values with their own program: the cost of sampling through the
+//! plugin interface against Vanilla's evaluation of the same functions.
+//!
 //! `packet_level/<level>`: libdeflate at `<level>` on the chunk packet bodies of eight generated
 //! chunks (terrain with carvers, no features and no light), as the network writers (4, the
 //! default) and the background recompression (`performance.chunks.packet-recompression`) use
@@ -11,14 +16,21 @@
 //! Needs the Vanilla data pack (`$SOULSHALE_CACHE`, default `<workspace>/target/vanilla-cache`,
 //! extracted from the pinned server jar on first use).
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use microbench::{BatchSize, Bench, bench_group, bench_main};
 use serde_json::json;
 use soulshale_base::ChunkPos;
 use soulshale_chunk::facts;
+use soulshale_chunk::slots::{DensitySource, PluginDensity};
 use soulshale_data::block::{BlockState, STATE_COUNT};
 use soulshale_datapack::LoadedPacks;
+use soulshale_worldgen::density::{DensityCompiler, DensityParser, FnId, Program, SamplerContext};
+use soulshale_worldgen::settings::NoiseGeneratorSettings;
+use soulshale_worldgen::template::StructureTemplateManager;
+use soulshale_worldgen::volume::DensityVolume;
 use soulshale_worldgen::{
     DimensionSpec, NeighbourBiomes, ProtoChunk, ReferencedStarts, TerrainGenerator, TerrainJob,
     TerrainSteps,
@@ -74,8 +86,15 @@ fn packs() -> LoadedPacks {
 
 /// The overworld's terrain generator, seed 1.
 fn overworld(packs: &LoadedPacks) -> TerrainGenerator {
+    overworld_with(packs, &[])
+}
+
+/// The overworld's terrain generator, seed 1, sampling `densities` for what they replace.
+fn overworld_with(packs: &LoadedPacks, densities: &[PluginDensity]) -> TerrainGenerator {
     let source = json!({"type": "minecraft:multi_noise", "preset": "minecraft:overworld"});
-    TerrainGenerator::new(
+    let mut settings = NoiseGeneratorSettings::load(packs, "minecraft:overworld").unwrap();
+    settings.replace_densities(packs, densities).unwrap();
+    TerrainGenerator::with_settings(
         packs,
         DimensionSpec {
             noise_settings: "minecraft:overworld",
@@ -84,9 +103,78 @@ fn overworld(packs: &LoadedPacks) -> TerrainGenerator {
             height: 384,
             has_sky_light: true,
         },
+        settings,
         1,
+        Arc::new(StructureTemplateManager::new(packs)),
     )
     .unwrap()
+}
+
+/// A plugin density function computing a Vanilla function with its own program, as a plugin
+/// computes its own: one sampling context per thread.
+#[derive(Debug)]
+struct Vanilla {
+    program: Program,
+    function: FnId,
+}
+
+impl DensitySource for Vanilla {
+    fn sample(&self, min: [i32; 3], step: [i32; 3], count: [i32; 3], out: &mut [f32]) {
+        thread_local! {
+            static CONTEXT: RefCell<SamplerContext> = RefCell::new(SamplerContext::new(true));
+        }
+        let volume = DensityVolume::with_step(
+            count[0], count[1], count[2], min[0], min[1], min[2], step[0], step[1], step[2],
+        );
+        CONTEXT.with_borrow_mut(|ctx| {
+            ctx.reset();
+            self.program.sample_volume(ctx, self.function, out, &volume);
+        });
+    }
+}
+
+/// The plugin density function replacing the Vanilla entry `id` by its own value.
+fn vanilla_density(packs: &LoadedPacks, vanilla: &TerrainGenerator, id: &str) -> PluginDensity {
+    let function = DensityParser::new(packs).reference(id).unwrap();
+    let mut compiler = DensityCompiler::new(vanilla.random_state());
+    let compiled = compiler.compile(&function);
+    let mut program = compiler.finish();
+    program.bind_kernels(&soulshale_worldgen::density_kernels::KERNELS);
+    PluginDensity {
+        target: id.to_owned(),
+        function: format!("bench:{}", id.replace(':', "_")),
+        min: function.range().min().max(-1e6),
+        max: function.range().max().min(1e6),
+        axes: function.domain_axes(),
+        wraps: false,
+        key: None,
+        source: Arc::new(Vanilla {
+            program,
+            function: compiled,
+        }),
+    }
+}
+
+/// A plugin density function that wraps what it replaces and returns its input unchanged.
+#[derive(Debug)]
+struct PassThrough;
+
+impl DensitySource for PassThrough {
+    fn sample(&self, _: [i32; 3], _: [i32; 3], _: [i32; 3], _: &mut [f32]) {}
+}
+
+/// The plugin density function wrapping the Vanilla entry `id` and passing it through.
+fn pass_through(id: &str) -> PluginDensity {
+    PluginDensity {
+        target: id.to_owned(),
+        function: format!("bench:wrap_{}", id.replace([':', '/'], "_")),
+        min: 0.0,
+        max: 0.0,
+        axes: 0,
+        wraps: true,
+        key: None,
+        source: Arc::new(PassThrough),
+    }
 }
 
 /// The 3 × 3 chunks around `center`, fresh.
@@ -112,7 +200,22 @@ fn job(generator: &TerrainGenerator, center: ChunkPos) -> TerrainJob {
 
 fn worldgen(c: &mut Bench) {
     let mut group = c.benchmark_group("worldgen");
-    let generator = overworld(&packs());
+    let packs = packs();
+    let generator = overworld(&packs);
+    let densities = [
+        "minecraft:overworld/continents",
+        "minecraft:overworld/sloped_cheese",
+    ]
+    .map(|id| vanilla_density(&packs, &generator, id));
+    let plugin = overworld_with(&packs, &densities);
+    let caves = [
+        "minecraft:overworld/caves/entrances",
+        "minecraft:overworld/caves/pillars",
+        "minecraft:overworld/caves/noodle",
+        "minecraft:overworld/caves/spaghetti_2d",
+    ]
+    .map(pass_through);
+    let wrapped = overworld_with(&packs, &caves);
     // Chunks three apart share no border; every iteration takes the next one.
     let mut next = 0;
     let mut fresh = || {
@@ -142,6 +245,24 @@ fn worldgen(c: &mut Bench) {
             );
         });
     }
+    let steps = TerrainSteps {
+        carvers: false,
+        ..TerrainSteps::ALL
+    };
+    group.bench_function("terrain_plugin_densities", |b| {
+        b.iter_batched_ref(
+            || [job(&plugin, fresh())],
+            |jobs| plugin.generate_terrain_steps(jobs, steps, &mut |_, _| {}),
+            BatchSize::SmallInput,
+        );
+    });
+    group.bench_function("terrain_wrapped_cave_densities", |b| {
+        b.iter_batched_ref(
+            || [job(&wrapped, fresh())],
+            |jobs| wrapped.generate_terrain_steps(jobs, steps, &mut |_, _| {}),
+            BatchSize::SmallInput,
+        );
+    });
     group.finish();
 }
 

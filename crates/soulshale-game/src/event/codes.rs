@@ -22,6 +22,13 @@ macro_rules! codes {
 }
 
 codes! {
+    /// What the water of a breaking potion does to an entity besides hurting it.
+    pub mod potion_water {
+        /// It puts out the burning entity.
+        EXTINGUISH = 1,
+        /// It gives the axolotl air.
+        REHYDRATE = 2,
+    }
     /// Hands.
     pub mod hand {
         /// The main hand.
@@ -346,6 +353,7 @@ codes! {
         UNLEASH_ENTITY = 7,
         /// `ExpBottleEvent`: the bottle `entity` breaks and drops `value` experience
         /// (changeable); `flags` 1 shows the effect (changeable); `other` the entity hit.
+        /// Since 1.59 `flags` 2 when it hit the block `pos` at face `cause` (`Direction` index).
         EXP_BOTTLE = 8,
         /// `FireworkExplodeEvent`: the firework `entity` is about to explode. Cancellable.
         FIREWORK_EXPLODE = 9,
@@ -442,7 +450,9 @@ codes! {
         OPEN_SIGN = 34,
         /// Since 1.10. Bukkit's `LingeringPotionSplashEvent`: the lingering potion `entity`
         /// broke and made the area effect cloud `other` (`holder`: the entity it hit).
-        /// Cancellable: the cloud goes again.
+        /// Cancellable: the cloud goes again. Since 1.59 also of a potion without effects, with
+        /// the cloud not in the world yet: `flags` 1 when it hit the block `pos` at face `cause`
+        /// (`Direction` index), 2 keeps a cloud without effects (changeable, not set at first).
         LINGERING_SPLASH = 35,
         /// Since 1.11. Paper's `PlayerAttackEntityCooldownResetEvent`: the player `entity`
         /// attacks `other` and its attack cooldown is about to start again; `amount` the
@@ -490,7 +500,8 @@ codes! {
         PLAYER_VELOCITY = 47,
         /// Since 1.16. Paper's `PlayerFailMoveEvent`: the move of the player `entity` from
         /// `from` to `to` failed a check, `cause` 0 moved too quickly, 1 moved wrongly;
-        /// `flags` bit 0 lets it through, bit 1 logs the warning (both changeable).
+        /// `flags` bit 0 lets it through, bit 1 logs the warning (both changeable); since
+        /// 1.47 the other bits of [`fail_move_flag`](super::fail_move_flag) say more about cause 1.
         FAIL_MOVE = 48,
         /// Since 1.22. Paper's `EndermanAttackPlayerEvent` (`ENDERMAN_ATTACK_PLAYER`): the
         /// enderman `entity` checks whether the player `other` stares at it
@@ -534,6 +545,11 @@ codes! {
         /// about to trigger the block at `pos` by touching it (a pressure plate, a tripwire,
         /// farmland it tramples). Cancellable: it does not.
         ENTITY_INTERACT = 57,
+        /// Since 1.38. Bukkit's `ArrowBodyCountChangeEvent` (`setArrowCount`): the arrows stuck
+        /// in the body of the living `entity` are about to change from `extra` to `value`
+        /// (changeable, not negative): one fell out, or an arrow hit it. Cancellable: the
+        /// count stays (a falling-out starts its countdown again).
+        ARROW_BODY_COUNT = 58,
     }
 
     /// Since 1.10. Why a hanging entity breaks (`gameplay_action::HANGING_BREAK`),
@@ -551,6 +567,14 @@ codes! {
         PHYSICS = 4,
     }
 
+    /// Which menu prepares its result (`CraftPrepareEvent::flags`).
+    pub mod craft_prepare {
+        /// A crafter's.
+        CRAFTER = 1,
+        /// The crafter's menu is being built.
+        OPENING = 2,
+    }
+
     /// Which container a hopper looks for (`HopperSearchEvent::flags`).
     pub mod hopper_search {
         /// The container it pushes into (else the one it pulls from).
@@ -563,7 +587,8 @@ codes! {
     pub mod ignite_cause {
         /// Anything else.
         UNKNOWN = 0,
-        /// Flint and steel or a fire charge used by a player.
+        /// Flint and steel or a fire charge used by a player; since 1.68 also flint and steel
+        /// in a dispenser, without a player.
         FLINT_AND_STEEL = 1,
         /// Lava.
         LAVA = 2,
@@ -577,6 +602,30 @@ codes! {
         EXPLOSION = 6,
         /// A burning projectile.
         ARROW = 7,
+        /// Since 1.68. An end crystal, which keeps the fire below it burning.
+        ENDER_CRYSTAL = 8,
+    }
+
+    /// What an explosion does to its blocks (`ExplosionBlocksEvent::effect`). Since 1.73.
+    pub mod explosion_effect {
+        /// It destroys them; all drop.
+        DESTROY = 0,
+        /// It destroys them; each drops with a chance.
+        DESTROY_WITH_DECAY = 1,
+        /// It triggers doors, buttons, levers, bells and candles, as a wind charge does.
+        TRIGGER = 2,
+    }
+
+    /// What makes something grow (`GrowthBlocksEvent::cause`). Since 1.71.
+    pub mod grow_cause {
+        /// It grows on its own.
+        RANDOM_TICK = 0,
+        /// A player's bone meal.
+        PLAYER = 1,
+        /// Bone meal in a dispenser.
+        DISPENSER = 2,
+        /// The plugin function `bone_meal`.
+        PLUGIN = 3,
     }
 
     /// The keys a player holds (`InputEvent::keys`), as the client's `player_input`
@@ -610,6 +659,16 @@ codes! {
         LEFT_CLICK_AIR = 3,
         /// Steps on a pressure plate, tripwire or farmland (the item is empty).
         PHYSICAL = 4,
+    }
+
+    /// What of a click is refused (`InteractEvent::refused`). Since 1.67.
+    pub mod click_part {
+        /// The block does nothing, the item is not used on it.
+        BLOCK = 1,
+        /// The item does nothing.
+        ITEM = 2,
+        /// With `BLOCK`: the click does not count as a use of the block.
+        PASS = 4,
     }
 
     /// What a player does with an item frame (`ItemFrameChangeEvent::action`). Since 1.30.
@@ -650,10 +709,63 @@ codes! {
         TRIDENT = 2,
         /// A command.
         COMMAND = 3,
-        /// A skeleton trap.
+        /// A skeleton trap that springs. The strike of a thunderstorm that brings the trap horse
+        /// is `WEATHER`.
         TRAP = 4,
         /// A plugin.
         CUSTOM = 5,
+    }
+
+    /// Since 1.65. What a click on a menu does (`ClickEvent::action`).
+    pub mod click_action {
+        /// None of these; readers treat a number they do not know as this one.
+        UNKNOWN = 0,
+        /// Nothing.
+        NOTHING = 1,
+        /// The slot's stack goes on the cursor.
+        PICKUP_ALL = 2,
+        /// The slot holds more than it may, by more than one item.
+        PICKUP_SOME = 3,
+        /// Half of the slot's stack goes on the cursor.
+        PICKUP_HALF = 4,
+        /// The slot holds one item more than it may.
+        PICKUP_ONE = 5,
+        /// The cursor's stack goes into the slot.
+        PLACE_ALL = 6,
+        /// Some of the cursor's stack goes into the slot.
+        PLACE_SOME = 7,
+        /// One item of the cursor goes into the slot.
+        PLACE_ONE = 8,
+        /// The slot's stack and the cursor's change places.
+        SWAP_WITH_CURSOR = 9,
+        /// The cursor's stack drops.
+        DROP_ALL_CURSOR = 10,
+        /// One item of the cursor drops.
+        DROP_ONE_CURSOR = 11,
+        /// The slot's stack drops.
+        DROP_ALL_SLOT = 12,
+        /// One item of the slot drops.
+        DROP_ONE_SLOT = 13,
+        /// The stack goes to the other part of the menu.
+        MOVE_TO_OTHER_INVENTORY = 14,
+        /// The slot's stack and the key's change places.
+        HOTBAR_SWAP = 15,
+        /// A copy of the stack goes on the cursor (creative).
+        CLONE_STACK = 16,
+        /// The cursor collects items of its kind.
+        COLLECT_TO_CURSOR = 17,
+        /// A stack of the slot's bundle goes on the cursor.
+        PICKUP_FROM_BUNDLE = 18,
+        /// The slot's stack goes into the cursor's bundle.
+        PICKUP_ALL_INTO_BUNDLE = 19,
+        /// Some of the slot's stack goes into the cursor's bundle.
+        PICKUP_SOME_INTO_BUNDLE = 20,
+        /// A stack of the cursor's bundle goes into the slot.
+        PLACE_FROM_BUNDLE = 21,
+        /// The cursor's stack goes into the slot's bundle.
+        PLACE_ALL_INTO_BUNDLE = 22,
+        /// Some of the cursor's stack goes into the slot's bundle.
+        PLACE_SOME_INTO_BUNDLE = 23,
     }
 
     /// Flags of menu events.
@@ -663,6 +775,15 @@ codes! {
         /// Since 1.11. `INVENTORY_CLOSE`: the player closed it itself (its client); without
         /// it the server closed it.
         CLIENT = 2,
+        /// Since 1.48. `INVENTORY_CLOSE`: another menu opens for the player.
+        REPLACED = 4,
+        /// Since 1.48. `INVENTORY_CLOSE`: the player goes to another world.
+        WORLD_LEFT = 8,
+        /// Since 1.48. `INVENTORY_CLOSE`: the player leaves the server or respawns.
+        PLAYER_LEFT = 16,
+        /// Since 1.48. `INVENTORY_CLOSE`: the menu cannot stay open: its block, entity or world is
+        /// gone or out of reach, or the player is dead.
+        UNUSABLE = 32,
     }
 
     /// Portals (`PortalEvent::portal`).
@@ -841,6 +962,18 @@ codes! {
         PLUGIN = 8,
     }
 
+    /// Flags of a failed move (`gameplay_action::FAIL_MOVE`).
+    pub mod fail_move_flag {
+        /// The move goes through (changeable).
+        ALLOWED = 1,
+        /// The warning is logged (changeable).
+        WARN = 2,
+        /// Paper's `CLIPPED_INTO_BLOCK`: the player would be in a block it was not in before.
+        CLIPPED = 4,
+        /// Paper's `MOVED_INTO_UNLOADED_CHUNK`: the client was not sent the chunk there yet.
+        UNLOADED_CHUNK = 8,
+    }
+
     /// Why a player is teleported (`PlayerTeleportEvent::cause`).
     pub mod teleport_cause {
         /// Anything else.
@@ -859,6 +992,10 @@ codes! {
         END_GATEWAY = 6,
         /// Dismounting a vehicle.
         DISMOUNT = 7,
+        /// A nether portal.
+        NETHER_PORTAL = 8,
+        /// An end portal.
+        END_PORTAL = 9,
     }
 
     /// What primed TNT (`TntPrimeEvent::cause`).
@@ -925,6 +1062,16 @@ codes! {
         LEASHED_GONE = 3,
         /// Anything else.
         UNKNOWN = 4,
+    }
+
+    /// When clients show a player picking an item up (`PickupEvent::animation`).
+    pub mod pickup_animation {
+        /// When it takes the item.
+        WITH_PICKUP = 0,
+        /// Also when the event is cancelled.
+        ALWAYS = 1,
+        /// Never.
+        NEVER = 2,
     }
 
     /// Flags of `VehicleCollisionEvent::flags`.

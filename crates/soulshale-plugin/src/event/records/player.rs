@@ -130,6 +130,30 @@ impl<'a> LoginEvent<'a> {
     pub fn hostname(&self) -> &'a str {
         self.lent.str(self.raw.hostname)
     }
+
+    ///  Since 1.35. `PLAYER_PRE_LOGIN`: the properties of the profile the player logs in
+    ///  with (its skin and cape), as the session server's JSON array
+    ///  (`[{"name":…,"value":…,"signature":…}]`). Empty on `PLAYER_LOGIN`.
+    pub fn properties(&self) -> &'a str {
+        self.lent.str(self.raw.properties)
+    }
+
+    ///  Since 1.35. `PLAYER_PRE_LOGIN` only (null on `PLAYER_LOGIN`): replaces the profile
+    ///  this connection logs in with, as the session server's JSON object
+    ///  (`{"id":…,"name":…,"properties":[…]}`, any text format). The player, its own
+    ///  client and everyone who sees it get that profile; it is not stored. A missing
+    ///  `id` or `name` keeps the player's; a profile with an invalid name or more than
+    ///  the protocol allows is ignored.
+    pub fn set_profile(&mut self, text: &crate::Text) {
+        self.lent.set_text(self.raw.profile_out, text);
+    }
+
+    ///  Since 1.46. `hostname` with the host exactly as the client sent it, up to a NUL:
+    ///  clients since 26.4 append what the player typed when it leads elsewhere
+    ///  (`mc.example.org.?_o=example.org%3A25565:25565`, Paper's `getHostname`).
+    pub fn handshake_host(&self) -> &'a str {
+        self.lent.str(self.raw.handshake_host)
+    }
 }
 
 ///  `PLAYER_CHAT` and `PLAYER_COMMAND`.
@@ -183,6 +207,19 @@ impl<'a> PlayerTextEvent<'a> {
     ///  whole line), for commands the command line that runs (plain).
     pub fn set_text(&mut self, text: &crate::Text) {
         self.lent.set_text(self.raw.text_out, text);
+    }
+
+    ///  Since 1.36. `PLAYER_CHAT`: the online players the message may go to (Bukkit's
+    ///  recipients, Paper's viewers); empty for commands.
+    pub fn recipients(&self) -> &'a [abi::Uuid] {
+        self.lent.items(self.raw.recipients)
+    }
+
+    ///  Since 1.36. One entry per entry of `recipients`: non-zero when that player sees
+    ///  the message (all at first). Handlers clear an entry to hide the message from the
+    ///  player, or set it again. The signature stays as it is.
+    pub fn receives(&mut self) -> &mut [abi::Bool] {
+        self.lent.items_mut(self.raw.receives)
     }
 }
 
@@ -421,6 +458,22 @@ impl<'a> InteractEvent<'a> {
     pub fn has_cursor(&self) -> bool {
         self.raw.has_cursor != 0
     }
+
+    ///  Since 1.67. `USE_ON_BLOCK`, `LEFT_CLICK_BLOCK`: what of the click is refused, a
+    ///  set of `click_part`; changeable. Later handlers see what earlier ones refused.
+    ///  The client is corrected for what is refused. A cancelled event refuses all of
+    ///  it, whatever is set here. `ITEM` is set before the first handler while the item
+    ///  is on cooldown, `BLOCK` when a spectator clicks a block without a menu: taking
+    ///  these back changes nothing. 64 bits wide, so that a server without it is known by
+    ///  the record's size.
+    pub fn refused(&self) -> u64 {
+        self.raw.refused
+    }
+
+    /// Changes `refused`.
+    pub fn set_refused(&mut self, value: u64) {
+        self.raw.refused = value;
+    }
 }
 
 ///  `PLAYER_INTERACT_ENTITY` and `PLAYER_ATTACK_ENTITY`.
@@ -479,9 +532,9 @@ impl<'a> InteractEntityEvent<'a> {
     }
 }
 
-///  `PLAYER_DROP_ITEM` and `PLAYER_ITEM_CONSUME`.
+///  `PLAYER_DROP_ITEM`, `PLAYER_ITEM_CONSUME` and `ITEM_CRAFTED`.
 ///
-/// The record of [`PlayerDropItem`](super::super::PlayerDropItem), [`PlayerItemConsume`](super::super::PlayerItemConsume).
+/// The record of [`PlayerDropItem`](super::super::PlayerDropItem), [`PlayerItemConsume`](super::super::PlayerItemConsume), [`ItemCrafted`](super::super::ItemCrafted).
 #[derive(Debug)]
 pub struct PlayerItemEvent<'a> {
     raw: &'a mut abi::events::PlayerItemEvent,
@@ -1130,6 +1183,142 @@ impl<'a> PlayerDeathEvent<'a> {
     pub fn set_keep_inventory(&mut self, value: bool) {
         self.raw.keep_inventory = abi::Bool::from(value);
     }
+
+    ///  Since 1.50. One of `level_fate`; changeable.
+    pub fn level_fate(&self) -> u32 {
+        self.raw.level_fate
+    }
+
+    /// Changes `level_fate`.
+    pub fn set_level_fate(&mut self, value: u32) {
+        self.raw.level_fate = value;
+    }
+
+    ///  Since 1.50. The stacks that drop: the inventory without what vanishes, none when
+    ///  the player keeps it.
+    pub fn drops(&self) -> Vec<crate::event::ItemRef<'a>> {
+        self.lent.items(self.raw.drops).iter().map(|&h| crate::event::ItemRef::new(h)).collect()
+    }
+
+    ///  Since 1.50. Replaces the drops (none for no drops), also of a player that keeps its
+    ///  inventory.
+    pub fn set_drops(&mut self, items: &[abi::ItemStack]) {
+        self.lent.set_items(self.raw.drops_out, items);
+    }
+
+    ///  Since 1.50. The experience it drops; changeable.
+    pub fn experience(&self) -> i32 {
+        self.raw.experience
+    }
+
+    /// Changes `experience`.
+    pub fn set_experience(&mut self, value: i32) {
+        self.raw.experience = value;
+    }
+
+    ///  Since 1.50. The level after the respawn (`level_fate::RESET`); changeable.
+    pub fn new_level(&self) -> i32 {
+        self.raw.new_level
+    }
+
+    /// Changes `new_level`.
+    pub fn set_new_level(&mut self, value: i32) {
+        self.raw.new_level = value;
+    }
+
+    ///  Since 1.50. The total experience after the respawn; changeable.
+    pub fn new_total_experience(&self) -> i32 {
+        self.raw.new_total_experience
+    }
+
+    /// Changes `new_total_experience`.
+    pub fn set_new_total_experience(&mut self, value: i32) {
+        self.raw.new_total_experience = value;
+    }
+
+    ///  Since 1.50. Experience points given at the respawn, on top of both; changeable.
+    pub fn new_experience(&self) -> i32 {
+        self.raw.new_experience
+    }
+
+    /// Changes `new_experience`.
+    pub fn set_new_experience(&mut self, value: i32) {
+        self.raw.new_experience = value;
+    }
+
+    ///  Since 1.50. The sound of the death; changeable, `key::NONE`
+    ///  for none.
+    pub fn sound(&self) -> abi::Key {
+        self.raw.sound
+    }
+
+    /// Changes `sound`.
+    pub fn set_sound(&mut self, value: abi::Key) {
+        self.raw.sound = value;
+    }
+
+    ///  Since 1.50. Its category, one of
+    ///  `sound_source`; changeable.
+    pub fn sound_source(&self) -> u32 {
+        self.raw.sound_source
+    }
+
+    /// Changes `sound_source`.
+    pub fn set_sound_source(&mut self, value: u32) {
+        self.raw.sound_source = value;
+    }
+
+    ///  Since 1.50. Its volume; changeable.
+    pub fn sound_volume(&self) -> f32 {
+        self.raw.sound_volume
+    }
+
+    /// Changes `sound_volume`.
+    pub fn set_sound_volume(&mut self, value: f32) {
+        self.raw.sound_volume = value;
+    }
+
+    ///  Since 1.50. Its pitch; changeable.
+    pub fn sound_pitch(&self) -> f32 {
+        self.raw.sound_pitch
+    }
+
+    /// Changes `sound_pitch`.
+    pub fn set_sound_pitch(&mut self, value: f32) {
+        self.raw.sound_pitch = value;
+    }
+
+    ///  Since 1.50. Whether it plays; changeable.
+    pub fn play_sound(&self) -> bool {
+        self.raw.play_sound != 0
+    }
+
+    /// Changes `play_sound`.
+    pub fn set_play_sound(&mut self, value: bool) {
+        self.raw.play_sound = abi::Bool::from(value);
+    }
+
+    ///  Since 1.50. The health the player lives on with when a handler cancels the event
+    ///  (its maximum health); changeable.
+    pub fn revive_health(&self) -> f64 {
+        self.raw.revive_health
+    }
+
+    /// Changes `revive_health`.
+    pub fn set_revive_health(&mut self, value: f64) {
+        self.raw.revive_health = value;
+    }
+
+    ///  Since 1.50. The death message as a JSON text component, also when none is shown.
+    pub fn full_message(&self) -> &'a str {
+        self.lent.str(self.raw.full_message)
+    }
+
+    ///  Since 1.50. Replaces the text of the death screen, which is the death message
+    ///  otherwise.
+    pub fn set_screen_message(&mut self, text: &crate::Text) {
+        self.lent.set_text(self.raw.screen_message_out, text);
+    }
 }
 
 ///  `PLAYER_RESPAWN` and `PLAYER_CHANGE_WORLD`.
@@ -1221,106 +1410,5 @@ impl<'a> GameModeEvent<'a> {
     ///  The new game mode.
     pub fn to(&self) -> u32 {
         self.raw.to
-    }
-}
-
-///  `PLAYER_ADVANCEMENT_DONE`.
-///
-/// The record of [`PlayerAdvancementDone`](super::super::PlayerAdvancementDone), [`PlayerAdvancementRevoke`](super::super::PlayerAdvancementRevoke).
-#[derive(Debug)]
-pub struct AdvancementEvent<'a> {
-    raw: &'a mut abi::events::AdvancementEvent,
-    lent: crate::event::Lent,
-}
-
-impl<'a> Event<'a> for AdvancementEvent<'a> {
-    type Raw = abi::events::AdvancementEvent;
-
-    fn wrap(raw: &'a mut abi::events::AdvancementEvent, lent: crate::event::Lent) -> Self {
-        Self { raw, lent }
-    }
-
-    fn header(&self) -> &abi::EventHeader {
-        &self.raw.header
-    }
-
-    fn header_mut(&mut self) -> &mut abi::EventHeader {
-        &mut self.raw.header
-    }
-}
-
-impl<'a> AdvancementEvent<'a> {
-    /// The record as the ABI passes it.
-    pub fn raw(&self) -> &abi::events::AdvancementEvent {
-        self.raw
-    }
-
-    ///  The player.
-    pub fn player(&self) -> abi::Uuid {
-        self.raw.player
-    }
-
-    ///  The advancement, e.g. `minecraft:story/mine_stone`.
-    pub fn advancement(&self) -> &'a str {
-        self.lent.str(self.raw.advancement)
-    }
-
-    ///  Since 1.18. `PLAYER_ADVANCEMENT_DONE`: the chat announcement as a JSON text
-    ///  component; empty when none is shown.
-    pub fn message(&self) -> &'a str {
-        self.lent.str(self.raw.message)
-    }
-
-    ///  Since 1.18. `PLAYER_ADVANCEMENT_DONE`: replaces the announcement; an empty text
-    ///  shows none (null for the other kinds).
-    pub fn set_message(&mut self, text: &crate::Text) {
-        self.lent.set_text(self.raw.message_out, text);
-    }
-}
-
-///  `PLAYER_PLUGIN_MESSAGE`.
-///
-/// The record of [`PlayerPluginMessage`](super::super::PlayerPluginMessage).
-#[derive(Debug)]
-pub struct PluginMessageEvent<'a> {
-    raw: &'a mut abi::events::PluginMessageEvent,
-    lent: crate::event::Lent,
-}
-
-impl<'a> Event<'a> for PluginMessageEvent<'a> {
-    type Raw = abi::events::PluginMessageEvent;
-
-    fn wrap(raw: &'a mut abi::events::PluginMessageEvent, lent: crate::event::Lent) -> Self {
-        Self { raw, lent }
-    }
-
-    fn header(&self) -> &abi::EventHeader {
-        &self.raw.header
-    }
-
-    fn header_mut(&mut self) -> &mut abi::EventHeader {
-        &mut self.raw.header
-    }
-}
-
-impl<'a> PluginMessageEvent<'a> {
-    /// The record as the ABI passes it.
-    pub fn raw(&self) -> &abi::events::PluginMessageEvent {
-        self.raw
-    }
-
-    ///  The player.
-    pub fn player(&self) -> abi::Uuid {
-        self.raw.player
-    }
-
-    ///  The channel, e.g. `myplugin:sync`.
-    pub fn channel(&self) -> &'a str {
-        self.lent.str(self.raw.channel)
-    }
-
-    ///  The payload.
-    pub fn data(&self) -> &'a [u8] {
-        self.lent.bytes(self.raw.data)
     }
 }

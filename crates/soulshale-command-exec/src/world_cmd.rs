@@ -15,6 +15,7 @@ use soulshale_base::{BlockPos, ChunkPos, Vec3};
 use soulshale_command::error::CommandError;
 use soulshale_command::{Arg as ErrArg, Args};
 use soulshale_data::block::BlockState;
+use soulshale_data::names;
 use soulshale_game::level::Level;
 use soulshale_game::player::display_name;
 use soulshale_game::survival::{Difficulty, RespawnConfig};
@@ -162,11 +163,10 @@ pub fn force_load(
             }
             // `CommandResponseTracker` over the changed chunks.
             let mut changed = Vec::new();
-            let Level { chunks, forced, .. } = &mut *env.level;
             for x in min.x..=max.x {
                 for z in min.z..=max.z {
                     let pos = ChunkPos::new(x, z);
-                    if forced.set(chunks, pos, add) {
+                    if env.level.set_chunk_forced(pos, add) {
                         changed.push(pos);
                     }
                 }
@@ -247,7 +247,7 @@ fn wrap_degrees(v: f32) -> f32 {
 /// spawn and the clients (`/setworldspawn`, plugins' `world_set_spawn`).
 pub fn set_respawn(
     global: &Parts<'_>,
-    frame: &dyn crate::CommandFrame,
+    (frame, level): (&dyn crate::CommandFrame, Option<&Level>),
     dimension: &str,
     pos: BlockPos,
     yaw: f32,
@@ -294,6 +294,7 @@ pub fn set_respawn(
                 .dimensions
                 .world(dimension)
                 .unwrap_or(WorldId(0)),
+            level,
             &mut ev,
         );
     }
@@ -332,7 +333,27 @@ pub fn set_world_spawn(
     let (yaw, pitch) = (wrap_degrees(yaw), pitch.clamp(-90.0, 90.0));
     let dimension = dimension_name(env.global, source.world);
     let global = env.global;
-    set_respawn(global, env.frame, dimension, pos, yaw, pitch);
+    let level = env.level_ref(source.world);
+    set_respawn(
+        global,
+        (env.frame, level.as_deref()),
+        dimension,
+        pos,
+        yaw,
+        pitch,
+    );
+    // Paper: also the world's own spawn (`World.getSpawnLocation`); its save keeps it.
+    if global.world.level.separate_values() && source.world != WorldId(0) {
+        let spawn = soulshale_game::hooks::Place {
+            pos: [pos.x, pos.y, pos.z].map(f64::from),
+            yaw,
+            pitch,
+            world: None,
+        };
+        env.frame.run_in_world(source.world, move |w| {
+            w.level().own_spawn.set(Some(spawn));
+        });
+    }
     source.send_success(
         global,
         Component::translatable_args(
@@ -418,7 +439,7 @@ fn difficulty_name(difficulty: Difficulty) -> Component {
 
 /// `difficulty` without an argument: the difficulty and its id.
 pub fn difficulty_query(source: &CommandSource, global: &Parts<'_>) -> i32 {
-    let difficulty = global.world.level.difficulty();
+    let difficulty = global.world.values(source.world).difficulty();
     source.send_success(
         global,
         Component::translatable(
@@ -433,22 +454,20 @@ pub fn difficulty_query(source: &CommandSource, global: &Parts<'_>) -> i32 {
 /// `DifficultyCommand.setDifficulty` (`MinecraftServer.setDifficulty(difficulty, true)`).
 pub fn difficulty_set(
     source: &CommandSource,
-    global: &Parts<'_>,
+    (global, level): (&Parts<'_>, Option<&Level>),
     id: u8,
 ) -> Result<i32, CommandError> {
     let difficulty = Difficulty::from_id(i32::from(id));
-    if global.world.level.difficulty() == difficulty {
+    let values = global.world.values(source.world);
+    if values.difficulty() == difficulty {
         return Err(CommandError::new(
             "commands.difficulty.failure",
             vec![ErrArg::Component(Box::new(difficulty_name(difficulty)))],
         ));
     }
-    let previous = global.world.level.difficulty();
-    global.world.level.set_difficulty(difficulty);
-    global.roster.players.broadcast(
-        &crate::world_sync::change_difficulty(&global.world.level),
-        None,
-    );
+    let previous = values.difficulty();
+    global.world.level.set_difficulty(values, difficulty);
+    crate::world_sync::broadcast_difficulty(global, source.world);
     // `DIFFICULTY_CHANGE` (Paper's `WorldDifficultyChangeEvent`) of the source's world, by a
     // command.
     if source
@@ -466,7 +485,7 @@ pub fn difficulty_set(
             player,
             ..soulshale_game::hooks::Event::new(soulshale_game::hooks::EventKind::DifficultyChange)
         };
-        source.frame.fire_event(source.world, &mut ev);
+        source.frame.fire_event(source.world, level, &mut ev);
     }
     source.send_success(
         global,
@@ -592,8 +611,8 @@ impl Spot {
         y < max_height
             && !soulshale_game::block::is_liquid(state)
             && global.systems.game.in_tag(
-                "minecraft:block",
-                "minecraft:entities_can_teleport_to",
+                names::registry::BLOCK,
+                soulshale_data::tags::block::ENTITIES_CAN_TELEPORT_TO.name(),
                 state.block().name(),
             )
     }

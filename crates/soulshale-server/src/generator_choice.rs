@@ -7,6 +7,7 @@
 //! existing world, unless `generation.switch` is on (with a warning about the border between
 //! the old and the new chunks). A world whose plugin generator is missing does not start.
 
+use soulshale_data::names;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -72,7 +73,7 @@ pub(crate) fn bukkit_yml(server_dir: &Path, world: &str) -> Option<String> {
     if let Some(Ok(_)) = plugin_generator(&generator) {
         Some(generator)
     } else {
-        log::warn!("bukkit.yml: ignoring the generator {generator:?} of world {world}");
+        log::warn!("bukkit.yml: ignoring the generator of world {world}: it names no plugin");
         None
     }
 }
@@ -82,9 +83,9 @@ pub(crate) fn bukkit_yml(server_dir: &Path, world: &str) -> Option<String> {
 /// `<level>_<namespace>_<path>`, as Paper names it (the worlds of a `WorldCreator` key).
 pub(crate) fn bukkit_world_name(level_name: &str, dimension: &str) -> Option<String> {
     match dimension {
-        "minecraft:overworld" => Some(level_name.to_owned()),
-        "minecraft:the_nether" => Some(format!("{level_name}_nether")),
-        "minecraft:the_end" => Some(format!("{level_name}_the_end")),
+        names::dimension::OVERWORLD => Some(level_name.to_owned()),
+        names::dimension::THE_NETHER => Some(format!("{level_name}_nether")),
+        names::dimension::THE_END => Some(format!("{level_name}_the_end")),
         other => match other.split_once(':') {
             Some((namespace, path)) if namespace != "minecraft" => Some(format!(
                 "{level_name}_{namespace}_{}",
@@ -208,16 +209,17 @@ pub(crate) fn resolve(
 }
 
 /// The generator of the world `name` with the choice `record`: the named plugin generator, or
-/// `built_in` (the `chunk-generator` slot) with the record's engine. The world is never
-/// generated with another one: when the plugin generator is missing or creates none, an error,
-/// or with `keep` (an existing world loading at the start) a generator that generates nothing
+/// `built_in` (the `chunk-generator` slot) with the record's engine; the plugins' chunk
+/// populators run after its steps. The world is never generated with another one: when the
+/// plugin generator is missing or creates none, an error, or with `keep` (an existing world
+/// loading at the start) a generator that generates nothing
 /// ([`PluginHost::missing_generator`]), so the server starts and the world loads its saved
 /// chunks (#763).
 pub(crate) fn create(
     plugins: &PluginHost,
     built_in: &dyn ChunkGeneratorProvider,
     info: &WorldInfo,
-    name: &str,
+    name: (&str, u128),
     record: &GeneratorRecord,
     keep: bool,
 ) -> Result<Arc<dyn ChunkGenerator>, String> {
@@ -235,7 +237,9 @@ pub(crate) fn create(
                 format!("missing: {e}"),
             ))
         }
-        other => other,
+        other => other.map(|generator| {
+            crate::plugins::with_populators(generator, info, plugins.chunk_populators())
+        }),
     }
 }
 
@@ -243,7 +247,7 @@ fn create_strict(
     plugins: &PluginHost,
     built_in: &dyn ChunkGeneratorProvider,
     info: &WorldInfo,
-    name: &str,
+    name: (&str, u128),
     record: &GeneratorRecord,
 ) -> Result<Arc<dyn ChunkGenerator>, String> {
     match plugin_generator(&record.generator) {

@@ -7,6 +7,7 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use soulshale_data::names;
 use std::collections::BTreeMap;
 
 use soulshale_nbt::{Compound, List, Tag};
@@ -113,7 +114,7 @@ impl TimerQueue {
             .values()
             .map(|e| {
                 let (kind, id) = match &e.callback {
-                    TimerCallback::Function(id) => ("minecraft:function", id),
+                    TimerCallback::Function(id) => (names::command_argument_type::FUNCTION, id),
                     TimerCallback::FunctionTag(id) => ("minecraft:function_tag", id),
                 };
                 let callback = Compound::new()
@@ -135,6 +136,13 @@ impl TimerQueue {
     /// The queue of saved events, scheduled again in their order (`new TimerQueue(packed)`).
     pub fn from_nbt(data: &Compound) -> TimerQueue {
         let mut queue = TimerQueue::default();
+        queue.append(data);
+        queue.dirty = false;
+        queue
+    }
+
+    /// Schedules the saved events in `data` behind those there are.
+    pub fn append(&mut self, data: &Compound) {
         let events = match data.get("events") {
             Some(Tag::List(List(events))) => events.as_slice(),
             _ => &[],
@@ -160,10 +168,8 @@ impl TimerQueue {
                     continue;
                 }
             };
-            queue.schedule(&id, time, callback);
+            self.schedule(&id, time, callback);
         }
-        queue.dirty = false;
-        queue
     }
 }
 
@@ -333,7 +339,7 @@ impl WaypointIcon {
             Tag::String(
                 self.style
                     .clone()
-                    .unwrap_or_else(|| "minecraft:default".to_owned()),
+                    .unwrap_or_else(|| names::dispense_behavior::DEFAULT.to_owned()),
             ),
         );
         if let Some(color) = self.color {
@@ -361,7 +367,7 @@ impl WaypointIcon {
         let style = data
             .get("style")
             .and_then(Tag::as_str)
-            .filter(|s| *s != "minecraft:default")
+            .filter(|s| *s != names::dispense_behavior::DEFAULT)
             .map(str::to_owned);
         let color = match data.get("color") {
             Some(Tag::Int(c)) => Some(*c),

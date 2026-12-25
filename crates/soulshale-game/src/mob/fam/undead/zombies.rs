@@ -11,10 +11,12 @@
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::item::ids as items;
+use soulshale_data::names;
 use soulshale_world::entity::{Dimensions, EntityFlags, EntityId};
 
 use super::{Goal, HurtBy, Melee, State, goal, sound, state, state_mut};
 use crate::effect as effects;
+use crate::hooks::codes::effect_cause;
 use crate::item::{EquipmentSlot, ItemStack};
 use crate::mob::animal::Interaction;
 use crate::mob::common::{self, CommonGoal, MoveToBlock};
@@ -24,7 +26,7 @@ use crate::mob::goals::{self, MeleeKind};
 use crate::mob::nav::{self, MoveKind, NavKind};
 use crate::mob::{Environment, Kind, MobData, Tick, kinds, randompos};
 use crate::rules::{Difficulty, Rule};
-use crate::state::Level;
+use crate::state::{Entities, Level};
 
 mod conversion;
 mod finalize;
@@ -105,42 +107,44 @@ pub fn baby_speed(m: &mut MobData, baby: bool) {
 
 pub fn ambient_sound(m: &MobData) -> Option<&'static str> {
     Some(match m.kind {
-        Kind::Husk => "minecraft:entity.husk.ambient",
-        Kind::Frostbite => "minecraft:entity.frostbite.ambient",
-        Kind::Drowned if m.fluids.in_water() => "minecraft:entity.drowned.ambient_water",
-        Kind::Drowned => "minecraft:entity.drowned.ambient",
-        Kind::ZombieVillager => "minecraft:entity.zombie_villager.ambient",
+        Kind::Husk => names::sound_event::ENTITY_HUSK_AMBIENT,
+        Kind::Frostbite => names::sound_event::ENTITY_FROSTBITE_AMBIENT,
+        Kind::Drowned if m.fluids.in_water() => names::sound_event::ENTITY_DROWNED_AMBIENT_WATER,
+        Kind::Drowned => names::sound_event::ENTITY_DROWNED_AMBIENT,
+        Kind::ZombieVillager => names::sound_event::ENTITY_ZOMBIE_VILLAGER_AMBIENT,
         // `isAngry`: an anger end time is set (it is reset when the anger ends).
-        Kind::ZombifiedPiglin if m.anger_end > 0 => "minecraft:entity.zombified_piglin.angry",
-        Kind::ZombifiedPiglin => "minecraft:entity.zombified_piglin.ambient",
+        Kind::ZombifiedPiglin if m.anger_end > 0 => {
+            names::sound_event::ENTITY_ZOMBIFIED_PIGLIN_ANGRY
+        }
+        Kind::ZombifiedPiglin => names::sound_event::ENTITY_ZOMBIFIED_PIGLIN_AMBIENT,
         _ => return None,
     })
 }
 
 pub fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     match m.kind {
-        Kind::Husk => "minecraft:entity.husk.hurt",
-        Kind::Frostbite => "minecraft:entity.frostbite.hurt",
-        Kind::Drowned if m.fluids.in_water() => "minecraft:entity.drowned.hurt_water",
-        Kind::Drowned => "minecraft:entity.drowned.hurt",
-        Kind::ZombieVillager => "minecraft:entity.zombie_villager.hurt",
-        Kind::ZombifiedPiglin => "minecraft:entity.zombified_piglin.hurt",
+        Kind::Husk => names::sound_event::ENTITY_HUSK_HURT,
+        Kind::Frostbite => names::sound_event::ENTITY_FROSTBITE_HURT,
+        Kind::Drowned if m.fluids.in_water() => names::sound_event::ENTITY_DROWNED_HURT_WATER,
+        Kind::Drowned => names::sound_event::ENTITY_DROWNED_HURT,
+        Kind::ZombieVillager => names::sound_event::ENTITY_ZOMBIE_VILLAGER_HURT,
+        Kind::ZombifiedPiglin => names::sound_event::ENTITY_ZOMBIFIED_PIGLIN_HURT,
         // `Giant` keeps `Monster.getHurtSound`.
-        Kind::Giant => "minecraft:entity.hostile.hurt",
-        _ => "minecraft:entity.generic.hurt",
+        Kind::Giant => names::sound_event::ENTITY_HOSTILE_HURT,
+        _ => names::sound_event::ENTITY_GENERIC_HURT,
     }
 }
 
 pub fn death_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     match m.kind {
-        Kind::Husk => "minecraft:entity.husk.death",
-        Kind::Frostbite => "minecraft:entity.frostbite.death",
-        Kind::Drowned if m.fluids.in_water() => "minecraft:entity.drowned.death_water",
-        Kind::Drowned => "minecraft:entity.drowned.death",
-        Kind::ZombieVillager => "minecraft:entity.zombie_villager.death",
-        Kind::ZombifiedPiglin => "minecraft:entity.zombified_piglin.death",
-        Kind::Giant => "minecraft:entity.hostile.death",
-        _ => "minecraft:entity.generic.death",
+        Kind::Husk => names::sound_event::ENTITY_HUSK_DEATH,
+        Kind::Frostbite => names::sound_event::ENTITY_FROSTBITE_DEATH,
+        Kind::Drowned if m.fluids.in_water() => names::sound_event::ENTITY_DROWNED_DEATH_WATER,
+        Kind::Drowned => names::sound_event::ENTITY_DROWNED_DEATH,
+        Kind::ZombieVillager => names::sound_event::ENTITY_ZOMBIE_VILLAGER_DEATH,
+        Kind::ZombifiedPiglin => names::sound_event::ENTITY_ZOMBIFIED_PIGLIN_DEATH,
+        Kind::Giant => names::sound_event::ENTITY_HOSTILE_DEATH,
+        _ => names::sound_event::ENTITY_GENERIC_DEATH,
     }
 }
 
@@ -227,11 +231,15 @@ pub fn cold_variant_rules(
     reason: SpawnReason,
 ) -> bool {
     let can_spawn = monster_rules(kind, level, env, pos, random, reason);
-    if biome_is(level, pos, "minecraft:spawns_cold_variants_underground") {
+    if biome_is(
+        level,
+        pos,
+        soulshale_data::tags::biome::SPAWNS_COLD_VARIANTS_UNDERGROUND,
+    ) {
         return can_spawn;
     }
     let mut sky = BlockPos::new(pos.x, pos.y + 1, pos.z);
-    while level.block(sky).block().name() == "minecraft:powder_snow" {
+    while level.block(sky).block().name() == names::block::POWDER_SNOW {
         sky = BlockPos::new(sky.x, sky.y + 1, sky.z);
     }
     can_spawn
@@ -257,7 +265,7 @@ pub fn check_spawn_rules(
                 .block(BlockPos::new(pos.x, pos.y - 1, pos.z))
                 .block()
                 .name()
-                != "minecraft:nether_wart_block"
+                != names::block::NETHER_WART_BLOCK
         }
         _ => monster_rules(kind, level, env, pos, random, reason),
     }
@@ -281,7 +289,11 @@ fn drowned_spawn_rules(
     if can_spawn && (is_spawner(reason) || reason == SpawnReason::Reinforcement) {
         return true;
     }
-    let frequent = biome_is(level, pos, "minecraft:more_frequent_drowned_spawns");
+    let frequent = biome_is(
+        level,
+        pos,
+        soulshale_data::tags::biome::MORE_FREQUENT_DROWNED_SPAWNS,
+    );
     if frequent {
         random.next_int_bounded(15) == 0 && can_spawn
     } else {
@@ -290,7 +302,7 @@ fn drowned_spawn_rules(
 }
 
 /// Whether the biome at `pos` is in a tag (with the installed spawn table).
-pub fn biome_is(level: &Level, pos: BlockPos, tag: &str) -> bool {
+pub fn biome_is(level: &Level, pos: BlockPos, tag: soulshale_data::tags::BiomeTag) -> bool {
     crate::mob::spawn::biome_at(level, pos).is_some_and(|b| b.is(tag))
 }
 
@@ -313,7 +325,7 @@ pub fn init(m: &mut MobData) {
             )
             .next_int_bounded(i32::try_from(professions).unwrap_or(1).max(1));
             let plains = soulshale_data::registry::VILLAGER_TYPE
-                .id("minecraft:plains")
+                .id(names::villager_type::PLAINS)
                 .unwrap_or(0);
             let z = zs_mut(m);
             z.villager_type = plains;
@@ -529,8 +541,7 @@ pub fn move_control(t: &mut Tick<'_, '_>) -> bool {
         return false;
     }
     let target_higher = t
-        .mob_ref()
-        .target
+        .target()
         .and_then(|id| t.other(id))
         .is_some_and(|o| o.pos.y > t.pos().y);
     if wants_to_swim(t) && t.mob_ref().fluids.in_water() {
@@ -628,7 +639,7 @@ pub fn drowned_throw_trident(t: &mut Tick<'_, '_>, target: EntityId, _power: f32
         uncertainty,
     );
     let pitch = 1.0 / (t.mob().random.next_float() * 0.4 + 0.8);
-    sound(t, "minecraft:entity.drowned.shoot", 1.0, pitch);
+    sound(t, names::sound_event::ENTITY_DROWNED_SHOOT, 1.0, pitch);
 }
 
 /// `closeToNextPos`: the path's target is within 2 blocks.
@@ -685,7 +696,12 @@ fn piglin_server_ai_step(t: &mut Tick<'_, '_>) {
             if z.first_anger_sound_in == 0 {
                 let volume = 2.0;
                 let pitch = crate::mob::combat::voice_pitch(t.mob()) * 1.8;
-                sound(t, "minecraft:entity.zombified_piglin.angry", volume, pitch);
+                sound(
+                    t,
+                    names::sound_event::ENTITY_ZOMBIFIED_PIGLIN_ANGRY,
+                    volume,
+                    pitch,
+                );
             }
         }
     } else if zs(t.mob_ref()).is_some_and(|z| z.speed_bonus) {
@@ -722,11 +738,14 @@ fn alert_others(t: &mut Tick<'_, '_>, target: EntityId) {
         if id == t.id {
             continue;
         }
-        if let Some(m) = t.ents.mob_mut(id)
-            && m.kind == Kind::ZombifiedPiglin
-            && m.target.is_none()
-        {
-            crate::mob::goals::assign_target(m, Some(target));
+        let alerted = t
+            .ents
+            .mob(id)
+            .is_some_and(|m| m.kind == Kind::ZombifiedPiglin)
+            && !goals::has_target(t.ents, t.env.difficulty, id)
+            && !crate::mob::attack::is_allied(t.ents, t.env, id, target);
+        if alerted {
+            goals::alert_other(t, id, target);
         }
     }
     t.cx.ids = ids;
@@ -800,7 +819,7 @@ pub fn reinforcements(h: &mut Hurt<'_, '_>) {
     let kind = m.kind;
     let Some(target) = m
         .target
-        .filter(|&id| crate::mob::goals::valid_for_others(h.ents, id))
+        .filter(|_| goals::has_target(h.ents, h.env.difficulty, h.target))
         .or_else(|| super::living_cause(h, &source))
     else {
         return;
@@ -863,7 +882,7 @@ pub fn reinforcements(h: &mut Hurt<'_, '_>) {
         }
         // `setTarget`: `asValidTarget` drops a creative or spectator attacker.
         if crate::mob::goals::valid_for_others(h.ents, target) {
-            crate::mob::goals::assign_target(&mut new, Some(target));
+            crate::mob::goals::assign_target(&mut new, false, Some(target));
         }
         let mut ctx = SpawnContext::at(h.level, spawn, SpawnReason::Reinforcement);
         kinds::finalize_spawn(h.level.game_data(), &mut new, &mut ctx, h.env.random);
@@ -881,7 +900,7 @@ pub fn reinforcements(h: &mut Hurt<'_, '_>) {
         let id = crate::mob::spawn(h.ents, h.level.network_ids(), uuid, at, rot, new);
         let parent = h.ents.store.get(h.target).map_or(0, |e| e.uuid());
         if !h.spawned(id, crate::hooks::codes::spawn_reason::REINFORCEMENT, parent) {
-            break;
+            return;
         }
         super::spawn_extras(
             h.ents,
@@ -896,8 +915,10 @@ pub fn reinforcements(h: &mut Hurt<'_, '_>) {
             z.caller_charge = true;
             z.refresh_reinforcement();
         }
-        break;
+        return;
     }
+    // No place was free: the created zombie took its entity id all the same.
+    let _ = h.level.network_ids().next();
 }
 
 /// `SpawnPlacements.isSpawnPositionOk` of a zombie kind (in water for drowned).
@@ -955,7 +976,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         return Interaction::Pass;
     };
     if m.kind != Kind::ZombieVillager
-        || crate::item::item_id(ix.stack).name() != "minecraft:golden_apple"
+        || crate::item::item_id(ix.stack).name() != names::item::GOLDEN_APPLE
     {
         return Interaction::Pass;
     }
@@ -964,40 +985,94 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
     }
     crate::mob::animal::use_item(ix.ents, ix.player, ix.hand);
     let starter = ix.ents.store.get(ix.player).map(|e| e.uuid());
-    let difficulty = ix.env.difficulty;
     let Some(m) = ix.ents.mob_mut(ix.target) else {
         return Interaction::Success;
     };
     let time = m.random.next_int_bounded(2401) + 3600;
-    start_curing(ix.level.game_data(), m, starter, time, difficulty);
-    crate::mob::animal::entity_event(ix.ents, ix.env, ix.target, 16);
-    if let Some(mut e) = ix.ents.store.get_mut(ix.target) {
-        e.mark_data_dirty();
-    }
+    let mut t = Tick {
+        level: ix.level,
+        ents: ix.ents,
+        env: ix.env,
+        cx: ix.cx,
+        id: ix.target,
+    };
+    start_curing(&mut t, starter, time);
     Interaction::Success
 }
 
-/// `startConverting`: weakness goes, strength for the cure time.
-fn start_curing(
-    data: Option<&soulshale_gamedata::GameData>,
-    m: &mut MobData,
-    starter: Option<u128>,
-    time: i32,
-    difficulty: Difficulty,
-) {
+/// `ZombieVillager.startConverting`: weakness goes, strength for the cure time (Bukkit's
+/// `EntityPotionEffectEvent` with the cause `CONVERSION` for each), and the clients hear it.
+pub fn start_curing(t: &mut Tick<'_, '_>, starter: Option<u128>, time: i32) {
+    let Some(m) = t
+        .ents
+        .mob_mut(t.id)
+        .filter(|m| m.kind == Kind::ZombieVillager)
+    else {
+        return;
+    };
+    set_curing(m, starter, time);
+    let id = t.id;
+    cure_effects(t.level.game_data(), t.ents, id);
+    crate::mob::animal::entity_event(t.ents, t.env, id, 16);
+    if let Some(mut e) = t.ents.store.get_mut(id) {
+        e.mark_data_dirty();
+    }
+}
+
+/// Paper's `setConversionTime` below 0: the cure stops and its strength goes.
+pub fn stop_curing(ents: &mut Entities, id: EntityId) {
+    let Some(m) = ents.mob_mut(id).filter(|m| m.kind == Kind::ZombieVillager) else {
+        return;
+    };
+    let z = zs_mut(m);
+    z.curing = false;
+    z.cure_time = -1;
+    z.cure_starter = None;
+    let strength = effects::MobEffect::STRENGTH;
+    effects::living::remove_detached_by(ents, id, strength, effect_cause::CONVERSION);
+    if let Some(mut e) = ents.store.get_mut(id) {
+        e.mark_data_dirty();
+    }
+}
+
+fn set_curing(m: &mut MobData, starter: Option<u128>, time: i32) {
     let z = zs_mut(m);
     z.cure_starter = starter;
     z.cure_time = time;
     z.curing = true;
+}
+
+/// The effects of `startConverting` on the zombie villager `id` being cured, in the world.
+/// The strength's level is always 0 (`Math.min(difficulty.getId() - 1, 0)`).
+pub fn cure_effects(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    id: EntityId,
+) {
+    let Some(time) = ents.mob(id).and_then(cure_time) else {
+        return;
+    };
+    let cause = effect_cause::CONVERSION;
+    effects::living::remove_detached_by(ents, id, effects::MobEffect::WEAKNESS, cause);
+    let strength = effects::EffectInstance::new(effects::MobEffect::STRENGTH, time, 0);
+    effects::living::add_detached_by(data, ents, id, strength, None, cause);
+}
+
+/// [`cure_effects`] of one that loads: it is in no world yet, so no plugin hears of it.
+pub fn loaded_cure_effects(m: &mut MobData) {
+    let Some(time) = cure_time(m) else {
+        return;
+    };
     m.effects.remove(effects::MobEffect::WEAKNESS);
-    // `Math.min(difficulty.getId() - 1, 0)`: level 0 (no zombie villagers in peaceful).
-    let _ = difficulty;
-    let amplifier = 0;
-    effects::living::add_to_mob(
-        data,
-        m,
-        effects::EffectInstance::new(effects::MobEffect::STRENGTH, time, amplifier),
-    );
+    let strength = effects::EffectInstance::new(effects::MobEffect::STRENGTH, time, 0);
+    effects::living::add_to_mob(None, m, strength);
+}
+
+/// The ticks left of a zombie villager's cure, `None` for others.
+pub fn cure_time(m: &MobData) -> Option<i32> {
+    zs(m)
+        .filter(|z| m.kind == Kind::ZombieVillager && z.curing)
+        .map(|z| z.cure_time)
 }
 
 /// `ZombieVillager.removeWhenFarAway`: not while curing or with trade experience.
@@ -1010,7 +1085,7 @@ pub fn pick_up_items(t: &mut Tick<'_, '_>) {
     // `Zombie.canHoldItem`: a baby riding something takes no eggs.
     let riding_baby = t.mob_ref().baby && t.ents.vehicle_of(t.id).is_some();
     let rules = match (t.mob_ref().kind, riding_baby) {
-        (Kind::Giant, _) => return,
+        (Kind::Giant, _) => return equipment::pick_up_any(t),
         (Kind::Drowned, false) => PickupRules {
             wants: |d, _, s| {
                 zombie_wants(d, false, s) && !in_tag(d, s, soulshale_data::tags::item::SPEARS)
@@ -1074,7 +1149,7 @@ fn zombie_wants(
     riding_baby: bool,
     s: &ItemStack,
 ) -> bool {
-    crate::item::item_id(s).name() != "minecraft:glow_ink_sac"
+    crate::item::item_id(s).name() != names::item::GLOW_INK_SAC
         && zombie_can_hold(data, riding_baby, s)
 }
 

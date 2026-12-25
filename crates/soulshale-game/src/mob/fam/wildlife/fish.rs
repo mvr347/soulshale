@@ -10,6 +10,7 @@
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::{EntityFlags, EntityId};
 
@@ -139,7 +140,11 @@ pub(super) fn finalize_spawn_own(m: &mut MobData) {
 /// `AbstractSchoolingFish.finalizeSpawn`: the first member of a spawn group leads it (its
 /// group data names it), the later ones follow it ([`school_leader`]); then the variant of
 /// tropical fish.
-pub(super) fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+pub(super) fn finalize_spawn(
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+    random: &mut crate::mob::fam::SpawnRandom,
+) {
     use crate::mob::fam::GroupData;
     if !is_schooling(m.kind) {
         return;
@@ -158,8 +163,8 @@ pub(super) fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
     } = ctx.group
     {
         v
-    } else if m.random.next_float() < 0.9 {
-        let i = usize::try_from(m.random.next_int_bounded(22)).unwrap_or(0);
+    } else if random.next_float() < 0.9 {
+        let i = usize::try_from(random.next_int_bounded(22)).unwrap_or(0);
         let v = common_variant(i);
         // `new TropicalFishGroupData(this, variant)`: this fish leads the next ones.
         ctx.group = GroupData::School {
@@ -169,9 +174,9 @@ pub(super) fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
         v
     } else {
         st_mut(m).is_school = false;
-        let p = usize::try_from(m.random.next_int_bounded(12)).unwrap_or(0);
-        let base = m.random.next_int_bounded(16);
-        let color = m.random.next_int_bounded(16);
+        let p = usize::try_from(random.next_int_bounded(12)).unwrap_or(0);
+        let base = random.next_int_bounded(16);
+        let color = random.next_int_bounded(16);
         pack_variant(PATTERNS[p], base, color)
     };
     st_mut(m).variant = variant;
@@ -223,7 +228,7 @@ pub(super) fn tropical_rules(level: &Level, pos: BlockPos) -> bool {
         && (crate::mob::fam::undead::zombies::biome_is(
             level,
             pos,
-            "minecraft:allows_tropical_fish_spawns_at_any_height",
+            soulshale_data::tags::biome::ALLOWS_TROPICAL_FISH_SPAWNS_AT_ANY_HEIGHT,
         ) || surface_water_rules(level, pos))
 }
 
@@ -244,10 +249,10 @@ pub(super) fn flop(t: &mut Tick<'_, '_>) {
         core.set_flags(EntityFlags::HAS_IMPULSE, true);
     }
     let sound = match t.mob_ref().kind {
-        Kind::Cod => "minecraft:entity.cod.flop",
-        Kind::Salmon => "minecraft:entity.salmon.flop",
-        Kind::Pufferfish => "minecraft:entity.puffer_fish.flop",
-        _ => "minecraft:entity.tropical_fish.flop",
+        Kind::Cod => names::sound_event::ENTITY_COD_FLOP,
+        Kind::Salmon => names::sound_event::ENTITY_SALMON_FLOP,
+        Kind::Pufferfish => names::sound_event::ENTITY_PUFFER_FISH_FLOP,
+        _ => names::sound_event::ENTITY_TROPICAL_FISH_FLOP,
     };
     let id = t.id;
     combat::mob_sound(t.ents, t.env, id, sound);
@@ -554,8 +559,8 @@ fn set_puff_state(t: &mut Tick<'_, '_>, state: i32) {
 /// The puff state step of `Pufferfish.tick`: the counters advance; returns the new state and
 /// its sound when the state changes.
 pub(crate) fn puff_transition(s: &mut super::State) -> Option<(i32, &'static str)> {
-    const UP: &str = "minecraft:entity.puffer_fish.blow_up";
-    const OUT: &str = "minecraft:entity.puffer_fish.blow_out";
+    const UP: &str = names::sound_event::ENTITY_PUFFER_FISH_BLOW_UP;
+    const OUT: &str = names::sound_event::ENTITY_PUFFER_FISH_BLOW_OUT;
     let mut change = None;
     if s.inflate_counter > 0 {
         if s.puff_state == 0 {
@@ -632,7 +637,12 @@ pub(super) fn puffer_ai_step(t: &mut Tick<'_, '_>) {
                 Some(me),
             );
             if !is_player {
-                crate::mob::kinds::play_sound(t, "minecraft:entity.puffer_fish.sting", 1.0, 1.0);
+                crate::mob::kinds::play_sound(
+                    t,
+                    names::sound_event::ENTITY_PUFFER_FISH_STING,
+                    1.0,
+                    1.0,
+                );
             } else if !t.mob_ref().silent {
                 // `ClientboundGameEventPacket.PUFFER_FISH_STING` to the stung player.
                 t.env.out.push(crate::output::Effect::To {
@@ -653,10 +663,10 @@ pub(super) fn puffer_ai_step(t: &mut Tick<'_, '_>) {
 /// The bucket item of a fish kind.
 fn bucket_item(kind: Kind) -> &'static str {
     match kind {
-        Kind::Cod => "minecraft:cod_bucket",
-        Kind::Salmon => "minecraft:salmon_bucket",
-        Kind::Pufferfish => "minecraft:pufferfish_bucket",
-        _ => "minecraft:tropical_fish_bucket",
+        Kind::Cod => names::item::COD_BUCKET,
+        Kind::Salmon => names::item::SALMON_BUCKET,
+        Kind::Pufferfish => names::item::PUFFERFISH_BUCKET,
+        _ => names::item::TROPICAL_FISH_BUCKET,
     }
 }
 
@@ -679,16 +689,25 @@ pub(super) fn bucket_stack(m: &MobData, flags: soulshale_world::entity::EntityFl
     let s = st(m);
     match m.kind {
         Kind::Salmon => {
-            if let Some(id) = component("minecraft:salmon/size") {
+            if let Some(id) = component(names::data_component_type::SALMON_SIZE) {
                 stack.set_component(id, varint_value(s.variant));
             }
         }
         Kind::TropicalFish => {
             let v = s.variant;
             for (name, value) in [
-                ("minecraft:tropical_fish/pattern", v & 0xFFFF),
-                ("minecraft:tropical_fish/base_color", v >> 16 & 0xFF),
-                ("minecraft:tropical_fish/pattern_color", v >> 24 & 0xFF),
+                (
+                    names::data_component_type::TROPICAL_FISH_PATTERN,
+                    v & 0xFFFF,
+                ),
+                (
+                    names::data_component_type::TROPICAL_FISH_BASE_COLOR,
+                    v >> 16 & 0xFF,
+                ),
+                (
+                    names::data_component_type::TROPICAL_FISH_PATTERN_COLOR,
+                    v >> 24 & 0xFF,
+                ),
             ] {
                 if let Some(id) = component(name) {
                     stack.set_component(id, varint_value(value));
@@ -702,7 +721,7 @@ pub(super) fn bucket_stack(m: &MobData, flags: soulshale_world::entity::EntityFl
 
 /// `AbstractFish.mobInteract`: `Bucketable.bucketMobPickup` with a water bucket.
 pub(super) fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
-    if crate::item::item_id(ix.stack).name() != "minecraft:water_bucket" {
+    if crate::item::item_id(ix.stack).name() != names::item::WATER_BUCKET {
         return Interaction::Pass;
     }
     let Some(m) = ix.ents.mob(ix.target).filter(|m| m.is_alive()) else {
@@ -725,7 +744,7 @@ pub(super) fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
             ix.env.out,
             None,
             pos,
-            "minecraft:item.bucket.fill_fish",
+            names::sound_event::ITEM_BUCKET_FILL_FISH,
             source,
             1.0,
             1.0,
@@ -736,7 +755,7 @@ pub(super) fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
     fill_held_unlimited(ix.ents, ix.env, ix.player, ix.hand, bucket);
     crate::mob::tame::drop_leash(ix.ents, ix.env, ix.target, true);
     if let Some(m) = ix.ents.mob_mut(ix.target) {
-        m.removed = true;
+        m.remove_for(crate::gameplay_actions::remove_cause::PICKUP);
     }
     ix.cx.discarded.push(ix.target);
     Interaction::Success
@@ -800,9 +819,11 @@ mod school_tests {
     #[test]
     fn spawn_group_follows_its_first_member() {
         let mut ctx = SpawnContext::simple(Difficulty::Normal, SpawnReason::Natural);
+        let mut random =
+            crate::mob::fam::SpawnRandom::Legacy(soulshale_base::random::LegacyRandom::new(1));
         let mut first = MobData::new(Kind::Cod, 1);
         let before = ctx.group;
-        finalize_spawn(&mut first, &mut ctx);
+        finalize_spawn(&mut first, &mut ctx, &mut random);
         assert_eq!(school_leader(Kind::Cod, before), None);
         assert_eq!(
             ctx.group,
@@ -814,7 +835,7 @@ mod school_tests {
         ctx.group_index = 1;
         let mut second = MobData::new(Kind::Cod, 2);
         let before = ctx.group;
-        finalize_spawn(&mut second, &mut ctx);
+        finalize_spawn(&mut second, &mut ctx, &mut random);
         assert_eq!(school_leader(Kind::Cod, before), Some(0));
         assert_eq!(school_leader(Kind::Pufferfish, before), None);
         let mut ents = crate::state::Entities::default();

@@ -60,7 +60,7 @@ changes are immediate.
   `mob_creeper_explode`, `mob_enderman_teleport`.
 
 This shape (read-only world plus a queue of changes) is what read-only parallel phases and
-region mode need. Do not hand an entity tick `&mut Level`.
+parallel chunk ticks need. Do not hand an entity tick `&mut Level`.
 
 ## Rule 2: synchronous chunk loads block the tick
 
@@ -77,8 +77,13 @@ region mode need. Do not hand an entity tick `&mut Level`.
   chunks instead of generating them while the End's tick waits.
 - Making the wait cheaper (priority for the chunk's jobs, the waiting thread running them) is
   allowed and changes nothing in the game.
+- While a tick waits, the steps the chunk needs go before all other chunk work and the rest
+  waits (`ChunkSystem::want`, `Jobs::Wanted`): in the usual order the chunk comes last, after
+  everything the players' views still miss.
+  A wait that finds nothing to run for about half a second runs all jobs again.
 - Counter: `Chunks::sync_loads` (count and time waited); every load is logged at debug level
-  with its chunk and wait, and a world with loads in the last minute logs one info line.
+  with its chunk and wait, and a world with loads in the last minute logs one debug line
+  (Paper prints neither; `/soul profile` shows the loads).
 - Scenarios: `redstone_border_chunk_load` (the `unknown` ticket keeps the chunk for one tick
   and a second read resets it), `falling_block_lazy_chunk`, `chunk_unknown_ticket_reads`
   (chunks written before `/forceload remove` stay accessible a tick longer).

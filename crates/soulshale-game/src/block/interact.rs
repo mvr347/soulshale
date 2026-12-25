@@ -4,6 +4,7 @@
 //! copper golem statues (`CopperGolemStatueBlock`).
 
 use crate::actions::{BlockNbt, Game, Spawn};
+use soulshale_data::names;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction, Vec3};
@@ -155,7 +156,7 @@ fn flower_pot_use_item_on(
     }
     level.set_block_and_update(pos, pot.default_state());
     level.game_event_at(Some(ctx.player), events().block_change, pos);
-    level.award_stat(ctx.player, Stat::custom_named("minecraft:pot_flower"), 1);
+    level.award_stat(ctx.player, crate::stats::custom::POT_FLOWER, 1);
     if !ctx.infinite {
         stack.shrink(1);
     }
@@ -281,7 +282,7 @@ fn pumpkin_use_item_on(
         Direction::North => (0, -1),
         _ => (0, 0),
     };
-    let seeds_list = interact_loot(level, "minecraft:carve/pumpkin", state);
+    let seeds_list = interact_loot(level, names::loot_table::CARVE_PUMPKIN, state);
     let Some(seeds_list) = shear_block_event(level, state, pos, ctx, stack, seeds_list) else {
         return ItemInteraction::Done(Interaction::Pass);
     };
@@ -371,7 +372,11 @@ pub fn cave_vines_use(
     if !state.flag(BERRIES) {
         return Interaction::Pass;
     }
-    let harvest = interact_loot(level, "minecraft:harvest/cave_vine", state);
+    let picked = state.set(BERRIES, false);
+    if source.is_some_and(|s| !crate::hook_events::change_block_in(level, s, pos, picked)) {
+        return Interaction::Success;
+    }
+    let harvest = interact_loot(level, names::loot_table::HARVEST_CAVE_VINE, state);
     let Some(harvest) = harvest_event(level, source, hand, pos, harvest) else {
         return Interaction::Pass;
     };
@@ -427,7 +432,7 @@ fn sweet_berry_use_without_item(
     if state.get(AGE).unwrap_or(0) <= 1 {
         return Interaction::Pass;
     }
-    let harvest = interact_loot(level, "minecraft:harvest/sweet_berry_bush", state);
+    let harvest = interact_loot(level, names::loot_table::HARVEST_SWEET_BERRY_BUSH, state);
     let hand = u32::from(!ctx.main_hand);
     let Some(harvest) = harvest_event(level, Some(ctx.player), hand, pos, harvest) else {
         return Interaction::Pass;
@@ -478,8 +483,11 @@ fn dragon_egg_teleport(level: &mut Level, state: BlockState, pos: BlockPos) {
             // `BlockUtil.packDifferenceInPosition(pos, testPos, 16, 8, 16)`.
             let packed = ((dx + 16) & 0xFF) << 16 | ((dy + 8) & 0xFF) << 8 | ((dz + 16) & 0xFF);
             level.level_event(None, 2015, pos, packed);
-            level.set_block(test, state, update::CLIENTS);
-            level.remove_block(pos, false);
+            // One egg in both places: plugin writes wait until the old one is gone.
+            level.while_moving_items(|level| {
+                level.set_block(test, state, update::CLIENTS);
+                level.remove_block(pos, false);
+            });
             return;
         }
     }
@@ -526,6 +534,14 @@ fn statue_use_item_on(
         }
         return ItemInteraction::Pass;
     }
+    // `Pose.getNextPose`: standing, sitting, running, star, then standing again.
+    let pose = state.index_of(COPPER_GOLEM_POSE).unwrap_or(0);
+    let next = state
+        .with_index(COPPER_GOLEM_POSE, (pose + 1) % 4)
+        .unwrap_or(state);
+    if !crate::hook_events::change_block_in(level, ctx.player, pos, next) {
+        return ItemInteraction::Pass;
+    }
     level.play_block_sound(
         None,
         pos,
@@ -534,11 +550,6 @@ fn statue_use_item_on(
         1.0,
         1.0,
     );
-    // `Pose.getNextPose`: standing, sitting, running, star, then standing again.
-    let pose = state.index_of(COPPER_GOLEM_POSE).unwrap_or(0);
-    let next = state
-        .with_index(COPPER_GOLEM_POSE, (pose + 1) % 4)
-        .unwrap_or(state);
     level.set_block_and_update(pos, next);
     level.game_event_at(Some(ctx.player), events().block_change, pos);
     ItemInteraction::Done(Interaction::Success)

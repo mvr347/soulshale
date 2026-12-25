@@ -3,6 +3,7 @@
 
 use soulshale_base::jcast;
 use soulshale_data::block::property::{EYE, LIT, WATERLOGGED};
+use soulshale_data::names;
 
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
 use soulshale_config::GameMode;
@@ -22,10 +23,12 @@ use crate::player::world::PlayLevel;
 use crate::stats::{Stat, custom};
 
 mod block_effects;
+mod click;
 mod creative;
 mod dig_events;
 pub(crate) mod item_use;
 
+pub(crate) use click::resync;
 pub(crate) use item_use::{flush_equips, on_equip_item};
 mod wear;
 use wear::hurt_and_break;
@@ -36,7 +39,7 @@ mod placing;
 mod use_on;
 pub use drops::*;
 
-use crate::hooks::stat_events;
+use crate::hooks::{Click, stat_events};
 pub use soulshale_gamedata::GameData;
 
 /// The acting player.
@@ -90,9 +93,9 @@ pub struct Actor {
 
 /// The mining attributes [`destroy_progress`] reads, in the order of [`OwnMining`].
 pub(super) const MINING_ATTRIBUTES: [&str; 3] = [
-    "minecraft:mining_efficiency",
-    "minecraft:block_break_speed",
-    "minecraft:submerged_mining_speed",
+    names::attribute::MINING_EFFICIENCY,
+    names::attribute::BLOCK_BREAK_SPEED,
+    names::attribute::SUBMERGED_MINING_SPEED,
 ];
 
 /// Per mining attribute (`mining_efficiency`, `block_break_speed`, `submerged_mining_speed`):
@@ -150,8 +153,8 @@ pub fn interaction_ranges(
         item::attribute_value(base, &modifiers, 0.0, 64.0)
     };
     (
-        range("minecraft:block_interaction_range", 4.5, 0.5),
-        range("minecraft:entity_interaction_range", 3.0, 2.0),
+        range(names::attribute::BLOCK_INTERACTION_RANGE, 4.5, 0.5),
+        range(names::attribute::ENTITY_INTERACTION_RANGE, 3.0, 2.0),
     )
 }
 
@@ -218,6 +221,12 @@ pub struct PlayContext<'a> {
     pub advancements: Option<&'a mut crate::advancements::PlayerAdvancements>,
     /// The connection fields available to plugins during this action.
     pub connection: Option<crate::hooks::LentConnection>,
+    /// Where menu handlers teleported the player during this action: its entity is there, the
+    /// packet handler tells the connection ([`super::acting::apply_moves`]).
+    pub moved: Vec<crate::hooks::Place>,
+    /// What happened to the player's connection while the player stood in the level for a
+    /// command, for the packet handler to take over before [`Self::moved`].
+    pub stood: Option<Box<crate::state::acting::Stood>>,
 }
 
 pub(crate) struct PacketMotion<'a> {
@@ -227,6 +236,20 @@ pub(crate) struct PacketMotion<'a> {
 }
 
 impl<'a> PlayContext<'a> {
+    /// `CRAFT_PREPARE` of the player's 2 × 2 crafting result computed since the last flush,
+    /// its handlers reading the player's world ([`Self::hook_world`]).
+    pub fn craft_prepare_event(&mut self) {
+        let new = self.inventory.craft_prepared(
+            Some(self.data),
+            self.hooks,
+            self.hook_world(),
+            self.actor.uuid,
+        );
+        if let Some(new) = new {
+            self.inventory.set_craft_prepared(new);
+        }
+    }
+
     /// What plugins may read during the hooks of this player's action: the level and the
     /// player's own inventory (out of the level while its packets are handled).
     pub fn hook_world(&self) -> crate::hooks::HookWorld<'_> {
@@ -242,7 +265,8 @@ impl<'a> PlayContext<'a> {
                         survival,
                         game_mode: self.actor.game_mode,
                         selected: self.inventory.selected,
-                        connection,
+                        on_ground: Some(self.actor.on_ground),
+                        connection: connection.seen,
                         stats: self
                             .stats
                             .as_ref()
@@ -252,9 +276,157 @@ impl<'a> PlayContext<'a> {
             ))
     }
 
+    /// Runs `f` with the player's living data in its level, where the handlers of the level's
+    /// and the open menu's events read and change it ([`super::acting`]): `f` has no
+    /// [`Self::survival`], [`Self::stats`] and [`Self::recipe_book`] then. Without a listener
+    /// `f` runs as it is.
+    pub(crate) fn acting<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let hooks = self.hooks;
+        self.acting_where(|level, id| super::acting::wanted(level, hooks, id), f)
+    }
+
+    fn acting_where<R>(
+        &mut self,
+        wanted: impl FnOnce(&crate::level::Level, soulshale_world::entity::EntityId) -> bool,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let (Some(entity), Some(connection)) = (self.actor.entity, self.connection) else {
+            return f(self);
+        };
+        if !self
+            .level
+            .level()
+            .is_some_and(|level| wanted(level, entity))
+        {
+            return f(self);
+        }
+        let Some(survival) = self.survival.take() else {
+            return f(self);
+        };
+        let mut living = super::acting::Living {
+            entity,
+            uuid: self.actor.uuid,
+            survival,
+            stats: self.stats.take().map(std::cell::RefCell::into_inner),
+            recipe_book: self.recipe_book.take(),
+            advancements: self.advancements.take(),
+            game_mode: self.actor.game_mode,
+            selected: self.inventory.selected,
+            on_ground: Some(self.actor.on_ground),
+            connection,
+            moved: std::mem::take(&mut self.moved),
+            stood: self.stood.take(),
+        };
+        if let Some(level) = self.level.level_mut() {
+            living.lend(level);
+        }
+        let result = f(self);
+        let changed = self.level.level_mut().and_then(|level| living.back(level));
+        self.survival = Some(living.survival);
+        self.stats = living.stats.map(std::cell::RefCell::new);
+        self.recipe_book = living.recipe_book;
+        self.advancements = living.advancements;
+        if let Some(changed) = changed {
+            self.handlers_changed(changed);
+        }
+        result
+    }
+
+    /// [`Self::acting`] for what works on the level alone: its events' handlers read the
+    /// player's inventory there too.
+    pub(crate) fn lend_level<R>(&mut self, f: impl FnOnce(&mut dyn PlayLevel) -> R) -> R {
+        self.acting(|ctx| ctx.with_inventory(f))
+    }
+
+    /// [`Self::lend_level`] while another player acts in a handler of this one's event: what
+    /// that fires is not known, so this player is there for any listener.
+    pub(crate) fn lend_level_to_other<R>(&mut self, f: impl FnOnce(&mut dyn PlayLevel) -> R) -> R {
+        self.acting_where(super::acting::vacant, |ctx| ctx.with_inventory(f))
+    }
+
+    fn with_inventory<R>(&mut self, f: impl FnOnce(&mut dyn PlayLevel) -> R) -> R {
+        let lent = self.level.level_mut().is_some_and(|level| {
+            crate::hooks::acting::lend_inventory(self.inventory, level, false)
+        });
+        let result = f(self.level);
+        if lent && let Some(level) = self.level.level_mut() {
+            crate::hooks::acting::return_inventory(self.inventory, level);
+        }
+        result
+    }
+
+    fn handlers_changed(&mut self, changed: super::acting::Changed) {
+        self.connection = Some(changed.connection);
+        if let Some(stood) = changed.stood {
+            self.stood = Some(stood);
+            self.stood_in();
+        }
+        if changed.game_mode != self.actor.game_mode {
+            self.actor.game_mode = changed.game_mode;
+            if let Some(survival) = self.survival.as_deref() {
+                self.actor.abilities = survival.abilities;
+            }
+        }
+        if let Some(place) = changed.moved.last() {
+            self.actor.pos = place.vec();
+            self.actor.y_rot = place.yaw;
+            self.actor.x_rot = place.pitch;
+            self.level.actor_moved(self.actor.pos);
+        }
+        self.moved = changed.moved;
+    }
+
+    /// The player as a command left it when it stood in the level.
+    fn stood_in(&mut self) {
+        let Some((level, id)) = self.entity_in_level() else {
+            return;
+        };
+        let (Some(entity), Some(survival)) =
+            (level.entities.store.get(id), self.survival.as_deref())
+        else {
+            return;
+        };
+        let game_mode = self.actor.game_mode;
+        let level = self.actor.permission_level;
+        let inventory = &*self.inventory;
+        self.actor = Actor {
+            respawn_here: self.actor.respawn_here,
+            leads_mobs: self.actor.leads_mobs,
+            ..super::player_actor(
+                Some(self.data),
+                &entity,
+                game_mode,
+                survival,
+                inventory,
+                level,
+            )
+        };
+        self.level.actor_moved(self.actor.pos);
+    }
+
+    /// The player's advancements, here or in its level ([`Self::acting`]).
+    fn advancements(&mut self) -> Option<&mut crate::advancements::PlayerAdvancements> {
+        if let Some(advancements) = self.advancements.as_deref_mut() {
+            return Some(advancements);
+        }
+        let id = self.actor.entity?;
+        let acting = self.level.level_mut()?.entities.acting.as_deref_mut()?;
+        acting.find_mut(|a| a.entity == id)?.advancements.as_mut()
+    }
+
     pub(super) fn player_event(
         &mut self,
         kind: crate::hooks::EventKind,
+        fill: impl FnOnce(&Self, &mut crate::hooks::Event),
+    ) -> Option<crate::hooks::Event> {
+        self.player_event_in_packet(kind, None, fill)
+    }
+
+    /// [`Self::player_event`] of a packet whose handler also lends the player's `motion`.
+    pub(super) fn player_event_in_packet(
+        &mut self,
+        kind: crate::hooks::EventKind,
+        motion: Option<PacketMotion<'_>>,
         fill: impl FnOnce(&Self, &mut crate::hooks::Event),
     ) -> Option<crate::hooks::Event> {
         if !self.hooks.wants(kind) {
@@ -262,12 +434,34 @@ impl<'a> PlayContext<'a> {
         }
         let mut event = crate::hooks::Event {
             entity: self.actor.uuid,
-            entity_type: "minecraft:player".to_owned(),
+            entity_type: names::entity_type::PLAYER.to_owned(),
             ..crate::hooks::Event::new(kind)
         };
         fill(self, &mut event);
-        self.lend_event(&mut event);
+        match motion {
+            Some(motion) => self.event_play(&mut event, motion),
+            None => self.lend_event(&mut event),
+        }
         Some(event)
+    }
+
+    /// The player's level and its entity there.
+    fn entity_in_level(&self) -> Option<(&crate::level::Level, soulshale_world::entity::EntityId)> {
+        Some((self.level.level()?, self.actor.entity?))
+    }
+
+    /// The player turned to where `body` looks; its head follows with its tick.
+    pub(super) fn turn(&mut self, body: &super::Body) {
+        (self.actor.y_rot, self.actor.x_rot) = (body.y_rot, body.x_rot);
+        if let Some(lent) = self.connection.as_mut().and_then(|c| c.body.as_mut()) {
+            (lent.y_rot, lent.x_rot) = (body.y_rot, body.x_rot);
+        }
+        let entity = (self.actor.entity).zip(self.level.level_mut());
+        if let Some(mut e) = entity.and_then(|(id, level)| level.entities.store.get_mut(id)) {
+            let mut rot = e.as_ref().rot();
+            (rot.y_rot, rot.x_rot) = (body.y_rot, body.x_rot);
+            e.set_rot(rot);
+        }
     }
 
     fn loan(&mut self) -> breaking::PlayLoan<'_, 'a> {
@@ -278,14 +472,39 @@ impl<'a> PlayContext<'a> {
         }
     }
 
-    pub(super) fn lend_event(&mut self, event: &mut crate::hooks::Event) {
+    pub(crate) fn lend_event(&mut self, event: &mut crate::hooks::Event) {
         let hooks = self.hooks;
         hooks.event_play(&mut self.loan(), event);
     }
 
+    /// [`Self::lend_event`] in the middle of a click: the player's open menu is lent too, so
+    /// what the handlers write into it counts for the rest of the click.
+    pub(crate) fn lend_menu_event(&mut self, event: &mut crate::hooks::Event) {
+        let lent = self.acting(|play| {
+            let (hooks, player, pos) = (play.hooks, play.actor.uuid, play.actor.pos);
+            let Some(level) = play.level.level_mut() else {
+                return false;
+            };
+            let world = crate::hooks::HookWorld::NONE;
+            let inventory = &mut *play.inventory;
+            if inventory.container.is_none() {
+                let mut menu = super::acting::OwnMenu { inventory, level };
+                hooks.event_lent(world, event, player, &mut menu);
+                return true;
+            }
+            crate::menu::container::with_view(inventory, level, pos, None, None, |view| {
+                view.acting = view.level.entities.acting.is_some();
+                hooks.event_lent(world, event, player, view);
+            })
+            .is_some()
+        });
+        if !lent {
+            self.lend_event(event);
+        }
+    }
+
     fn allow_place(
         &mut self,
-        hand: Hand,
         target: BlockPos,
         state: BlockState,
         placed: &crate::hooks::BlockPlaced<'_>,
@@ -293,25 +512,9 @@ impl<'a> PlayContext<'a> {
         if !self.hooks.wants(crate::hooks::EventKind::BlockPlace) {
             return true;
         }
-        let before = self.level.block(target);
         let player = self.actor.uuid;
         let hooks = self.hooks;
         hooks.block_place(&mut self.loan(), player, target, state, placed)
-            && self.placement_unchanged(hand, target, before, placed.item)
-    }
-
-    fn placement_unchanged(
-        &self,
-        hand: Hand,
-        target: BlockPos,
-        before: BlockState,
-        item: &ItemStack,
-    ) -> bool {
-        let current = match hand {
-            Hand::MainHand => self.inventory.selected_item(),
-            Hand::OffHand => &self.inventory.offhand,
-        };
-        current == item && self.level.block(target) == before
     }
 
     pub(super) fn event_play(&mut self, event: &mut crate::hooks::Event, motion: PacketMotion<'_>) {
@@ -325,8 +528,8 @@ impl<'a> PlayContext<'a> {
         );
     }
 
-    /// `PLAYER_INTERACT` of this player's action with the item in `hand`: `false` when a
-    /// plugin cancelled it. The level is lent writable to the handlers
+    /// `PLAYER_INTERACT` of this player's action with the item in `hand`: what plugins refused
+    /// of it. The level is lent writable to the handlers
     /// ([`crate::hooks::LentPlay`]), so their block writes apply at once and they read them
     /// back; the action after it reads the world live.
     pub fn interact_event(
@@ -334,19 +537,21 @@ impl<'a> PlayContext<'a> {
         action: u32,
         hand: Hand,
         block: Option<crate::hooks::InteractBlock>,
-    ) -> bool {
-        self.interact_in_packet(action, hand, block, None)
+        click: Click,
+    ) -> Click {
+        self.interact_in_packet(action, hand, block, None, click)
     }
 
-    fn interact_in_packet(
+    pub(super) fn interact_in_packet(
         &mut self,
         action: u32,
         hand: Hand,
         block: Option<crate::hooks::InteractBlock>,
         motion: Option<PacketMotion<'_>>,
-    ) -> bool {
+        click: Click,
+    ) -> Click {
         if !self.hooks.wants(crate::hooks::EventKind::PlayerInteract) {
-            return true;
+            return click;
         }
         let item = match hand {
             Hand::MainHand => self.inventory.selected_item(),
@@ -366,6 +571,7 @@ impl<'a> PlayContext<'a> {
             hand_index(hand),
             &item,
             block,
+            click,
         )
     }
 
@@ -386,13 +592,25 @@ impl<'a> PlayContext<'a> {
     }
 
     /// Paper's `PlayerInventorySlotChangeEvent` of the inventory's changes at once (the
-    /// container listener of a menu closed by the client).
+    /// container listener of a menu that opened or the client closed).
     pub fn slot_changes(&mut self) {
         let kind = crate::hooks::EventKind::InventorySlotChange;
-        if let Some(advancements) = self.advancements.as_deref_mut()
-            && self.hooks.wants(kind)
-        {
-            advancements.check_inventory(self.inventory, Some((self.hooks, self.actor.uuid)));
+        if self.advancements.is_some() && self.hooks.wants(kind) {
+            let mut changes = match self.advancements.as_deref_mut() {
+                Some(advancements) => advancements.inventory_changes(self.inventory),
+                None => return,
+            };
+            let world = self.hook_world();
+            crate::advancements::fire_slot_changes(
+                self.hooks,
+                world,
+                self.actor.uuid,
+                self.inventory,
+                &mut changes,
+            );
+            if let Some(advancements) = self.advancements.as_deref_mut() {
+                advancements.inventory_changed(self.inventory, &changes);
+            }
         }
     }
 
@@ -416,7 +634,7 @@ impl<'a> PlayContext<'a> {
 
     /// Fires a criterion trigger of the player.
     pub fn trigger(&mut self, event: Event) {
-        if let Some(advancements) = self.advancements.as_deref_mut() {
+        if let Some(advancements) = self.advancements() {
             advancements.trigger(event);
         }
     }
@@ -431,9 +649,9 @@ impl<'a> PlayContext<'a> {
         pos: BlockPos,
         make: impl FnOnce(BlockState) -> Event,
     ) {
-        if let Some(advancements) = self.advancements.as_deref_mut() {
-            let level = &*self.level;
-            advancements.trigger_with(kind, || make(level.block(pos)));
+        if self.advancements().is_some_and(|a| a.listens(kind)) {
+            let event = make(self.level.block(pos));
+            self.trigger(event);
         }
     }
 }
@@ -522,7 +740,11 @@ fn build_limit_message(sink: &dyn PacketSink, too_high: bool, limit: i32) {
     );
 }
 
+/// `ClientboundBlockUpdatePacket(level, pos)`, not for a block Anti-Xray hides.
 pub(crate) fn block_update(sink: &dyn PacketSink, level: &dyn PlayLevel, pos: BlockPos) {
+    if level.level().is_some_and(|l| l.hides_block(pos)) {
+        return;
+    }
     sink.send(&BlockUpdate {
         pos,
         state: i32::from(level.block(pos).0),
@@ -616,8 +838,29 @@ pub enum Swing {
     /// A use whose result swings on the server only (`SUCCESS_SERVER`): the player sees it
     /// too (`sendToTrackingPlayersAndSelf`).
     UseServer,
+    /// Dropping an item swings the main hand without resetting attack strength.
+    Drop,
     /// A punch with the main hand's `attack_animation`.
     Attack,
+}
+
+impl Swing {
+    /// Start a packet swing and return the animation to send if it started.
+    pub fn start(self, player: &mut super::PlayerData) -> Option<(i32, i32)> {
+        let animation = if self == Self::Attack {
+            item::attack_animation(player.inventory.selected_item())
+        } else {
+            (1, 6)
+        };
+        if !crate::survival::start_swing(&mut player.survival, animation.1) {
+            return None;
+        }
+        // ServerPlayer.swingAndResetAttackStrength only resets for a swing that starts.
+        if matches!(self, Self::Use | Self::UseServer) {
+            player.survival.attack_ticker = 0;
+        }
+        Some(animation)
+    }
 }
 
 pub use crate::state::player::play::Digging;
@@ -644,6 +887,25 @@ pub fn equipment_attribute(
         .map(crate::effect::attribute::Attribute);
     let value = item::attribute_value(base, &modifiers, f64::MIN, f64::MAX);
     attribute.map_or(value, |a| a.sanitize(value))
+}
+
+/// A player's dig between two ticks, relative to its game ticks: the target of the last start,
+/// its face, the ticks since that start, whether it still runs (no stop or abort yet), the
+/// crack stage last sent, and a delayed destroy with the ticks since its dig started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DigState {
+    /// `destroyPos`.
+    pub pos: BlockPos,
+    /// `destroyDirection`.
+    pub face: u8,
+    /// `gameTicks - destroyProgressStart`.
+    pub elapsed: i32,
+    /// `isDestroyingBlock`.
+    pub active: bool,
+    /// `lastSentState`.
+    pub crack: i32,
+    /// `delayedDestroyPos` and `gameTicks - delayedTickStart` while `hasDelayedDestroy`.
+    pub delayed: Option<(BlockPos, i32)>,
 }
 
 /// Ticks beyond the dig time seen so far within which a delayed destroy must complete under
@@ -675,12 +937,48 @@ impl Digging {
         }
     }
 
+    /// The dig a session checkpoint keeps: the last start's target and its delayed destroy,
+    /// if any.
+    pub fn dig_state(&self) -> Option<DigState> {
+        let pos = self.destroy_pos?;
+        Some(DigState {
+            pos,
+            face: self.destroy_direction,
+            elapsed: self.game_ticks.wrapping_sub(self.destroy_progress_start),
+            active: self.is_destroying,
+            crack: self.last_sent_state,
+            delayed: self.has_delayed_destroy.then(|| {
+                (
+                    self.delayed_destroy_pos,
+                    self.game_ticks.wrapping_sub(self.delayed_tick_start),
+                )
+            }),
+        })
+    }
+
+    /// Resume a session dig without repeating the hit, its effects or the packet ack.
+    #[cfg(feature = "test-support")]
+    pub fn resume_dig(&mut self, dig: &DigState) {
+        self.is_destroying = dig.active;
+        self.destroy_pos = Some(dig.pos);
+        self.destroy_direction = dig.face % 6;
+        self.destroy_progress_start = self.game_ticks.wrapping_sub(dig.elapsed);
+        self.last_sent_state = dig.crack;
+        if let Some((pos, elapsed)) = dig.delayed {
+            self.has_delayed_destroy = true;
+            self.delayed_destroy_pos = pos;
+            self.delayed_tick_start = self.game_ticks.wrapping_sub(elapsed);
+        }
+    }
+
     /// A new `ServerPlayerGameMode` (a respawned player): no dig in progress or delayed.
     pub fn reset_game_mode(&mut self) {
         *self = Digging {
             fast_break_check: self.fast_break_check,
+            delayed_break_check: self.delayed_break_check,
             ack_up_to: self.ack_up_to,
             drop_spam: self.drop_spam,
+            warnings: std::mem::take(&mut self.warnings),
             ..Digging::new()
         };
     }
@@ -778,23 +1076,45 @@ fn open_stat(block: soulshale_data::block::BlockId) -> Option<Stat> {
     })
 }
 
+/// Whether the menu a block asked for can roll its loot now.
+fn menu_loot_ready(
+    ctx: &mut PlayContext<'_>,
+    request: &crate::state::menu::container::MenuRequest,
+) -> bool {
+    let luck = ctx.actor.luck;
+    let looter = (request.player).map(|player| crate::block::chest_loot::Looter { player, luck });
+    // With the player in its level, as [`open_menu`] rolls it.
+    ctx.acting(|ctx| {
+        ctx.level
+            .level_mut()
+            .is_none_or(|level| crate::menu::container::loot_ready(level, request.storage, looter))
+    })
+}
+
 /// `ServerPlayer.openMenu` for a menu a block asked for.
 fn open_menu(
     ctx: &mut PlayContext<'_>,
     request: crate::state::menu::container::MenuRequest,
     sink: &dyn PacketSink,
 ) {
-    let Some(level) = ctx.level.level_mut() else {
-        return;
-    };
     let who = crate::menu::container::Opener {
         spectator: ctx.actor.game_mode == GameMode::Spectator,
         infinite: ctx.actor.creative(),
         disconnected: false,
+        dead: false,
+        enchantment_seed: ctx.survival.as_deref().map_or(0, |s| s.xp.seed),
+        luck: ctx.actor.luck,
     };
     // Spectators open menus without using the block, so without its statistic.
     let stat = open_stat(request.block).filter(|_| !who.spectator);
-    crate::menu::container::open(ctx.inventory, level, request, who, ctx.drops, sink);
+    ctx.acting(|ctx| {
+        if let Some(level) = ctx.level.level_mut() {
+            crate::menu::container::open(ctx.inventory, level, request, who, ctx.drops, sink);
+        }
+    });
+    if ctx.inventory.container.is_some() {
+        ctx.slot_changes();
+    }
     // As Paper: a menu a plugin kept shut awards nothing.
     if let Some(stat) = stat.filter(|_| ctx.inventory.container.is_some()) {
         ctx.award_stat(stat, 1);
@@ -815,7 +1135,8 @@ fn can_light(state: BlockState) -> bool {
 }
 
 /// `EnderEyeItem.useOn`: an eye into an empty End portal frame.
-fn use_ender_eye(ctx: &mut PlayContext<'_>, hand: Hand, pos: BlockPos) -> bool {
+/// `denied`: a plugin cancelled the change.
+fn use_ender_eye(ctx: &mut PlayContext<'_>, hand: Hand, pos: BlockPos, denied: &mut bool) -> bool {
     let state = ctx.level.block(pos);
     if state.block() != soulshale_data::block::ids::END_PORTAL_FRAME
         || state.get(EYE) != Some(false)
@@ -823,6 +1144,10 @@ fn use_ender_eye(ctx: &mut PlayContext<'_>, hand: Hand, pos: BlockPos) -> bool {
         return false;
     }
     let filled = state.with(EYE, true).unwrap_or(state);
+    if !item_use::may_change(ctx, pos, filled) {
+        *denied = true;
+        return false;
+    }
     // `Block.pushEntitiesUp`: entities on the frame move onto the eye.
     if let Some(level) = ctx.level.level_mut() {
         let (x, y, z) = (f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
@@ -833,13 +1158,7 @@ fn use_ender_eye(ctx: &mut PlayContext<'_>, hand: Hand, pos: BlockPos) -> bool {
     }
     ctx.level.set_block(pos, filled, update::CLIENTS);
     if !ctx.actor.creative() {
-        let slot = match hand {
-            Hand::MainHand => ctx.inventory.selected_item_mut(),
-            Hand::OffHand => Some(&mut ctx.inventory.offhand),
-        };
-        if let Some(slot) = slot {
-            slot.shrink(1);
-        }
+        item_use::use_up(ctx, hand, 1);
     }
     // The comparators, the eye's particles and sound (1503), then the portal.
     ctx.level.end_portal_frame_filled(pos);
@@ -895,6 +1214,10 @@ fn is_double_plant(state: BlockState) -> bool {
 #[cfg(test)]
 #[path = "play_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "acting_tests.rs"]
+mod acting_tests;
 
 /// The Vanilla game event ids.
 fn events_ids() -> &'static crate::game_events::GameEvents {

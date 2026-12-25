@@ -288,7 +288,7 @@ impl<'a> ServerListPingEvent<'a> {
         self.lent.str(self.raw.address)
     }
 
-    ///  The host name and port the client connected to.
+    ///  The host name and port the client connected to (e.g. `mc.example.org:25565`).
     pub fn hostname(&self) -> &'a str {
         self.lent.str(self.raw.hostname)
     }
@@ -376,6 +376,12 @@ impl<'a> ServerListPingEvent<'a> {
     /// Changes `protocol`.
     pub fn set_protocol(&mut self, value: i32) {
         self.raw.protocol = value;
+    }
+
+    ///  Since 1.46. `hostname` with the host exactly as the client sent it, up to a NUL
+    ///  (`LoginEvent::handshake_host`).
+    pub fn handshake_host(&self) -> &'a str {
+        self.lent.str(self.raw.handshake_host)
     }
 }
 
@@ -501,5 +507,104 @@ impl<'a> ReloadEvent<'a> {
     ///  One of `reload_cause`.
     pub fn cause(&self) -> u32 {
         self.raw.cause
+    }
+}
+
+///  `PLUGIN_API_ADDED` and `PLUGIN_API_REMOVED`. Since 1.65.
+///
+/// The record of [`PluginApiAdded`](super::super::PluginApiAdded), [`PluginApiRemoved`](super::super::PluginApiRemoved).
+#[derive(Debug)]
+pub struct PluginApiEvent<'a> {
+    raw: &'a mut abi::events::PluginApiEvent,
+    lent: crate::event::Lent,
+}
+
+impl<'a> Event<'a> for PluginApiEvent<'a> {
+    type Raw = abi::events::PluginApiEvent;
+
+    fn wrap(raw: &'a mut abi::events::PluginApiEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
+    }
+
+    fn header(&self) -> &abi::EventHeader {
+        &self.raw.header
+    }
+
+    fn header_mut(&mut self) -> &mut abi::EventHeader {
+        &mut self.raw.header
+    }
+}
+
+impl<'a> PluginApiEvent<'a> {
+    /// The record as the ABI passes it.
+    pub fn raw(&self) -> &abi::events::PluginApiEvent {
+        self.raw
+    }
+
+    ///  The name of the API (`shop`, `shop:orders`).
+    pub fn name(&self) -> &'a str {
+        self.lent.str(self.raw.name)
+    }
+
+    ///  The id of the plugin that offers it.
+    pub fn plugin(&self) -> &'a str {
+        self.lent.str(self.raw.plugin)
+    }
+
+    ///  Its major version.
+    pub fn major(&self) -> u32 {
+        self.raw.major
+    }
+
+    ///  Its minor version.
+    pub fn minor(&self) -> u32 {
+        self.raw.minor
+    }
+}
+
+///  `HANDLERS_CHANGED`. Since 1.66.
+///
+/// The record of [`HandlersChanged`](super::super::HandlersChanged).
+#[derive(Debug)]
+pub struct HandlersEvent<'a> {
+    raw: &'a mut abi::events::HandlersEvent,
+    lent: crate::event::Lent,
+}
+
+impl<'a> Event<'a> for HandlersEvent<'a> {
+    type Raw = abi::events::HandlersEvent;
+
+    fn wrap(raw: &'a mut abi::events::HandlersEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
+    }
+
+    fn header(&self) -> &abi::EventHeader {
+        &self.raw.header
+    }
+
+    fn header_mut(&mut self) -> &mut abi::EventHeader {
+        &mut self.raw.header
+    }
+}
+
+impl<'a> HandlersEvent<'a> {
+    /// The record as the ABI passes it.
+    pub fn raw(&self) -> &abi::events::HandlersEvent {
+        self.raw
+    }
+
+    ///  The kind of the plugin event.
+    pub fn kind(&self) -> u32 {
+        self.raw.kind
+    }
+
+    ///  Non-zero when another plugin has an armed handler for it now.
+    pub fn handled(&self) -> bool {
+        self.raw.handled != 0
+    }
+
+    ///  The name of the plugin event.
+    pub fn name(&self) -> &'a str {
+        self.lent.str(self.raw.name)
     }
 }

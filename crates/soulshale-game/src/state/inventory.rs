@@ -15,13 +15,23 @@ pub struct Drop {
     pub thrown: bool,
 }
 
-/// A result taken from a crafting grid (`ResultSlot.checkTakeAchievements`): the taken stack,
-/// the recipe and the grid it was crafted from.
+/// A result taken from a crafting grid (`ResultSlot.checkTakeAchievements`): the recipe and the
+/// grid it was crafted from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Crafted {
-    pub stack: ItemStack,
     pub recipe: Option<String>,
     pub ingredients: Vec<ItemStack>,
+    /// What unlocking the recipe came to when it was decided during the click.
+    pub unlocked: Option<Unlocked>,
+}
+
+/// A recipe unlock whose event ran and that the recipe book already has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unlocked {
+    /// Whether the recipe is new in the book.
+    pub new: bool,
+    /// The packet that shows it to the client.
+    pub packet: Option<soulshale_protocol::packets::play::clientbound::RecipeBookAdd>,
 }
 
 /// A player's inventory and its inventory menu.
@@ -48,6 +58,8 @@ pub struct PlayerInventory {
     pub menu: MenuState,
     /// The open container menu (`containerMenu` when it is not the inventory menu).
     pub container: Option<Box<menu::container::ContainerMenu>>,
+    /// The block's menu a plugin prepared and may open next.
+    pub(crate) prepared: Option<Box<menu::container::PreparedMenu>>,
     /// `containerCounter`: the id of the last opened container menu (1–100).
     pub container_counter: i32,
     /// Result slots of the crafting grid to send (`slotChangedCraftingGrid` sends them right
@@ -56,18 +68,20 @@ pub struct PlayerInventory {
     /// Inventory slots [`Self::place_back`] filled, with their new stack, to send
     /// (`ClientboundSetPlayerInventoryPacket`) before the next menu broadcast.
     pub(crate) inventory_updates: Vec<(usize, ItemStack)>,
-    /// Crafting results taken since the server last took them (statistics and triggers).
+    /// Crafts since the server last took them (triggers and recipes).
     pub crafted: Vec<Crafted>,
-    /// A shift-click on the crafting result counted its statistic already
-    /// (`ResultSlot.onQuickCraft`), so its `onTake` does not.
-    pub(crate) quick_crafted: bool,
+    /// `ResultSlot.removeCount` of the crafting result.
+    pub(crate) remove_count: i32,
     /// The selected item of a bundle: its contents key and index ([`soulshale_item::bundle`]).
     pub bundle_selection: Option<(u64, i32)>,
     /// Statistics and triggers menus awarded since the server last took them.
     pub awards: Vec<crate::state::advancements::award::Award>,
-    /// `ArmorSlot.setByPlayer` since the player handlers last took them: the slot, the old
-    /// and the new stack (`onEquipItem` needs the level).
+    /// Armour and offhand changes from `Slot.setByPlayer` awaiting `onEquipItem` at the level.
+    /// Each entry holds the slot, the old stack and the new stack.
     pub equips: Vec<(EquipmentSlot, ItemStack, ItemStack)>,
+    /// The slots (a bit each) that got another stack from a plugin since the item use that runs
+    /// read them ([`Self::start_use`]).
+    pub(crate) replaced: u64,
 }
 
 /// A menu kind: its slots and their rules (`Slot` subclasses and the menu's overrides).
@@ -76,6 +90,9 @@ pub trait MenuSlots {
     fn state(&mut self) -> &mut MenuState;
     /// The menu's state, read only.
     fn state_ref(&self) -> &MenuState;
+    /// `triggerSlotListeners` of `broadcastChanges`, for the menus that listen to their own
+    /// slots.
+    fn trigger_slot_listeners(&mut self) {}
     /// Number of slots.
     fn slot_count(&self) -> usize;
     /// `Slot.getItem`; the empty stack for invalid indices.
@@ -92,6 +109,19 @@ pub trait MenuSlots {
     );
     /// `Slot.setChanged`.
     fn set_changed(&mut self, _data: Option<&soulshale_gamedata::GameData>, _slot: usize) {}
+    /// `Container.setItem` of the slot's container as a plugin's inventory write runs it
+    /// (Bukkit's `Inventory.setItem`), not `Slot.set`: a container that reacts to its own
+    /// changes (a workstation's `slotsChanged`) reacts once, where a player's click (`set_item`
+    /// and `set_changed`) makes it react twice, as in Vanilla.
+    fn container_set_item(
+        &mut self,
+        data: Option<&soulshale_gamedata::GameData>,
+        slot: usize,
+        stack: ItemStack,
+    ) {
+        self.set_item(data, slot, stack);
+        self.set_changed(data, slot);
+    }
     /// `slotsChanged(player.getInventory())`, what a bundle calls after it changed a stack in
     /// place: crafting grids recompute their result, other menus their own reactions.
     fn inventory_slots_changed(&mut self, _data: Option<&soulshale_gamedata::GameData>) {}
@@ -114,6 +144,10 @@ pub trait MenuSlots {
     /// `Slot.getMaxStackSize()`.
     fn slot_max(&self, _slot: usize) -> i32 {
         CONTAINER_MAX
+    }
+    /// `Container.getMaxStackSize()` of the slot's container, whatever the slot itself takes.
+    fn container_max(&self, slot: usize) -> i32 {
+        self.slot_max(slot)
     }
     /// `Slot.getMaxStackSize(stack)`.
     fn max_stack(&self, slot: usize, stack: &ItemStack) -> i32 {
@@ -192,6 +226,13 @@ pub trait MenuSlots {
     }
     /// The player's inventory (`player.getInventory()`).
     fn inventory(&mut self) -> &mut PlayerInventory;
+    /// [`Self::inventory`], read only.
+    fn inventory_ref(&self) -> &PlayerInventory;
+    /// Whether the slot is part of the menu's container or of the player's hotbar and storage:
+    /// where a double click finds something to collect.
+    fn collects_from(&self, _slot: usize) -> bool {
+        true
+    }
     /// Number of data slots.
     fn data_count(&self) -> usize {
         0

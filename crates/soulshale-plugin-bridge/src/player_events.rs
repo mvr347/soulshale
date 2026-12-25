@@ -1,6 +1,7 @@
 //! The plugins' say on player events the server decides: join and leave messages, kicks,
 //! game mode changes and logins.
 
+use soulshale_data::names;
 use soulshale_plugin_host::{NewText, PluginHost, Text};
 use soulshale_protocol::text::Component;
 
@@ -65,7 +66,7 @@ pub fn player_kick(
         kind: soulshale_abi::events::event::PLAYER_KICK,
         world,
         entity: player,
-        entity_type: "minecraft:player",
+        entity_type: names::entity_type::PLAYER,
         text: &text,
         ..soulshale_plugin_host::GameEvent::default()
     };
@@ -107,21 +108,22 @@ pub fn game_mode_change(
         )
 }
 
-/// The plugins' say on a login the server refused with `refusal` (or let in): the refusal
-/// that stands, `None` to let the player in.
-/// The address and port a logging-in client connected to (its handshake), empty when unknown.
-pub fn virtual_host(check: &soulshale_net::LoginCheck) -> String {
-    check
-        .connection
-        .upgrade()
-        .and_then(|c| c.virtual_host().map(str::to_owned))
-        .unwrap_or_default()
+/// The `host:port` a logging-in client connected to and the same as its handshake sent it,
+/// empty when unknown.
+pub fn virtual_host(check: &soulshale_net::LoginCheck) -> (String, String) {
+    let connection = check.connection.upgrade();
+    let text = |host: Option<&str>| host.unwrap_or_default().to_owned();
+    connection.map_or_else(Default::default, |c| {
+        (text(c.virtual_host()), text(c.handshake_host()))
+    })
 }
 
+/// The plugins' say on a login the server refused with `refusal` (or let in): the refusal
+/// that stands, `None` to let the player in.
 pub fn login(
     global: &dyn PluginFrame,
     (player, name): (u128, &str),
-    address: (&str, &str),
+    address: (&str, &str, &str),
     reason: u32,
     refusal: Option<Component>,
 ) -> Option<Component> {

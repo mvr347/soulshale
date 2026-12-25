@@ -3,6 +3,7 @@
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::names;
 use soulshale_nbt::Compound;
 use soulshale_world::entity::{Dimensions, EntityId};
 
@@ -208,23 +209,24 @@ pub fn finalize_spawn(
     data: Option<&soulshale_gamedata::GameData>,
     m: &mut MobData,
     ctx: &mut SpawnContext<'_>,
+    random: &mut crate::mob::fam::SpawnRandom,
 ) {
     let special = ctx.special_multiplier;
     if m.kind == Kind::WitherSkeleton {
         // `populateDefaultEquipmentSlots`: a stone sword; no enchantments.
         m.equipment.set(
             EquipmentSlot::MainHand,
-            equipment::stack("minecraft:stone_sword"),
+            equipment::stack(names::item::STONE_SWORD),
         );
     } else {
-        equipment::populate_default_armor(m, ctx.difficulty, special);
+        equipment::populate_default_armor(m, ctx.difficulty, special, random);
         m.equipment
-            .set(EquipmentSlot::MainHand, equipment::stack("minecraft:bow"));
-        equipment::populate_default_enchantments(data, m, special);
+            .set(EquipmentSlot::MainHand, equipment::stack(names::item::BOW));
+        equipment::populate_default_enchantments(data, m, special, random);
     }
     reassess_weapon_goal(m, ctx.difficulty);
-    m.can_pick_up_loot = m.random.next_float() < 0.55 * special;
-    kinds::halloween_head(m);
+    m.can_pick_up_loot = random.next_float() < 0.55 * special;
+    kinds::halloween_head(m, random);
     if m.kind == Kind::WitherSkeleton {
         m.attrs.attack_damage = 4.0;
         reassess_weapon_goal(m, ctx.difficulty);
@@ -236,9 +238,14 @@ pub fn finalize_spawn(
 
 /// A due `reassessWeaponGoal` (after loading or a new weapon).
 pub fn reassess_if_due(t: &mut Tick<'_, '_>) {
-    if ss(t.mob_ref()).is_some_and(|s| s.reassess) {
-        let difficulty = t.env.difficulty;
-        let m = t.mob();
+    let difficulty = t.env.difficulty;
+    reassess_due_now(t.mob(), difficulty);
+}
+
+/// A due `reassessWeaponGoal` at once, for an `onEquipItem` whose effect shows before the
+/// mob's next tick (the equipment a dying skeleton drops).
+pub fn reassess_due_now(m: &mut MobData, difficulty: Difficulty) {
+    if ss(m).is_some_and(|s| s.reassess) {
         reassess_weapon_goal(m, difficulty);
         ss_mut(m).reassess = false;
     }
@@ -283,7 +290,8 @@ fn in_powder_snow(t: &Tick<'_, '_>) -> bool {
     for x in x0..=x1 {
         for y in y0..=y1 {
             for z in z0..=z1 {
-                if t.level.block(BlockPos::new(x, y, z)).block().name() == "minecraft:powder_snow" {
+                if t.level.block(BlockPos::new(x, y, z)).block().name() == names::block::POWDER_SNOW
+                {
                     return true;
                 }
             }
@@ -406,10 +414,10 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
     let Some(m) = ix.ents.mob(ix.target) else {
         return Interaction::Pass;
     };
-    if m.kind != Kind::Bogged || crate::item::item_id(ix.stack).name() != "minecraft:shears" {
+    if m.kind != Kind::Bogged || crate::item::item_id(ix.stack).name() != names::item::SHEARS {
         return Interaction::Pass;
     }
-    if ss(m).is_some_and(|s| s.sheared) || !crate::gameplay_actions::shear_ok(ix) {
+    if ss(m).is_some_and(|s| *s.sheared) || !crate::gameplay_actions::shear_ok(ix) {
         return Interaction::Pass;
     }
     shear(
@@ -433,7 +441,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
 
 /// `Bogged.readyForShearing`.
 pub(crate) fn ready_for_shearing(m: &MobData) -> bool {
-    m.kind == Kind::Bogged && !ss(m).is_some_and(|s| s.sheared)
+    m.kind == Kind::Bogged && !ss(m).is_some_and(|s| *s.sheared)
 }
 
 /// `Bogged.shear`: the sound, `shearing/bogged` dropped at the top, then sheared.
@@ -456,13 +464,13 @@ pub(crate) fn shear(
         ents,
         None,
         target,
-        "minecraft:entity.bogged.shear",
+        names::sound_event::ENTITY_BOGGED_SHEAR,
         source,
         1.0,
         1.0,
     );
     let params = crate::mob::fam::brainy::InteractionParams::Shearing(tool);
-    let table = "minecraft:shearing/bogged";
+    let table = names::loot_table::SHEARING_BOGGED;
     let drops = crate::mob::fam::brainy::interaction_loot(
         level, ents, env.types, env.random, target, table, &params,
     );
@@ -470,7 +478,7 @@ pub(crate) fn shear(
     let Some(m) = ents.mob_mut(target) else {
         return;
     };
-    ss_mut(m).sheared = true;
+    *ss_mut(m).sheared = true;
     for stack in drops {
         super::drop_item(env, pos + Vec3::new(0.0, height, 0.0), stack, dropper);
     }
@@ -513,13 +521,13 @@ fn in_tag(
 
 pub fn encode_data(w: &mut DataWriter<'_>, m: &MobData) {
     if m.kind == Kind::Bogged {
-        w.boolean(16, ss(m).is_some_and(|s| s.sheared), false);
+        w.boolean(16, ss(m).is_some_and(|s| *s.sheared), false);
     }
 }
 
 pub fn save(_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
     if m.kind == Kind::Bogged {
-        out.insert("sheared", ss(m).is_some_and(|s| s.sheared));
+        out.insert("sheared", ss(m).is_some_and(|s| *s.sheared));
     }
 }
 
@@ -527,7 +535,7 @@ pub fn load(m: &mut MobData, tag: &Compound) {
     let s = ss_mut(m);
     s.reassess = true;
     if m.kind == Kind::Bogged {
-        ss_mut(m).sheared = tag.get_bool_or("sheared", false);
+        *ss_mut(m).sheared = tag.get_bool_or("sheared", false);
     }
 }
 
@@ -630,11 +638,11 @@ mod tests {
     fn bogged_sheared_round_trip() {
         let data: Option<&soulshale_gamedata::GameData> = None;
         let mut m = MobData::new(Kind::Bogged, 1);
-        ss_mut(&mut m).sheared = true;
+        *ss_mut(&mut m).sheared = true;
         let mut out = Compound::new();
         save(data, &m, &mut out);
         let mut n = MobData::new(Kind::Bogged, 2);
         load(&mut n, &out);
-        assert!(ss(&n).is_some_and(|s| s.sheared));
+        assert!(ss(&n).is_some_and(|s| *s.sheared));
     }
 }

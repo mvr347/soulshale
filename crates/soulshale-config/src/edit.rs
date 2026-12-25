@@ -80,7 +80,10 @@ impl KeyPath {
     /// Parses a key as typed in a command.
     pub fn parse(text: &str) -> Result<KeyPath, String> {
         let text = text.trim();
-        let (world, key) = match text.strip_prefix("worlds.") {
+        let (world, key) = match text
+            .strip_prefix("worlds.")
+            .filter(|_| rule(text).is_none())
+        {
             Some(rest) => {
                 let (dimension, key) = split_dimension(rest)
                     .ok_or_else(|| format!("{text}: expected worlds.<dimension>.<key>"))?;
@@ -198,7 +201,17 @@ pub fn env_override(path: &KeyPath) -> Option<(String, String)> {
             info.value.ty == ValueType::Bool || !info.value.choices.is_empty(),
         ),
     };
-    let value = crate::variable(&name)?;
+    let (name, value) = match crate::variable(&name).filter(|v| !v.is_empty()) {
+        Some(value) => (name, value),
+        None => match path.entry {
+            Entry::Rule { info, .. } => {
+                let former = crate::former_env_name(info.key)?;
+                let value = crate::variable(&former)?;
+                (former, value)
+            }
+            Entry::Profile => return None,
+        },
+    };
     // Like `EnvOverrides`: empty is ignored, so is `default` for a fixed set of values.
     (!(value.is_empty() || fixed && value == "default")).then_some((name, value))
 }
@@ -305,6 +318,11 @@ pub fn parse_value(path: &KeyPath, text: &str) -> Result<toml::Value, String> {
             .ok_or_else(|| fail(&format!("unknown profile {text:?}")));
     };
     let shape = info.value;
+    let shown = if info.secret {
+        "this".to_owned()
+    } else {
+        format!("{text:?}")
+    };
     let unquoted = text
         .strip_prefix('"')
         .and_then(|t| t.strip_suffix('"'))
@@ -324,22 +342,21 @@ pub fn parse_value(path: &KeyPath, text: &str) -> Result<toml::Value, String> {
         match text.to_ascii_lowercase().as_str() {
             "true" => toml::Value::Boolean(true),
             "false" => toml::Value::Boolean(false),
-            _ => return Err(fail(&format!("{text:?} is not a boolean"))),
+            _ => return Err(fail(&format!("{shown} is not a boolean"))),
         }
     } else {
         // A number (or a list): TOML's own syntax.
-        format!("v = {text}")
-            .parse::<toml::Table>()
+        soulshale_toml::parse(&format!("v = {text}"))
             .ok()
             .and_then(|mut t| t.remove("v"))
-            .ok_or_else(|| fail(&format!("{text:?} is not a valid value")))?
+            .ok_or_else(|| fail(&format!("{shown} is not a valid value")))?
     };
     if !shape.choices.is_empty()
         && !candidate
             .as_str()
             .is_some_and(|s| shape.choices.contains(&s))
     {
-        return Err(fail(&format!("{text:?} is not allowed")));
+        return Err(fail(&format!("{shown} is not allowed")));
     }
     canonical(info.key, &candidate).map_err(|e| fail(&e))
 }
@@ -373,7 +390,7 @@ pub fn shown(path: &KeyPath, value: &toml::Value) -> String {
 
 /// The value of `path` in the file text, if it sets it.
 pub fn file_value(text: &str, path: &KeyPath) -> Option<toml::Value> {
-    let table: toml::Table = text.parse().ok()?;
+    let table = soulshale_toml::parse(text).ok()?;
     lookup(&table, &path.toml_path()).cloned()
 }
 
@@ -422,7 +439,7 @@ fn expected(mut table: toml::Table, path: &[String], value: Option<&toml::Value>
 /// the generated file) is uncommented, any other key is added to its table.
 pub fn set_in_text(text: &str, path: &KeyPath, value: &toml::Value) -> Result<String, String> {
     let parts = path.toml_path();
-    let old: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    let old = soulshale_toml::parse(text)?;
     let want = expected(old, &parts, Some(value));
     let repr = value.to_string();
     let candidates = [
@@ -430,12 +447,12 @@ pub fn set_in_text(text: &str, path: &KeyPath, value: &toml::Value) -> Result<St
         uncomment(text, &parts, &repr),
     ];
     for candidate in candidates.into_iter().flatten() {
-        if candidate.parse::<toml::Table>().ok().as_ref() == Some(&want) {
+        if soulshale_toml::parse(&candidate).ok().as_ref() == Some(&want) {
             return Ok(candidate);
         }
     }
     let edited = insert(text, &parts, &repr)?;
-    match edited.parse::<toml::Table>() {
+    match soulshale_toml::parse(&edited) {
         Ok(table) if table == want => Ok(edited),
         _ => Err(format!(
             "cannot write {} into {}",
@@ -453,18 +470,18 @@ pub fn reset_in_text(
     default: Option<&toml::Value>,
 ) -> Result<Option<String>, String> {
     let parts = path.toml_path();
-    let old: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    let old = soulshale_toml::parse(text)?;
     if lookup(&old, &parts).is_none() {
         return Ok(None);
     }
     let want = expected(old, &parts, None);
     if let Some(candidate) = comment_out(text, &parts, default)
-        && candidate.parse::<toml::Table>().ok().as_ref() == Some(&want)
+        && soulshale_toml::parse(&candidate).ok().as_ref() == Some(&want)
     {
         return Ok(Some(candidate));
     }
     let edited = remove(text, &parts)?;
-    match edited.parse::<toml::Table>() {
+    match soulshale_toml::parse(&edited) {
         Ok(table) if table == want => Ok(Some(edited)),
         _ => Err(format!(
             "cannot remove {} from {}",
@@ -477,11 +494,52 @@ pub fn reset_in_text(
 /// The file text without the key at `parts`, which no rule reads any more; `None` if the file
 /// does not set it.
 pub(crate) fn drop_in_text(text: &str, parts: &[String]) -> Result<Option<String>, String> {
-    let old: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    let old = soulshale_toml::parse(text)?;
     if lookup(&old, parts).is_none() {
         return Ok(None);
     }
     remove(text, parts).map(Some)
+}
+
+/// The file text with the table `old` inside the table at `parent` renamed to `new`; its
+/// comments and place stay. A key set under both names keeps the value under `new`. `None` if
+/// the file does not set `old`.
+pub(crate) fn rename_in_text(
+    text: &str,
+    parent: &[String],
+    old: &str,
+    new: &str,
+) -> Result<Option<String>, String> {
+    let mut doc = soulshale_toml::document(text)?;
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+    for part in parent {
+        let Some(inner) = table
+            .get_mut(part)
+            .and_then(toml_edit::Item::as_table_like_mut)
+        else {
+            return Ok(None);
+        };
+        table = inner;
+    }
+    let Some(item) = table.remove(old) else {
+        return Ok(None);
+    };
+    if let Some(target) = table.get_mut(new) {
+        let target = target
+            .as_table_like_mut()
+            .ok_or_else(|| format!("{new} is not a table"))?;
+        let source = item
+            .as_table_like()
+            .ok_or_else(|| format!("{old} is not a table"))?;
+        for (key, value) in source.iter() {
+            if !target.contains_key(key) {
+                target.insert(key, value.clone());
+            }
+        }
+    } else {
+        table.insert(new, item);
+    }
+    Ok(Some(doc.to_string()))
 }
 
 /// The span of the value at `path` in the parsed document.
@@ -579,8 +637,10 @@ fn comment_out(text: &str, parts: &[String], default: Option<&toml::Value>) -> O
 }
 
 fn insert(text: &str, parts: &[String], repr: &str) -> Result<String, String> {
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
-    let value: toml_edit::Value = repr.parse().map_err(|e| format!("{e}"))?;
+    let mut doc = soulshale_toml::document(text)?;
+    let value: toml_edit::Value = repr
+        .parse()
+        .map_err(|_| "the new value is no TOML value".to_owned())?;
     let (last, parents) = parts.split_last().ok_or("empty key")?;
     let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for part in parents {
@@ -598,7 +658,7 @@ fn insert(text: &str, parts: &[String], repr: &str) -> Result<String, String> {
 }
 
 fn remove(text: &str, parts: &[String]) -> Result<String, String> {
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let mut doc = soulshale_toml::document(text)?;
     let (last, parents) = parts.split_last().ok_or("empty key")?;
     let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for part in parents {
@@ -614,7 +674,7 @@ fn remove(text: &str, parts: &[String]) -> Result<String, String> {
 /// Checks that `text` is a valid `soulshale.toml` (with this process's environment
 /// overrides left out).
 pub fn validate(text: &str) -> Result<(), String> {
-    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    let table = soulshale_toml::parse(text)?;
     Config::from_parts(ServerProperties::default(), table, &EnvOverrides::default()).map(|_| ())
 }
 
@@ -679,6 +739,24 @@ mod tests {
         assert!(KeyPath::parse(&format!("worlds.the_nether.{}", server.key)).is_err());
         assert!(KeyPath::parse("worlds.the_nether.profile").is_err());
         assert!(KeyPath::parse("no.such.key").is_err());
+    }
+
+    /// `[worlds]` has rules of the server beside the sections of the worlds.
+    #[test]
+    fn worlds_rules_of_the_server_stand_beside_the_worlds() {
+        let path = key("worlds.separate-values");
+        assert_eq!(path.world, None);
+        let section = "[worlds.\"minecraft:the_nether\"]\n# nether\n";
+        let text = set_in_text(section, &path, &toml::Value::Boolean(true))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(file_value(&text, &path), Some(toml::Value::Boolean(true)));
+        validate(&text).unwrap_or_else(|e| panic!("{e}"));
+        let table = text.parse().unwrap_or_else(|e| panic!("{e}"));
+        let env = EnvOverrides::default();
+        let config = Config::from_parts(ServerProperties::default(), table, &env)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(config.server.worlds.separate_values.get(), Some(true));
+        assert_eq!(config.server.worlds.separate_time.get(), None);
     }
 
     #[test]

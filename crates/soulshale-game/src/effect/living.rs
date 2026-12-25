@@ -11,6 +11,7 @@
 use crate::actions::{
     ArmorStand, CrossbowActions, Game, MobActions, MobCombat, MobKinds, MobLiving, MobUndead, Spawn,
 };
+use soulshale_data::names;
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
@@ -36,6 +37,7 @@ use crate::survival::player::{self, Env};
 use crate::survival::{Effect, play_sound};
 mod add;
 mod equipment;
+mod state_modifiers;
 pub use add::add_detached;
 pub use add::add_detached_by;
 pub use add::add_in_level;
@@ -46,8 +48,10 @@ pub use add::add_queued_from;
 pub use add::add_to_entity;
 pub use add::add_to_entity_by;
 pub use add::add_to_player;
-pub use add::remove_queued;
+pub use add::{remove_detached_by, remove_queued};
 pub use equipment::{player_equipment_modifiers, player_equipment_update};
+pub use state_modifiers::player_range_update;
+pub(super) use state_modifiers::state_modifier;
 
 /// The damage source of an effect's damage.
 fn source_of(env: &Env<'_>, kind: HurtKind) -> DamageSource {
@@ -87,9 +91,9 @@ impl EffectHost for PlayerHost<'_, '_, '_> {
         if !wants(self.env.hooks, action::EFFECT_TICK) {
             return true;
         }
-        let uuid = self.entity.as_ref().uuid();
+        let (uuid, kind) = (self.entity.as_ref().uuid(), names::entity_type::PLAYER);
         player::event_world(self.env, self.entity, self.player, |hooks, world| {
-            effect_tick(hooks, world, uuid, "minecraft:player", effect, amplifier)
+            effect_tick(hooks, world, uuid, kind, effect, amplifier)
         })
     }
     fn effect_change(
@@ -100,9 +104,9 @@ impl EffectHost for PlayerHost<'_, '_, '_> {
         if !self.wants_effect_changes() {
             return active::EffectVerdict::Go { replace: true };
         }
-        let uuid = self.entity.as_ref().uuid();
+        let (uuid, kind) = (self.entity.as_ref().uuid(), names::entity_type::PLAYER);
         player::event_world(self.env, self.entity, self.player, |hooks, world| {
-            crate::gameplay_actions::effect_change(hooks, world, uuid, "minecraft:player", change)
+            crate::gameplay_actions::effect_change(hooks, world, uuid, kind, change)
         })
     }
     fn health(&self) -> f32 {
@@ -127,14 +131,24 @@ impl EffectHost for PlayerHost<'_, '_, '_> {
             .iter()
             .find(|(id, _, _)| Some(*id) == source.direct)
             .map(|(_, _, pos)| *pos);
+        // `scalesWithDifficulty`: caused by a living entity other than a player.
+        source.cause_is_mob = source.cause.is_some_and(|c| {
+            self.names.iter().any(|(id, _, _)| *id == c)
+                && !self.players.iter().any(|(p, _, _)| *p == c)
+        });
         // `resolvePlayerResponsibleForDamage`: a causing player.
         source.responsible_player = source
             .cause
-            .filter(|c| self.players.iter().any(|(p, _)| p == c));
+            .filter(|c| self.players.iter().any(|(p, _, _)| p == c));
+        source.cause_creative_player = source.cause.is_some_and(|c| {
+            self.players
+                .iter()
+                .any(|&(p, _, creative)| p == c && creative)
+        });
         // `ServerPlayer.hurtServer`: `canHarmPlayer` of a causing player (the pvp rule).
         if !self.env.rules.bool(crate::rules::Rule::PVP)
             && let Some(cause) = source.cause
-            && self.players.iter().any(|&(p, _)| p == cause)
+            && self.players.iter().any(|&(p, _, _)| p == cause)
         {
             return false;
         }
@@ -142,9 +156,16 @@ impl EffectHost for PlayerHost<'_, '_, '_> {
         // entities are not at hand here).
         let attackers = if player::wants_attackers(self.env.hooks) {
             let uuid_of = |id: Option<EntityId>| {
-                id.and_then(|id| self.players.iter().find(|(p, _)| *p == id).map(|(_, u)| *u))
+                id.and_then(|id| {
+                    self.players
+                        .iter()
+                        .find(|(p, _, _)| *p == id)
+                        .map(|(_, u, _)| *u)
+                })
             };
-            (uuid_of(source.cause), uuid_of(source.direct))
+            let direct = uuid_of(source.event_direct());
+            let kind = soulshale_data::entity::ids::PLAYER;
+            (uuid_of(source.cause), direct.map(|uuid| (uuid, kind)))
         } else {
             (None, None)
         };
@@ -163,9 +184,9 @@ impl EffectHost for PlayerHost<'_, '_, '_> {
             })
         };
         let names = SourceNames {
-            cause: name(source.cause),
-            direct: name(source.direct).map(|a| a.name),
-            responsible: name(source.responsible_player).map(|a| a.name),
+            cause: name(source.cause).map(Box::new),
+            direct: name(source.direct).map(|a| Box::new(a.name)),
+            responsible: name(source.responsible_player).map(|a| Box::new(a.name)),
             ..SourceNames::default()
         };
         player::hurt_with(
@@ -174,7 +195,10 @@ impl EffectHost for PlayerHost<'_, '_, '_> {
             self.env,
             source,
             amount,
-            None,
+            player::HitFacts {
+                attackers: self.attackers,
+                ..player::HitFacts::default()
+            },
             attackers,
             names,
         )
@@ -407,6 +431,7 @@ pub fn tick_player(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: &mu
             env,
             players: &[],
             names: &[],
+            attackers: None,
         };
         active::tick(env_data, &mut host);
         sync_player(host.entity, host.player, host.env);
@@ -618,19 +643,10 @@ pub fn sync_player_attributes(entity: &mut EntityMut<'_>, player: &mut PlayerDat
             }
         }
     }
-    // The equipment's modifiers go along: the client replaces an attribute's modifiers. The
-    // tracking sends them with the player's other dirty attributes.
-    let network_id = entity.as_ref().network_id().0;
-    let update = if s.equipment_modifiers.is_empty() {
-        attributes_update(network_id, &dirty, &s.effects, ids::PLAYER, None)
-    } else {
-        let mut fx = s.effects.clone();
-        for m in s.equipment_modifiers.iter() {
-            fx.modifiers.set(m.attribute, &m.id, m.amount, m.operation);
-        }
-        attributes_update(network_id, &dirty, &fx, ids::PLAYER, None)
-    };
-    s.attribute_updates.extend(update);
+    // Every modifier goes along (equipment, sprinting, creative ranges): the client replaces an
+    // attribute's modifiers. The tracking sends them with the player's other dirty attributes.
+    let update = player_attributes(entity.as_ref().network_id().0, player, &dirty);
+    player.survival.attribute_updates.extend(update);
 }
 
 /// `update_attributes` of the syncable attributes in `dirty` to everyone tracking the entity
@@ -701,59 +717,15 @@ fn player_attributes(
     for m in player.survival.equipment_modifiers.iter() {
         all.set(m.attribute, &m.id, m.amount, m.operation);
     }
-    if player.survival.creative_ranges == Some(true) {
-        for (attribute, id, amount) in CREATIVE_RANGES {
-            all.set(attribute, id, amount, super::Operation::AddValue);
+    for &(attribute, _) in &synced {
+        if let Some((id, amount, operation)) = state_modifier(&player.survival, attribute) {
+            all.set(attribute, id, amount, operation);
         }
-    }
-    if player.survival.sprint_modifier.0 {
-        all.set(
-            Attribute::MOVEMENT_SPEED,
-            SPRINTING,
-            f64::from(0.3_f32),
-            super::Operation::AddMultipliedTotal,
-        );
     }
     Some(UpdateAttributes {
         body: attribute::encode_update(network_id, &synced, &all),
     })
 }
-
-/// The interaction range modifiers of creative mode (`ServerPlayer.updatePlayerAttributes`).
-const CREATIVE_RANGES: [(Attribute, &str, f64); 2] = [
-    (
-        Attribute::BLOCK_INTERACTION_RANGE,
-        "minecraft:creative_mode_block_range",
-        0.5,
-    ),
-    (
-        Attribute::ENTITY_INTERACTION_RANGE,
-        "minecraft:creative_mode_entity_range",
-        2.0,
-    ),
-];
-
-/// `ServerPlayer.updatePlayerAttributes` in the player's tick: its first tick creates the
-/// interaction range instances, which carry the creative mode modifiers while it is in
-/// creative mode; a new instance or a changed modifier goes to the client.
-pub fn player_range_update(network_id: i32, player: &mut PlayerData) -> Option<UpdateAttributes> {
-    let creative = player.game_mode == soulshale_config::GameMode::Creative;
-    if player.survival.creative_ranges == Some(creative) {
-        return None;
-    }
-    player.survival.creative_ranges = Some(creative);
-    player_attributes(
-        network_id,
-        player,
-        &[
-            Attribute::BLOCK_INTERACTION_RANGE,
-            Attribute::ENTITY_INTERACTION_RANGE,
-        ],
-    )
-}
-
-/// `LivingEntity.SPEED_MODIFIER_SPRINTING` (0.3 of the total).
-const SPRINTING: &str = "minecraft:sprinting";
 
 /// `setSprinting` of a player since the last call (its flag, or the client's toggles
 /// counted by `sprint_changes`): the movement speed with or without the sprinting modifier.
@@ -1158,11 +1130,13 @@ pub fn with_host_from<R>(
             if let Some(n) = Game::attacker_name(ents, env, id) {
                 names.push((id, n, e.pos()));
             }
-            if ents.player(id).is_some() {
-                players.push((id, e.uuid()));
+            if let Some(p) = ents.player(id) {
+                let creative = p.game_mode == soulshale_config::GameMode::Creative;
+                players.push((id, e.uuid(), creative));
             }
         }
     }
+    let attackers = Game::attackers(env.data, ents, target, &source_of(env, source));
     // The plugins' effect and damage events see the player in the world.
     let spares = &mut cx.lend_spares;
     player::lend_player(
@@ -1179,6 +1153,7 @@ pub fn with_host_from<R>(
                     env: &mut *env,
                     players: &players,
                     names: &names,
+                    attackers: attackers.as_deref(),
                 };
                 f(&mut host)
             };
@@ -1205,12 +1180,12 @@ pub fn with_host_from<R>(
 
 /// `LivingEntity.remove(KILLED)` → `triggerOnDeathMobEffects`: Oozing spawns slimes, Weaving
 /// spreads cobwebs, Wind Charged bursts (`WindChargedMobEffect.onMobRemoved`), then the
-/// effects are gone.
+/// effects are gone (Bukkit's `EntityPotionEffectEvent` with the cause `DEATH` per effect).
 pub fn on_mob_killed(t: &mut Tick<'_, '_>) {
     if t.mob_ref().effects.is_empty() {
         return;
     }
-    let effects = t.mob().effects.take_all();
+    let effects: Vec<_> = t.mob_ref().effects.iter().cloned().collect();
     let pos = t.pos();
     for e in &effects {
         match e.effect {
@@ -1281,12 +1256,15 @@ pub fn on_mob_killed(t: &mut Tick<'_, '_>) {
             _ => {}
         }
     }
+    active::clear_by(&mut MobHost { t: &mut *t }, active::effect_cause::DEATH);
+    // Cancelled events keep nothing: the map is emptied after them.
+    t.mob().effects.take_all();
 }
 
 /// The knockback multiplier of a Wind Charged burst (`AbstractWindCharge.EXPLOSION_DAMAGE_CALCULATOR`).
 pub const WIND_CHARGED_KNOCKBACK: f64 = 1.22;
 /// The sound of a Wind Charged burst (`SoundEvents.BREEZE_WIND_CHARGE_BURST`).
-pub const WIND_CHARGED_SOUND: &str = "minecraft:entity.breeze.wind_burst";
+pub const WIND_CHARGED_SOUND: &str = names::sound_event::ENTITY_BREEZE_WIND_BURST;
 
 /// The centre (half the entity's height up) and strength (3 to 5, from the entity's random)
 /// of a Wind Charged burst (`WindChargedMobEffect.onMobRemoved`).
@@ -1327,6 +1305,9 @@ fn spread_cobwebs(t: &mut Tick<'_, '_>, pos: Vec3) {
     }
     let cobweb = soulshale_data::block::ids::COBWEB.default_state();
     for p in chosen {
+        if !t.may_change_block(p, cobweb) {
+            continue;
+        }
         t.cx.actions.push(WorldAction::SetBlock(p, cobweb, 3));
         t.cx.actions.push(WorldAction::LevelEvent(3018, p, 0));
     }
@@ -1381,7 +1362,7 @@ pub fn on_hurt(
             out,
             None,
             at,
-            "minecraft:entity.silverfish.hurt",
+            names::sound_event::ENTITY_SILVERFISH_HURT,
             soulshale_protocol::packets::play::clientbound::SoundSource::Hostile,
             1.0,
             1.0,

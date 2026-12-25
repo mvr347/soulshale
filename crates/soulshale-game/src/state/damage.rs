@@ -2,7 +2,8 @@
 
 pub use soulshale_item::damage::*;
 
-use soulshale_base::Vec3;
+use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::block::BlockState;
 use soulshale_world::entity::EntityId;
 
 /// `DamageSource`: a type with the entities and position that cause it.
@@ -34,6 +35,45 @@ pub struct DamageSource {
     /// does not push the defender back generically; [`crate::mob::combat::hurt`] runs the
     /// attacker's own reaction afterwards.
     pub own_blocked_by_item: bool,
+    /// The causing entity is a player in another world (a projectile's owner found by
+    /// `getEntityInAnyDimension`); `cause` is then `None`.
+    pub remote: Option<RemoteCause>,
+    /// `isCreativePlayer`: the causing entity is a player in creative mode, whose damage the
+    /// `Invulnerable` tag does not stop. Set by the callers that have the entities.
+    pub cause_creative_player: bool,
+    /// Paper's `eventEntityDamager`: the entity the plugins' damage event shows where Vanilla's
+    /// source has no direct entity (lightning, an ender pearl, a wither skull or evoker fangs
+    /// without an owner). Nothing else reads it.
+    pub event_damager: Option<EntityId>,
+    /// Paper's `eventBlockDamager`: the block the plugins' damage event names (cactus, lava, a
+    /// conduit). Nothing else reads it.
+    pub event_block: Option<DamagingBlock>,
+}
+
+/// The block that deals damage, for the plugins' damage event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DamagingBlock {
+    pub pos: BlockPos,
+    /// What it was if it is gone when it hurts (Paper's `causingBlockSnapshot`: a bed or respawn
+    /// anchor that exploded), else `None`.
+    pub gone: Option<BlockState>,
+}
+
+/// A player in another world that caused damage: its UUID, world number and which player
+/// object it is ([`crate::state::presence::life`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, soulshale_macros::CutTracked)]
+pub struct RemoteCause {
+    pub uuid: u128,
+    pub world: u16,
+    pub life: u64,
+}
+
+/// The entities behind a damage source as the enchantments of a hurt player see them, read
+/// before the player is borrowed ([`crate::mob::attack::attackers`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Attackers {
+    pub cause: Option<soulshale_gamedata::predicate::EntityFacts>,
+    pub direct: Option<soulshale_gamedata::predicate::EntityFacts>,
 }
 
 impl DamageSource {
@@ -51,7 +91,49 @@ impl DamageSource {
             projectile_motion: None,
             responsible_player: None,
             own_blocked_by_item: false,
+            remote: None,
+            cause_creative_player: false,
+            event_damager: None,
+            event_block: None,
         }
+    }
+
+    /// A source without entities, whose damage event names the block at `block`.
+    pub fn of_block(kind: DamageKind, block: impl Into<Option<BlockPos>>) -> DamageSource {
+        DamageSource {
+            event_block: block.into().map(|pos| DamagingBlock { pos, gone: None }),
+            ..DamageSource::of(kind)
+        }
+    }
+
+    /// The damage of the bed or respawn anchor `block` that exploded, as it was
+    /// (`badRespawnPointExplosion`).
+    pub fn of_exploded(kind: DamageKind, block: Option<(BlockPos, BlockState)>) -> DamageSource {
+        DamageSource {
+            event_block: block.map(|(pos, state)| DamagingBlock {
+                pos,
+                gone: Some(state),
+            }),
+            ..DamageSource::of(kind)
+        }
+    }
+
+    /// A source without entities for the game, whose damage event shows `damager`.
+    pub fn shown_by(kind: DamageKind, damager: EntityId) -> DamageSource {
+        DamageSource {
+            event_damager: Some(damager),
+            ..DamageSource::of(kind)
+        }
+    }
+
+    /// The direct entity as the plugins' damage event shows it.
+    pub fn event_direct(&self) -> Option<EntityId> {
+        self.event_damager.or(self.direct)
+    }
+
+    /// `isDirect`: the causing entity is the direct one; also without any entity.
+    pub fn is_direct(&self) -> bool {
+        self.cause == self.direct
     }
 
     /// The horizontal direction towards the attacker for the default knockback

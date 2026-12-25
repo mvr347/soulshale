@@ -1,8 +1,9 @@
 //! The Markdown report with its charts.
 
+use super::earlier::{method_change, method_of};
 use super::{
     BASE_RUNS, Change, NOISE, RESULTS, SCENARIOS, baseline, changes, comparison_base,
-    current_baseline, servers, unreliable, unreliable_result,
+    current_baseline, first_join, servers, unreliable, unreliable_result,
 };
 use crate::Result;
 use serde_json::{Value, json};
@@ -118,6 +119,14 @@ pub(super) fn markdown(latest: &Value, history: &[Value]) -> String {
             pretty_date(sc["date"].as_str().unwrap_or("?")),
             sc["commit"].as_str().unwrap_or("unknown"),
         );
+        if let Some(change) = method_of(name, sc["date"].as_str().unwrap_or("")) {
+            let _ = write!(
+                s,
+                "**The measuring method changed on {}.** {}.\n\n",
+                pretty_date(change.since).get(..10).unwrap_or("?"),
+                change.note
+            );
+        }
         s.push_str(&details(name, sc));
         s.push_str(&bar_chart(sc));
         s.push_str(&pair_lines(sc));
@@ -252,7 +261,11 @@ fn summary_table(s: &mut String, ordered: &[(&str, &Value)], columns: &[&str], c
             let past: Vec<f64> = current
                 .iter()
                 .rev()
-                .filter(|h| h["date"].as_str().is_some_and(|d| d < date))
+                .filter(|h| {
+                    h["date"]
+                        .as_str()
+                        .is_some_and(|d| d < date && method_change(name, c, d, date).is_none())
+                })
                 .filter(|h| !unreliable(h, name, c))
                 .filter_map(|h| h["headline"][*name][*c].as_f64())
                 .take(BASE_RUNS)
@@ -308,8 +321,9 @@ fn notes(sc: &Value) -> Vec<String> {
                 )
             });
             let noisy = (r["repeats"]["noisy"] == true).then(|| {
-                let runs: Vec<String> = r["repeats"]["headlines"]
+                let runs: Vec<String> = r["repeats"]["p99"]
                     .as_array()
+                    .or(r["repeats"]["headlines"].as_array())
                     .into_iter()
                     .flatten()
                     .map(num)
@@ -353,6 +367,7 @@ fn details(name: &str, sc: &Value) -> String {
             ],
             startup_rows(sc, &servers),
         ),
+        "first-join" => table(FIRST_JOIN_HEAD, first_join_rows(sc, &servers)),
         "pregen" => table(
             &[
                 "Server",
@@ -501,6 +516,44 @@ fn startup_rows(sc: &Value, servers: &[&str]) -> Vec<Vec<String>> {
                 num(&r["idle_rss_mib"]),
                 num(&r["idle_cpu_percent"]),
             ]
+        })
+        .collect()
+}
+
+const FIRST_JOIN_HEAD: &[&str] = &[
+    "Server",
+    "Version",
+    "Start",
+    "Server list answers s",
+    "Own \"Done\" s",
+    "First player in the world s",
+    "Whole view s",
+];
+
+/// The rows of the first join table: a new world and a restart per server, each time as median
+/// (lowest to highest).
+fn first_join_rows(sc: &Value, servers: &[&str]) -> Vec<Vec<String>> {
+    servers
+        .iter()
+        .flat_map(|id| {
+            let r = &sc["results"][*id];
+            first_join::STARTS.map(|start| {
+                let mut row = vec![
+                    format!("{}{}", display(id), status(r)),
+                    r["version"].as_str().unwrap_or("–").to_owned(),
+                    start.replace('_', " "),
+                ];
+                row.extend(first_join::TIMES.map(|time| {
+                    let t = &r[start][time];
+                    format!(
+                        "{} ({} to {})",
+                        num(&t["median"]),
+                        num(&t["min"]),
+                        num(&t["max"])
+                    )
+                }));
+                row
+            })
         })
         .collect()
 }
@@ -891,6 +944,10 @@ fn history_chart(name: &str, sc: &Value, history: &[Value]) -> String {
     let runs: Vec<&Value> = history
         .iter()
         .filter(|h| h["headline"][name][*first].is_number())
+        .filter(|h| {
+            let date = |v: &Value| v["date"].as_str().unwrap_or("").to_owned();
+            method_change(name, first, &date(h), &date(sc)).is_none()
+        })
         .collect();
     let runs = &runs[runs.len().saturating_sub(30)..];
     if runs.len() < 2 {

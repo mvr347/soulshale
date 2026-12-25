@@ -105,7 +105,7 @@ fn apply_game_mode(
 /// [`apply_game_mode`] on the world of a player of another world, between its ticks.
 fn apply_in_world(frame: &dyn crate::CommandFrame, target: &Target, mode: GameMode) {
     let (uuid, world) = (target.uuid, target.world);
-    frame.run_in_world(world, move |w| {
+    frame.change_in_world(world, uuid, move |w| {
         let frame = w.frame().arc();
         apply_game_mode(
             w.level_mut(),
@@ -127,7 +127,12 @@ pub fn enforce_game_mode(
     target: &Target,
     mode: GameMode,
 ) -> bool {
-    if target.game_mode == mode || !frame.game_mode_change(target.uuid, target.game_mode, mode) {
+    if target.game_mode == mode {
+        return false;
+    }
+    // A target of this level: its handlers read the player there.
+    let at = target.entity.is_some().then_some((&*level, target.world));
+    if !frame.game_mode_change(at, target.uuid, target.game_mode, mode) {
         return false;
     }
     apply_approved_game_mode(level, global, frame, target, mode)
@@ -183,10 +188,11 @@ pub fn game_mode(
                 true,
             );
         } else {
+            // `GameModeCommand.logGamemodeChange`: the rule of the source's world.
             let feedback = global
                 .world
-                .level
-                .rules()
+                .values(source.world)
+                .rules
                 .bool(soulshale_game::survival::Rule::SEND_COMMAND_FEEDBACK);
             if feedback && let Some((sink, _)) = global.roster.players.connection(Uuid(target.uuid))
             {
@@ -263,6 +269,11 @@ pub fn teleport_local(
     let Some(place) = teleport_destination(level, id, pos, y_rot, x_rot, cause) else {
         return Ok(());
     };
+    let how = if cause == soulshale_abi::events::teleport_cause::PLUGIN {
+        Teleport::Plugin
+    } else {
+        Teleport::Command
+    };
     if let Some(world) = place.world {
         if let Some(world) = plugin_world(global, world) {
             move_to_world(
@@ -276,9 +287,10 @@ pub fn teleport_local(
             );
             return Ok(());
         }
-        apply_teleport(level, id, pos, relatives, y_rot, x_rot);
+        apply_teleport(level, id, pos, relatives, y_rot, x_rot, how);
     } else {
-        apply_teleport(level, id, place.vec(), relatives, place.yaw, place.pitch);
+        let (pos, yaw, pitch) = (place.vec(), place.yaw, place.pitch);
+        apply_teleport(level, id, pos, relatives, yaw, pitch, how);
     }
     Ok(())
 }
@@ -301,13 +313,18 @@ fn teleport_destination(
     Some(to)
 }
 
-/// A synchronous player move cannot accept a delayed world transfer or an unloaded destination.
+/// A synchronous player move cannot accept a delayed world transfer. An unloaded destination
+/// is fine, as for Paper's `Player.teleport`: the player's chunk tickets follow it there.
+/// `relatives` as for [`teleport_entity`]; an event that moves the destination drops them.
+/// `keep_vehicle`: a rider stays on its vehicle (`ServerGamePacketListenerImpl.teleport`).
 pub fn teleport_local_player(
     level: &mut Level,
     id: soulshale_world::entity::EntityId,
     pos: Vec3,
     yaw: f32,
     pitch: f32,
+    relatives: i32,
+    keep_vehicle: bool,
 ) -> bool {
     if level.entities.player(id).is_none() {
         return false;
@@ -316,11 +333,91 @@ pub fn teleport_local_player(
     let Some(place) = teleport_destination(level, id, pos, yaw, pitch, cause) else {
         return false;
     };
-    let pos = place.vec();
+    let relatives = if place == soulshale_game::hooks::Place::looking(pos, yaw, pitch) {
+        relatives
+    } else {
+        0
+    };
+    let (pos, yaw, pitch) = (place.vec(), place.yaw, place.pitch);
+    let how = Teleport::by_plugin(keep_vehicle);
     place.world.is_none()
         && in_spawnable_bounds(pos)
-        && level.is_loaded(soulshale_base::BlockPos::containing(pos.x, pos.y, pos.z))
-        && apply_teleport(level, id, pos, 0, place.yaw, place.pitch)
+        && apply_teleport(level, id, pos, relatives, yaw, pitch, how)
+}
+
+/// A plugin's teleport of an entity besides players within its world (`Entity.teleport`): it
+/// gets off its vehicle, what rides it comes along (`calculatePassengerTransition`), and the
+/// motion of all of them ends except for what `relatives` keep. The position is absolute also
+/// along relative axes. `keep_vehicle` as for [`teleport_local_player`].
+pub fn teleport_entity(
+    level: &mut Level,
+    id: soulshale_world::entity::EntityId,
+    pos: Vec3,
+    y_rot: f32,
+    x_rot: f32,
+    relatives: i32,
+    keep_vehicle: bool,
+) -> bool {
+    let how = Teleport::by_plugin(keep_vehicle);
+    teleport_stack(level, id, pos, relatives, y_rot, x_rot, how)
+}
+
+fn teleport_stack(
+    level: &mut Level,
+    id: soulshale_world::entity::EntityId,
+    pos: Vec3,
+    relatives: i32,
+    y_rot: f32,
+    x_rot: f32,
+    how: Teleport,
+) -> bool {
+    let data = level.game_data_arc().cloned();
+    for p in level.entities.passengers_of(id).to_vec() {
+        soulshale_game::riding::position_rider(data.as_deref(), &mut level.entities, id, p);
+        let store = &level.entities.store;
+        let (Some(vehicle), Some(rider)) = (store.get(id), store.get(p)) else {
+            continue;
+        };
+        let (from, turned) = (vehicle.pos(), vehicle.rot());
+        let (at, rot) = (rider.pos(), rider.rot());
+        teleport_stack(
+            level,
+            p,
+            Vec3::new(
+                pos.x + (at.x - from.x),
+                pos.y + (at.y - from.y),
+                pos.z + (at.z - from.z),
+            ),
+            relatives,
+            y_rot + (rot.y_rot - turned.y_rot),
+            x_rot + (rot.x_rot - turned.x_rot),
+            Teleport::Passenger,
+        );
+    }
+    apply_teleport(level, id, pos, relatives, y_rot, x_rot, how)
+}
+
+/// Which teleport [`apply_teleport`] is part of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Teleport {
+    /// `TeleportCommand.performTeleport`: the target stands on the ground, a mob stops walking.
+    Command,
+    /// `Entity.teleport` alone.
+    Plugin,
+    /// `ServerGamePacketListenerImpl.teleport` alone: a rider stays on its vehicle.
+    Position,
+    /// `Entity.teleport` along with the vehicle (`transition.asPassenger`): it stays on it.
+    Passenger,
+}
+
+impl Teleport {
+    fn by_plugin(keep_vehicle: bool) -> Teleport {
+        if keep_vehicle {
+            Teleport::Position
+        } else {
+            Teleport::Plugin
+        }
+    }
 }
 
 fn apply_teleport(
@@ -330,6 +427,7 @@ fn apply_teleport(
     relatives: i32,
     y_rot: f32,
     x_rot: f32,
+    how: Teleport,
 ) -> bool {
     use soulshale_protocol::packets::play::clientbound::relative;
     // `ServerPlayer.teleportTo`: a sleeper leaves its bed first.
@@ -340,6 +438,12 @@ fn apply_teleport(
         true,
         &soulshale_game::hooks::NoHooks,
     );
+    if matches!(how, Teleport::Command | Teleport::Plugin)
+        && level.entities.vehicle_of(id).is_some()
+    {
+        soulshale_game::riding::stop_riding_in_level(level, id);
+    }
+    let known = soulshale_game::spear::known_movement(&level.entities, id);
     let entities = &mut level.entities;
     let Some(entity) = entities.store.get(id) else {
         return false;
@@ -353,16 +457,25 @@ fn apply_teleport(
         rel(relative::Y, current.y, pos.y),
         rel(relative::Z, current.z, pos.z),
     );
-    let y = wrap_degrees(if relatives & relative::Y_ROT != 0 {
+    let y = if relatives & relative::Y_ROT != 0 {
         y_rot - rot.y_rot
     } else {
         y_rot
-    });
-    let x = wrap_degrees(if relatives & relative::X_ROT != 0 {
+    };
+    let x = if relatives & relative::X_ROT != 0 {
         x_rot - rot.x_rot
     } else {
         x_rot
-    });
+    };
+    // Only the command wraps them (`TeleportCommand.performTeleport`); `Entity.setXRot` limits
+    // the pitch.
+    let (y, x) = if how == Teleport::Command {
+        (wrap_degrees(y), wrap_degrees(x))
+    } else if relatives & relative::X_ROT != 0 {
+        (y, x)
+    } else {
+        (y, (x % 360.0).clamp(-90.0, 90.0))
+    };
     let mut body = soulshale_game::player::Body {
         pos: current,
         velocity: entity.velocity(),
@@ -391,14 +504,36 @@ fn apply_teleport(
                 x_rot,
                 y_head_rot: y_rot,
             });
-            if !flags.contains(EntityFlags::FALL_FLYING) {
-                let v = entity.as_ref().velocity();
-                entity.set_velocity(Vec3::new(v.x, 0.0, v.z));
-                entity.set_flags(EntityFlags::ON_GROUND, true);
+            // `teleportSetPosition`: `setOldPosAndRot`.
+            entity.set_old_pos();
+            // `PositionMoveRotation.calculateAbsolute`: the motion stays along relative axes.
+            let v = if relatives & relative::ROTATE_DELTA != 0 {
+                let (turn_y, turn_x) = (rot.y_rot - y_rot, rot.x_rot - x_rot);
+                soulshale_game::player::rotate_delta(known, turn_y, turn_x)
+            } else {
+                known
+            };
+            let kept = |axis: i32, v: f64| if relatives & axis != 0 { v } else { 0.0 };
+            let mut v = Vec3::new(
+                kept(relative::DELTA_X, v.x),
+                kept(relative::DELTA_Y, v.y),
+                kept(relative::DELTA_Z, v.z),
+            );
+            if how == Teleport::Command && !flags.contains(EntityFlags::FALL_FLYING) {
+                v.y = 0.0;
             }
+            entity.set_velocity(v);
         }
-        if let Some(mob) = entities.mob_mut(id) {
+        if how == Teleport::Passenger {
+            return true;
+        }
+        if how == Teleport::Command
+            && let Some(mob) = entities.mob_mut(id)
+        {
             mob.nav.stop();
+        }
+        if how == Teleport::Command && !flags.contains(EntityFlags::FALL_FLYING) {
+            soulshale_game::mob::set_on_ground(level, id);
         }
         soulshale_game::riding::send_teleport_transition(
             level,
@@ -433,11 +568,14 @@ fn apply_teleport(
         });
         // `teleportSetPosition`: `setOldPosAndRot`.
         entity.set_old_pos();
-        if !body.fall_flying {
-            let v = body.velocity;
-            entity.set_velocity(Vec3::new(v.x, 0.0, v.z));
-            entity.set_flags(EntityFlags::ON_GROUND, true);
+        let mut v = body.velocity;
+        if how == Teleport::Command && !body.fall_flying {
+            v.y = 0.0;
         }
+        entity.set_velocity(v);
+    }
+    if how == Teleport::Command && !body.fall_flying {
+        soulshale_game::mob::set_on_ground(level, id);
     }
     true
 }
@@ -559,7 +697,8 @@ pub fn teleport(
     let count = i32::try_from(targets.len()).unwrap_or(i32::MAX);
     match &destination {
         Destination::Entity(to) => {
-            let message = match targets.as_slice() {
+            // Like Vanilla's feedback supplier: a silent source never builds the message.
+            let message = (!source.silent).then(|| match targets.as_slice() {
                 [one] => Component::translatable(
                     "commands.teleport.success.entity.single",
                     vec![one.display(global), to.display(global)],
@@ -568,42 +707,10 @@ pub fn teleport(
                     "commands.teleport.success.entity.multiple",
                     vec![Arg::Int(count), Arg::from(to.display(global))],
                 ),
-            };
+            });
             let Some((pos, y_rot, x_rot)) = to.place else {
                 // The destination is in another world: its place is read there.
-                let (uuid, world, source) = (to.uuid, to.world, source.clone());
-                super::entities_cmd::on_level(env, world, move |level, global, frame, _| {
-                    let Some(place) = super::select::find_uuid(&level.entities, uuid)
-                        .and_then(|id| level.entities.store.get(id))
-                        .map(|e| (e.pos(), e.rot()))
-                    else {
-                        source.send_failure(
-                            global,
-                            Component::translatable("commands.teleport.invalidPosition", vec![]),
-                        );
-                        return;
-                    };
-                    let (pos, rot) = place;
-                    if !in_spawnable_bounds(pos) {
-                        source.send_failure(
-                            global,
-                            Component::translatable("commands.teleport.invalidPosition", vec![]),
-                        );
-                        return;
-                    }
-                    for target in &targets {
-                        move_to_world(
-                            global,
-                            frame,
-                            target,
-                            world,
-                            pos,
-                            Some((rot.y_rot, rot.x_rot)),
-                            Some(soulshale_abi::events::teleport_cause::COMMAND),
-                        );
-                    }
-                    source.send_success(global, message, true);
-                });
+                teleport_to_remote(env, source, targets, to, message);
                 return Ok(count);
             };
             for target in &targets {
@@ -640,7 +747,9 @@ pub fn teleport(
                     }
                 }
             }
-            source.send_success(global, message, true);
+            if let Some(message) = message {
+                source.send_success(global, message, true);
+            }
         }
         Destination::Position {
             coordinates,
@@ -692,6 +801,9 @@ pub fn teleport(
                     soulshale_abi::events::teleport_cause::COMMAND,
                 )?;
             }
+            if source.silent {
+                return Ok(count);
+            }
             let coords = [pos.x, pos.y, pos.z].map(|v| Arg::String(format_double(v)));
             let message = if let [one] = targets.as_slice() {
                 let mut args = vec![Arg::from(one.display(global))];
@@ -708,6 +820,52 @@ pub fn teleport(
     Ok(count)
 }
 
+/// `tp` to an entity of another world: its place is looked up on that world's thread, the
+/// targets move there and the feedback (`message`) follows from there.
+fn teleport_to_remote(
+    env: &mut super::Env<'_>,
+    source: &CommandSource,
+    targets: Vec<Target>,
+    to: &Target,
+    message: Option<Component>,
+) {
+    let (uuid, world, source) = (to.uuid, to.world, source.clone());
+    super::entities_cmd::on_level(env, world, move |level, global, frame, _| {
+        let Some(place) = super::select::find_uuid(&level.entities, uuid)
+            .and_then(|id| level.entities.store.get(id))
+            .map(|e| (e.pos(), e.rot()))
+        else {
+            source.send_failure(
+                global,
+                Component::translatable("commands.teleport.invalidPosition", vec![]),
+            );
+            return;
+        };
+        let (pos, rot) = place;
+        if !in_spawnable_bounds(pos) {
+            source.send_failure(
+                global,
+                Component::translatable("commands.teleport.invalidPosition", vec![]),
+            );
+            return;
+        }
+        for target in &targets {
+            move_to_world(
+                global,
+                frame,
+                target,
+                world,
+                pos,
+                Some((rot.y_rot, rot.x_rot)),
+                Some(soulshale_abi::events::teleport_cause::COMMAND),
+            );
+        }
+        if let Some(message) = message {
+            source.send_success(global, message, true);
+        }
+    });
+}
+
 /// Moves a target of another world than the command's to `world` at once
 /// (`Entity.teleportTo(level, ...)`), when it is not a player and both levels are at hand:
 /// whether it did.
@@ -718,29 +876,41 @@ fn move_now(
     pos: Vec3,
     rotation: Option<(f32, f32)>,
 ) -> bool {
-    if target.is_player() || target.world == world || !env.has(world) {
+    // The destination must take the entity once it left its world: a level in use now (the
+    // command runs inside a plugin call on it) moves it on the destination's thread instead.
+    if target.is_player() || target.world == world || env.in_level(world, |_| ()).is_none() {
         return false;
     }
     let frame = env.frame;
-    let Some(level) = env.level_of(target.world) else {
+    let taken = env.in_level(target.world, |level| {
+        let id = super::select::find_uuid(&level.entities, target.uuid)?;
+        let rot = level.entities.store.get(id).map(|e| e.rot())?;
+        let (y_rot, x_rot) = rotation.unwrap_or((rot.y_rot, rot.x_rot));
+        frame.take_entity(
+            level,
+            id,
+            pos,
+            soulshale_base::math::wrap_degrees_f(y_rot),
+            soulshale_base::math::wrap_degrees_f(x_rot),
+        )
+    });
+    let Some(taken) = taken else {
         return false;
     };
-    let Some(id) = super::select::find_uuid(&level.entities, target.uuid) else {
-        return true;
-    };
-    let Some(rot) = level.entities.store.get(id).map(|e| e.rot()) else {
-        return true;
-    };
-    let (y_rot, x_rot) = rotation.unwrap_or((rot.y_rot, rot.x_rot));
-    let nbt = frame.take_entity(
-        level,
-        id,
-        pos,
-        soulshale_base::math::wrap_degrees_f(y_rot),
-        soulshale_base::math::wrap_degrees_f(x_rot),
-    );
-    if let (Some(nbt), Some(level)) = (nbt, env.level_of(world)) {
-        frame.load_moved(level, nbt);
+    let mut nbt = taken;
+    if nbt.is_some() {
+        env.in_level(world, |level| {
+            if let Some(nbt) = nbt.take() {
+                frame.load_moved(level, nbt);
+            }
+        });
+    }
+    // Never lost: should the destination be in use after all, it takes the entity on its thread.
+    if let Some(nbt) = nbt {
+        frame.run_in_world(world, move |w| {
+            let frame = w.frame().arc();
+            frame.load_moved(w.level_mut(), nbt);
+        });
     }
     true
 }
@@ -794,9 +964,12 @@ pub fn format_list(items: Vec<Component>) -> Component {
     out
 }
 
-/// `ListPlayersCommand`.
+/// `ListPlayersCommand`; a player gets those it may see, as on Paper.
 pub fn list(source: &CommandSource, global: &Parts<'_>, uuids: bool) -> i32 {
-    let players = global.roster.players.snapshot();
+    let players = match source.uuid() {
+        Some(viewer) => global.roster.players.visible_to(Uuid(viewer)),
+        None => global.roster.players.snapshot(),
+    };
     let names: Vec<Component> = players
         .iter()
         .map(|p| {
@@ -1135,8 +1308,19 @@ pub fn whitelist_change(
 }
 
 /// `whitelist reload`.
-pub fn whitelist_reload(source: &CommandSource, global: &Parts<'_>) -> i32 {
-    global.roster.access.reload();
+pub fn whitelist_reload(
+    source: &CommandSource,
+    global: &Parts<'_>,
+    frame: &dyn crate::CommandFrame,
+) -> i32 {
+    let operators = global.roster.access.reload();
+    if !operators.is_empty() {
+        for player in global.roster.players.snapshot() {
+            if operators.contains(&player.uuid.0) {
+                super::listed_permissions_changed(global, frame, &player);
+            }
+        }
+    }
     source.send_success(
         global,
         Component::translatable("commands.whitelist.reloaded", vec![]),
@@ -1160,19 +1344,23 @@ pub fn save_all(
         false,
     );
     let reply = source.clone();
-    let then = move |saved| {
-        if saved {
-            reply.send_success(
-                &reply.global(),
-                Component::translatable("commands.save.success", vec![]),
-                true,
-            );
-        } else {
-            reply.send_failure(
-                &reply.global(),
-                Component::translatable("commands.save.failed", vec![]),
-            );
-        }
+    let then = move |saved| match saved {
+        Ok(()) => reply.send_success(
+            &reply.global(),
+            Component::translatable("commands.save.success", vec![]),
+            true,
+        ),
+        // Vanilla's text asks about the disk space.
+        Err(crate::NotSaved::Failed) => reply.send_failure(
+            &reply.global(),
+            Component::translatable("commands.save.failed", vec![]),
+        ),
+        Err(why) => reply.send_failure(
+            &reply.global(),
+            Component::text(format!(
+                "Unable to save the game now: {why}. It is tried again on its own"
+            )),
+        ),
     };
     if frame.save_all(flush, Box::new(then)) {
         1

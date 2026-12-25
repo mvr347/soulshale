@@ -54,8 +54,7 @@
 //!   `level.getRandom()`), the decoration `random` and the `generator`. `chunk_bb` is the
 //!   writable area of the decorated chunk, fresh per start and shared by its pieces and
 //!   `after_place` (`&mut`: pieces that `encapsulate` it in Vanilla grow it); reborrow it as
-//!   `let bb: &BoundingBox = chunk_bb;` for the helpers. Pieces must not lock other starts'
-//!   pieces (the start's own pieces are locked while they are placed).
+//!   `let bb: &BoundingBox = chunk_bb;` for the helpers.
 //! - The base class helpers are provided trait methods with Vanilla's names in snake case:
 //!   `world_pos`/`base().world_x`/`world_y`/`world_z`, `place_block`, `get_block`,
 //!   `is_interior`, `generate_box` (edge/fill), `generate_box_in` (a box), `generate_box_with`
@@ -70,7 +69,9 @@
 //!   their structure's generator on concrete types and push boxed pieces into the
 //!   [`StructurePiecesBuilder`] (`find_collision_piece` works on its `pieces`).
 //! - Pieces are shared by every chunk the start reaches, and changes a piece makes to itself in
-//!   `post_process` (settled height, placed chests) are seen by later chunks, as in Vanilla.
+//!   `post_process` (settled height, placed chests) are seen by later chunks, as in Vanilla. It
+//!   takes `&self`: they go into [`PieceBase::placed`] ([`placed::Placed`], atomics), as other
+//!   threads place the same piece in other chunks meanwhile and none waits for another.
 //!   `after_place` and the `Beardifier` downcast with `<dyn StructurePiece>::downcast_ref`.
 //! - Jigsaw pieces ([`pool::PoolElementStructurePiece`], built by `JigsawPlacement` in
 //!   [`kinds::jigsaw`]) implement [`StructurePiece::pool_element`] for the `Beardifier`.
@@ -79,9 +80,10 @@
 //!   parity test `tests/structure_goldens.rs` compares it with Vanilla's `createTag`).
 //!
 //! Entities of structures (witches, cats, drowned, template entities, …) are recorded in the
-//! chunk with [`crate::feature::WorldGenRegion::add_fresh_entity`] (type and position, see
-//! [`crate::feature::region::entity_tag`]); `finalizeSpawn` is not run, so its draws from the
-//! level's random are not made (no golden shows that random drift so far).
+//! chunk with [`crate::feature::WorldGenRegion::add_entity`] (their saved data, see
+//! [`crate::feature::region::entity_tag`]). The mobs get their start values (`finalizeSpawn`)
+//! there from the game's rules ([`crate::feature::mobs`]), at once and from the region's
+//! random like Vanilla: what is drawn after them depends on it.
 //!
 //! # Parity tests
 //!
@@ -98,8 +100,10 @@ pub mod kinds;
 pub mod long_set;
 pub mod piece;
 pub mod pieces;
+pub mod placed;
 pub mod placement;
 pub mod pool;
+pub mod rings;
 pub mod scattered;
 pub mod start;
 pub mod state;
@@ -107,6 +111,7 @@ pub mod state;
 pub mod structure;
 pub mod template_piece;
 
+use soulshale_data::names;
 use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
@@ -449,8 +454,8 @@ impl StructureRegistry {
     }
 }
 
-const STRUCTURE_REGISTRY: &str = "minecraft:worldgen/structure";
-const STRUCTURE_SET_REGISTRY: &str = "minecraft:worldgen/structure_set";
+const STRUCTURE_REGISTRY: &str = names::registry::WORLDGEN_STRUCTURE;
+const STRUCTURE_SET_REGISTRY: &str = names::registry::WORLDGEN_STRUCTURE_SET;
 
 /// Parses structures and structure sets, resolving references once.
 #[derive(Debug)]
@@ -555,7 +560,7 @@ impl<'a> StructureParser<'a> {
             Value::String(s) => match HolderSetRef::parse(s) {
                 HolderSetRef::Tag(tag) => self
                     .packs
-                    .tags("minecraft:worldgen/biome")
+                    .tags(names::registry::WORLDGEN_BIOME)
                     .and_then(|t| t.get(&*tag))
                     .cloned()
                     .ok_or_else(|| Error::new(format!("unknown biome tag #{tag}")))?,

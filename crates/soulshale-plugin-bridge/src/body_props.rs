@@ -8,13 +8,14 @@
 use soulshale_abi::Value;
 use soulshale_abi::entities::prop;
 use soulshale_abi::status;
+use soulshale_data::names;
 use soulshale_game::entities::Entities;
 use soulshale_game::mob::{Family, Kind, MobData, StuckArrows};
 use soulshale_world::entity::{EntityFlags, EntityId};
 
+use super::ReadWorld;
 use super::entity_gaps::{boolean, flag, float, int, whole};
 use super::player_props::any_entity;
-use super::{PluginWorld, ReadWorld};
 
 type Result<T> = std::result::Result<T, i32>;
 
@@ -120,7 +121,7 @@ fn air_drag(w: &impl ReadWorld, ents: &Entities, id: EntityId, entity: u128) -> 
     }
     if ents.player(id).is_some() {
         let (_, modifier) =
-            super::entity_props::attribute(w, entity, "minecraft:air_drag_modifier")?;
+            super::entity_props::attribute(w, entity, names::attribute::AIR_DRAG_MODIFIER)?;
         #[allow(
             clippy::cast_possible_truncation,
             reason = "Vanilla reads the attribute as a float"
@@ -149,8 +150,8 @@ fn movement(ents: &Entities, id: EntityId, p: u32) -> Result<f32> {
 }
 
 /// Sets one of this module's properties, `None` for the others.
-pub(super) fn set(w: &mut PluginWorld<'_>, entity: u128, p: u32, v: &Value) -> Option<Result<()>> {
-    ours(p).then(|| write(w.0.entities_mut(), entity, p, v))
+pub(super) fn set(ents: &mut Entities, entity: u128, p: u32, v: &Value) -> Option<Result<()>> {
+    ours(p).then(|| write(ents, entity, p, v))
 }
 
 fn write(ents: &mut Entities, entity: u128, p: u32, v: &Value) -> Result<()> {
@@ -198,7 +199,11 @@ fn write(ents: &mut Entities, entity: u128, p: u32, v: &Value) -> Result<()> {
 /// synced to the entity's viewers.
 fn set_stuck(ents: &mut Entities, id: EntityId, p: u32, v: &Value) -> Result<()> {
     let value = whole(v)?;
-    let count = || u16::try_from(value).map_err(|_| status::INVALID_ARGUMENT);
+    let count = || {
+        Some(value)
+            .filter(|c| *c >= 0)
+            .ok_or(status::INVALID_ARGUMENT)
+    };
     let time = || {
         i16::try_from(value)
             .ok()

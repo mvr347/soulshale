@@ -101,6 +101,20 @@ decl! {
             /// `misc`.
             MISC = 7,
         }
+        /// What `upgrade_nbt` upgrades. Since 1.9.
+        pub mod upgrade_kind: u32 {
+            /// An entity with its passengers and everything in it.
+            ENTITY = 0,
+            /// A block entity with everything in it; its position may be missing.
+            BLOCK_ENTITY = 1,
+            /// An item stack with everything in it.
+            ITEM = 2,
+        }
+        /// Limits of `upgrade_nbt`. Since 1.9.
+        pub mod upgrade_limits: u32 {
+            /// The largest record it takes, in bytes. Its result may be larger.
+            MAX_NBT = 1 << 21,
+        }
         /// Flags of [`EntityTypeInfo`]. Since 1.3.
         pub mod entity_type_flag: u32 {
             /// Immune to fire (`fireImmune`).
@@ -256,7 +270,7 @@ output_by_pointer!(
 
 interface! {
     /// Configuration, rules, registries, tags, keys and data packs.
-    pub interface Data = "soulshale.data" (1, 8), export soulshale_data {
+    pub interface Data = "soulshale.data" (1, 10), export soulshale_data {
         /// Loads `config.toml` from the data folder; writes `defaults` there first when the
         /// file does not exist. Keys are read with the `config_*` functions.
         fn config_load(plugin: PluginId, defaults: Str) [host];
@@ -276,6 +290,7 @@ interface! {
         fn config_save(plugin: PluginId) [host];
         /// The value of a `soulshale.toml` rule as TOML text (e.g.
         /// `chat.max-pending-messages`).
+        /// Also in `load`.
         fn server_rule(plugin: PluginId, name: Str) -> Str [global];
         /// The key of a name (`minecraft:stone`; without a namespace `minecraft`): the same key
         /// for the same name until the server stops. Any well-formed name has a key, known to the
@@ -301,6 +316,10 @@ interface! {
         /// (`{"crafting_remainder"}`: the item key, missing for none), `minecraft:block`
         /// (`{"instrument"}`: the note block instrument of its default state, e.g. `"harp"`)
         /// and `minecraft:data_component_type` (`{"persistent"}`: saved with item stacks).
+        /// Servers newer than 0.1.0-beta.35 also `minecraft:potion` (`{"effects": [{"id",
+        /// "duration", "amplifier", "ambient", "show_particles", "show_icon"}]}`) and
+        /// `minecraft:entity_type` (`{"attributes": {attribute key: default base}}`, empty for
+        /// a type that is not living).
         fn registry_entry(plugin: PluginId, registry: Str, entry: Str) -> Str [global];
         /// The tag names of a registry loaded from the data packs.
         fn registry_tags(plugin: PluginId, registry: Str) -> Each<Str> [global];
@@ -313,17 +332,22 @@ interface! {
         /// `file/<name>` for a pack in the folder), as in `level.dat`.
         fn data_packs(plugin: PluginId) -> Each<Str> [global];
         /// Static facts of a block type; [`status::NOT_FOUND`] for an unknown block.
+        /// Also in `load`.
         fn block_type(plugin: PluginId, block: Key) -> BlockTypeInfo [global];
         /// Static facts of an item type; [`status::NOT_FOUND`] for an unknown item.
+        /// Also in `load`.
         fn item_type(plugin: PluginId, item: Key) -> ItemTypeInfo [global];
         /// Since 1.1. Static facts of a block state (light, map colour, piston reaction,
         /// sounds, flags), as `BlockData` reports them.
+        /// Also in `load`.
         fn block_state_info(plugin: PluginId, state: BlockState) -> BlockStateInfo [global];
         /// Since 1.3. Static facts of an entity type (`minecraft:entity_type`);
         /// [`status::NOT_FOUND`] for an unknown type.
+        /// Also in `load`.
         fn entity_type(plugin: PluginId, kind: Key) -> EntityTypeInfo [global];
         /// Since 1.3. Static facts of an attribute (`minecraft:attribute`);
         /// [`status::NOT_FOUND`] for an unknown attribute.
+        /// Also in `load`.
         fn attribute(plugin: PluginId, attribute: Key) -> AttributeInfo [global];
         /// Since 1.7. Changes entries of a data-driven registry before it is frozen (Paper's
         /// `RegistryEntryAddEvent`); in `load` only. Once per server start, after the data
@@ -337,6 +361,39 @@ interface! {
         /// Since 1.8. What the server is: Minecraft and data version, protocol, its name and
         /// version; one element.
         fn game(plugin: PluginId) -> Each<GameInfo> [host];
+        /// Since 1.9. A record of an older data version in this server's format, with all items,
+        /// entities, block entities and texts in it; `kind` from [`upgrade_kind`]. `nbt` and the
+        /// result are binary NBT (an uncompressed compound with an empty name); a record of the
+        /// server's own version is checked like any other and comes back as it was. Data in,
+        /// data out: nothing enters a world, and UUIDs stay.
+        ///
+        /// OK means that every fix the server knows was applied, not that it knows the content:
+        /// unknown ids and fields, e.g. of mods, come back unchanged.
+        ///
+        /// [`status::UNSUPPORTED`]: an unknown kind, or a data version below 1139 (Minecraft
+        /// 1.12) or above the server's. [`status::INVALID_ARGUMENT`]: no NBT, no `id`, or an
+        /// item stack from before 1.20.5 without `Count`. [`status::LIMIT`]: more than
+        /// [`upgrade_limits::MAX_NBT`] bytes, more than 32 MiB in memory (estimated as Vanilla
+        /// does), or nested deeper than 512 levels; also for the result's depth, and when the
+        /// copies some fixes leave behind take more than 8 MiB. [`status::ERROR`]: the system
+        /// starts no thread for a deeply nested record now; try again later. Keep the original
+        /// on every error.
+        ///
+        /// The caller waits until it is done: tens of microseconds for a common record, one to
+        /// two seconds and 200 MiB of memory for the worst one within the limits, several
+        /// seconds on a slow or busy machine. Upgrade at most a few small records in a
+        /// callback; whatever comes from players or in bulk belongs into a background task. Any
+        /// thread, several at once; also in `load`.
+        fn upgrade_nbt(plugin: PluginId, kind: u32, data_version: i32, nbt: Bytes) -> Bytes [global];
+        /// Since 1.9. The name a biome of an older data version has now, always with its
+        /// namespace (`plains` is `minecraft:plains`). A name no version renamed stays, also
+        /// one the server does not know. [`status::INVALID_ARGUMENT`] for text that is no valid
+        /// name, [`status::UNSUPPORTED`] as for `upgrade_nbt`. Any thread; also in `load`.
+        fn upgrade_biome(plugin: PluginId, data_version: i32, biome: Str) -> Str [global];
+        /// Since 1.10. This start does not look for `name` in the world's `datapacks` folder, in
+        /// `load` only: a pack put there after a server like Paper would have read the folder.
+        /// The first reload finds it. A pack the world enabled before is loaded all the same.
+        fn defer_data_pack(plugin: PluginId, name: Str) [host];
     }
 }
 

@@ -144,6 +144,7 @@ fn with_tick<R>(
     let names = |name: &str, _| soulshale_protocol::text::Component::text(name);
     let mut env = Env {
         hooks: &crate::hooks::NoHooks,
+        level: None,
         hook_world: crate::hooks::HookWorld::NONE,
         types: &types,
         data: None,
@@ -159,6 +160,7 @@ fn with_tick<R>(
         raining_at: &raining,
         border: None,
         void_damage: crate::level::VoidDamage::default(),
+        invulnerable_heal_exhaustion: true,
         enter_gateway: &mut no_gateway,
         display_name: &names,
         entity_team: &|_| None,
@@ -171,7 +173,7 @@ fn with_tick<R>(
     let r = {
         let mut t = Tick {
             level,
-            ents: &mut ents,
+            ents: &mut *ents,
             env: &mut env,
             cx,
             id,
@@ -232,6 +234,7 @@ fn skull_hit_withers_by_difficulty() {
             Rotation::default(),
             false,
             9,
+            0,
         );
         if let Some(SpecialData::WitherSkull(s)) = ents.special_mut(skull) {
             s.left_owner = true;
@@ -250,6 +253,7 @@ fn skull_hit_withers_by_difficulty() {
         let names = |name: &str, _| soulshale_protocol::text::Component::text(name);
         let mut env = Env {
             hooks: &crate::hooks::NoHooks,
+            level: None,
             hook_world: crate::hooks::HookWorld::NONE,
             types: &types,
             data: None,
@@ -265,6 +269,7 @@ fn skull_hit_withers_by_difficulty() {
             raining_at: &raining,
             border: None,
             void_damage: crate::level::VoidDamage::default(),
+            invulnerable_heal_exhaustion: true,
             enter_gateway: &mut no_gateway,
             display_name: &names,
             entity_team: &|_| None,
@@ -326,9 +331,8 @@ fn powered_wither_ignores_arrows() {
             random_state: 0,
             knockback: 0.0,
             fire: 0,
-            touching_water: false,
-            fluid_tracked: false,
-            item: crate::item::ItemStack::default(),
+            fluids: crate::state::motion::FluidTracking::default(),
+            item: crate::state::cut::Tracked::new(crate::item::ItemStack::default()),
             in_ground_time: 0,
             spectral_duration: 200,
             has_been_shot: false,
@@ -336,7 +340,7 @@ fn powered_wither_ignores_arrows() {
             pierced: Vec::new(),
             pierced_killed: Vec::new(),
             crossbow_sound: false,
-            weapon: None,
+            weapon: crate::state::cut::Tracked::new(None),
             last_deflected: None,
         },
     );
@@ -362,6 +366,7 @@ fn powered_wither_ignores_arrows() {
         let names = |name: &str, _| soulshale_protocol::text::Component::text(name);
         let mut env = Env {
             hooks: &crate::hooks::NoHooks,
+            level: None,
             hook_world: crate::hooks::HookWorld::NONE,
             types: &types,
             data: None,
@@ -377,6 +382,7 @@ fn powered_wither_ignores_arrows() {
             raining_at: &raining,
             border: None,
             void_damage: crate::level::VoidDamage::default(),
+            invulnerable_heal_exhaustion: true,
             enter_gateway: &mut no_gateway,
             display_name: &names,
             entity_team: &|_| None,

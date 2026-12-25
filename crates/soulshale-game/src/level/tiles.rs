@@ -1,18 +1,19 @@
-//! Tile region mode (rule `performance.region-threading`): one world on several cores.
+//! Parallel chunk ticks (rule `performance.parallel-chunk-ticks`): one world's chunk-tick phase
+//! on several cores.
 //!
 //! The world is cut into fixed square tiles of `size × size` chunks. A tiled phase runs in two
 //! steps:
 //!
 //! 1. **Propose**, in parallel: every busy tile gets a worker that only reads the level (the
 //!    level is shared as `&Level` and nothing writes meanwhile) and its own random stream,
-//!    seeded from the world seed, the game time and the tile. It returns what it wants to
+//!    seeded from a key of the level, the game time and the tile. It returns what it wants to
 //!    change.
 //! 2. **Commit**, on the world's owner: the proposals are applied tile by tile in tile order
 //!    with the whole world writable, like the serial phase applies them.
 //!
 //! No worker ever writes shared state, so there are no locks and no data races, and the result
 //! depends only on the world state: not on the number of threads or on timing. What differs
-//! from Vanilla is listed in `docs/architecture/region-threading.md`.
+//! from Vanilla is listed in `docs/architecture/parallel-chunk-ticks.md`.
 //!
 //! **Owners.** A tile is worked out by its owner ([`OwnerId`]), never by "a thread": today the
 //! owner is always this process and the job runs on the compute pool. What goes to the owner
@@ -59,7 +60,7 @@ pub type Fork<'a> = dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Sync + 'a;
 /// the fork and stays in Vanilla's exact serial order.
 pub const MIN_CHUNKS: usize = 512;
 
-/// The tile region mode of one tick.
+/// The parallel chunk ticks of one tick.
 #[derive(Clone, Copy)]
 pub struct TileRun<'a> {
     /// Tile edge in chunks.
@@ -472,10 +473,10 @@ pub(crate) fn sort_chunks(chunks: &mut [ChunkPos]) {
     chunks.sort_unstable_by_key(|c| (c.x, c.z));
 }
 
-/// The seed of a tile's random stream for one phase of one tick: a mix of the world seed, the
-/// game time and the tile, the same on every run and for every thread count.
-pub(crate) fn tile_seed(level_seed: i64, game_time: i64, tile: TilePos, phase: Phase) -> i64 {
-    let mut h = (level_seed as u64) ^ 0x9E37_79B9_7F4A_7C15;
+/// The seed of a tile's random stream for one phase of one tick: a mix of the level's key
+/// ([`Level::tile_key`]), the game time and the tile, the same for every thread count.
+pub(crate) fn tile_seed(key: i64, game_time: i64, tile: TilePos, phase: Phase) -> i64 {
+    let mut h = (key as u64) ^ 0x9E37_79B9_7F4A_7C15;
     for value in [
         game_time as u64,
         u64::from(tile.x as u32),
@@ -502,7 +503,7 @@ pub enum Pick {
 }
 
 impl Level {
-    /// [`Level::tick_chunks`] in tile region mode: the tiles pick their random tick positions
+    /// [`Level::tick_chunks`] with parallel chunk ticks: the tiles pick their random tick positions
     /// in parallel, each with its own random stream, and keep the positions whose block or
     /// fluid ticks randomly (most do not); the picks then run serially in tile order. Falls
     /// back to [`Level::tick_chunks`]' order when [`TileRun`] does not apply.
@@ -521,7 +522,7 @@ impl Level {
         let level: &Level = self;
         let replies = run.map(Phase::RandomTicks, tiles, |tile, mut chunks| {
             let mut random = LegacyRandom::new(tile_seed(
-                level.seed,
+                level.tile_key,
                 level.game_time,
                 tile,
                 Phase::RandomTicks,
@@ -578,6 +579,7 @@ impl Level {
                 Pick::Precipitation(pos) => self.tick_precipitation_at(pos),
                 Pick::Block(pos) => self.random_tick_at(pos),
             }
+            self.plugin_safe_point();
         }
     }
 
@@ -893,5 +895,31 @@ mod tests {
         assert_ne!(with(run(fork), false), serial);
         // A synchronous load at the border of the loaded chunks: still tiled, same result.
         assert_eq!(with(run(fork), true), with(run(fork), false));
+    }
+
+    /// Clients see the sound seeds and what is drawn from the level's random, and those must tell
+    /// nothing about the world seed.
+    #[test]
+    fn unique_randoms_do_not_follow_from_the_world_seed() {
+        use crate::level::tests::flat_level;
+        use soulshale_base::random::RandomSource;
+        let mut seeded = [flat_level(), flat_level()];
+        let [a, b] = seeded.each_mut().map(|l| l.sound_seeds.next_long());
+        assert_eq!(a, b, "scenarios repeat");
+        let mut unique = [flat_level(), flat_level()];
+        for level in &mut unique {
+            level.use_unique_randoms();
+        }
+        let [c, d] = unique.each_mut().map(|l| {
+            (
+                l.sound_seeds.next_long(),
+                l.random().next_long(),
+                l.rand_value,
+                l.tile_key(),
+            )
+        });
+        assert!(c.0 != a && d.0 != a);
+        assert!(c.0 != d.0 && c.1 != d.1 && c.2 != d.2 && c.3 != d.3);
+        assert_ne!(c.3, unique[0].seed());
     }
 }

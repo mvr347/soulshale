@@ -18,6 +18,7 @@ use crate::rules::Difficulty;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::item::ids as items;
+use soulshale_data::names;
 
 /// `getMaxRangedAttackDistance`.
 const MAX_RANGED_DISTANCE: f32 = 16.0;
@@ -75,8 +76,8 @@ fn intervals(t: &Tick<'_, '_>) -> (i32, i32) {
 }
 
 /// `populateDefaultEquipmentSlots`: an ice ball in a quarter of the spawns, no armor.
-pub(super) fn populate_equipment(m: &mut MobData) {
-    if m.random.next_float() > 0.75 {
+pub(super) fn populate_equipment(m: &mut MobData, random: &mut crate::mob::fam::SpawnRandom) {
+    if random.next_float() > 0.75 {
         m.equipment.set(
             EquipmentSlot::MainHand,
             ItemStack::new(items::ICE_BALL.0, 1),
@@ -173,11 +174,11 @@ pub fn frostbite_throw(t: &mut Tick<'_, '_>, target: EntityId) {
         uncertainty,
     );
     let mut data = MissileData::new(MissileKind::IceBall);
-    data.item = item;
+    *data.item = item;
     data.random_state = own.state();
     crate::mob::missile::spawn_shot(t, start, velocity, rot, data);
     let pitch = 0.4 / (t.mob().random.next_float() * 0.4 + 0.8);
-    sound(t, "minecraft:entity.frostbite.throw", 1.0, pitch);
+    sound(t, names::sound_event::ENTITY_FROSTBITE_THROW, 1.0, pitch);
     crate::mob::brain::behavior::swing_for_attack(t);
 }
 

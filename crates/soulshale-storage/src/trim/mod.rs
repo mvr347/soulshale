@@ -11,8 +11,13 @@
 //!   reads the chunks again, keeps those that changed since the scan or that the rules keep now,
 //!   writes the others to the undo store ([`trash`]) durably, removes them where the world's
 //!   owner says they are free and the world did not save them meanwhile ([`watch`]) and
-//!   compacts the region files ([`ChunkStore::compact`]); [`run::restore_file`] puts them back
+//!   compacts the region files ([`ChunkStore::compact`]); [`run::remove_chosen`] does the same
+//!   to chunks an operator chose, whatever the rules say; [`run::restore_file`] puts them back
 //!   where no chunk was generated since.
+//! - An undo file holds only what is not in the world: chunks that stayed after all and chunks
+//!   put back leave it, so nothing comes back twice. A crash or a stop between the undo store
+//!   and the world leaves a chunk in both, with a note beside the file; [`run::settle`] takes it
+//!   out when the world opens.
 //!
 //! [`ChunkStore::compact`]: soulshale_chunk::store::ChunkStore::compact
 
@@ -21,6 +26,7 @@ pub mod run;
 pub mod trash;
 pub mod watch;
 
+use soulshale_data::names;
 use std::path::Path;
 
 use soulshale_nbt::Tag;
@@ -45,6 +51,14 @@ pub enum Keep {
     UnknownData,
     /// A record of it could not be read.
     Unreadable,
+    /// A player is near it.
+    Player,
+    /// It is loaded.
+    Loaded,
+    /// It was saved since it was looked at.
+    Changed,
+    /// Nothing of it is stored.
+    Missing,
 }
 
 fn floor_block(v: f64) -> i32 {
@@ -89,7 +103,7 @@ pub fn player_places(level_dir: &Path, dimension: &str) -> Vec<[i32; 3]> {
         let player_dimension = root
             .get("Dimension")
             .and_then(Tag::as_str)
-            .unwrap_or("minecraft:overworld");
+            .unwrap_or(names::dimension::OVERWORLD);
         if player_dimension == dimension
             && let Some(Tag::List(pos)) = root.get("Pos")
             && let [x, y, z] = &pos.0[..]
@@ -113,7 +127,7 @@ pub fn player_places(level_dir: &Path, dimension: &str) -> Vec<[i32; 3]> {
             let d = root
                 .get("SpawnDimension")
                 .and_then(Tag::as_str)
-                .unwrap_or("minecraft:overworld");
+                .unwrap_or(names::dimension::OVERWORLD);
             let int = |v: i64| i32::try_from(v).unwrap_or(0);
             places.push(Some((d.to_owned(), [int(x), int(y), int(z)])));
         }

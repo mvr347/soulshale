@@ -10,6 +10,7 @@
 mod bars;
 mod boards;
 mod borders;
+pub(crate) mod entity_views;
 mod fakes;
 mod tab;
 
@@ -265,8 +266,8 @@ pub fn send_scoreboard(global: &dyn PluginFrame, sink: &dyn PacketSink, player: 
     soulshale_command_exec::scoreboard::send_all(&global.parts(), sink, player);
 }
 
-/// A player joined (also after a reconfiguration), after the level info: its bars, tab list
-/// entries and listings, its own border; its fake entities spawn again with the next tick.
+/// A player joined (also after a reconfiguration), after the level info: its bars, the tab list
+/// entries of plugins, its own border; its fake entities spawn again with the next tick.
 pub fn joined(global: &dyn PluginFrame, sink: &dyn PacketSink, player: u128) {
     let views = &global.plugin().client_views;
     if !views.used() {
@@ -274,9 +275,17 @@ pub fn joined(global: &dyn PluginFrame, sink: &dyn PacketSink, player: u128) {
     }
     let mut state = views.lock();
     bars::joined(&state, sink, player);
-    tab::joined(&mut state.tab, global, sink, player);
+    tab::joined(&state.tab, sink, player);
     borders::send(&state, global, sink, player);
     state.fakes.forget_spawned(player);
+}
+
+/// A joining player's client and the others' know its tab list entry: who is unlisted.
+pub fn listed(global: &dyn PluginFrame, sink: &dyn PacketSink, player: u128) {
+    let views = &global.plugin().client_views;
+    if views.used() {
+        tab::unlisted(&views.lock().tab, global, sink, player);
+    }
 }
 
 /// A player arrived in a world after a respawn or a world change (the client dropped its
@@ -295,6 +304,9 @@ pub fn arrived(global: &dyn PluginFrame, sink: &dyn PacketSink, player: u128) {
 /// A player left the player list; `reconfigured`: it comes back after its configuration and
 /// keeps what it sees.
 pub fn left(global: &dyn PluginFrame, player: u128, reconfigured: bool) {
+    if !reconfigured {
+        global.plugin().plugins.forget_entity_views(player);
+    }
     let views = &global.plugin().client_views;
     if !views.used() {
         return;
@@ -326,8 +338,10 @@ pub fn tick(global: &dyn PluginFrame) {
     fakes::tick(&mut views.lock(), global);
 }
 
-/// A plugin was disabled: its bars, boards, fake entities and tab entries go from every viewer.
+/// A plugin was disabled: its bars, boards, fake entities, tab entries and entity views go from
+/// every viewer.
 pub fn plugin_disabled(global: &dyn PluginFrame, plugin: &str) {
+    entity_views::plugin_disabled(global, plugin);
     let views = &global.plugin().client_views;
     if !views.used() {
         return;

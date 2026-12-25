@@ -4,6 +4,7 @@
 //! writes. When the second write is refused, the first slot gets its old stack back: the call
 //! changes both slots or neither, and the items in them are never copied or lost.
 
+use soulshale_data::names;
 use soulshale_game::item::ItemStack;
 use soulshale_game::level::Level;
 use soulshale_plugin_host::api::{Error, Result};
@@ -80,11 +81,12 @@ fn two_slots(
     Ok((id, a, b))
 }
 
-/// The source stays intact while the spawn event runs. After it returns, both
-/// the slot and the new entity must still hold the stacks we checked.
+/// The source stays intact while the spawn event runs. After it returns, the slot must still
+/// hold the stack we checked and the new entity a stack (the one of the spawn data or what a
+/// handler made of it).
 pub(super) struct SlotDrop {
     source: ItemStack,
-    item: ItemStack,
+    count: i32,
 }
 
 impl SlotDrop {
@@ -105,11 +107,10 @@ impl SlotDrop {
         let Some(soulshale_nbt::Tag::Compound(stack)) = nbt.get("Item") else {
             return Err(refused());
         };
-        let item = soulshale_game::inventory::stack_from_nbt(stack);
-        if item.count != n || !source.same_item_same_components(&item) {
+        if soulshale_game::inventory::stack_from_nbt(stack).is_empty() {
             return Err(refused());
         }
-        Ok(Self { source, item })
+        Ok(Self { source, count: n })
     }
 
     pub(super) fn commit(
@@ -119,11 +120,8 @@ impl SlotDrop {
         replace: impl FnOnce(&mut Level, &ItemStack, ItemStack) -> bool,
     ) -> Result<u128> {
         let drop = entity(&level.entities, uuid)?;
-        let rest = self.source.with_count(self.source.count - self.item.count);
-        if level
-            .entities
-            .item(drop)
-            .is_none_or(|d| d.stack != self.item)
+        let rest = self.source.with_count(self.source.count - self.count);
+        if level.entities.item(drop).is_none_or(|d| d.stack.is_empty())
             || !replace(level, &self.source, rest)
         {
             level.entities.despawn_unspawned(drop);
@@ -150,8 +148,7 @@ pub(super) fn drop_slot(
     let slot = EntitySlot::Inventory(slot as usize);
     let source = items::slot_get(entities, id, slot);
     let drop = SlotDrop::prepare(source, expected, count, nbt)?;
-    let uuid =
-        super::entity_ops::spawn_entity(w, "minecraft:item", pos, nbt).map_err(Error::code)?;
+    let uuid = super::entity_ops::spawn_entity(w, names::entity_type::ITEM, pos, nbt, true)?;
     let level = w.0.level_mut();
     drop.commit(level, uuid, |level, source, rest| {
         items::slot_get(&level.entities, id, slot) == *source
@@ -214,13 +211,14 @@ pub(super) fn take_into(
         .items
         .get(container_slot as usize)
         .ok_or_else(|| Error::invalid("the container has no such slot"))?;
-    let level = w.0.level_mut();
-    let source = items::slot_get(&level.entities, id, a);
-    let n = movable(&source, cell, count);
-    if n == 0 {
+    let source = items::slot_get(entities, id, a);
+    let n = movable(&source, cell, count).min(shared.room_for(&source).saturating_sub(cell.count));
+    if n <= 0 {
         return Ok(0);
     }
     let (rest, target) = moved(&source, cell, n);
+    w.link_inventory();
+    let level = w.0.level_mut();
     // The equip sound and game event reach plugins: emitted once the container is unlocked.
     let Some(equipped) = items::slot_write(level, id, a, rest, false) else {
         return Err(refused());

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use soulshale_base::slot_map::SlotKey;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_config::{GameMode, Profile};
 use soulshale_data::block::{BlockState, ids as blocks};
@@ -11,19 +12,36 @@ use soulshale_protocol::packets::play::serverbound::{DigAction, Hand, UseItemOn}
 
 use super::{Actor, Digging, GameData, PlayContext};
 use crate::block::place::util::StateExt;
+use crate::hooks::Click;
 use crate::inventory::PlayerInventory;
 use crate::item::ItemStack;
 use crate::level::Level;
 use crate::player::sink::PacketSink;
 use crate::player::world::{PlayLevel, SoundSource};
 
+#[path = "play_click_tests.rs"]
+mod click_tests;
+
+#[path = "play_growth_tests.rs"]
+mod growth_tests;
+
 /// A stone floor at y = -1 and air above.
 #[derive(Default)]
-struct TestLevel {
-    world: Option<Box<Level>>,
+pub(super) struct TestLevel {
+    pub(super) world: Option<Box<Level>>,
     changed: HashMap<BlockPos, BlockState>,
     sounds: Vec<u16>,
+    outside_border: bool,
     seeds: crate::seeds::Seeds,
+}
+
+impl TestLevel {
+    pub(super) fn of(level: Level) -> Self {
+        TestLevel {
+            world: Some(Box::new(level)),
+            ..TestLevel::default()
+        }
+    }
 }
 
 impl PlayLevel for TestLevel {
@@ -32,6 +50,10 @@ impl PlayLevel for TestLevel {
     }
     fn level_mut(&mut self) -> Option<&mut Level> {
         self.world.as_deref_mut()
+    }
+    fn hook_world(&self) -> crate::hooks::HookWorld<'_> {
+        self.level()
+            .map_or(crate::hooks::HookWorld::NONE, crate::hooks::HookWorld::of)
     }
     fn seeds(&self) -> &crate::seeds::Seeds {
         &self.seeds
@@ -48,6 +70,9 @@ impl PlayLevel for TestLevel {
     }
     fn is_loaded(&self, _: BlockPos) -> bool {
         true
+    }
+    fn within_border(&self, _: BlockPos) -> bool {
+        !self.outside_border
     }
     fn min_y(&self) -> i32 {
         -64
@@ -111,7 +136,7 @@ impl PacketSink for Sink {
     }
 }
 
-fn actor(data: Option<&soulshale_gamedata::GameData>, game_mode: GameMode) -> Actor {
+pub(super) fn actor(data: Option<&soulshale_gamedata::GameData>, game_mode: GameMode) -> Actor {
     Actor {
         entity: None,
         first_tick: false,
@@ -154,7 +179,7 @@ fn with_ctx(
 }
 
 /// [`with_ctx`] with plugin hooks.
-fn with_hooks(
+pub(super) fn with_hooks(
     game_data: Option<&soulshale_gamedata::GameData>,
     level: &mut TestLevel,
     game_mode: GameMode,
@@ -181,6 +206,8 @@ fn with_hooks(
         stats: None,
         advancements: None,
         connection: None,
+        moved: Vec::new(),
+        stood: None,
     };
     f(&mut ctx);
     inventory
@@ -432,6 +459,138 @@ fn fast_break_check_accepts_dig_resumed_after_abort() {
     );
 }
 
+/// `anticheat.digging.delayed-break-check`: a delayed destroy breaks the block only in reach,
+/// inside the world border and outside the spawn protection. Vanilla breaks it anyway.
+#[test]
+fn delayed_break_checks_the_place_again() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Now {
+        Same,
+        Away,
+        Protected,
+        OutsideBorder,
+    }
+    for check in [false, true] {
+        for now in [Now::Same, Now::Away, Now::Protected, Now::OutsideBorder] {
+            let mut level = TestLevel::default();
+            let sink = Sink::default();
+            let mut digging = Digging::new();
+            digging.delayed_break_check = check;
+            let survival = GameMode::Survival;
+            with_ctx(None, &mut level, survival, ItemStack::EMPTY, |ctx| {
+                digging.handle_action(ctx, DigAction::StartDestroyBlock, FLOOR, 1, 1, &sink);
+                digging.handle_action(ctx, DigAction::StopDestroyBlock, FLOOR, 1, 2, &sink);
+            });
+            level.outside_border = now == Now::OutsideBorder;
+            let sent = sink.0.lock().unwrap().len();
+            for _ in 0..160 {
+                with_ctx(None, &mut level, survival, ItemStack::EMPTY, |ctx| {
+                    if now == Now::Away {
+                        ctx.actor.pos.x += 20.0;
+                    }
+                    if now == Now::Protected {
+                        ctx.spawn_protected = &|_| true;
+                    }
+                    digging.tick(ctx, &sink);
+                });
+            }
+            let stays = check && now != Now::Same;
+            assert_eq!(!level.block(FLOOR).is_air(), stays, "{check} {now:?}");
+            assert!(!digging.is_digging(), "{check} {now:?}");
+            if stays {
+                assert_eq!(sink.0.lock().unwrap().len(), sent + 1, "{now:?}");
+            }
+        }
+    }
+}
+
+/// With Anti-Xray, a click, a dig or a pick on a covered block is not answered, whatever the
+/// block is, and redstone ore there does not light up. An open side brings the answers back.
+#[test]
+fn covered_blocks_are_not_answered_with_anti_xray() {
+    let pos = BlockPos::new(1, -63, 0);
+    let above = BlockPos::new(1, -62, 0);
+    for block in [blocks::REDSTONE_ORE, blocks::STONE] {
+        for (hidden_below, open) in [(None, false), (Some(64), false), (Some(64), true)] {
+            let mut world = crate::level::tests::flat_level();
+            world.settings.hidden_below = hidden_below;
+            // Grass blocks lie on top: no side of the block below them is open.
+            for (x, z) in [(1, 0), (0, 0), (2, 0), (1, 1), (1, -1)] {
+                for y in -64..=-62 {
+                    world.set_block_and_update(
+                        BlockPos::new(x, y, z),
+                        blocks::STONE.default_state(),
+                    );
+                }
+            }
+            world.set_block_and_update(pos, block.default_state());
+            if open {
+                world.set_block_and_update(above, BlockState::AIR);
+            }
+            let mut level = TestLevel {
+                world: Some(Box::new(world)),
+                ..TestLevel::default()
+            };
+            let sink = Sink::default();
+            let mut digging = Digging::new();
+            let ore = ItemStack::new(soulshale_data::item::ids::REDSTONE_ORE.0, 1);
+            let mut selected = 0;
+            with_ctx(
+                None,
+                &mut level,
+                GameMode::Survival,
+                ItemStack::EMPTY,
+                |ctx| {
+                    ctx.actor.pos = Vec3::new(0.5, -61.0, 0.5);
+                    digging.use_item_on(ctx, &use_on(pos, 0.5), &sink);
+                    digging.handle_action(ctx, DigAction::StartDestroyBlock, pos, 1, 1, &sink);
+                    digging.fast_break_check = true;
+                    let below = BlockPos::new(1, -64, 0);
+                    digging.handle_action(ctx, DigAction::StopDestroyBlock, below, 1, 2, &sink);
+                    ctx.inventory.set(5, ore);
+                    crate::player::PlayerData::placeholder()
+                        .connection
+                        .pick_item_from_block(pos, false, ctx);
+                    selected = ctx.inventory.selected;
+                },
+            );
+            let what = format!("{} {hidden_below:?} {open}", block.name());
+            let shown = hidden_below.is_none() || open;
+            let updates = |at: BlockPos| {
+                let packet = soulshale_protocol::packets::play::clientbound::BlockUpdate {
+                    pos: at,
+                    state: i32::from(level.block(at).0),
+                };
+                let body = SharedPacket::of(&packet).body().to_vec();
+                sink.0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|b| **b == body)
+                    .count()
+            };
+            assert_eq!(updates(pos) > 0, shown, "{what}");
+            assert_eq!(
+                updates(BlockPos::new(1, -64, 0)) > 0,
+                hidden_below.is_none(),
+                "{what}"
+            );
+            let is_ore = block == blocks::REDSTONE_ORE;
+            assert_eq!(selected == 5, is_ore && shown, "{what}");
+            if is_ore {
+                let world = level.world.as_mut().expect("world");
+                let state = world.block(pos);
+                let nobody = <soulshale_world::entity::EntityId as SlotKey>::from_raw(
+                    soulshale_base::slot_map::RawKey::from_bits(1 << 32).unwrap(),
+                );
+                crate::block::weather::redstone_ore_interact(world, state, pos, nobody);
+                let lit = world.block(pos).flag(soulshale_data::block::property::LIT);
+                assert_eq!(lit, shown, "{what}");
+            }
+        }
+    }
+}
+
 /// Reach hacks: blocks beyond the interaction range can be neither broken nor used.
 #[test]
 fn out_of_reach_blocks_are_untouched() {
@@ -481,6 +640,175 @@ fn use_on(pos: BlockPos, cursor_y: f32) -> UseItemOn {
         world_border_hit: false,
         sequence: 3,
     }
+}
+
+#[test]
+fn bed_entry_syncs_the_head_immediately_for_both_players() {
+    use soulshale_base::{ChunkPos, Direction};
+    use soulshale_config::{RuleSet, WorldRules};
+    use soulshale_data::block::property::{FACING, OCCUPIED, PART};
+    use soulshale_data::block::values::BedPart;
+    use soulshale_world::entity::{NetworkId, NewEntity};
+    use soulshale_world::tracking::{
+        ChunkTracker, EntityTracker, EntityUpdate, PathStep, TrackerInput, TrackerOutput,
+        TrackerSettings, Viewer, inline_fork,
+    };
+
+    let mut world = crate::level::tests::flat_level();
+    world.spawner_env.env.sky_darken = 11;
+    let foot = BlockPos::new(1, -60, 1);
+    let head = foot.relative(Direction::East);
+    let bed = blocks::RED_BED.default_state().set(FACING, Direction::East);
+    world.set_block(
+        foot,
+        bed.set(PART, BedPart::Foot),
+        crate::level::update::NONE,
+    );
+    world.set_block(
+        head,
+        bed.set(PART, BedPart::Head),
+        crate::level::update::NONE,
+    );
+    let start = Vec3::new(0.5, -60.0, 0.5);
+    let mode = GameMode::Survival;
+    let player = crate::block::spawner_tests::add_player(&mut world, start, mode);
+    let other = NewEntity::new(
+        soulshale_data::entity::ids::PLAYER,
+        NetworkId(99),
+        99,
+        Vec3::new(3.5, -60.0, 3.5),
+    );
+    let observer = world.entities.store.spawn(other, |_| 1);
+    let sink = Arc::new(Sink::default());
+    let sleeper = world.entities.player_mut(player).expect("player");
+    sleeper.connection.sink = sink.clone();
+    let viewers = [player, observer].map(|entity| Viewer {
+        entity,
+        view_center: ChunkPos::new(0, 0),
+        view_distance: 4,
+        sent_radius: 4,
+    });
+    let rules = WorldRules::for_profile(Profile::Balanced);
+    let mut tracker = ChunkTracker::new(TrackerSettings::new(4, 100, &rules.tracking));
+    let mut track = |world: &mut Level| {
+        let (view, seen) = world.entities.tracking_parts();
+        let input = TrackerInput {
+            entities: view.store,
+            viewers: &viewers,
+            chunk_pending: &|_, _| false,
+            moved_viewers: &[],
+            shown: &|_, _| None,
+            update_scale: 1,
+            threads: 1,
+            fork: &inline_fork,
+        };
+        let mut out = TrackerOutput::default();
+        tracker.update(&input, seen, &mut out);
+        tracker.send_changes(&input, seen, &mut out);
+        out
+    };
+    track(&mut world);
+    let mut sync = crate::player::DataSync::default();
+    sync.packed(&world.entities, player);
+    let mut level = TestLevel {
+        world: Some(Box::new(world)),
+        ..TestLevel::default()
+    };
+    with_ctx(None, &mut level, mode, ItemStack::EMPTY, |ctx| {
+        ctx.actor.pos = start;
+        ctx.actor.entity = Some(player);
+        Digging::new().use_item_on(ctx, &use_on(foot, 0.5625), sink.as_ref());
+    });
+    let world = level.level_mut().expect("world");
+    crate::survival::run_block_uses(world, &crate::hooks::NoHooks);
+    let p = world.entities.player(player).expect("player");
+    assert!(world.block(foot).flag(OCCUPIED));
+    let expected = [foot, foot.relative(Direction::Up)].map(|pos| {
+        soulshale_protocol::frame::encode_body(
+            &soulshale_protocol::packets::play::clientbound::BlockUpdate {
+                pos,
+                state: i32::from(world.block(pos).0),
+            },
+        )
+    });
+    assert!(sink.0.lock().unwrap().ends_with(&expected));
+    let target = Vec3::new(2.5, -59.3125, 1.5);
+    assert_eq!(
+        p.connection.movement.pending_teleport().map(|(_, pos)| pos),
+        Some(target)
+    );
+    let entity = world.entities.store.get(player).expect("sleeper");
+    assert_eq!(entity.pos(), target);
+    let network_id = entity.network_id().0;
+    let out = track(world);
+    let mut sent = out.messages().iter().filter(|m| m.entity == player);
+    let movement = sent
+        .find(|m| matches!(m.update, EntityUpdate::Pos { .. }))
+        .expect("move");
+    assert_eq!(
+        out.viewers_of(movement, world.entities.seen_by()),
+        &[observer]
+    );
+    assert!(matches!(
+        movement.update,
+        EntityUpdate::Pos {
+            dx: 8192,
+            dy: 2816,
+            dz: 4096,
+            step: Some(PathStep {
+                start_immediately: true,
+                ..
+            }),
+            ..
+        }
+    ));
+    let data = sent
+        .find(|m| m.update == EntityUpdate::Data)
+        .expect("sleep data");
+    for id in [player, observer] {
+        assert!(out.viewers_of(data, world.entities.seen_by()).contains(&id));
+    }
+    let packet = sync
+        .changes(&world.entities, player, network_id)
+        .expect("pose and bed");
+    let mut items = vec![6, 20, 2, 14, 11, 1];
+    items.extend_from_slice(&head.as_long().to_be_bytes());
+    items.push(0xff);
+    assert!(packet.body().ends_with(&items));
+}
+
+#[test]
+fn replacing_water_after_a_turn_uses_head_yaw_for_wall_torches() {
+    use soulshale_base::Direction;
+    use soulshale_data::block::property::FACING;
+    use soulshale_data::item::ids::TORCH;
+
+    let mut world = crate::level::tests::flat_level();
+    let pos = BlockPos::new(2, 0, 2);
+    for side in [Direction::North, Direction::South] {
+        world.set_block_and_update(pos.relative(side), blocks::STONE.default_state());
+    }
+    world.set_block_and_update(pos, blocks::WATER.default_state());
+    let mode = GameMode::Survival;
+    let player =
+        crate::block::spawner_tests::add_player(&mut world, Vec3::new(0.5, 0.0, 0.5), mode);
+    let mut level = TestLevel {
+        world: Some(Box::new(world)),
+        ..TestLevel::default()
+    };
+    let inventory = with_ctx(None, &mut level, mode, ItemStack::new(TORCH.0, 2), |ctx| {
+        ctx.actor.entity = Some(player);
+        ctx.actor.y_rot = -168.609_38;
+        ctx.actor.x_rot = 34.5;
+        let mut packet = use_on(pos, 0.5);
+        packet.face = 3;
+        packet.cursor_z = 1.0;
+        Digging::new().use_item_on(ctx, &packet, &Sink::default());
+    });
+    let torch = level.block(pos);
+    assert!(torch.is(blocks::WALL_TORCH));
+    assert_eq!(torch.get(FACING), Some(Direction::North));
+    assert_eq!(inventory.items[0].count, 1);
 }
 
 /// Placing through walls with a forged hit location: a hit far outside the clicked block (or
@@ -742,12 +1070,16 @@ impl crate::hooks::GameHooks for DenyLeftClick {
         _: u32,
         item: &crate::item::ItemStack,
         _: Option<crate::hooks::InteractBlock>,
-    ) -> bool {
+        click: Click,
+    ) -> Click {
         self.0
             .lock()
             .unwrap()
             .push(crate::item::item_id(item).name().to_owned());
-        action != crate::hooks::codes::interact::LEFT_CLICK_BLOCK
+        Click {
+            cancelled: action == crate::hooks::codes::interact::LEFT_CLICK_BLOCK,
+            ..click
+        }
     }
 }
 
@@ -784,8 +1116,10 @@ fn cancelled_left_click_keeps_the_block() {
     }
 }
 
+/// As on Paper, a hand the handlers of `BlockCanBuildEvent` or `BlockPlaceEvent` replaced stays
+/// as they left it, and the block is placed.
 #[test]
-fn placement_does_not_consume_a_replaced_hand() {
+fn placement_keeps_a_hand_the_handlers_replaced() {
     use crate::hooks::{BlockPlaced, Event, EventKind, GameHooks, LentPlay};
     use soulshale_data::item::ids::{DIAMOND, STONE};
 
@@ -825,8 +1159,73 @@ fn placement_does_not_consume_a_replaced_hand() {
                 Digging::new().use_item_on(ctx, &use_on(FLOOR, 1.0), &Sink::default());
             },
         );
-        assert!(level.block(BlockPos::new(1, 0, 0)).is_air());
+        assert!(level.block(BlockPos::new(1, 0, 0)).is(blocks::STONE));
         assert_eq!(inventory.items[0], ItemStack::new(DIAMOND.0, 3));
+    }
+}
+
+/// `BlockPlaceEvent` handlers that write the target (the placed block again, as Bukkit's
+/// `getBlock().setBlockData(getBlockData(), false)`, or another block): allowed, their block
+/// stays and the item is used exactly once; cancelled, the target is reverted and the item kept.
+#[test]
+fn place_event_writes_at_the_target_neither_dupe_nor_lose_the_item() {
+    use crate::hooks::{BlockPlaced, EventKind, GameHooks, LentPlay};
+    use soulshale_data::item::ids::STONE;
+
+    struct Rewrite {
+        cancel: bool,
+        with: Option<BlockState>,
+    }
+    impl GameHooks for Rewrite {
+        fn wants(&self, kind: EventKind) -> bool {
+            kind == EventKind::BlockPlace
+        }
+
+        fn block_place(
+            &self,
+            play: &mut dyn LentPlay,
+            _: u128,
+            pos: BlockPos,
+            state: BlockState,
+            _: &BlockPlaced<'_>,
+        ) -> bool {
+            let level = play.level_mut().expect("level");
+            level.set_block(
+                pos,
+                self.with.unwrap_or(state),
+                crate::level::update::CLIENTS,
+            );
+            !self.cancel
+        }
+    }
+
+    let target = BlockPos::new(1, 0, 0);
+    let glass = blocks::GLASS.default_state();
+    for (cancel, with, placed, left) in [
+        (false, None, blocks::STONE, 1),
+        (true, None, blocks::AIR, 2),
+        (false, Some(glass), blocks::GLASS, 1),
+        (true, Some(glass), blocks::AIR, 2),
+    ] {
+        let mut world = crate::level::tests::flat_level_with(crate::block::Behaviours::vanilla());
+        world.set_block_and_update(FLOOR, blocks::STONE.default_state());
+        let mut level = TestLevel {
+            world: Some(Box::new(world)),
+            ..TestLevel::default()
+        };
+        let inventory = with_hooks(
+            None,
+            &mut level,
+            GameMode::Survival,
+            ItemStack::new(STONE.0, 2),
+            &Rewrite { cancel, with },
+            |ctx| {
+                Digging::new().use_item_on(ctx, &use_on(FLOOR, 1.0), &Sink::default());
+            },
+        );
+        let case = format!("cancel {cancel}, write {with:?}");
+        assert!(level.block(target).is(placed), "{case}");
+        assert_eq!(inventory.items[0], ItemStack::new(STONE.0, left), "{case}");
     }
 }
 
@@ -861,8 +1260,12 @@ impl crate::hooks::GameHooks for Deny {
         _: u32,
         _: &ItemStack,
         _: Option<crate::hooks::InteractBlock>,
-    ) -> bool {
-        !self.interact
+        click: Click,
+    ) -> Click {
+        Click {
+            cancelled: self.interact,
+            ..click
+        }
     }
 }
 
@@ -953,4 +1356,139 @@ fn denied_placements_keep_the_stack() {
     });
     assert!(digging.take_plugin_denied());
     assert!(!digging.take_plugin_denied());
+}
+
+/// A plugin's write to the player waits for the end of its packets: the packets after it that
+/// change its stacks wait for the next tick, so they do not act on what the write replaces.
+#[test]
+fn packets_that_change_stacks_wait_for_a_queued_write_to_the_player() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    use soulshale_protocol::packets::play::serverbound::{DigAction, PlayerActionPacket};
+    use soulshale_protocol::sets::ServerboundPlay;
+    use soulshale_protocol::{Inbound, inbound_queue};
+
+    use soulshale_data::item::ids::DIAMOND;
+
+    use crate::player::Body;
+    use crate::player::chat::ChatSettings;
+    use crate::player::connection::{ChatContext, Connection, PlayerState};
+    use crate::player::movement::MoveContext;
+
+    #[derive(Default)]
+    struct Queued(AtomicBool);
+    impl crate::hooks::GameHooks for Queued {
+        fn writes_wait(&self, _: u128) -> bool {
+            self.0.load(Relaxed)
+        }
+    }
+
+    let hooks = Queued::default();
+    let settings = ChatSettings::default();
+    let dropped = |waits: bool| {
+        hooks.0.store(waits, Relaxed);
+        let (tx, inbound) = inbound_queue(8);
+        let mut conn = Connection::new(
+            Arc::new(crate::player::NoSink),
+            inbound,
+            Vec3::ZERO,
+            true,
+            true,
+            &settings,
+            Arc::default(),
+        );
+        conn.movement.mark_client_loaded();
+        for seq in 0..3 {
+            let drop = PlayerActionPacket {
+                action: DigAction::DropItem,
+                pos: soulshale_protocol::types::BlockPos { x: 0, y: 0, z: 0 },
+                direction: 0,
+                sequence: 0,
+            };
+            assert!(tx.try_send(Inbound {
+                seq,
+                packet: ServerboundPlay::PlayerAction(drop),
+            }));
+        }
+        let mut state = PlayerState {
+            body: Body {
+                pos: Vec3::ZERO,
+                velocity: Vec3::ZERO,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: true,
+                horizontal_collision: false,
+                fall_flying: false,
+            },
+            shift_key_down: false,
+            sprinting: false,
+            client: None,
+            respawn: false,
+            flying: false,
+        };
+        let rules = <soulshale_config::WorldRules as soulshale_config::RuleSet>::for_profile(
+            soulshale_config::Profile::Vanilla,
+        )
+        .movement;
+        let mut level = TestLevel::default();
+        let held = ItemStack::new(DIAMOND.0, 5);
+        let left = with_hooks(None, &mut level, GameMode::Survival, held, &hooks, |play| {
+            let chat = ChatContext {
+                uuid: 1,
+                name: "Dropper",
+                settings: &settings,
+            };
+            let ctx = MoveContext::new(&rules);
+            conn.handle_packets(&mut state, ctx, chat, play, 8);
+        });
+        5 - left.items[0].count
+    };
+    assert_eq!(dropped(false), 3);
+    assert_eq!(dropped(true), 1, "the other two come in the next ticks");
+}
+
+/// A container whose loot needs a structure search opens once the map is there, for a player
+/// who could still open it then; until then its loot stays rolled up.
+#[test]
+fn a_container_opens_when_its_map_is_searched() {
+    use crate::block::chest_loot::has_loot;
+    use crate::map::search::tests::{map_barrel, world};
+    let pos = BlockPos::new(1, 0, 0);
+    for leaves in [false, true] {
+        let mut world = world(true);
+        map_barrel(&mut world, pos, 1);
+        let start = Vec3::new(0.5, 0.0, 0.5);
+        let player = crate::block::spawner_tests::add_player(&mut world, start, GameMode::Survival);
+        let mut level = TestLevel {
+            world: Some(Box::new(world)),
+            ..TestLevel::default()
+        };
+        let sink = Sink::default();
+        let mut digging = Digging::default();
+        with_ctx(
+            None,
+            &mut level,
+            GameMode::Survival,
+            ItemStack::EMPTY,
+            |ctx| {
+                ctx.actor.entity = Some(player);
+                digging.use_item_on(ctx, &use_on(pos, 1.0), &sink);
+                assert!(digging.is_digging(), "it does not wait");
+                assert!(ctx.inventory.container.is_none(), "it opened too early");
+                assert!(has_loot(ctx.level.level().unwrap(), pos));
+                if leaves {
+                    ctx.actor.pos.x += 100.0;
+                }
+                let started = std::time::Instant::now();
+                while digging.is_digging() {
+                    assert!(started.elapsed().as_secs() < 120, "it never opens");
+                    digging.tick(ctx, &sink);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert_eq!(ctx.inventory.container.is_none(), leaves);
+                assert_eq!(has_loot(ctx.level.level().unwrap(), pos), leaves);
+            },
+        );
+    }
 }

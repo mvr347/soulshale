@@ -72,7 +72,8 @@ impl<'a> EntityDamageEvent<'a> {
         self.raw.attacker
     }
 
-    ///  The entity that hit directly (the projectile; `Uuid::NIL` for none).
+    ///  The entity that hit directly (the projectile, since 1.68 also the lightning bolt of
+    ///  any victim and the ender pearl; `Uuid::NIL` for none).
     pub fn direct(&self) -> abi::Uuid {
         self.raw.direct
     }
@@ -83,6 +84,67 @@ impl<'a> EntityDamageEvent<'a> {
     ///  enchantment's effect count as met.
     pub fn protection(&self) -> f32 {
         self.raw.protection
+    }
+
+    ///  Since 1.41. The entity's armour (`getArmorValue`) when the event fires: what
+    ///  the server reduces the damage with after the event unless the damage type
+    ///  bypasses armour. 0 for an entity without armour.
+    pub fn armor(&self) -> f32 {
+        self.raw.armor
+    }
+
+    ///  Since 1.41. Its armour toughness (`ARMOR_TOUGHNESS`) when the event fires.
+    pub fn toughness(&self) -> f32 {
+        self.raw.toughness
+    }
+
+    ///  Since 1.41. The amplifier of its Resistance effect, -1 for none.
+    pub fn resistance(&self) -> i32 {
+        self.raw.resistance
+    }
+
+    ///  Since 1.41. Its absorption (`getAbsorptionAmount`), which takes the damage left
+    ///  before its health.
+    pub fn absorption(&self) -> f32 {
+        self.raw.absorption
+    }
+
+    ///  Since 1.41. It wears something on its head: damage of `#damages_helmet` is cut
+    ///  to three quarters (Bukkit's `HARD_HAT` modifier).
+    pub fn helmet(&self) -> bool {
+        self.raw.helmet != 0
+    }
+
+    ///  Since 1.57. The damage of the last hit while its cool-down keeps this one from
+    ///  dealing it again (`invulnerableTime`; Bukkit's `INVULNERABILITY_REDUCTION`
+    ///  modifier): only what is above it counts. 0 outside the cool-down and for
+    ///  damage that bypasses it.
+    pub fn last_hurt(&self) -> f32 {
+        self.raw.last_hurt
+    }
+
+    ///  Since 1.70. Whether a block deals the damage (`source`): a cactus, a berry bush,
+    ///  magma, fire, lava, a campfire, pointed dripstone, a conduit, or a bed or respawn
+    ///  anchor that exploded.
+    pub fn has_source(&self) -> bool {
+        self.raw.has_source != 0
+    }
+
+    ///  Since 1.70. That block.
+    pub fn source(&self) -> abi::BlockPos {
+        self.raw.source
+    }
+
+    ///  Since 1.70. Its state; what it was for a bed or respawn anchor, which is gone.
+    ///  `block_state::NONE` without a block or when unknown.
+    pub fn source_state(&self) -> abi::BlockState {
+        self.raw.source_state
+    }
+
+    ///  Since 1.73. The type of `direct`, which can be gone, as an end crystal is;
+    ///  `key::NONE` for none.
+    pub fn direct_kind(&self) -> abi::Key {
+        self.raw.direct_kind
     }
 }
 
@@ -377,7 +439,9 @@ impl<'a> ExplodeEvent<'a> {
         self.raw.center
     }
 
-    ///  The radius; changeable.
+    ///  The radius; changeable. Since 1.67 0 for the blocks an ender dragon flies
+    ///  through: they drop nothing but what is in them. With a radius set here each drops
+    ///  with a chance of 1 / radius; more blocks do not go.
     pub fn radius(&self) -> f32 {
         self.raw.radius
     }
@@ -457,6 +521,16 @@ impl<'a> PickupEvent<'a> {
     ///  How many it takes.
     pub fn count(&self) -> u32 {
         self.raw.count
+    }
+
+    ///  Since 1.61. One of `pickup_animation`; changeable, read for a player only.
+    pub fn animation(&self) -> u32 {
+        self.raw.animation
+    }
+
+    /// Changes `animation`.
+    pub fn set_animation(&mut self, value: u32) {
+        self.raw.animation = value;
     }
 }
 
@@ -1059,9 +1133,17 @@ impl<'a> ShootBowEvent<'a> {
         crate::event::ItemRef::new(self.raw.consumable)
     }
 
-    ///  The projectile (not in the world yet).
+    ///  The projectile (not in the world yet). Since 1.49 handlers read and write it like
+    ///  any entity, and it is changeable: another entity's UUID (or `Uuid::NIL`) takes
+    ///  its place. It does not fly then, but the shot counts: the ammunition is used up
+    ///  and the weapon wears.
     pub fn projectile(&self) -> abi::Uuid {
         self.raw.projectile
+    }
+
+    /// Changes `projectile`.
+    pub fn set_projectile(&mut self, value: abi::Uuid) {
+        self.raw.projectile = value;
     }
 
     ///  Its type.
@@ -1074,7 +1156,8 @@ impl<'a> ShootBowEvent<'a> {
         self.raw.hand
     }
 
-    ///  The force: a bow's draw (0 to 1), a crossbow's projectile speed.
+    ///  The force: a bow's draw (0 to 1), a crossbow's projectile speed. Before 1.48 a
+    ///  bow's was the arrow's speed: three times the draw of a player, 1.6 of a mob.
     pub fn force(&self) -> f32 {
         self.raw.force
     }
@@ -1245,7 +1328,7 @@ impl<'a> ProjectileHitEvent<'a> {
 
 ///  `POTION_SPLASH`. Since 1.3.
 ///
-/// The record of [`PotionSplash`](super::super::PotionSplash), [`AreaEffectCloudApply`](super::super::AreaEffectCloudApply).
+/// The record of [`PotionSplash`](super::super::PotionSplash), [`AreaEffectCloudApply`](super::super::AreaEffectCloudApply), [`PotionWaterSplash`](super::super::PotionWaterSplash).
 #[derive(Debug)]
 pub struct PotionSplashEvent<'a> {
     raw: &'a mut abi::events::PotionSplashEvent,
@@ -1293,5 +1376,31 @@ impl<'a> PotionSplashEvent<'a> {
     ///  entity out).
     pub fn intensities(&mut self) -> &mut [f64] {
         self.lent.items_mut(self.raw.intensities)
+    }
+
+    ///  Since 1.59. The entity the potion hit (`Uuid::NIL` for a block or none).
+    pub fn hit(&self) -> abi::Uuid {
+        self.raw.hit
+    }
+
+    ///  Since 1.59. The block the potion hit.
+    pub fn pos(&self) -> abi::BlockPos {
+        self.raw.pos
+    }
+
+    ///  Since 1.59. Its state (`block_state::NONE` when the potion hit no block).
+    pub fn state(&self) -> abi::BlockState {
+        self.raw.state
+    }
+
+    ///  Since 1.59. The face hit, one of `face`.
+    pub fn face(&self) -> u32 {
+        self.raw.face
+    }
+
+    ///  Since 1.59. `POTION_WATER_SPLASH`: bits of `potion_water` in the order of
+    ///  `entities`; changeable. Empty for the other kinds.
+    pub fn water(&mut self) -> &mut [u32] {
+        self.lent.items_mut(self.raw.water)
     }
 }

@@ -34,6 +34,23 @@ p0-p0x file only B data/minecraft/game_rules.dat
 p0-p0x file only B data/minecraft/weather.dat
 p0-p0x value data/minecraft/world_clocks.dat/data/*/total_ticks
 p0-p0x value level.dat/Data/Time
+# Values per world: the game time of our last save, by which we notice that another server wrote
+# since, and Paper's own file of each world, whose game time we keep current. Our spawn names its
+# dimension, as in level.dat; Paper leaves it out when it saves. Vanilla needs the world generation
+# settings Paper keeps with each world in the world folder too, so we copy them there.
+n0-n0x value level.dat/Data/soulshale/time
+p0-p0x value dimensions/*/data/paper/level_overrides.dat/data/game_time
+p0-p0x only B dimensions/*/data/paper/level_overrides.dat/data/spawn/dimension
+p0x-p0xp only A dimensions/*/data/paper/level_overrides.dat/data/spawn/dimension
+p0-p0x file only B data/minecraft/world_gen_settings.dat
+# The test sets a rule in the overworld only, which is that world's own on Paper.
+p0-p0x log WARN Other worlds have other game rules or another difficulty than the main world.*
+
+# --- World UUIDs -------------------------------------------------------------------------------
+# A world has its UUID where Paper keeps it; Vanilla ignores the file. Two servers that upgrade
+# the same old world without one draw two random ones.
+v0-x1,v0-x2e,v0-xu,o1204v-o1204x,o1214v-o1214x,o12111v-o12111x file only B dimensions/*/data/paper/metadata.dat
+o12111x-o12111s value dimensions/*/data/paper/metadata.dat/data/uuid
 
 # --- Entities: format differences Vanilla reads alike (#461) ------------------------------------
 # No Air/Fire/fall_distance on area effect clouds, end crystals, ominous item spawners,
@@ -47,9 +64,10 @@ p0-p0x value level.dat/Data/Time
 * only * */Entities[U]/Pose/*
 * len */attributes
 * only * */attributes[*
-# Paper writes empty Items/Inventory lists and the experience orb Value as an int.
-p0-p0x,p0x-p0xp only * */Entities[U]/Items
-p0-p0x,p0x-p0xp only * */block_entities[P]/Items
+# Paper writes empty Items lists (only empty ones: a missing filled list is lost contents) and
+# the experience orb Value as an int.
+p0-p0x,p0x-p0xp only * empty */Entities[U]/Items
+p0-p0x,p0x-p0xp only * empty */block_entities[P]/Items
 p0-p0x,p0x-p0xp type */Entities[U]/Value
 # Paper and Spigot add their keys again on entities Soulshale saved (it keeps those it read).
 p0x-p0xp,s0x-s0xs only B */Entities[U]/Bukkit.updateLevel
@@ -111,12 +129,20 @@ v0-xu only * */Entities[U]/*
 v0-xu * */region/r.mca@/block_entities*
 v0-xu * */region/r.mca@/fluid_ticks*
 v0-xu value players/data/<uuid>.dat/*
+# The Vanilla world holds water ticks that wash gravel into a cave at chunk -3,-1; Soulshale may
+# stop while it still falls.
+v0-xu file only B dimensions/minecraft/overworld/entities/r.-1.-1.mca
 
 # --- Spigot's startup tick ---------------------------------------------------------------------
 # Spigot runs a tick before the freeze: entities move and count down (a lead falls), the jukebox
 # counter and the player's position change.
 s0x-s0xs value */Entities[U]/*
 s0x-s0xs value players/data/<uuid>.dat/Pos[]
+# Whether the entities of its forced chunks are loaded in that tick varies the same way: when
+# they are, the leashed wolf finds its fence knot and homes at it (`PathfinderMob.whenLeashedTo`,
+# Vanilla does the same in every leash tick; the game stays frozen in the Soulshale run).
+s0x-s0xs only B */Entities[U]/home_pos
+s0x-s0xs only B */Entities[U]/home_radius
 # Whether its forced chunks are loaded and ticking in that tick varies from run to run (the s0-ss
 # baseline of one commit has their changes in some runs and not in others): then block entities
 # count (furnaces, hoppers, hives, jukeboxes), a sculk sensor takes its pending vibration, a
@@ -136,6 +162,10 @@ s0x-s0xs value */region/r.mca@/sections[]/block_states
 # it, the next Soulshale run updates it.
 * only * players/data/<uuid>.dat/soulshale
 * value players/data/<uuid>.dat/soulshale/*
+# Paper and Spigot look for the player's world by these keys before Dimension; Soulshale drops them, as they
+# name the world of the last session there, and they write them again.
+p0-p0x,s0-s0x only A players/data/<uuid>.dat/WorldUUID*
+p0x-p0xp,s0x-s0xs only B players/data/<uuid>.dat/WorldUUID*
 
 # --- Old worlds upgraded (old) -----------------------------------------------------------------
 # Both servers save every chunk, entity and POI record they upgraded (#1049), but they load a
@@ -177,6 +207,10 @@ o1204v-o1204x,o1214v-o1214x,o12111v-o12111x only B dimensions/*/region/r.mca@/en
 o1204v-o1204x,o1214v-o1214x,o12111v-o12111x only A dimensions/*/region/r.mca@/block_entities[P]
 o1204v-o1204x,o1214v-o1214x,o12111v-o12111x * dimensions/*/region/r.mca@/block_ticks*
 o1204v-o1204x,o1214v-o1214x,o12111v-o12111x * dimensions/*/region/r.mca@/fluid_ticks[]*
+# The fluid tick count of a chunk the upgrade generates on: Vanilla's own two upgrades differ in
+# it (decoration order), and Soulshale keeps a fixed count apart from Vanilla's in two chunks
+# (water ticks at a chunk edge, stale ticks under a shipwreck). Ticks the old world saved are kept.
+o1204v-o1204x,o1214v-o1214x,o12111v-o12111x len dimensions/*/region/r.mca@/fluid_ticks
 # Fields Vanilla writes through its codecs once it loaded the data and Soulshale keeps as the
 # data fixers left them; both read alike: a plain text name as {text}, map decoration types
 # without namespace, a mineshaft piece's D as an int, the id of structure starts, the default

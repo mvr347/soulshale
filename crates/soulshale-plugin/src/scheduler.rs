@@ -48,8 +48,11 @@ fn schedule<T>(
         drop: Some(drop_box::<T>),
         user: user.user(),
         retired: None,
+        flags: 0,
     };
-    user.settle(raw::scheduler::schedule(&spec)).map(TaskId)
+    // SAFETY: the functions match `user`, which stays valid until the host drops it.
+    user.settle(unsafe { raw::scheduler::schedule(&spec) })
+        .map(TaskId)
 }
 
 type Once = Mutex<Option<Box<dyn FnOnce(&Ctx<'_>) -> Result<()> + Send>>>;
@@ -79,7 +82,9 @@ unsafe extern "C" fn run_repeat(user: *mut c_void, ctx: abi::Ctx) -> Status {
     })
 }
 
-/// Runs `f` once on `owner` after `delay_ticks` (0: as soon as the owner runs tasks).
+/// Runs `f` once on `owner` after `delay_ticks` (0: as soon as the owner runs tasks). On an
+/// entity's owner it runs in the world the entity is in by then; `f` is dropped without running
+/// when no loaded world has the entity any more.
 pub fn run_on(
     owner: Owner,
     delay_ticks: u64,
@@ -89,8 +94,28 @@ pub fn run_on(
     schedule(owner, delay_ticks, 0, run_once, task)
 }
 
+/// Requests a chunk of `world` from any thread without waiting ([`crate::World::request_chunk`]);
+/// the request's id.
+pub(crate) fn request_chunk(
+    world: abi::WorldHandle,
+    (x, z): (i32, i32),
+    flags: u32,
+    f: impl FnOnce(&Ctx<'_>) -> Result<()> + Send + 'static,
+) -> Result<u64> {
+    let task: Once = Mutex::new(Some(Box::new(f)));
+    let user = Handover::new(task);
+    let spec = abi::chunks::ChunkRequestSpec {
+        size: soulshale_abi::size_of::<abi::chunks::ChunkRequestSpec>(),
+        run: run_once,
+        drop: Some(drop_box::<Once>),
+        user: user.user(),
+    };
+    // SAFETY: the functions match `user`, which stays valid until the host drops it.
+    user.settle(unsafe { raw::chunks::request(world, x, z, flags, &spec) })
+}
+
 /// Runs `f` on `owner` every `period_ticks` (at least 1), first after `delay_ticks`, until
-/// cancelled. An entity's task ends when the entity is removed.
+/// cancelled. An entity's task ends when the entity is removed or unloaded.
 pub fn every(
     owner: Owner,
     delay_ticks: u64,
@@ -102,7 +127,8 @@ pub fn every(
 }
 
 /// Runs `f` on a background thread (slow work: files, databases, the network). It may not
-/// touch the game; it schedules on owners for that.
+/// touch the game; it schedules on owners for that. The task counts as a callback, so the calls
+/// for a plugin's own threads ([`crate::World::write_chunk_queued`]) fail in it.
 pub fn run_async(f: impl FnOnce() + Send + 'static) -> Result<TaskId> {
     run_on(Owner::Background, 0, move |_| {
         f();
@@ -110,7 +136,7 @@ pub fn run_async(f: impl FnOnce() + Send + 'static) -> Result<TaskId> {
     })
 }
 
-/// The owner of an entity now (its world today).
+/// The owner of an entity ([`Owner::Entity`]): a task on it follows the entity.
 pub fn owner_of_entity(entity: abi::Uuid) -> Result<Owner> {
     raw::scheduler::of_entity(entity).map(Owner::from_raw)
 }

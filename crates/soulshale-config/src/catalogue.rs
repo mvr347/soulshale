@@ -462,6 +462,12 @@ rules! {
             /// unsigned forwarding lets names look like selectors.
             reasonable_player_names: bool = "reasonable-player-names", Security,
                 restart = true, vanilla = false, balanced = true;
+            /// While names do not belong to Minecraft accounts (`online-mode=false`, or behind a
+            /// proxy with `proxy.online-mode = false`), a player cannot join under the name of
+            /// another player who is online, whatever the case: `steve` is refused while `Steve`
+            /// plays (`multiplayer.disconnect.name_taken`). Vanilla and Paper let both play, and
+            /// commands may then find the wrong one. The same player joining again still replaces
+            /// their old connection.
             unique_offline_names: bool = "unique-offline-names", Security,
                 restart = true, vanilla = false, balanced = true;
             /// Hybrid mode: when `online-mode=false`, verify usernames registered with Mojang

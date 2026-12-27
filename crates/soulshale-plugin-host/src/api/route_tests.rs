@@ -21,6 +21,9 @@ use crate::lockcheck::CheckedMutex;
 use crate::serial_lock::SerialLock;
 use crate::{Handover, Plugin, PluginHost, ServerHost, WorldTask, entry};
 
+#[path = "route_generator_tests.rs"]
+mod generators;
+
 const WORLD: WorldHandle = WorldHandle {
     index: 1,
     generation: 1,
@@ -62,6 +65,14 @@ impl Owned for Lent {
 /// The plugin API of a mock world: every function answers as the world does not implement it.
 macro_rules! no_functions {
     ($t:ty) => {
+        impl api::EntitiesRead for $t {}
+        no_functions_but_entity_reads!($t);
+    };
+}
+
+/// [`no_functions`] for a mock world that answers reads of entities.
+macro_rules! no_functions_but_entity_reads {
+    ($t:ty) => {
         impl api::AdvancementsRead for $t {}
         impl api::AiRead for $t {}
         impl api::AiWrite for $t {}
@@ -72,7 +83,6 @@ macro_rules! no_functions {
         impl api::ChunksRead for $t {}
         impl api::ChunksWrite for $t {}
         impl api::CommandsWrite for $t {}
-        impl api::EntitiesRead for $t {}
         impl api::EntitiesWrite for $t {}
         impl api::InventoriesRead for $t {}
         impl api::InventoriesWrite for $t {}
@@ -111,6 +121,7 @@ impl Owned for Step<'_> {
     fn owns(&self, subject: &Subject) -> bool {
         let index = self.handle.index;
         matches!(*subject, Subject::World(w) | Subject::Block(w, _) if w.index == index)
+            || is_player_in(subject, index)
     }
 
     fn missing_write(&self) -> Error {
@@ -134,7 +145,7 @@ impl soulshale_handover::Lend for Views {
 /// A server whose owners lend the view of a step first, then the whole world when asked for
 /// it; it records each handover as (world index, whole asked).
 #[derive(Default)]
-struct Server {
+pub(crate) struct Server {
     asked: CheckedMutex<Vec<(u32, bool)>>,
     /// How long each handover takes, in microseconds.
     micros: AtomicU64,
@@ -295,6 +306,10 @@ impl api::ItemsGlobal for Server {
     fn copy(&self, _: &Caller<'_>, stack: abi::ItemStack) -> Result<abi::ItemStack> {
         Ok(stack)
     }
+
+    fn to_nbt(&self, _: &Caller<'_>, _: abi::ItemStack) -> Result<Vec<u8>> {
+        Ok(entity_edit_tests::helmet())
+    }
 }
 impl api::MapsGlobal for Server {}
 impl api::NetworkGlobal for Server {}
@@ -303,6 +318,7 @@ impl api::RecipesGlobal for Server {}
 impl api::SchedulerGlobal for Server {}
 impl api::ScoreboardGlobal for Server {}
 impl api::ServerGlobal for Server {}
+impl api::AiGlobal for Server {}
 impl api::EntitiesGlobal for Server {}
 impl api::StructuresGlobal for Server {}
 impl api::TrimGlobal for Server {}
@@ -365,6 +381,7 @@ pub(crate) fn plugin_named(
         authors: Vec::new(),
         website: String::new(),
         sleep_safe: false,
+        separate_values: false,
     };
     let abi_id = (u32::from(inner.index) << 16) | local;
     let info = entry::Entry::child(0);
@@ -591,8 +608,8 @@ impl crate::GlobalWorlds for SlowWorlds {
         &mut self,
         _creator: &crate::WorldCreator<'_>,
         _create: bool,
-    ) -> std::result::Result<u32, abi::Status> {
-        Err(status::UNSUPPORTED)
+    ) -> crate::api::Result<u32> {
+        Err(crate::api::Error::unsupported())
     }
 
     fn entity_world(&mut self, _entity: u128) -> Option<u32> {
@@ -640,90 +657,6 @@ impl Drop for Free<'_> {
         self.0.store(true, Ordering::Release);
         self.1.wake();
     }
-}
-
-/// A plugin's call from a generation job (a structure event) reads a world whose owner waits
-/// for that job's chunk with the world in use: the owner declines it instead of both waiting
-/// for each other, and the read is answered from what the world published (its spawn), without
-/// a warning; a read that cannot be answered there is refused and reported.
-#[test]
-fn a_generator_read_of_a_world_waiting_for_its_chunk_is_answered_from_what_it_published() {
-    let mut server = Server::default();
-    server.slots.push((OTHER.index, Slot::new("other")));
-    let (_host, plugin, server) = host_with(server);
-    let loaded = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let (owned, owns) = std::sync::mpsc::channel();
-        let (server, loaded) = (&server, &loaded);
-        scope.spawn(move || {
-            let _owned = server.slots[0].1.own();
-            owned.send(()).expect("send");
-            owner_wait_for(Wait::ChunkLoad, None, || {
-                loaded.load(Ordering::Acquire).then_some(())
-            });
-        });
-        owns.recv().expect("owned");
-        let (read, block, player) = soulshale_handover::as_generator(|| {
-            let mut ctx = CallCtx::thread(&plugin);
-            let read = read_on_owner(&mut ctx, &Subject::World(OTHER), |_| Ok(()));
-            let reported = plugin.gate.generator.load(Ordering::Relaxed);
-            let block = Subject::Block(OTHER, BlockPos { x: 1, y: 2, z: 3 });
-            let block = read_on_owner(&mut ctx, &block, |_| Ok(())).map_err(|e| e.code);
-            let player = read_on_owner(&mut ctx, &player_in(OTHER.index), |_| Ok(()));
-            (read.map(|()| reported), block, player)
-        });
-        loaded.store(true, Ordering::Release);
-        assert_eq!(
-            read.map_err(|e| e.code),
-            Ok(0),
-            "answered without a warning"
-        );
-        assert_eq!(block, Err(status::WRONG_OWNER));
-        assert!(player.is_ok(), "as its world published it: {player:?}");
-    });
-    assert_eq!(plugin.gate.generator.load(Ordering::Relaxed), 1);
-}
-
-/// A world that waits for a chunk lends generator code a view of its step: blocks are read and
-/// written there (the write waits for the next apply point), and a player whose packet loads
-/// the chunk, so it is out of the world, is read as its world published it last.
-#[test]
-fn a_generator_reaches_a_world_that_lends_itself_while_it_loads() {
-    let mut server = Server::default();
-    server.slots.push((OTHER.index, Slot::new("other")));
-    let (_host, plugin, server) = host_with(server);
-    let behind = WriteBehind::new(Arc::new(AtomicBool::new(false)));
-    let done = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let (server, done, behind) = (&server, &done, &behind);
-        scope.spawn(move || {
-            let slot = server.slot(OTHER);
-            let _owned = slot.own();
-            let mut step = Step {
-                handle: OTHER,
-                behind,
-            };
-            let mut load = soulshale_handover::PollingWait::new(Wait::ChunkLoad);
-            while !done.load(Ordering::Acquire) {
-                slot.hold_for_generators(&mut step, false, || load.serve());
-                std::thread::yield_now();
-            }
-        });
-        soulshale_handover::as_generator(|| {
-            let mut ctx = CallCtx::thread(&plugin);
-            let block = Subject::Block(OTHER, BlockPos { x: 1, y: 2, z: 3 });
-            let read = read_on_owner(&mut ctx, &block, |_| Ok(()));
-            assert!(read.is_ok(), "{read:?}");
-            let write = on_owner_or_queue(&mut ctx, &block, port_write, queue_nothing);
-            assert!(write.is_ok(), "{write:?}");
-            let player = read_on_owner(&mut ctx, &player_in(OTHER.index), |_| Ok(()));
-            assert!(player.is_ok(), "{player:?}");
-        });
-        soulshale_handover::end_leases();
-        done.store(true, Ordering::Release);
-    });
-    assert!(behind.is_pending());
-    assert_eq!(plugin.gate.generator.load(Ordering::Relaxed), 0);
 }
 
 /// A callback that wrote into a world (through a handover) reads it again while the owner
@@ -1470,6 +1403,8 @@ mod interop_worlds;
 #[path = "route_tests/applied.rs"]
 mod applied;
 
+#[path = "route_tests/entity_edit_tests.rs"]
+mod entity_edit_tests;
 #[path = "route_tests/event_worlds_tests.rs"]
 mod event_worlds_tests;
 

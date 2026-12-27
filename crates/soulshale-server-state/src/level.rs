@@ -185,6 +185,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Ends the process for a world saved by a newer version: loading it would corrupt or regenerate
+/// its chunks.
+fn refuse_newer_world(level_dir: &Path, data_version: i32) {
+    if data_version > soulshale_data::version::DATA_VERSION {
+        log::error!(
+            "Refusing to load world '{}' (DataVersion {data_version}) on a server built for DataVersion {}. \
+             Loading a newer world would corrupt/regenerate chunks. Upgrade Soulshale or restore a matching backup.",
+            level_dir.display(),
+            soulshale_data::version::DATA_VERSION
+        );
+        soulshale_platform::process::exit(1);
+    }
+}
+
 impl LevelState {
     /// Loads the level data of `level_dir` with the registries of `packs`.
     pub fn load(
@@ -214,16 +228,7 @@ impl LevelState {
             new.hardcore = setup.hardcore;
             new
         });
-        if level_data.data_version > soulshale_data::version::DATA_VERSION {
-            log::error!(
-                "Refusing to load world '{}' (DataVersion {}) on a server built for DataVersion {}. \
-                 Loading a newer world would corrupt/regenerate chunks. Upgrade Soulshale or restore a matching backup.",
-                level_dir.display(),
-                level_data.data_version,
-                soulshale_data::version::DATA_VERSION
-            );
-            soulshale_platform::process::exit(1);
-        }
+        refuse_newer_world(level_dir, level_data.data_version);
         level_data.add_brand(BRAND, true);
         level_data.game_type = setup.game_type;
         if level_data.spawn.is_none() {
@@ -649,7 +654,9 @@ fn separate(
     (remembered, last_writer): (Option<bool>, LastWriter),
 ) -> bool {
     let before = remembered == Some(true);
-    let separate = setup.separate.unwrap_or(before || setup.java_plugins);
+    let separate = setup
+        .separate
+        .unwrap_or(before || setup.java_plugins || setup.wanted);
     if separate && !before && in_force && last_writer != LastWriter::Paper {
         let overrides = Overrides {
             game_time: level.game_time,
@@ -901,7 +908,7 @@ mod tests {
         soulshale_platform::fs::write(players.join("p.dat"), b"x").unwrap();
         assert!(has_saved_progress(&dir));
         soulshale_platform::fs::remove_file(players.join("p.dat")).unwrap();
-        soulshale_platform::fs::write(region.join("r.0.0.vwr"), b"x").unwrap();
+        soulshale_platform::fs::write(region.join("r.0.0.swr"), b"x").unwrap();
         assert!(has_saved_progress(&dir));
         let _ = soulshale_platform::fs::remove_dir_all(&dir);
     }

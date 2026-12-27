@@ -103,6 +103,7 @@ impl World {
             random: &mut self.random,
             out: &mut self.out,
             ahead: &[],
+            packet_at: None,
             lend: None,
         };
         let mut ents = std::mem::take(&mut self.level.entities);
@@ -118,6 +119,7 @@ impl World {
         }
         let ids = std::sync::Arc::clone(self.level.network_ids_arc());
         crate::mob::spawn(
+            None,
             &mut self.level.entities,
             &ids,
             1,
@@ -308,6 +310,7 @@ fn respawn_stages_take_604_ticks() {
             random,
             out,
             ahead: &[],
+            packet_at: None,
             lend: None,
         };
         fight.tick_respawn(level, &mut env, cx);
@@ -335,7 +338,12 @@ fn respawn_stages_take_604_ticks() {
 
 impl World {
     /// One `EnderDragonFight.tick` with the level as it is.
-    fn tick_fight(&mut self, fight: &mut DragonFight) {
+    pub(crate) fn tick_fight(&mut self, fight: &mut DragonFight) {
+        self.with_level(|level, env, cx| fight.tick(level, env, cx));
+    }
+
+    /// Runs `f` with the level as it is and an environment.
+    pub(crate) fn with_level(&mut self, f: impl FnOnce(&mut Level, &mut Env<'_>, &mut MobContext)) {
         let World {
             level,
             types,
@@ -373,9 +381,10 @@ impl World {
             random,
             out,
             ahead: &[],
+            packet_at: None,
             lend: None,
         };
-        fight.tick(level, &mut env, cx);
+        f(level, &mut env, cx);
     }
 }
 
@@ -504,6 +513,7 @@ fn kill_removes_the_fight_dragon_at_once_and_ends_the_fight() {
         random,
         out,
         ahead: &[],
+        packet_at: None,
         lend: None,
     };
     for event in events {

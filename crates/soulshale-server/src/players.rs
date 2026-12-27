@@ -50,9 +50,11 @@ pub(crate) use menus::{close_menu_of_dead, drop_menus_on_leave};
 pub(crate) use tick::{Leave, Leaving};
 
 mod joining;
-pub(crate) use joining::send_player_list;
+pub(crate) use joining::{idling, send_player_list};
 mod joint;
+mod record;
 mod tick;
+pub(crate) use record::restore_saved;
 pub(crate) use tick::PlayerWalk;
 
 /// Packets handled per player and tick; the rest waits for the next tick (SEC-16).
@@ -876,12 +878,13 @@ const LIVE_KEYS: [&str; 26] = [
 /// The players tracking `id` (`ServerEntity.seenBy`) for a packet to them: the tracker's,
 /// or for an entity paired at entry that the tracker has not taken over those players, after
 /// they got its spawn ([`Entities::pair_now`]).
-pub(crate) fn trackers_of(entities: &Entities, id: EntityId) -> &[EntityId] {
+pub(crate) fn trackers_of(level: &Level, id: EntityId) -> &[EntityId] {
+    let entities = &level.entities;
     let seen = entities.seen_by();
     if seen.tracks(id) {
         return seen.get(id);
     }
-    entities.pair_now(id).unwrap_or_default()
+    entities.pair_now(Some(level), id).unwrap_or_default()
 }
 
 /// `isUnderSpawnProtection` of one world for one tick.
@@ -1000,6 +1003,7 @@ pub(crate) fn player_entry(
         },
         sink: Arc::clone(&arrival.sink),
         inbox: Arc::clone(&arrival.inbox),
+        inbound: arrival.inbound.peek(),
         ip: address.ip().to_string(),
         port: address.port(),
         allows_listing: arrival.client.allows_listing,
@@ -1009,6 +1013,7 @@ pub(crate) fn player_entry(
         presence: Arc::default(),
         own_time: None,
         own_weather: None,
+        compass: None,
         listed: false,
         chat_name: None,
         fake: false,

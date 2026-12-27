@@ -26,7 +26,7 @@ Paper and Spigot plugins run too: see [Paper and Spigot plugins](#paper-and-spig
 | [Scheduler](plugins-scheduler.md) | Tasks on owners, periodic and background tasks. |
 | [Packets](plugins-packets.md) | Packet listeners, sending packets, plugin channels, services off the tick (voice, web), transactions, anti-cheat checks. |
 | [Providers and services](plugins-providers.md) | Chunk generators, populators, the permission provider, the standard contracts (placeholders, economy, groups, protection), services between plugins. |
-| [Functions other plugins call](plugins-calls.md) | Offering functions to plugins of every kind and calling theirs, open or restricted; what server owners allow. |
+| [Functions other plugins call](plugins-calls.md) | Offering functions to plugins of every kind and calling theirs, open or restricted; functions for AI agents; what server owners allow. |
 | [C and C++ plugins](plugins-c.md) | Writing a plugin in C or C++ (or any language with a C interface). |
 | [Coming from Paper](plugins-paper.md) | Paper's API and its counterparts here. |
 | [Moving to SDK 2.0](plugins-sdk-2.md) | What to change when a Rust plugin is rebuilt with version 2.0 of the SDK. |
@@ -47,8 +47,11 @@ plugin and as a [WebAssembly plugin](#webassembly-plugins), from the same code.
 1. Install [Rust](https://rustup.rs), [git](https://git-scm.com) and the tool:
 
    ```sh
-   cargo install --locked --git https://github.com/hthoene/soulshale-wasm soulshale-wasm-pack
+   cargo install --locked --git https://github.com/hthoene/soulshale-wasm --tag v0.1.5 soulshale-wasm-pack
    ```
+
+   `--tag` names the tool that fits this Soulshale version. When you update your server, run the
+   command from this page again.
 
 2. Create the plugin and build it. The folder's name becomes the plugin's id:
 
@@ -93,7 +96,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 # The SDK of the server version you build for (a release tag, or a path to a checkout).
-soulshale-plugin = { git = "https://github.com/hthoene/soulshale", tag = "v0.1.0-beta.39+mc26.4.1" }
+soulshale-plugin = { git = "https://github.com/hthoene/soulshale", tag = "v0.1.0-beta.40+mc26.4.1" }
 ```
 
 `src/lib.rs`:
@@ -144,7 +147,7 @@ same platform, one in each place, is refused. Libraries for another platform are
 
 | Key | Required | Meaning |
 |---|---|---|
-| `id` | yes | Unique id; the plugin's data folder is `plugins/<id>/`. |
+| `id` | yes | Unique id; the plugin's data folder is `plugins/<id>/`. The code asks for it with `soulshale_plugin::plugin_id()` (since `soulshale.lifecycle` 1.2), so a library need not be told. |
 | `name`, `version` | yes | Display name and the plugin's own version. |
 | `api` | yes | Plugin API version needed, `major.minor` (`1.0`). A plugin runs on servers with the same major version and at least that minor version. |
 | `library` | no | Base name of the library, without prefix and extension. Default: the id with `_` for `-`. |
@@ -154,6 +157,7 @@ same platform, one in each place, is refused. Libraries for another platform are
 | `uses` | no | What the plugin uses (`files`, `network`, `admin`): shown to the admin, not enforced. |
 | `provides` | no | Slots the plugin may fill, e.g. `chunk-generator`. |
 | `sleep-safe` | no | `true`: the plugin keeps nothing running while nobody is online, so the server may sleep with it loaded (`performance.sleep`; the sleep stops it, the wake starts it again, its timers do not run meanwhile). Work in progress that a sleep would interrupt (a running job) holds the server awake with `soulshale_plugin::keep_awake(true)` until `keep_awake(false)` (`soulshale.lifecycle` 1.1). Default `false`: loaded, it keeps the server awake unless `performance.sleep.with-plugins` is set; plugins the Paper/Spigot layer hosts always do (their schedulers expect ticks). |
+| `separate-values` | no | `true`: the plugin needs each world to have its own game rules, weather, time and difficulty. It counts only while the server's setting [`worlds.separate-values`](worlds.md#game-rules-weather-time-and-difficulty) is `"auto"`; `true` or `false` there always wins. `world_flag::SEPARATE_VALUES` tells the plugin which mode is in force. Default `false`. |
 | `description`, `authors`, `website` | no | Shown by `/version <plugin>` (`authors` is a list of names). |
 
 ### Plugin data packs
@@ -200,7 +204,9 @@ them all. The C ABI is `soulshale.translations` 1.0. See the `hello` example.
 
 ## Development and operation
 
-- **Reload while developing:** with `plugins.development = true`, the console command
+- **Reload while developing:** `soulshale.toml` already has a `[plugins]` section with the line
+  `#development = false`. Change this line to `development = true` and restart the server. Do not add
+  a second `[plugins]`: the server then stops with `duplicate key`. Now the console command
   `soulshale plugin reload <id>` loads a new build at runtime. The old build stays in memory;
   `Plugin::save_state` and `restore_state` move the state across. New and changed commands work at
   once. Everything else the old build registered (listeners, tasks, recipes, granted permissions,
@@ -240,6 +246,8 @@ until you enable it.
 - At the start the console names the native and WebAssembly plugins that are off and the command that
   turns them on.
 - `/wasm disable` only pauses a WebAssembly plugin until the next start.
+- WebAssembly plugins cannot manage plugins, whatever they are allowed to run: no
+  `/soulshale plugins enable|disable`, no `/wasm`, no settings under `[plugins]`.
 - `enable` also starts a plugin that crashed or failed to start.
 - If a [required plugin](#required-plugins) is off, only operators can join; the answer says so.
 - The data pack of a native plugin stays on when the plugin is turned off (`/datapack disable`), and
@@ -308,7 +316,11 @@ WebAssembly (WASM) plugins for Soulshale. To get a plugin listed:
 2. Add the topic **`soulshale-plugin`** to the repository (the gear next to "About" on the
    repository page).
 3. Give the repository a short description of what the plugin does. It is shown in the directory.
-4. Optional: add a file `soulshale-plugin.toml` to the main folder of the repository. It sets the
+4. Make a [GitHub release](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
+   and attach the `.soul` and the `.wasm` file. The directory takes the version, the downloads and the
+   platforms from it. Take the files your GitHub workflow built: its `.soul` runs on every system.
+   Make a new release for each new version.
+5. Optional: add a file `soulshale-plugin.toml` to the main folder of the repository. It sets the
    name, description, authors, links and image the directory shows:
 
    ```toml
@@ -328,7 +340,7 @@ WebAssembly (WASM) plugins for Soulshale. To get a plugin listed:
    Try your file and image at [soulshale.org/plugins/check](https://soulshale.org/plugins/check).
    It is not the `plugin.toml` of the package, which the server reads.
 
-Nothing else is needed: there is no form and no account to create. The directory finds the
+That is all: there is no form and no account to create. The directory finds the
 repository by its topic, a moderator reviews it and assigns a category, and it appears in the
 directory. This takes up to 48 hours. If it is not listed after 48 hours, ask on
 [Discord](https://discord.gg/yb9GuaCCjr).

@@ -5,9 +5,9 @@
 //! group key must be unique across both sets. Performance knobs live under `performance.*`.
 
 use crate::rule::{
-    AttackIndicator, AutoOr, BackupFormat, DisabledOr, ExtraData, HardwareClass, HugePages,
-    JournalCut, PluginRuntime, RedstoneImplementation, StorageLayout, UpdateChannel, VanillaOr,
-    WorldFormat,
+    AttackIndicator, AutoOr, BackupFormat, ChatColor, DisabledOr, ExtraData, HardwareClass,
+    HugePages, JournalCut, PluginRuntime, RedstoneImplementation, StorageLayout, UpdateChannel,
+    VanillaOr, WorldFormat,
 };
 use crate::rules;
 
@@ -156,7 +156,8 @@ rules! {
             /// Whether each world has its own game rules, weather, time and difficulty, like on
             /// Paper, or all worlds share those of the main world, like in Vanilla. `"auto"`:
             /// shared, but separate once the server runs Java plugins (Paper or Spigot plugins
-            /// in `plugins/`); it stays separate when they are removed later. When the worlds
+            /// in `plugins/`) or a native plugin that asks for it (`separate-values = true` in
+            /// its `plugin.toml`); it stays separate when they are removed later. When the worlds
             /// become separate, each starts with the values used until then. With separate
             /// values, commands such as `/gamerule`, `/weather`, `/time`, `/difficulty` and
             /// `/setworldspawn` change the world they run in: the console changes the main
@@ -199,7 +200,7 @@ rules! {
             /// An existing world keeps its format unless `convert-world` is set.
             world_format: WorldFormat = "world-format", Setting, restart = true,
                 vanilla = WorldFormat::Soulshale;
-            /// Converts an existing world into `world-format` at startup, before it loads.
+            /// Converts an existing world into `world-format` before it loads.
             /// The new files are read back and compared before the old ones are removed; if
             /// that fails, the world stays as it is and the server starts with it.
             convert_world: bool = "convert-world", Setting, restart = true, vanilla = false;
@@ -461,6 +462,12 @@ rules! {
             /// unsigned forwarding lets names look like selectors.
             reasonable_player_names: bool = "reasonable-player-names", Security,
                 restart = true, vanilla = false, balanced = true;
+            /// While names do not belong to Minecraft accounts (`online-mode=false`, or behind a
+            /// proxy with `proxy.online-mode = false`), a player cannot join under the name of
+            /// another player who is online, whatever the case: `steve` is refused while `Steve`
+            /// plays (`multiplayer.disconnect.name_taken`). Vanilla and Paper let both play, and
+            /// commands may then find the wrong one. The same player joining again still replaces
+            /// their old connection.
             unique_offline_names: bool = "unique-offline-names", Security,
                 restart = true, vanilla = false, balanced = true;
             /// Hybrid mode: when `online-mode=false`, verify usernames registered with Mojang
@@ -878,6 +885,27 @@ rules! {
             /// is kicked (`too_many_pending_chats`).
             max_pending_messages: u32 = "max-pending-messages", Security,
                 range = [64, 65536], vanilla = 4096;
+        }
+        /// How the server's own messages look in the chat: the answers of `/soulshale` and the
+        /// restart notices. A colour is a name of the game (`"gold"`, `"dark_gray"`) or
+        /// `"#rrggbb"`. The console and the log show the same texts without colours.
+        chat_design: ChatDesignRules = "chat.design" {
+            /// The name in front of each message (`Soulshale » ...`); empty: no name.
+            name: String = "name", Setting, restart = true, vanilla = "Soulshale".to_owned();
+            /// The name, and everything that can be clicked or typed as it stands.
+            accent: ChatColor = "accent", Setting, restart = true,
+                vanilla = ChatColor::of("#e6b04a");
+            /// The `»` behind the name, the `·` between parts and the arrows of pages.
+            marks: ChatColor = "marks", Setting, restart = true,
+                vanilla = ChatColor::of("dark_gray");
+            /// The text.
+            text: ChatColor = "text", Setting, restart = true, vanilla = ChatColor::of("gray");
+            /// Numbers, names and titles in the text.
+            values: ChatColor = "values", Setting, restart = true,
+                vanilla = ChatColor::of("white");
+            /// Refusals, mistakes and values that are a problem.
+            errors: ChatColor = "errors", Setting, restart = true,
+                vanilla = ChatColor::of("red");
         }
     }
 }

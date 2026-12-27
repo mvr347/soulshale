@@ -138,13 +138,24 @@ impl Plugin {
 
     /// The plugin's `disable` on the global owner, also of a plugin that takes no calls.
     pub(crate) fn call_disable(&self, worlds: &mut dyn GlobalWorlds) {
-        context::CallCtx::lifecycle(worlds, self, &mut |ctx| {
-            self.call_always("disable", || {
-                context::open_call(ctx, |raw| {
+        self.call_disable_in(worlds, |disable| disable());
+    }
+
+    /// [`Plugin::call_disable`] that hands the call to `run`, with the worlds open.
+    pub(crate) fn call_disable_in(
+        &self,
+        worlds: &mut dyn GlobalWorlds,
+        run: impl Fn(&dyn Fn() -> Status) -> Status,
+    ) {
+        self.enter_always("disable", None, worlds, |worlds| {
+            let mut result = status::NOT_FOUND;
+            context::CallCtx::lifecycle(worlds, self, &mut |ctx| {
+                result = context::open_call(ctx, |raw| {
                     // SAFETY: validated entry; the context lives for the call.
-                    unsafe { (self.info.disable)(raw) }
-                })
+                    run(&|| unsafe { (self.info.disable)(raw) })
+                });
             });
+            result
         });
     }
 }
@@ -153,14 +164,15 @@ impl Inner {
     /// The plugin's `enable` on the global owner; tells the console and the other plugins when
     /// it succeeded.
     pub(crate) fn call_enable(&self, plugin: &Plugin, worlds: &mut dyn GlobalWorlds) -> Status {
-        let mut result = status::NOT_FOUND;
-        context::CallCtx::lifecycle(worlds, plugin, &mut |ctx| {
-            result = plugin.call("enable", || {
-                context::open_call(ctx, |raw| {
+        let result = plugin.enter("enable", None, true, worlds, |worlds| {
+            let mut result = status::NOT_FOUND;
+            context::CallCtx::lifecycle(worlds, plugin, &mut |ctx| {
+                result = context::open_call(ctx, |raw| {
                     // SAFETY: validated entry; the context lives for the call.
                     unsafe { (plugin.info.enable)(raw) }
-                })
+                });
             });
+            result
         });
         if result == status::OK {
             log::info!(
@@ -169,6 +181,7 @@ impl Inner {
                 crate::console::name(plugin.id()),
                 plugin.manifest.version
             );
+            self.release_names(&plugin.key());
             self.plugin_state(plugin, true);
             self.tell_apis(plugin.local, true);
         }
@@ -563,6 +576,7 @@ impl PluginHost {
                 return Err("it is off already".to_owned());
             }
             let unsaved = inner.off.set(&key, true).err();
+            inner.release_names(&key);
             if let Some(package) = self.package(id) {
                 inner.list_off(&package.manifest, None, TURNED_OFF);
             }
@@ -583,6 +597,7 @@ impl PluginHost {
             reply: Some(reply),
         });
         log::info!("Disabling plugin {id}");
+        inner.withhold_names(&plugin);
         if plugin.enabled.load(Ordering::Acquire) {
             worlds.lend();
             inner.plugin_state(&plugin, false);
@@ -745,6 +760,7 @@ impl PluginHost {
                     }
                     return;
                 }
+                self.inner.release_names(&plugin.key());
                 Switched::Off {
                     pack: self.has_loaded_pack(id),
                 }

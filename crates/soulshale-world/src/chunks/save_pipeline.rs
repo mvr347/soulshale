@@ -14,7 +14,8 @@ use soulshale_base::ChunkPos;
 use soulshale_base::hash::FxHashMap;
 use soulshale_chunk::ProtoChunk;
 use soulshale_chunk::slots::{
-    ChunkCodec, ChunkStore, CompletionTarget, DimensionId, Priority, RecordKey, StoreOp, Token,
+    ChunkCodec, ChunkStatus, ChunkStore, CompletionTarget, DimensionId, Priority, RecordKey,
+    StoreOp, Token,
 };
 
 use super::{
@@ -270,13 +271,30 @@ impl SavePipeline {
         self.encoding.get(&pos).map(|(chunk, ..)| Arc::clone(chunk))
     }
 
+    /// Whether the version of a chunk being saved is generated to the end.
+    pub(super) fn is_encoding_full(&self, pos: ChunkPos) -> bool {
+        self.encoding
+            .get(&pos)
+            .is_some_and(|(chunk, ..)| chunk.status == ChunkStatus::Full)
+    }
+
+    /// Whether the store does not have the newest records of a chunk yet.
+    pub(super) fn is_encoding(&self, pos: ChunkPos) -> bool {
+        self.encoding.contains_key(&pos)
+    }
+
     /// The latest commit that has not succeeded, if any.
     pub(super) fn unconfirmed(&self) -> Option<u64> {
         (self.confirmed < self.commits).then_some(self.commits)
     }
 
     pub(super) fn outstanding(&self) -> bool {
-        self.under_way() || !self.left_out.is_empty() || !self.unsaved_unloaded.is_empty()
+        self.under_way() || !self.has_all()
+    }
+
+    /// Whether every chunk handed over was stored.
+    pub(super) fn has_all(&self) -> bool {
+        self.left_out.is_empty() && self.unsaved_unloaded.is_empty()
     }
 
     /// Whether a save is under way or was not confirmed: unlike a chunk that is left out, it
@@ -300,9 +318,9 @@ impl SavePipeline {
         self.unloaded_bytes
     }
 
-    /// Chunks of the running round still to capture; `None`: no round runs.
-    pub(super) fn round_pending(&self) -> Option<usize> {
-        self.round.as_ref().map(|r| r.pending.len())
+    /// The chunks of the running round still to capture; `None`: no round runs.
+    pub(super) fn round_chunks(&self) -> Option<&VecDeque<ChunkPos>> {
+        self.round.as_ref().map(|r| &r.pending)
     }
 
     /// See [`super::Chunks::track_saved`].

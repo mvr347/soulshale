@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use soulshale_abi::ai::GoalInfo;
 use soulshale_abi::entities::{AttributeModifier, AttributeValue, prop};
 use soulshale_abi::{ItemStack, Key, Str, Uuid, WorldHandle, status};
 use soulshale_data::registry::qualify;
@@ -13,7 +14,7 @@ use soulshale_game::item::EquipmentSlot;
 use soulshale_game::mob::{self, PreparedMob};
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_plugin_host::api::{
-    Caller, EntitiesGlobal, Error, Result, calling_plugin_id, keys, persistent,
+    AiGlobal, Caller, EntitiesGlobal, Error, Result, calling_plugin_id, keys, persistent,
 };
 use soulshale_plugin_host::lockcheck::CheckedMutex;
 
@@ -227,6 +228,9 @@ pub(super) fn spawn(
     soulshale_command_exec::spawn_prepared(&mut env(w, &parts), &source, draft.mob, pos, &nbt)
         .map(|target| Uuid::from_u128(target.uuid))
         .map_err(|e| super::entity_ops::spawn_error(&e, "could not spawn prepared mob"))
+        .inspect(|uuid| {
+            super::entity_ops::keep_fast_motion(w.0.entities_mut(), uuid.to_u128(), &nbt);
+        })
 }
 
 fn slot(index: u32) -> Result<EquipmentSlot> {
@@ -238,6 +242,21 @@ fn slot(index: u32) -> Result<EquipmentSlot> {
 
 fn attribute(key: Key) -> Result<Attribute> {
     super::entity_props::attribute_named(keys::require(key)?).map_err(Error::code)
+}
+
+impl AiGlobal for Services {
+    fn prepared_goals(
+        &self,
+        caller: &Caller<'_>,
+        draft: u64,
+        out: &mut dyn FnMut(&GoalInfo),
+    ) -> Result<()> {
+        // The plugin gets them without the lock, as `prepared_modifiers`.
+        let goals = self.stacks.drafts.with(caller.id(), draft, |d| {
+            Ok(mob::plugin_goals::list_prepared(&d.mob.data))
+        })?;
+        super::ai::write_goals(&goals, out)
+    }
 }
 
 impl EntitiesGlobal for Services {
@@ -308,7 +327,7 @@ impl EntitiesGlobal for Services {
         self.stacks.drafts.with(caller.id(), draft, |d| {
             d.attribute(a)?;
             let m = &mut d.mob.data;
-            let base = a.sanitize(base);
+            let base = m.effects.modifiers.sanitize(a, base);
             if !effect::set_mob_attribute_base(m, a, base) {
                 m.effects.modifiers.set_base(a, base);
             }

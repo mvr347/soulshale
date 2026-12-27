@@ -9,19 +9,22 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, Weak};
 
+use soulshale_abi::chunks::SectionMask;
 use soulshale_abi::{block_state, status};
-use soulshale_base::{BlockPos, ChunkPos};
-use soulshale_chunk::{Chunk, SectionBlocks};
+use soulshale_base::{BlockMask, BlockPos, ChunkPos};
+use soulshale_chunk::Chunk;
 use soulshale_data::block::BlockState;
 use soulshale_game::level::{Level, update};
 use soulshale_nbt::Tag;
 use soulshale_plugin_host::WorldTask;
-use soulshale_plugin_host::api::chunks::{ChunkRead, ChunkWrite, SectionRead};
+use soulshale_plugin_host::api::chunks::{self as host_chunks, ChunkRead, ChunkWrite, SectionRead};
 
 use super::bounds::valid_chunk;
 use super::{PluginWorld, ReadWorld};
 use crate::{PluginFrame, PluginPorts};
 use soulshale_server_state::WorldId;
+
+mod updates;
 
 type Result<T> = std::result::Result<T, i32>;
 
@@ -174,6 +177,49 @@ pub(super) fn read_loaded(w: &impl ReadWorld, read: &mut ChunkRead<'_>) -> Resul
     }
 }
 
+/// `chunks.write` where an event lends its level for writing (a chunk's load event): into a
+/// chunk that is loaded, as from its owner. `WRONG_OWNER` where nothing is lent, and for a chunk
+/// that would have to be loaded first.
+pub(super) fn write_loaded(w: &mut impl super::LevelWrite, write: &ChunkWrite<'_>) -> Result<u32> {
+    let level = w.level_mut()?;
+    valid_chunk(write.x, write.z).map_err(|e| e.code)?;
+    if write.load
+        && level
+            .chunks
+            .chunk(ChunkPos::new(write.x, write.z))
+            .is_none()
+    {
+        return Err(status::WRONG_OWNER);
+    }
+    let biome_count = level.climate().map_or(0, |c| c.biomes.all().len());
+    write_sections(level, write, biome_count)
+}
+
+/// `chunks.update_blocks` on the level `w` lends for writing.
+pub(super) fn update_blocks(
+    w: &mut impl super::LevelWrite,
+    chunk: (i32, i32),
+    sections: &[SectionMask],
+    flags: u32,
+) -> soulshale_plugin_host::api::Result<u64> {
+    update_marked(w.level_mut()?, chunk, sections, flags)
+}
+
+/// [`update_blocks`] on the level.
+fn update_marked(
+    level: &mut Level,
+    chunk: (i32, i32),
+    sections: &[SectionMask],
+    flags: u32,
+) -> soulshale_plugin_host::api::Result<u64> {
+    // SAFETY: the records come from the plugin's call, their pointers valid for it.
+    let marked: Vec<_> = unsafe { host_chunks::marked_blocks(sections, flags) }?
+        .into_iter()
+        .map(|(y, words)| (y, BlockMask::from_words(words)))
+        .collect();
+    Ok(updates::update_blocks(level, chunk, &marked, flags)?)
+}
+
 /// Fills a batch read from the loaded chunk at `pos`.
 pub(super) fn read_sections(level: &Level, pos: ChunkPos, read: &mut ChunkRead<'_>) -> Result<()> {
     let proto = level.chunks.chunk(pos).ok_or(status::NOT_LOADED)?;
@@ -193,6 +239,30 @@ pub(super) fn read_sections(level: &Level, pos: ChunkPos, read: &mut ChunkRead<'
     Ok(())
 }
 
+/// Writes `states` as palette (in the order they first appear) and indices of `section`; the
+/// palette's length.
+fn index_states(states: &[u16; 4096], section: &mut SectionRead<'_>) -> u32 {
+    let mut len = 0u32;
+    INDEX.with_borrow_mut(|lookup| {
+        if lookup.is_empty() {
+            lookup.resize(usize::from(u16::MAX) + 1, 0);
+        }
+        for (i, &state) in states.iter().enumerate() {
+            let slot = &mut lookup[usize::from(state)];
+            if *slot == 0 {
+                section.palette[len as usize] = u32::from(state);
+                len += 1;
+                *slot = len as u16;
+            }
+            section.indices[i] = *slot - 1;
+        }
+        for &state in &section.palette[..len as usize] {
+            lookup[state as usize] = 0;
+        }
+    });
+    len
+}
+
 /// Fills the sections of a batch read with the blocks and biomes of `chunk`;
 /// [`status::INVALID_ARGUMENT`] for one outside its height.
 pub(super) fn read_blocks(chunk: &Chunk, sections: &mut [SectionRead<'_>]) -> Result<()> {
@@ -204,33 +274,15 @@ pub(super) fn read_blocks(chunk: &Chunk, sections: &mut [SectionRead<'_>]) -> Re
             .ok()
             .filter(|&i| i < count)
             .ok_or(status::INVALID_ARGUMENT)?;
-        match chunk.section_blocks(index) {
-            SectionBlocks::Paletted(s) => s.blocks().copy_to(&mut states),
-            blocks @ SectionBlocks::Dense(_) => {
-                for (i, state) in states.iter_mut().enumerate() {
-                    *state = blocks.block((i & 15) as u32, (i >> 8) as u32, ((i >> 4) & 15) as u32);
-                }
-            }
-        }
-        let mut len = 0u32;
-        INDEX.with_borrow_mut(|lookup| {
-            if lookup.is_empty() {
-                lookup.resize(usize::from(u16::MAX) + 1, 0);
-            }
-            for (i, &state) in states.iter().enumerate() {
-                let slot = &mut lookup[usize::from(state)];
-                if *slot == 0 {
-                    section.palette[len as usize] = u32::from(state);
-                    len += 1;
-                    *slot = len as u16;
-                }
-                section.indices[i] = *slot - 1;
-            }
-            for &state in &section.palette[..len as usize] {
-                lookup[state as usize] = 0;
-            }
-        });
-        section.palette_len = len;
+        let blocks = chunk.section_blocks(index);
+        section.palette_len = if let Some(state) = blocks.single() {
+            section.palette[0] = u32::from(state);
+            section.indices.fill(0);
+            1
+        } else {
+            blocks.copy_to(&mut states);
+            index_states(&states, section)
+        };
         if let Some(biomes) = section.biomes.as_deref_mut() {
             let cells = &chunk.biome_sections()[index];
             let blocks = biomes.len() == 4096;
@@ -338,17 +390,11 @@ fn write_sections(level: &mut Level, write: &ChunkWrite<'_>, biome_count: usize)
                         }
                         continue;
                     }
-                    // A cell of the API sets its 4³ blocks.
-                    for (i, &b) in biomes.iter().enumerate() {
-                        if b == u32::MAX {
-                            continue;
-                        }
-                        let (x, y, z) = ((i & 3) as u32, (i >> 4) as u32, ((i >> 2) & 3) as u32);
-                        for (dx, dy, dz) in (0..64u32).map(|j| (j & 3, j >> 4, (j >> 2) & 3)) {
-                            let at = ((x << 2) | dx, (y << 2) | dy, (z << 2) | dz);
-                            any |= blocks.set_at(at.0, at.1, at.2, b as u16) != b as u16;
-                        }
+                    let mut cells = [None; 64];
+                    for (cell, &b) in cells.iter_mut().zip(biomes) {
+                        *cell = (b != u32::MAX).then_some(b as u16);
                     }
+                    any |= blocks.set_cells(&cells);
                 }
                 any
             })
@@ -361,6 +407,9 @@ fn write_sections(level: &mut Level, write: &ChunkWrite<'_>, biome_count: usize)
         let Some(at) = position(nbt).filter(|p| p.chunk() == pos) else {
             continue;
         };
+        let own = soulshale_plugin_host::api::calling_sandboxed()
+            .then(|| super::items::own_commands(nbt.clone()));
+        let nbt = own.as_ref().unwrap_or(nbt);
         if write.replace_block_entities {
             // Refused only where the new block has no block entity: its data goes nowhere.
             level.load_block_entity_nbt_paper(at, nbt);

@@ -194,8 +194,9 @@ pub(crate) fn reload(
                     handle.run_global(move |server| {
                         let frame = Arc::clone(server.frame());
                         apply(&applied, &frame, reloaded, server.network());
+                        server.share_game_data();
                         server.release_memory_soon();
-                        applied.plugin.plugins.resources_reloaded(cause);
+                        server.fire_global(|plugins| plugins.resources_reloaded(cause));
                     });
                 }
             }

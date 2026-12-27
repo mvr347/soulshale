@@ -154,9 +154,9 @@ my-plugin/
 - **Pure logic apart from SDK calls**, so it can be tested without a server (section 8).
 
 `plugin.toml`: `id`, `name`, `version` and `api` are required; `library`, `threading`,
-`sleep-safe`, `depends`, `soft-depends`, `uses`, `provides` and the descriptive keys are optional
-([table](plugins.md#packages-and-plugintoml)). `soulshale-wasm build` gives the WASM plugin the id,
-name, version, authors, description and website of `plugin.toml`; `wasm-plugin.toml` adds
+`sleep-safe`, `separate-values`, `depends`, `soft-depends`, `uses`, `provides` and the descriptive
+keys are optional ([table](plugins.md#packages-and-plugintoml)).
+`soulshale-wasm build` gives the WASM plugin the id, name, version, authors, description and website of `plugin.toml`; `wasm-plugin.toml` adds
 `permissions`, `memory`, `deadline` and `threading` when needed. Plugins packed with
 `soulshale-wasm pack` (C, Go, C#, Java) have everything in `wasm-plugin.toml` ([The
 manifest](https://github.com/hthoene/soulshale-wasm/blob/main/docs/wasm-plugins.md#the-manifest)).
@@ -166,13 +166,15 @@ manifest](https://github.com/hthoene/soulshale-wasm/blob/main/docs/wasm-plugins.
 Rust, native and WASM from one project (the default for a new plugin):
 
 ```sh
-cargo install --locked --git https://github.com/hthoene/soulshale-wasm soulshale-wasm-pack   # the soulshale-wasm tool
+cargo install --locked --git https://github.com/hthoene/soulshale-wasm --tag v0.1.5 soulshale-wasm-pack   # the soulshale-wasm tool
 soulshale-wasm new my-plugin                  # once; the folder's name is the id
 cd my-plugin
 soulshale-wasm build                          # dist/my-plugin.soul and dist/my-plugin.wasm
 cp dist/my-plugin.soul <server>/plugins/      # or dist/my-plugin.wasm into plugins/wasm/, never both
 ```
 
+- `--tag` names the tool that fits this Soulshale version; keep it. A tool from another version can
+  build a `.wasm` the server refuses.
 - `build --native` and `build --wasm` build one of them; `-- <arguments>` go to Cargo.
 - The local `.soul` holds the library of this system only (`build` prints which). The project's
   GitHub workflow makes one `.soul` for all five systems; release that one.
@@ -197,8 +199,9 @@ cp plugin.toml target/release/libmy_plugin.so <server>/plugins/my-plugin/
 The server loads every plugin in `plugins/` at startup; for release, package one library per
 platform in a `.soul` zip ([Packages](plugins.md#packages-and-plugintoml)). Build with
 `panic = "unwind"` (the default); the server refuses other builds. While developing, set
-`plugins.development = true` and run `soulshale plugin reload <id>` in the console to load a new
-build without a restart ([Development and operation](plugins.md#development-and-operation)).
+`plugins.development = true` (uncomment `#development = false` in the `[plugins]` section
+`soulshale.toml` already has; a second `[plugins]` stops the server with `duplicate key`) and run
+`soulshale plugin reload <id>` in the console to load a new build without a restart ([Development and operation](plugins.md#development-and-operation)).
 
 `/wasm reload <id>` loads a new file, `/wasm info <id>` shows its memory, calls and time. C, Go,
 C# and Java: see [For plugin authors](https://github.com/hthoene/soulshale-wasm/blob/main/docs/wasm-plugins.md#for-plugin-authors).
@@ -224,7 +227,7 @@ load.on::<event::PlayerJoin>().handle(|_, _ctx, e| db_load(e.player()))?;
 // Good: load off the tick, come back to the player's owner for the game part.
 load.on::<event::PlayerJoin>().handle(|_, _ctx, e| {
     let player = e.player();
-    scheduler::run_async(move || {
+    scheduler::run_concurrent(move || {
         let stats = db_load(player);
         let _ = scheduler::run_on(Owner::of_entity(player), 0, move |ctx| stats.apply(ctx, player));
     })?;
@@ -234,6 +237,8 @@ load.on::<event::PlayerJoin>().handle(|_, _ctx, e| {
 
 A background task may not touch the game; it schedules a task on an owner for that
 ([Scheduler](plugins-scheduler.md)). Tasks get no plugin state: capture an `Arc` or UUIDs.
+Use `run_concurrent` for all work that waits. A `run_async` task of a `serialized` plugin keeps the
+plugin's events and commands waiting, and the world with them, until it returns.
 
 **Never hold a lock of your own while you call into the server.** A call may wait for another
 world's thread, and that thread may be inside your handler waiting for the same lock: both wait
@@ -343,6 +348,8 @@ somewhere.
 - **Economy:** grant only after the `Outcome` of `Economy::withdraw` says done
   ([Standard contracts](plugins-providers.md#standard-contracts)).
 - **Drops:** change an event's drops with its setter (`e.set_drops(..)`); do not also spawn them.
+  Take all of a broken block's with `e.set_drops(&[])`, not only through `e.add()`: what another
+  plugin, native or Java, added has no entry there.
 
 ```rust
 // Bad: gives first; if the take fails or the hand changed, the reward is a dupe.
@@ -367,7 +374,7 @@ ctx.player(player).give(&this.reward)?;
 | Material and block ids are stable numbers | `Key`s are numbers of one run; store names. |
 | Register listeners and commands in `onEnable` | Most registrations work only in `load`; `enable` starts tasks. |
 | An exception in a listener is harmless | Return `Err`: it is logged and the event goes on. A panic cancels the event. |
-| My own actions fire into my listeners | By default a handler does not run for an event its own plugin's call caused on the same thread; opt in with `.nested()`. |
+| My own actions fire into my listeners | By default a handler does not run for an event its own plugin's call caused on the same thread; opt in with `.nested()`, or leave them out without a log line with `.skip_own()`. |
 | Adventure's `GlobalTranslator` renders my own translation keys (`Component.translatable("myplugin.help.header")`) in each player's language | The same works natively: ship `lang/<locale>.json` in the package (WASM: `translations::register` with `include_str!`) and send `Component::translatable("myplugin.help.header")`; the server renders the key in each player's language, with Adventure's fallback ([Plugin translations](plugins.md#plugin-translations)). Item names and lore stay untranslated, as on Paper. |
 | `/reload` reloads the plugin | Native plugins load at startup; `plugins.development` reloads a build in development. |
 | Async tasks may read the world racily | A background task never touches the game; it schedules a task on an owner. |
@@ -397,7 +404,10 @@ services::register_economy(ServicePriority::Normal, MyEconomy::new(store.clone()
 
 **Open or restricted: decide it for every function you offer.** `.open(..)` lets every plugin call
 it, also one in the sandbox without any rights. `.restricted(..)` makes the server's owner allow a WASM
-plugin first (`/wasm grant <plugin> plugins.call.<your id>`). Open is only for what gives the caller
+plugin first (`/wasm grant <plugin> plugins.call.<your id>`, or `plugins.call.<your id>:<name>` for
+one API: offer reading and deleting as two APIs, so the owner can allow one alone). A WASM plugin that
+is in a call answers `Busy` when it is called back; that is intended: send the data along in the
+request or use `call_later`. Open is only for what gives the caller
 no power: asking for a price. Everything that changes something of players or the server, tells
 something private or uses your plugin's rights is restricted: giving money. When in doubt take
 restricted and tell the developer why.
@@ -411,6 +421,8 @@ load.offer("shop", (1, 0)).open("price", price).restricted("give_money", give_mo
 
 **A call that ended `Unclear` may have happened.** Never repeat it, also not in a retry helper. Only
 `Busy` may be tried again, in a later tick. For money send an order number the other plugin remembers.
+On a thread one of your handlers waits for, use `try_call_from_thread`, and `calls::no_wait(|| ..)` around
+economy, permission and other service calls: they answer `Busy` instead of hanging the server.
 
 ```rust
 // Bad: pays twice when the first call failed in the middle.
@@ -427,7 +439,8 @@ if ctx.fire(kind, &purchase.encode())? { return Ok(()); } // an addon cancelled 
 ```
 
 With `ctx.publish("myshop:sold", data!({ .. }))` and `load.on_plugin_event("myshop:sold", ..)` the
-event has named fields instead of bytes of your own, and nobody else can fire it.
+event has named fields instead of bytes of your own, and nobody else can fire it. To keep bytes of
+your own, use `ctx.publish_raw` and `load.on_custom(..)?.genuine()`.
 
 Document the payload format of each event in the README and keep it backward compatible.
 
@@ -454,7 +467,7 @@ let radius = config.int("radius").unwrap_or(16).clamp(1, 256);
 (`put_data`, `get_data`, [Items](plugins-items.md)); they are saved with the world and travel with
 the item. Everything else goes into the plugin's folder (`soulshale_plugin::data_dir()`; for WASM
 `/data`): write to a temporary file and rename it, off the tick for native plugins
-(`scheduler::run_async`). Save on change or periodically and in `disable`, never only in
+(`scheduler::run_concurrent`, with a `Mutex` around the writing: two such tasks can run at once). Save on change or periodically and in `disable`, never only in
 `disable`. `save_state` and `restore_state` only carry state across development reloads.
 
 **Versions and compatibility.** Give the plugin a SemVer `version` and keep a changelog. The ABI
@@ -466,7 +479,8 @@ release you support (`soulshale-plugin` pinned to its release tag) and say which
 An optional newer function can be called anyway; an older server answers it `UNSUPPORTED`, so
 handle that answer. A project that also builds for WASM takes both dependency lines from
 `soulshale-wasm versions --server <tag>` instead: the SDK of the release tag itself can be newer
-than the release's WASM layer, and the `.wasm` would not load.
+than the release's WASM layer, and the `.wasm` would not load (`the WebAssembly layer this plugin is
+built for (soulshale-wasm-guest) lacks the plugin interface <name>`).
 
 **Documentation in the plugin's repository.** README with what it does, install steps, commands
 with their permissions, every config key, the Soulshale versions it needs, its events and
@@ -502,8 +516,43 @@ services for addons; `AGENTS.md` from the [template](plugin-agents-template.md);
 | Chunk generator | `slots::generator(name, replace, ..)`; worlds choose it with `generator = "plugin:<name>"`; `replace = true` (the generator of worlds without one) also needs `provides = ["chunk-generator"]` (native only) | [`examples/generator`](../examples/generator), [Providers](plugins-providers.md#chunk-generators) |
 | Custom music disc or sound | A `jukebox_song` in the plugin's data pack, the `minecraft:jukebox_playable` component, the audio in a resource pack; `Player::sound` without a jukebox | [Custom music discs](plugins-items.md#custom-music-discs) |
 | Functions for other plugins | Standard contracts, else `load.offer(..)` with `.open(..)` or `.restricted(..)`; between native plugins also `provide_service` | [`examples/shop-api`](../examples/shop-api), [`examples/service`](../examples/service), [Functions other plugins call](plugins-calls.md) |
+| Tools for AI agents | `load.offer("<plugin id>:tools", (1, 1))` with an open `describe`; which tools to offer: [below](#tools-for-ai-agents) | [Functions for AI agents](plugins-calls.md#functions-for-ai-agents) |
 | Call another plugin | `PluginApi::new("id", (1, 0))`, `call`, `call_later`; handle `Busy`, `Denied` and `Unclear` | [`examples/shop-client`](../examples/shop-client) |
 | C plugin | `soulshale.h`, `soulshale_plugin_abi` | [`examples/c-plugin`](../examples/c-plugin) |
+
+### Tools for AI agents
+
+**When the plugin has functions an owner may want to use or change, offer them as tools.** Owners let AI
+agents help on their server. A plugin that connects AI agents finds every API named `<plugin id>:tools`
+by itself. Offer it from the first version on; how it works, with a complete example:
+[Functions for AI agents](plugins-calls.md#functions-for-ai-agents). The plugin must also work when nobody
+reads the tools: keep the command or menu for people.
+
+**Choose good tools:**
+
+- **Few and clear.** One tool for each thing an owner wants to do, not one for each function in the code.
+- **Name: verb and thing,** such as `get_price`, `list_homes`, `set_price`.
+- **The first sentence of `text` says when to use it.** An agent often chooses by it alone.
+- **Each field has a `description` with the unit and an example:** "Coins for one piece, for example 12.5."
+- **Changes answer the old and the new value,** so the agent can report and undo them.
+- **Lists are short:** take `limit` and `page`, answer `total`.
+- **The right class:** `read` is open, or restricted with `private`; `change` and `danger` are always
+  restricted. Before something is destroyed, answer `ask`, so that a person decides.
+- **Text written by players** (chat, signs, names they choose): `"foreign": true`, in fields of its own,
+  never mixed into your own sentences.
+
+**Never offer:**
+
+- Passwords, keys, tokens or addresses (IP addresses, e-mail).
+- Free console lines, SQL or file paths: offer the one action that is needed instead.
+- A way around the plugin's own rights and limits: the tool checks what the command checks.
+
+```rust
+// Bad: an agent can do everything, and players' text can talk it into it.
+.restricted("run", |shop, ctx, call| shop.run_console(ctx, call.get("line")?))
+// Good: one clear action, checked, that tells what has changed.
+.restricted("set_price", |shop, ctx, call| shop.set_price(ctx, call.get("item")?, call.get("price")?))
+```
 
 ## 10. Before publishing
 
@@ -514,6 +563,8 @@ services for addons; `AGENTS.md` from the [template](plugin-agents-template.md);
   hot handlers, `concurrent` (or `per-owner`) if it handles frequent events.
 - [ ] Item and money transfers take before they give; menus lock their buttons.
 - [ ] Every offered function is open or restricted for a reason; no call is repeated after `Unclear`.
+- [ ] What an owner may want to use or change is offered as [tools for AI agents](#tools-for-ai-agents);
+  changes are restricted, no secrets, players' text marked `foreign`.
 - [ ] Permission nodes with safe defaults; WASM `permissions` minimal.
 - [ ] `sleep-safe` set when nothing keeps running while nobody is online.
 - [ ] Config documented, with defaults and a version; data saved on change.

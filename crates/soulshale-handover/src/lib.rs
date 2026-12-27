@@ -41,6 +41,11 @@
 //!   that waits for a lock of the thread it borrowed the world from. A call that cannot run on
 //!   the holder declines it, or ends without the lock when nobody else can end the cycle
 //!   ([`owner_wait_or_refuse`]).
+//! - **Chunk jobs that need a lock.** A thread that waits for chunks names no thread it waits
+//!   for. So a lock wait inside a chunk job ([`as_job`]) looks whether the waits of the lock's
+//!   holder end at one for chunks, and hands its call to the holder in the same way. If the call
+//!   cannot run there either, the job tells the holder ([`Waker::refuse`]) and gives up its step;
+//!   the holder's wait then ends without the chunk or the world ([`refused`]).
 //! - **Open worlds.** A thread that holds worlds at a safe point and runs plugin code with them
 //!   (a command, a scheduled task, a plugin's enable or disable) opens them for that code
 //!   ([`Slot::open`], [`away`]): plugin code can block on threads that wait for these worlds
@@ -70,11 +75,11 @@ mod loom_tests;
 
 pub use bell::{
     Helped, LockWait, PollingWait, ThreadToken, Waker, offer_help, owner_wait, owner_wait_for,
-    owner_wait_or_help, owner_wait_or_refuse, thread_token, waker,
+    owner_wait_or_help, owner_wait_or_refuse, refused, thread_token, waker,
 };
 pub use lend::{
     Back, Owned, Slot, as_event, as_generator, as_job, as_part, as_server, away, back, end_leases,
-    generating, in_event_world, nested, withdraw,
+    generating, in_event_world, nested, open_inside, opens_worlds, withdraw,
 };
 
 use sync::Duration;
@@ -97,7 +102,8 @@ pub enum Refused {
     /// world): waiting would close a cycle.
     LockHolder,
     /// The owner waits for a synchronous chunk load this generator thread makes and cannot
-    /// lend the world at the moment.
+    /// lend the world at the moment, or the thread that prepared a new world gave it up and it
+    /// has no other owner yet.
     Generator,
     /// The owner waits for this thread through a chain of other threads' waits (worlds that
     /// wait for each other in a ring) and has no free view of the world that can make the
@@ -129,6 +135,10 @@ pub enum Wait {
     /// For a chunk a thread that holds no world requested from a world's chunk pipeline, which
     /// loads it while the world ticks on.
     ChunkRequest,
+    /// For the files of a world that another thread converts before it opens.
+    Conversion,
+    /// For the files of a world that another thread writes after it left.
+    Unload,
     /// For the other world threads at a phase barrier.
     Barrier,
     /// For a message.
@@ -144,7 +154,8 @@ impl Wait {
             Wait::Join => Duration::from_micros(200),
             Wait::ChunkLoad | Wait::Receive => Duration::from_millis(1),
             Wait::Barrier => Duration::from_millis(10),
-            Wait::ChunkRequest => Duration::from_millis(100),
+            Wait::Unload => Duration::from_millis(1),
+            Wait::ChunkRequest | Wait::Conversion => Duration::from_millis(100),
         }
     }
 
@@ -152,9 +163,10 @@ impl Wait {
     /// for a lent world: the borrower runs plugin code as long as it needs (a plugin's
     /// `onEnable` at the start), the waiting thread holds nothing meanwhile, and a stuck
     /// borrower shows in its own waits and the watchdog. Nor one for a requested chunk: it
-    /// generates as long as it takes while its world ticks on, and the thread holds nothing.
+    /// generates as long as it takes while its world ticks on, and the thread holds nothing. Nor
+    /// one for a conversion: it works on files alone and takes as long as the world is large.
     fn reported(self) -> bool {
-        !matches!(self, Wait::Lent | Wait::ChunkRequest)
+        !matches!(self, Wait::Lent | Wait::ChunkRequest | Wait::Conversion)
     }
 
     /// What the thread waits for, in the wait chains.
@@ -166,6 +178,8 @@ impl Wait {
             Wait::Join => "the parts of a parallel phase",
             Wait::ChunkLoad => "the chunk jobs of a synchronous load or save",
             Wait::ChunkRequest => "a chunk it requested",
+            Wait::Conversion => "the conversion of a world's files",
+            Wait::Unload => "the last save of a world",
             Wait::Barrier => "the other worlds at a phase barrier",
             Wait::Receive => "a message",
         }

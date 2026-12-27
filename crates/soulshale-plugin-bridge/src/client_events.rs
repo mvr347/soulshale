@@ -18,7 +18,9 @@ use soulshale_server_state::WorldId;
 /// (`PLAYER_SPAWN_LOCATION`): where a joining player appears, its saved place or the world
 /// spawn. A plugin's place in a loaded world goes into the arrival: the saved place of a known
 /// player (changed in `saved`), the exact landing place of a new one (returned: dimension,
-/// position, yaw and pitch).
+/// position, yaw and pitch). The vehicle a known player rode comes along; on Paper it stays at
+/// its saved coordinates, so it does when a Java plugin chose the place. A player whose saved world is not loaded appears at the main world's
+/// spawn.
 pub fn spawn_location(
     global: &dyn PluginFrame,
     uuid: u128,
@@ -29,13 +31,12 @@ pub fn spawn_location(
     if !host.wants(event::PLAYER_SPAWN_LOCATION) {
         return None;
     }
-    let (world, pos, yaw, pitch) = if let Some(s) = saved.as_deref() {
-        let world = global
-            .parts()
-            .world
-            .dimensions
-            .world(&s.dimension)
-            .unwrap_or(WorldId(0));
+    let last = saved.as_deref().map(|s| {
+        let world = global.parts().world.dimensions.world(&s.dimension);
+        (s, world)
+    });
+    let not_loaded = matches!(last, Some((_, None)));
+    let (world, pos, yaw, pitch) = if let Some((s, Some(world))) = last {
         (world, s.pos, s.rotation[0], s.rotation[1])
     } else {
         let spawn = global.parts().systems.game.spawn();
@@ -52,12 +53,13 @@ pub fn spawn_location(
         entity: uuid,
         entity_type: names::entity_type::PLAYER,
         key: name,
-        flags: u32::from(saved.is_none()),
+        text: last.map_or("", |(s, _)| &s.dimension),
+        flags: u32::from(last.is_none()) | u32::from(not_loaded) << 1,
         to: from,
         ..GameEvent::default()
     };
     host.game_event(None, &mut ev);
-    let to = ev.to;
+    let (to, by_java) = (ev.to, ev.cause != 0);
     if to == from || !super::bounds::valid_position(to.pos) {
         return None;
     }
@@ -72,6 +74,10 @@ pub fn spawn_location(
     let (yaw, pitch) = (to.yaw, to.pitch.clamp(-90.0, 90.0));
     match &mut saved {
         Some(saved) => {
+            let moved = saved.pos != to.pos || saved.dimension != dimension;
+            if moved && !by_java {
+                saved.move_vehicle(to.pos);
+            }
             dimension.clone_into(&mut saved.dimension);
             saved.pos = to.pos;
             saved.rotation = [yaw, pitch];
@@ -111,14 +117,15 @@ pub fn connection_close(
 }
 
 /// Bukkit's `ServerCommandEvent` and `RemoteServerCommandEvent` (`SERVER_COMMAND`): the
-/// command line that runs, `None` when a plugin cancelled it. `address` and `answer` are the
+/// command line that runs and whether a sandboxed plugin put it there, `None` when a plugin
+/// cancelled it. `address` and `answer` are the
 /// RCON client's address and the id of its answer.
 pub fn server_command<'a>(
     global: &dyn PluginFrame,
     sender: u32,
     (address, answer): (&str, u64),
     command: &'a str,
-) -> Option<Cow<'a, str>> {
+) -> Option<(Cow<'a, str>, bool)> {
     let ev = GameEvent {
         kind: event::SERVER_COMMAND,
         cause: sender,
@@ -132,13 +139,13 @@ pub fn server_command<'a>(
 /// Paper's `ServerCommandEvent` of a command block or command block minecart
 /// (`BaseCommandBlock.performCommand`; `BLOCK_COMMAND`) in `world`, whose level the handlers
 /// read: `pos` the block's corner or the minecart's position, `minecart` its UUID (0 for a
-/// block). The command line that runs, `None` when a plugin cancelled it.
+/// block). Answers like [`server_command`].
 pub fn block_command<'a>(
     global: &dyn PluginFrame,
     world: (&mut dyn soulshale_plugin_host::api::World, WorldId),
     (pos, minecart): ([f64; 3], u128),
     command: &'a str,
-) -> Option<Cow<'a, str>> {
+) -> Option<(Cow<'a, str>, bool)> {
     let (view, id) = world;
     let ev = GameEvent {
         kind: event::BLOCK_COMMAND,
@@ -159,10 +166,10 @@ fn fire_server_command<'a: 'b, 'b>(
     world: Option<&mut dyn soulshale_plugin_host::api::World>,
     mut ev: GameEvent<'b>,
     command: &'a str,
-) -> Option<Cow<'a, str>> {
+) -> Option<(Cow<'a, str>, bool)> {
     let host = &global.plugin().plugins;
     if !host.wants(ev.kind) {
-        return Some(Cow::Borrowed(command));
+        return Some((Cow::Borrowed(command), false));
     }
     ev.text = command;
     host.game_event(world, &mut ev);
@@ -170,10 +177,11 @@ fn fire_server_command<'a: 'b, 'b>(
         return None;
     }
     Some(match ev.text_out {
-        Some(NewText::Plain(s) | NewText::Json(s)) => {
-            Cow::Owned(s.trim().trim_start_matches('/').to_owned())
-        }
-        None => Cow::Borrowed(command),
+        Some(NewText::Plain(s) | NewText::Json(s)) => (
+            Cow::Owned(s.trim().trim_start_matches('/').to_owned()),
+            ev.text_sandboxed,
+        ),
+        None => (Cow::Borrowed(command), false),
     })
 }
 

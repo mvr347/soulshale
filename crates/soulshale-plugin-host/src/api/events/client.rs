@@ -14,7 +14,7 @@
 //!   2 filtering.
 //! - `PLAYER_CONNECTION_CLOSE`: `entity` the player, `key` its name, `text` its address.
 //! - `PLAYER_SPAWN_LOCATION`: `entity` the player, `key` its name, `flags` new player, `to`
-//!   the location (in and out).
+//!   the location (in and out), `cause` 1 when the Java layer set it last (out).
 //! - `SERVER_COMMAND`: `cause` the sender, `key` the RCON client's address (empty for the
 //!   console), `value` the id of its answer, `text` the command (a changed one goes back as
 //!   the text).
@@ -48,11 +48,21 @@ fn block_command(
             command_out: text.out(),
             location: conv.location(e.to),
             entity: Uuid::from_u128(e.entity)
+        },
+        later | r,
+        _ | {
+            conv.set_text(&mut r.command, text);
         }
     );
 }
 
-fn command_message(e: &GameEvent<'_>, text: &mut TextSlot, c: &mut bool, h: Handlers<'_>) {
+fn command_message(
+    e: &GameEvent<'_>,
+    text: &mut TextSlot,
+    c: &mut bool,
+    conv: &mut Conv,
+    h: Handlers<'_>,
+) {
     record!(
         h,
         c,
@@ -61,6 +71,35 @@ fn command_message(e: &GameEvent<'_>, text: &mut TextSlot, c: &mut bool, h: Hand
             player: Uuid::from_u128(e.entity),
             message: Str::new(e.text),
             message_out: text.out()
+        },
+        later | r,
+        _ | {
+            conv.set_component(&mut r.message, text);
+        }
+    );
+}
+
+fn unknown_command(
+    e: &GameEvent<'_>,
+    text: &mut TextSlot,
+    c: &mut bool,
+    conv: &mut Conv,
+    h: Handlers<'_>,
+) {
+    record!(
+        h,
+        c,
+        event::UNKNOWN_COMMAND,
+        ev::UnknownCommandEvent {
+            player: Uuid::from_u128(e.entity),
+            command: Str::new(e.key),
+            message: Str::new(e.text),
+            message_out: text.out(),
+            answer: e.value.cast_unsigned()
+        },
+        later | r,
+        _ | {
+            conv.set_component(&mut r.message, text);
         }
     );
 }
@@ -173,6 +212,13 @@ pub(crate) fn fire(
         }
         event::PLAYER_SPAWN_LOCATION => {
             let location = conv.location(e.to);
+            let mut set = |at: soulshale_abi::Location, conv: &Conv| {
+                let at = from_location(at);
+                if at != e.to {
+                    e.to = at;
+                    e.cause = u32::from(conv.java_ran_last());
+                }
+            };
             let r = record!(
                 h,
                 c,
@@ -181,10 +227,16 @@ pub(crate) fn fire(
                     player,
                     name: Str::new(e.key),
                     new_player: e.flags & 1,
-                    location
+                    location,
+                    saved_dimension: Str::new(e.text),
+                    not_loaded: (e.flags >> 1) & 1
+                },
+                later | r,
+                _ | {
+                    set(r.location, conv);
                 }
             );
-            e.to = from_location(r.location);
+            set(r.location, conv);
         }
         event::SERVER_COMMAND => {
             record!(
@@ -197,25 +249,16 @@ pub(crate) fn fire(
                     command_out: text.out(),
                     address: Str::new(e.key),
                     answer: e.value.cast_unsigned()
+                },
+                later | r,
+                _ | {
+                    conv.set_text(&mut r.command, text);
                 }
             );
         }
         event::BLOCK_COMMAND => block_command(e, text, c, conv, h),
-        event::COMMAND_MESSAGE => command_message(e, text, c, h),
-        event::UNKNOWN_COMMAND => {
-            record!(
-                h,
-                c,
-                event::UNKNOWN_COMMAND,
-                ev::UnknownCommandEvent {
-                    player,
-                    command: Str::new(e.key),
-                    message: Str::new(e.text),
-                    message_out: text.out(),
-                    answer: e.value.cast_unsigned()
-                }
-            );
-        }
+        event::COMMAND_MESSAGE => command_message(e, text, c, conv, h),
+        event::UNKNOWN_COMMAND => unknown_command(e, text, c, conv, h),
         _ => super::player_items::fire(e, text, c, conv, h),
     }
 }

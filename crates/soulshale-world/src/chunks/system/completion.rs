@@ -51,12 +51,15 @@ pub(in crate::chunks) enum SystemDone {
         targets: Vec<ProtoChunk>,
         neighbours: Vec<Arc<ProtoChunk>>,
     },
-    /// A generation step that was not needed any more when it started: nothing changed.
+    /// A generation step that was not needed any more when it started, or was dropped: nothing
+    /// changed.
     Skipped {
         targets: Vec<ChunkPos>,
         written: Vec<ChunkPos>,
         /// What the job counted against the job budget.
         weight: usize,
+        /// Whether a plugin could not be asked ([`soulshale_chunk::slots::give_up_step`]).
+        given_up: bool,
     },
     /// A light update: the changed blocks per chunk, the chunks it read and the new light.
     Relit {
@@ -123,6 +126,7 @@ impl ChunkSystem {
             return;
         }
         let codec = Arc::clone(&self.slots.codec);
+        let store = Arc::clone(&self.slots.store);
         // Their stored heightmaps may be wrong ([`ChunkGenerator::plugins_write_blocks`]).
         let prime = self.slots.generator.plugins_write_blocks();
         let tx = self.done_tx.clone();
@@ -167,6 +171,12 @@ impl ChunkSystem {
                             .transpose()
                     })
                 });
+                // Entities without terrain: the terrain was deleted, or lost and must not be
+                // replaced.
+                let chunk = match (chunk, &entities) {
+                    (Ok(None), Ok(Some(_))) => store.confirm_missing(pos).map(|()| None),
+                    (chunk, _) => chunk,
+                };
                 let poi = load_result(poi).and_then(|record| {
                     guard::decode(pos, || {
                         record
@@ -203,21 +213,10 @@ impl ChunkSystem {
             Ok(value) => value.unwrap_or_default(),
             Err(e) => return self.refuse(pos, "POI", &e, port),
         };
-        // POI alone are no sign of lost terrain: they only repeat what the blocks say, and Vanilla
-        // writes them for chunks at the edge of its generation whose terrain it never saves (a
-        // bee nest on a neighbour's tree). The chunk is generated, and its POI are checked against
-        // its blocks when it goes live, both like Vanilla.
-        if result.is_none() && entities.is_some() {
-            return self.refuse(
-                pos,
-                "terrain",
-                &io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "missing terrain with stored entities",
-                ),
-                port,
-            );
-        }
+        // Without terrain the chunk is generated and keeps its stored entities and POI, like
+        // Vanilla: the entities generation adds join them, and the POI are checked against the
+        // blocks when the chunk goes live. Vanilla writes POI alone for chunks at the edge of its
+        // generation whose terrain it never saves (a bee nest on a neighbour's tree).
         let upgraded = result.as_ref().is_some_and(|chunk| chunk.upgraded);
         let mut chunk =
             result.map_or_else(|| self.slots.generator.new_chunk(pos), |chunk| *chunk.value);
@@ -233,6 +232,7 @@ impl ChunkSystem {
             return;
         };
         holder.retrogen = chunk.biome_retrogen;
+        holder.saved.full_stored = chunk.highest_generated() == ChunkStatus::Full;
         let relit = ProtoHolder::lights_again(&chunk);
         if relit {
             holder.light_again(&mut chunk);
@@ -436,11 +436,15 @@ impl ChunkSystem {
                 targets,
                 written,
                 weight,
+                given_up,
             } => {
                 self.in_flight -= weight;
                 self.step_jobs -= 1;
                 self.waste.steps_skipped += 1;
                 for &pos in &targets {
+                    if given_up && (self.wanted.is_empty() || self.wanted.contains_key(&pos)) {
+                        self.given_up |= !self.given_up_once.insert(pos);
+                    }
                     if let Some(holder) = self.protos.get_mut(&pos) {
                         holder.job_done();
                         holder.unneeded = None;

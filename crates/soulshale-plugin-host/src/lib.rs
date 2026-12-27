@@ -6,7 +6,7 @@
 //!    worlds exist ([`PluginHost::load`]), so plugins can register commands, events and slot
 //!    providers;
 //! 2. hands the plugins' command trees to the server ([`PluginHost::command_trees`]) and
-//!    hands their generators to the server ([`PluginHost::take_chunk_generator`]);
+//!    hands their generators to the server ([`PluginHost::chunk_generator`]);
 //! 3. enables them once the server runs ([`PluginHost::enable_all`]), fires events at the
 //!    server's hook points, runs scheduled tasks on their owners, and disables them at
 //!    shutdown.
@@ -37,9 +37,11 @@ mod generator;
 mod global_worlds;
 mod goals;
 pub mod hang_report;
+mod held;
 mod hosted_lock;
 pub mod http;
 mod interop;
+mod list;
 pub mod loader;
 pub mod lockcheck;
 mod no_wait;
@@ -60,6 +62,8 @@ mod services;
 mod settings;
 mod sink;
 pub mod snapshot;
+pub mod stamp;
+mod stop;
 mod switch;
 mod timing;
 mod user;
@@ -69,7 +73,7 @@ pub use timing::PluginTime;
 use crate::lockcheck::{CheckedMutex, CheckedRwLock};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, Weak};
 
 use soulshale_abi::{self as abi, Status, status};
@@ -77,14 +81,16 @@ use soulshale_abi::{self as abi, Status, status};
 pub use api::fakeplayers::FakePlayer;
 pub use blocks::{BlockBox, SetMode};
 pub use click::CLICK_CALLBACK_PREFIX;
-pub use commands::{Arg, ArgValue, CommandNode, CommandTree, SUGGEST_PREFIX, Sender, TypedArg};
+pub use commands::{
+    Arg, ArgValue, CommandNode, CommandTree, SUGGEST_PREFIX, Sender, Suggested, TypedArg,
+};
 pub use density::PluginDensity;
 pub use entity_views::EntityView;
 pub use events::{
     BatchTaker, ChatLine, ChatRenderer, ConfiguringPlayer, DamageReductions, DamagedBy, DeathSound,
     EntityDying, EventWorlds, GameEvent, InteractTarget, LoginOutcome, NewText, OfferedPack,
-    PingStatus, PlaceFacts, PlannedBlocks, PlayerDeath, RespawnPlace, TextDecision, Victim,
-    check_resource_pack,
+    PingStatus, PlaceFacts, PlannedBlocks, PlayerDeath, RespawnPlace, SpawnPoint, TextDecision,
+    Victim, check_resource_pack,
 };
 pub use generator::{
     GeneratorFailure, GeneratorInstance, GeneratorProvider, GeneratorWorld, Marks,
@@ -92,11 +98,12 @@ pub use generator::{
 };
 pub use global_worlds::GlobalWorlds;
 pub use goals::PluginGoal;
+pub use list::PluginEntry;
 pub use loader::{Manifest, Threading};
 pub use packets::{
-    Around, PacketInterest, PacketProtocol, PacketStage, Peer, Protocol, Verdict, packet_id,
+    Around, PacketInterest, PacketProtocol, PacketStage, Peer, Protocol, Sent, Verdict, packet_id,
 };
-pub use permissions::EndedGrant;
+pub use permissions::{EndedGrant, Nodes};
 pub use player_data::{PlayerDataProvider, PlayerRecord};
 pub use required::{Admission, MissingPlugin};
 pub use restart::{MANAGER_SERVICE, ManagerRequest, ManagerTable, RestartDone, manager_op};
@@ -105,6 +112,7 @@ use serial_lock::SerialLock;
 pub use server::{Handover, ServerHost};
 pub use settings::{Constants, Game, ServerJar, Settings};
 pub use snapshot::{GlobalSnapshot, GlobalWrite, Snapshot, SnapshotPlayer, SnapshotWorld, TextBuf};
+pub use stop::{HeldUp, StopLimits};
 pub use switch::{CHILD_MANAGER_SERVICE, SwitchReply, Switched, Target, TargetKind};
 
 /// A message for players.
@@ -138,6 +146,8 @@ pub struct WorldCreator<'a> {
     pub seed: Option<i64>,
     /// Whether structures are generated.
     pub structures: bool,
+    /// Whether a new world gets a bonus chest near its searched spawn.
+    pub bonus_chest: bool,
     /// The dimension type key of a new world (a data pack's); empty for the environment's.
     pub dimension_type: &'a str,
     /// The spawn of a new world instead of the search (position, yaw).
@@ -178,36 +188,17 @@ impl GlobalWorlds for NoWorlds {
         soulshale_abi::status::NOT_FOUND
     }
 
-    fn open_world(&mut self, _creator: &WorldCreator<'_>, _create: bool) -> Result<u32, Status> {
-        Err(soulshale_abi::status::UNSUPPORTED)
+    fn open_world(
+        &mut self,
+        _creator: &WorldCreator<'_>,
+        _create: bool,
+    ) -> crate::api::Result<u32> {
+        Err(crate::api::Error::unsupported())
     }
 
     fn entity_world(&mut self, _entity: u128) -> Option<u32> {
         None
     }
-}
-
-/// A plugin as `/plugins`, `/version <plugin>` and Query show it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PluginEntry {
-    /// The section it is listed under: `None` for native Soulshale plugins, else the group the
-    /// hosting plugin reported (`Bukkit`).
-    pub group: Option<String>,
-    /// Its name.
-    pub name: String,
-    /// Its version.
-    pub version: String,
-    /// Its description; may be empty.
-    pub description: String,
-    /// Its authors.
-    pub authors: Vec<String>,
-    /// Its website; may be empty.
-    pub website: String,
-    /// Whether it is enabled.
-    pub enabled: bool,
-    /// Why it is disabled when the server knows (a failed load, a crash), or, while it is
-    /// enabled, what of it failed (its world generator); else empty.
-    pub reason: String,
 }
 
 const LOADING: u8 = 0;
@@ -255,7 +246,7 @@ pub(crate) struct Plugin {
     stopped: CheckedMutex<Option<String>>,
     /// Its event handlers that panicked.
     pub(crate) panics: CheckedMutex<events::failure::Panics>,
-    pub(crate) config: CheckedMutex<Option<toml::Table>>,
+    pub(crate) config: CheckedMutex<Option<api::data::Config>>,
     /// Refused calls already logged: (why, event kind or `u32::MAX`).
     refused: CheckedMutex<std::collections::HashSet<(crash::Refused, u32)>>,
     /// The time of its calls while the server measures.
@@ -267,6 +258,9 @@ pub(crate) struct Plugin {
     /// It loads while the server runs (a child plugin in
     /// [`abi::hosting::child_state::LOADING`], a native one that is turned on): it may register.
     pub(crate) loading: AtomicBool,
+    /// A child in its `enable` (`child_state::ENABLING`): still `loading`, but it may call the
+    /// functions of other plugins.
+    pub(crate) enabling: AtomicBool,
     /// What it asked for in such a `load` that only a server start gives.
     pub(crate) needs_start: OnceLock<String>,
     /// A removed plugin (a child, or one that was turned off): its id is refused and nothing
@@ -285,6 +279,9 @@ pub(crate) struct Plugin {
     pub(crate) keeps_awake: AtomicBool,
     /// The keys a child plugin made ([`quota::key`]).
     pub(crate) new_keys: AtomicU32,
+    /// The newest minor version of `soulshale.events` it asked for (0 for none): what its
+    /// handlers know ([`events::bus::Subscriber::knows`]).
+    pub(crate) events_minor: AtomicU16,
 }
 
 impl std::fmt::Debug for Plugin {
@@ -305,14 +302,15 @@ impl Plugin {
         sha256: String,
         info: entry::Entry,
     ) -> Plugin {
+        let tag = crash::Tag::new(&manifest.id, &sha256);
         Plugin {
             local,
             abi_id,
             data_dir,
-            tag: crash::Tag::new(&manifest.id, &sha256),
+            tag,
             sha256,
             info,
-            serialized: info.serialized(&manifest).then(SerialLock::default),
+            serialized: info.serialized(&manifest).then(|| SerialLock::of(tag)),
             enabled: AtomicBool::new(true),
             stopped: CheckedMutex::new("host.stopped", None),
             panics: CheckedMutex::new("host.panics", Vec::new()),
@@ -322,6 +320,7 @@ impl Plugin {
             parent: None,
             group: None,
             loading: AtomicBool::new(false),
+            enabling: AtomicBool::new(false),
             needs_start: OnceLock::new(),
             removed: AtomicBool::new(false),
             threads: AtomicBool::new(false),
@@ -330,6 +329,7 @@ impl Plugin {
             refusals: commands::Refusals::default(),
             keeps_awake: AtomicBool::new(false),
             new_keys: AtomicU32::new(0),
+            events_minor: AtomicU16::new(0),
             manifest,
         }
     }
@@ -365,6 +365,17 @@ impl Plugin {
             return status::DISABLED;
         }
         self.enter(what, None, false, (), |()| f())
+    }
+
+    /// [`Plugin::call`] of a chunk populator, without the lock of a serialized plugin: the thread
+    /// that holds it may wait for the very chunk, and populators are thread-safe by contract. It
+    /// may nest: that thread also runs chunk jobs itself while it waits.
+    pub(crate) fn call_populator(&self, f: impl FnOnce() -> Status) -> Status {
+        if !self.takes_calls() {
+            return status::DISABLED;
+        }
+        let event = Some((u32::MAX, true));
+        self.enter("a chunk populator", event, false, (), |()| f())
     }
 
     /// [`Plugin::call_in`] of an event handler of `kind`; it may nest into a call of the
@@ -408,13 +419,18 @@ impl Plugin {
 
     /// [`Plugin::call`] also for a disabled plugin (cleanup: `disable`, dropping user data).
     pub(crate) fn call_always(&self, what: &str, f: impl FnOnce() -> Status) -> Status {
-        self.enter_always(what, None, f)
+        self.enter_always(what, None, (), |()| f())
     }
 
     /// [`Plugin::call_always`] of the plugin's `drop` for its user data, also nested into a call
     /// of the plugin on this thread that removed what held the data (a refused drop would leak).
     pub(crate) fn call_drop(&self, what: &str, f: impl FnOnce() -> Status) -> Status {
-        self.enter_always(what, Some((u32::MAX, true)), f)
+        self.enter_always(what, Some((u32::MAX, true)), (), |()| f())
+    }
+
+    /// Whether this thread runs a call into the plugin right now.
+    pub(crate) fn runs_here(&self) -> bool {
+        crash::inside(self.tag)
     }
 
     /// [`Plugin::call`] with the context `ctx` the call gets: while the call waits for the
@@ -430,6 +446,25 @@ impl Plugin {
             return status::DISABLED;
         }
         self.enter(what, None, true, ctx, f)
+    }
+
+    /// [`Plugin::call_in`] of a scheduled task. `background`: it may run long, which the console
+    /// tells of when others wait for the plugin's lock meanwhile; `locked`: it takes that lock.
+    pub(crate) fn call_task(
+        &self,
+        ctx: &mut context::CallCtx<'_, '_>,
+        background: bool,
+        locked: bool,
+        f: impl FnOnce(&mut context::CallCtx<'_, '_>) -> Status,
+    ) -> Status {
+        if !self.takes_calls() {
+            return status::DISABLED;
+        }
+        let serial = self.serialized.as_ref().filter(|_| background && locked);
+        self.enter("a scheduled task", None, locked, ctx, |ctx| {
+            let _marked = serial.map(SerialLock::mark_background);
+            f(ctx)
+        })
     }
 
     /// Drops a refused call, logged once per reason and event kind.
@@ -1008,126 +1043,6 @@ impl PluginHost {
         Ok(plugin)
     }
 
-    fn is_loaded(&self, id: &str) -> bool {
-        self.inner
-            .plugins
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .any(|p| p.id() == id && p.enabled.load(Ordering::Acquire))
-    }
-
-    /// Ids of the enabled plugins in load order.
-    pub fn plugins(&self) -> Vec<String> {
-        self.inner
-            .plugins
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|p| p.enabled.load(Ordering::Acquire))
-            .map(|p| p.id().to_owned())
-            .collect()
-    }
-
-    /// Whether the plugin `id` runs and hosts plugins (`set_hosted_plugins`).
-    pub fn hosts_plugins(&self, id: &str) -> bool {
-        let Some(plugin) = self.inner.native(id).filter(|p| p.runs()) else {
-            return false;
-        };
-        let hosted = self.inner.hosted.read();
-        let hosted = hosted.unwrap_or_else(PoisonError::into_inner);
-        hosted.iter().any(|(host, _)| *host == plugin.local)
-    }
-
-    /// Whether an enabled plugin holds an empty server awake right now
-    /// (`lifecycle.keep_awake`, work in progress that a sleep would interrupt).
-    pub fn holds_awake(&self) -> bool {
-        self.inner
-            .plugins
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .any(|p| p.enabled.load(Ordering::Acquire) && p.keeps_awake.load(Ordering::Relaxed))
-    }
-
-    /// Ids of the enabled plugins that keep a server awake (`performance.sleep`): all but the
-    /// ones whose `plugin.toml` says `sleep-safe = true`. Plugins a native plugin hosts (the
-    /// Paper/Spigot layer's) never say so: their schedulers expect ticks.
-    pub fn plugins_keeping_awake(&self) -> Vec<String> {
-        self.inner
-            .plugins
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|p| p.enabled.load(Ordering::Acquire) && !p.manifest.sleep_safe)
-            .map(|p| p.id().to_owned())
-            .collect()
-    }
-
-    /// Every plugin for `/plugins`, `/version` and Query: the native plugins in load order
-    /// (disabled ones too), then the plugins they host, as reported. A hosted plugin counts as
-    /// disabled while its host is. A plugin whose world generator failed carries the reason.
-    pub fn list(&self) -> Vec<PluginEntry> {
-        let mut list = self.entries();
-        for failure in self.generator_failures() {
-            if let Some(entry) = list
-                .iter_mut()
-                .find(|e| e.name == failure.plugin && e.reason.is_empty())
-            {
-                entry.reason = failure.reason();
-            }
-        }
-        list
-    }
-
-    fn entries(&self) -> Vec<PluginEntry> {
-        let plugins = self
-            .inner
-            .plugins
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let enabled = |local: u32| {
-            plugins
-                .get(usize::try_from(local).unwrap_or(usize::MAX))
-                .is_some_and(|p| p.enabled.load(Ordering::Acquire))
-        };
-        let mut list: Vec<PluginEntry> = plugins
-            .iter()
-            .filter(|p| !p.removed.load(Ordering::Acquire))
-            .map(|p| PluginEntry {
-                group: p.group.clone(),
-                name: p.manifest.name.clone(),
-                version: p.manifest.version.clone(),
-                description: p.manifest.description.clone(),
-                authors: p.manifest.authors.clone(),
-                website: p.manifest.website.clone(),
-                enabled: p.runs(),
-                reason: p.stopped_by().unwrap_or_default(),
-            })
-            .collect();
-        list.extend(
-            self.inner
-                .failed
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .map(|(_, entry)| entry.clone()),
-        );
-        let hosted = self
-            .inner
-            .hosted
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        for (host, entries) in hosted.iter() {
-            let on = enabled(*host);
-            list.extend(entries.iter().map(|e| PluginEntry {
-                enabled: e.enabled && on,
-                ..e.clone()
-            }));
-        }
-        list
-    }
-
     /// Connects the host to the running server. Until then server functions fail with
     /// `WRONG_PHASE`.
     pub fn set_server(&self, server: Arc<dyn ServerHost>) {
@@ -1158,39 +1073,6 @@ impl PluginHost {
                 self.inner.forget(plugin.local);
             }
         }
-    }
-
-    /// Disables every plugin in reverse load order (shutdown) and drops their tasks. As in
-    /// `enable`, a plugin that asks for an exclusive lifecycle gets every world: Bukkit plugins
-    /// read chunks and blocks in their `onDisable` from the main thread.
-    pub fn disable_all(&self, worlds: &mut dyn GlobalWorlds) {
-        let plugins = self
-            .inner
-            .plugins
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let enabled = |p: &Plugin| p.enabled.load(Ordering::Acquire) && p.parent.is_none();
-        if plugins
-            .iter()
-            .any(|p| enabled(p) && p.info.exclusive_lifecycle())
-        {
-            worlds.lend();
-        }
-        for plugin in plugins.iter().rev() {
-            if !enabled(plugin) {
-                continue;
-            }
-            self.inner.plugin_state(plugin, false);
-            log::info!("Disabling plugin {}", plugin.id());
-            plugin.call_disable(worlds);
-            plugin.enabled.store(false, Ordering::Release);
-            hang_report::remove_plugin(plugin.abi_id);
-            api::chunks::drop_captures(plugin.abi_id);
-        }
-        self.inner.tasks.report_slow(true);
-        self.inner.clear_later_calls();
-        self.inner.tasks.clear(&self.inner);
     }
 
     /// Development reload (`plugins.development`): loads the current build of a plugin under a
@@ -1289,6 +1171,7 @@ impl PluginHost {
                 },
             );
         }
+        self.inner.withhold_names(old);
         if old.enabled.load(Ordering::Acquire) {
             let mut ctx = context::CallCtx::new(None, old);
             // SAFETY: validated entry; the context lives for the call.
@@ -1345,6 +1228,7 @@ impl PluginHost {
                 "the new build's enable failed (status {enabled}); {id} is disabled"
             ));
         }
+        self.inner.release_names(&new.key());
         self.inner.tell_apis(new.local, true);
         log::info!(
             "Reloaded plugin {id} {} (SHA-256 {})",
@@ -1359,6 +1243,11 @@ impl PluginHost {
     #[inline]
     pub fn wants(&self, kind: u32) -> bool {
         self.inner.events.wants(kind) || kind == packets::translations::LOCALE_EVENT
+    }
+
+    /// The built-in event kinds with a handler ([`Self::wants`]).
+    pub fn wanted_kinds(&self) -> impl Iterator<Item = u32> + '_ {
+        self.inner.events.wanted()
     }
 
     /// Whether any plugin listens to any event: its handlers may read the players of the other
@@ -1397,6 +1286,11 @@ impl PluginHost {
         self.inner.tasks.run_world(&self.inner, world, tick);
     }
 
+    /// Whether tasks wait for world `world`, due or not.
+    pub fn has_world_tasks(&self, world: u32) -> bool {
+        self.inner.tasks.waits_for_world(world)
+    }
+
     /// Runs the callbacks of the chunk requests that ended in `world`.
     pub fn chunk_requests_done(
         &self,
@@ -1406,6 +1300,13 @@ impl PluginHost {
         self.inner
             .tasks
             .chunk_requests_done(&self.inner, world, done);
+    }
+
+    /// Ends the open chunk requests of world `world`, which goes, without their chunks: their
+    /// callbacks run in the next global phase. Call it while the world's queue is closed
+    /// ([`Self::close_world_queue`]), so that no request comes after it.
+    pub fn end_world_requests(&self, world: u32) {
+        self.inner.tasks.end_world_requests(world);
     }
 
     /// Runs `job` on a plugin thread (it runs plugin code that may wait); dropped when the
@@ -1425,22 +1326,6 @@ impl PluginHost {
     }
 }
 
-impl Inner {
-    /// Replaces the plugins `local` hosts.
-    pub(crate) fn set_hosted(&self, local: u32, entries: Vec<PluginEntry>) {
-        // They run threads of their own: the first one may ask for a world while the handler
-        // that waits for it runs already.
-        if let Some(plugin) = self.plugin(local) {
-            plugin.threads.store(true, Ordering::Relaxed);
-        }
-        let mut hosted = self.hosted.write().unwrap_or_else(PoisonError::into_inner);
-        hosted.retain(|(p, _)| *p != local);
-        if !entries.is_empty() {
-            hosted.push((local, entries));
-        }
-    }
-}
-
 /// The warning when a start goes without a crashed plugin.
 const WITHOUT: &str = "WARNING: what it provides is off while players can join: with the \
                        Open Bukkit Layer every Paper/Spigot plugin, including protection, permission \
@@ -1451,6 +1336,10 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
+mod chunk_wait_tests;
+#[cfg(test)]
 mod permissions_tests;
+#[cfg(test)]
+mod refusal_tests;
 #[cfg(test)]
 mod tests;

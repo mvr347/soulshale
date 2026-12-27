@@ -97,6 +97,7 @@ tables! {
     services: services::Services [optional];
     audio: audio::Audio [optional];
     menu_targets: menu_targets::MenuTargets [optional];
+    menu_storage: menu_storage::MenuStorage [optional];
     fakeplayers: fakeplayers::FakePlayers [optional];
     translations: translations::Translations [optional];
     interop: interop::Interop [optional];
@@ -176,8 +177,14 @@ static HOST: OnceLock<Host> = OnceLock::new();
 
 /// Sets the host once, at the start of `load`.
 pub(crate) fn connect(root: &'static abi::HostRoot, id: PluginId) -> Result<(), String> {
+    // Inside a WebAssembly plugin the tables come from the layer's part of the component.
+    let host = if cfg!(target_arch = "wasm32") {
+        "the WebAssembly layer this plugin is built for (soulshale-wasm-guest)"
+    } else {
+        "this server"
+    };
     let tables = Tables::fetch(root, id)
-        .map_err(|needed| format!("this server lacks the plugin interface {needed} or newer"))?;
+        .map_err(|needed| format!("{host} lacks the plugin interface {needed} or newer"))?;
     let _ = HOST.set(Host { root, id, tables });
     Ok(())
 }

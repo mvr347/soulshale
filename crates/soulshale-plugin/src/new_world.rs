@@ -89,6 +89,14 @@ impl<'a> NewWorld<'a> {
         self
     }
 
+    /// A new world gets a bonus chest near the spawn it searches (none with [`Self::spawn`]).
+    /// Since `soulshale.worlds` 1.25; older servers ignore it.
+    #[must_use]
+    pub const fn bonus_chest(mut self) -> NewWorld<'a> {
+        self.flags |= world_create_flag::BONUS_CHEST;
+        self
+    }
+
     /// Further flags of [`abi::worlds::world_create_flag`] (`NO_STRUCTURES`, `EXISTING`, …).
     #[must_use]
     pub const fn flags(mut self, flags: u32) -> NewWorld<'a> {
@@ -97,7 +105,8 @@ impl<'a> NewWorld<'a> {
     }
 
     /// Creates or loads it; it is ready in the next tick
-    /// ([`event::WorldLoad`](crate::event::WorldLoad)).
+    /// ([`event::WorldLoad`](crate::event::WorldLoad)), or when its files are converted;
+    /// [`event::WorldLoadFailed`](crate::event::WorldLoadFailed) tells why it could not be loaded.
     pub fn create(&self) -> Result<World> {
         // SAFETY: every pointer in the record is borrowed for the call.
         unsafe { raw::worlds::create(&self.raw()) }.map(World)

@@ -4,6 +4,32 @@ use crate::state::callback::{World, WorldTypes};
 use soulshale_base::BlockPos;
 use soulshale_data::block::BlockState;
 use soulshale_data::names;
+use soulshale_protocol::text::Component;
+
+/// A player's respawn point about to be set ([`GameHooks::spawn_change`]).
+#[derive(Clone, Debug)]
+pub struct SpawnChange {
+    /// What sets it, one of [`codes::spawn_change_cause`].
+    pub cause: u32,
+    /// The block there, `None` where it is not loaded.
+    pub state: Option<BlockState>,
+    /// The dimension of the new point.
+    pub dimension: String,
+    /// The new point.
+    pub pos: BlockPos,
+    /// The yaw there, wrapped to -180..180.
+    pub yaw: f32,
+    /// The pitch there, -90..90.
+    pub pitch: f32,
+    /// It holds also without a bed or respawn anchor.
+    pub forced: bool,
+    /// The player is told.
+    pub notify: bool,
+    /// What the player is told in place of `block.minecraft.set_spawn`.
+    pub message: Option<Component>,
+    /// The point is cleared; the place is the old one.
+    pub cleared: bool,
+}
 
 /// The state a damage site can release while listeners run.
 pub enum DamageWorld<'a, C: WorldTypes = World> {
@@ -29,21 +55,6 @@ pub struct HookWorld<'a, C: WorldTypes = World> {
     /// The acting player's attribute modifiers, out of the level with it while its own packets
     /// are handled: plugins read its attributes from here.
     pub attributes: Option<LentAttributes<'a, C>>,
-    /// The entity of the event while the site holds its current values outside the store (its
-    /// tick writes them back afterwards): plugins read its place and motion from here.
-    pub held: Option<&'a HeldEntity>,
-}
-
-/// The current place and motion of an entity a hook site holds outside the store during its
-/// event ([`HookWorld::held`]); the store has the values from before the site's step.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HeldEntity {
-    /// Its UUID.
-    pub uuid: u128,
-    /// Its position.
-    pub pos: soulshale_base::Vec3,
-    /// Its motion.
-    pub velocity: soulshale_base::Vec3,
 }
 
 impl<C: WorldTypes> Copy for HookWorld<'_, C> {}
@@ -61,7 +72,6 @@ impl<C: WorldTypes> Default for HookWorld<'_, C> {
             entities: None,
             player: None,
             attributes: None,
-            held: None,
         }
     }
 }
@@ -149,6 +159,19 @@ pub trait LentMenu<C: WorldTypes = World> {
     fn slots(&self) -> &dyn crate::state::inventory::MenuSlots;
     /// The slots of the open menu, to change.
     fn slots_mut(&mut self) -> &mut dyn crate::state::inventory::MenuSlots;
+    /// Whether the handlers may close the lent menu or open another one at once.
+    fn may_change(&self) -> bool {
+        false
+    }
+    /// Whether the handlers closed the menu that was lent, or opened another one: it lends that
+    /// one now.
+    fn replaced(&self) -> bool {
+        false
+    }
+    /// The open container menu, while it is outside the inventory; `None` for the player's own.
+    fn open_menu(&self) -> Option<&crate::state::menu::container::ContainerMenu> {
+        None
+    }
     /// A plugin merchant's offers, including uses, while its menu is outside the inventory.
     fn own_offers(&self) -> Option<&soulshale_gamedata::trading::MerchantOffers> {
         None
@@ -240,6 +263,10 @@ pub trait LentPlay<C: WorldTypes = World> {
 pub enum LentWrites {
     /// The caller has released the whole level, including the entities and players.
     WorldAndEntities,
+    /// As `WorldAndEntities`, and no entity is in the middle of its step: the handlers move
+    /// entities, take them off their vehicles and remove them at once. The site looks its
+    /// entities up again and checks them.
+    Released,
     /// Blocks, block entities, block containers and the plugin data of loaded chunks. The
     /// site re-validates its running action when [`crate::state::Level::plugin_writes`] moved.
     World,
@@ -400,6 +427,16 @@ impl<C: WorldTypes> std::fmt::Debug for ItemUse<'_, C> {
     }
 }
 
+/// The plugin hooks a world's state keeps at hand (`Entities::hooks_for`).
+#[derive(Clone, Default)]
+pub(crate) struct EntityHooks(pub(crate) Option<std::sync::Arc<dyn GameHooks + Send>>);
+
+impl std::fmt::Debug for EntityHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Hooks" } else { "NoHooks" })
+    }
+}
+
 /// Game events the server forwards to plugins.
 pub trait GameHooks<C: WorldTypes = World>: Sync {
     /// Whether a plugin listens to an event kind of [`Event`]. With no plugin at all the
@@ -408,9 +445,20 @@ pub trait GameHooks<C: WorldTypes = World>: Sync {
         false
     }
 
+    /// Whether a plugin listens to any event: the handlers may read the acting player then.
+    fn listens(&self) -> bool {
+        EventKind::ALL.iter().any(|&kind| self.wants(kind))
+    }
+
     /// Whether a plugin watches the removal of the entity `uuid`: its `REMOVE_FROM_WORLD`
     /// action is fired also when no plugin listens to [`EventKind::EntityWorldChange`].
     fn watches_removal(&self, _uuid: u128) -> bool {
+        false
+    }
+
+    /// Whether a sandboxed plugin sent `command` as a packet of the player `uuid`: it runs
+    /// with the limits of that plugin.
+    fn sent_by_sandboxed(&self, _uuid: u128, _command: &str) -> bool {
         false
     }
 
@@ -554,6 +602,13 @@ pub trait GameHooks<C: WorldTypes = World>: Sync {
     /// Whether a plugin removed `entity` in an event and the removal still waits: nothing picks
     /// it up any more, and no event fires for it.
     fn removal_waits(&self, _entity: u128) -> bool {
+        false
+    }
+
+    /// Whether a plugin's removal of the item entity `entity` or its new stack for it still
+    /// waits: until then nothing merges with it or picks it up, or what the plugin took out of it
+    /// would exist twice.
+    fn item_waits(&self, _entity: u128) -> bool {
         false
     }
 
@@ -770,14 +825,12 @@ pub trait GameHooks<C: WorldTypes = World>: Sync {
     ) {
     }
 
-    /// A bed or respawn anchor (`state` at `pos`) is about to become the player's respawn
-    /// point. `false` cancels it.
+    /// The player's respawn point is about to be set; hooks may change it. `false` cancels it.
     fn spawn_change(
         &self,
         _world: HookWorld<'_, C>,
         _player: u128,
-        _pos: BlockPos,
-        _state: BlockState,
+        _change: &mut SpawnChange,
     ) -> bool {
         true
     }
@@ -895,7 +948,6 @@ impl<C: WorldTypes> LentLevel<'_, C> {
             entities: Some(C::entities(self.level)),
             player: self.player,
             attributes: self.attributes,
-            held: None,
         }
     }
 }

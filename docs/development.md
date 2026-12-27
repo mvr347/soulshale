@@ -146,6 +146,7 @@ Tests that fail when a new version brings something nobody handled yet:
 | `soulshale-block` `class` | a block is missing from the generation class table while other blocks of its Vanilla class are listed, or a new Vanilla block class has not been classified |
 | `soulshale-bedrock` `data::tests` | the Bedrock tables do not cover every Java block state and item |
 | `soulshale-multiversion` `steps::every_entity_type_reaches_every_version` | a new entity type has no stand-in for clients of an older supported version |
+| `soulshale-test` `entity_appearance` | a new entity type or synched entry has no case in `EntityAppearanceGoldens` that compares with Vanilla what a client gets when the entity appears |
 
 ## Build profiles
 
@@ -374,7 +375,7 @@ round trip, one target per connection state for the serverbound packet decoders,
 with the registries of a running server, texts, and the multi-version layer: the packets of
 clients of every supported older version, translated and then decoded (`multiversion_serverbound`),
 the server's packets translated for them (`multiversion_clientbound`), and the upgrade of single
-records of older data versions (`record_upgrade`). An input that takes longer than 10 s fails too.
+records and chunks of older data versions (`record_upgrade`, `chunk_upgrade`). An input that takes longer than 10 s fails too.
 Committed seeds are in `fuzz/seeds/<target>`; the growing corpus (`fuzz/corpus`) and crashes
 (`fuzz/artifacts`) are not committed.
 
@@ -564,6 +565,11 @@ first with its "release if changed" workflow when its code changed), and after a
 releases the four plugins for the candidate's head before the server is tagged.
 `scripts/release/publish.sh` verifies the downloads, signatures, attestations and embedded
 server commit before promotion. The server workflow repeats this check before publishing.
+It also stops when the pinned WebAssembly layer was built from a server with older plugin
+interfaces than the SDK of the release asks for, since plugins made with that SDK would not load.
+`scripts/release/wasm-layer-versions.sh <commit>` checks this at any time, with `main` as second
+argument for the layer's current source. When it fails, soulshale-wasm needs the release's server
+commit in its `Cargo.toml` and a new release.
 
 A release can also leave from a release branch `release/<version>` cut from dev, so dev does not
 have to wait. Its first commit sets the version as above and renames the `## Unreleased` section

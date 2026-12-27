@@ -53,12 +53,37 @@ are, without `[id]` in front.
   reads its configuration and resolves the keys it needs. Most registrations work only here.
 - `enable`: the worlds exist; the plugin starts its tasks.
 - `disable`: at shutdown, before a development reload, or when an operator turns the plugin off
-  ([`/soulshale plugins disable`](plugins.md#turning-plugins-off-and-on)). End your own threads here.
+  ([`/soulshale plugins disable`](plugins.md#turning-plugins-off-and-on)). End your own threads here:
+  tell them to stop, then join them. A world call such a thread waits in still runs while `disable`
+  waits, but do not wait for work that takes long: a stopping server goes on without the plugin after
+  2 minutes.
   After it the server drops what the plugin registered and calls it no more.
 
 An operator can turn the plugin on again: the server then loads a fresh copy of the library, so
 `load` and `enable` run as at a start, with new statics. Players who are online do not join again:
 look them up in `enable`.
+
+### When the server stops
+
+The server calls each plugin's `disable`, the last loaded first, and saves the worlds after the last
+one: what a plugin changes in `disable` is saved. `disable` may take its time, but it has to return.
+While one runs:
+
+| Time | What the server does |
+|---|---|
+| 10 s in the same plugin | The console names the plugin. |
+| Every 30 s | All worlds and players are saved as they are now. The plugin goes on. |
+| 2 min in the same plugin | The server saves once more, then ends without the plugin. The plugins after it get no `disable`. The console names them all. |
+
+```text
+Plugin my-plugin is still being disabled after 10 s. The server waits up to 120 s for it before it stops
+```
+
+Paper plugins have these times each, and the console shows their own names. Once the server ends
+without a plugin, its calls that use a world do not return any more.
+
+A process manager may end the server earlier: Docker after 10 seconds (`--stop-timeout`), systemd
+after 90 (`TimeoutStopSec`). Give it more time if a plugin of yours needs long.
 
 Libraries are never unloaded. With `plugins.development = true` a new build can be loaded at
 runtime; `save_state` and `restore_state` carry the plugin's state across.
@@ -68,7 +93,8 @@ runtime; `save_state` and `restore_state` carry the plugin's state across.
 `threading` in `plugin.toml` says how the server calls the plugin:
 
 - `serialized` (default): never on two threads at once. The plugin type implements `Plugin` and
-  its handlers get `&mut Self`.
+  its handlers get `&mut Self`. Only tasks of `run_concurrent` and `every_concurrent` run beside
+  them ([Background tasks](plugins-scheduler.md#background-tasks)).
 - `concurrent`: from every owner at once. The plugin type implements `ConcurrentPlugin`
   (`export_plugin!(concurrent MyPlugin)`) and its handlers get `&Self`; mutable state lives in
   atomics, locks or `OwnerLocal<T>`, a value per owner without contention between owners.

@@ -146,7 +146,7 @@ These apply to the whole server.
 
 | Key | Kind | Restart | `vanilla` | `balanced` | `spigot` | `performance` | `crowd` | Description |
 |---|---|---|---|---|---|---|---|---|
-| `separate-values` | setting | yes | `"auto"` | `"auto"` | `"auto"` | `"auto"` | `"auto"` | Whether each world has its own game rules, weather, time and difficulty, like on Paper, or all worlds share those of the main world, like in Vanilla. `"auto"`: shared, but separate once the server runs Java plugins (Paper or Spigot plugins in `plugins/`); it stays separate when they are removed later. When the worlds become separate, each starts with the values used until then. With separate values, commands such as `/gamerule`, `/weather`, `/time`, `/difficulty` and `/setworldspawn` change the world they run in: the console changes the main world, `/execute in minecraft:the_nether run gamerule keep_inventory true` the Nether. Also accepts `"auto"`. Environment: `SOULSHALE_WORLDS__SEPARATE_VALUES`. |
+| `separate-values` | setting | yes | `"auto"` | `"auto"` | `"auto"` | `"auto"` | `"auto"` | Whether each world has its own game rules, weather, time and difficulty, like on Paper, or all worlds share those of the main world, like in Vanilla. `"auto"`: shared, but separate once the server runs Java plugins (Paper or Spigot plugins in `plugins/`) or a native plugin that asks for it (`separate-values = true` in its `plugin.toml`); it stays separate when they are removed later. When the worlds become separate, each starts with the values used until then. With separate values, commands such as `/gamerule`, `/weather`, `/time`, `/difficulty` and `/setworldspawn` change the world they run in: the console changes the main world, `/execute in minecraft:the_nether run gamerule keep_inventory true` the Nether. Also accepts `"auto"`. Environment: `SOULSHALE_WORLDS__SEPARATE_VALUES`. |
 | `separate-time` | setting | yes | `"auto"` | `"auto"` | `"auto"` | `"auto"` | `"auto"` | With separate values: whether each world also has its own time. `false`: all worlds share the time of the main world (Paper's `time.affects-all-worlds`). `"auto"` is `true`. Also accepts `"auto"`. Environment: `SOULSHALE_WORLDS__SEPARATE_TIME`. |
 
 #### `[performance.autosave]`
@@ -162,7 +162,7 @@ These apply to the whole server.
 | `layout` | setting | yes | `"vanilla"` | `"vanilla"` | `"spigot"` | `"vanilla"` | `"vanilla"` | Folder layout of the dimensions: `"vanilla"` keeps every dimension in `<level>/dimensions/` like Vanilla and Paper; `"spigot"` puts the nether into `<level>_nether/` and the end into `<level>_the_end/` like Spigot and CraftBukkit, so the world can be opened by Spigot without conversion. A world found in the other layout is moved into this one once at startup. Values: `"vanilla"`, `"spigot"`. Environment: `SOULSHALE_STORAGE__LAYOUT`. |
 | `extra-data` | setting | yes | `"soulshale"` | `"paper"` | `"spigot"` | `"paper"` | `"paper"` | Where the data Vanilla has no place for is kept: when players played first and last (plugins read it) and a plugin-set spawn of the Nether and the End. `"soulshale"` keeps it in Soulshale's own keys, so a Vanilla world holds nothing else; `"spigot"` and `"paper"` keep it where those servers do, so the world moves there with it. Data in the other places is still read. Values: `"soulshale"`, `"spigot"`, `"paper"`. Environment: `SOULSHALE_STORAGE__EXTRA_DATA`. |
 | `world-format` | setting | yes | `"soulshale"` | `"soulshale"` | `"soulshale"` | `"soulshale"` | `"soulshale"` | Format of the chunk, entity and POI files of new worlds: `"soulshale"`, the own format (about 1.75 × smaller than Anvil, loads and saves several times faster, `soulshale export` writes a Vanilla copy), or `"anvil"`, Vanilla's region files. An existing world keeps its format unless `convert-world` is set. Values: `"soulshale"`, `"anvil"`. Environment: `SOULSHALE_STORAGE__WORLD_FORMAT`. |
-| `convert-world` | setting | yes | `false` | `false` | `false` | `false` | `false` | Converts an existing world into `world-format` at startup, before it loads. The new files are read back and compared before the old ones are removed; if that fails, the world stays as it is and the server starts with it. Environment: `SOULSHALE_STORAGE__CONVERT_WORLD`. |
+| `convert-world` | setting | yes | `false` | `false` | `false` | `false` | `false` | Converts an existing world into `world-format` before it loads. The new files are read back and compared before the old ones are removed; if that fails, the world stays as it is and the server starts with it. Environment: `SOULSHALE_STORAGE__CONVERT_WORLD`. |
 | `upgrade-old-worlds` | setting | yes | `true` | `true` | `true` | `true` | `true` | Upgrades a world last saved by Minecraft 1.12 to 1.19 at startup, before it loads, the way Vanilla's `--forceUpgrade` does. The world is upgraded into a copy; only when every chunk converted, the original folder is renamed into `<level>-before-upgrade-<data version>/` and the copy takes its place. What cannot be converted safely refuses the start with a list of the chunks and changes nothing. Single chunks from before 1.20 in a newer world are upgraded when they load. Off: such worlds and chunks are refused. Environment: `SOULSHALE_STORAGE__UPGRADE_OLD_WORLDS`. |
 | `keep-converted-files` | setting | yes | `true` | `true` | `true` | `true` | `true` | After a conversion the original files are moved into `world-format-backup/<time>/` in the server folder instead of being deleted. Environment: `SOULSHALE_STORAGE__KEEP_CONVERTED_FILES`. |
 | `compression-level` | performance | yes | `3` | `3` | `3` | `3` | `3` | zstd level of chunk records in the own format, 1 (fastest) to 19 (smallest). Takes effect for chunks saved from then on. Integer from 1 to 19. Environment: `SOULSHALE_STORAGE__COMPRESSION_LEVEL`. |
@@ -398,6 +398,17 @@ These apply to the whole server.
 |---|---|---|---|---|---|---|---|---|
 | `max-pending-messages` | security |  | `4096` | `4096` | `4096` | `4096` | `4096` | Signed messages a player may have received without acknowledging them before it is kicked (`too_many_pending_chats`). Integer from 64 to 65536. Environment: `SOULSHALE_CHAT__MAX_PENDING_MESSAGES`. |
 
+#### `[chat.design]`
+
+| Key | Kind | Restart | `vanilla` | `balanced` | `spigot` | `performance` | `crowd` | Description |
+|---|---|---|---|---|---|---|---|---|
+| `name` | setting | yes | `"Soulshale"` | `"Soulshale"` | `"Soulshale"` | `"Soulshale"` | `"Soulshale"` | The name in front of each message (`Soulshale » ...`); empty: no name. Environment: `SOULSHALE_CHAT__DESIGN__NAME`. |
+| `accent` | setting | yes | `"#e6b04a"` | `"#e6b04a"` | `"#e6b04a"` | `"#e6b04a"` | `"#e6b04a"` | The name, and everything that can be clicked or typed as it stands. Environment: `SOULSHALE_CHAT__DESIGN__ACCENT`. |
+| `marks` | setting | yes | `"dark_gray"` | `"dark_gray"` | `"dark_gray"` | `"dark_gray"` | `"dark_gray"` | The `»` behind the name, the `·` between parts and the arrows of pages. Environment: `SOULSHALE_CHAT__DESIGN__MARKS`. |
+| `text` | setting | yes | `"gray"` | `"gray"` | `"gray"` | `"gray"` | `"gray"` | The text. Environment: `SOULSHALE_CHAT__DESIGN__TEXT`. |
+| `values` | setting | yes | `"white"` | `"white"` | `"white"` | `"white"` | `"white"` | Numbers, names and titles in the text. Environment: `SOULSHALE_CHAT__DESIGN__VALUES`. |
+| `errors` | setting | yes | `"red"` | `"red"` | `"red"` | `"red"` | `"red"` | Refusals, mistakes and values that are a problem. Environment: `SOULSHALE_CHAT__DESIGN__ERRORS`. |
+
 ### World rules
 
 These can also be set per dimension in a section with the same keys, e.g.
@@ -494,7 +505,7 @@ view-distance = 8
 |---|---|---|---|---|---|---|---|---|
 | `generator` | setting | yes | `""` | `""` | `""` | `""` | `""` | A named plugin generator for this world: `plugin:<name>[:<id>]` (registered by a native plugin) or `bukkit:<Plugin>[:<id>]` (a Bukkit plugin's `getDefaultWorldGenerator`, like `worlds.<name>.generator` of bukkit.yml); the id is passed to the plugin. Empty: the server's generator (`level-type`, an extra world's `generator`). A world whose plugin generator is missing does not start; it is never generated with another generator. Environment: `SOULSHALE_GENERATION__GENERATOR`. |
 | `engine` | performance | yes | `"exact"` | `"exact"` | `"exact"` | `"exact"` | `"exact"` | How the built-in generator computes new chunks: "exact" is Vanilla's terrain bit for bit (the only engine so far). Values: `"exact"`. Environment: `SOULSHALE_GENERATION__ENGINE`. |
-| `switch` | setting | yes | `false` | `false` | `false` | `false` | `false` | Lets an existing world take a changed `generator` or `engine`: new chunks come from the new one, and the terrain does not fit at the border to the chunks generated before (steps, cut caves). Off keeps what the world was created with and logs the difference. Environment: `SOULSHALE_GENERATION__SWITCH`. |
+| `switch` | setting | yes | `false` | `false` | `false` | `false` | `false` | Lets an existing world take a changed `generator` or `engine`: new chunks come from the new one, and the terrain does not fit at the border to the chunks generated before (steps, cut caves). Off keeps what the world was created with and logs the difference. The worlds of the default world take it after a restart, an extra world when it is loaded the next time. Environment: `SOULSHALE_GENERATION__SWITCH`. |
 | `feature-seed` | setting | yes | `0` | `0` | `0` | `0` | `0` | A secret seed for the features (ores, trees, lakes, ...) instead of the world seed, so their places cannot be computed from it (like Paper's `feature-seeds`). 0 uses the world seed like Vanilla. Environment: `SOULSHALE_GENERATION__FEATURE_SEED`. |
 
 #### `[performance.chunks]`
@@ -543,6 +554,7 @@ view-distance = 8
 | `path-nodes-per-tick` | performance |  | `0` | `0` | `0` | `50000` | `50000` | Path finding nodes all mobs of the world may visit per tick; searches over the budget fail and are retried later. 0 = unlimited (Vanilla). Integer from 0 to 10000000. Environment: `SOULSHALE_PERFORMANCE__MOBS__PATH_NODES_PER_TICK`. |
 | `parallel-pathfinding` | performance |  | `false` | `true` | `false` | `true` | `true` | Path searches of mobs run in parallel on the compute threads after the entities have ticked, against the world as it is then; each mob gets its path at its next tick, in the order the mobs asked. Saves most of the path finding time on the world thread with many hunting mobs. With one tick thread they run there one after another, so the paths do not depend on the number of cores or threads. The node budget counts each queued search at its node limit; nodes it did not use are added to the next tick's budget. Deviation: mobs start a new path one tick (50 ms) later, a melee attack starts when its path is there, and a path move counts as started before its search ran. Environment: `SOULSHALE_PERFORMANCE__MOBS__PARALLEL_PATHFINDING`. |
 | `sensor-interval-scale` | performance |  | `1` | `1` | `1` | `2` | `2` | Multiplies the scan interval of the sensors of brain mobs (villagers, piglins, axolotls, goats, frogs, wardens, ...): with 2 they look for players, items, food and threats every 2 or 4 seconds instead of every 1 or 2. Deviation: brain mobs notice things up to a second later. 1 = Vanilla. Integer from 1 to 8. Environment: `SOULSHALE_PERFORMANCE__MOBS__SENSOR_INTERVAL_SCALE`. |
+| `crowd-interval` | performance |  | `1` | `4` | `1` | `4` | `4` | Ticks between the full ticks of a mob in the middle of a large, dense crowd (more than about 100 mobs, one or more per block, e.g. 1,000 goats from a command block); the mobs take turns. Saves most of the mob tick of such crowds. Deviation: between its turns a cow, mooshroom, pig, sheep, chicken or goat that stands there idle, or is jammed with more than four mobs on its block, stands still, and other animals and monsters there go on with what they do without choosing anew, so the middle of a crowd spreads, turns and wanders more slowly. Mobs at the edge of a crowd (about four per block), within 4 blocks of a player, or that are hurt, fed, in love, leashed, ridden, have a target or a plugin's goal, swim, fall or are affected by a potion always tick fully, and so do villagers and raiders. Ageing, egg laying and cramming damage keep their speed. 1 = every tick (Vanilla); an odd value counts as the next even one. Integer from 1 to 20. Environment: `SOULSHALE_PERFORMANCE__MOBS__CROWD_INTERVAL`. |
 | `villager-lobotomy` | performance |  | `"disabled"` | `"disabled"` | `"disabled"` | `"disabled"` | `"disabled"` | Villagers that cannot walk away (no free space next to them, e.g. a 1 × 1 cell of a trading hall, or riding) skip their AI. They still trade, restock at an adjacent job site during work time, let gossip decay, age and fall. The value is the interval in ticks of the check whether a villager is trapped; a villager that is hurt or stands in a raid thinks again at once. Deviation: trapped villagers do not look at players, sleep, socialise, panic or call iron golems (iron golem farms with trapped villagers stop working), so it is "disabled" (Vanilla) in every profile; only for admins who accept that. Integer from 1 to 6000. Also accepts `"disabled"`. Environment: `SOULSHALE_PERFORMANCE__MOBS__VILLAGER_LOBOTOMY`. |
 
 #### `[performance.activation-range]`
@@ -699,6 +711,68 @@ generate-structures = true
 | `generator` | `normal` | `normal`, `flat`, `void`, `amplified`, `large_biomes`, a dimension key, `plugin:<name>[:<id>]`, `bukkit:<Plugin>[:<id>]` | The terrain of a new world; a dimension key takes that dimension's generator, a plugin generator is stored in the world like `generation.generator`. |
 | `seed` | (empty) | text | The seed of a new world, like `level-seed`; empty for a random one. |
 | `generate-structures` | `true` | `true`, `false` | Whether a new world gets structures. |
+
+### Attribute limits
+
+Minecraft caps every attribute: a player or mob can have at most 1024 maximum health, for example. Raise or lower these limits in `[attributes.max]`, one line per attribute, named as in `/attribute` (`minecraft:` may be left out):
+
+```toml
+[attributes.max]
+max_health = 100000
+attack_damage = 100000
+```
+
+- An attribute you do not list keeps Minecraft's limit.
+- A change needs a restart.
+- The server does not start with a mistake here (an unknown name, no number, a value below the lowest one); the message names the line.
+- Values are stored as they were set, only the result is limited. If you raise a limit later, a higher value that was set before works again. The current health does not come back: it is cut to the maximum health when a player or mob loads.
+- Paper and Spigot plugins that raise a limit themselves (`RangedAttribute.maxValue`) change it here too, until the server stops.
+- The first start in a Paper or Spigot folder takes over `settings.attribute.<name>.max` of `spigot.yml`. Later changes in `spigot.yml` have no effect.
+- **What players see:** the game itself still counts with Minecraft's limits. With more than 1024 maximum health the health bar shows 1024 at most and is full above that. The real health counts on the server. This holds for every Java version and for Bedrock.
+- **Very fast players:** as in Minecraft, the server moves a player back who is faster than about 10 blocks per tick. The game rule `player_movement_check` turns this off.
+
+| Attribute | Lowest value | Highest value in Minecraft |
+|---|---|---|
+| `air_drag_modifier` | 0 | 2048 |
+| `armor` | 0 | 30 |
+| `armor_toughness` | 0 | 20 |
+| `attack_damage` | 0 | 2048 |
+| `attack_knockback` | 0 | 5 |
+| `attack_speed` | 0 | 1024 |
+| `below_name_distance` | 0 | 512 |
+| `block_break_speed` | 0 | 1024 |
+| `block_interaction_range` | 0 | 64 |
+| `bounciness` | 0 | 1 |
+| `burning_time` | 0 | 1024 |
+| `camera_distance` | 0 | 32 |
+| `explosion_knockback_resistance` | 0 | 1 |
+| `entity_interaction_range` | 0 | 64 |
+| `fall_damage_multiplier` | 0 | 100 |
+| `flying_speed` | 0 | 1024 |
+| `follow_range` | 0 | 2048 |
+| `friction_modifier` | 0 | 2048 |
+| `gravity` | -1 | 1 |
+| `jump_strength` | 0 | 32 |
+| `knockback_resistance` | -2 | 1 |
+| `luck` | -1024 | 1024 |
+| `max_absorption` | 0 | 2048 |
+| `max_health` | 1 | 1024 |
+| `mining_efficiency` | 0 | 1024 |
+| `movement_efficiency` | 0 | 1 |
+| `movement_speed` | 0 | 1024 |
+| `name_tag_distance` | 0 | 512 |
+| `oxygen_bonus` | 0 | 1024 |
+| `safe_fall_distance` | -1024 | 1024 |
+| `scale` | 0.0625 | 16 |
+| `sneaking_speed` | 0 | 1 |
+| `spawn_reinforcements` | 0 | 1 |
+| `step_height` | 0 | 10 |
+| `submerged_mining_speed` | 0 | 20 |
+| `sweeping_damage_ratio` | 0 | 1 |
+| `tempt_range` | 0 | 2048 |
+| `water_movement_efficiency` | 0 | 1 |
+| `waypoint_transmit_range` | 0 | 60000000 |
+| `waypoint_receive_range` | 0 | 60000000 |
 
 ### Stand-in blocks for older clients
 

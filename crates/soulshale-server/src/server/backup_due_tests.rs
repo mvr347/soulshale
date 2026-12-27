@@ -77,6 +77,21 @@ fn short_run(folder: &Folder) {
     server.shutdown();
 }
 
+/// The save a backup waits for is reported between ticks: a stop before that does not wait for it.
+#[test]
+fn a_stop_ends_with_a_backup_that_just_started() {
+    let folder = Folder::new("stop");
+    let mut server = folder.start();
+    server.handle().run_global(|server| {
+        server.start_backup(None);
+    });
+    server.wait_until_next_tick(0, true);
+    server.tick_server();
+    server.wait_until_next_tick(0, true);
+    assert!(server.backup.is_some());
+    server.shutdown();
+}
+
 #[test]
 fn the_first_backup_comes_despite_short_runs() {
     let folder = Folder::new("short-runs");
@@ -119,6 +134,27 @@ fn a_paused_server_backs_up_a_used_world_once() {
     server.backup_due.next = Instant::now();
     run(&mut server, 2);
     assert_eq!(folder.backups(), 1);
+    server.shutdown();
+}
+
+/// One that is due while a world is being opened starts right after, not an interval later.
+#[test]
+fn a_backup_starts_when_the_world_being_opened_is_there() {
+    let folder = Folder::new("opening");
+    let mut server = folder.start();
+    let config = soulshale_config::ExtraWorld::new("arena");
+    let spec = crate::worlds::WorldSpec::from_config(&config).unwrap();
+    server.open_world_in_background(&spec, true).unwrap();
+    assert!(server.opens_worlds());
+    server.backup_due.next = Instant::now();
+    server.tick_backups(false);
+    assert!(server.backup.is_none() && server.backup_due.left().is_zero());
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while folder.backups() == 0 {
+        assert!(Instant::now() < deadline, "the backup is made");
+        run(&mut server, 1);
+    }
+    assert!(server.backup_due.left() > Duration::from_secs(23 * HOUR));
     server.shutdown();
 }
 

@@ -63,7 +63,8 @@ pub(super) fn spawn_drops(
                 y_head_rot: *y_rot,
             };
             let data = soulshale_game::mob::MobData::new(kind, seed);
-            let id = soulshale_game::mob::spawn(entities, network_ids, uuid, *pos, rot, data);
+            let id =
+                soulshale_game::mob::spawn(level, entities, network_ids, uuid, *pos, rot, data);
             if let Some(mut e) = entities.store.get_mut(id) {
                 e.set_velocity(*velocity);
             }
@@ -73,9 +74,10 @@ pub(super) fn spawn_drops(
             // `EntityType.create(tag, LOAD)`, `setOwner`, `setPos`, `addWithUUID`.
             let seed =
                 soulshale_game::experience_orb::with_entity_random(seeds, RandomSource::next_long);
-            if let Some(mut loaded) = soulshale_game::mob::load_mob(tag, seed) {
+            if let Some(mut loaded) = soulshale_game::mob::load_mob(tag, seed, &entities.limits) {
                 loaded.data.owner = Some(*owner);
                 let id = soulshale_game::mob::spawn(
+                    level,
                     entities,
                     network_ids,
                     loaded.uuid,
@@ -100,6 +102,7 @@ pub(super) fn spawn_drops(
         } = effect
         {
             let id = entities.spawn_item(
+                level,
                 network_ids.next(),
                 *uuid,
                 *pos,
@@ -121,6 +124,7 @@ pub(super) fn spawn_drops(
         }
         if let Effect::DyingPose(id) = *effect {
             soulshale_game::gameplay_actions::pose_changed(
+                level,
                 entities,
                 id,
                 soulshale_world::entity::Pose::Dying,
@@ -134,7 +138,7 @@ pub(super) fn spawn_drops(
     // (`PlayerInventorySlotChangeEvent`).
     for effect in effects {
         if let Effect::DeathStats(id) = *effect {
-            soulshale_game::player::sync_inventory(entities, id);
+            soulshale_game::player::sync_inventory(level, entities, id);
         }
     }
     // Then where Paper's tracker sends the motion (`ServerEntity.sendChanges` after the entity
@@ -142,7 +146,7 @@ pub(super) fn spawn_drops(
     // shows the slots first on Paper.
     for effect in effects {
         if let Effect::DyingVelocity { player, velocity } = *effect {
-            soulshale_game::survival::dying_velocity(entities, player, velocity);
+            soulshale_game::survival::dying_velocity(level, entities, player, velocity);
         }
     }
 }
@@ -195,7 +199,6 @@ fn drop_event(
         entities: Some(entities),
         player: None,
         attributes: None,
-        held: None,
     };
     let item = soulshale_game::item::item_id(stack);
     let falls = soulshale_game::hook_events::entity_drop_item(&*hooks, world, dropper, uuid, item);

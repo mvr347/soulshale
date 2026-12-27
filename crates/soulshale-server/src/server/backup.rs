@@ -116,6 +116,26 @@ pub(crate) fn apply_pending_restore(dir: &Path, config: &Config) -> Result<(), S
     }
 }
 
+/// Adds the worlds with a folder of their own in the server folder `base` that are not loaded to
+/// the `sources` of a backup, and tells once which folders with a world stay out.
+fn add_own_folders(
+    frame: &crate::frame::Frame,
+    base: &Path,
+    level_name: &str,
+    settings: &BackupSettings,
+    sources: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    let own = crate::worlds::own_folder_worlds(base, level_name, sources, &settings.directory)?;
+    sources.extend(own.worlds);
+    for (folder, why) in own.left_out {
+        let shown = folder.strip_prefix(base).unwrap_or(&folder).display();
+        if frame.operator.backups.leave_out(&folder) {
+            log::warn!("Backups leave out the folder {shown}: {why}");
+        }
+    }
+    Ok(())
+}
+
 /// Uploads the backup folder `dir` to `remote` and records the result.
 fn upload(
     frame: &std::sync::Arc<crate::frame::Frame>,
@@ -174,9 +194,14 @@ impl Server {
         self.ticks_until_autosave
     }
 
-    /// Whether a backup or its upload runs.
+    /// Whether a backup or its upload runs, or one waits for worlds that are being unloaded.
     pub(crate) fn backup_running(&self) -> bool {
-        self.backup.as_ref().is_some_and(|b| !b.is_finished())
+        self.backup.as_ref().is_some_and(|b| !b.is_finished()) || self.unloads.holds_backup()
+    }
+
+    /// Whether a world is being opened or converted: no backup starts meanwhile.
+    pub(crate) fn opens_worlds(&self) -> bool {
+        !self.converting.is_empty()
     }
 
     /// Saves everything and archives the world on a background thread once the saves are
@@ -203,7 +228,18 @@ impl Server {
             log::warn!("Skipping a backup: the previous one is still running");
             return refuse(then, "the previous backup is still running");
         }
-        if !crate::operator::events::backup_start(&self.global) {
+        let Some((label, then)) = self.backup_after_leaving((label, then)) else {
+            return true;
+        };
+        if let Some(key) = self.converting.keys().next() {
+            // Its files change place meanwhile: the backup would miss some.
+            log::warn!("No backup now: the world {key} is being opened or converted");
+            return refuse(
+                then,
+                "a world is being opened or converted, try again shortly",
+            );
+        }
+        if !crate::operator::events::backup_start(self) {
             log::info!("A plugin cancelled the backup");
             return refuse(then, "a plugin cancelled the backup");
         }
@@ -219,11 +255,13 @@ impl Server {
         let mut sources: Vec<PathBuf> = Vec::new();
         let level_dir = self.dir.join(&level_name);
         let dims = &self.global.world.dimensions;
+        // No world's folder goes until they are copied.
+        let copying = dims.copying();
         for world in dims.worlds() {
             let key = dims.name_or_overworld(world);
             let dir = match dims.folder(world) {
                 Some(folder) => match dims.dir(world) {
-                    Some(dir) if dir.starts_with(&level_dir) => dir.to_owned(),
+                    Some(dir) if dir.starts_with(&level_dir) => dir.to_path_buf(),
                     _ => crate::worlds::plugin_key_dir(&level_dir, key)
                         .unwrap_or_else(|| self.dir.join(folder)),
                 },
@@ -231,17 +269,6 @@ impl Server {
             };
             // A world in a dimension folder lies inside the default world's folder.
             if !sources.iter().any(|s| dir.starts_with(s)) {
-                sources.push(dir);
-            }
-        }
-        // Worlds unloaded since the start keep their own folders; nothing writes into them.
-        for world in dims.unloaded() {
-            let own = dims.dir(world).is_some_and(|d| !d.starts_with(&level_dir));
-            if let Some(folder) = dims.folder(world).filter(|_| own)
-                && let dir = self.dir.join(folder)
-                && dir.join("level.dat").is_file()
-                && !sources.iter().any(|s| dir.starts_with(s))
-            {
                 sources.push(dir);
             }
         }
@@ -260,13 +287,16 @@ impl Server {
             self.backing_up_worlds();
         }
         let thread = soulshale_platform::thread::named("Backup".to_owned()).spawn(move || {
+            let copying = copying;
+            let mut sources = sources;
             let saved = wait.recv().unwrap_or(Err(NotSaved::Failed));
             let started = soulshale_platform::time::now();
             let archive = if let Err(why) = saved {
                 Err(why.to_string())
             } else {
                 log::info!("Backing up level '{level_name}'");
-                let create = || {
+                let mut create = || {
+                    add_own_folders(&frame, &base, &level_name, &settings, &mut sources)?;
                     soulshale_storage::backup::create_backup(
                         &level_name,
                         label.as_deref(),
@@ -287,6 +317,7 @@ impl Server {
                 }
                 .map_err(|e| e.to_string())
             };
+            drop(copying);
             match &archive {
                 Ok(path) => log::info!(
                     "Backup saved to {} ({:.1}s)",

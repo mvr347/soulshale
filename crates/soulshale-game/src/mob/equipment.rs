@@ -244,14 +244,12 @@ fn approximate(
 }
 
 /// `getAttributeValue(name)` of a mob: `base` with the attribute modifiers of its equipment
-/// (and their enchantments), clamped to `min..=max`.
+/// (and their enchantments), clamped to its range.
 pub fn attribute(
     data: Option<&soulshale_gamedata::GameData>,
     m: &crate::state::MobData,
     name: &str,
     base: f64,
-    min: f64,
-    max: f64,
 ) -> f64 {
     let mut mods = Vec::new();
     for slot in (0..8).filter_map(EquipmentSlot::from_ordinal) {
@@ -266,6 +264,13 @@ pub fn attribute(
     if mods.is_empty() {
         return base;
     }
+    let (min, max) = item::attribute_id(name)
+        .and_then(|id| u8::try_from(id).ok())
+        .map_or((f64::MIN, f64::MAX), |id| {
+            m.effects
+                .modifiers
+                .range(crate::effect::attribute::Attribute(id))
+        });
     item::attribute_value(base, &mods, min, max)
 }
 
@@ -639,6 +644,9 @@ pub fn pick_up_items(
         if data.stack.is_empty() || data.pickup_delay > 0 || t.cx.discarded.contains(&id) {
             continue;
         }
+        if t.ents.item_waits(id) {
+            continue;
+        }
         // Paper's `canMobPickup`.
         if t.ents.mob_pickup_blocked(id) {
             continue;
@@ -937,6 +945,7 @@ mod tests {
         let net = level.network_ids().next();
         let item_at = Vec3::new(1.5, -60.0, 0.5);
         let item = level.entities.spawn_item(
+            None,
             net,
             7,
             item_at,

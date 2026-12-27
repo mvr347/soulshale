@@ -2,6 +2,7 @@
 
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
+use crate::world_setup::GeneratorSlot;
 use soulshale_datapack::LoadedPacks;
 
 mod level_setup;
@@ -47,8 +48,12 @@ pub struct ServerBuilder {
     events: crate::events::Events,
     /// [`ServerBuilder::configure`].
     configure: Option<fn(&mut Config)>,
-    /// [`ServerBuilder::safe_mode`].
-    safe_mode: bool,
+    /// [`ServerBuilder::safe_mode`] and [`ServerBuilder::bonus_chest`].
+    world_flags: crate::net::WorldFlags,
+    /// A plugin linked into the test, loaded with the others: what only counts at the start
+    /// (generators) needs it.
+    #[cfg(test)]
+    pub(super) linked: Option<(&'static str, soulshale_abi::EntryFn)>,
 }
 
 /// A wrapper around the provider that fills the `chunk-generator` slot.
@@ -89,7 +94,9 @@ impl ServerBuilder {
             host: crate::Host::default(),
             events: crate::events::Events::default(),
             configure: None,
-            safe_mode: false,
+            world_flags: crate::net::WorldFlags::default(),
+            #[cfg(test)]
+            linked: None,
             version: format!(
                 "Soulshale {} (Minecraft {})",
                 env!("CARGO_PKG_VERSION"),
@@ -174,7 +181,13 @@ impl ServerBuilder {
     /// Loads the world with the Vanilla data pack only (`--safeMode`): the way to start a world
     /// whose data packs have registry loading errors, which otherwise stop the start.
     pub fn safe_mode(&mut self, on: bool) -> &mut Self {
-        self.safe_mode = on;
+        self.world_flags.safe_mode = on;
+        self
+    }
+
+    /// Places a bonus chest near the spawn if the start creates the world (`--bonusChest`).
+    pub fn bonus_chest(&mut self, on: bool) -> &mut Self {
+        self.world_flags.bonus_chest = on;
         self
     }
 
@@ -276,7 +289,6 @@ impl ServerBuilder {
     /// Loads the configuration, starts the threads and creates the worlds.
     pub fn start(self) -> Result<Server, StartError> {
         setup::install_hook();
-        let started = soulshale_platform::time::now();
         let memory = self.memory_hooks();
         let events = self.events;
         let mut phases = crate::startup::StartupPhases::new(events.clone());
@@ -291,10 +303,10 @@ impl ServerBuilder {
         // Plugins load first: they register commands, events and slot providers. The Vanilla
         // data pack (downloaded and unpacked on the first start) is prepared meanwhile, once
         // the Open Bukkit Layer and its Java runtime are installed.
-        let (plugins, net_hooks, vanilla) =
-            crate::plugins::load(&dir, &config, self.vanilla_pack.server_jar(), || {
-                crate::net::VanillaRoot::start(&self.vanilla_pack, &dir)
-            });
+        let (limits, (plugins, net_hooks, vanilla)) =
+            setup::load_plugins(&dir, &config, phases.started, &self.vanilla_pack);
+        #[cfg(test)]
+        setup::load_linked(&plugins, self.linked)?;
         phases.lap("plugins");
         let (compute, workers) = start_compute(self.scheduler, memory, &config, &budget, &dir)?;
         let mut starting = setup::Starting(Some(compute.clone()));
@@ -319,8 +331,8 @@ impl ServerBuilder {
             layout,
             compute: &compute,
         };
-        let vanilla = (&self.vanilla_pack, vanilla, &plugins, self.safe_mode);
-        let (prepared, services_keys) = prepare(env, vanilla, self.network, &mut phases)?;
+        let vanilla = (&self.vanilla_pack, vanilla, &plugins, self.world_flags);
+        let (prepared, services_keys) = setup::prepare(env, vanilla, self.network, &mut phases)?;
         // The dimensions come from the data packs and `world_gen_settings.dat`; the layout and
         // the format are settled for all of them before a chunk is read.
         let dimensions = prepared.world_gen.dimensions(prepared.packs.as_ref());
@@ -328,7 +340,6 @@ impl ServerBuilder {
         let chat = chat_settings(&config, services_keys);
         phases.lap("layout");
         let level_setup = level_setup::level_setup(env, &prepared.worlds, &dimensions, &plugins);
-        let world_players = prepared.worlds.into_iter();
         let packs = prepared.packs.map(Arc::new);
         let pack_set = packs.as_deref();
         let selected = prepared.selected;
@@ -375,6 +386,7 @@ impl ServerBuilder {
             host: &self.host,
             level_setup: &level_setup,
             spawn_table: spawn_table.as_ref(),
+            attribute_limits: limits,
         };
         let (global, frame, clock, random_sequences) = new_global(env, &mut phases, global_parts)?;
         let (watch, heartbeat) = watch_state(&config);
@@ -400,7 +412,7 @@ impl ServerBuilder {
             seed,
             format: world_format,
             dimensions: &dimensions,
-            world_players,
+            world_players: prepared.worlds.into_iter(),
             world_gen: &world_gen,
             upgrades: &upgrades,
             spawn_known,
@@ -431,7 +443,7 @@ impl ServerBuilder {
             events,
             configure: self.configure,
         };
-        let server = Server::assemble(parts, &mut phases, started)?;
+        let server = Server::assemble(parts, &mut phases)?;
         starting.0 = None;
         Ok(server)
     }
@@ -469,41 +481,6 @@ fn entity_tracker(slot: Slot<dyn EntityTrackerProvider>) -> Box<dyn EntityTracke
         .unwrap_or_else(|| (Box::new(ChunkTrackerProvider), Origin::BuiltIn));
     log_slot("entity-tracker", &origin);
     tracker_provider
-}
-
-/// Mojang's profile key signers (fetched while the data packs load).
-type ServicesKeys = Option<std::thread::JoinHandle<Result<Vec<Vec<u8>>, String>>>;
-
-/// Loads the data packs, the world's settings and its players; meanwhile fetches Mojang's
-/// profile key signers.
-fn prepare(
-    env: StartEnv<'_>,
-    vanilla: (
-        &VanillaPack,
-        crate::net::VanillaRoot,
-        &soulshale_plugin_host::PluginHost,
-        bool,
-    ),
-    network: bool,
-    phases: &mut crate::startup::StartupPhases,
-) -> Result<(crate::net::Prepared, ServicesKeys), StartError> {
-    // Mojang's profile key signers are fetched while the data packs load.
-    let services_keys = (env.config.properties.online_mode && network)
-        .then(|| {
-            soulshale_platform::thread::named("Profile keys".to_owned())
-                .spawn(|| soulshale_net::services::fetch_profile_keys(Duration::from_secs(10)))
-                .ok()
-        })
-        .flatten();
-    let prepared = crate::net::prepare(
-        env.config,
-        env.dir,
-        env.level_dir,
-        vanilla,
-        env.player_store,
-        phases,
-    )?;
-    Ok((prepared, services_keys))
 }
 
 /// Moves the world's dimension folders to the configured layout, settles their UUIDs and plans
@@ -700,7 +677,7 @@ fn built_in_generators(
     created: crate::world_setup::GeneratorsByDimension,
     extra: crate::world_setup::ExtraWorldGens,
     templates: Arc<soulshale_worldgen::template::StructureTemplateManager>,
-) -> impl FnOnce() -> Box<dyn ChunkGeneratorProvider> + Clone {
+) -> impl FnOnce() -> Arc<crate::world_setup::BuiltInGenerators> + Clone {
     let config = Arc::new(env.config.clone());
     let dense_chunks = env.budget.memory_plan().dense_chunks;
     let worldgen_cache_shift = env.budget.memory_plan().worldgen_cache_shift;
@@ -711,13 +688,14 @@ fn built_in_generators(
         .flatten()
         .and_then(|java| soulshale_base::jmath::JavaMath::new(&java))
         .map(|t| Arc::new(t) as Arc<dyn soulshale_base::jmath::MathOracle>);
-    move || -> Box<dyn ChunkGeneratorProvider> {
-        Box::new(crate::world_setup::BuiltInGenerators {
+    let parts = Arc::new(soulshale_worldgen::parts::SharedParts::new(templates));
+    move || {
+        Arc::new(crate::world_setup::BuiltInGenerators {
             packs,
             world_gen,
             created,
             extra: Arc::clone(&extra),
-            templates: Arc::clone(&templates),
+            parts,
             config: Arc::clone(&config),
             dense_chunks,
             worldgen_cache_shift,
@@ -731,13 +709,16 @@ fn chunk_generator(
     slot: Slot<dyn ChunkGeneratorProvider>,
     wrap_generator: Option<GeneratorWrap>,
     plugins: &soulshale_plugin_host::PluginHost,
-    built_in_generators: impl FnOnce() -> Box<dyn ChunkGeneratorProvider> + Clone,
-) -> Result<Box<dyn ChunkGeneratorProvider>, StartError> {
-    let (generator_provider, origin): (Box<dyn ChunkGeneratorProvider>, Origin) = match slot.take()
-    {
+    built_in_generators: impl FnOnce() -> Arc<crate::world_setup::BuiltInGenerators> + Clone,
+) -> Result<GeneratorSlot, StartError> {
+    let for_plugin = {
+        let built_in = built_in_generators.clone();
+        move || -> Box<dyn ChunkGeneratorProvider> { Box::new(GeneratorSlot::BuiltIn(built_in())) }
+    };
+    let (generator_provider, origin) = match slot.take() {
         Some((embedded, origin)) => {
             if let Some((id, _)) =
-                crate::plugins::chunk_generator::take_chunk_generator(plugins, built_in_generators)
+                crate::plugins::chunk_generator::slot_generator(plugins, for_plugin)
             {
                 return Err(StartError::Slot(SlotError {
                     slot: "chunk-generator",
@@ -745,18 +726,18 @@ fn chunk_generator(
                     rejected: Origin::Plugin(id),
                 }));
             }
-            (embedded, origin)
+            (GeneratorSlot::Other(embedded), origin)
         }
-        None => match crate::plugins::chunk_generator::take_chunk_generator(
-            plugins,
-            built_in_generators.clone(),
-        ) {
-            Some((id, provider)) => (Box::new(provider), Origin::Plugin(id)),
-            None => (built_in_generators(), Origin::BuiltIn),
+        None => match crate::plugins::chunk_generator::slot_generator(plugins, for_plugin) {
+            Some((id, provider)) => (GeneratorSlot::Other(Box::new(provider)), Origin::Plugin(id)),
+            None => (
+                GeneratorSlot::BuiltIn(built_in_generators()),
+                Origin::BuiltIn,
+            ),
         },
     };
     let generator_provider = match wrap_generator {
-        Some(GeneratorWrap(wrap)) => wrap(generator_provider),
+        Some(GeneratorWrap(wrap)) => GeneratorSlot::Other(wrap(Box::new(generator_provider))),
         None => generator_provider,
     };
     // They run after the steps of every world's generator (`generator_choice::create`).
@@ -805,7 +786,7 @@ struct Slots {
     storage: StorageSlot,
     terrains: crate::world_setup::GeneratorsByDimension,
     extra_gens: crate::world_setup::ExtraWorldGens,
-    generator: Box<dyn ChunkGeneratorProvider>,
+    generator: GeneratorSlot,
     light: Box<dyn LightEngineProvider>,
     executors: Executors,
 }
@@ -886,6 +867,7 @@ struct GlobalParts<'a> {
     host: &'a crate::Host,
     level_setup: &'a crate::level::LevelSetup,
     spawn_table: Option<&'a Arc<soulshale_game::mob::SpawnTable>>,
+    attribute_limits: soulshale_game::effect::limits::AttributeLimits,
 }
 
 /// The shared random sequences of the worlds and `/random`.
@@ -938,7 +920,8 @@ fn new_global(
     ));
     let server_icon = crate::admin::server_icon_png(dir, &config.properties.level_name);
     let extra_worlds: Vec<_> = config.extra_worlds.iter().map(|w| &*w.name).collect();
-    let operator = crate::operator::OperatorState::load(dir, &extra_worlds);
+    let operator =
+        crate::operator::OperatorState::load(dir, &extra_worlds, &config.schedule.timezone);
     let journal = level.writer().journal().cloned();
     let game_systems = crate::systems::GameSystems::new(
         level_dir.to_path_buf(),
@@ -974,6 +957,7 @@ fn new_global(
             templates: parts.templates,
             spawn_protection: config.properties.spawn_protection.into(),
             allow_flight: config.properties.allow_flight,
+            attribute_limits: parts.attribute_limits,
         },
         systems: crate::global::Systems {
             game: game_systems,
@@ -986,7 +970,7 @@ fn new_global(
         },
         ticking: crate::global::Ticking::new(clock),
         diagnostics: crate::global::ServerDiagnostics {
-            stats: crate::diagnostics::Diagnostics::new(),
+            stats: crate::diagnostics::Diagnostics::new(phases.started),
             session: crate::session_recording::Recorder::new(
                 config
                     .server
@@ -1010,7 +994,7 @@ fn new_global(
             bedrock: std::sync::OnceLock::new(),
             connections: std::sync::OnceLock::new(),
             version: parts.version.to_owned(),
-            motd: crate::global::Motd::new(&config.properties.motd),
+            motd: crate::global::Motd::new(&config.properties.motd, server_icon.as_deref()),
             server_data: std::sync::RwLock::new(crate::admin::server_data(
                 soulshale_protocol::text::Component::text(config.properties.motd.clone()),
                 server_icon.clone(),
@@ -1026,22 +1010,24 @@ fn new_global(
             broadcast_rcon_to_ops: config.properties.broadcast_rcon_to_ops,
         },
         host: parts.host.clone(),
+        held_memory: crate::budget::HeldSample::default(),
         departures: crate::world::travel::Departures::default(),
         returning: crate::world::travel::Returning::default(),
+        held_commands: crate::held_commands::HeldCommands::default(),
         respawns: crate::world::travel::Respawns::default(),
         server_tick: std::sync::atomic::AtomicU64::new(0),
         this: this.clone(),
     });
     phases.lap("global");
-    let frame = crate::frame::Frame::new(&global, operator);
-    let services = crate::plugins::services(&frame, env.compute, config, dir, env.player_store);
-    global.plugin.plugins.set_server(Arc::new(services));
+    let frame = crate::frame::Frame::new(&global, operator, env.player_store.clone());
     if let Some(packs) = packs {
         global
             .systems
             .game
             .set_tags(crate::packs::registry_tags(packs));
     }
+    let services = crate::plugins::services(&frame, env.compute, config, dir, env.player_store);
+    global.plugin.plugins.set_server(Arc::new(services));
     phases.lap("registry tags");
     global.systems.game.set_spawn(parts.level_setup.spawn.0);
     if let Some(table) = parts.spawn_table {
@@ -1247,6 +1233,7 @@ fn create_worlds(
         }
         let place = crate::worlds::WorldPlace {
             dir: env.layout.dimension_dir(dir, level_name, dimension),
+            root: dir.join(level_name),
             seed: world_gen.seed_of(dimension),
             format: world_format,
             upgrades: Arc::clone(parts.upgrades),
@@ -1254,6 +1241,7 @@ fn create_worlds(
             name: level_name,
             generator,
             keep_without_generator: spawn_known && !dimension.starts_with("minecraft:"),
+            ahead: None,
         };
         worlds.push(factory.build(
             global,
@@ -1346,7 +1334,6 @@ impl Server {
     fn assemble(
         parts: ServerParts,
         phases: &mut crate::startup::StartupPhases,
-        started: Instant,
     ) -> Result<Server, StartError> {
         let parallel = parts.config.server.tick.parallel_dimensions;
         let (compute, budget, global, frame) =
@@ -1422,6 +1409,9 @@ impl Server {
             factory: parts.factory,
             extra_locks: soulshale_base::hash::FxHashMap::default(),
             preparing: soulshale_base::hash::FxHashMap::default(),
+            converting: soulshale_base::hash::FxHashMap::default(),
+            preparations: world_prep::Preparations::default(),
+            unloads: super::lent::Unloads::default(),
             world_gen: parts.world_gen,
             backup: None,
             io: parts.io,
@@ -1432,7 +1422,7 @@ impl Server {
         };
         server.finish_start(phases);
         phases.log();
-        crate::startup::log_done(started);
+        crate::startup::log_done(phases.started);
         server.events.emit(|| crate::ServerEvent::Ready);
         // Loading the data packs and worlds peaks well above what stays.
         server.release_memory_soon();
@@ -1456,6 +1446,7 @@ impl Server {
             .filter(|&w| dims.folder(w).is_none())
             .filter_map(|w| dims.name(w))
             .collect();
+        crate::worlds::clear_deleted(&self.dir, &self.config.properties.level_name);
         crate::worlds::uncover_own_folder_worlds(
             &self.dir,
             &self.config.properties.level_name,

@@ -33,6 +33,8 @@ pub(crate) struct OperatorState {
     pub(crate) pregen: pregen::Jobs,
     /// The scheduled tasks (`[schedule]`, #716).
     pub(crate) schedule: schedule::Scheduler,
+    /// The time zone of `schedule.timezone`, for the plugins.
+    pub(crate) zone: schedule::clock::ServerZone,
     /// What the players were told about failed plugin world generators.
     pub(crate) generator_notices: generator_notices::Notices,
     /// The world storage of trims (`soulshale.trim`).
@@ -42,14 +44,16 @@ pub(crate) struct OperatorState {
 }
 
 impl OperatorState {
-    /// The state of the server folder `dir`, whose configured extra worlds are `extra_worlds`.
-    pub(crate) fn load(dir: &Path, extra_worlds: &[&str]) -> OperatorState {
+    /// The state of the server folder `dir`, whose configured extra worlds are `extra_worlds`, in
+    /// the time zone `timezone` (`schedule.timezone`).
+    pub(crate) fn load(dir: &Path, extra_worlds: &[&str], timezone: &str) -> OperatorState {
         OperatorState {
             dir: dir.to_owned(),
             restart: restart::Restarts::default(),
             backups: Backups::default(),
             pregen: pregen::Jobs::default(),
             schedule: schedule::Scheduler::default(),
+            zone: schedule::clock::ServerZone::new(timezone),
             generator_notices: generator_notices::Notices::default(),
             trim: trim::Trims::default(),
             retired: retired::Retired::load(dir, extra_worlds),
@@ -98,6 +102,8 @@ struct BackupState {
     last_upload: Option<UploadResult>,
     /// The backup folder and the level name, for the suggestions of backup names.
     location: Option<(PathBuf, String)>,
+    /// The folders with a world the console said backups leave out.
+    left_out: std::collections::BTreeSet<PathBuf>,
 }
 
 impl std::fmt::Debug for Backups {
@@ -146,6 +152,11 @@ impl Backups {
         lock(&self.state).location = Some((dir, name));
     }
 
+    /// Records that backups leave out `folder`; whether that is new.
+    pub(crate) fn leave_out(&self, folder: &Path) -> bool {
+        lock(&self.state).left_out.insert(folder.to_path_buf())
+    }
+
     /// Ends a running upload after its current request (the server stops).
     pub(crate) fn stop_upload(&self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -185,7 +196,7 @@ pub(crate) fn backup_finished(
     });
     if let Some(handle) = frame.handle.get() {
         handle.run_global(move |server| {
-            events::backup_finish(server.global(), path.as_deref());
+            events::backup_finish(server, path.as_deref());
         });
     }
 }

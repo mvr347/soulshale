@@ -59,7 +59,10 @@ decl! {
             /// Whether every chunk is done (`WORLD_PREGEN_FINISH`; false when cancelled).
             pub finished: Bool,
         }
-        /// `SERVER_LIST_PING`. Since 1.30.
+        /// `SERVER_LIST_PING`. Since 1.30. Clients read at most 32,767 characters (UTF-16
+        /// units) of the whole answer as JSON: when it gets longer, the longest replaced texts
+        /// are dropped until it fits (the message of the day, icon and version go back to the
+        /// server's own, the players shown to none), with one warning in the log.
         pub struct ServerListPingEvent {
             /// Header; cancellable: the client gets no answer (the server looks offline).
             pub header: EventHeader,
@@ -70,6 +73,7 @@ decl! {
             /// The client's protocol version.
             pub client_protocol: i32,
             /// The message of the day as a JSON text component.
+            /// Later handlers read what earlier ones set.
             pub motd: Str,
             /// Replaces the message of the day.
             pub motd_out: *const TextOut,
@@ -80,14 +84,17 @@ decl! {
             /// Whether the client sees no player numbers and names; changeable.
             pub hide_players: Bool,
             /// The players shown when hovering, as a JSON array of `{"name": ..., "id": ...}`.
+            /// Later handlers read what earlier ones set.
             pub sample: Str,
             /// Replaces the players shown (the same form).
             pub sample_out: *const TextOut,
             /// The icon as a `data:image/png;base64,` URL; empty for none.
+            /// Later handlers read what earlier ones set.
             pub favicon: Str,
             /// Replaces the icon (an empty text: none).
             pub favicon_out: *const TextOut,
             /// The version name shown.
+            /// Later handlers read what earlier ones set.
             pub version: Str,
             /// Replaces the version name.
             pub version_out: *const TextOut,
@@ -141,6 +148,24 @@ decl! {
             pub handled: Bool,
             /// The name of the plugin event.
             pub name: Str,
+        }
+        /// `WHITELIST_TOGGLE`. Since 1.74.
+        pub struct WhitelistToggleEvent {
+            /// Header (not cancellable).
+            pub header: EventHeader,
+            /// Whether the whitelist turns on.
+            pub on: Bool,
+        }
+        /// `WHITELIST_CHANGE`. Since 1.78.
+        pub struct WhitelistChangeEvent {
+            /// Header; cancellable.
+            pub header: EventHeader,
+            /// The player.
+            pub player: Uuid,
+            /// Its name, empty when unknown.
+            pub name: Str,
+            /// Whether it is added (else removed).
+            pub add: Bool,
         }
         /// `RESOURCES_RELOADED`. Since 1.30.
         pub struct ReloadEvent {

@@ -1,12 +1,18 @@
 //! The re-entrant lock of a serialized plugin, whose wait never closes a cycle.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use soulshale_handover::{
     LockWait, ThreadToken, Wait, Waker, offer_help, owner_wait_for, owner_wait_or_help,
     owner_wait_or_refuse, waker,
 };
+use soulshale_platform::time::{Duration, Instant, now};
+
+use crate::{crash, scheduler};
+
+/// How long the server waits for a plugin's lock before the console names what keeps it.
+const REPORT_AFTER: Duration = Duration::from_secs(5);
 
 /// A token of the current thread, never 0 and unique among threads (for [`SerialLock`]).
 fn thread_token() -> u64 {
@@ -35,6 +41,16 @@ pub(crate) struct SerialLock {
     /// Whether threads may wait: the unlock then wakes them.
     contended: AtomicBool,
     waiters: Mutex<Waiters>,
+    /// From when on nobody waits for it any more ([`SerialLock::give_up_at`]).
+    give_up: OnceLock<Instant>,
+    /// Whether a wait ended without the lock because of that.
+    given_up: AtomicBool,
+    /// The plugin, for the console.
+    tag: Option<&'static crash::Tag>,
+    /// [`thread_token`] of the thread that holds it for a background task, else 0.
+    background: AtomicU64,
+    /// Whether the console was told of the call that keeps it ([`LongWait`]).
+    told: AtomicBool,
 }
 
 /// The threads waiting for a [`SerialLock`].
@@ -71,6 +87,8 @@ pub(crate) enum Lock<'a> {
     Held(SerialGuard<'a>),
     /// The holder waits for this thread: hand the call to it ([`SerialLock::help`]).
     Help(Waker),
+    /// The holder keeps it past [`SerialLock::give_up_at`]: the call does not run.
+    GivenUp,
 }
 
 #[cfg(test)]
@@ -92,6 +110,26 @@ pub(crate) enum Helped<'a> {
 }
 
 impl SerialLock {
+    /// The lock of the plugin of `tag`.
+    pub(crate) fn of(tag: &'static crash::Tag) -> SerialLock {
+        SerialLock {
+            tag: Some(tag),
+            ..SerialLock::default()
+        }
+    }
+
+    /// This thread, which holds the lock, runs a background task until the value drops.
+    pub(crate) fn mark_background(&self) -> BackgroundTask<'_> {
+        self.background.store(thread_token(), Ordering::Release);
+        BackgroundTask(self)
+    }
+
+    /// Whether the console was told of the call that keeps it.
+    #[cfg(test)]
+    pub(crate) fn told(&self) -> bool {
+        self.told.load(Ordering::Acquire)
+    }
+
     /// Locks it for this thread. A wait lends what `held` has.
     pub(crate) fn lock(&self, held: &mut impl crate::context::Held) -> Lock<'_> {
         if let Some(guard) = self.lock_now() {
@@ -102,7 +140,20 @@ impl SerialLock {
         match waited.unwrap_or_else(|| self.wait()) {
             Waited::Locked(guard) => Lock::Held(guard),
             Waited::Help(holder) => Lock::Help(holder),
+            Waited::GivenUp => Lock::GivenUp,
         }
+    }
+
+    /// Lets waits end without the lock at `at` (within the second after it) while its holder
+    /// keeps it: the server stops, and a plugin's call may never return. Only the first call
+    /// counts.
+    pub(crate) fn give_up_at(&self, at: Instant) {
+        let _ = self.give_up.set(at);
+    }
+
+    /// Whether a call did not run because the lock did not come free in time.
+    pub(crate) fn given_up(&self) -> bool {
+        self.given_up.load(Ordering::Acquire)
     }
 
     /// [`SerialLock::lock`] for a call that cannot run on the holder: `None` when the lock never
@@ -153,7 +204,8 @@ impl SerialLock {
         let next = Next::new(self);
         loop {
             let holder = self.holder.load(Ordering::Acquire);
-            let ready = || self.try_take(holder);
+            let mut long = LongWait::new(self, holder);
+            let ready = || long.try_take();
             let tried = match crate::crash::waker_of(holder) {
                 Some(by) => owner_wait_or_refuse(Wait::PluginLock, &by, ready),
                 None => Some(owner_wait_for(
@@ -166,7 +218,7 @@ impl SerialLock {
                 Some(Try::Got(guard)) => return Some(guard),
                 Some(Try::Moved) => {}
                 // It may have been handed to this thread at the last moment.
-                None => return next.end(),
+                Some(Try::GivenUp) | None => return next.end(),
             }
         }
     }
@@ -183,7 +235,7 @@ impl SerialLock {
         let helped = offer_help(holder, || self.try_take(held), run);
         let guard = match helped.ready {
             Some(Try::Got(guard)) => Some(guard),
-            Some(Try::Moved) | None => None,
+            Some(Try::Moved | Try::GivenUp) | None => None,
         };
         match (helped.ran, guard) {
             // Released at once (waking the waiters): the call ran on the holder.
@@ -198,20 +250,23 @@ impl SerialLock {
         loop {
             // A new holder starts the wait anew.
             let holder = self.holder.load(Ordering::Acquire);
+            let mut long = LongWait::new(self, holder);
             let locked = match crate::crash::waker_of(holder) {
                 Some(helper) => {
-                    match owner_wait_or_help(Wait::PluginLock, &helper, || self.try_take(holder)) {
+                    match owner_wait_or_help(Wait::PluginLock, &helper, || long.try_take()) {
                         LockWait::Ready(locked) => locked,
                         LockWait::Help => return Waited::Help(helper),
                     }
                 }
                 // The wait declines the holder's requests it cannot serve.
                 None => owner_wait_for(Wait::PluginLock, ThreadToken::from_raw(holder), || {
-                    self.try_take(holder)
+                    long.try_take()
                 }),
             };
-            if let Try::Got(guard) = locked {
-                return Waited::Locked(guard);
+            match locked {
+                Try::Got(guard) => return Waited::Locked(guard),
+                Try::GivenUp => return Waited::GivenUp,
+                Try::Moved => {}
             }
         }
     }
@@ -228,6 +283,10 @@ impl SerialLock {
         let got = match self.take(me) {
             Ok(()) => Got::Free,
             Err(now) if now == me => Got::Handed,
+            Err(_) if self.is_late() => {
+                self.given_up.store(true, Ordering::Release);
+                return Some(Try::GivenUp);
+            }
             Err(now) if now != holder => return Some(Try::Moved),
             Err(_) => {
                 waiters.asleep.push(waker());
@@ -235,6 +294,11 @@ impl SerialLock {
             }
         };
         Some(Try::Got(SerialGuard { lock: self, got }))
+    }
+
+    /// Whether the time to wait for it is over ([`SerialLock::give_up_at`]).
+    fn is_late(&self) -> bool {
+        self.give_up.get().is_some_and(|at| now() >= *at)
     }
 
     /// Unlocks it: hands it to the first of [`Waiters::next`] if it may (`hands`), and wakes the
@@ -263,6 +327,77 @@ impl SerialLock {
             .store(!waiters.next.is_empty(), Ordering::SeqCst);
         for waiter in waiters.asleep.drain(..) {
             waiter.wake();
+        }
+    }
+}
+
+/// See [`SerialLock::mark_background`].
+pub(crate) struct BackgroundTask<'a>(&'a SerialLock);
+
+impl Drop for BackgroundTask<'_> {
+    fn drop(&mut self) {
+        self.0.background.store(0, Ordering::Release);
+    }
+}
+
+/// A wait for the call of the thread `holder`. The first one over [`REPORT_AFTER`] tells the
+/// console, unless a background task waits, which holds up nobody.
+struct LongWait<'a> {
+    lock: &'a SerialLock,
+    holder: u64,
+    since: Instant,
+    told: bool,
+}
+
+impl<'a> LongWait<'a> {
+    fn new(lock: &'a SerialLock, holder: u64) -> LongWait<'a> {
+        LongWait {
+            lock,
+            holder,
+            since: now(),
+            told: scheduler::in_background(),
+        }
+    }
+
+    /// [`SerialLock::try_take`], which the wait asks at least every second.
+    fn try_take(&mut self) -> Option<Try<'a>> {
+        let tried = self.lock.try_take(self.holder);
+        if tried.is_none() && !self.told && self.since.elapsed() >= REPORT_AFTER {
+            self.told = true;
+            if !self.lock.told.swap(true, Ordering::AcqRel) {
+                self.tell();
+            }
+        }
+        tried
+    }
+
+    fn tell(&self) {
+        let plugin = self.lock.tag.map_or("unknown", |tag| tag.id.as_str());
+        let task = self.lock.background.load(Ordering::Acquire) == self.holder;
+        let what = if task { "a background task" } else { "a call" };
+        let holder = crash::thread_of(self.holder).unwrap_or("unnamed");
+        let here = std::thread::current();
+        log::warn!(
+            "Plugin {plugin} holds up the server: {} has waited {} s for {what} of the plugin to \
+             return (on {holder}). The plugin is `serialized`, so its events and commands wait \
+             until then{}",
+            here.name().unwrap_or("a thread"),
+            self.since.elapsed().as_secs(),
+            if task {
+                ". Its author can let such tasks run beside them: \
+                 docs/plugins-scheduler.md#background-tasks"
+            } else {
+                ""
+            }
+        );
+    }
+}
+
+impl Drop for LongWait<'_> {
+    fn drop(&mut self) {
+        // The holder returned, or this wait ends otherwise: a further long wait is told again.
+        if self.told {
+            self.lock.told.store(false, Ordering::Release);
         }
     }
 }
@@ -305,12 +440,15 @@ enum Try<'a> {
     Got(SerialGuard<'a>),
     /// Another thread holds it now: the wait starts anew.
     Moved,
+    /// See [`Lock::GivenUp`].
+    GivenUp,
 }
 
 /// What [`SerialLock::wait`] ended with.
 enum Waited<'a> {
     Locked(SerialGuard<'a>),
     Help(Waker),
+    GivenUp,
 }
 
 impl Drop for SerialGuard<'_> {

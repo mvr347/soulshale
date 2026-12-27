@@ -19,6 +19,7 @@ use soulshale_world::entity::{EntityFlags, EntityId};
 use super::{Kind, MobContext, kinds};
 use crate::advancements::trigger::{Event, TriggerKind};
 use crate::advancements::view;
+use crate::effect::attribute::Attribute;
 use crate::rules::Rule;
 use crate::state::Entities;
 use crate::state::Level;
@@ -93,18 +94,28 @@ pub(crate) fn plugin_damage(
     )
 }
 
-/// [`plugin_damage`] where the handlers may only read the world.
-pub(crate) fn read_damage(
-    world: crate::hooks::HookWorld<'_>,
-    hooks: &dyn crate::hooks::GameHooks,
+/// [`plugin_damage`] in the tick of an item entity.
+pub(crate) fn lent_damage(
+    level: &Level,
+    ents: &mut Entities,
     types: &crate::state::damage::DamageTypes,
     target: EntityId,
     source: &DamageSource,
     amount: f32,
 ) -> Option<f32> {
-    let data = world.level.and_then(Level::game_data);
-    let world = crate::hooks::DamageWorld::Read(world);
-    damage_event(world, hooks, data, types, target, source, amount)
+    let Some(hooks) = ents.hooks_for(crate::hooks::EventKind::EntityDamage) else {
+        return Some(amount);
+    };
+    let world = crate::hooks::DamageWorld::Split(Some(level), ents);
+    damage_event(
+        world,
+        &*hooks,
+        level.game_data(),
+        types,
+        target,
+        source,
+        amount,
+    )
 }
 
 fn damage_event(
@@ -198,12 +209,18 @@ pub(crate) fn hanging_break(
         Some(_) => hanging_cause::DEFAULT,
     };
     let by = source.and_then(|s| s.cause.or(s.direct));
+    let direct = source.and_then(|s| s.direct);
     crate::gameplay_actions::allowed_lent(
         env.hook_world.level,
         ents,
         action::HANGING_BREAK,
         id,
-        |a, ents| a.cause(cause).other_of(ents, by),
+        |a, ents| {
+            let direct = direct.and_then(|d| ents.store.get(d));
+            a.cause(cause)
+                .other_of(ents, by)
+                .holder(direct.map_or(0, |e| e.uuid()))
+        },
     )
 }
 
@@ -840,7 +857,16 @@ pub fn knock_mob(
     {
         return;
     }
-    apply_knockback_by(env.data, ents, target, power, xd, zd, by.map(|b| b.0));
+    apply_knockback_by(
+        env.data,
+        env.level,
+        ents,
+        target,
+        power,
+        xd,
+        zd,
+        by.map(|b| b.0),
+    );
 }
 
 /// The armour and armour toughness of a mob: its attributes with the modifiers of its
@@ -868,16 +894,21 @@ fn mob_armor_values(data: Option<&soulshale_gamedata::GameData>, m: &super::MobD
             &mut toughness,
         );
     }
-    let value = |base: f64, mods: &[_], max: f64| {
+    let value = |base: f64, mods: &[_], attribute: Attribute| {
         if mods.is_empty() {
             base
         } else {
-            crate::item::attribute_value(base, mods, 0.0, max)
+            let (min, max) = m.effects.modifiers.range(attribute);
+            crate::item::attribute_value(base, mods, min, max)
         }
     };
     (
-        value(m.attrs.armor, &armor, 30.0) as f32,
-        value(m.attrs.armor_toughness, &toughness, 20.0) as f32,
+        value(m.attrs.armor, &armor, Attribute::ARMOR) as f32,
+        value(
+            m.attrs.armor_toughness,
+            &toughness,
+            Attribute::ARMOR_TOUGHNESS,
+        ) as f32,
     )
 }
 
@@ -1159,7 +1190,8 @@ pub fn attack_damage(data: Option<&soulshale_gamedata::GameData>, m: &super::Mob
     let value = if mods.is_empty() {
         m.attrs.attack_damage
     } else {
-        crate::item::attribute_value(m.attrs.attack_damage, &mods, 0.0, 2048.0)
+        let (min, max) = m.effects.modifiers.range(Attribute::ATTACK_DAMAGE);
+        crate::item::attribute_value(m.attrs.attack_damage, &mods, min, max)
     };
 
     value as f32
@@ -1265,7 +1297,11 @@ pub fn knock_living(
     let Some((e, p)) = ents.player_entity_mut(target) else {
         return;
     };
-    let on_ground = e.as_ref().flags().contains(EntityFlags::ON_GROUND);
+    let movement = &p.connection.movement;
+    let on_ground = match movement.body_found_by(env.packet_at) {
+        Some(found) if !movement.passenger => found.on_ground,
+        _ => e.as_ref().flags().contains(EntityFlags::ON_GROUND),
+    };
     let velocity = e.as_ref().velocity();
     // `this.random`: the player's own.
     let Some(v) = knockback(
@@ -1280,7 +1316,8 @@ pub fn knock_living(
         return;
     };
     let power = power * (1.0 - resistance);
-    let Some(v) = knockback_event(ents, target, by.map(|b| b.0), power, velocity, v) else {
+    let Some(v) = knockback_event(env.level, ents, target, by.map(|b| b.0), power, velocity, v)
+    else {
         return;
     };
     // `needsSync`: the viewers get the motion; the player itself only through the

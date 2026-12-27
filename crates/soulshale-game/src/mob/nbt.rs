@@ -17,6 +17,7 @@ use soulshale_nbt::{Compound, List, Tag};
 use soulshale_world::entity::{EntityFlags, EntityRef, Rotation};
 
 use super::{Kind, MobData, entity_nbt};
+use crate::effect::limits::AttributeLimits;
 use crate::state::block::loot::Loot;
 use crate::state::experience_orb::ExperienceOrbData;
 
@@ -152,6 +153,7 @@ pub fn save_mob(
     core: &EntityRef<'_>,
     m: &MobData,
 ) -> Compound {
+    m.effects.modifiers.debug_assert_limits();
     let mut out = Compound::new();
     save_entity(core, &mut out);
     out.insert("fall_distance", m.fall_distance);
@@ -239,7 +241,7 @@ pub fn save_mob(
             out.insert("ForcedAge", m.forced_age);
             out.insert("AgeLocked", m.age_locked);
             out.insert("InLove", m.in_love);
-            if let Some(cause) = m.love_cause {
+            if let Some(&cause) = m.love_cause.as_deref() {
                 out.insert("LoveCause", Tag::uuid(cause));
             }
             if m.kind == Kind::Sheep {
@@ -398,8 +400,9 @@ fn variant_name(v: i32) -> &'static str {
 
 pub use crate::state::mob::entity_nbt::LoadedMob;
 
-/// `Entity.load` of a mob of a kind with behaviour; `None` for other types or broken data.
-pub fn load_mob(tag: &Compound, seed: i64) -> Option<LoadedMob> {
+/// `Entity.load` of a mob of a kind with behaviour, with the server's highest attribute values;
+/// `None` for other types or broken data.
+pub fn load_mob(tag: &Compound, seed: i64, limits: &AttributeLimits) -> Option<LoadedMob> {
     let kind = Kind::of(type_of(tag)?)?;
     let pos = entity_nbt::position(tag)?;
     let velocity = entity_nbt::motion(tag.get("Motion")).unwrap_or(Vec3::ZERO);
@@ -409,6 +412,7 @@ pub fn load_mob(tag: &Compound, seed: i64) -> Option<LoadedMob> {
         crate::seeds::random_uuid(&mut r)
     });
     let mut m = MobData::new(kind, seed);
+    crate::effect::living::enter_world(&mut m, limits);
     read_mob(&mut m, tag);
     super::fam::undead::zombies::loaded_cure_effects(&mut m);
     // `setYBodyRot(getYRot())`: an armor stand's override (`snapToYRot`) turns its body too.
@@ -448,9 +452,9 @@ fn read_mob(m: &mut MobData, tag: &Compound) {
     } else {
         entity_nbt::load_attributes(m, tag.get("attributes"));
     }
-    m.effects.load(tag.get("active_effects"));
+    let effects = entity_nbt::load_effects(m, tag);
     load_steering(m, tag);
-    if !m.effects.is_empty() {
+    if effects {
         let dirty = m.effects.modifiers.take_dirty();
         crate::effect::living::apply_mob_modifiers(m, &dirty);
         m.absorption = float(tag, "AbsorptionAmount").unwrap_or(0.0).max(0.0);
@@ -523,7 +527,7 @@ fn read_mob(m: &mut MobData, tag: &Compound) {
             m.age = int(tag, "Age").unwrap_or(0);
             m.baby = m.age < 0;
             m.in_love = int(tag, "InLove").unwrap_or(0);
-            m.love_cause = tag.get_uuid("LoveCause");
+            m.love_cause = tag.get_uuid("LoveCause").map(Box::new);
             m.forced_age = int(tag, "ForcedAge").unwrap_or(0);
             m.age_locked = tag.get_bool_or("AgeLocked", false);
             if kind == Kind::Sheep {

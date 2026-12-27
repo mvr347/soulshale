@@ -37,7 +37,9 @@ use crate::survival::player::{self, Env};
 use crate::survival::{Effect, play_sound};
 mod add;
 mod equipment;
+mod limited;
 mod state_modifiers;
+
 pub use add::add_detached;
 pub use add::add_detached_by;
 pub use add::add_in_level;
@@ -50,6 +52,7 @@ pub use add::add_to_entity_by;
 pub use add::add_to_player;
 pub use add::{remove_detached_by, remove_queued};
 pub use equipment::{player_equipment_modifiers, player_equipment_update};
+pub(crate) use limited::enter_world;
 pub use state_modifiers::player_range_update;
 pub(super) use state_modifiers::state_modifier;
 
@@ -421,6 +424,7 @@ impl EffectHost for MobHost<'_, '_, '_> {
 
 /// `tickEffects` of a player, with the client sync.
 pub fn tick_player(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: &mut Env<'_>) {
+    player.survival.effects.modifiers.debug_assert_limits();
     let env_data = env.data;
     if player.survival.effects.is_empty() {
         sync_player(entity, player, env);
@@ -440,6 +444,7 @@ pub fn tick_player(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: &mu
 
 /// `tickEffects` of the ticking mob, with the sync of its data.
 pub fn tick_mob(t: &mut Tick<'_, '_>) {
+    t.mob_ref().effects.modifiers.debug_assert_limits();
     if !t.mob_ref().effects.is_empty() {
         active::tick(t.level.game_data(), &mut MobHost { t });
     }
@@ -798,8 +803,11 @@ pub fn update_dirty_flags(ents: &mut Entities) {
         }
         // `ArmorStand.updateInvisibilityStatus` keeps its own `Invisible`; the `Glowing` tag
         // stays (`isCurrentlyGlowing`: the effect or the tag).
+        let stand = m.kind == crate::mob_kind::Kind::ArmorStand;
         if let Some(s) = Game::stand_state(m) {
-            entity.set_flags(EntityFlags::INVISIBLE, s.invisible);
+            if stand {
+                entity.set_flags(EntityFlags::INVISIBLE, s.invisible);
+            }
             if s.glowing {
                 entity.set_flags(EntityFlags::GLOWING, true);
             }
@@ -961,13 +969,17 @@ pub fn apply_mob_modifiers(m: &mut crate::state::MobData, dirty: &[Attribute]) -
         };
         *field = m.effects.attribute(a, b);
     }
-    let max = m.attrs.max_health as f32;
-    m.health = m.health.min(max);
     if m.effects.modifiers.is_empty()
         && let Some(b) = m.base_attrs.take()
     {
-        m.attrs = *b;
+        m.attrs = limited::clamped(&b, &m.effects.modifiers);
+        // A base beyond the attribute's range stays as it was set.
+        if m.attrs != *b {
+            m.base_attrs = Some(b);
+        }
     }
+    let max = m.attrs.max_health as f32;
+    m.health = m.health.min(max);
     if dirty
         .iter()
         .any(|&a| a == Attribute::FOLLOW_RANGE || a == Attribute::TEMPT_RANGE)
@@ -1223,7 +1235,7 @@ pub fn on_mob_killed(t: &mut Tick<'_, '_>) {
                     let seed_yaw = Game::constructor_y_rot(seed);
                     slime.y_body_rot = seed_yaw;
                     let y_rot = t.env.random.next_float() * 360.0;
-                    let id = Game::spawn_mob(
+                    let id = Game::make_mob(
                         t.ents,
                         &network_ids,
                         crate::seeds::new_uuid(&t.level.seeds),
@@ -1235,6 +1247,7 @@ pub fn on_mob_killed(t: &mut Tick<'_, '_>) {
                         },
                         slime,
                     );
+                    crate::gameplay_actions::added_to_world(t.level, t.ents, id);
                     t.spawned(id, crate::hooks::codes::spawn_reason::TRIGGERED, 0);
                 }
             }

@@ -11,17 +11,22 @@ use soulshale_abi::events::{self as ev, event};
 use soulshale_abi::interop::interop_status;
 use soulshale_abi::{self as abi, Status, status};
 
+use crate::held::Held;
 use crate::{Inner, PluginHost};
 
 pub(crate) mod bus;
 mod chat;
+mod exit_portal;
 pub(crate) mod failure;
 mod game;
 #[cfg(test)]
 mod listeners_tests;
 mod packs;
+mod ping_names;
+#[cfg(test)]
+mod ping_names_tests;
 pub(crate) mod removal_watch;
-mod server_events;
+pub(crate) mod server_events;
 
 pub use bus::BatchTaker;
 use bus::record;
@@ -44,6 +49,25 @@ pub struct RespawnPlace {
     pub missing: bool,
     /// The place.
     pub location: crate::Location,
+}
+
+/// A player's respawn point about to be set ([`PluginHost::spawn_change`]).
+#[derive(Clone, Debug)]
+pub struct SpawnPoint {
+    /// What sets it, one of `spawn_change_cause`.
+    pub cause: u32,
+    /// The block there, `None` where it is not loaded.
+    pub state: Option<u16>,
+    /// The point; changeable.
+    pub location: crate::Location,
+    /// It holds also without a bed or respawn anchor; changeable.
+    pub forced: bool,
+    /// The player is told; changeable.
+    pub notify: bool,
+    /// Out: the text a handler put in place of the server's.
+    pub message: Option<NewText>,
+    /// The point is cleared, `location` is the old one; changeable.
+    pub cleared: bool,
 }
 
 fn uuid(v: Option<u128>) -> abi::Uuid {
@@ -172,6 +196,10 @@ impl PluginHost {
                         world: conv.world(index),
                         message: abi::Str::new(message),
                         message_out: slot.out(),
+                    },
+                    later | r,
+                    _ | {
+                        conv.set_component(&mut r.message, &slot);
                     }
                 );
             },
@@ -266,7 +294,7 @@ impl PluginHost {
             kind,
             world,
             false,
-            &mut |c: &mut bool, _: &mut Conv, h: bus::Handlers<'_>| {
+            &mut |c: &mut bool, conv: &mut Conv, h: bus::Handlers<'_>| {
                 record!(
                     h,
                     c,
@@ -276,6 +304,10 @@ impl PluginHost {
                         advancement,
                         message: abi::Str::new(message),
                         message_out: slot.out(),
+                    },
+                    later | r,
+                    _ | {
+                        conv.set_component(&mut r.message, &slot);
                     }
                 );
             },
@@ -350,7 +382,7 @@ impl PluginHost {
             kind,
             world,
             false,
-            &mut |c: &mut bool, _: &mut Conv, h: bus::Handlers<'_>| {
+            &mut |c: &mut bool, conv: &mut Conv, h: bus::Handlers<'_>| {
                 record!(
                     h,
                     c,
@@ -363,10 +395,19 @@ impl PluginHost {
                         recipients: abi::Items::new(&recipient_ids),
                         receives: receives_raw,
                         renderer_out,
+                    },
+                    later | r,
+                    _ | {
+                        if kind == event::PLAYER_CHAT {
+                            conv.set_message(&mut r.text, &slot);
+                        } else {
+                            conv.set_text(&mut r.text, &slot);
+                        }
                     }
                 );
             },
         );
+        let sandboxed = slot.sandboxed();
         let (text, line) = slot.take_line();
         let recipients = receives.contains(&0).then(|| {
             recipients
@@ -379,6 +420,7 @@ impl PluginHost {
         TextDecision {
             cancelled,
             text,
+            sandboxed,
             line,
             recipients,
             renderer: renderer.take(),
@@ -417,6 +459,31 @@ impl PluginHost {
                     ev::PlayersMovedEvent {
                         world: conv.world(index),
                         moves: abi::Items::new(&records),
+                    }
+                );
+            },
+        );
+    }
+
+    /// The players of a world whose vehicles carried them this tick (`PLAYERS_CARRIED`).
+    pub fn players_carried(&self, world: &mut dyn crate::api::World, moves: &[ev::CarriedMove]) {
+        let kind = event::PLAYERS_CARRIED;
+        if moves.is_empty() || !self.wants(kind) {
+            return;
+        }
+        let index = world.handle().index;
+        self.inner.fire_kind(
+            kind,
+            Some(world),
+            false,
+            &mut |c: &mut bool, conv: &mut Conv, h: bus::Handlers<'_>| {
+                record!(
+                    h,
+                    c,
+                    kind,
+                    ev::PlayersCarriedEvent {
+                        world: conv.world(index),
+                        moves: abi::Items::new(moves),
                     }
                 );
             },
@@ -507,8 +574,8 @@ impl PluginHost {
         (!cancelled).then(|| amount.get())
     }
 
-    /// A player event about a block (`PLAYER_BED_ENTER`, `PLAYER_BED_LEAVE`,
-    /// `PLAYER_SPAWN_CHANGE`). Returns `false` when a plugin cancelled it.
+    /// A player event about a block (`PLAYER_BED_ENTER`, `PLAYER_BED_LEAVE`). Returns `false`
+    /// when a plugin cancelled it.
     pub fn player_block(
         &self,
         kind: u32,
@@ -574,6 +641,12 @@ impl PluginHost {
                         item: conv.item(placed.map_or("", |p| p.item)),
                         experience: 0,
                         drop_items: 1,
+                        spawn_cause: 0,
+                        spawn_forced: 0,
+                        spawn_notify: 0,
+                        spawn: NO_PLACE,
+                        spawn_message_out: std::ptr::null(),
+                        spawn_cleared: 0,
                     }
                 );
             },
@@ -581,7 +654,7 @@ impl PluginHost {
     }
 }
 
-use crate::api::events::convert::Conv;
+use crate::api::events::convert::{Conv, NO_PLACE};
 
 /// What reduces an entity's damage after `ENTITY_DAMAGE`, as it is when the event fires (the
 /// record's modifier inputs).
@@ -636,20 +709,33 @@ pub enum NewText {
     Json(String),
 }
 
+impl NewText {
+    /// The text as the handler gave it (plain or JSON).
+    pub fn as_str(&self) -> &str {
+        match self {
+            NewText::Plain(s) | NewText::Json(s) => s,
+        }
+    }
+}
+
 /// The last text set through a [`TextSlot`], and whether it is a whole chat line
 /// ([`ev::chat_format::CHAT_LINE`]).
 #[derive(Default)]
 struct SlotText {
     text: Option<NewText>,
     line: bool,
+    /// Set since [`TextSlot::fresh`] was asked last.
+    fresh: Cell<bool>,
     /// Only shown (a message), no change of the simulation.
     display: bool,
+    /// A child plugin set the text, or one that a later handler changed.
+    sandboxed: bool,
 }
 
 /// Collects the last text set through a text out record.
 pub(crate) struct TextSlot {
     record: abi::TextOut,
-    text: Box<SlotText>,
+    text: Held<SlotText>,
 }
 
 impl TextSlot {
@@ -664,11 +750,11 @@ impl TextSlot {
     }
 
     fn with(display: bool) -> TextSlot {
-        let mut text = Box::new(SlotText {
+        let text = Held::new(SlotText {
             display,
             ..SlotText::default()
         });
-        let state = std::ptr::from_mut::<SlotText>(&mut *text).cast();
+        let state = text.as_ptr().cast();
         TextSlot {
             record: abi::TextOut {
                 size: abi::size_of::<abi::TextOut>(),
@@ -688,9 +774,20 @@ impl TextSlot {
         self.take_line().0
     }
 
+    /// The text and whether it is a whole chat line, when a handler set one since the last call.
+    pub(crate) fn fresh(&self) -> Option<(&NewText, bool)> {
+        let text = self.text.text.as_ref().filter(|_| self.text.fresh.take())?;
+        Some((text, self.text.line))
+    }
+
+    /// Whether the text comes from a child plugin, wholly or in part.
+    pub(crate) fn sandboxed(&self) -> bool {
+        self.text.sandboxed
+    }
+
     /// The text and whether it is a whole chat line.
     fn take_line(self) -> (Option<NewText>, bool) {
-        let TextSlot { text, .. } = self;
+        let text = self.text.into_inner();
         (text.text, text.line)
     }
 
@@ -721,7 +818,9 @@ unsafe extern "C" fn set_text(state: *mut c_void, text: abi::Str, format: u32) {
             bus::note_out_write();
         }
         slot.text = Some(text);
+        slot.sandboxed |= crate::crash::in_sandbox();
         slot.line = format == ev::chat_format::CHAT_LINE;
+        slot.fresh.set(true);
     }));
 }
 
@@ -732,6 +831,8 @@ pub struct TextDecision {
     pub cancelled: bool,
     /// The text a plugin put in its place; `None` keeps it.
     pub text: Option<NewText>,
+    /// `text` comes from a sandboxed plugin: as a command it has that plugin's rights only.
+    pub sandboxed: bool,
     /// Chat only: `text` is the whole chat line
     /// ([`chat_format::CHAT_LINE`](ev::chat_format::CHAT_LINE)).
     pub line: bool,

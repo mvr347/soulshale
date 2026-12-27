@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
+use soulshale_abi::events::kick_cause;
 use soulshale_plugin_host::EventWorlds;
+use soulshale_protocol::text::Component;
 
 use super::LentWorlds;
 use crate::chat::JointRequest;
@@ -21,6 +23,9 @@ impl LentWorlds<'_> {
             match input {
                 JointInput::Join { uuid, name, back } => self.joint_join(index, uuid, &name, back),
                 JointInput::Requests(uuid) => self.joint_requests(uuid),
+                JointInput::Idle(uuid) => {
+                    self.joint_kick(uuid, crate::players::idling(), kick_cause::IDLING);
+                }
                 JointInput::Leave(uuid, how) => self.joint_leave(uuid, how),
             }
         }
@@ -44,13 +49,18 @@ impl LentWorlds<'_> {
     }
 
     /// The join event of a player world `index` placed, then the join message and the
-    /// player's first chunks there.
+    /// player's first chunks there. A player kicked in its join event leaves at once, before
+    /// any of its input and without a join message (`PlayerList.placeNewPlayer` on Paper).
     fn joint_join(&mut self, index: usize, uuid: u128, name: &str, back: bool) {
         let global = Arc::clone(&self.global);
         let frame = Arc::clone(&self.server.frame);
         let plugins = global.plugin.plugins.clone();
         let message = crate::players::joined_message(&global, name, uuid);
         let world = u32::try_from(index).unwrap_or_default();
+        // A client that is gone already still has the input it sent before handled.
+        let open = self
+            .on_player(uuid, |w| w.player_sink(uuid))
+            .filter(|sink| !sink.is_closed());
         let message = crate::plugins::player_message(&*frame, message, |json| {
             plugins.player_join(
                 EventWorlds::All {
@@ -62,8 +72,15 @@ impl LentWorlds<'_> {
                 json,
             )
         });
+        if open.is_some_and(|sink| sink.is_closed()) {
+            self.joint_leave(uuid, Leave::Disconnected);
+            return;
+        }
         if let Some(message) = message.filter(|_| !back) {
-            global.roster.players.broadcast_system(message, false, None);
+            global
+                .roster
+                .players
+                .broadcast_join(crate::player_list::Uuid(uuid), message);
         }
         crate::players::send_player_list(&global, &frame, uuid);
         self.visit_world(index, |w| w.send_joined_chunks(uuid));
@@ -110,16 +127,32 @@ impl LentWorlds<'_> {
                 }
             };
             // The spam kicks; a plugin may keep the player.
-            let world = self
-                .world_holding(uuid)
-                .map_or(world, |i| u32::try_from(i).unwrap_or_default());
-            if let Some(reason) =
-                kicked.and_then(|r| crate::plugins::player_kick(&plugins, world, uuid, r))
+            if let Some(reason) = kicked
+                && self.joint_kick(uuid, reason, kick_cause::SPAM)
             {
-                self.joint_leave(uuid, Leave::Kick(Box::new(reason)));
                 return;
             }
         }
+    }
+
+    /// Kicks the player `uuid` unless a plugin keeps it: its kick event with every world lent,
+    /// then [`Self::joint_leave`]. Whether it left.
+    fn joint_kick(&mut self, uuid: u128, reason: Component, cause: u32) -> bool {
+        let plugins = self.global.plugin.plugins.clone();
+        let Some(index) = self.world_holding(uuid) else {
+            return true;
+        };
+        let world = u32::try_from(index).unwrap_or_default();
+        let worlds = EventWorlds::All {
+            worlds: self,
+            world,
+        };
+        let kicked = crate::plugins::player_kick(&plugins, (world, worlds), uuid, reason, cause);
+        let Some(reason) = kicked else {
+            return false;
+        };
+        self.joint_leave(uuid, Leave::Kick(Box::new(reason)));
+        true
     }
 
     /// Runs `f` on the world the player `uuid` is in now.

@@ -10,7 +10,37 @@ dimension key or the name of a world's folder (`world`, an extra world's folder)
 End of the default world also have Bukkit's names, `<level-name>_nether` and `<level-name>_the_end`
 (`world_nether`), unless another world is really called so. `World::folder` answers the default
 world's folder (`world`) for all three. `World::create`
-creates or loads an extra world with its own folder; `unload` unloads it.
+creates or loads an extra world with its own folder; `unload` unloads it. The slow part of both runs
+beside the ticks, so the server does not pause. `unload(true)` takes the world out within a few ticks
+and writes its files afterwards: wait until `World::find` no longer knows it before you use them.
+You can `create` it again at once: it opens as soon as it is unloaded. The old handle stays refused,
+take the new one from `event::WorldLoad`.
+
+- When a world cannot be loaded or unloaded, the error of the call says why. `create` and `unload`
+  do their work after the call: if that fails, `event::WorldLoadFailed` and
+  `event::WorldUnloadFailed` (events 1.80) name the world's dimension key and the reason, for example
+  that a backup is running or that a plugin cancelled `event::WorldUnload`. The console shows it too.
+  A world whose files cannot be written loads again with all its changes, after its
+  `event::WorldUnload`.
+- With `storage.convert-world = true` a world in the other format is converted first. Loaded with
+  `create`, that happens in the background and `event::WorldLoad` comes when it is done. `open` waits
+  for it, and the server with it.
+- `World::delete("arena")` deletes a world that is not loaded, by the name it was created with. An
+  error says why it was refused; see [Extra worlds](worlds.md#extra-worlds).
+- The copy of an extra world's folder opens under its new name with the dimension and the generator
+  of the original.
+- `World::folder` can be a path (`world/dimensions/minecraft/arena`). For a name to show use
+  `dimension`.
+- `NewWorld::bonus_chest` gives a new world a bonus chest near its spawn (`soulshale.worlds` 1.25).
+- A world of `[extra-worlds]` in `soulshale.toml` has `world_flag::CONFIGURED` in `info`.
+- Worlds share their game rules, weather, time and difficulty, or each has its own
+  ([`worlds.separate-values`](worlds.md#game-rules-weather-time-and-difficulty)). Since
+  `soulshale.worlds` 1.24 `world_flag::SEPARATE_VALUES` in `info` tells which: without it
+  `set_game_rule`, `set_weather` and `set_time` change all worlds. A plugin that needs separate values
+  sets `separate-values = true` in its `plugin.toml`; the server's owner can still refuse it, so check
+  the flag.
+- A handle belongs to one load of a world. Old handles are refused, also when another world got the
+  place of an unloaded one.
 
 On the world's owner, `ctx.world(world)` reaches its blocks, entities and chunks.
 
@@ -25,6 +55,9 @@ if w.block(pos)? == BlockState::parse("minecraft:dirt")? {
 ```
 
 - `set_block_quietly` sets a block without updating its neighbours.
+- Outside loaded chunks `block`, `set_block` and `set_block_quietly` fail with `NotLoaded`. In a
+  delayed task the chunk may have been unloaded meanwhile: handle the error there, since `?` ends
+  the task.
 - `blocks(area)` and `set_blocks(area, states)` read and write a whole box in one call (x
   fastest, then z, then y); positions outside loaded chunks read as `BlockState::NONE` and are
   skipped when written. Keep boxes moderate and split [large edits](#large-edits) into slices.
@@ -59,6 +92,26 @@ if w.block(pos)? == BlockState::parse("minecraft:dirt")? {
 - Explosions (`explode`), ray traces (`raytrace`), the border (`border`, `set_border`) and the
   spawn point (`spawn_point`, `set_spawn_point`).
 
+### Light and map colour of block states
+
+What a plugin wants to know of every block state, it reads once, best in `load`:
+
+```rust
+let opacity = light_opacities()?; // Vec<u8>, by state id: how much light a state takes, 0 to 15
+let colors = map_colors()?;       // Vec<Option<Color>>: its colour on maps
+let stone = BlockState::parse("minecraft:stone")?;
+assert_eq!(opacity[stone.0 as usize], 15);
+```
+
+`BlockState::light_opacity()` and `map_color()` ask for one state. All of them are one function of
+the ABI, `data.block_state_facts` (`soulshale.data` 1.11), which fills arrays for a range of states.
+
+- **Light:** stone is 15, water and leaves are 1, air and glass 0. For blocks whose light depends on
+  their shape (slabs, stairs, snow layers) the number says what light loses through the open sides,
+  not which sides are closed: a single slab is 0, although no light passes its flat side.
+- **Colour:** the base colour of the state's map colour. Maps make it lighter or darker by height and
+  water depth. States that maps look through, such as air and glass, have none.
+
 ## Chunks
 
 `chunk_state`, `is_chunk_loaded`, `load_chunk` (loads or generates a chunk now),
@@ -69,6 +122,20 @@ if w.block(pos)? == BlockState::parse("minecraft:dirt")? {
 world's parallel chunk pipeline loads it (with `generate` also generates and later saves one that
 never was, as Vanilla does) after the chunks its players need, and `f` runs once on the chunk's
 owner while the chunk is held loaded (`chunk_state` tells whether it could be loaded).
+
+**Open requests do not keep a world from unloading.** They end with it, without their chunks: `f`
+still runs exactly once, on the global owner after the world is gone, and calls on the world fail
+there. If the unload is refused, for example because a player is about to arrive, the requests go on.
+A `World::unload` that saves waits until the chunks being generated right now are done with their
+current step.
+
+A chunk that is requested again before the world let it go was never unloaded: its entities are still
+there, and `ChunkLoad` and `EntitiesLoad` do not come again.
+
+**Entities can come later than the blocks**, up to a few ticks: a plugin that reads them in `f` may
+find none although the chunk has some. `are_entities_loaded(x, z)` (since `soulshale.chunks` 1.12)
+tells whether they are there. While it is `false`, wait for `EntitiesLoad` of the chunk or ask again
+in the next tick, and keep the chunk loaded meanwhile. It is `false` for a chunk that is not loaded.
 
 ### Keeping a chunk loaded
 
@@ -118,6 +185,50 @@ if let Some(hold) = edits.remove(&(x, z)) {
 
 Other languages set `chunk_request_flag::HOLD` in `chunks.request` and end the hold with
 `chunks.release` and the id that `request` wrote.
+
+### Chunks that are not saved
+
+Terrain that its generator makes again at any time, such as the empty plots of a plot world, needs no
+place on the disk. `WorldMut::set_chunk_persistent(x, z, false)` (since `soulshale.chunks` 1.11) leaves
+a loaded chunk out of every save: autosave, `/save-all`, its unload, the world's unload and the
+server's stop.
+
+```rust
+load.on::<event::ChunkLoad>().handle(|plugin, ctx, e| {
+    if e.generated() && !plugin.claimed(e.x(), e.z()) {
+        ctx.world(e.world()).set_chunk_persistent(e.x(), e.z(), false)?;
+    }
+    Ok(())
+})?;
+
+// Somebody claims the plot: from now on it is saved, with everything that is in it now.
+ctx.world(world).set_chunk_persistent(x, z, true)?;
+```
+
+- **Everything in the chunk is lost when it unloads or the server stops:** blocks, containers with
+  everything in them, items on the ground, vehicles, pets and other mobs that walked in, and what other
+  plugins changed. **Items that players carry into the chunk and leave there are gone for good.** Keep
+  players from building and dropping things there, or save the chunk again before they do.
+- The chunk is generated again when it loads, with new loot in its chests and new mobs, so players can
+  take them again. Generators with neither fit best.
+- **The mark ends with the unload.** Set it again in each `ChunkLoad`. The last call wins, also between
+  plugins.
+- **The mark stays when your plugin is disabled**, until the chunk unloads. Nobody protects the chunk
+  then, and what players build in it is lost. A call with `true` for the loaded chunks in `disable` saves
+  them, but `disable` also runs at every stop of the server: then these chunks take their space on the
+  disk.
+- **Only chunks that were never saved.** The call answers `false` and changes nothing when the store
+  has the finished chunk or entities of it, or may get them from a save under way. Otherwise a player
+  could empty a saved chest, and it would be full again after the next load. A chunk that was
+  generated just now is refused too if entities of it were saved before it was finished. For chunks
+  that are given up later there is [`remove_chosen`](#removing-chosen-chunks).
+- **Unfinished chunks at the edge of the generated area** are saved as always. When they are finished
+  later, their `ChunkLoad` comes and they can be marked.
+- **In a few `ChunkLoad` events the call fails with `ErrorCode::WrongOwner`:** when the game loads the
+  chunk in the middle of an action, it lends the world for reading only. Mark the chunk in a task
+  then.
+- `ChunksSaved` does not name such chunks, `chunks_on_disk` answers `false` for them while they are
+  loaded, and a map or an index finds no record of them.
 
 ### Large edits
 
@@ -183,11 +294,12 @@ the same as `read_chunk` and `write_chunk`: the call waits until the world's own
 between two ticks.
 
 - They work only on such a thread. A callback gets `WRONG_OWNER`, and a task of
-  `scheduler::run_async` counts as a callback.
+  `scheduler` counts as a callback, also a background one.
 - The owner runs queued calls in slices of 20 ms: after that it starts no further one until the
   world's next tick has run. The 20 ms are fixed and come on top of the tick, so many queued calls
   can make the ticks of a busy server too long. For large edits use a task with your own budget, as
   above.
+- They also run while a `disable` waits for the thread, so `disable` may join it.
 
 **What players get.** Each changed section goes to the players who see it. When a write replaces most
 of a chunk, you can call `raw::chunks::refresh` right after it, in the same task: players then get the
@@ -250,6 +362,7 @@ let plains = names.iter().position(|n| n == "minecraft:plains");
 |---|---|---|
 | Task on the world | at once | `WrongOwner` |
 | Command, or event while its world ticks (read-only) | reads a loaded chunk, else `WrongOwner`: write in a task on the world | `WrongOwner` |
+| `ChunkLoad` event | reads and writes a loaded chunk, else `WrongOwner` | `WrongOwner` |
 | Task of another owner | waits until the world is handed over | `WrongOwner` |
 | The plugin's own thread | no `Ctx` there | runs between the world's ticks, the call waits |
 
@@ -257,6 +370,54 @@ Between two queued calls the world ticks on: a chunk that nothing keeps loaded m
 before the write, which then needs `load()` too. [`hold_chunk`](#keeping-a-chunk-loaded) keeps it.
 
 WebAssembly plugins have no threads of their own, so the queued calls are of no use to them.
+
+### Updates for blocks that are already there
+
+`write_chunk` without `updates()` leaves a fence unconnected and water still. `update_blocks`
+(`soulshale.chunks` 1.9) runs the game's updates for such blocks afterwards, when all their
+neighbours are in place:
+
+```rust
+use soulshale_plugin::chunk::{BlockUpdates, ChunkSection, SectionMask};
+
+// In a task on the world, after everything is written. Marks the blocks of one section.
+let mut mask = SectionMask::new(y >> 4);
+mask.insert(ChunkSection::index(x, y, z)); // SectionMask::full(y >> 4) marks them all
+let changed = ctx.world(world).update_blocks(x >> 4, z >> 4, &[mask], BlockUpdates::Both)?;
+```
+
+| `BlockUpdates` | What it runs for each marked block | What follows, for example |
+|---|---|---|
+| `Shapes` | It takes its shape from its six neighbours | Fences, walls, stairs and chests connect, water and sand start to move, a torch without support drops |
+| `Neighbors` | A neighbour update for it and for its six neighbours, comparators included | Redstone, lamps and pistons react, a rail without support drops |
+| `Both` | `Shapes` for all blocks of the call, then `Neighbors` | |
+
+- **Several chunks:** call it with `Shapes` for all of them first, then with `Neighbors` for all.
+- **Order:** the sections as given, the blocks of each by y, z and x. Every block is read when its
+  turn comes, so what an earlier update or an event handler changed counts.
+- **The answer** is how many marked blocks changed their own shape or broke when their turn came. A
+  marked block that an earlier one already changed through its updates is not counted: a full section
+  of unconnected fences answers 16, not 4,096, although all of them connect. What `Neighbors` changed
+  is not counted either. So 0 means that `Shapes` had nothing to do, but the number is not the size
+  of the change.
+- **It is not a placement:** rails do not reconnect. A marked observer pulses with `Shapes`, whether
+  the block it watches changed or not.
+- **Neighbour chunks:** a marked block at the side of its chunk needs the chunk beside it, else the
+  call answers `NotLoaded` and nothing runs. Updates can run on further and then load chunks, which
+  holds up the world: [hold](#keeping-a-chunk-loaded) the 3×3 chunks around.
+- **Limit:** 65,536 marked blocks per call (16 whole sections). What they set off comes on top, so
+  look at `tick_time_left` between the calls ([Large edits](#large-edits)).
+- **Protection:** a fence that connects fires only `BLOCK_PHYSICS`, after the change and without a
+  player. Ask `may_area` before the call, for the marked blocks and one block around them.
+- **Undo:** the updates fire their usual events, but no event lists all changes. An undo that
+  restores only the marked blocks does not cover what they set off.
+
+It may be called where `write_chunk` may be.
+
+Two single updates without a marked block are only in the C interface so far (`soulshale.blocks`
+1.19): `blocks.update_neighbors` updates the six blocks around a position as if the given block had
+changed there, and `blocks.neighbor_changed` updates one block. They are Vanilla's
+`updateNeighborsAt` and `neighborChanged`.
 
 ### Reading chunks on other threads
 
@@ -268,7 +429,7 @@ completed into Vanilla's chunk NBT (blocks, biomes, block entities, heightmaps, 
 thread:
 
 ```rust
-// On a thread the plugin started itself, not in a callback or a `run_async` task:
+// On a thread the plugin started itself, not in a callback or a background task:
 let captures = world.capture_chunks(&[(0, 0), (0, 1), (1, 0)])?; // one hop to the owner
 for capture in captures {
     let nbt = capture.nbt()?; // reads storage when needed; may run in parallel
@@ -310,17 +471,60 @@ removed without dropping them.
 `World::capture_chunks` captures up to 4096 chunks per call in one task on the world's owner;
 `ctx.world(world).capture_chunk(x, z)` captures one inside a callback. A capture that
 is dropped is freed. Chunks that were never generated end with `NOT_FOUND`. The region files of a
-world lie in its folder (`World::info`), which tells which regions exist.
+world lie in the folder `World::dimension_dir` names, which tells which regions exist.
 
 `event::ChunksSaved` reports, once per tick and world, the chunks that were handed to storage
 with changed blocks (autosave, `/save-all`, unloading): what a map or an index needs to bring
 up to date. Without a handler the world does not track them.
+
+### Knowing that chunks are on disk
+
+`event::ChunksSaved` comes when the server hands chunks to its storage. If the server is killed
+in the seconds after it, they can still be as before. A plugin that keeps data of its own to
+repair chunks after a crash (a building it moves from one place to another) asks before it deletes
+that data (`soulshale.chunks` 1.10):
+
+```rust
+// In a task on the world, every few seconds while the plugin still has the data:
+if ctx.world(world).chunks_on_disk(&chunks)?.iter().all(|on_disk| *on_disk) {
+    // A server killed from now on starts with the moved building.
+}
+```
+
+- `true` means that everything that changed in the chunk up to the call is in the world's files:
+  blocks, block entities and entities, also when only entities changed and when the chunk is not
+  loaded. A chunk nobody changed has nothing to save and is `true` as well.
+- `false` means that something still waits, also because the disk is full or refuses the write. A
+  loaded chunk that is [left out of the saves](#chunks-that-are-not-saved) is always `false`.
+- Each call answers for the chunk as it is then. When something changes later, the next call says
+  `false` until that is saved too. While players build or hoppers run in a chunk, it can say
+  `false` most of the time: keep others out of the place until the answer is there.
+- The call saves nothing and never waits. Changes are written with the next commit
+  (`storage.commit-interval`, 30 seconds). After `/save-off` they wait for a `/save-all`.
+- Ask in a task. Inside an event the answer can be `false` for every chunk, because the event's step
+  is not finished.
+- Up to 1024 chunks per call. One call for many chunks is much cheaper than many calls. A server
+  that no plugin asks does nothing for it.
+
+What it does not cover:
+
+- **Power loss:** the files survive a crash or a kill of the server. A power loss or a crash of the
+  operating system they survive only with `sync-chunk-writes`.
+- **What the game changes on its own without items:** an entity is in the right chunk with its items,
+  riders, plugin data and everything a plugin set. Where it stands in the chunk, its motion, health,
+  age and timers can be a moment older.
+- **Players** and a vehicle with exactly one player aboard are saved with the player's data:
+  `OfflinePlayer::data_on_disk`.
 
 ## Entities
 
 `ctx.entity(uuid)` on the entity's owner: `location`, `kind`, `teleport`, `set_velocity`,
 `remove`, properties, names, passengers, attributes and modifiers, effects, persistent data,
 equipment slots, and SNBT for import and export.
+
+The highest value of an attribute (`max_health` 1024) is the server's, `[attributes.max]` in
+`soulshale.toml`; `set_attribute_max` (`soulshale.data` 1.13, also in `load`) changes it until the
+server stops.
 
 An attribute modifier of `add_modifier` is saved with the entity. For one that your plugin gives anew
 each time, for example at every join, use `add_transient_modifier` (plugin ABI `soulshale.entities`
@@ -340,11 +544,29 @@ stay for codes the SDK does not know yet. Entity actions take an `Action` named 
 action, with what it takes: `ctx.entity(goat).act(&Action::goat_ram().target(victim))`.
 `damage(amount, &Damage::of(kind).by(attacker))` hurts an entity as any damage does. `ctx.world(world).spawn(kind, pos, yaw, pitch, nbt)` spawns one;
 `entities_near` and `entities_in` find them.
+`leash_holder()` (`soulshale.entities` 1.34) tells what leads a mob or boat: a player, another entity
+or the knot on a fence, `None` when nothing does; `Action::leash()` ties and unties.
 
 Since `soulshale.entities` 1.17 `get_many` reads several properties in one call, and
 `nbt_bytes` and `merge_nbt_bytes` read and merge an entity's data as binary NBT. Since 1.25
 `load_nbt_bytes` replaces the data as Vanilla's `Entity.load` does: what the NBT leaves out gets
 its default, only the UUID and the passengers stay.
+
+Since 1.34 `effects()` lists the effects of a living entity: level, ticks left (-1 without an end) and
+flags. A stronger effect hides a weaker one of the same kind that lasts longer; the weaker one follows
+it in the list with `hidden` above 0. To take effects away for a while and give them back:
+
+```rust
+let kept = ctx.entity(uuid).effects()?;
+for e in &kept {
+    ctx.entity(uuid).remove_effect(Key::from_raw(e.effect))?;
+}
+// Later, the last one first, so that the hidden ones are hidden again:
+for e in kept.iter().rev() {
+    let effect = Key::from_raw(e.effect);
+    ctx.entity(uuid).add_effect(effect, e.duration_ticks, e.amplifier, e.flags)?;
+}
+```
 
 ### Many entities at once
 
@@ -368,6 +590,8 @@ for entity in world.spawn_entity_list(&list, by, spawn_list_flag::KEEP_UUIDS)? {
 }
 ```
 
+- **Not in every event.** While the world ticks, as in a `ChunkLoad` handler, all three answer
+  `WRONG_OWNER`, although `spawn` works there. Run a task of the world (`scheduler::run_on`).
 - **Boxes.** An entity belongs to the box that holds the position of its lowest vehicle (`min`
   included, `max` excluded), with everything that rides it. Slices side by side give every entity
   once if they are read in the same tick. Over several ticks an entity can walk from one slice into
@@ -520,9 +744,21 @@ In other languages: `blocks.upgrade_state` (`soulshale.blocks` 1.18), `data.upgr
 `data.upgrade_biome` (`soulshale.data` 1.9). They work on any thread, also in `load`; only the
 `ItemStack` of `item` needs the running server.
 
-- **Versions**: from 1.12 (data version 1139) to the server's. Numeric block and item ids (1.12
-  schematics) are not covered; block states have the names 1.12 gave them
-  (`minecraft:stone[variant=granite]`).
+- **Versions**: block states and biomes from 1.12 (data version 1139), block entities, entities and
+  items from 1.9 (169; the lowest data version taken is 165, shortly before that release) to the
+  server's. A server older than `soulshale.data` 1.12 takes nothing from below 1139. Numeric block
+  ids (1.12 schematics) are only covered [in a chunk](#chunks-of-older-versions); block states have the
+  names 1.12 gave them (`minecraft:stone[variant=granite]`).
+- **Data from before 1.12** must come with the version that saved it. Minecraft 1.11 gave block
+  entities (704) and entities (705) new ids: `Chest` became `minecraft:chest`, `PigZombie`
+  `minecraft:zombie_pigman`. A record with an id its version did not have comes back unchanged as a
+  whole, with old items in it and without an error. A file without a data version, such as a
+  `.schematic`, tells by these ids which side of 1.11 it is from.
+- **What stays unconverted** of such data: records from before 165 (Minecraft 1.8 and older), which
+  are refused; block states, biomes and whole chunks from before 1139, which are refused too; the
+  copies some fixes leave behind in fields nothing reads any more. Flower pots and note blocks have
+  no block entity since 1.13: their records come back with an id that no longer exists, and what
+  was in them is only put into the block [in a chunk](#chunks-of-older-versions).
 - **Data of the server's own version** goes through the same checks and comes back as it was, so
   call these functions for every file and you find a mistake before the next Minecraft update does.
 - **Success** means that every fix the server knows was applied, not that it knows the content.
@@ -546,10 +782,52 @@ In other languages: `blocks.upgrade_state` (`soulshale.blocks` 1.18), `data.upgr
 - **Time and memory**: tens of microseconds for a common record, but one to two seconds and 200 MiB of memory
   for the worst one within the limits, several seconds on a slow or busy machine. A few small
   records are fine in a callback; whatever comes from players or in bulk belongs into
-  `scheduler::run_async`. A WebAssembly plugin's record and result count towards its memory limit
+  `scheduler::run_concurrent`. A WebAssembly plugin's record and result count towards its memory limit
   (64 MiB by default); the time inside the server does not count towards its deadline, but a
   callback on a world thread ends after 10 seconds in all, and a plugin that holds up ticks for too
   long is stopped.
+
+### Chunks of older versions
+
+`upgrade_chunk` (`soulshale.data` 1.11) brings a whole chunk record to the server's version. It is
+for chunk data the plugin already has, such as its own backups or schematics (the numeric blocks
+of a 1.12 schematic, put into a chunk record). It does not convert worlds: the server
+[does that itself](worlds.md), and this function neither reads nor writes files.
+
+```rust
+scheduler::run_concurrent(move || {
+    let chunk = upgrade_chunk("minecraft:overworld", GeneratorType::Noise, &nbt);
+    // ...
+})?;
+```
+
+- **The chunk** is binary NBT as in `region/` files, uncompressed, with its `DataVersion` (1139,
+  Minecraft 1.12, to the server's), its position (`xPos`, `zPos`) and the sections, block entities
+  and entities where its version has them. What single records cannot know is right here: beds,
+  banners, skulls, flower pots, note blocks and doors of 1.12 get their states.
+- **Dimension and generator** are those of the world the chunk was saved in, since some fixes depend
+  on them: chunks of the overworld from before 1.18 become 24 sections high, and only those of the
+  noise generator are marked to get terrain below Y 0. For a schematic take `Flat`: nothing is
+  to be generated below it.
+- **Success** means that every fix the server knows was applied, not that it knows everything in
+  the chunk. Blocks, entities and fields of mods come back unchanged, although the server refuses
+  to load a world with such a chunk.
+- **What is missing from the result**: the structures that worlds from before 1.13 keep in `data/`;
+  entities from 1.17 on and points of interest from 1.14 on, which are records of their own
+  (upgrade the entities with `DataVersion::entity`). Panes, fences, wires, stairs and double chests from
+  before 1.13 get their shapes from the blocks around them, which the server works out when it ticks
+  a chunk; the result only lists their places in `UpgradeData`.
+- **Errors**: as above. `UNSUPPORTED` also for a missing `DataVersion` or an unknown generator,
+  `INVALID_ARGUMENT` for a chunk without a position, for no valid dimension name and for a chunk that
+  does not have the form of its version. The message says where and why: `chunk 3, -2: ...`.
+- **Limits**: at most 4 MiB, 64 MiB in memory when it is read and 512 levels. What the fixes add is
+  limited too: 8 MiB for the copies some leave behind, 32 MiB for what old ticks, sections and carving
+  masks become. If a chunk has too many entities, take them out and upgrade them one by one.
+- **Time and memory**: the worst chunks within the limits take about 10 seconds and 350 MiB of
+  memory, longer on a slow or busy machine, and several at once add up. Call it only in
+  `scheduler::run_concurrent`, one at a time (a `Mutex` around the call) unless you know that the chunks are small.
+- **The result can be larger than the chunk**, up to 35 MiB from 4 MiB in our measurements. A
+  WebAssembly plugin has 64 MiB of memory by default, and the chunk and the result both count.
 
 ## Maps
 
@@ -561,7 +839,7 @@ colours of its own for that map, and the plugin sends its pixels and cursors wit
 
 ## Trimming chunks
 
-`raw::trim` (`soulshale.trim` 1.1) is the world storage side of removing barely visited
+`raw::trim` (`soulshale.trim` 1.2) is the world storage side of removing barely visited
 chunks; the trim plugin (`soulshale-trim`) is its user. A plugin never writes region
 files: `scan_region` judges the stored chunks of a region (time players spent near them, block
 entities and entities of players, unknown or unreadable data) and gives each a fingerprint of
@@ -574,7 +852,10 @@ player near and were not saved meanwhile. `restore` puts an undo file back where
 holds no chunk now, each chunk once; `run_create`, `runs`, `run_read`, `run_write` and
 `run_remove` keep a trim's state (`run.json`), `backup` makes a named backup, `busy` tells when
 ticks are slow. A trim belongs to the plugin that made it: no other plugin sees, restores or
-deletes it. Worlds of plugin generators are refused.
+deletes it. It also belongs to the world with the UUID it was made in: another world that gets the
+name later does not see it (trims of older servers note no UUID and go by the name).
+Worlds of plugin generators are refused, except for
+[the generator's own plugin](#worlds-of-your-own-generator).
 
 ### Removing chosen chunks
 
@@ -609,6 +890,23 @@ loaded, puts the chunk, entity and POI records into the undo store and then dele
 - **A crash or a stop in the middle (`gone`) loses and doubles nothing.** The world is saved before
   the undo store is written. A chunk that is in both afterwards is taken out of the undo store when
   the world opens again, before anybody can change it.
+
+### Worlds of your own generator
+
+Since `soulshale.trim` 1.2 `run_create` and `remove_chosen` also work in a world whose generator
+your plugin registered itself, by name (`plugin:<name>[:<id>]`) or as the generator of worlds that
+name none (`replace`): it knows which chunks nobody needs and what its generator makes in their
+place, e.g. the unclaimed plots of a plot world. Ask for 1.2 before you offer the command; older
+servers answer `UNSUPPORTED`. `UNSUPPORTED` stays the answer
+
+- for `remove` in every world of a plugin generator: its rules keep what players left, but not a
+  building of plain blocks;
+- for the generator of another plugin and for every `bukkit:` generator;
+- while the generator is missing or has failed in that world: the chunks would stay holes.
+
+`TrimWorld::plugin_generator` is set in these worlds as before. `generator` names a `replace`
+generator `chunk-generator:<plugin id>`, in the worlds it really generates: one it leaves to the
+server's own generator is trimmed like any other. Up to 0.1.0-beta.39 such worlds were not protected.
 
 ## AI
 

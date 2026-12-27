@@ -140,6 +140,7 @@ pub(super) fn initial_spawn(
     // Nobody else can lend the world yet: its generator threads' calls on it are declined.
     let _owned = crate::plugins::own_worlds(global, std::iter::once(&*world));
     let spawn = world.search_initial_spawn(flat_height, plugin_generator);
+    world.place_bonus_chest(global, spawn);
     log::info!(
         "Spawn of the new world: {}, {}, {}",
         spawn.x,
@@ -202,4 +203,9 @@ pub(crate) fn lock_world(level_dir: &Path) -> Result<WorldLock, StartError> {
         .and_then(|()| file.write_all("\u{2603}".as_bytes()))
         .map_err(|e| StartError::io(&path, &e))?;
     Ok(WorldLock(file))
+}
+
+/// Finishes a published save of the world folder `level` that was interrupted.
+pub(crate) fn recover_world(dir: &Path, level: &Path) -> Result<(), StartError> {
+    soulshale_storage::journal::recover(dir, level).map_err(|e| StartError::io(level, &e))
 }

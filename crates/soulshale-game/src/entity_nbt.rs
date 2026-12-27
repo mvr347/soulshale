@@ -146,6 +146,9 @@ pub fn base_keys(tag: &Compound) -> Compound {
     let keys = FLAG_KEYS.iter().map(|(k, _)| *k).chain([
         "PortalCooldown",
         "Fire",
+        "CustomName",
+        "Silent",
+        "TicksFrozen",
         "data",
         "attributes",
         "DeathLootTable",
@@ -219,6 +222,22 @@ pub fn load_base(ents: &mut Entities, id: EntityId, tag: &Compound, complete: bo
         _ if complete => extra.data = None,
         _ => {}
     }
+    if crate::entity_fields::extra_name(ents, id) {
+        match tag.get("CustomName") {
+            Some(name) => extra.custom_name = tag_component(name),
+            None if complete => extra.custom_name = None,
+            None => {}
+        }
+    }
+    if crate::entity_fields::extra_state(ents, id) {
+        let (silent, frozen) = (tag.get_bool("Silent"), get_int(tag, "TicksFrozen"));
+        if complete || silent.is_some() {
+            extra.silent = silent.unwrap_or(false);
+        }
+        if complete || frozen.is_some() {
+            extra.ticks_frozen = frozen.unwrap_or(0);
+        }
+    }
     if let Some(kind) = ents.mob(id).map(|m| m.kind) {
         extra.attributes.read(kind, tag.get("attributes"));
         match tag.get("DeathLootTable").and_then(Tag::as_str) {
@@ -270,6 +289,30 @@ pub fn save_base(ents: &Entities, id: EntityId, out: &mut Compound) {
         Some(data) => out.insert("data", data),
         None => {
             out.remove("data");
+        }
+    }
+    if crate::entity_fields::extra_name(ents, id) {
+        match extra
+            .and_then(|x| x.custom_name.as_deref())
+            .and_then(component_tag)
+        {
+            Some(name) => out.insert("CustomName", name),
+            None => {
+                out.remove("CustomName");
+            }
+        }
+    }
+    if crate::entity_fields::extra_state(ents, id) {
+        if extra.is_some_and(|x| x.silent) {
+            out.insert("Silent", true);
+        } else {
+            out.remove("Silent");
+        }
+        match extra.map_or(0, |x| x.ticks_frozen) {
+            0 => {
+                out.remove("TicksFrozen");
+            }
+            ticks => out.insert("TicksFrozen", ticks),
         }
     }
     if ents.mob(id).is_some()
@@ -665,5 +708,68 @@ mod tests {
         level.entities.mob_mut(cow).unwrap().effects.take_all();
         let text = saved(&level);
         assert!(!text.contains("minecraft:effect.slowness") && text.contains("p:kept"));
+    }
+
+    /// Vanilla does not add the modifiers of the effects it loads: a mob whose effect came by NBT
+    /// keeps its speed and is saved without a modifier until the effect is given again.
+    #[test]
+    fn an_effect_loaded_without_its_modifier_changes_no_attribute() {
+        let given = r#"{id:"minecraft:zombie",UUID:[I;0,0,0,7],Pos:[2.5d,1.0d,0.5d],
+            active_effects:[{id:"minecraft:speed",duration:999999,amplifier:0b}],
+            attributes:[{id:"minecraft:movement_speed",base:0.23d}]}"#;
+        let mut level = crate::level::tests::flat_level();
+        assert!(level.load_entity(soulshale_nbt::snbt::parse_compound(given).unwrap()));
+        let zombie = level.entities.store.by_uuid(7).unwrap();
+        let saved = |level: &crate::state::Level| {
+            let saved = level.save_entity(zombie).unwrap();
+            assert!(saved.get("active_effects").is_some());
+            soulshale_nbt::snbt::to_string(saved.get("attributes").unwrap())
+        };
+        let speed =
+            |level: &crate::state::Level| level.entities.mob(zombie).unwrap().attrs.movement_speed;
+        assert!((speed(&level) - 0.23).abs() < 1.0e-9);
+        assert!(!saved(&level).contains("minecraft:effect.speed"));
+        let effects = &mut level.entities.mob_mut(zombie).unwrap().effects;
+        let effect = effects.iter().next().unwrap().clone();
+        effects.force_add(effect);
+        assert_eq!(saved(&level).matches("minecraft:effect.speed").count(), 1);
+    }
+
+    /// `/data` that takes the effects of a living mob away ends them, but Vanilla leaves what they
+    /// changed: the modifier stays and is saved, until the effect is given again and ends.
+    #[test]
+    fn an_effect_removed_by_nbt_leaves_its_modifier() {
+        use crate::effect::{EffectInstance, MobEffect};
+        use crate::status::attribute::Attribute;
+        let given = r#"{id:"minecraft:zombie",UUID:[I;0,0,0,7],Pos:[2.5d,1.0d,0.5d]}"#;
+        let mut level = crate::level::tests::flat_level();
+        assert!(level.load_entity(soulshale_nbt::snbt::parse_compound(given).unwrap()));
+        let id = level.entities.store.by_uuid(7).unwrap();
+        let speed = |level: &crate::state::Level| {
+            let m = level.entities.mob(id).unwrap();
+            m.effects.modifiers.value(Attribute::MOVEMENT_SPEED, 1.0)
+        };
+        let effect = EffectInstance::new(MobEffect::SPEED, 999, 0);
+        let mob = level.entities.mob_mut(id).unwrap();
+        mob.effects.force_add(effect.clone());
+        let mut tag = level.save_entity(id).unwrap();
+        tag.remove("active_effects");
+        let fast = speed(&level);
+        assert!(fast > 1.1);
+        crate::mob::apply_mob(level.entities.mob_mut(id).unwrap(), &tag, 0, 0);
+        assert!(level.entities.mob(id).unwrap().effects.is_empty());
+        assert!((speed(&level) - fast).abs() < 1.0e-9);
+
+        // Saved and loaded it is still there.
+        let saved = level.save_entity(id).unwrap();
+        assert!(saved.get("active_effects").is_none());
+        let mut level = crate::level::tests::flat_level();
+        assert!(level.load_entity(saved));
+        let id = level.entities.store.by_uuid(7).unwrap();
+        let effects = &mut level.entities.mob_mut(id).unwrap().effects;
+        assert!(effects.modifiers.value(Attribute::MOVEMENT_SPEED, 1.0) > 1.1);
+        effects.force_add(effect);
+        effects.remove(MobEffect::SPEED);
+        assert!(effects.modifiers.value(Attribute::MOVEMENT_SPEED, 1.0) < 1.05);
     }
 }

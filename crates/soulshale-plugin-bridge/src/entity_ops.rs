@@ -10,11 +10,11 @@
 use super::ReadWorld;
 use super::entities::PersistentData;
 
-use soulshale_abi::{entities::effect_flag, status};
+use soulshale_abi::status;
 use soulshale_data::entity::EntityTypeId;
 use soulshale_data::registry::qualify;
-use soulshale_game::effect::{EffectInstance, MobEffect};
 use soulshale_game::entities::PERSISTENT_DATA;
+use soulshale_game::level::Level;
 use soulshale_game::survival::RespawnConfig;
 use soulshale_nbt::Compound;
 use soulshale_plugin_host::Location;
@@ -33,8 +33,7 @@ pub(super) fn entity_location(w: &impl ReadWorld, entity: u128) -> Result<Locati
         .store
         .get(any_entity(entities, entity)?)
         .ok_or(status::NOT_FOUND)?;
-    let pos = w.held(entity).map_or_else(|| e.pos(), |h| h.pos);
-    let rot = e.rot();
+    let (pos, rot) = (e.pos(), e.rot());
     Ok(Location {
         world: w.world_id(),
         pos: [pos.x, pos.y, pos.z],
@@ -49,7 +48,7 @@ pub(super) fn entity_velocity(w: &impl ReadWorld, entity: u128) -> Result<[f64; 
         .store
         .get(any_entity(entities, entity)?)
         .ok_or(status::NOT_FOUND)?;
-    let v = w.held(entity).map_or_else(|| e.velocity(), |h| h.velocity);
+    let v = e.velocity();
     Ok([v.x, v.y, v.z])
 }
 
@@ -105,6 +104,37 @@ pub(super) fn teleport(
     Ok(())
 }
 
+/// [`teleport`] within the world of an event: a player, or with `released`
+/// ([`soulshale_game::hooks::LentWrites::Released`]) any entity.
+pub(super) fn teleport_in_event(
+    level: &mut Level,
+    entity: u128,
+    ([x, y, z], yaw, pitch): ([f64; 3], f32, f32),
+    (relatives, keep_vehicle): (i32, bool),
+    released: bool,
+) -> Result<()> {
+    let pos = soulshale_base::Vec3::new(x, y, z);
+    let moved = if let Some(id) = level.entities.player_by_uuid(entity) {
+        exec::teleport_local_player(level, id, pos, yaw, pitch, relatives, keep_vehicle)
+    } else if released {
+        let id = any_entity(&level.entities, entity)?;
+        exec::teleport_entity(level, id, pos, yaw, pitch, relatives, keep_vehicle)
+    } else {
+        return Err(status::WRONG_OWNER);
+    };
+    moved.then_some(()).ok_or(status::ERROR)
+}
+
+/// `Entity.stopRiding` in an event that released the level: `NOT_FOUND` when it rides nothing.
+pub(super) fn dismount_in_event(level: &mut Level, passenger: u128) -> Result<()> {
+    let id = any_entity(&level.entities, passenger)?;
+    if level.entities.vehicle_of(id).is_none() {
+        return Err(status::NOT_FOUND);
+    }
+    soulshale_game::riding::dismount_in_level(level, id);
+    Ok(())
+}
+
 /// `setDeltaMovement` with `hurtMarked`: the tracker sends the motion to everyone, the entity
 /// itself too.
 pub(super) fn set_velocity(w: &mut PluginWorld<'_>, entity: u128, v: [f64; 3]) -> Result<()> {
@@ -148,6 +178,45 @@ pub(super) fn spawn_entity(
     )
     .map(|target| target.uuid)
     .map_err(|e| spawn_error(&e, "the entity could not be spawned"))
+    .inspect(|&uuid| keep_fast_motion(w.0.entities_mut(), uuid, nbt))
+}
+
+/// Gives the entity `uuid` just spawned from `nbt` the axes of its `Motion` above 10 blocks per
+/// tick, which loading an entity drops: a plugin that launches something means them. An axis a
+/// listener of the spawn set stays.
+pub(super) fn keep_fast_motion(
+    entities: &mut soulshale_game::entities::Entities,
+    uuid: u128,
+    nbt: &Compound,
+) {
+    let Some(asked) = soulshale_game::mob::nbt_vec3(nbt.get("Motion")) else {
+        return;
+    };
+    let fast = |v: f64| v.abs() > 10.0;
+    if !(fast(asked.x) || fast(asked.y) || fast(asked.z)) {
+        return;
+    }
+    let Some(mut e) = entities
+        .store
+        .by_uuid(uuid)
+        .and_then(|id| entities.store.get_mut(id))
+    else {
+        return;
+    };
+    let now = e.as_ref().velocity();
+    let asked = soulshale_game::mob::plugin_motion(asked);
+    let axis = |now: f64, asked: f64| {
+        if now == 0.0 && fast(asked) {
+            asked
+        } else {
+            now
+        }
+    };
+    e.set_velocity(soulshale_base::Vec3::new(
+        axis(now.x, asked.x),
+        axis(now.y, asked.y),
+        axis(now.z, asked.z),
+    ));
 }
 
 /// The answer to a plugin whose spawn failed: apart from one a listener cancelled, for `why`.
@@ -366,11 +435,14 @@ pub(super) fn merge_entity_nbt(
     if entities.player(id).is_some() {
         return merge_player_data(entities, id, nbt);
     }
-    merge_nbt_into(entities, id, &seeds, w_data.as_deref(), nbt)
+    w.0.level_mut().with_lent_entities(|level, entities| {
+        merge_nbt_into(Some(level), entities, id, &seeds, w_data.as_deref(), nbt)
+    })
 }
 
-/// [`merge_entity_nbt`] of the entity `id`, not a player.
+/// [`merge_entity_nbt`] of the entity `id`, not a player; `entities` are lent out of `level`.
 pub(super) fn merge_nbt_into(
+    level: Option<&Level>,
     entities: &mut soulshale_game::entities::Entities,
     id: soulshale_world::entity::EntityId,
     seeds: &soulshale_game::seeds::Seeds,
@@ -391,7 +463,7 @@ pub(super) fn merge_nbt_into(
         .map_err(|_| status::INVALID_ARGUMENT)?;
     unsaved.restore(entities, id, &merged);
     if nbt.get("ConversionTime").is_some() {
-        soulshale_game::mob::cure_effects(data, entities, id);
+        soulshale_game::mob::cure_effects(data, level, entities, id);
     }
     // Keys Vanilla never reads (`Paper.…`, `Bukkit.…`) stay on the entity, each as it was given.
     for (key, value) in nbt.iter() {
@@ -541,72 +613,6 @@ pub(super) fn set_tags(
     Ok(())
 }
 
-/// A `minecraft:mob_effect` by id.
-fn mob_effect(name: &str) -> Result<MobEffect> {
-    soulshale_data::registry::MOB_EFFECT
-        .id(name)
-        .and_then(|id| MobEffect::from_id(i32::from(id)))
-        .ok_or(status::INVALID_ARGUMENT)
-}
-
-pub(super) fn effect_instance(
-    effect: &str,
-    duration: i32,
-    amplifier: i32,
-    flags: u32,
-) -> Result<EffectInstance> {
-    use soulshale_game::effect::instance::INFINITE;
-    let known = effect_flag::AMBIENT | effect_flag::HIDE_PARTICLES | effect_flag::HIDE_ICON;
-    if (duration <= 0 && duration != INFINITE)
-        || !(0..=255).contains(&amplifier)
-        || flags & !known != 0
-    {
-        return Err(status::INVALID_ARGUMENT);
-    }
-    let effect = mob_effect(effect)?;
-    Ok(EffectInstance::with_flags(
-        effect,
-        duration,
-        amplifier,
-        flags & effect_flag::AMBIENT != 0,
-        flags & effect_flag::HIDE_PARTICLES == 0,
-        flags & effect_flag::HIDE_ICON == 0,
-    ))
-}
-
-/// `/effect give`: `INVALID_ARGUMENT` for an entity that cannot have the effect. A weaker
-/// effect than the one it has changes nothing, as in Vanilla.
-pub(super) fn effect_target(
-    entities: &soulshale_game::entities::Entities,
-    data: Option<&soulshale_gamedata::GameData>,
-    entity: u128,
-    instance: &EffectInstance,
-) -> Result<soulshale_world::entity::EntityId> {
-    let id = any_entity(entities, entity)?;
-    let kind = entities.store.get(id).ok_or(status::NOT_FOUND)?.kind();
-    if entities.effects(id).is_none()
-        || !soulshale_game::effect::can_be_affected(data, kind, instance.effect)
-        || soulshale_game::effect::refuses_all_effects(kind)
-    {
-        return Err(status::INVALID_ARGUMENT);
-    }
-    Ok(id)
-}
-
-/// `/effect clear`: one effect or all of them; removing what the entity does not have is no
-/// error.
-pub(super) fn remove_effect(
-    effects: &mut soulshale_game::effect::ActiveEffects,
-    effect: Option<&str>,
-) -> Result<()> {
-    let only = effect.map(mob_effect).transpose()?;
-    match only {
-        Some(effect) => effects.remove(effect),
-        None => effects.clear(),
-    };
-    Ok(())
-}
-
 /// An entity as a box query reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EntityInfo {
@@ -620,4 +626,23 @@ pub struct EntityInfo {
     pub pitch: f32,
     /// The numeric id of its type.
     pub kind: u32,
+}
+
+/// Spawns an entity in the level a rule of the running tick lends.
+pub(super) fn spawn_in_play(
+    level: &mut Level,
+    kind: EntityTypeId,
+    [x, y, z]: [f64; 3],
+    nbt: &Compound,
+) -> std::result::Result<u128, Error> {
+    let pos = soulshale_base::Vec3::new(x, y, z);
+    if !level.is_loaded(soulshale_base::BlockPos::containing(x, y, z)) {
+        return Err(Error::new(
+            status::NOT_LOADED,
+            "the spawn chunk is not loaded",
+        ));
+    }
+    soulshale_command_exec::execute::summon_in_level(level, kind, pos, nbt)
+        .map_err(|e| spawn_error(&e, "the spawn was refused"))
+        .inspect(|&uuid| keep_fast_motion(&mut level.entities, uuid, nbt))
 }

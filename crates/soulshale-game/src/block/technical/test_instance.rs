@@ -475,7 +475,7 @@ fn discard_entities(level: &mut Level, aabb: &Aabb) {
         .for_each_non_player_in(aabb, |id| found.push(id));
     for id in found {
         if level.entities.player(id).is_none() {
-            level.entities.despawn(id);
+            level.despawn(id);
         }
     }
 }
@@ -610,11 +610,13 @@ pub fn handle(level: &mut Level, packet: TestInstanceBlockAction, editor: &Edito
     if !editor.allowed || get(level, pos).is_none() {
         return;
     }
+    let sandboxed = editor.sandboxed_packet(&packet);
     level.test_instance_actions.push(Action {
         player: editor.uuid,
         pos,
         action: packet.action,
         data: Data::from_packet(packet.data),
+        sandboxed,
     });
 }
 

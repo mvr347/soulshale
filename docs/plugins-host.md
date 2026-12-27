@@ -63,6 +63,8 @@ From zero to the first plugin:
    `turn_off`), `run_world_tasks` per world, the queued world tasks and writes,
    and the event functions at your hook points (`player_join`, `player_chat`, ...).
 4. At shutdown, while the worlds still exist: `disable_all`, with the worlds as for `enable_all`.
+   `disable_all_watched` also tells your server, on another thread, to save and in the end to stop
+   while a plugin's `disable` does not return.
 5. Put a plugin package into `plugins/<id>/` (the Open Bukkit Layer's `plugins/openbukkit/`,
    plus Paper plugin jars in `plugins/`) and check the host with the conformance kit below.
 
@@ -184,7 +186,8 @@ ProtocolLib reach.
   server can run every owner on its main thread.
 - Threading of a plugin: `threading = "concurrent"` in `plugin.toml`, or the `CONCURRENT` flag
   in its `PluginInfo` (ABI 1.2). Without either, the plugin is *serialized*: the host never
-  calls it on two threads at once *(crate: one lock per plugin)*.
+  calls it on two threads at once *(crate: one lock per plugin)*. The exception are background tasks
+  with `task_flag::CONCURRENT` (`soulshale.scheduler` 1.3): they run beside its other calls.
 - Calls into the host from a callback may call plugins again (an event fired by a plugin call).
   The host refuses nesting deeper than `MAX_CALL_DEPTH` (8) *(crate)*.
 
@@ -224,7 +227,10 @@ server gives through `ServerHost::spawn_background`.
 - **Which commands you have.** With the crate, set `Settings::server_commands` to the names of your
   own top-level commands. They decide which names the plugins' commands get.
 - **Dispatch contract (the Open Bukkit Layer relies on it):**
-  - one event record per dispatch, passed unchanged to every handler;
+  - one event record per dispatch, at the same address for every handler;
+  - what a handler sets through an out record (`drops_out`, `message_out`, ..) is in the input
+    (`drops`, `message`, ..) before the next handler runs, also when it is empty. What the input
+    pointed to before stays valid until the dispatch ends;
   - handlers called in ascending priority, each exactly once;
   - `MONITOR` last;
   - `cancelled` and the writable fields carried from one handler to the next.

@@ -68,6 +68,10 @@ fn hosted_plugins_are_replaced_cleared_and_forgotten() {
     );
     inner.set_hosted(1, copy(&[record("C", "")]).unwrap_or_default());
     assert_eq!(names(&host), ["A", "B", "C"]);
+    // Their host disables them from the last on: a stop names the one it waits for.
+    let at = |local| inner.being_disabled(local, "layer");
+    assert_eq!(at(0), ("Plugin B (run by layer)".to_owned(), 2));
+    assert_eq!(at(2), ("Plugin layer".to_owned(), 0));
     // Without an enabled host plugin they count as disabled.
     assert!(host.list().iter().all(|e| !e.enabled));
     inner.set_hosted(0, copy(&[record("D", "")]).unwrap_or_default());
@@ -109,6 +113,46 @@ fn nested_calls_need_the_flag_and_stop_at_the_depth_limit() {
     drop(outer);
     assert_eq!(crash::current_plugin(), None);
     assert!(crash::enter(a, false).is_ok());
+}
+
+/// While the server stops, a call does not wait for ever for the lock another call keeps, and
+/// the lock is taken as before when it comes free in time.
+#[test]
+fn the_serial_lock_is_given_up_while_the_server_stops() {
+    let lock = Arc::new(SerialLock::default());
+    let outer = lock.lock(&mut ());
+    lock.give_up_at(soulshale_platform::time::now());
+    let other = Arc::clone(&lock);
+    #[allow(clippy::disallowed_methods, reason = "a test thread")]
+    let thread = std::thread::spawn(move || {
+        assert!(matches!(other.lock(&mut ()), serial_lock::Lock::GivenUp));
+        assert!(other.lock_or_refuse(&mut ()).is_none());
+        other
+    });
+    let other = thread.join().expect("the wait ended");
+    assert!(other.given_up());
+    drop(outer);
+    assert!(other.lock(&mut ()).is_some());
+}
+
+/// A background task that keeps the lock for long is told once, and a later one again.
+#[test]
+fn a_background_task_that_keeps_the_serial_lock_is_told() {
+    let lock = Arc::new(SerialLock::default());
+    let held = lock.lock(&mut ());
+    let marked = lock.mark_background();
+    let other = Arc::clone(&lock);
+    #[allow(clippy::disallowed_methods, reason = "a test thread")]
+    let thread = std::thread::spawn(move || other.lock(&mut ()).is_some());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !lock.told() {
+        assert!(std::time::Instant::now() < end, "the console is told");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(marked);
+    drop(held);
+    assert!(thread.join().expect("the wait ended"));
+    assert!(!lock.told());
 }
 
 #[test]

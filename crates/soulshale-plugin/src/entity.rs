@@ -3,7 +3,9 @@
 use std::ffi::c_void;
 
 use soulshale_abi::ai::{GoalAction, GoalMob, GoalSpec};
-use soulshale_abi::entities::{AttributeModifier, AttributeValue, DamageSpec, EffectSpec};
+use soulshale_abi::entities::{
+    ActiveEffect, AttributeModifier, AttributeValue, DamageSpec, EffectSpec,
+};
 use soulshale_abi::{self as abi, Location, Uuid, Vec3};
 
 use crate::ctx::Ctx;
@@ -216,12 +218,21 @@ impl<'c> EntityMut<'c> {
         raw::entities::remove_effect(self.ctx, self.uuid, effect.raw())
     }
 
+    /// The effects of a living entity, each followed by the weaker ones hidden behind it
+    /// ([`ActiveEffect::hidden`]). [`Key::from_raw`] turns their `effect` into a [`Key`]. Kept and
+    /// given back with [`add_effect`](Self::add_effect) from the last to the first, they are the
+    /// same as before. An entity that is not living is refused with
+    /// [`ErrorCode::InvalidArgument`].
+    pub fn effects(&self) -> Result<Vec<ActiveEffect>> {
+        raw::values(|out| raw::entities::effects(self.ctx, self.uuid, out))
+    }
+
     /// Its data as SNBT, for export.
     pub fn nbt(&self) -> Result<String> {
         raw::entities::nbt(self.ctx, self.uuid)
     }
 
-    /// Merges SNBT into its data.
+    /// Merges SNBT into its data. For players only `Tags`, `HasVisualFire` and `respawn`.
     pub fn merge_nbt(&self, snbt: &str) -> Result<()> {
         raw::entities::merge_nbt(self.ctx, self.uuid, snbt)
     }
@@ -270,6 +281,12 @@ impl<'c> EntityMut<'c> {
     /// Puts a copy of a stack into a slot.
     pub fn set_slot(&self, slot: &str, stack: &ItemStack) -> Result<()> {
         raw::inventories::set_slot(self.ctx, self.uuid, slot, stack.handle())
+    }
+
+    /// [`Self::set_slot`] with the stack that lies there, only changed: an item use that runs goes
+    /// on with it (hosts with inventories 1.15).
+    pub fn change_slot(&self, slot: &str, stack: &ItemStack) -> Result<()> {
+        raw::inventories::change_slot(self.ctx, self.uuid, slot, stack.handle())
     }
 
     /// A mob's attack target; `None` without one, [`ErrorCode::NotFound`] when the mob is gone.

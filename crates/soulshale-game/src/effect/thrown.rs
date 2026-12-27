@@ -79,6 +79,7 @@ pub fn spawn_shot(
     let mut potion = stack.clone();
     potion.count = 1;
     let id = ents.spawn_special(
+        level,
         new,
         SpecialData::ThrownPotion(Box::new(ThrownPotion {
             owner: None,
@@ -160,6 +161,7 @@ pub fn throw(
     potion.count = 1;
     let owner_uuid = ents.store.get(thrower).map(|e| e.uuid());
     let id = ents.spawn_special(
+        level,
         new,
         SpecialData::ThrownPotion(Box::new(ThrownPotion {
             owner: Some(thrower),
@@ -493,12 +495,11 @@ fn lerp_rotation(old: f32, new: f32) -> f32 {
     old + (new - old) * 0.2
 }
 
-/// The synched data of a thrown potion: the item (`DATA_ITEM_STACK`, 8).
-pub fn entity_data(out: &mut Vec<u8>, p: &ThrownPotion, all: bool) {
-    if all {
-        // `EntityDataSerializers.ITEM_STACK`.
-        crate::entity_data::item(out, 8, 7, |o| p.stack.encode(o));
-    }
+/// The synched data of a thrown potion: the item (`DATA_ITEM_STACK`, 8). Never the default:
+/// Vanilla compares stacks by identity, and clients draw a potion without it as water.
+pub fn entity_data(out: &mut Vec<u8>, p: &ThrownPotion) {
+    // `EntityDataSerializers.ITEM_STACK`.
+    crate::entity_data::item(out, 8, 7, |o| p.stack.encode(o));
 }
 
 /// The potion's NBT (`Projectile` and `ThrowableItemProjectile` fields).

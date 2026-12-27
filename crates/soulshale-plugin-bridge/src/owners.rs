@@ -45,7 +45,13 @@ fn stamp<W: ReadWorld + WorldRead + ?Sized>(
         }
         Take::Block(world, pos) => BlocksRead::get(w, *world, *pos).ok().map(u64::from),
         Take::Slot(holder, name) => {
-            let handle = InventoriesRead::slot(w, *holder, name).ok()?;
+            // The cursor is with the open menu, which an event may have.
+            let handle = if name == soulshale_plugin_host::api::write_behind::CURSOR {
+                InventoriesRead::menu_cursor(w, *holder)
+            } else {
+                InventoriesRead::slot(w, *holder, name)
+            };
+            let handle = handle.ok()?;
             stack_stamp(stacks, &[handle])
         }
         Take::Slots(holder, first, count) => {
@@ -74,7 +80,7 @@ fn held_stack_stamp(stacks: &crate::Stacks, handle: soulshale_abi::ItemStack) ->
 
 /// The stamp of a slot that holds `stack`.
 pub(super) fn item_stamp(stack: &soulshale_game::item::ItemStack) -> u64 {
-    soulshale_base::hash::FxBuildHasher.hash_one(stack)
+    soulshale_plugin_host::stamp::keyed(stack)
 }
 
 /// The damage event of `stack`: the writes its handlers queue for the slot wait for the item to
@@ -126,8 +132,17 @@ pub(super) fn world_of(
     (global.parts().world.dimensions.generation(id)? == handle.generation).then_some(id)
 }
 
+/// Whether the entity of the player `subject` is in `entities` without its data.
+fn lacks_data(entities: Option<&Entities>, subject: &Subject) -> bool {
+    let (Some(entities), Subject::Entity(uuid)) = (entities, subject) else {
+        return false;
+    };
+    let id = entities.player_by_uuid(uuid.to_u128());
+    id.is_some_and(|id| entities.player(id).is_none())
+}
+
 /// Whether the data of a player is out of `entities`, whose own action runs.
-fn player_out(entities: &Entities) -> bool {
+pub(super) fn player_out(entities: &Entities) -> bool {
     let mut ids = entities.store.ids();
     ids.any(|id| entities.player_row(id).is_some() && entities.player(id).is_none())
 }
@@ -144,8 +159,22 @@ impl Owned for PluginWorld<'_> {
         owns(self, self.handle(), subject)
     }
 
+    fn save_held(&mut self, last: bool) -> bool {
+        self.0.ports_mut().is_ok_and(|world| world.save_held(last))
+    }
+
+    fn attribute_value(&self, attribute: soulshale_abi::Key, value: f64) -> f64 {
+        soulshale_plugin_host::api::keys::name(attribute)
+            .and_then(|name| crate::entity_props::attribute_named(name).ok())
+            .map_or(value, |a| self.0.entities().limits.sanitize(a, value))
+    }
+
     fn may_lack(&self, subject: &Subject) -> bool {
         matches!(subject, Subject::Entity(_)) && self.0.entities().stand_in()
+    }
+
+    fn lacks_data(&self, subject: &Subject) -> bool {
+        lacks_data(Some(self.0.entities()), subject)
     }
 
     fn last_tick(
@@ -156,8 +185,9 @@ impl Owned for PluginWorld<'_> {
         crate::last_tick::visit(self.0.entities(), subject, visitor);
     }
 
-    fn wrote(&self, entity: soulshale_abi::Uuid) {
+    fn wrote(&mut self, entity: soulshale_abi::Uuid) {
         crate::last_tick::rewrite(self, entity);
+        self.0.entities_mut().touch(entity.to_u128());
     }
 
     fn write_behind(&self) -> Option<&WriteBehind> {
@@ -221,8 +251,11 @@ impl Owned for PluginWorld<'_> {
 }
 
 impl ReadWorld for LevelView<'_> {
-    fn held(&self, entity: u128) -> Option<&soulshale_game::hooks::HeldEntity> {
-        self.world.held.filter(|h| h.uuid == entity)
+    fn open_menu(&self, player: u128) -> Option<&soulshale_game::menu::ContainerMenu> {
+        match self.lent_ref(player) {
+            Some(lent) => lent.open_menu(),
+            None => self.menu_inventory(player)?.container.as_deref(),
+        }
     }
 
     fn lent_play(&self, player: u128) -> Option<&dyn LentPlay> {
@@ -275,6 +308,20 @@ impl ReadWorld for LevelView<'_> {
     }
 }
 
+impl LevelView<'_> {
+    /// The hooks of the own world of the player `subject` that uses a menu here
+    /// ([`Entities::guest_hooks`]).
+    fn guest_hooks(
+        &self,
+        subject: &Subject,
+    ) -> Option<&(dyn soulshale_game::hooks::GameHooks + Send)> {
+        let Subject::Entity(uuid) = subject else {
+            return None;
+        };
+        ReadWorld::entities(self).ok()?.guest_hooks(uuid.to_u128())
+    }
+}
+
 impl Owned for LevelView<'_> {
     fn handle(&self) -> WorldHandle {
         WorldHandle {
@@ -292,6 +339,44 @@ impl Owned for LevelView<'_> {
         // The acting player lent with its inventory (an event without its level) is its own.
         matches!(*subject, Subject::Entity(uuid) if self.player_inventory(uuid.to_u128()).is_some())
             || owns(self, self.handle(), subject)
+            || self.lends_guest(subject)
+    }
+
+    fn lends_guest(&self, subject: &Subject) -> bool {
+        self.guest_hooks(subject).is_some()
+    }
+
+    fn lacks_data(&self, subject: &Subject) -> bool {
+        lacks_data(ReadWorld::entities(self).ok(), subject)
+    }
+
+    fn writes_to(&self, subject: &Subject) -> Option<&WriteBehind> {
+        match self.guest_hooks(subject) {
+            Some(home) => home.plugin_writes()?.downcast_ref(),
+            None => self.write_behind(),
+        }
+    }
+
+    fn unreadable(&self) -> Option<&'static str> {
+        if self.level().is_err() {
+            return Some("the blocks");
+        }
+        let Ok(entities) = self.entities() else {
+            return Some("the entities");
+        };
+        let out = entities
+            .store
+            .ids()
+            .filter(|&id| entities.player_row(id).is_some() && entities.player(id).is_none());
+        for uuid in out.filter_map(|id| Some(entities.store.get(id)?.uuid())) {
+            if self.lent_attributes(uuid).is_none() {
+                return Some("the acting player");
+            }
+            if self.player_inventory(uuid).is_none() {
+                return Some("the acting player's inventory");
+            }
+        }
+        None
     }
 
     fn may_lack(&self, subject: &Subject) -> bool {
@@ -301,7 +386,8 @@ impl Owned for LevelView<'_> {
     fn owns_inventory_only(&self, subject: &Subject) -> bool {
         // A player between worlds whose landing lends its inventory: these entities do not
         // have it.
-        matches!(*subject, Subject::Entity(uuid) if self.player_inventory(uuid.to_u128()).is_some())
+        (matches!(*subject, Subject::Entity(uuid) if self.player_inventory(uuid.to_u128()).is_some())
+            || self.lends_guest(subject))
             && self.entities().is_ok()
             && !owns(self, self.handle(), subject)
     }
@@ -421,8 +507,11 @@ impl Owned for LevelView<'_> {
         }
     }
 
-    fn wrote(&self, entity: soulshale_abi::Uuid) {
+    fn wrote(&mut self, entity: soulshale_abi::Uuid) {
         crate::last_tick::rewrite(self, entity);
+        if let Ok(entities) = self.event_entities() {
+            entities.touch(entity.to_u128());
+        }
     }
 }
 

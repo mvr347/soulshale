@@ -174,9 +174,9 @@ fn a_network_id_finds_its_entity() {
     let player = ents.spawn_player(&ids, 1, at, Rotation::default(), data);
     let player = ents.store.get(player).expect("player").network_id().0;
     let item = ItemData::new(ItemStack::new(1, 1), 0, None, 0);
-    ents.spawn_item(NetworkId(9000), 2, at, Vec3::ZERO, 0.0, item);
+    ents.spawn_item(None, NetworkId(9000), 2, at, Vec3::ZERO, 0.0, item);
     let stacks = crate::items::Stacks::default();
-    let view = LevelView::new(HookWorld::entities(&level.entities), 0, 0, &stacks);
+    let view = LevelView::new(HookWorld::of(&level), 0, 0, &stacks);
     let world = WorldHandle {
         index: 0,
         generation: 0,
@@ -189,4 +189,83 @@ fn a_network_id_finds_its_entity() {
     assert_eq!(found(player), Some(1));
     assert_eq!(found(9000), Some(2));
     assert_eq!(found(9001), None);
+}
+
+/// `effects` lists each effect with the ones hidden behind it, and `add_effect` from the last to
+/// the first gives them back as they were.
+#[test]
+fn effects_are_read_with_the_hidden_ones_and_can_be_given_back() {
+    use soulshale_abi::entities::effect_flag::{AMBIENT, HIDE_ICON, HIDE_PARTICLES};
+    use soulshale_game::hooks::HookWorld;
+
+    let mut level = crate::test_level::flat_level();
+    let mut add = |kind: &str, uuid: u128, data: &str| {
+        let text = format!(r#"{{id:"{kind}",Pos:[0.5d,-59.0d,0.5d]{data}}}"#);
+        let data = parse_snbt(&text)
+            .expect("an entity")
+            .with("UUID", Tag::uuid(uuid));
+        assert!(level.load_entity(data));
+    };
+    let effects = r#",active_effects:[
+        {id:"minecraft:speed",amplifier:2b,duration:100,show_icon:1b,hidden_effect:
+            {amplifier:1b,duration:300,show_icon:0b,show_particles:0b,hidden_effect:
+                {duration:-1,ambient:1b,show_icon:1b}}},
+        {id:"minecraft:glowing",duration:40,show_icon:1b}]"#;
+    add(names::entity_type::PIG, 1, effects);
+    add(names::entity_type::PIG, 2, "");
+    add(names::entity_type::ARROW, 3, "");
+
+    let stacks = crate::items::Stacks::default();
+    let read = |level: &soulshale_game::level::Level, uuid| {
+        let mut found = Vec::new();
+        LevelView::new(HookWorld::of(level), 0, 0, &stacks)
+            .effects(Uuid::from_u128(uuid), &mut |e| found.push(*e))
+            .map(|()| found)
+            .map_err(|e| e.code)
+    };
+    let plain = |found: &[ActiveEffect]| -> Vec<_> {
+        let name = |e: &ActiveEffect| keys::require(e.effect).expect("an effect");
+        found
+            .iter()
+            .map(|e| (name(e), e.duration_ticks, e.amplifier, e.flags, e.hidden))
+            .collect()
+    };
+    let kept = read(&level, 1).expect("a pig");
+    let (speed, glowing) = ("minecraft:speed", "minecraft:glowing");
+    let expected = [
+        (speed, 100, 2, 0, 0),
+        (speed, 300, 1, HIDE_PARTICLES | HIDE_ICON, 1),
+        (speed, -1, 0, AMBIENT, 2),
+        (glowing, 40, 0, 0, 0),
+    ];
+    assert_eq!(plain(&kept), expected);
+    assert_eq!(read(&level, 2).map(|e| e.len()), Ok(0));
+    assert_eq!(
+        read(&level, 3).err(),
+        Some(soulshale_abi::status::INVALID_ARGUMENT)
+    );
+
+    let pig = level.entities.store.by_uuid(2).expect("a pig");
+    for e in kept.iter().rev() {
+        let spec = EffectSpec {
+            size: soulshale_abi::size_of::<EffectSpec>(),
+            effect: e.effect,
+            duration_ticks: e.duration_ticks,
+            amplifier: e.amplifier,
+            flags: e.flags,
+        };
+        let effect = entity_effects::effect_instance(&spec).expect("an effect");
+        assert!(soulshale_game::effect::add_in_level(
+            None, &mut level, pig, effect
+        ));
+    }
+    assert_eq!(plain(&read(&level, 2).expect("a pig")), expected);
+    let saved = |uuid| {
+        let view = LevelView::new(HookWorld::of(&level), 0, 0, &stacks);
+        let data = view.nbt(Uuid::from_u128(uuid)).expect("a pig");
+        let data = parse_snbt(&data).expect("its data");
+        data.get("active_effects").cloned()
+    };
+    assert!(saved(1).is_some());
+    assert_eq!(saved(1), saved(2), "both are saved alike");
 }

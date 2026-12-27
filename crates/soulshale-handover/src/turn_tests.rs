@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Rests, TURN, Window, lock};
 use crate::{Lend, Slot, away, back};
@@ -19,6 +19,7 @@ struct Readers {
     stop: Arc<AtomicBool>,
     /// The most lends of the owner that waited nested in each other.
     nested: Arc<AtomicU32>,
+    reads: Arc<AtomicU32>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -26,12 +27,15 @@ impl Readers {
     fn start(slot: &Arc<Slot<Reads>>, count: usize) -> std::io::Result<Readers> {
         let stop = Arc::new(AtomicBool::new(false));
         let nested = Arc::new(AtomicU32::new(0));
+        let reads = Arc::new(AtomicU32::new(0));
         let read = |_| {
             let (slot, stop, nested) = (Arc::clone(slot), Arc::clone(&stop), Arc::clone(&nested));
+            let reads = Arc::clone(&reads);
             soulshale_platform::thread::named("endless reader".into()).spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     let read = slot.call(false, |w, _| {
                         *w += 1;
+                        reads.fetch_add(1, Ordering::Relaxed);
                         let lender = slot.lease().and_then(|lease| lease.lender());
                         let depth = lender.map_or(0, |l| l.lending.load(Ordering::SeqCst));
                         nested.fetch_max(depth, Ordering::Relaxed);
@@ -46,8 +50,19 @@ impl Readers {
         Ok(Readers {
             stop,
             nested,
+            reads,
             threads,
         })
+    }
+
+    /// Waits until they read the world once more.
+    fn read_again(&self) {
+        let before = self.reads.load(Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.reads.load(Ordering::Relaxed) == before {
+            assert!(Instant::now() < deadline, "the readers get no turn");
+            std::thread::sleep(TURN);
+        }
     }
 
     /// Ends them; the slot must be closed or served no more.
@@ -65,6 +80,7 @@ impl Readers {
 /// thread does.
 #[test]
 fn an_owner_gets_to_its_other_work_while_threads_read_without_a_pause() {
+    const ROUNDS: u64 = if cfg!(miri) { 10 } else { 100 };
     for count in [1, 4] {
         let slot = Arc::new(Slot::<Reads>::new("a"));
         let (mailbox, messages) = mpsc::channel();
@@ -75,7 +91,7 @@ fn an_owner_gets_to_its_other_work_while_threads_read_without_a_pause() {
         let readers = Readers::start(&slot, count).expect("the readers");
         let (mut world, mut ticks, mut turns) = (0, 0, 0);
         mailbox.send("tick").expect("the mailbox");
-        while ticks < 100 || turns < 100 {
+        while ticks < ROUNDS || turns < ROUNDS {
             let message = messages.recv_timeout(Duration::from_secs(20));
             if message.expect("the readers wake the owner") == "tick" {
                 ticks += 1;
@@ -162,18 +178,20 @@ fn a_new_turn_between_ticks_ends_the_rests() {
 
 #[test]
 fn a_host_call_gets_its_open_world_back_from_threads_that_read_without_a_pause() {
+    const HOST_CALLS: usize = if cfg!(miri) { 10 } else { 200 };
     let slot = Arc::new(Slot::<Reads>::new("a"));
     let readers = Readers::start(&slot, 4).expect("the readers");
     let mut world = 0;
     slot.open(&mut world, true, || {
         away(|| {
-            for _ in 0..200 {
+            readers.read_again();
+            for _ in 0..HOST_CALLS {
                 let _host_call = back();
             }
-            std::thread::sleep(TURN);
+            readers.read_again();
             let _host_call = back();
         });
     });
     readers.end(&slot);
-    assert!(world > 0);
+    assert!(world > 1);
 }

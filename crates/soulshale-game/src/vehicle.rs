@@ -16,6 +16,7 @@ use soulshale_data::entity::EntityTypeId;
 use soulshale_data::names;
 use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds, NewEntity, Rotation};
 
+use crate::contact_inside::Movement;
 use crate::item::ItemStack;
 use crate::mob::{MobContext, is_water, physics};
 use crate::output::Effect;
@@ -114,7 +115,7 @@ impl BoatData {
 }
 
 /// Adds a boat (`EntityType.create` + `setInitialPos`).
-pub fn spawn_boat(
+pub fn make_boat(
     ents: &mut Entities,
     network_ids: &NetworkIds,
     uuid: u128,
@@ -131,7 +132,6 @@ pub fn spawn_boat(
     let network_id = new.network_id.0;
     let id = ents.spawn_with(new, |kinds, id| kinds.boats.push(id, data));
     ents.by_network_id.insert(network_id, id);
-    crate::gameplay_actions::added_to_world(ents, id);
     id
 }
 
@@ -425,6 +425,7 @@ pub fn tick_boat(
         return;
     }
     crate::mob::tame::tick_boat_leash(level, ents, env, id);
+    let mut moved = None;
     if controlled {
         // The rider's client moves the boat.
         if let Some(mut e) = ents.store.get_mut(id) {
@@ -442,7 +443,7 @@ pub fn tick_boat(
         }
         float_boat(level, ents, cx, id);
         let v = ents.store.get(id).map_or(Vec3::ZERO, |e| e.velocity());
-        move_boat(level, ents, env, cx, id, v);
+        moved = move_boat(level, ents, env, cx, id, v);
     }
     if dirty && let Some(mut e) = ents.store.get_mut(id) {
         e.mark_data_dirty();
@@ -477,10 +478,7 @@ pub fn tick_boat(
         let Some(e) = ents.store.get(id) else {
             break;
         };
-        let way = [crate::survival::inside::Movement::plain(
-            e.old_pos(),
-            e.pos(),
-        )];
+        let way = [way_of(moved, e.old_pos(), e.pos())];
         let dims = e.dims();
         crate::block::plate::for_each_inside(level, dims, &way, |pos| {
             cx.actions
@@ -523,7 +521,7 @@ pub fn tick_boat(
     // `applyEffectsFromBlocks()` twice (the second time along the whole way of the tick
     // again): the bubble columns, then `tickBubbleColumn`.
     for _ in 0..2 {
-        bubble_columns(level, ents, env, id);
+        bubble_columns(level, ents, env, id, moved);
     }
     tick_bubble_column(ents, env, id);
     paddle_sounds(level, ents, env, id);
@@ -625,14 +623,17 @@ fn paddle_sounds(level: &Level, ents: &mut Entities, env: &mut Env<'_>, id: Enti
 
 /// `BubbleColumnBlock.entityInside` (precise only) of the columns on the boat's way this tick:
 /// `AbstractBoat.onAboveBubbleColumn` at the top of a column, `onInsideBubbleColumn` below.
-fn bubble_columns(level: &Level, ents: &mut Entities, env: &mut Env<'_>, id: EntityId) {
+fn bubble_columns(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    id: EntityId,
+    moved: Option<Movement>,
+) {
     let Some(e) = ents.store.get(id) else {
         return;
     };
-    let way = [crate::survival::inside::Movement::plain(
-        e.old_pos(),
-        e.pos(),
-    )];
+    let way = [way_of(moved, e.old_pos(), e.pos())];
     let view = level.view();
     let walker = crate::survival::inside::Walker {
         blocks: &view,
@@ -783,7 +784,7 @@ fn board_nearby(
     let top = e.aabb().max_y;
     for o in near {
         let Some(m) = ents.mob(o) else {
-            push_vehicle(ents, id, o, bottom, top);
+            push_vehicle(level, ents, id, o, bottom, top);
             continue;
         };
         // `EntitySelector.pushableBy`: pushable mobs.
@@ -804,7 +805,7 @@ fn board_nearby(
             );
         if boards {
             // Bukkit's `VehicleEntityCollisionEvent` before it.
-            if crate::minecart::hooks::may_pick_up(Some(level), ents, id, o) {
+            if crate::minecart::hooks::may_pick_up(level, ents, id, o) {
                 crate::riding::start_riding(ents, env, o, id, false);
             }
         } else if ents.store.get(o).is_some_and(|e| e.aabb().min_y <= bottom)
@@ -812,7 +813,7 @@ fn board_nearby(
         {
             // `AbstractBoat.push(entity)`: only what is not above the boat's bottom, nothing
             // of the same vehicle (`Entity.push`).
-            push_apart(ents, id, o);
+            push_apart(level, ents, id, o);
         }
     }
 }
@@ -844,7 +845,14 @@ pub fn fluid_interaction_box(ents: &Entities, id: EntityId, aabb: Aabb) -> Optio
 /// `AbstractBoat.push(entity)` of the boats and minecarts next to the boat (both always
 /// `isPushable`): another boat when its bottom is below this one's top, a minecart when its
 /// bottom is not above this one's; nothing that carries the boat (`hasPassenger(this)`).
-fn push_vehicle(ents: &mut Entities, id: EntityId, other: EntityId, bottom: f64, top: f64) {
+fn push_vehicle(
+    level: &Level,
+    ents: &mut Entities,
+    id: EntityId,
+    other: EntityId,
+    bottom: f64,
+    top: f64,
+) {
     let boat = ents.boat(other).is_some();
     if !boat && ents.minecart(other).is_none() || ents.vehicle_of(id) == Some(other) {
         return;
@@ -854,15 +862,15 @@ fn push_vehicle(ents: &mut Entities, id: EntityId, other: EntityId, bottom: f64,
     };
     let pushes = if boat { min_y < top } else { min_y <= bottom };
     if pushes && crate::mob::root_vehicle(ents, other) != crate::mob::root_vehicle(ents, id) {
-        push_apart(ents, id, other);
+        push_apart(level, ents, id, other);
     }
 }
 
 /// `Entity.push(entity)` of a boat and a mob: both are pushed apart (5 % of the unit direction
 /// along the larger axis), unless they carry passengers.
-pub(crate) fn push_apart(ents: &mut Entities, boat: EntityId, other: EntityId) {
+pub(crate) fn push_apart(level: &Level, ents: &mut Entities, boat: EntityId, other: EntityId) {
     // Bukkit's `VehicleEntityCollisionEvent` before it.
-    if !crate::minecart::hooks::may_push(None, ents, boat, other) {
+    if !crate::minecart::hooks::may_push(level, ents, boat, other) {
         return;
     }
     let (Some(a), Some(b)) = (ents.store.get(boat), ents.store.get(other)) else {
@@ -969,7 +977,14 @@ fn float_boat(level: &Level, ents: &mut Entities, cx: &mut MobContext, id: Entit
     }
 }
 
-/// `move(MoverType.SELF, delta)` of a boat with `checkFallDamage`.
+/// The boat's way this tick: its own move, walked axis by axis, if nothing else moved it.
+fn way_of(moved: Option<Movement>, old_pos: Vec3, pos: Vec3) -> Movement {
+    moved
+        .filter(|m| m.from == old_pos && m.to == pos)
+        .unwrap_or_else(|| Movement::plain(old_pos, pos))
+}
+
+/// `move(MoverType.SELF, delta)` of a boat with `checkFallDamage`; the movement it records.
 fn move_boat(
     level: &Level,
     ents: &mut Entities,
@@ -977,10 +992,8 @@ fn move_boat(
     cx: &mut MobContext,
     id: EntityId,
     delta: Vec3,
-) {
-    let Some(e) = ents.store.get(id) else {
-        return;
-    };
+) -> Option<Movement> {
+    let e = ents.store.get(id)?;
     let aabb = e.aabb();
     let on_ground = e.flags().contains(EntityFlags::ON_GROUND);
     let pos = e.pos();
@@ -1084,6 +1097,11 @@ fn move_boat(
         );
     }
     crate::mob::steps::boat_steps(level, ents, env, id, (new_pos, movement, landed));
+    Some(Movement {
+        from: pos,
+        to: new_pos,
+        original: Some(delta),
+    })
 }
 
 /// The fall part of the boat's first `applyEffectsFromBlocks()`: the height moved this tick
@@ -1160,7 +1178,9 @@ pub fn hurt_boat(
     let destroy = !creative && b.damage > 40.0;
     // Bukkit's `VehicleDestroyEvent`: cancelled, it stays with the most damage that does not
     // break it at once.
-    if (destroy || creative) && !crate::minecart::hooks::destroy(ents, env, id, &source, amount) {
+    if (destroy || creative)
+        && !crate::minecart::hooks::destroy(ents, env, id, &source, amount, true)
+    {
         if let Some(b) = ents.boat_mut(id) {
             b.damage = 40.0;
         }
@@ -1171,7 +1191,7 @@ pub fn hurt_boat(
         return true;
     }
     let Some(b) = ents.boat_mut(id) else {
-        return false;
+        return true;
     };
     // `AbstractChestBoat.destroy` → `chestVehicleDestroyed`: a player breaking it angers
     // piglins.

@@ -17,6 +17,7 @@ use soulshale_abi::{
 use soulshale_base::Vec3;
 use soulshale_game::advancements::Grant;
 use soulshale_game::player::PacketSink;
+use soulshale_game::presence::may_see;
 use soulshale_plugin_host::Text;
 use soulshale_plugin_host::api::{Caller, Error, PlayersGlobal, PlayersRead, PlayersWrite, Result};
 use soulshale_protocol::packets::play::clientbound::{
@@ -195,6 +196,17 @@ fn position_of(
     })
 }
 
+/// The times a title sets; `None` when all are negative: the client keeps those it has.
+fn title_times(title: &TitleSpec) -> Option<SetTitlesAnimation> {
+    let times = [title.fade_in_ticks, title.stay_ticks, title.fade_out_ticks];
+    let [fade_in, stay, fade_out] = times;
+    times.iter().any(|t| *t >= 0).then_some(SetTitlesAnimation {
+        fade_in,
+        stay,
+        fade_out,
+    })
+}
+
 impl PlayersGlobal for Services {
     fn position(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<PlayerPosition> {
         let global = self
@@ -251,6 +263,19 @@ impl PlayersGlobal for Services {
             .ok_or_else(|| {
                 Error::not_found("the viewer or the entity is no online player; read the entity's VISIBLE_BY_DEFAULT")
             })
+    }
+
+    fn told_by_others(&self, caller: &Caller<'_>, viewer: AbiUuid, entity: AbiUuid) -> Result<i32> {
+        self.running()
+            .and_then(|global| {
+                let players = &global.parts().roster.players;
+                players.with(Uuid(viewer.to_u128()), |p| {
+                    let entity = entity.to_u128();
+                    p.presence.told_by_others(entity, caller.plugin_number())
+                })
+            })
+            .map(|told| told.map_or(-1, i32::from))
+            .ok_or_else(|| Error::not_found("the player is not online"))
     }
 
     fn hidden_from(
@@ -469,11 +494,9 @@ impl PlayersGlobal for Services {
         };
         let (main, subtitle) = (part(title.title)?, part(title.subtitle)?);
         let sink = self.sink(player)?;
-        sink.send(&SetTitlesAnimation {
-            fade_in: title.fade_in_ticks,
-            stay: title.stay_ticks,
-            fade_out: title.fade_out_ticks,
-        });
+        if let Some(times) = title_times(title) {
+            sink.send(&times);
+        }
         if let Some(subtitle) = subtitle {
             sink.send(&SetSubtitleText {
                 text: component(subtitle),
@@ -549,9 +572,10 @@ impl PlayersGlobal for Services {
         let world = u32::from(entry.world.0);
         if let Some(reason) = super::player_kick(
             &global.plugin().plugins,
-            world,
+            (world, soulshale_plugin_host::EventWorlds::Own(None)),
             player.to_u128(),
             component(reason),
+            soulshale_abi::events::kick_cause::PLUGIN,
         ) {
             entry.sink.kick(reason);
         }
@@ -681,6 +705,23 @@ impl PlayersGlobal for Services {
         super::profiles::lookup_profile(self, caller.may_wait(), name, id, flags)
     }
 
+    fn compass_target(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<Location> {
+        super::player_views::compass_target(self, player.to_u128())
+    }
+
+    fn set_compass_target(
+        &self,
+        _caller: &Caller<'_>,
+        player: AbiUuid,
+        to: &Location,
+    ) -> Result<()> {
+        super::player_views::set_compass_target(self, player.to_u128(), to)
+    }
+
+    fn reset_compass_target(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<()> {
+        super::player_views::reset_compass_target(self, player.to_u128())
+    }
+
     fn play_times(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<PlayTimes> {
         let player = player.to_u128();
         let times = self
@@ -704,6 +745,7 @@ impl PlayersGlobal for Services {
     fn save_data(&self, _caller: &Caller<'_>, player: AbiUuid, mut nbt: &[u8]) -> Result<()> {
         let root =
             soulshale_nbt::read::read_named(&mut nbt, &mut soulshale_nbt::read::Budget::file())
+                .map(super::items::own_commands)
                 .map_err(|_| Error::invalid("the data is no NBT compound"))?;
         let global = self.live()?;
         let player = Uuid(player.to_u128());
@@ -904,6 +946,33 @@ fn stat(name: &str) -> Result<soulshale_game::stats::Stat> {
         .ok_or_else(|| Error::not_found("unknown statistic"))
 }
 
+/// The names the SDK and the ABI give as examples of a statistic are ones the server knows.
+#[cfg(test)]
+#[test]
+fn the_documented_statistics_exist() {
+    let docs = [
+        (include_str!("../../soulshale-plugin/src/player.rs"), 2),
+        (include_str!("../../soulshale-abi/src/players.rs"), 1),
+        (include_str!("../../soulshale-abi/src/events/player.rs"), 1),
+    ];
+    for (text, at_least) in docs {
+        let comments = text.lines().filter(|l| l.trim_start().starts_with("///"));
+        let names: Vec<&str> = comments
+            .flat_map(|l| l.split('`').skip(1).step_by(2))
+            .filter(|name| {
+                let kind = name.trim_start_matches("minecraft");
+                [".custom", ":custom", ".mined", ":mined"]
+                    .iter()
+                    .any(|k| kind.starts_with(k))
+            })
+            .collect();
+        assert!(names.len() >= at_least, "{names:?}");
+        for name in names {
+            assert!(stat(name).is_ok(), "{name}");
+        }
+    }
+}
+
 /// A statistic of a player of this world.
 pub(super) fn statistic(w: &impl ReadWorld, player: u128, name: &str) -> Result<i32> {
     let stat = stat(name)?;
@@ -976,14 +1045,16 @@ fn open_merchant(w: &mut PluginWorld<'_>, player: u128, merchant: u128, force: b
     })
 }
 
-/// `Player.hideEntity` / `showEntity`: what this player is told about the entity, dropped when
-/// its default already says so. Hidden, it leaves the player's client at once, a player also
-/// its tab list; shown, it comes back with the next tracker update.
+/// `Player.hideEntity` / `showEntity`: the calling plugin's vote on whether this player sees the
+/// entity, `hidden` of `None` to take it back. A hide is kept whatever the default, which another
+/// plugin may change; a show of what is seen by default only ends the hide. Hidden, the entity
+/// leaves the player's client at once, a player also its tab list; shown by every plugin, it comes
+/// back with the next tracker update.
 pub(super) fn set_entity_hidden(
     w: &mut PluginWorld<'_>,
     player: u128,
     entity: u128,
-    hidden: bool,
+    hidden: Option<bool>,
 ) -> Result<()> {
     w.0.ports()?;
     let entities = w.0.entities_mut();
@@ -1011,9 +1082,17 @@ pub(super) fn set_entity_hidden(
             .map(|(_, p)| p.hidden_by_default())
     };
     let by_default = here.or_else(elsewhere);
-    let told = (by_default != Some(hidden)).then_some(!hidden);
+    let vote =
+        (hidden.map(|hidden| !hidden)).filter(|&visible| !visible || by_default != Some(false));
+    let plugin = soulshale_plugin_host::api::calling_plugin_number();
     let mut kept = true;
-    let tab = players.change_sight(entity, |_| kept = presence.tell(entity, told));
+    let tab = players.change_sight(entity, |_| {
+        // Under the list's lock: a plugin that stops after this look takes the vote back
+        // (`plugin_disabled`).
+        if !soulshale_plugin_host::api::calling_build_stopped() {
+            kept = presence.tell(entity, plugin, vote);
+        }
+    });
     if !kept {
         return Err(Error::invalid("too many hidden entities"));
     }
@@ -1022,11 +1101,34 @@ pub(super) fn set_entity_hidden(
         e.set_flags(EntityFlags::VIEW_FILTERED, presence.has_told());
     }
     // The entity leaves the client before its tab list entry, as on Paper.
-    if let Some(target) = target.filter(|_| hidden) {
+    let sees = may_see(presence.told(entity), by_default == Some(true));
+    if let Some(target) = target.filter(|_| hidden != Some(false) && !sees) {
         w.0.ports_mut()?.stop_showing(id, target);
     }
     tab.send();
     Ok(())
+}
+
+/// A disabled plugin's votes go: the players see again what only it hid, and no longer what only
+/// it showed. The entities follow with the next tracker update.
+pub(super) fn plugin_disabled(global: &dyn crate::PluginFrame, plugin: u32) {
+    let players = &global.parts().roster.players;
+    let (tabs, viewers) = players.withdraw_sight(plugin);
+    for tab in tabs {
+        tab.send();
+    }
+    for viewer in viewers {
+        let Some(world) = players.world_of(viewer) else {
+            continue;
+        };
+        global.run_in_world(world, move |w| {
+            let entities = w.entities_mut();
+            let id = entities.player_by_uuid(viewer.0);
+            if let Some(p) = id.and_then(|id| entities.player_mut(id)) {
+                p.connection.movement.chunk_move = true;
+            }
+        });
+    }
 }
 
 /// `/advancement (grant|revoke) <player> only <advancement> [<criterion>]`, with the rewards
@@ -1101,13 +1203,15 @@ macro_rules! players_read {
         impl PlayersRead for $ty {
             fn spectator_target(&self, player: AbiUuid) -> Result<AbiUuid> {
                 let entities = self.entities()?;
-                entities
+                let of = entities
                     .player_by_uuid(player.to_u128())
                     .and_then(|id| entities.player(id))
-                    .and_then(|p| p.connection.camera)
+                    .ok_or_else(|| Error::not_found("no such player in this world"))?;
+                of.connection
+                    .camera
                     .and_then(|id| entities.store.get(id))
                     .map(|e| AbiUuid::from_u128(e.uuid()))
-                    .ok_or_else(|| Error::not_found("no spectator target"))
+                    .ok_or_else(|| Error::has_none("no spectator target"))
             }
 
             fn state(&self, player: AbiUuid) -> Result<PlayerState> {
@@ -1191,7 +1295,11 @@ impl PlayersWrite for PluginWorld<'_> {
     }
 
     fn set_entity_hidden(&mut self, player: AbiUuid, entity: AbiUuid, hidden: bool) -> Result<()> {
-        set_entity_hidden(self, player.to_u128(), entity.to_u128(), hidden)
+        set_entity_hidden(self, player.to_u128(), entity.to_u128(), Some(hidden))
+    }
+
+    fn clear_entity_hidden(&mut self, player: AbiUuid, entity: AbiUuid) -> Result<()> {
+        set_entity_hidden(self, player.to_u128(), entity.to_u128(), None)
     }
 
     fn load_data(&mut self, player: AbiUuid) -> Result<()> {
@@ -1277,5 +1385,37 @@ impl PlayersWrite for LevelView<'_> {
         }
         stats.set(stat(name)?, value);
         Ok(())
+    }
+
+    fn open_merchant(&mut self, player: AbiUuid, merchant: AbiUuid, force: bool) -> Result<()> {
+        self.standing(|w| w.open_merchant(player, merchant, force))
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    /// All three times negative: none are sent. One that is set sends all of them, as before.
+    #[test]
+    fn a_title_without_times_sends_none() {
+        let times = |fade_in_ticks, stay_ticks, fade_out_ticks| {
+            let text = soulshale_abi::Text {
+                text: soulshale_abi::Str::EMPTY,
+                format: 0,
+            };
+            title_times(&TitleSpec {
+                size: soulshale_abi::size_of::<TitleSpec>(),
+                title: text,
+                subtitle: text,
+                fade_in_ticks,
+                stay_ticks,
+                fade_out_ticks,
+            })
+            .map(|t| (t.fade_in, t.stay, t.fade_out))
+        };
+        assert_eq!(times(-1, -1, -1), None);
+        assert_eq!(times(0, 0, 0), Some((0, 0, 0)));
+        assert_eq!(times(-1, 40, -1), Some((-1, 40, -1)));
     }
 }

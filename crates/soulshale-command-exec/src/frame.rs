@@ -181,9 +181,25 @@ pub trait CommandFrame: Send + Sync + 'static {
         to: soulshale_config::GameMode,
     ) -> bool;
 
+    /// Bukkit's `PlayerSpawnChangeEvent`: whether the respawn point of `player`, who is in the
+    /// world `at`, may be set; handlers change it and read that world.
+    fn spawn_change(
+        &self,
+        at: (WorldId, &Level),
+        player: u128,
+        change: &mut soulshale_game::hooks::SpawnChange,
+    ) -> bool;
+
     /// Bukkit's `PlayerKickEvent`: the reason to kick with, `None` when a plugin kept the
-    /// player.
-    fn player_kick(&self, world: WorldId, player: u128, reason: Component) -> Option<Component>;
+    /// player. `cause`: a `soulshale_abi::events::kick_cause`; `level`: the player's level when
+    /// the command has it at hand, which the handlers read and change as a plugin's command does.
+    fn player_kick(
+        &self,
+        at: (WorldId, Option<&mut Level>),
+        player: u128,
+        reason: Component,
+        cause: u32,
+    ) -> Option<Component>;
 
     /// Bukkit's `UnknownCommandEvent`; `at`: the level and world the command runs in, which
     /// the handlers read; `from`: the player and the id of the RCON answer (0: none).
@@ -197,24 +213,25 @@ pub trait CommandFrame: Send + Sync + 'static {
 
     /// Bukkit's `ServerCommandEvent`/`RemoteServerCommandEvent` (`sender`:
     /// `soulshale_abi::events::command_sender`; `from`: the RCON client's address and the id
-    /// of its answer): the line that runs, `None` when cancelled.
+    /// of its answer): the line that runs and whether a sandboxed plugin put it there, `None`
+    /// when cancelled.
     fn server_command<'a>(
         &self,
         sender: u32,
         from: (&str, u64),
         command: &'a str,
-    ) -> Option<Cow<'a, str>>;
+    ) -> Option<(Cow<'a, str>, bool)>;
 
     /// Paper's `ServerCommandEvent` of a command block or command block minecart in `world`,
     /// whose level the handlers read: `pos` the block's corner or the minecart's position,
-    /// `minecart` its UUID (0 for a block). The line that runs, `None` when cancelled.
+    /// `minecart` its UUID (0 for a block). Answers like [`Self::server_command`].
     fn block_command<'a>(
         &self,
         _at: (&Level, WorldId),
         _sender: (soulshale_base::Vec3, u128),
         command: &'a str,
-    ) -> Option<Cow<'a, str>> {
-        Some(Cow::Borrowed(command))
+    ) -> Option<(Cow<'a, str>, bool)> {
+        Some((Cow::Borrowed(command), false))
     }
 
     /// Paper's `AsyncChatCommandDecorateEvent` of the `message` a command sends as `player`, in the
@@ -237,6 +254,11 @@ pub trait CommandFrame: Send + Sync + 'static {
         name: &str,
         command: &str,
     ) -> soulshale_plugin_host::TextDecision;
+
+    /// Whether the plugin command `command` manages sandboxed plugins: none of them may run it.
+    fn manages_sandbox(&self, _command: u64) -> bool {
+        false
+    }
 
     /// Runs the plugin command `command` with the command's world lent whole: its result,
     /// `None` when it failed.

@@ -64,8 +64,9 @@ decl! {
             pub format: u32,
             /// The world's view distance in chunks.
             pub view_distance: i32,
-            /// Non-zero when a plugin generator makes its chunks: it may not make removed chunks
-            /// the same way again, so the server removes none ([`Trim::generator`]).
+            /// Non-zero when a plugin generator makes its chunks ([`Trim::generator`]): it may not
+            /// make removed chunks the same way again, so the server removes none, except the ones
+            /// the generator's own plugin chooses ([`Trim::remove_chosen`]).
             pub plugin_generator: Bool,
             /// Bytes free on the disk of the undo stores; `u64::MAX` when the system does not
             /// tell.
@@ -163,13 +164,18 @@ interface! {
     /// and waits for the world's owner): call it from a thread of the plugin's own, never from
     /// a callback. The undo stores are `trim/` in the server folder, one folder per trim with
     /// the plugin's `run.json` (written through [`Trim::run_write`]) and the records the
-    /// server wrote. Worlds whose chunks a plugin generator makes are refused with
-    /// [`status::UNSUPPORTED`].
-    pub interface Trim = "soulshale.trim" (1, 1), export soulshale_trim {
+    /// server wrote. [`Trim::run_create`], [`Trim::remove`] and [`Trim::remove_chosen`] answer
+    /// [`status::UNSUPPORTED`] for worlds whose chunks a plugin generator makes. Since 1.2 the
+    /// plugin that registered the generator, by name or in the `chunk-generator` slot, may use
+    /// the first and the last there, while the generator is neither missing nor failed;
+    /// `bukkit:` generators stay refused.
+    pub interface Trim = "soulshale.trim" (1, 2), export soulshale_trim {
         /// Facts about a world for a trim.
         fn world(plugin: PluginId, world: WorldHandle) -> TrimWorld [global];
         /// The id of the plugin generator that makes the world's chunks; empty for the
-        /// server's own generation.
+        /// server's own generation. `chunk-generator:<plugin id>` for the plugin that fills the
+        /// `chunk-generator` slot, in the worlds it generates; servers up to 0.1.0-beta.39 answer
+        /// empty there.
         fn generator(plugin: PluginId, world: WorldHandle) -> Str [global];
         /// The world's dimension key, e.g. `minecraft:overworld` (it names the world's undo
         /// stores).
@@ -242,6 +248,9 @@ interface! {
         /// [`trim_keep::MISSING`] or [`trim_keep::UNREADABLE`]. It has no meaning when
         /// [`TrimRemoved::gone`] is set: the chunks may be in the world, in the undo store or in
         /// both.
+        ///
+        /// Since 1.2 also in a world whose generator the calling plugin registered: the generator
+        /// makes the chunks again, so it must know what belongs there ([`Trim`]).
         ///
         /// The server asks nobody: a command that calls this needs a permission of its own and a
         /// confirmation that shows the number of chunks. Beds, last positions of players, lit

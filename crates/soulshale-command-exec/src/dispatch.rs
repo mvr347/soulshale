@@ -337,7 +337,7 @@ pub fn execute(
                 Some(message) => resolve_message(env, source, message)?,
                 None => Component::translatable("multiplayer.disconnect.kicked", vec![]),
             };
-            Ok(exec::kick(source, global, &targets, &reason))
+            Ok(exec::kick(source, env, &targets, &reason))
         }
         CommandId::List => Ok(exec::list(source, global, false)),
         CommandId::ListUuids => Ok(exec::list(source, global, true)),
@@ -419,18 +419,20 @@ pub fn execute(
         CommandId::SaveOff => exec::save_switch(source, global, false),
         CommandId::SaveOn => exec::save_switch(source, global, true),
         CommandId::Stop => Ok(exec::stop(source, global, env.frame)),
-        CommandId::WhitelistOn => exec::whitelist_switch(source, global, true),
-        CommandId::WhitelistOff => exec::whitelist_switch(source, global, false),
+        CommandId::WhitelistOn | CommandId::WhitelistOff => {
+            let on = parsed.command == CommandId::WhitelistOn;
+            exec::whitelist_switch(source, env, on)
+        }
         CommandId::WhitelistList => Ok(exec::whitelist_list(source, global)),
         CommandId::WhitelistAdd => {
             let profiles = profiles(env, source, parsed)?;
-            exec::whitelist_change(source, global, &profiles, true)
+            exec::whitelist_change(source, env, &profiles, true)
         }
         CommandId::WhitelistRemove => {
             let profiles = profiles(env, source, parsed)?;
-            exec::whitelist_change(source, global, &profiles, false)
+            exec::whitelist_change(source, env, &profiles, false)
         }
-        CommandId::WhitelistReload => Ok(exec::whitelist_reload(source, global, env.frame)),
+        CommandId::WhitelistReload => Ok(exec::whitelist_reload(source, env)),
         CommandId::Execute(ExecuteOp::Test { condition, unless }) => {
             super::execute::run_condition(condition, unless, &parsed.args, source, env)
         }
@@ -924,13 +926,23 @@ fn plugin_command(
     parsed: &Parsed<CommandId>,
     command: u64,
 ) -> Result<i32, CommandError> {
+    if source.sandboxed && env.frame.manages_sandbox(command) {
+        return Err(CommandError::new(
+            "%s",
+            vec![soulshale_command::Arg::Component(Box::new(
+                crate::soulshale_help::t(
+                    "sandboxed",
+                    "A WebAssembly plugin cannot run this command.",
+                    vec![],
+                ),
+            ))],
+        ));
+    }
     let args = plugin_args(Some(env), source, &parsed.args, &parsed.input)?;
     let sender = source.plugin_sender();
-    soulshale_plugin_host::api::run_sandboxed(source.sandboxed, || {
-        env.frame
-            .plugin_command(env.level, env.world, command, &sender, &parsed.input, &args)
-    })
-    .ok_or_else(|| CommandError::new("command.failed", vec![]))
+    env.frame
+        .plugin_command(env.level, env.world, command, &sender, &parsed.input, &args)
+        .ok_or_else(|| CommandError::new("command.failed", vec![]))
 }
 
 /// The result of a command `execute` already dispatched: never reached, kept for an exhaustive

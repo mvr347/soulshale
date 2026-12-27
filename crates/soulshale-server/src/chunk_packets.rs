@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use soulshale_base::ChunkPos;
 use soulshale_base::hash::{FxHashMap, FxHashSet};
+use soulshale_chunk::packet::SectionMask;
 use soulshale_game::level::{ChunkTag as BlockEntityTag, add_stored_chunk_tags, chunk_tags_wire};
 use soulshale_game::player::{ChunkSource, PacketSink, PlayerChunks};
 use soulshale_protocol::packets::play::clientbound::LevelChunkWithLight;
@@ -49,6 +50,9 @@ pub(crate) struct ChunkPackets {
     /// The [`Chunks::light_stamp`] of cached packets encoded while their chunk had a light
     /// change not broadcast yet.
     stamps: RefCell<FxHashMap<ChunkPos, u64>>,
+    /// The layers left out of cached packets ([`Chunks::packet_leaves_out`]) and the
+    /// [`Chunks::light_round`] they were encoded in.
+    left_out: RefCell<FxHashMap<ChunkPos, (SectionMask, u64)>>,
     /// `performance.chunks.fast-view-fill`: chunks go out once full, not once they tick.
     when_full: bool,
     /// `performance.chunks.trim-block-entities`.
@@ -65,6 +69,7 @@ impl ChunkPackets {
         *self.cache.get_mut() = FxHashMap::default();
         *self.reused.get_mut() = Reused::default();
         *self.stamps.get_mut() = FxHashMap::default();
+        *self.left_out.get_mut() = FxHashMap::default();
         self.recompressing = None;
         self.changes.shrink_to_fit();
         self.pre.get_mut().clear();
@@ -191,6 +196,16 @@ impl ChunkPackets {
         }
     }
 
+    /// The light layers left out of chunk packets since the light last settled, with the chunks
+    /// and the light round of the packets: the light of the changes up to it is to go out
+    /// ([`crate::world_updates::WorldUpdates::owe_light`]).
+    pub(crate) fn left_out(&mut self) -> impl Iterator<Item = (ChunkPos, SectionMask, u64)> + '_ {
+        self.left_out
+            .get_mut()
+            .iter()
+            .map(|(&pos, &(layers, round))| (pos, layers, round))
+    }
+
     /// Drops the packets of changed and unloaded chunks. With Anti-Xray, the masked blocks
     /// around changed blocks are added to `changed` (the tick's block updates), and changes at a
     /// chunk border also drop the neighbour's packet (its blocks may now be exposed).
@@ -208,6 +223,18 @@ impl ChunkPackets {
         }
         // Every stamp belonged to a change taken now: its packet left the cache above.
         self.stamps.get_mut().clear();
+        // Packets with layers left out are only for the time until the light is computed, of
+        // the changes before them: next to a redstone clock some light is always to come.
+        let left_out = self.left_out.get_mut();
+        left_out.retain(|&pos, &mut (_, round)| {
+            let waits = |since| since <= round;
+            let keep = cache.contains_key(&pos) && chunks.relight_since(pos).is_some_and(waits);
+            if !keep {
+                cache.remove(&pos);
+                pre.drop_chunk(pos);
+            }
+            keep
+        });
         let blocks = &mut self.changes;
         chunks.take_block_changes(blocks);
         // A batch changes many blocks of a chunk one after the other.
@@ -217,6 +244,17 @@ impl ChunkPackets {
                 last = Some(chunk);
                 cache.remove(&chunk);
                 pre.drop_chunk(chunk);
+                // Its blocks may have kept light layers of the chunks around, or do now.
+                if !cache.is_empty() && chunks.light_queued(chunk) {
+                    for i in 0..9 {
+                        let at = ChunkPos::new(chunk.x + i % 3 - 1, chunk.z + i / 3 - 1);
+                        let had = || left_out.get(&at).map_or_else(Default::default, |o| o.0);
+                        if cache.contains_key(&at) && chunks.packet_leaves_out(at) != had() {
+                            cache.remove(&at);
+                            pre.drop_chunk(at);
+                        }
+                    }
+                }
             }
         }
         if let Some(anti_xray) = &self.anti_xray {
@@ -310,6 +348,7 @@ impl ChunkPackets {
             encoder: self.encoder(chunks, block_entities),
             cache: &self.cache,
             stamps: &self.stamps,
+            left_out: &self.left_out,
             encoded: &self.encoded,
             reused: (self.recompress_level > 0).then_some(&self.reused),
             pre: &self.pre,
@@ -413,6 +452,11 @@ impl ChunkPackets {
                 let stamp = chunks.light_stamp(pos);
                 if stamp != 0 {
                     stamps.insert(pos, stamp);
+                }
+                let layers = chunks.packet_leaves_out(pos);
+                if !layers.is_empty() {
+                    let round = chunks.light_round();
+                    self.left_out.get_mut().insert(pos, (layers, round));
                 }
                 fresh.insert(pos);
             }
@@ -606,10 +650,13 @@ impl Encoder<'_> {
                 }
             });
         }
+        let layers = self.chunks.packet_leaves_out(pos);
+        let light = (!layers.is_empty()).then(|| chunk.chunk.light().without_layers(&layers));
+        let sections = masked.as_deref().unwrap_or(chunk.chunk.sections());
         Some(encode_packet(
             pos,
             &chunk.chunk,
-            masked.as_deref().unwrap_or(chunk.chunk.sections()),
+            (sections, light.as_ref().unwrap_or(chunk.chunk.light())),
             &mut tags,
             self.trim_block_entities,
         ))
@@ -622,11 +669,15 @@ impl Encoder<'_> {
 }
 
 /// The `level_chunk_with_light` packet of `chunk` with `sections` (the chunk's, or masked
-/// copies) and the block entities `tags`; reads nothing of the world.
+/// copies), `light` (the chunk's, or without some layers) and the block entities `tags`; reads
+/// nothing of the world.
 fn encode_packet(
     pos: ChunkPos,
     chunk: &soulshale_chunk::Chunk,
-    sections: &[Arc<soulshale_chunk::Section>],
+    (sections, light): (
+        &[Arc<soulshale_chunk::Section>],
+        &soulshale_chunk::light::ChunkLight,
+    ),
     tags: &mut [BlockEntityTag],
     trim_block_entities: bool,
 ) -> Arc<SharedPacket> {
@@ -641,7 +692,7 @@ fn encode_packet(
         pos.x,
         pos.z,
         chunk,
-        sections,
+        (sections, light),
         &block_entities,
     );
     Arc::new(SharedPacket::new(body))
@@ -652,6 +703,8 @@ pub(crate) struct WorldChunkSource<'a> {
     encoder: Encoder<'a>,
     cache: &'a RefCell<FxHashMap<ChunkPos, Arc<SharedPacket>>>,
     stamps: &'a RefCell<FxHashMap<ChunkPos, u64>>,
+    /// [`ChunkPackets::left_out`].
+    left_out: &'a RefCell<FxHashMap<ChunkPos, (SectionMask, u64)>>,
     /// [`ChunkPackets::encoded`].
     encoded: &'a RefCell<Vec<ChunkPos>>,
     /// [`ChunkPackets::reused`], `None` without recompression.
@@ -667,6 +720,10 @@ impl ChunkSource for WorldChunkSource<'_> {
 
     fn light_stamp(&self, pos: ChunkPos) -> u64 {
         self.stamps.borrow().get(&pos).copied().unwrap_or(0)
+    }
+
+    fn light_to_come(&self, pos: ChunkPos) -> Option<u64> {
+        self.encoder.chunks.light_to_come(pos)
     }
 
     fn chunk_packet(&self, pos: ChunkPos) -> Option<Arc<SharedPacket>> {
@@ -709,6 +766,11 @@ impl WorldChunkSource<'_> {
         if stamp != 0 {
             self.stamps.borrow_mut().insert(pos, stamp);
         }
+        let layers = self.encoder.chunks.packet_leaves_out(pos);
+        if !layers.is_empty() {
+            let round = self.encoder.chunks.light_round();
+            self.left_out.borrow_mut().insert(pos, (layers, round));
+        }
         Some(packet)
     }
 }
@@ -728,6 +790,10 @@ impl ChunkSource for Frozen<'_> {
 
     fn light_stamp(&self, pos: ChunkPos) -> u64 {
         self.stamps.get(&pos).copied().unwrap_or(0)
+    }
+
+    fn light_to_come(&self, pos: ChunkPos) -> Option<u64> {
+        self.encoder.chunks.light_to_come(pos)
     }
 
     fn chunk_packet(&self, pos: ChunkPos) -> Option<Arc<SharedPacket>> {

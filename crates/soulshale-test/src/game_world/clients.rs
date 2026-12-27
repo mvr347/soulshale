@@ -57,9 +57,8 @@ impl GameWorld {
             .iter_mut()
             .find(|c| c.id == id)
             .ok_or("packets need a client player (`\"client\": true`)")?;
-        client.seq += 1;
         let inbound = soulshale_protocol::Inbound {
-            seq: client.seq,
+            seq: soulshale_platform::time::monotonic_nanos(),
             packet,
         };
         if client.tx.try_send(inbound) {
@@ -330,7 +329,9 @@ impl GameWorld {
                 );
             }
             for (player, input) in inputs {
-                soulshale_server::player_vehicle_input(level, ents, env, cx, player, input);
+                let asked =
+                    soulshale_server::player_vehicle_input(level, ents, env, cx, player, input);
+                debug_assert!(asked.is_none(), "no plugins listen here");
             }
         });
         self.apply_actions();

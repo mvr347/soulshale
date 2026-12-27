@@ -160,7 +160,7 @@ fn break_part(level: &mut Level, dragon: EntityId, mut blocks: Vec<BlockPos>, ef
     let mut destroyed = false;
     for pos in blocks {
         destroyed |= if radius > 0.0 {
-            remove_with_drops(level, pos, radius)
+            remove_with_drops(level, pos, radius, dragon)
         } else {
             level.remove_block(pos, false)
         };
@@ -171,9 +171,12 @@ fn break_part(level: &mut Level, dragon: EntityId, mut blocks: Vec<BlockPos>, ef
 }
 
 /// `removeBlock` with the drops of a block a plugin gave a radius for; TNT is primed instead.
-fn remove_with_drops(level: &mut Level, pos: BlockPos, radius: f32) -> bool {
+fn remove_with_drops(level: &mut Level, pos: BlockPos, radius: f32, dragon: EntityId) -> bool {
     let state = level.block(pos);
     if state.is(ids::TNT) {
+        if !tnt::may_explode(level, pos, None, Some(dragon), pos) {
+            return false;
+        }
         let removed = level.remove_block(pos, false);
         tnt::was_exploded(level, pos, None);
         return removed;

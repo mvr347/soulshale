@@ -15,8 +15,8 @@ use soulshale_data::registry::qualify;
 use soulshale_nbt::{Compound, List, Tag};
 
 use super::{Kind, MobData};
-use crate::effect::Operation;
 use crate::effect::attribute::{Attribute, Modifier};
+use crate::effect::{MobEffect, Operation};
 pub use crate::entity_nbt::*;
 
 pub use crate::state::mob::entity_nbt::{NbtAttribute, NbtAttributes};
@@ -68,20 +68,31 @@ fn read_modifier(attribute: Attribute, tag: &Tag) -> Option<Modifier> {
     })
 }
 
-/// Whether a mob effect gives this modifier: it comes and goes with the entity's active effects
-/// ([`crate::effect::ActiveEffects::save_modifiers`]), so a saved one is not kept by itself.
+/// Whether `effect` gives this modifier.
+fn gives(effect: MobEffect, x: &Modifier) -> bool {
+    let given = effect.info().modifiers;
+    given
+        .iter()
+        .any(|t| t.attribute == x.attribute && t.id == &*x.id)
+}
+
+/// Whether a mob effect gives this modifier: it goes with the effect, so it is kept with the
+/// entity's effects ([`crate::effect::ActiveEffects::save_modifiers`]) and not by itself.
 fn of_effect(x: &Modifier) -> bool {
-    crate::effect::all().any(|e| {
-        let given = e.info().modifiers;
-        given
-            .iter()
-            .any(|t| t.attribute == x.attribute && t.id == &*x.id)
-    })
+    crate::effect::all().any(|e| gives(e, x))
 }
 
 /// The entries of the `attributes` list for the attributes an entity of `kind` has, without the
 /// modifiers of its effects.
 pub fn read_attributes(kind: EntityTypeId, tag: Option<&Tag>) -> Vec<NbtAttribute> {
+    let mut list = read_all_attributes(kind, tag);
+    for a in &mut list {
+        a.modifiers.retain(|x| !of_effect(x));
+    }
+    list
+}
+
+fn read_all_attributes(kind: EntityTypeId, tag: Option<&Tag>) -> Vec<NbtAttribute> {
     let Some(Tag::List(List(list))) = tag else {
         return Vec::new();
     };
@@ -95,7 +106,6 @@ pub fn read_attributes(kind: EntityTypeId, tag: Option<&Tag>) -> Vec<NbtAttribut
                 Some(Tag::List(List(l))) => l
                     .iter()
                     .filter_map(|t| read_modifier(attribute, t))
-                    .filter(|x| !of_effect(x))
                     .collect(),
                 _ => Vec::new(),
             };
@@ -118,7 +128,8 @@ fn set_on_load(kind: Kind, id: &str) -> bool {
 /// Base values of attributes without an `Attrs` field go to the modifiers' own base values.
 pub fn load_attributes(m: &mut MobData, tag: Option<&Tag>) {
     for a in read_attributes(m.kind.type_id(), tag) {
-        let base = a.attribute.sanitize(a.base);
+        // `AttributeInstance.apply` keeps the base as it was saved, only its value is clamped.
+        let base = a.finite_base(&m.effects.modifiers);
         if !crate::effect::living::set_mob_attribute_base(m, a.attribute, base)
             && base != a.attribute.base_of(m.kind.type_id())
         {
@@ -138,6 +149,25 @@ pub fn load_attributes(m: &mut MobData, tag: Option<&Tag>) {
             m.effects.modifiers.touch(a);
         }
     }
+}
+
+/// The `active_effects` of a saved mob and the saved modifiers of effects. Vanilla adds none for the
+/// effects it loads and takes none away for those the NBT lacks: an effect given by NBT changes no
+/// attribute, and one removed by NBT leaves its change. Whether there were any of either.
+pub fn load_effects(m: &mut MobData, tag: &Compound) -> bool {
+    m.effects.load_list(tag.get("active_effects"));
+    let mut any = !m.effects.is_empty();
+    for a in read_all_attributes(m.kind.type_id(), tag.get("attributes")) {
+        for x in a.modifiers {
+            if of_effect(&x) {
+                any = true;
+                m.effects
+                    .modifiers
+                    .set(x.attribute, &x.id, x.amount, x.operation);
+            }
+        }
+    }
+    any
 }
 
 impl NbtAttributes {

@@ -19,9 +19,7 @@ use soulshale_data::names::dimension::OVERWORLD;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use soulshale_chunk::slots::{
-    ChunkGeneratorProvider, ChunkStoreProvider, DimensionId, LightEngineProvider,
-};
+use soulshale_chunk::slots::{ChunkStoreProvider, DimensionId, LightEngineProvider};
 use soulshale_chunk::store::{ChunkCodec, ChunkStore};
 use soulshale_config::{Config, WorldRules};
 use soulshale_datapack::LoadedPacks;
@@ -46,12 +44,16 @@ use crate::server::StartError;
 use crate::world::{ServerWorld, WorldId};
 use crate::world_setup::WorldGen;
 
+mod deleting;
 mod hidden_folders;
 mod old_plugin_folders;
+mod own_folders;
 pub(crate) mod world_uid;
 
+pub(crate) use deleting::{clear_deleted, delete};
 pub(crate) use hidden_folders::uncover_own_folder_worlds;
 pub(crate) use old_plugin_folders::adopt_old_plugin_world;
+pub(crate) use own_folders::own_folder_worlds;
 
 /// The store of a world's chunk records and what reads and writes them.
 type ChunkStorage = (Arc<dyn ChunkStore>, Arc<dyn ChunkCodec>);
@@ -102,6 +104,8 @@ pub(crate) struct WorldSpec {
     /// `None`: a random one.
     pub(crate) seed: Option<i64>,
     pub(crate) generate_structures: bool,
+    /// Whether a new world gets a bonus chest near its searched spawn.
+    pub(crate) bonus_chest: bool,
     /// A data pack's dimension type for a new world; `None`: the environment's.
     pub(crate) dimension_type: Option<String>,
     /// The spawn of a new world (position, yaw) instead of the search; `None`: searched.
@@ -133,6 +137,7 @@ impl WorldSpec {
             generator: generator.to_owned(),
             seed: world.seed,
             generate_structures: world.structures,
+            bonus_chest: world.bonus_chest,
             dimension_type: (!world.dimension_type.is_empty())
                 .then(|| world.dimension_type.to_owned()),
             // a position inside the world's limits, else searched
@@ -152,6 +157,7 @@ impl WorldSpec {
             generator: world.generator.clone(),
             seed: crate::world_setup::parse_seed(&world.seed),
             generate_structures: world.generate_structures,
+            bonus_chest: false,
             dimension_type: None,
             spawn: None,
             base: String::new(),
@@ -278,6 +284,7 @@ fn level_settings(
     };
     soulshale_game::level::LevelSettings {
         uid: global.world.dimensions.uid(world),
+        attribute_limits: global.world.attribute_limits.clone(),
         ..crate::world_setup::level_settings(packs, info, (kind, stem), rules, &config.properties)
     }
 }
@@ -286,6 +293,8 @@ fn level_settings(
 pub(crate) struct WorldPlace<'a> {
     /// The dimension folder (`region/`, `entities/`, `poi/`, `data/`).
     pub(crate) dir: PathBuf,
+    /// The folder of all files of an extra world, that of the default world for its dimensions.
+    pub(crate) root: PathBuf,
     pub(crate) seed: i64,
     pub(crate) format: WorldFormat,
     pub(crate) upgrades: Arc<Upgrades>,
@@ -298,12 +307,15 @@ pub(crate) struct WorldPlace<'a> {
     /// Whether it loads without its plugin generator when that is missing (an existing plugin
     /// world at the start, #763) instead of failing.
     pub(crate) keep_without_generator: bool,
+    /// What a thread already made for it.
+    pub(crate) ahead: Option<crate::world_setup::MadeAhead>,
 }
 
 impl WorldPlace<'_> {
     /// Records what plugins learn of the place of the world `id` when it is built.
     fn record(&self, dims: &crate::dimensions::Dimensions, id: WorldId, dimension: &str) {
         dims.set_dir(id, &self.dir);
+        dims.set_root(id, &self.root);
         dims.set_flat(id, self.world_gen.has_flat_generator(dimension));
     }
 }
@@ -318,7 +330,7 @@ pub(crate) struct WorldFactory {
     /// The built-in storage's IO threads and settings when no plugin or embedder filled the
     /// slot: extra worlds in another format get a store of their own format.
     pub(crate) built_in_storage: Option<(IoPool, StoreSettings)>,
-    pub(crate) generator: Box<dyn ChunkGeneratorProvider>,
+    pub(crate) generator: crate::world_setup::GeneratorSlot,
     pub(crate) light: Box<dyn LightEngineProvider>,
     pub(crate) executor: Arc<dyn Executor>,
     /// The executor of worlds whose generator runs plugin code
@@ -365,8 +377,12 @@ impl WorldFactory {
         let world_gen = place.world_gen;
         let legacy_random = world_gen.legacy_random_source_of(self.packs.as_deref(), dimension);
         let table = self.spawn_table.clone();
-        let mut mobs = crate::mobs::WorldMobs::new(table, (place.seed, legacy_random), rules);
-        mobs.plugin.bonus_chest = world_gen.bonus_chest;
+        level.generation_spawns = table.clone().map(|table| {
+            soulshale_game::level::GenerationSpawns::new(table, place.seed, legacy_random)
+        });
+        let mut mobs = crate::mobs::WorldMobs::new(table, place.seed, rules);
+        mobs.configure_spawning(level);
+        level.spawning().bonus_chest = world_gen.bonus_chest;
         mobs.structure_mobs = structure_mobs(level, global, dimension);
         mobs
     }
@@ -448,18 +464,25 @@ impl WorldFactory {
         let info = crate::world_setup::world_info(packs, place.dir.clone(), dimension, kind, seed)?;
         place.record(&global.world.dimensions, id, dimension);
         let (store, codec) = self.chunk_storage(global, config, id, place, &info)?;
-        // Trims (#715) watch what the world writes while they work.
-        let (store, watch) = soulshale_storage::trim::WatchedStore::wrap(store);
-        crate::operator::trim::open(frame, (id, dimension), &*store, watch, place.format);
         let generator = crate::generator_choice::create(
             &global.plugin.plugins,
-            self.generator.as_ref(),
+            match &place.ahead {
+                Some(ahead) => ahead,
+                None => &self.generator,
+            },
             &info,
             (place.name, global.world.dimensions.uid(id)),
             &place.generator,
             place.keep_without_generator,
         )
         .map_err(|e| StartError::Io(format!("chunk generator of {dimension}: {e}")))?;
+        let running =
+            crate::generator_choice::running(&global.plugin.plugins, &place.generator, &*generator);
+        global.world.dimensions.set_generator(id, &running);
+        // Trims (#715) watch what the world writes while they work. After the generator is known:
+        // they leave a plugin's worlds alone.
+        let (store, watch) = soulshale_storage::trim::WatchedStore::wrap(store);
+        crate::operator::trim::open(frame, (id, dimension), &*store, watch, place.format);
         // Plugins' structure events (`STRUCTURE_GENERATE`) of this world.
         generator.set_structure_hook(Arc::new(crate::plugins::structure_hook::Hook(
             global.plugin.plugins.structure_hook(u32::from(id.0)),
@@ -497,10 +520,13 @@ impl WorldFactory {
         }
         let own_values = open_values(global, id, &data);
         level.values = Arc::clone(global.world.values(id));
-        self.restore_level(&mut level, global, config, &data, dimension, seed);
+        self.restore_level(&mut level, global, config, &data, dimension);
+        if let Some(trees) = self.trees_of(place) {
+            level.set_tree_features(trees);
+        }
         let lent_levels = self.attach_level(&mut level, global, frame, id);
         let survival = crate::survival::WorldSurvival::new(
-            dimension,
+            (id, dimension),
             (
                 global.world.dimensions.can_have_weather(id),
                 own_values.is_some() || global.world.dimensions.folder(id).is_none(),
@@ -599,8 +625,7 @@ impl WorldFactory {
         }
     }
 
-    /// Sets the level's time, generation, border, random sequences, fluid shapes and tree
-    /// features.
+    /// Sets the level's time, generation, border, random sequences and fluid shapes.
     fn restore_level(
         &self,
         level: &mut Level,
@@ -608,7 +633,6 @@ impl WorldFactory {
         config: &Config,
         data: &SavedDataStore,
         dimension: &str,
-        seed: i64,
     ) {
         level.set_journal_cut(
             config.server.storage.journal_cut,
@@ -631,14 +655,19 @@ impl WorldFactory {
         if !config.server.tick.parallel_dimensions {
             level.set_fluid_shapes(Arc::clone(&self.fluid_shapes));
         }
-        let trees = if seed == self.seed {
-            self.trees.clone()
-        } else {
-            crate::world_setup::tree_features(self.packs.as_deref(), self.biomes.as_deref(), seed)
-        };
-        if let Some(trees) = &trees {
-            level.set_tree_features(Arc::clone(trees));
+    }
+
+    /// The tree features of the world at `place`.
+    fn trees_of(&self, place: &WorldPlace<'_>) -> Option<Arc<soulshale_game::block::TreeFeatures>> {
+        let trees = self.trees.as_ref()?;
+        if place.seed == self.seed {
+            return Some(Arc::clone(trees));
         }
+        (place.ahead.as_ref())
+            .and_then(|a| a.trees.clone())
+            .or_else(|| {
+                crate::world_setup::trees_with_seed(trees, self.packs.as_deref(), place.seed)
+            })
     }
 
     /// Attaches the shared parts (maps, commands, loot, hooks, templates, packs, save fence) to the
@@ -802,7 +831,8 @@ fn structure_mobs(
     global: &Global,
     dimension: &str,
 ) -> Option<Arc<soulshale_game::mob::GeneratedMobs>> {
-    crate::mobs::update_level_facts(level, global, dimension);
+    let facts = crate::mobs::dimension_facts(global, dimension);
+    crate::mobs::update_level_facts(level, &facts);
     let mobs = soulshale_game::mob::GeneratedMobs::new(level, dimension);
     let shared = &level.generation.as_ref()?.shared;
     shared.set_structure_mobs(Arc::clone(&mobs) as _);
@@ -862,6 +892,42 @@ pub(crate) fn world_folder(
         direct,
         unfinished,
     })
+}
+
+/// [`world_folder`] of a world that loads while the server runs, after
+/// [`adopt_old_plugin_world`]. Both move the files of an older version: refused while a backup
+/// copies the worlds, and a backup that starts meanwhile waits.
+pub(crate) fn settled_folder(
+    dims: &crate::dimensions::Dimensions,
+    server_dir: &Path,
+    level_name: &str,
+    name: &str,
+    key: &str,
+) -> Result<WorldFolder, StartError> {
+    let level_dir = server_dir.join(level_name);
+    let settle = || {
+        adopt_old_plugin_world(server_dir, &level_dir, key).map_err(StartError::Io)?;
+        world_folder(server_dir, level_name, name, key)
+    };
+    if let Some(folder) = dims.unless_copying(settle) {
+        return folder;
+    }
+    let mut moves = old_plugin_folders::has_old_plugin_world(server_dir, &level_dir, key)
+        .map_err(|e| StartError::io(server_dir, &e))?;
+    let own = key.starts_with("minecraft:").then(|| server_dir.join(name));
+    let dimension = soulshale_storage::dimension_dir(&level_dir, key);
+    for folder in own.into_iter().chain([dimension]) {
+        moves |= soulshale_storage::world_fix::needs_fix(&folder)
+            .map_err(|e| StartError::io(&folder, &e))?;
+    }
+    if moves {
+        return Err(StartError::Io(
+            "its files must be moved once for this version, which cannot happen while a backup \
+             copies them; load it again when the backup is finished"
+                .into(),
+        ));
+    }
+    settle()
 }
 
 fn conflicting_worlds(first: &Path, second: &Path) -> StartError {
@@ -980,6 +1046,11 @@ impl ExtraSpawn {
             move || {
                 use soulshale_storage::files;
                 let path = folder.join("level.dat");
+                // Unreadable for a while, not damaged: the older version must not replace it.
+                match files::read_limited(&path, files::MAX_FILE) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
                 let mut root = files::read_gzip_nbt_or_old(&path)?
                     .ok_or_else(|| std::io::Error::other("missing level.dat for extra world"))?;
                 let Some(soulshale_nbt::Tag::Compound(data)) = root.get_mut("Data") else {
@@ -1083,7 +1154,7 @@ pub(crate) fn log_world_fix(
 /// The extra world with the key `key` stored in `folder`, if it was created before: its own
 /// dimension, else the Vanilla dimension of its `environment`, else the first of Vanilla's
 /// dimensions saved there (a world a Bukkit server created keeps Vanilla's keys, Paper saves
-/// all three).
+/// all three), else the only one the file has: a copy of a world under another folder name.
 pub(crate) fn saved_world(
     folder: &Path,
     key: &str,
@@ -1104,17 +1175,23 @@ pub(crate) fn saved_world(
     let files = [key, environment.kind()]
         .into_iter()
         .chain(crate::server::VANILLA_DIMENSIONS)
-        .find(|d| saved.kind_of(d).is_some());
+        .find(|d| saved.kind_of(d).is_some())
+        .or_else(|| {
+            saved
+                .only_dimension()
+                .filter(|d| soulshale_storage::valid_dimension_key(d))
+        });
     let Some(files) = files else {
         return Err(StartError::Io(format!(
             "no matching dimension in {}",
             folder.display()
         )));
     };
-    let kind = saved.kind_of(files).unwrap_or_default().to_owned();
+    let files = files.to_owned();
+    let kind = saved.kind_of(&files).unwrap_or_default().to_owned();
     Ok(Some(SavedWorld {
         kind,
-        world_gen: saved.renamed(files, key),
-        files: files.to_owned(),
+        world_gen: saved.renamed(&files, key),
+        files,
     }))
 }

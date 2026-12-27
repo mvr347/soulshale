@@ -132,6 +132,10 @@ load.on::<event::InventoryClick>().handle(|_, ctx, e| {
 })?;
 ```
 
+The server translates a plugin's own text keys in a menu's title, but not in the names and lore of
+its items: players would see the key. Take those texts for the player's locale from
+`translations::pattern(key, locale)` ([Plugin translations](plugins.md#plugin-translations)).
+
 Clicks arrive as `event::InventoryClick`, drags as `event::InventoryDrag` (cancel either to keep
 the menu as it is), closing as `event::InventoryClose`. `LockedSlots` names the slots no click
 may change and cancels every click or drag that would: one on a locked slot, a number key swap
@@ -234,7 +238,10 @@ stack comes and goes as a handle.
 
 Since 1.9 `player_stamps` gives one number per slot of a player's inventory, cursor, crafting grid
 and ender chest. A number stays the same while the slot does not change, so a plugin that keeps a
-copy reads only the slots with another number; 0 means that a write is still waiting.
+copy reads only the slots with another number; 0 means that a write is still waiting. The number is
+a 64-bit hash with a secret key, so nobody can make two different stacks with the same number; by
+chance it happens to one pair in 2^64. The key is new after every start of the server: do not save
+the numbers.
 
 `slots` and `slot_contents` show a container as it is: one whose loot table nobody rolled yet looks
 empty. Since 1.10 `rolled_slot_contents` answers `WRONG_PHASE` for such a container, and `roll_loot`
@@ -268,7 +275,14 @@ In the Rust SDK these are methods of `PlayerView` ([Client views](plugins-packet
 - `set_list_name` and `set_list_order` change the player's entry in everyone's player list,
   also for players that join later. A player hidden with `set_entity_hidden` also leaves the
   viewer's player list. The hide ends when that player quits: hide it again when it joins, before
-  its entry goes out (in the join event).
+  its entry goes out (in the join event). Every plugin has its own say, Bukkit plugins included: a
+  player stays hidden while any plugin hides it, and what a plugin said ends when it is turned off
+  or reloaded. `told_by_others` tells what the other plugins said (both since `soulshale.players`
+  1.30). A hide also stays when another plugin changes `VISIBLE_BY_DEFAULT`; what the changing
+  plugin said itself ends then, and so does every show. To end your own hide, for example when a
+  player leaves an area, call `clear_entity_hidden` (`PlayerView::clear_entity` in the Rust SDK;
+  both since `soulshale.players` 1.33). `set_entity_hidden` with `false` is a show: the viewer then
+  also sees a player whom another plugin hides by default.
 - `can_see` tells whether a player may see another player or an entity, as Bukkit's
   `Player.canSee`, and `hidden_from` lists everything hidden from a player in one call (since
   `soulshale.players` 1.27; `Player::can_see` and `Player::hidden` in the Rust SDK). Both work
@@ -276,6 +290,12 @@ In the Rust SDK these are methods of `PlayerView` ([Client views](plugins-packet
   the player who looks at it. A map for everyone asks once per online player, and leaves out who
   is hidden from any of them. Of an entity other than a player that is only hidden by default,
   only its world knows it: read `VISIBLE_BY_DEFAULT` there.
+- `set_compass_target` points a player's compass to a block at once, `compass_target` reads where
+  it points and `reset_compass_target` points it to the server's spawn again (since
+  `soulshale.players` 1.31; the same names on `Player` in the Rust SDK). As on Paper, a target
+  lasts until the player respawns or changes its world, or until `/setworldspawn`. Set it again
+  after the player arrived (`PLAYER_RESPAWN`, `PLAYER_CHANGE_WORLD`). In another world than the
+  target's the compass spins.
 - `cooldown` and `set_cooldown` read and set item cooldowns by group (the `use_cooldown`
   group or the item id, e.g. `minecraft:ender_pearl`).
 - `open_book` opens a book's screen without touching the player's items; `open_sign` opens
@@ -309,6 +329,8 @@ fn version_placeholder() -> Result<String> {
 | Display name: chat messages (`Player.displayName`) | `Player::display_name` | `Player::set_display_name` | The player's name as plain text |
 | Player list name (`Player.playerListName`) | `Player::list_name` | `Player::set_list_name` | The player's name as plain text |
 | Server list text | `server::motd` | `server::set_motd` | The configured `motd` |
+| Time zone: offset from UTC at a time | `server::utc_offset` | | The system's time zone |
+| How long the server has been running | `server::uptime` | | |
 | Minecraft version, protocol number, software name and version | `server::version` | | |
 
 - The two names are independent: setting one does not change the other. Neither contains the
@@ -317,7 +339,12 @@ fn version_placeholder() -> Result<String> {
   who is not online the answer is `NotFound`.
 - `server::motd` returns a text a plugin set at once; the server list shows it from the next tick
   on. What a plugin changes for a single request in `event::ServerListPing` is not included.
-- `server::version` describes the server; the version of a player's client is in `Player::client`.
+- `server::utc_offset` follows `schedule.timezone` of `soulshale.toml` (`soulshale.server` 1.14), so a
+  plugin can start a new log file at local midnight. It answers once the server runs, not in `load`.
+- `server::uptime` counts from the start of the server, not of the plugin, and does not jump when the
+  system time is changed (`soulshale.server` 1.15). It also answers in `load`.
+- `server::version` describes the server; the version of a player's client is in
+  `Player::client_details`.
 
 They need `soulshale.server` 1.11 and `soulshale.players` 1.24; an older server refuses a plugin
 built with them and names the version it lacks.

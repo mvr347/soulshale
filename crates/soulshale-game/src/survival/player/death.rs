@@ -2,6 +2,8 @@
 
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
+use crate::state::player::movement::Body;
+use soulshale_world::entity::Rotation;
 
 /// `ServerPlayer.die`; `killer` is the UUID of the source's causing entity (the kill credit)
 /// for the plugins' death event, when the caller resolved it.
@@ -21,6 +23,79 @@ pub(super) fn combat_packets(env: &mut Env<'_>, player: EntityId, change: combat
             packet: SharedPacket::of(&PlayerCombatEnter),
         });
     }
+}
+
+/// Where the attack packet `env.packet_at` found the player: here the attacks run after all of
+/// the tick's packets, so the moves that arrived after it have already moved the player.
+pub(super) fn body_at_hit(entity: &EntityMut<'_>, player: &PlayerData, env: &Env<'_>) -> HitBody {
+    let e = entity.as_ref();
+    let now = HitBody {
+        pos: e.pos(),
+        y_rot: e.rot().y_rot,
+        on_ground: e.flags().contains(EntityFlags::ON_GROUND),
+    };
+    let movement = &player.connection.movement;
+    let Some(found) = movement.body_found_by(env.packet_at) else {
+        return now;
+    };
+    if movement.passenger {
+        // Its vehicle places it: its moves only turn it.
+        return HitBody {
+            y_rot: found.y_rot,
+            ..now
+        };
+    }
+    HitBody {
+        pos: found.pos,
+        y_rot: found.y_rot,
+        on_ground: found.on_ground,
+    }
+}
+
+/// What the direction of a hit depends on ([`body_at_hit`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct HitBody {
+    pub pos: Vec3,
+    pub y_rot: f32,
+    pub on_ground: bool,
+}
+
+/// Takes back the moves of the tick that arrived after the killing packet `at`: Vanilla
+/// handles that packet first and ignores the moves of the dead (`isImmobile`), while here the
+/// attacks run after the tick's packets. Returns the body those moves had led to.
+pub(super) fn take_back_moves(
+    entity: &mut EntityMut<'_>,
+    player: &mut PlayerData,
+    at: u64,
+) -> Option<Body> {
+    let found = *player.connection.movement.body_found_by(Some(at))?;
+    let e = entity.as_ref();
+    let rot = e.rot();
+    let later = Body {
+        pos: e.pos(),
+        y_rot: rot.y_rot,
+        x_rot: rot.x_rot,
+        on_ground: e.flags().contains(EntityFlags::ON_GROUND),
+        ..found
+    };
+    place(entity, player, &found);
+    Some(later)
+}
+
+/// Puts the player where `body` is, looking the same way; a passenger only turns, as its
+/// vehicle places it.
+pub(super) fn place(entity: &mut EntityMut<'_>, player: &mut PlayerData, body: &Body) {
+    if !player.connection.movement.passenger {
+        entity.set_pos(body.pos);
+        entity.set_flags(EntityFlags::ON_GROUND, body.on_ground);
+        player.connection.movement.reset_position(body.pos);
+    }
+    let y_head_rot = entity.as_ref().rot().y_head_rot;
+    entity.set_rot(Rotation {
+        y_rot: body.y_rot,
+        x_rot: body.x_rot,
+        y_head_rot,
+    });
 }
 
 /// `ServerPlayer.die` up to the plugins' death event: nothing of the death has happened yet
@@ -50,7 +125,7 @@ pub(super) fn die_start(
         (None, message)
     };
     let keep = env.rules.bool(Rule::KEEP_INVENTORY) || player.game_mode == GameMode::Spectator;
-    let drops = if asked && !keep {
+    let drops = if asked {
         kept::listed_drops(env.data, &player.inventory)
     } else {
         Vec::new()

@@ -8,7 +8,7 @@ use soulshale_base::Vec3;
 use soulshale_game::player::{PacketSink, display_name};
 use soulshale_game::survival::Rule;
 use soulshale_protocol::packets::play::clientbound::SystemChat;
-use soulshale_protocol::text::{Color, Component, NamedColor};
+use soulshale_protocol::text::{Color, Component, NamedColor, style};
 
 use soulshale_command::values::Anchor;
 use soulshale_data::entity::EntityTypeId;
@@ -200,6 +200,11 @@ pub struct BlockOutput {
 }
 
 impl BlockOutput {
+    /// Whether the block keeps its last message (`trackOutput`).
+    pub(crate) fn tracks(&self) -> bool {
+        self.track
+    }
+
     pub fn new(track: bool, name: Component) -> Self {
         Self {
             track,
@@ -304,10 +309,12 @@ pub struct CommandSource {
     pub anchor: Anchor,
     /// No feedback at all (`withSuppressedOutput`).
     pub silent: bool,
-    /// A plugin of a hosting layer's sandbox runs the line: it turns no plugins on or off.
+    /// A plugin of a hosting layer's sandbox runs the line, now or later: it manages no plugins.
     pub sandboxed: bool,
     /// Gets the result of the command (`execute store`, function results).
     pub callback: Callback,
+    /// What the command read elsewhere before it came to its world.
+    pub read: Option<Arc<crate::handover::Read>>,
     /// Console sources of parity scenarios: the messages as `msg <network JSON>` and (by
     /// [`Callback::Record`]) the results, collected instead of logged.
     pub feedback: Option<Arc<std::sync::Mutex<Vec<String>>>>,
@@ -490,7 +497,7 @@ impl soulshale_command::Source for CommandSource {
             .unwrap_or_else(|| self.global().world.game());
         let (id, json) = match value {
             InlineOrId::Id(id) => (Some(id.as_str()), None),
-            InlineOrId::Inline(tag) => (None, Some(crate::nbt_json::nbt_to_json(tag))),
+            InlineOrId::Inline(tag) => (None, Some(soulshale_nbt::json::inline(tag))),
         };
         let inline = json.as_ref();
         let what = match registry {
@@ -578,6 +585,13 @@ impl soulshale_command::Source for CommandSource {
         if registry == names::registry::ADVANCEMENT {
             let set = self.advancements();
             return set.iter().map(|(_, a)| a.id.clone()).collect();
+        }
+        let game = self
+            .game
+            .clone()
+            .unwrap_or_else(|| self.global().world.game());
+        if let Some(ids) = game.loot.registry_ids(registry) {
+            return ids;
         }
         match self.global().world.registries.get(registry) {
             Some(entries) => entries.clone(),
@@ -755,6 +769,7 @@ impl CommandSource {
             silent: false,
             sandboxed: false,
             callback: Callback::Empty,
+            read: None,
             feedback: None,
             game: None,
             tags: None,
@@ -900,6 +915,31 @@ impl CommandSource {
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message);
                 }
             }
+        }
+    }
+
+    /// An answer in the server's own name (`chat.design`): the name in front of its first line,
+    /// the others below it; without colours for the console and RCON.
+    pub fn answer(&self, global: &Parts<'_>, lines: impl IntoIterator<Item = Component>) {
+        let colored = matches!(
+            self.kind,
+            SourceKind::Player { .. } | SourceKind::CommandBlock(_)
+        );
+        for line in global.roster.chat.look.answer(lines) {
+            let line = if colored {
+                line
+            } else {
+                style::colorless(line)
+            };
+            self.send_system(global, line);
+        }
+    }
+
+    /// A refusal or mistake in the server's own name, in red, if the source accepts failures
+    /// (like [`Self::send_failure`]).
+    pub fn refuse(&self, global: &Parts<'_>, message: Component) {
+        if !matches!(&self.kind, SourceKind::CommandBlock(out) if !out.track) {
+            self.answer(global, [style::error(message)]);
         }
     }
 

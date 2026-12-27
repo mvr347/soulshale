@@ -2,6 +2,7 @@
 //! `PardonCommand`, `PardonIpCommand`) and the ban check at login (`canPlayerLogin`).
 
 use crate::syntax::{BanListKind, CommandId};
+use soulshale_abi::events::kick_cause;
 use soulshale_command::error::CommandError;
 use soulshale_command::{Arg as ErrArg, Parsed};
 use soulshale_protocol::text::{Arg, Component};
@@ -70,7 +71,7 @@ fn reason(
 fn ban(
     parsed: &Parsed<CommandId>,
     source: &CommandSource,
-    env: &Env<'_>,
+    env: &mut Env<'_>,
 ) -> Result<i32, CommandError> {
     let global = env.global;
     let access = &global.roster.access;
@@ -97,11 +98,14 @@ fn ban(
             ),
             true,
         );
-        if let Some((sink, _)) = global.roster.players.connection(Uuid(p.uuid)) {
-            sink.kick(Component::translatable(
-                "multiplayer.disconnect.banned",
-                vec![],
-            ));
+        let reason = Component::translatable("multiplayer.disconnect.banned", vec![]);
+        // A plugin may keep the player.
+        if let Some(world) = global.roster.players.world_of(Uuid(p.uuid))
+            && let Some((sink, _)) = global.roster.players.connection(Uuid(p.uuid))
+            && let Some(reason) =
+                super::exec::ask_kick(env, world, p.uuid, &reason, kick_cause::BANNED)
+        {
+            sink.kick(reason);
         }
     }
     if count == 0 {
@@ -114,7 +118,7 @@ fn ban(
 fn ban_ip(
     parsed: &Parsed<CommandId>,
     source: &CommandSource,
-    env: &Env<'_>,
+    env: &mut Env<'_>,
 ) -> Result<i32, CommandError> {
     let global = env.global;
     let access = &global.roster.access;
@@ -167,10 +171,12 @@ fn ban_ip(
         );
     }
     for p in &players {
-        p.sink.kick(Component::translatable(
-            "multiplayer.disconnect.ip_banned",
-            vec![],
-        ));
+        let reason = Component::translatable("multiplayer.disconnect.ip_banned", vec![]);
+        if let Some(reason) =
+            super::exec::ask_kick(env, p.world, p.uuid.0, &reason, kick_cause::IP_BANNED)
+        {
+            p.sink.kick(reason);
+        }
     }
     Ok(n)
 }

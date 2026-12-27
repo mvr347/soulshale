@@ -12,7 +12,6 @@ use soulshale_game::hooks::LentPlay;
 use soulshale_game::hooks::{DamageWorld, HookWorld, Stand};
 use soulshale_game::level::Level;
 use soulshale_game::player::Connection;
-#[cfg(doc)]
 use soulshale_plugin_host::api::write_behind::WriteBehind;
 use soulshale_plugin_host::api::{Owned, Subject, World};
 use soulshale_server_state::WorldId;
@@ -25,6 +24,9 @@ struct CommandLevel<'a> {
     id: WorldId,
     dimension: String,
     frame: &'a dyn PluginFrame,
+    /// The waiting writes a command's calls keep their place behind ([`PluginLevel::in_order`]);
+    /// `None` in an event, where [`LevelView::on_standing`] looks at them itself.
+    behind: Option<&'a WriteBehind>,
 }
 
 impl LevelPorts for CommandLevel<'_> {
@@ -64,6 +66,15 @@ impl PluginLevel for CommandLevel<'_> {
 
     fn ports_mut(&mut self) -> Result<&mut dyn PluginPorts, Status> {
         Err(status::WRONG_OWNER)
+    }
+
+    fn in_order(&self, player: Option<u128>) -> Result<(), Status> {
+        let subject = player.map_or(Subject::Any, |p| Subject::Entity(Uuid::from_u128(p)));
+        let waits = self.behind.is_some_and(|b| b.precedes(&subject));
+        if waits || (player.is_some() && crate::owners::player_out(&self.level.entities)) {
+            return Err(status::WRONG_OWNER);
+        }
+        Ok(())
     }
 }
 
@@ -125,8 +136,12 @@ impl LevelView<'_> {
     /// player stands in the level meanwhile ([`LentPlay::stand_in`]). The writes that wait and
     /// that the level can make come first. False, with nothing done, where the site holds a
     /// part (or at an apply point in the middle of a step), or while a write still waits that
-    /// moves what an acting player carries.
+    /// moves what an acting player carries. A command's view has its own way ([`Self::on_whole`]):
+    /// nobody stands in its level, so what that one refused would slip past the check here.
     pub(super) fn on_standing(&mut self, f: &mut dyn FnMut(&mut dyn World)) -> bool {
+        if self.command.is_some() {
+            return false;
+        }
         let (Some(behind), Ok(id)) = (self.behind, u16::try_from(self.id).map(WorldId)) else {
             return false;
         };
@@ -143,6 +158,7 @@ impl LevelView<'_> {
                 id,
                 dimension: parts.world.dimensions.name_or_overworld(id).to_owned(),
                 frame: &*frame,
+                behind: None,
             };
             let mut world = PluginWorld(&mut level, &*frame);
             world.apply_waiting();
@@ -163,6 +179,17 @@ impl LevelView<'_> {
         stood && done
     }
 
+    /// The write `f` on the whole level of an event ([`Self::on_standing`]); `WRONG_OWNER` where
+    /// the event's site does not let go of it.
+    pub(super) fn standing<R>(
+        &mut self,
+        mut f: impl FnMut(&mut dyn World) -> soulshale_plugin_host::api::Result<R>,
+    ) -> soulshale_plugin_host::api::Result<R> {
+        let mut done = None;
+        self.on_standing(&mut |w| done = Some(f(w)));
+        done.unwrap_or_else(|| Err(soulshale_plugin_host::api::Error::wrong_owner()))
+    }
+
     /// Runs `f` on the level of the view's command; false when the view is not one.
     pub(super) fn on_level(&mut self, f: &mut dyn FnMut(&mut dyn World)) -> bool {
         let Some(frame) = self.command else {
@@ -179,6 +206,7 @@ impl LevelView<'_> {
             id,
             dimension: dimensions.name_or_overworld(id).to_owned(),
             frame,
+            behind: self.behind,
         };
         f(&mut PluginWorld(&mut level, frame));
         true

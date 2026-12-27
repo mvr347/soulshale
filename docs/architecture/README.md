@@ -104,6 +104,9 @@ These calls use static dispatch on the owning world thread.
 The layer check rejects cycles both between top-level game modules and between domains in
 `state`. It follows explicit production paths and named imports at each graph root.
 Keep those modules in separate files so dependencies have an unambiguous owner.
+It also rejects a call of a method that only a higher layer defines, such as one of an
+`impl Level` in `menu`. The calls from before that rule are listed in `xtask/src/layer_methods.rs`;
+the methods in `entities` do not count yet.
 
 The other crates use `soulshale-game` through its facade: the top-level modules. A top-level
 module keeps its child modules `pub(crate)` and re-exports by name what the other crates use, so
@@ -165,7 +168,7 @@ change.
 | `soulshale-proxy` | `soulshale-base`, `soulshale-bedrock`, `soulshale-config`, `soulshale-multiversion`, `soulshale-net`, `soulshale-platform`, `soulshale-protocol`, `soulshale-toml` | The proxy program in front of several servers. |
 | `soulshale-embed` | `soulshale-abi`, `soulshale-net`, `soulshale-platform`, `soulshale-protocol`, `soulshale-server` | The [embedding boundary](embedding.md) owns server and connection handles and translates C calls into server operations. |
 | `soulshale-web` | `soulshale-config`, `soulshale-platform`, `soulshale-server` | The web shell: the server in a browser tab (`wasm32-wasip1-threads`) with its JavaScript host in `web/` (WASI over the tab's private file system, streams to the relay over WebSocket); installs the platform's WASI allocator. |
-| `soulshale-test` | `soulshale-base`, `soulshale-block`, `soulshale-chunk`, `soulshale-config`, `soulshale-data`, `soulshale-datapack`, `soulshale-game`, `soulshale-gamedata`, `soulshale-item`, `soulshale-light`, `soulshale-nbt`, `soulshale-protocol`, `soulshale-server`, `soulshale-storage`, `soulshale-world`, `soulshale-worldgen` | Test harness: headless worlds, parity scenarios against Vanilla, goldens. |
+| `soulshale-test` | `soulshale-base`, `soulshale-block`, `soulshale-chunk`, `soulshale-config`, `soulshale-data`, `soulshale-datapack`, `soulshale-game`, `soulshale-gamedata`, `soulshale-item`, `soulshale-light`, `soulshale-nbt`, `soulshale-platform`, `soulshale-protocol`, `soulshale-server`, `soulshale-storage`, `soulshale-world`, `soulshale-worldgen` | Test harness: headless worlds, parity scenarios against Vanilla, goldens. |
 
 ## Who owns what
 
@@ -196,6 +199,7 @@ never split between owning threads.
 | Players without a client (bot plugins' players, `soulshale.fakeplayers`) | Their world's owner, for joining and quitting too | `MemoryConnection` (`soulshale-server/src/players/memory_connection.rs`), a `PacketSink` that drops what is sent and confirms teleports; `ServerWorld::place_fake` and `remove_fake` (`world/fake_players.rs`); the player list entry's `fake` flag marks them | The whole world places and removes them (the normal join and quit paths without login checks): at once for callbacks that hold it, handed over (H) to other threads, as a write queued to the next phase boundary (W) for an event inside its step. The player list entry reserves the UUID (one atomic check and insert) before the saved data is read, so no second player or copy of its data can exist. Their input is client packets through `network.receive`, validated like a client's. |
 | Sockets and connection state | The network runtime | `soulshale-net` | Decoded packets are queued for the player's world; the world writes encoded packets to the connection's sink. |
 | Game data: typed tags, loot tables, enchantments, recipes, trades, mob variants | The server; replaced as a whole on a data pack reload | `GameSlot` in `WorldState::game_data` (`soulshale-server-state`), an `Arc<GameData>` (`soulshale_gamedata::GameData`) | Each world's owner copies the current `Arc` into its level before it handles a world message (`Level::game_data`); code outside a level gets `&GameData` as an argument or in its context (`Env`, `PlayContext`). Tags are resolved once at load into typed handles and bit sets (`GameData::tags`). |
+| The highest attribute values (`AttributeLimits`): Vanilla's, then `[attributes.max]`, then what plugins set | The server, `WorldState::attribute_limits`; `set_max` is the only way to change it | One table behind an `Arc`, each maximum an atomic of its own | Every level has a handle (`LevelSettings::attribute_limits`), and every player and mob gets one in its `Modifiers` before its values are computed: when it is loaded, spawned, respawned or enters a world. Base values are never cut, only results. |
 | Entity, sound and parity seeds | The world's owner | `Level::seeds` (`soulshale_game::seeds::Seeds`) | Through the level and the contexts. Unique seeds come from a lock-free counter; the parity stream of recorded runs is one shared instance the harness hands to all levels of a world. |
 | Configuration | The server | `Config` (`soulshale-config`) | World rules are an `Arc` swapped between ticks on a reload. |
 | Plugin state | Each plugin | `soulshale-plugin-host` | Callbacks run on the owner of their subject with a context ([plugin concepts](../plugins-concepts.md)). |
@@ -253,6 +257,9 @@ One server tick (`Server::tick_game` in `soulshale-server/src/server.rs`):
    server thread, or each on its own thread at the same time
    (`performance.tick.parallel-dimensions`). What a world asks of another world is collected
    and runs after the phase, in world order.
+   A world at rest (`world/rest.rs`: nobody in it, nothing loaded, nothing waiting) only moves
+   its clocks, on the server thread, and takes a whole tick every 20 ticks. New work that a world
+   without players and chunks must do each tick belongs in `at_rest`.
    **Joint input** (`server/input.rs`, `server/joint_input.rs`, run in step 3): when plugins
    listen to the events of player input, the server thread runs every world's network in
    (stage 1 below) with all worlds lent at once (`LentWorlds`), world by world, before the
@@ -262,9 +269,16 @@ One server tick (`Server::tick_game` in `soulshale-server/src/server.rs`):
    (`players/joint.rs`). Their events see every world (`EventWorlds::All`), so a handler reads
    and changes other worlds and moves the player to another world at once, as on Paper; the
    request then finishes in the world the player is in. The phase runs only while such
-   listeners exist and, for chat, commands and plugin messages, a request is waiting
-   (`ServerWorld::decide_shared_input`); otherwise the worlds handle their input in their own
-   tick and fire these events with their own world only.
+   input waits (`world/joint_input.rs`, `decide_shared_input`): before the worlds tick, the
+   server thread looks at the packets the players' queues hold, at ended connections and at what
+   an earlier tick left (a join whose event has a listener waits for the phase). A packet counts
+   when it can fire an event with a listener (`player/connection/input_class.rs`,
+   `joint_input::sources`): with a listener for block breaking, a click does and a move does not.
+   All worlds up to the last one with such input take part, so the input of the worlds keeps its
+   order; the others handle theirs as they tick, in parallel. A packet that needs the phase but
+   came after that decision waits for the next tick, with the packets behind it. Damage without
+   an attack (a fall, an explosion) is not looked for: it counts as the world's own, like the
+   damage of its entity phase, and other worlds are reached as from there.
 6. **Global post-phase**: console commands first (Vanilla's `handleConsoleInputs` after the
    levels ticked: a command's effects show from the next tick on), then player list and server
    list data, autosave countdown, backups, scheduled operator tasks. RCON and the control socket
@@ -328,6 +342,22 @@ On a machine with fewer than two cores, background work and disk writers run bet
    older versions and Bedrock clients get it through their translation layer.
 4. Changed chunks are saved in save rounds after the world tick and on unload, and written by
    the disk I/O threads.
+5. A plugin's `unload` with a save never waits for the disk (`server/persistence/leaving.rs`). One
+   global phase asks the plugins, takes a joint cut of every world and player and detaches the
+   world. Once the cut is on the disk, a "Close world" thread writes what it left out (light, chunks
+   that were not finished) into the world's own files. Until these are free, nobody opens or deletes
+   the folder. A write that fails attaches the world again. A stop, a synchronous load and a backup
+   wait for that thread, which needs nothing from the server thread. Bukkit's `unloadWorld`
+   (`worlds.unload_now`) has to be done when it returns: it takes the same cut, waits until the
+   journal and the files of its own world are on the disk, and leaves the other files to the writer.
+6. What is slow before an extra world is built happens on a preparation thread
+   (`server/world_convert.rs`): its files, if `storage.convert-world` may convert them, then the
+   built-in generator (`MadeAhead`). That thread owns the folder's lock meanwhile and needs
+   nothing from the server thread, so a plugin's `worlds.open` may wait for it. A conversion and the
+   copying of a backup never run at the same time.
+7. The generators of worlds with the same data packs share their parsed features and structures and
+   their biome sources (`soulshale_worldgen::parts::SharedParts`): nothing in them depends on the
+   seed. They live as long as a generator uses them.
 
 ## Extension points
 

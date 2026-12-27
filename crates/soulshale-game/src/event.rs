@@ -66,7 +66,8 @@ pub struct Death {
     pub keep_inventory: bool,
     /// What becomes of its level and experience.
     pub levels: LevelFate,
-    /// What drops, for the hooks to read; empty while none listens.
+    /// What drops, or would of an inventory the player keeps, for the hooks to read; empty while
+    /// none listens.
     pub drops: Vec<crate::item::ItemStack>,
     /// Out: the stacks that drop in place of the inventory's.
     pub drops_out: Option<Vec<crate::item::ItemStack>>,
@@ -245,8 +246,8 @@ impl PlannedBlock {
 
 /// A plugin event of a kind without its own hook method ([`EventKind`]).
 /// The hook site fills what the kind documents; after [`crate::hooks::GameHooks::event`] the fields hold the
-/// handlers' changes (`cancelled`, `to`, `amount`, `value`, `extra`, `flags`, `item_out`,
-/// `text_out`) and the site applies what the kind allows.
+/// handlers' changes (`cancelled`, `to`, `amount`, `value`, `extra`, `flags`, `stack`,
+/// `item_out`, `text_out`) and the site applies what the kind allows.
 #[derive(Clone, Debug)]
 pub struct Event {
     /// The kind.
@@ -280,8 +281,13 @@ pub struct Event {
     pub from: Place,
     /// Where to.
     pub to: Place,
+    /// A third place of the kind.
+    pub place: Place,
     /// An item or a list of items as SNBT ([`item_snbt`], [`items_snbt`]).
     pub item: String,
+    /// The stack of the kinds that hand it over as it is, in place of its text in `item` (no
+    /// text to build and parse again on hot paths); after the event the one to go on with.
+    pub stack: Option<crate::item::ItemStack>,
     /// A second item as SNBT.
     pub other_item: String,
     /// A text.
@@ -298,6 +304,9 @@ pub struct Event {
     pub item_out: Option<String>,
     /// Out: the text a handler put in place of `text`.
     pub text_out: Option<NewText>,
+    /// Out: `text_out` comes from a sandboxed plugin, wholly or in part: its commands run with
+    /// that plugin's limits.
+    pub text_sandboxed: bool,
     /// A list of entities (UUIDs), for the kinds about many.
     pub entities: Vec<u128>,
     /// The blocks about to change, for the kinds whose handlers decide about single ones. A
@@ -324,7 +333,9 @@ impl Event {
             state: None,
             from: Place::default(),
             to: Place::default(),
+            place: Place::default(),
             item: String::new(),
+            stack: None,
             other_item: String::new(),
             text: String::new(),
             amount: 0.0,
@@ -333,6 +344,7 @@ impl Event {
             flags: 0,
             item_out: None,
             text_out: None,
+            text_sandboxed: false,
             entities: Vec::new(),
             blocks: Vec::new(),
         }

@@ -437,6 +437,10 @@ fn matching_local(
     world: WorldId,
     id: EntityId,
 ) -> Option<Target> {
+    // Made, but not in the world yet (the projectile of a shot event).
+    if ctx.entities.unadded.contains(&id) {
+        return None;
+    }
     let mut tags = None;
     for filter in &selector.filters {
         match filter {
@@ -741,6 +745,27 @@ fn current(
         let t = matching_local(selector, &ctx, source.world, id)?;
         return Some(if names { named(t, &ctx, id) } else { t });
     }
+    // Of another world at hand (`execute in` moved the source): tested there.
+    if own.world != env.world
+        && let Some(level) = env.level_ref(own.world)
+        && let Some(id) = find_uuid(&level.entities, own.uuid)
+    {
+        if selector.world_limited {
+            return None;
+        }
+        let ctx = Ctx {
+            entities: &level.entities,
+            level: &level,
+            checks: Checks::default(),
+            ..ctx
+        };
+        let found = matching_local(selector, &ctx, own.world, id)?;
+        return Some(Target {
+            entity: None,
+            place: None,
+            ..named(found, &ctx, id)
+        });
+    }
     online_players(ctx.entities, ctx.global, source.world)
         .into_iter()
         .find(|p| p.uuid == own.uuid)
@@ -1036,7 +1061,8 @@ fn select_entities(
 
 /// The entity of this world with a UUID.
 pub fn find_uuid(entities: &Entities, uuid: u128) -> Option<EntityId> {
-    entities.store.by_uuid(uuid)
+    let id = entities.store.by_uuid(uuid)?;
+    (!entities.unadded.contains(&id)).then_some(id)
 }
 
 /// `EntityArgument.getEntities`/`getPlayers`: at least one, with the selector permission.

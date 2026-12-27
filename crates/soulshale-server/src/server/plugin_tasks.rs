@@ -23,12 +23,12 @@ impl Server {
             crate::world::decide_shared_input(&global)
         } else {
             crate::world::clear_shared_input(&global);
-            false
+            0
         };
         {
             let mut worlds = LentWorlds::new(self);
-            if joint {
-                worlds.input(&mut outboxes);
+            if joint > 0 {
+                worlds.input(&mut outboxes, joint);
             }
             if global
                 .plugin
@@ -43,7 +43,12 @@ impl Server {
         crate::plugins::permission_grants::expire(&*self.frame, tick);
         // Not while the plugins are off: their answers would be missing in the trees.
         if self.plugin_reload.is_none() {
-            crate::plugins::permission_grants::announced(&*self.frame, &mut self.waiting_trees);
+            let frame = Arc::clone(&self.frame);
+            let mut waiting = std::mem::take(&mut self.waiting_trees);
+            crate::plugins::permission_grants::announced(&*frame, &mut waiting, &mut |tell| {
+                self.holding_worlds(tell);
+            });
+            self.waiting_trees = waiting;
         }
         self.plugin_reload_tick();
         outboxes

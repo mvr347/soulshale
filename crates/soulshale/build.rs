@@ -44,17 +44,19 @@ fn windows_stack() {
 }
 
 /// Sets `alloc` to the allocator `src/alloc.rs` links: in the static (musl) builds and with the
-/// feature `release-allocator` on Unix, jemalloc on x86-64 and mimalloc elsewhere (#591).
+/// feature `release-allocator`: jemalloc on x86-64 Unix and mimalloc elsewhere, Windows included
+/// (#591).
 fn allocator() {
     println!("cargo:rustc-check-cfg=cfg(alloc, values(\"jemalloc\", \"mimalloc\"))");
     let var = |name: &str| std::env::var(name).unwrap_or_default();
+    let unix = var("CARGO_CFG_TARGET_FAMILY")
+        .split(',')
+        .any(|f| f == "unix");
+    let windows = var("CARGO_CFG_TARGET_OS") == "windows";
     let release = var("CARGO_CFG_TARGET_ENV") == "musl"
-        || (std::env::var_os("CARGO_FEATURE_RELEASE_ALLOCATOR").is_some()
-            && var("CARGO_CFG_TARGET_FAMILY")
-                .split(',')
-                .any(|f| f == "unix"));
+        || (std::env::var_os("CARGO_FEATURE_RELEASE_ALLOCATOR").is_some() && (unix || windows));
     if release {
-        let alloc = if var("CARGO_CFG_TARGET_ARCH") == "x86_64" {
+        let alloc = if unix && var("CARGO_CFG_TARGET_ARCH") == "x86_64" {
             "jemalloc"
         } else {
             "mimalloc"

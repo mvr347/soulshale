@@ -89,7 +89,7 @@ jobs:
           RUSTFLAGS: "-C target-cpu=${{ inputs.target_cpu || 'x86-64-v3' }}"
         run: |
           PROFILE="${{ inputs.profile || 'release' }}"
-          cargo build --profile "$PROFILE" --locked -p soulshale --target x86_64-pc-windows-msvc
+          cargo build --profile "$PROFILE" --locked -p soulshale --features release-allocator --target x86_64-pc-windows-msvc
           mkdir -p bin
           cp "target/x86_64-pc-windows-msvc/$PROFILE/soulshale.exe" bin/soulshale.exe
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

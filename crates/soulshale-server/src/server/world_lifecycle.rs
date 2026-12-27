@@ -71,6 +71,12 @@ impl Server {
         self.open_world_with(spec, create, false)
     }
 
+    /// Whether the world `key` is loaded, loading or on its way out: its files are in use.
+    pub(super) fn has_open(&self, key: &str) -> bool {
+        self.global.world.dimensions.world_or_leaving(key).is_some()
+            || self.preparing.contains_key(key)
+    }
+
     /// [`Server::open_world`] while the server runs (plugins' `world_create`/`world_load`): a
     /// world that still searches its spawn or loads the chunks of its saved tickets does that
     /// on its own thread and is attached (and announced) in a later global phase, so the server
@@ -81,6 +87,9 @@ impl Server {
         create: bool,
     ) -> Result<WorldId, StartError> {
         let key = crate::worlds::dimension_key(&spec.name).map_err(StartError::Io)?;
+        if self.has_open(&key) {
+            (spec.refuse_open()).map_err(|e| StartError::Io(e.message().to_owned()))?;
+        }
         if let Some(id) = self.global.world.dimensions.world_or_leaving(&key) {
             // It opens again from its files.
             if self.open_after_leaving(id, spec, create) {
@@ -162,14 +171,18 @@ impl Server {
                 return Ok(id);
             }
         }
+        if crate::server::VANILLA_DIMENSIONS.contains(&key.as_str()) {
+            return Err(StartError::Io(format!("{key} is closed")));
+        }
         let level_name = &self.config.properties.level_name;
         let dims = &self.global.world.dimensions;
         // Before its folder is read: nobody deletes it until it is open.
-        let reserved = dims.reserve(&key).map_err(StartError::Io)?;
+        let reserved = spec.reserve(dims, &key).map_err(StartError::Io)?;
         let taken = dims
             .worlds()
             .filter(|&w| dims.folder(w).is_none())
             .filter_map(|w| dims.name(w))
+            .chain(crate::server::VANILLA_DIMENSIONS)
             .map(|d| self.layout.world_dir(&self.dir, level_name, d))
             .chain(std::iter::once(self.dir.join(level_name)))
             .any(|d| {
@@ -184,8 +197,18 @@ impl Server {
         let packs = self.factory.packs.clone();
         let saved = crate::worlds::saved_world(&folder, &key, spec.environment)?;
         let new_world = saved.is_none();
+        self.world_gen.forget_check(&key);
         let (kind, world_gen, files) = match saved {
-            Some(saved) => (saved.kind, saved.world_gen, saved.files),
+            Some(saved) => {
+                let dir = place.dimension_dir(&saved.files);
+                let kind = self.world_gen.extra_world_type(
+                    &key,
+                    &saved.world_gen,
+                    packs.as_deref(),
+                    &dir,
+                )?;
+                (kind, saved.world_gen, saved.files)
+            }
             None if !create => {
                 return Err(StartError::Io(format!("there is no world in {name}/")));
             }
@@ -236,7 +259,7 @@ impl Server {
             packs,
             world_gen,
             threads: self.compute.scheduler().workers(),
-            copied: dims.unless_copying(|| ()).is_none(),
+            copied: dims.is_copying(),
         };
         let opening = Opening {
             id,
@@ -244,6 +267,7 @@ impl Server {
             generator: spec.generator.clone(),
             spawn: spec.spawn,
             new_world,
+            replaces: spec.replaces.clone(),
             reserved,
             lock,
         };
@@ -556,21 +580,30 @@ impl Server {
             .filter(|l| l.initialized)
             .and_then(|l| l.spawn.clone());
         let generation = self.config.world_rules(key).generation;
-        let (generator, store) = crate::generator_choice::resolve(
-            &name,
-            level_data.as_ref().and_then(|l| {
-                let copied = !VANILLA_DIMENSIONS.contains(&&*files.files);
-                l.generator(key)
-                    .or_else(|| l.generator(&files.files).filter(|_| copied))
-            }),
-            crate::generator_choice::configured(
-                &generation,
-                Some(generator),
-                crate::generator_choice::bukkit_yml(&self.dir, &name).as_deref(),
+        let stored = level_data.as_ref().and_then(|l| {
+            let copied = !VANILLA_DIMENSIONS.contains(&&*files.files);
+            l.generator(key)
+                .or_else(|| l.generator(&files.files).filter(|_| copied))
+        });
+        let configured = crate::generator_choice::configured(
+            &generation,
+            Some(generator),
+            crate::generator_choice::bukkit_yml(&self.dir, &name).as_deref(),
+        );
+        let (generator, store) = match (&opening.replaces, stored) {
+            // Where the owner switches generators, a plugin needs no takeover.
+            (Some(from), Some(stored)) if !generation.switch => {
+                let plugins = &self.global.plugin.plugins;
+                crate::generator_choice::take_over(plugins, &name, stored, configured, from)
+            }
+            (_, stored) => crate::generator_choice::resolve(
+                &name,
+                stored,
+                configured,
+                new_world,
+                generation.switch,
             ),
-            new_world,
-            generation.switch,
-        )
+        }
         .map_err(StartError::Io)?;
         Ok(Chosen {
             name,
@@ -633,7 +666,7 @@ impl Server {
             spawn,
         );
         let players = crate::players::WorldPlayers::new(level, self.player_store.clone());
-        self.settle_uid(id, key, &place, &dir, new_world)?;
+        let uuid_in_file = self.settle_uid(id, key, &place, &dir, new_world)?;
         let build = crate::worlds::WorldPlace {
             dir,
             root: folder.to_path_buf(),
@@ -676,26 +709,49 @@ impl Server {
             if saved_spawn.is_some() {
                 data.write(folder).map_err(|e| StartError::io(folder, &e))?;
             }
+            if opening.replaces.is_some() && !build.generator.replaced.is_empty() {
+                log::warn!(
+                    "World {name}: a plugin replaced its generator {} by {}: new chunks come from \
+                     the new one and may not fit at the border to the old ones",
+                    build.generator.replaced,
+                    build.generator.generator
+                );
+            }
         }
-        let prep = WorldPrep {
-            folder: place,
-            saved_spawn: level_spawn,
-            spawn: saved_spawn.is_none().then(|| NewSpawn {
+        if saved_spawn.is_some()
+            && let Some(data) = &mut level_data
+            && data.set_uuid_in_file(uuid_in_file)
+            && folder.join("level.dat").is_file()
+            && let Err(e) = data.write(folder)
+        {
+            // Without the mark it keeps the UUID of its name if it loses the file.
+            log::warn!("World {key}: cannot save its level.dat: {e}");
+        }
+        let new_spawn = saved_spawn.is_none().then(|| {
+            let mut level_data =
+                level_data.unwrap_or_else(|| soulshale_storage::level_dat::LevelData::new(&name));
+            level_data.set_uuid_in_file(uuid_in_file);
+            NewSpawn {
                 flat_height: world_gen.flat_spawn_height_of(key),
                 plugin_generator,
                 has_ceiling: crate::dimensions::facts_of(packs.as_deref(), kind).has_ceiling,
                 key: key.to_owned(),
-                level_data: level_data
-                    .unwrap_or_else(|| soulshale_storage::level_dat::LevelData::new(&name)),
+                level_data,
                 fixed: None,
                 paper_defaults: direct.then(|| self.paper_defaults(id)),
-            }),
+            }
+        });
+        let prep = WorldPrep {
+            folder: place,
+            saved_spawn: level_spawn,
+            spawn: new_spawn,
         };
         Ok((world, prep))
     }
 
     /// Gives the extra world `id` its UUID. Refuses one a loaded world has, as Paper does: a
-    /// copied folder that kept the file. Plugins could not tell the two apart.
+    /// copied folder that kept the file. Plugins could not tell the two apart. Returns whether
+    /// the UUID is in the world's file.
     fn settle_uid(
         &self,
         id: WorldId,
@@ -703,17 +759,18 @@ impl Server {
         place: &crate::worlds::WorldFolder,
         dimension: &std::path::Path,
         new: bool,
-    ) -> Result<(), StartError> {
+    ) -> Result<bool, StartError> {
         let dims = &self.global.world.dimensions;
         let level_dir = self.dir.join(&self.config.properties.level_name);
-        let uid = crate::worlds::world_uid::of_extra_world(&level_dir, key, place, dimension, new)?;
+        let (uid, in_file) =
+            crate::worlds::world_uid::of_extra_world(&level_dir, key, place, dimension, new)?;
         dims.set_uid(id, uid);
         let other = dims
             .worlds()
             .chain(self.preparing.values().copied())
             .find(|&w| w != id && dims.uid(w) == uid);
         match other {
-            None => Ok(()),
+            None => Ok(in_file),
             Some(other) => Err(StartError::Io(format!(
                 "{key} is a copy of the world {} with the same UUID: remove \
                  data/paper/metadata.dat and uid.dat from the copy's folder to load it as a \

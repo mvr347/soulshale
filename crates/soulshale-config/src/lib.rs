@@ -17,6 +17,7 @@
 
 mod attributes;
 mod catalogue;
+mod closed;
 pub mod edit;
 pub mod migrate;
 mod overrides;
@@ -27,6 +28,7 @@ mod trim_section;
 
 pub use attributes::AttributeMaxima;
 pub use catalogue::*;
+pub use closed::closed_dimensions;
 pub use overrides::{KEEP, Override, property_override};
 pub use properties::{
     Difficulty, GameMode, PropertyInfo, PropertyKind, RegionFileCompression, ServerProperties,
@@ -574,7 +576,8 @@ impl Config {
         if write {
             let secrets: Vec<&str> = ServerRules::RULES
                 .iter()
-                .filter(|r| r.secret)
+                // `network.tls-key` names the file of the key, which is checked itself.
+                .filter(|r| r.secret && r.key != "network.tls-key")
                 .filter(|r| {
                     r.key
                         .split('.')

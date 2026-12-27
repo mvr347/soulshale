@@ -592,6 +592,27 @@ fn a_joint_save_point_leaves_its_encoding_to_the_pool() {
     );
 }
 
+/// A save round's snapshots count towards the limit above which encode jobs go before
+/// generation: behind explorers' endless generation they kept every chunk unloaded meanwhile in
+/// memory until the next joint save point.
+#[test]
+fn a_save_rounds_snapshots_do_not_pile_up_behind_generation() {
+    for (limit, goes_first) in [(usize::MAX, false), (0, true)] {
+        let (mut chunks, pool) = world();
+        chunks.add_ticket(ChunkPos::new(0, 0), 30);
+        settle(&mut chunks, &pool, 0..=0, 0..=0);
+        let (_, before) = chunks.save.limit_waiting(limit);
+        chunks.save_all(false);
+        chunks.autosave_step(std::time::Duration::from_secs(1));
+        let (waiting, behind) = chunks.save.limit_waiting(limit);
+        assert!(waiting > 0);
+        assert_eq!(behind == before, goes_first, "limit {limit}");
+        pool.run(usize::MAX);
+        chunks.tick();
+        assert_eq!(chunks.save.limit_waiting(limit).0, 0);
+    }
+}
+
 /// A chunk changed in place (`/fillbiome`, plugin writes) is saved by the next save, and so are
 /// block changes made to it afterwards.
 #[test]
@@ -692,6 +713,17 @@ fn a_save_with_light_waits_for_it_without_blocking() {
     chunks.save_with_light();
     chunks.when_saved(Box::new(move |ok| done.send(ok).unwrap()));
     chunks.autosave_step(second);
+    let left: Vec<ChunkPos> = chunks
+        .save
+        .round_chunks()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect();
+    assert!(
+        !left.is_empty() && left.iter().all(|p| p.x.abs() <= 1 && p.z.abs() <= 1),
+        "only the chunks the light can reach wait for it: {left:?}"
+    );
     chunks.begin_group(&|n, job| (0..n).for_each(job));
     chunks.finish_group();
     chunks.autosave_step(second);

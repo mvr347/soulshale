@@ -225,7 +225,7 @@ pub fn self_target(env: &Env<'_>, source: &CommandSource) -> Result<Target, Comm
                     game_mode: soulshale_config::GameMode::Survival,
                     kind: own.kind,
                     custom: None,
-                    type_name: None,
+                    more: None,
                 })
             }),
     };
@@ -939,9 +939,8 @@ fn plugin_command(
         ));
     }
     let args = plugin_args(Some(env), source, &parsed.args, &parsed.input)?;
-    let sender = source.plugin_sender();
     env.frame
-        .plugin_command(env.level, env.world, command, &sender, &parsed.input, &args)
+        .plugin_command(env, source, command, &parsed.input, &args)
         .ok_or_else(|| CommandError::new("command.failed", vec![]))
 }
 

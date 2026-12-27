@@ -167,7 +167,7 @@ fn a_check_without_own_grants_is_refused_when_it_must_not_wait() {
     inner.grants.add("shop", player, nodes(&list), true, None);
     let ask = |list: &[&str], without| {
         no_wait(&host, &shop, || {
-            code(permission_states(inner, player, list, without))
+            code(permission_states(inner, player, list, without, false))
         })
     };
     in_a_circle(
@@ -407,6 +407,7 @@ fn a_populator_runs_while_its_plugin_waits_for_the_chunk() {
         stage: gen_stage::AFTER_FEATURES,
         user: std::ptr::from_ref(&populated).cast_mut().cast(),
         populate,
+        applies: None,
     };
     let list = &host.inner.populators;
     list.lock()
@@ -423,7 +424,7 @@ fn a_populator_runs_while_its_plugin_waits_for_the_chunk() {
         uid: 0,
         id: "",
     };
-    let run = || populators[0].populate(&world, &mut [([0, 0], Vec::new())]);
+    let run = || populators[0].populate(&world, &mut [([0, 0], Vec::new())], false);
     plugin.call("a handler", || {
         assert!(std::thread::scope(|s| s.spawn(run).join()).expect("no panic"));
         assert!(run());

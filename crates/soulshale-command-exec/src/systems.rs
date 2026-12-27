@@ -113,7 +113,8 @@ impl CommandStorage {
         let Ok(dirs) = soulshale_platform::fs::read_dir(data.dir().join("data")) else {
             return storage;
         };
-        for dir in dirs.flatten() {
+        // Follows links; what mods left there as files is no namespace.
+        for dir in dirs.flatten().filter(|d| d.path().is_dir()) {
             let Ok(namespace) = dir.file_name().into_string() else {
                 continue;
             };
@@ -666,6 +667,15 @@ impl GameSystems {
         }
     }
 
+    /// Whether the server tick that brings the game time to `now` runs functions: those of
+    /// `#minecraft:tick`, the load functions after a (re)load, or scheduled ones.
+    pub fn functions_due(&self, now: i64) -> bool {
+        let tick = names::enchantment_effect_component_type::TICK;
+        self.post_reload.load(Ordering::Acquire)
+            || self.scheduled().is_due(now)
+            || self.functions().tag(tick).is_some_and(|f| !f.is_empty())
+    }
+
     /// Whether the load functions are due; clears the flag.
     pub fn take_post_reload(&self) -> bool {
         self.post_reload.swap(false, Ordering::AcqRel)
@@ -793,6 +803,24 @@ mod legacy_tests {
 
 #[cfg(test)]
 mod storage_tests {
+    /// Mods leave files of their own in `data/`.
+    #[test]
+    fn files_in_the_data_folder_are_no_namespaces() {
+        let world =
+            std::env::temp_dir().join(format!("soulshale-command-storage-{}", std::process::id()));
+        std::fs::create_dir_all(world.join("data")).unwrap();
+        std::fs::write(world.join("data/cache.dat"), b"x").unwrap();
+        let contents = Compound::new().with("kept", Compound::new().with("a", 1_i32));
+        let data = Compound::new().with("contents", contents);
+        soulshale_storage::write_saved_data(&world, "test:command_storage", data).unwrap();
+        let writer = soulshale_storage::writer::FileWriter::start().unwrap();
+        let store = soulshale_storage::saved_data::SavedDataStore::new(world.clone(), writer);
+        assert!(store.read("cache.dat:command_storage").is_err());
+        let storage = super::CommandStorage::load(&store);
+        assert_eq!(storage.keys().collect::<Vec<_>>(), ["test:kept"]);
+        let _ = std::fs::remove_dir_all(&world);
+    }
+
     use super::GameSystems;
     use soulshale_nbt::{Compound, Tag};
     use std::sync::mpsc;

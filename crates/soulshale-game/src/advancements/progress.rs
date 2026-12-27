@@ -743,14 +743,25 @@ impl PlayerAdvancements {
             progress: self,
         };
         let ctx = ctx.with_world(&world);
-        let mut matched: Vec<(u32, u16)> = listeners
-            .iter()
-            .filter(|&(a, c)| {
-                set.get(a)
-                    .and_then(|a| a.criteria.get(usize::from(c)))
-                    .is_some_and(|c| c.conditions.matches(data, event, &ctx))
-            })
-            .collect();
+        let meets = |&(a, c): &(u32, u16)| {
+            set.get(a)
+                .and_then(|a| a.criteria.get(usize::from(c)))
+                .is_some_and(|c| c.conditions.matches(data, event, &ctx))
+        };
+        let possible = match event {
+            Event::InventoryChanged(stack) => {
+                Some(set.inventory_criteria().possible(stack, ctx.world))
+            }
+            Event::RecipeUnlocked(recipe) => Some(set.recipe_criteria().possible(recipe)),
+            _ => None,
+        };
+        let mut matched: Vec<(u32, u16)> = match possible {
+            Some(mut possible) => {
+                possible.retain(|e| listeners.contains(*e) && meets(e));
+                possible
+            }
+            None => listeners.iter().filter(meets).collect(),
+        };
         // The listeners are a `HashMap` by `TriggerInstanceKey(advancement, criterion)`, filled
         // in the advancements' order: the awards follow its iteration order.
         if matched.len() > 1 {

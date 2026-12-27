@@ -48,6 +48,11 @@ tikv-jemalloc-sys = { version = "0.6", optional = true }
 [target.'cfg(all(unix, not(target_arch = "x86_64")))'.dependencies]
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
+# Windows: mimalloc on every architecture (jemalloc does not build with MSVC); the system heap
+# serialises allocations of the parallel tick and worldgen threads more than mimalloc does.
+[target.'cfg(windows)'.dependencies]
+mimalloc = { version = "0.1", default-features = false, optional = true }
+
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 # System calls without `unsafe`: descriptors, poll, the terminal, the user.

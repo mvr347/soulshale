@@ -312,6 +312,7 @@ on x86-64 (a background thread returns freed pages after 1 s, `background_thread
 dirty_decay_ms:1000,muzzy_decay_ms:0` as built-in options, which `_RJEM_MALLOC_CONF` overrides;
 #591: 15-35 MiB less RSS with players than mimalloc at the same speed), mimalloc on aarch64
 (jemalloc fixes its page size at build time and would not start on 16/64 KiB page kernels).
+The Windows build (`build-windows.yml`) uses mimalloc too, with mimalloc's own defaults.
 The mimalloc builds commit arena memory only on use and return freed pages after 10 ms
 (`MIMALLOC_ARENA_EAGER_COMMIT=0`, `MIMALLOC_PURGE_DELAY=10` as built-in defaults; the variables
 still override them), and give blocks of 128-512 KiB pages of their own, which go back to the

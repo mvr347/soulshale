@@ -5,8 +5,8 @@
 //! with many threads, and glibc's keeps more freed memory. jemalloc on x86-64: against
 //! mimalloc, the same or more ticks and chunks per second with 15-35 MiB less RSS with players
 //! online (#591); mimalloc on other architectures, where jemalloc's page size is fixed at build
-//! time and would not start on kernels with 16 or 64 KiB pages. Other builds use the system
-//! allocator.
+//! time and would not start on kernels with 16 or 64 KiB pages. Windows builds with the feature use
+//! mimalloc too: jemalloc does not build with MSVC. Other builds use the system allocator.
 
 #[cfg(alloc = "mimalloc")]
 #[global_allocator]

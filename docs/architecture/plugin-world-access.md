@@ -89,7 +89,8 @@ flowchart TD
   strings, bytes, records, own copies of item stacks) and boxes the world's own write function
   with them (`QueuedWrite`). The order is the call order across all callbacks of the step.
   `InOut` calls are never queued. An event that lends the world's entities
-  (`GameHooks::event_entities`: interaction, attack, death, getting on or off a vehicle)
+  (`GameHooks::event_entities`: interaction, attack, death, getting on or off a vehicle,
+  a step of a steered vehicle)
   applies its entity writes at once.
 - **Removal of riding entities.** Every removal that destroys an entity (death, despawn, discard,
   a plugin's removal, inside or outside an event) runs Paper's order (`Entities::despawn_in`):
@@ -137,9 +138,11 @@ flowchart TD
   too, in order. Behind a waiting explosion the command's own writes wait as well. While a write
   that moves what a player carries waits (`WriteBehind::moves_items`), its other calls on that
   player do not run at once: a menu would give the cursor back before the write takes it, and the
-  items would exist twice. A call that gives an answer is refused then. In a command that runs
-  while a player acts (a clicked sign), nothing applies before that step's next apply point: the
-  player's data is out of the level.
+  items would exist twice. A call that gives an answer is refused then. Breaking a block as a
+  player, the dragon fight (`Level::dragon_fight`) and `restore_saved` need no ports: they run on
+  the level, and are refused behind a waiting explosion or item move (`PluginLevel::in_order`).
+  In a command that runs while a player acts (a clicked sign), nothing applies before that step's
+  next apply point: the player's data is out of the level.
   Events fired by the applied writes fire there, on the owner, as their own events. Writes the
   handlers of those events queue apply in the same apply point, at most 64 rounds; the rest is
   dropped with an error line.
@@ -160,11 +163,17 @@ flowchart TD
   the same client stands for it, and the real one takes over what happened to that (teleports, game
   mode, camera). Every site reads its slot, stack and menu again afterwards
   (`Level::plugin_writes`), as after any plugin write. Older writes that wait apply first. A menu of
-  the standing player neither opens nor closes meanwhile (`Entities::menu_in_use`): that waits for
-  the event's end. A site that cannot let go of everything (an item that is being eaten, a bow shot,
-  an armor hit, moves, read-only views) answers `false` before anything changed, and the line waits
+  the standing player opens and closes meanwhile where the site has let go of the open one
+  (`LentMenu::may_change`): in every event outside a menu, in a click and in the close of a menu. The
+  site takes the menu back afterwards, or finds another one or none there (`LentMenu::replaced`): the
+  click is over then, and a menu opened in a close closes with it, as on Paper. A drag (its stacks are
+  still on the cursor), the opening of a menu and the preparation of a result hold the menu
+  (`Entities::menu_in_use`): there it waits for the event's end. A site that cannot let go of everything (an item that
+  wears, an armor hit, moves, read-only views) answers `false` before anything changed, and the line waits
   in the queue: its answer then tells only whether the command is known and parses
-  (`Owned::command_ahead`).
+  (`Owned::command_ahead`). Entity actions and a block break with the player's tool go the same way
+  (`LevelView::on_standing`). They answer, so where the site holds on to a part they are refused;
+  only a player's attack, which says nothing back, waits in the queue.
 - **Subjects that leave.** Writes that wait apply before their subject leaves the world with a copy
   of its data: before a player is saved at its quit (`WorldPlayers::leave_end`), and before a
   player or entity goes to another world (`ServerWorld::apply_waiting_writes`,
@@ -172,6 +181,19 @@ flowchart TD
   move out of a copy (no dupes). A write to an entity that is in no world any more (removed,
   unloaded, quit) is dropped with a debug line, as on Paper it changes only the object the plugin
   holds. Every other failed write is reported as a warning that names the call.
+- **What every handler reads.** An event of a world carries that world's level and entities, and the
+  player whose own action runs with its real health, statistics, recipes and inventory: while that
+  action runs its data is out of the level, so the site lends it (`PlayerData::acting`,
+  `Entities::acting`). Reading loads no chunk. In debug builds the bus stops at an event whose view
+  lacks one of these (`assert_readable` in `events/bus.rs`), so a new event that forgets it fails
+  the first test that fires it to a handler. Only events that belong to no world are exempt
+  (`WORLDLESS` there).
+- **The viewer of another world's menu.** While a click in it runs, that world's events see the
+  viewer as a guest (`PlayerData::as_guest`): its data is lent to them like an acting player's, its
+  entity stays in its own world, which this thread holds (`with_left_level`). A handler's write to
+  the lent inventory lands in the one real inventory at once; every other write goes to the queue
+  of the viewer's own world (`Owned::writes_to`) and applies there right after the click. Nothing
+  is copied, so no item exists twice.
 - **Subjects in another world.** A write whose player is in another world when it applies moves to
   that world's queue (`WriteBehind::hand_over`), with what reads see of it, and applies there: the
   player left meanwhile, or a click in a menu over slots of another world ran in the world of the
@@ -188,9 +210,11 @@ flowchart TD
   never break the invariants of the code that is suspended in the event.
 - **Read your own writes.** A queued write notes what reads see until it applies
   (`write_behind::overlay`, keyed by `Aspect`: entity property, location, removed, velocity,
-  persistent data, block state, block data, named and numbered inventory slots). Reads on the
-  owner consult it first. The check is skipped while nothing is queued. Text properties (names)
-  read from the world until the write applies.
+  persistent data, block state, block data, named and numbered inventory slots, a mob's target).
+  What more than one queued write makes up (an entity's name, NBT, attributes and effects) is kept
+  as edits in their order (`write_behind::edits`), and a read makes them on what the world answers:
+  a plugin that writes back the NBT it read loses nothing it wrote before. Reads on the
+  owner consult both first. The check is skipped while nothing is queued.
 - **Calls that answer.** Setters answer `OK`. `blocks.set` answers whether the state differs from
   the one the view and the queued writes give; `blocks.destroy` whether it differs from the
   fluid the block leaves (`Owned::destroyed`), which reads see until it applies. Writes that add
@@ -221,7 +245,11 @@ flowchart TD
   written as an integer or a float) is not queued at all, as on Paper
   it changes nothing. The removal of an entity applies also when the game moved the entity
   after it (a seat whose carrier gets off its own vehicle in the same step): on Paper it was
-  gone by then. Only its transfer guard (below) stops it.
+  gone by then. Only its transfer guard (below) stops it. The data of an entity has no stamp, but
+  a write that replaces the stack of an item entity has that stack's (`Aspect::LyingStack`), and
+  until it applies the item merges with nothing and nothing picks it up
+  (`GameHooks::item_waits`). The events of an item's own tick (its damage, a block it is in) lend
+  the entities, so their writes apply at once (`item_entity::Lent`).
 - **Transfer guard (no dupes).** A taking write (`entities.remove`, `inventories.set_slot`,
   `set_slots`, `set_slot_contents`, `entities.drop_slot`, `blocks.destroy`) records a stamp of what it takes
   when it is queued: the entity's id with its generation, the slots' contents, the block's state. A take of
@@ -260,6 +288,18 @@ flowchart TD
   such use: a write that would keep a second one comes too late. Where a plugin writes the slot at
   once instead, `PlayerInventory` marks it as replaced, and the use takes nothing off the new
   stack: every use calls `start_use` where it reads its stack and takes from it by `used_mut`.
+- **Eating and shooting run in parts.** The end of a use (`using::finish`, `using::release`,
+  `using::start_at`) holds nothing of the level while its events fire: it runs through a `UseSite`,
+  which lends the entities to one part after the other. Where a plugin listens to one of its events
+  (`using::wants_level`), the player's tick and the queued actions stop there, give the whole level
+  back and go on after the use (`LevelSite`, `Run::after_use`, `Paused::Use`), so commands, attacks,
+  breaks and drops of the handlers act at once. Else the use stays in its step (`Lent`). Between two
+  parts the use keeps only the index of its slot, read before the first event, and looks at the slot
+  again after each (`used_stack`): a stack a plugin put there is not the used one, and once the used
+  one is gone (cleared, dropped, or lost in a death) there is nothing left to eat and no bottle or
+  bowl. The projectile is made but not in the level (`Entities::unadded`): selectors do not find it.
+  The empty bottle or bowl never overwrites what a plugin put into the slot; it goes elsewhere in
+  the inventory or drops.
 - **The item a dispenser dispenses.** While its behaviour runs, the slot holds only what stays
   (`dispenser/taken.rs`): a handler of the shot, drop or spawn that empties the slot does not get
   the item that is on its way. An item that did not go out returns to its slot, or drops in front
@@ -422,7 +462,10 @@ flowchart TD
   request from a thread that waits for the owner through a chain of waits of worlds alone
   (`cycle`), and a request of plugin code in a chunk job of the world to that world while it
   waits for a synchronous chunk load (`generator`); generator code of another world's job waits
-  for the owner's next safe point, as the load does not wait for it. A `cycle` is one only while
+  for the owner's next safe point, as the load does not wait for it. A world that was prepared (its
+  spawn search) and has no thread to tick it yet has no owner that could answer: generator code is
+  declined at once, and any other caller once a thread waits for a plugin's lock it holds, as the
+  start of the server may wait for that thread (`owned.rs`). A `cycle` is one only while
   every thread of it sleeps in its wait and nothing woke it: a chain that passes a call about to
   end, or a world about to be lent, declines nothing. In a cycle with a call for a whole world
   that one is declined, not a write a step's view would queue. The gate counts
@@ -491,6 +534,16 @@ flowchart TD
   the plugin there (the holder cannot go on before it has its world back). A call is refused only
   once every thread of the cycle has checked its wait again and still waits, so a thread that is
   about to go on never costs another one its call.
+  A wait for chunks names no thread, so a chunk job that needs a lock looks whether the waits of the
+  lock's holder end at such a wait (`jobs.rs`), of whatever world: that world's jobs may be queued
+  behind this one. The holder then runs the job's `STRUCTURE_GENERATE` handler nested in its call.
+  Populators and generators need no lock, and the other world events do not run in chunk jobs.
+  If the handler cannot run nested either, the job gives up its step (`slots::give_up_step`): the
+  chunks stay as they were before it and the step runs again later, so no structure is placed
+  without asking the plugin. The handler may still name the context of the call it is nested in (the
+  Java layer keeps one per thread): the host holds that one for the load, so it makes the calls as
+  through the thread's own context (`context::held_by_a_load`). The holder is told (`Waker::refuse`): its synchronous load ends without
+  the chunk, its wait for the loading world is declined.
   A serialized plugin of the Rust SDK has its state borrowed by the call that waits, so it cannot
   run nested; its event is cancelled then (`events::failure::UNDECIDED`), never let through.
 - **Locks of hosting plugins.** A plugin that hosts plugins has locks of its own around their
@@ -510,6 +563,12 @@ flowchart TD
   handed to the call that waits for it, so a thread that calls again at once cannot close the same
   cycle before that call ran (`serial_lock.rs`). A call that ended with `BUSY` did not run. `call_later` waits for nobody: it runs as a task of the provider, and its answer comes as
   a task of the caller.
+- **Waits inside a plugin.** The host does not see a holder of a lock that waits in its own code for
+  the thread that needs the lock. That thread says so (`call_flag::NO_WAIT`, `interop.no_wait`;
+  `no_wait.rs`): its calls, published events and permission checks take a free lock or end with
+  `BUSY`. The providers of `soulshale.services`, audio, player data and generators run without their
+  plugin's lock; a sandboxed one waits in `wait_lock`, which refuses likewise. So does a chunk
+  populator: the lock's holder may wait for its chunk job.
 - **Watchdog.** A wait over 1 ms is logged at debug level; a wait over 1 s logs the whole
   chain of waiting threads and the worlds they wait for, at debug level (a slow tick, which
   "Can't keep up!" shows, as on Paper) or as a warning if the chain is a cycle; a wait over
@@ -600,13 +659,14 @@ microseconds.
 | Block updates and redstone (1) | BlockRedstone, BlockPhysics | L (`LentLevel`): the site goes on with the state it read, as Vanilla does, but leaves a block alone that was dropped in the event (measured on Paper 26.4.1: a lamp broken with its drops in its own physics event is placed again, so there are two). BlockPhysics also comes for the changed block itself, between its neighbour updates and its neighbours' shape updates, and for a plant that cannot stay; W for the changed block when a different block is set without neighbour updates outside `/setblock` and `/fill` (a part of a larger change may hold blocks it read before). A batch of physics events ends after a handler's write, so the write's own updates run first. While stacks are between two places (`Level::while_moving_items`: comparator updates of a container that changes, a dispenser's behaviour, a placed container before its contents, the blocks a piston moves, a jumping dragon egg, a golem's or wither's pattern) and for entities W |
 | Scheduled ticks, pistons, explosions, game events (1, 2) | BlockPistonExtend, EntityExplode | W, applied after the scheduled tick or block event with its cascade; dispensing, pistons and explosions (EntityExplode before the damage, ExplosionBlocks after it) lend the level (L), and the blocks to move or destroy are read again after the event; the blocks an ender dragon flies through come as EntityExplode right after its tick, once the entities are back in the level |
 | Growth, spread, fade, fluid flow (3) | BlockGrow, BlockSpread, BlockFromTo | Leaf decay and burning blocks L, the block is read again after the event; the others chunk plugin data L and everything else W: the game writes the same block right after the event, as on Paper |
-| Chunk loads | ChunkLoad, ChunkPopulate | L (`LentWrites::World`) from the chunk runtime, between ticks and loads a plugin asks for (its task or a lent level), as on Paper; a synchronous load inside a running game action (block physics, fluids, travel) lends chunk plugin data only, everything else W |
+| Chunk loads | ChunkLoad, ChunkPopulate | L (`LentWrites::World`) from the chunk runtime, between ticks and loads a plugin asks for (its task or a lent level), as on Paper; a synchronous load inside a running game action (block physics, fluids, travel) lends chunk plugin data only, everything else W. With a listener the chunk's stored entities and the animals of a new chunk join the world right before its event and EntitiesLoad follows it (`Level::load_promoted_entities`); without one they wait for the entity manager and the spawning phase, as in Vanilla, and so they do while a step holds the entities out of the level |
 | Chunk unloads | ChunkUnload, EntitiesUnload, PlayerChunkUnload | The chunk is hidden already and is opened for the event (`Level::with_hidden_chunk`), so its blocks, light and containers are readable. ChunkUnload: L (`LentWrites::World`); what its handlers change is written back and saved with the chunk, which waits for its light first and fires no second event |
 | Loot of a container | LootGenerate | L for its plugin data, the slots of that container and the inventory of the player who opens it (`LentWrites::Slots`), which are read again after the event; everything else W |
 | Hopper and container moves, item pickup of hoppers, clicks, drags, crafts (4, 14) | InventoryMoveItem, InventoryPickupItem, InventoryClick | L as before; the item pickup lends the entities too |
-| Entity tick events (7, 8, 9, 11, 12) | EntityDamage, EntityTarget, ProjectileHit, EntityChangeBlock, EntityDeath, VehicleEnter, EntitySpawn | W after the entity's tick; L where entities are lent (`Split`, `event_entities`: deaths and their drops, vehicle enter and exit, destroyed vehicles, broken hanging entities, item pickup of mobs and players) |
+| Entity tick events (7, 8, 9, 11, 12) | EntityDamage, EntityTarget, ProjectileHit, EntityChangeBlock, EntityDeath, VehicleEnter, EntitySpawn | W after the entity's tick; L where entities are lent (`Split`, `event_entities`: deaths and their drops, vehicle enter and exit, steps of steered vehicles, destroyed vehicles, broken hanging entities, item pickup of mobs and players) |
 | Player actions in packets (13, 15, 16) | PlayerInteract(Entity), BlockPlace, BlockBreak, PrepareAnvil, InventoryOpen | L where lent (interaction with an entity lends the whole level between two actions, an attack on one its entities; a lectern's book, the results of furnaces, merchants and anvils lend the open menu with its level); W after the packet everywhere else |
 | Furnaces, brewing (6) | FurnaceSmelt, BrewingStand | L (`LentLevel`): the block entity is looked up again after the event |
+| The dragon fight's exit portal | PortalCreate | W after the fight's step |
 | Beds (18) | PlayerBedEnter | W after the player step |
 | Portals, orbs, save (19) | EntityPortal, PlayerTeleport, WorldSave | W; a change of world's own events (PortalCreate, the portal PlayerTeleport, PlayerChangedWorld) fire in its hand-over step with the other world of the pair held (H), while the player is still in its world (`travel.md`). No player is ever between worlds: the bridge's `between_worlds` is always false |
 | Joint input, joins, chat, commands, plugin messages (20, 21, 22) | PlayerJoin, AsyncChatEvent, PlayerCommandPreprocess | L (all worlds) as before; own-view fallback W plus H |

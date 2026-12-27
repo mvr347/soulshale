@@ -335,6 +335,39 @@ fn player_stamps_name_changed_slots() {
     assert!(crate::inventories::stamp_player(&inventory, |_| None, &mut long).is_err());
 }
 
+/// Different stacks made to share a hash without a key have different stamps.
+#[test]
+fn stamps_tell_crafted_stacks_apart() {
+    use soulshale_base::hash::FxBuildHasher;
+    use soulshale_game::item::ItemStack;
+    use std::hash::BuildHasher;
+    // The first 8 bytes cancel the start value of the Fx hash, which then ignores the next 8.
+    let crafted = |free: u64| {
+        let mut value = 0x243f_6a88_85a3_08d3_u64.to_le_bytes().to_vec();
+        value.extend(free.to_le_bytes());
+        value.extend([0; 16]);
+        let mut stack = ItemStack::new(soulshale_data::item::ids::STONE.0, 1);
+        stack.set_component(1, value.into());
+        stack
+    };
+    let (one, other) = (crafted(1), crafted(2));
+    assert_eq!(FxBuildHasher.hash_one(&one), FxBuildHasher.hash_one(&other));
+    let stamps = |stack: &ItemStack| {
+        let mut inventory = soulshale_game::inventory::PlayerInventory::default();
+        *inventory.get_mut(0).expect("slot") = stack.clone();
+        let mut slot = [0; 1];
+        crate::inventories::stamp_player(&inventory, |_| None, &mut slot).expect("stamps");
+        (slot, crate::owners::item_stamp(stack))
+    };
+    let seen = stamps(&one);
+    let there = stamps(&other);
+    assert_ne!(seen.0, there.0);
+    assert_ne!(seen.1, there.1);
+    // Every thread uses the same key.
+    let elsewhere = std::thread::scope(|s| s.spawn(|| stamps(&one)).join().expect("thread"));
+    assert_eq!(seen, elsewhere);
+}
+
 /// A queued destroy answers from the fluid the block becomes: a block changes, air and a water
 /// source stay as they are.
 #[test]
@@ -1033,5 +1066,50 @@ fn slot_write_replaces_the_item_that_wore_in_its_event() {
         view.level_mut = Some(&mut level);
         behind.apply(&mut view, false, None);
         assert_eq!(ids(&mut level), expected);
+    }
+}
+
+/// A plugin's new stack of an item entity that waits is dropped when the game changed the stack
+/// after the event (a merge, a partial pickup), so the stack from before never comes back; later
+/// edits of the entity without its stack still apply. Without a change every write applies.
+#[test]
+fn stack_writes_of_items_lose_to_the_game() {
+    use soulshale_plugin_host::api::EntitiesRead;
+    use soulshale_plugin_host::api::write_behind::{Queued, edits};
+    let stacks = Stacks::default();
+    let item = Uuid::from_u128(ITEM);
+    for merged in [false, true] {
+        let mut level = level_with(&[(ITEM, names::entity_type::ITEM)]);
+        let id = level.entities.store.by_uuid(ITEM).expect("item");
+        let behind = WriteBehind::new(Arc::new(AtomicBool::new(false)));
+        let whole = |count: i32| -> Queued {
+            let view = LevelView::new(HookWorld::of(&level), 0, 0, &stacks);
+            let data = EntitiesRead::nbt(&view, item).expect("data");
+            let data = data.replace("count:1", &format!("count:{count}"));
+            let mut nbt = Vec::new();
+            soulshale_nbt::write::write_named("", &parse_snbt(&data).expect("data"), &mut nbt)
+                .expect("NBT");
+            let seen = edits::seen_of_bytes(item, &nbt, true).expect("seen");
+            (None, seen, Box::new(move |w| w.load_nbt_bytes(item, &nbt)))
+        };
+        let tag: Queued = (
+            None,
+            edits::seen_of_merge(item, "{Tags:[\"seen\"]}").expect("seen"),
+            Box::new(move |w| w.merge_nbt(item, "{Tags:[\"seen\"]}")),
+        );
+        let writes = [whole(7), whole(9), tag];
+        for write in writes {
+            let view = LevelView::new(HookWorld::of(&level), 0, 0, &stacks);
+            (behind.queue(&view, Subject::Entity(item), "", write)).expect("queue");
+        }
+        assert!(behind.item_waits(ITEM), "it merges with nothing until then");
+        if merged {
+            level.entities.item_mut(id).expect("item").stack.count = 20;
+        }
+        apply(&mut level, &stacks, &behind, None);
+        assert!(!behind.item_waits(ITEM));
+        let count = level.entities.item(id).expect("item").stack.count;
+        assert_eq!(count, if merged { 20 } else { 9 });
+        assert_eq!(level.entities.tags_of(id), ["seen"]);
     }
 }

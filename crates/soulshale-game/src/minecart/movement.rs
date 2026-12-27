@@ -645,15 +645,7 @@ fn collide(c: &mut Cart<'_, '_>, aabb: Aabb, delta: Vec3) -> Vec3 {
     } else {
         &view
     };
-    physics::colliders_for(
-        blocks,
-        &area,
-        &mut boxes,
-        None,
-        physics::SnowCollision::None,
-        Some(aabb.min_y),
-    );
-    physics::border_boxes(&c.level.border, &aabb, &area, &mut boxes);
+    let mut solid = Vec::new();
     let size = (area.max_x - area.min_x + area.max_y - area.min_y + area.max_z - area.min_z) / 3.0;
     if size >= 1.0e-7 {
         let root = root_vehicle(c.ents, c.id);
@@ -665,11 +657,36 @@ fn collide(c: &mut Cart<'_, '_>, aabb: Aabb, delta: Vec3) -> Vec3 {
                 return;
             }
             if let Some(e) = ents.store.get(o) {
-                boxes.push(e.aabb().into());
+                solid.push(e.aabb());
             }
         });
     }
-    let out = physics::collide_with_shapes(delta, aabb, &boxes);
+    let out = if physics::is_far(delta) {
+        physics::collide_with_entities(
+            blocks,
+            aabb,
+            delta,
+            0.0,
+            false,
+            &mut boxes,
+            false,
+            physics::SnowCollision::None,
+            true,
+            &solid,
+        )
+    } else {
+        physics::colliders_for(
+            blocks,
+            &area,
+            &mut boxes,
+            None,
+            physics::SnowCollision::None,
+            Some(aabb.min_y),
+        );
+        physics::border_boxes(&c.level.border, &aabb, &area, &mut boxes);
+        boxes.extend(solid.into_iter().map(physics::Collider::from));
+        physics::collide_with_shapes(delta, aabb, &boxes)
+    };
     c.cx.colliders = boxes;
     out
 }
@@ -1123,12 +1140,12 @@ fn push_and_pickup_entities(c: &mut Cart<'_, '_>) {
                 && c.ents.vehicle_of(o).is_none();
             // Bukkit's `VehicleEntityCollisionEvent` before either.
             if pick_up {
-                if super::hooks::may_pick_up(Some(c.level), c.ents, id, o) {
+                if super::hooks::may_pick_up(c.level, c.ents, id, o) {
                     crate::riding::start_riding(c.ents, c.env, o, id, false);
                 }
-            } else if super::hooks::may_push(Some(c.level), c.ents, id, o) {
+            } else if super::hooks::may_push(c.level, c.ents, id, o) {
                 if c.ents.minecart(o).is_some() {
-                    push_by(c.ents, o, id);
+                    push_by(c.level, c.ents, o, id);
                 } else {
                     entity_push(&c.level.chunks, c.ents, o, id);
                 }
@@ -1139,9 +1156,9 @@ fn push_and_pickup_entities(c: &mut Cart<'_, '_>) {
             let rides = c.ents.vehicle_of(o) == Some(id);
             if !rides
                 && c.ents.minecart(o).is_some()
-                && super::hooks::may_push(Some(c.level), c.ents, id, o)
+                && super::hooks::may_push(c.level, c.ents, id, o)
             {
-                push_by(c.ents, o, id);
+                push_by(c.level, c.ents, o, id);
             }
         }
     }
@@ -1200,8 +1217,8 @@ pub(super) fn entity_push(
 
 /// `AbstractMinecart.push(entity)`: minecart `cart` is pushed by `other`; two minecarts share
 /// their speed, a furnace minecart pushes the other along.
-pub fn push_by(ents: &mut Entities, cart: EntityId, other: EntityId) {
-    if ents.vehicle_of(other) == Some(cart) || !super::hooks::may_push(None, ents, cart, other) {
+pub fn push_by(level: &Level, ents: &mut Entities, cart: EntityId, other: EntityId) {
+    if ents.vehicle_of(other) == Some(cart) || !super::hooks::may_push(level, ents, cart, other) {
         return;
     }
     let (Some(a), Some(b)) = (ents.store.get(cart), ents.store.get(other)) else {

@@ -20,6 +20,8 @@ pub struct Movement {
     /// `lastSupportedBlocksSend`: the tick the blocks below the player were last sent again.
     pub(crate) last_supported_blocks_send: i32,
     pub(crate) awaiting_teleport: i32,
+    /// Where the last teleport put the player, and how it looked then (yaw, pitch).
+    pub(crate) placed: (Vec3, f32, f32),
     pub(crate) awaiting_position: Option<Vec3>,
     pub(crate) awaiting_teleport_time: i32,
     /// `ServerPlayer.isChangingDimension`: set by a teleport into another dimension, cleared
@@ -36,6 +38,9 @@ pub struct Movement {
     pub(crate) loaded_event: Option<bool>,
     /// Moves accepted since the caller took them last (for fall damage and exhaustion).
     pub moves: Vec<crate::state::survival::player::MoveRecord>,
+    /// The body before each movement packet of this tick, with the packet's arrival
+    /// ([`soulshale_protocol::Inbound::seq`]): a player dies where the killing packet found it.
+    pub(crate) before_moves: Vec<(u64, Body)>,
     /// The player rides a vehicle (`isPassenger`): moves only turn it, the vehicle places it.
     pub passenger: bool,
     /// `lastKnownClientMovement`: the last move of this client tick, zero after a client tick
@@ -68,6 +73,16 @@ pub struct Movement {
     pub(crate) lag_clock: Option<Instant>,
     /// The floating state for the kick for floating too long.
     pub floating: crate::state::player::floating::Floating,
+}
+
+impl Movement {
+    /// The body as the packet that arrived at `at` found it, if later moves of the tick have
+    /// changed it since: attacks run after all of the tick's packets.
+    pub(crate) fn body_found_by(&self, at: Option<u64>) -> Option<&Body> {
+        let at = at?;
+        let mut moves = self.before_moves.iter();
+        moves.find(|(arrived, _)| *arrived > at).map(|(_, b)| b)
+    }
 }
 
 /// The movement-related state of the player's entity as the handlers see it. The caller copies

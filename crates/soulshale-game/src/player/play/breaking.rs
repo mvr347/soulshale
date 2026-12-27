@@ -433,7 +433,13 @@ impl crate::hooks::LentPlay for PlayLoan<'_, '_> {
             });
         }
         let survival = ctx.survival.as_deref_mut()?;
-        Some(crate::effect::add_lent(&level.entities, id, survival, new))
+        Some(crate::effect::add_lent(
+            Some(level),
+            &level.entities,
+            id,
+            survival,
+            new,
+        ))
     }
 
     fn with_survival(
@@ -611,7 +617,7 @@ impl crate::hooks::LentPlay for PlayLoan<'_, '_> {
         let done = ctx.lend_level_to_other(|level| {
             level
                 .level_mut()
-                .is_some_and(|level| crate::player::stand_in::stand_in(level, stands, f))
+                .is_some_and(|level| crate::player::stand_in::stand_in(level, stands, true, f))
         });
         if done
             && let Some(motion) = &mut self.motion

@@ -214,6 +214,7 @@ impl Movement {
             tick_count: 0,
             last_supported_blocks_send: 0,
             awaiting_teleport: 0,
+            placed: (pos, 0.0, 0.0),
             awaiting_position: None,
             awaiting_teleport_time: 0,
             changing_dimension: false,
@@ -222,6 +223,7 @@ impl Movement {
             load_event_timeout: CLIENT_LOADED_TIMEOUT,
             loaded_event: None,
             moves: Vec::new(),
+            before_moves: Vec::new(),
             passenger: false,
             known_movement: Vec3::ZERO,
             vehicle_movement: None,
@@ -251,6 +253,13 @@ impl Movement {
     /// (`awaitingTeleport`, `awaitingPositionFromClient`).
     pub fn pending_teleport(&self) -> Option<(i32, Vec3)> {
         self.awaiting_position.map(|p| (self.awaiting_teleport, p))
+    }
+
+    /// The id of the last teleport and where it put the player, with the look it left it.
+    pub(crate) fn last_placed(&self) -> (i32, crate::hooks::Place) {
+        let (pos, y_rot, x_rot) = self.placed;
+        let place = crate::hooks::Place::looking(pos, y_rot, x_rot);
+        (self.awaiting_teleport, place)
     }
 
     /// The id of the last teleport (`awaitingTeleport`).
@@ -441,6 +450,7 @@ impl Movement {
         };
         // `teleportSetPosition`: `clearMovementThisTick`.
         self.path.clear();
+        self.before_moves.clear();
         self.awaiting_teleport_time = self.tick_count;
         self.awaiting_teleport = next_teleport(self.awaiting_teleport);
         let current = body.pos;
@@ -472,6 +482,7 @@ impl Movement {
         snap_rotation(body, abs_y, abs_x);
         self.dropped_position_ticks = 0;
         self.awaiting_position = Some(body.pos);
+        self.placed = (body.pos, body.y_rot, body.x_rot);
         sink.send(&PlayerPosition {
             teleport_id: self.awaiting_teleport,
             change: PositionMoveRotation {

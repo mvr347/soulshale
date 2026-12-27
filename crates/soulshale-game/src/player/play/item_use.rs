@@ -6,7 +6,7 @@
 
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
 use soulshale_block::StateExt;
-use soulshale_data::block::property::{AGE, CHEST_TYPE, FACING, LIT};
+use soulshale_data::block::property::{AGE, CHEST_TYPE, LIT};
 use soulshale_data::block::values::ChestType;
 use soulshale_data::block::{BlockId, BlockKind, BlockState, ids as blocks};
 use soulshale_data::item::ids as items;
@@ -20,6 +20,10 @@ mod buckets;
 
 use crate::advancements::trigger::{Event, TriggerKind};
 use crate::block::sound_id;
+use crate::block::transform::{
+    connected_chest_pos, find_transform, is_copper_chest, pop_resource_from_face,
+    update_from_neighbour_shapes,
+};
 use crate::inventory::Drop;
 use crate::item::{self, EquipmentSlot, ItemStack};
 use crate::level::game_event::{GameEventContext, events};
@@ -29,7 +33,6 @@ pub(crate) use buckets::{mob_bucket_kind, mob_bucket_sound, release_mob};
 
 mod adventure;
 mod ray;
-use crate::enchant::world::StateProviderExt as _;
 pub use adventure::*;
 #[allow(
     unused_imports,
@@ -230,55 +233,6 @@ enum UseOn {
     DebugStick,
 }
 
-/// The first transform of the `name` transformer (`minecraft:block_transformer`) whose faces
-/// allow `face` and whose provider gives a state at `pos` (`getOptionalState` with the level
-/// random).
-fn find_transform(
-    level: &mut Level,
-    transformer: item::TransformerRef,
-    pos: BlockPos,
-    face: Direction,
-) -> Option<(crate::block::transformer::TransformData, BlockState)> {
-    let level_data = level.game_data_arc().cloned();
-    let d = level_data.as_deref()?;
-    let list = match transformer {
-        item::TransformerRef::Id(id) => d.block_transformers.by_id(id)?,
-        item::TransformerRef::Name(name) => d.block_transformers.get(name)?,
-    };
-    for t in list {
-        if t.disallowed_faces.contains(&face) {
-            continue;
-        }
-        let mut random = level.random_ref().clone();
-        let state = t.provider.get_optional_state(level, &mut random, pos);
-        *level.random() = random;
-        if let Some(state) = state {
-            return Some((t.clone(), state));
-        }
-    }
-    None
-}
-
-/// `instanceof CopperChestBlock` (the waxable and scrapable chests).
-fn is_copper_chest(state: BlockState) -> bool {
-    matches!(
-        state.block().info().kind,
-        BlockKind::CopperChestBlock | BlockKind::WeatheringCopperChestBlock
-    )
-}
-
-/// `ChestBlock.getConnectedBlockPos`.
-fn connected_chest_pos(pos: BlockPos, state: BlockState) -> BlockPos {
-    use soulshale_block::clockwise;
-    let facing = state.get(FACING).unwrap_or(Direction::North);
-    let side = if state.get(CHEST_TYPE) == Some(ChestType::Left) {
-        clockwise(facing)
-    } else {
-        clockwise(facing).opposite()
-    };
-    pos.relative(side)
-}
-
 /// `BlockTransformer.transformBlock`.
 fn transform(ctx: &mut PlayContext<'_>, click: Click, transformer: item::TransformerRef) -> Used {
     // `playerHasBlockingItemUseIntent`: a shield in the off hand is raised instead.
@@ -293,7 +247,14 @@ fn transform(ctx: &mut PlayContext<'_>, click: Click, transformer: item::Transfo
     let Some(level) = ctx.level.level_mut() else {
         return Used::Pass;
     };
-    let Some((t, target)) = find_transform(level, transformer, pos, click.face) else {
+    let data = level.game_data_arc().cloned();
+    let transformers = data.as_deref().map(|d| &d.block_transformers);
+    let list = transformers.and_then(|all| match transformer {
+        item::TransformerRef::Id(id) => all.by_id(id),
+        item::TransformerRef::Name(name) => all.get(name),
+    });
+    let found = list.and_then(|list| find_transform(level, list, pos, click.face));
+    let Some((t, target)) = found else {
         return Used::Pass;
     };
     let updated = if t.update_from_neighbors {
@@ -342,85 +303,20 @@ fn transform(ctx: &mut PlayContext<'_>, click: Click, transformer: item::Transfo
         && old.get(CHEST_TYPE).is_some_and(|v| v != ChestType::Single)
     {
         let other = connected_chest_pos(pos, old);
-        let other_state = level.block(other);
-        level.game_event_block(
-            events().block_change,
-            other,
-            GameEventContext::with_state(player, other_state),
-        );
+        ctx.lend_level(|level| {
+            if let Some(level) = level.level_mut() {
+                let context = GameEventContext::with_state(player, level.block(other));
+                level.game_event_block(events().block_change, other, context);
+            }
+        });
+        let Some(level) = ctx.level.level_mut() else {
+            return Used::Success;
+        };
         if t.particle != 0 {
             level.level_event(player, t.particle, other, 0);
         }
     }
     Used::Success
-}
-
-/// `Block.updateFromNeighbourShapes`.
-fn update_from_neighbour_shapes(level: &mut Level, state: BlockState, pos: BlockPos) -> BlockState {
-    let mut out = state;
-    for direction in crate::block::place::util::UPDATE_SHAPE_ORDER {
-        let neighbour = pos.relative(direction);
-        let neighbour_state = level.block(neighbour);
-        out = level.update_shape(out, pos, direction, neighbour, neighbour_state);
-    }
-    out
-}
-
-/// `Block.popResourceFromFace`.
-fn pop_resource_from_face(level: &mut Level, pos: BlockPos, face: Direction, stack: ItemStack) {
-    use crate::block::place::util::DirExt;
-    use soulshale_base::random::RandomSource;
-    let (sx, sy, sz) = (face.step_x(), face.step_y(), face.step_z());
-    let half = 0.125;
-    let mut between = |a: f64, b: f64| a + level.random().next_double() * (b - a);
-    let x = f64::from(pos.x)
-        + 0.5
-        + if sx == 0 {
-            between(-0.25, 0.25)
-        } else {
-            f64::from(sx) * (0.5 + half)
-        };
-    let y = f64::from(pos.y)
-        + 0.5
-        + if sy == 0 {
-            between(-0.25, 0.25)
-        } else {
-            f64::from(sy) * (0.5 + half)
-        }
-        - half;
-    let z = f64::from(pos.z)
-        + 0.5
-        + if sz == 0 {
-            between(-0.25, 0.25)
-        } else {
-            f64::from(sz) * (0.5 + half)
-        };
-    let dx = if sx == 0 {
-        between(-0.1, 0.1)
-    } else {
-        f64::from(sx) * 0.1
-    };
-    let dy = if sy == 0 {
-        between(0.0, 0.1)
-    } else {
-        f64::from(sy) * 0.1 + 0.1
-    };
-    let dz = if sz == 0 {
-        between(-0.1, 0.1)
-    } else {
-        f64::from(sz) * 0.1
-    };
-    // `popResource`: the position and motion are drawn before the stack and the rule are seen.
-    if stack.is_empty() || !level.settings.block_drops {
-        return;
-    }
-    crate::block::drops::spawn_item_with_motion(
-        level,
-        Vec3::new(x, y, z),
-        stack,
-        Vec3::new(dx, dy, dz),
-        10,
-    );
 }
 
 /// Sets the block an item changed and tells the world, the player in it for the plugins.
@@ -530,12 +426,15 @@ fn honeycomb(ctx: &mut PlayContext<'_>, click: Click) -> Used {
     level.play_block_sound(player, pos, sound, SOUND_BLOCKS, 1.0, 1.0);
     if is_copper_chest(old) && old.get(CHEST_TYPE).is_some_and(|v| v != ChestType::Single) {
         let other = connected_chest_pos(pos, old);
-        let other_state = level.block(other);
-        level.game_event_block(
-            events().block_change,
-            other,
-            GameEventContext::with_state(player, other_state),
-        );
+        ctx.lend_level(|level| {
+            if let Some(level) = level.level_mut() {
+                let context = GameEventContext::with_state(player, level.block(other));
+                level.game_event_block(events().block_change, other, context);
+            }
+        });
+        let Some(level) = ctx.level.level_mut() else {
+            return Used::Success;
+        };
         level.level_event(player, 3003, other, 0);
         level.play_block_sound(player, pos, sound, SOUND_BLOCKS, 1.0, 1.0);
     }
@@ -903,22 +802,28 @@ fn spawn_egg_in_liquid(
     }
     let player = ctx.actor.entity;
     let op = ctx.actor.permission_level > 0;
-    let Some(level) = ctx.level.level_mut() else {
-        return Used::Pass;
-    };
-    let reason = crate::mob::fam::SpawnReason::SpawnItemUse;
-    let spawned = match kind {
-        Some(kind) => {
-            crate::mob::animal::spawn_from_item(level, kind, &stack, pos, reason, false, false)
+    let spawned = ctx.lend_level(|level| {
+        let level = level.level_mut()?;
+        let reason = crate::mob::fam::SpawnReason::SpawnItemUse;
+        let by = crate::block::hook_events::uuid(level, player);
+        let spawned = match kind {
+            Some(kind) => crate::mob::animal::spawn_from_item(
+                level, kind, &stack, pos, reason, false, false, by,
+            ),
+            None => crate::mob::animal::spawn_entity_from_item(
+                level, ty, &stack, pos, reason, false, op, by,
+            ),
+        };
+        if spawned.is_some() {
+            level.game_event_at(player, events().entity_place, pos);
         }
-        None => {
-            crate::mob::animal::spawn_entity_from_item(level, ty, &stack, pos, reason, false, op)
-        }
-    };
-    if spawned.is_none() {
-        return Used::Fail;
+        Some(spawned.is_some())
+    });
+    match spawned {
+        None => return Used::Pass,
+        Some(false) => return Used::Fail,
+        Some(true) => {}
     }
-    level.game_event_at(player, events().entity_place, pos);
     consume_held(ctx, hand);
     used_stat(ctx, stack.item);
     Used::Success
@@ -1100,10 +1005,11 @@ pub(crate) fn on_equip_item(
     let seed = crate::equip::equip_sound(slot, new)
         .and(ctx.survival.as_deref_mut().map(|s| &mut s.random))
         .map(soulshale_base::random::RandomSource::next_long);
-    let Some(level) = ctx.level.level_mut() else {
-        return;
-    };
-    crate::equip::player_equip_effects(level, player, at, slot, new, seed);
+    ctx.lend_level(|level| {
+        if let Some(level) = level.level_mut() {
+            crate::equip::player_equip_effects(level, player, at, slot, new, seed);
+        }
+    });
 }
 
 /// `onEquipItem` from `setByPlayer` on armour slots and the offhand slot of `InventoryMenu`.

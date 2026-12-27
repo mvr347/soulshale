@@ -49,8 +49,8 @@ fn text_of(text: NewText) -> String {
     }
 }
 
-/// A message of the day a handler set: plain text becomes a text component.
-fn motd_of(text: NewText) -> String {
+/// A text a handler set as a text component: plain text becomes one.
+pub(crate) fn component_of(text: NewText) -> String {
     match text {
         NewText::Json(s) => s,
         NewText::Plain(s) => {
@@ -76,6 +76,15 @@ impl PluginHost {
     /// thread, no owner. `None` when no plugin listens; else whether a handler cancelled it
     /// (no answer), with `status` changed in place.
     pub fn server_list_ping(&self, status: &mut PingStatus) -> Option<bool> {
+        let (cancelled, withheld) = self.inner.names_withheld(|| self.ask_ping(status));
+        if withheld {
+            "[]".clone_into(&mut status.sample);
+        }
+        cancelled
+    }
+
+    /// Asks the handlers of [`Self::server_list_ping`].
+    fn ask_ping(&self, status: &mut PingStatus) -> Option<bool> {
         let kind = event::SERVER_LIST_PING;
         if !self.wants(kind) {
             return None;
@@ -96,7 +105,7 @@ impl PluginHost {
             kind,
             None,
             false,
-            &mut |c: &mut bool, _: &mut Conv, h: bus::Handlers<'_>| {
+            &mut |c: &mut bool, conv: &mut Conv, h: bus::Handlers<'_>| {
                 let r = record!(
                     h,
                     c,
@@ -118,6 +127,13 @@ impl PluginHost {
                         version_out: version.out(),
                         protocol: out.3,
                         handshake_host: abi::Str::new(&status.handshake_host),
+                    },
+                    later | r,
+                    _ | {
+                        conv.set_component(&mut r.motd, &motd);
+                        conv.set_text(&mut r.sample, &sample);
+                        conv.set_text(&mut r.favicon, &favicon);
+                        conv.set_text(&mut r.version, &version);
                     }
                 );
                 out = (r.online, r.max, r.hide_players != 0, r.protocol);
@@ -130,7 +146,7 @@ impl PluginHost {
             status.protocol,
         ) = out;
         if let Some(t) = motd.take() {
-            status.motd = motd_of(t);
+            status.motd = component_of(t);
         }
         if let Some(t) = sample.take() {
             status.sample = text_of(t);
@@ -166,7 +182,7 @@ impl PluginHost {
             kind,
             None,
             false,
-            &mut |c: &mut bool, _: &mut Conv, h: bus::Handlers<'_>| {
+            &mut |c: &mut bool, conv: &mut Conv, h: bus::Handlers<'_>| {
                 let r = record!(
                     h,
                     c,
@@ -177,6 +193,10 @@ impl PluginHost {
                         start: at,
                         suggestions: abi::Items::new(&texts),
                         suggestions_out: slot.out(),
+                    },
+                    later | r,
+                    _ | {
+                        conv.set_suggestions(&mut r.suggestions, &slot);
                     }
                 );
                 at = r.start;
@@ -295,13 +315,19 @@ impl PluginHost {
         true
     }
 
-    /// A player's permission `node` changed (`PERMISSIONS_CHANGED`, `change` one of
-    /// [`ev::permission_change`]). Runs on the global owner.
-    pub fn permissions_changed(&self, player: u128, node: &str, change: u32) {
+    /// A player's permission `nodes` changed (`PERMISSIONS_CHANGED`, `change` one of
+    /// [`ev::permission_change`]); none: any may have. The event has room for the name of one
+    /// node, so several are announced as any and named beside it. Runs on the global owner.
+    pub fn permissions_changed(&self, player: u128, nodes: &[String], change: u32) {
         let kind = event::PERMISSIONS_CHANGED;
         if !self.wants(kind) {
             return;
         }
+        let (node, change) = match nodes {
+            [node] => (node.as_str(), change),
+            _ => ("", ev::permission_change::ANNOUNCED),
+        };
+        let nodes: Vec<abi::Str> = nodes.iter().map(|n| abi::Str::new(n)).collect();
         self.inner.fire_kind(
             kind,
             None,
@@ -314,7 +340,8 @@ impl PluginHost {
                     ev::PermissionsEvent {
                         player: id(player),
                         node: abi::Str::new(node),
-                        change
+                        change,
+                        nodes: abi::Items::new(&nodes)
                     }
                 );
             },

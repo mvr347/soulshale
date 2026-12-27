@@ -5,6 +5,7 @@ use soulshale_data::names;
 
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
+use crate::state::player::movement::Body;
 
 /// `Player.isInvulnerableTo` with `ServerPlayer`'s additions (a client that has not loaded the
 /// world takes no damage; a player changing dimension only takes ender pearl damage, even from
@@ -162,6 +163,8 @@ pub(super) enum HurtStage {
     Death {
         tail: HurtTail,
         death: Box<crate::hooks::Death>,
+        /// Where the moves after the killing packet had led, taken back for the death.
+        later: Option<Body>,
     },
     /// Dead, with the drops the plugins may change (`ENTITY_DROPS`).
     Drops {
@@ -290,14 +293,21 @@ impl PlayerHurt {
                     if saved {
                         return Some(hurt_tail(entity, player, env, source, tail));
                     }
+                    let later = env
+                        .packet_at
+                        .and_then(|at| take_back_moves(entity, player, at));
                     let death = Box::new(die_start(entity, player, env, took_full));
-                    self.stage = HurtStage::Death { tail, death };
+                    self.stage = HurtStage::Death { tail, death, later };
                     if env.hooks.wants(crate::hooks::EventKind::PlayerDeath) {
                         return None;
                     }
                 }
-                HurtStage::Death { tail, death } => {
+                HurtStage::Death { tail, death, later } => {
                     if death.cancelled {
+                        // It lives, so its later moves count.
+                        if let Some(later) = later {
+                            place(entity, player, &later);
+                        }
                         revive(player, death.revive_health);
                     } else if let Some(drops) = die_drops(entity, player, env, source, *death) {
                         self.stage = HurtStage::Drops { tail, drops };
@@ -422,16 +432,16 @@ fn deal_default_knockback(
     env: &mut Env<'_>,
     source: DamageSource,
     cause_uuid: Option<u128>,
-    (id, pos, blocked): (EntityId, Vec3, bool),
+    (id, blocked): (EntityId, bool),
 ) {
     // `dealDefaultKnockback`: away from the source position.
-    let (xd, zd) = source.knockback_direction(pos);
-    let on_ground = entity.as_ref().flags().contains(EntityFlags::ON_GROUND);
+    let found = body_at_hit(entity, player, env);
+    let (xd, zd) = source.knockback_direction(found.pos);
     let resistance = knockback_resistance(player);
     let velocity = entity.as_ref().velocity();
     let v = Game::knockback(
         velocity,
-        on_ground,
+        found.on_ground,
         f64::from(0.4_f32),
         xd,
         zd,
@@ -457,7 +467,13 @@ fn deal_default_knockback(
         entity.set_flags(EntityFlags::HAS_IMPULSE, true);
     }
     if !blocked {
-        body::indicate_damage(entity, &mut player.survival, env, id, (xd, zd));
+        body::indicate_damage(
+            entity,
+            &mut player.survival,
+            env,
+            (id, found.y_rot),
+            (xd, zd),
+        );
     }
 }
 
@@ -594,7 +610,7 @@ fn hurt_apply(
         }
         let fully_blocked = blocked && damage <= 0.0;
         if !types.is(kind, tag::NO_KNOCKBACK) && !fully_blocked {
-            deal_default_knockback(entity, player, env, source, cause_uuid, (id, pos, blocked));
+            deal_default_knockback(entity, player, env, source, cause_uuid, (id, blocked));
         }
         velocity::hurt_marked(entity, player, env, before);
     }
@@ -794,9 +810,8 @@ fn reductions(
 /// except that broken items lose their modifiers immediately.
 pub fn armor_values(player: &PlayerData) -> (f32, f32) {
     (
-        Game::player_data_attribute(player, names::attribute::ARMOR, 0.0, 0.0, 30.0).floor() as f32,
-        Game::player_data_attribute(player, names::attribute::ARMOR_TOUGHNESS, 0.0, 0.0, 20.0)
-            as f32,
+        Game::player_data_attribute(player, names::attribute::ARMOR, 0.0).floor() as f32,
+        Game::player_data_attribute(player, names::attribute::ARMOR_TOUGHNESS, 0.0) as f32,
     )
 }
 
@@ -840,7 +855,7 @@ fn apply_item_blocking(
     {
         return (0.0, None);
     }
-    let pos = entity.as_ref().pos();
+    let HitBody { pos, on_ground, .. } = body_at_hit(entity, player, env);
     let angle = match source.position {
         Some(at) => {
             // `calculateViewVector(0, yHeadRot)`; `Math.acos` gives NaN past ±1, as in Vanilla.
@@ -893,7 +908,6 @@ fn apply_item_blocking(
             && let Some(at) = source.position
         {
             // `blockedByItem`: a hit that was not fully blocked pushes the defender back.
-            let on_ground = entity.as_ref().flags().contains(EntityFlags::ON_GROUND);
             let resistance = knockback_resistance(player);
             let v = Game::knockback(
                 entity.as_ref().velocity(),

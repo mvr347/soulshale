@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+mod attributes;
 mod catalogue;
 pub mod edit;
 pub mod migrate;
@@ -24,16 +25,17 @@ mod rule;
 pub mod schedule;
 mod trim_section;
 
+pub use attributes::AttributeMaxima;
 pub use catalogue::*;
 pub use overrides::{KEEP, Override, property_override};
 pub use properties::{
     Difficulty, GameMode, PropertyInfo, PropertyKind, RegionFileCompression, ServerProperties,
 };
 pub use rule::{
-    AntiXrayMode, AttackIndicator, AutoOr, BackupFormat, ColdChunks, DisabledOr, ExtraData,
-    FullRingShape, GeneratorEngine, HardwareClass, HugePages, JournalCut, Kind, PluginRuntime,
-    Profile, RedstoneImplementation, RuleInfo, RuleSet, RuleValue, StorageLayout, UpdateChannel,
-    ValueShape, ValueType, VanillaOr, WorldFormat,
+    AntiXrayMode, AttackIndicator, AutoOr, BackupFormat, ChatColor, ColdChunks, DisabledOr,
+    ExtraData, FullRingShape, GeneratorEngine, HardwareClass, HugePages, JournalCut, Kind,
+    PluginRuntime, Profile, RedstoneImplementation, RuleInfo, RuleSet, RuleValue, StorageLayout,
+    UpdateChannel, ValueShape, ValueType, VanillaOr, WorldFormat,
 };
 pub use soulshale_toml::parse as parse_toml;
 pub use toml;
@@ -71,6 +73,8 @@ pub struct Config {
     pub extra_worlds: Vec<ExtraWorld>,
     /// The scheduled tasks (`[schedule]`); shared, so that a reload shows as a new pointer.
     pub schedule: std::sync::Arc<schedule::Schedule>,
+    /// The highest values of attributes (`[attributes.max]`), read at startup.
+    pub attribute_maxima: AttributeMaxima,
     /// Keys the operator set at the top level of the file or in an environment variable.
     explicit: BTreeSet<String>,
     /// Keys the operator set in a world's section, by dimension.
@@ -593,7 +597,7 @@ impl Config {
         Self::from_parts(properties, table, &EnvOverrides::from_process()).map_err(|message| {
             ConfigError {
                 path: toml_path,
-                message,
+                message: located(&text, message),
             }
         })
     }
@@ -698,6 +702,7 @@ impl Config {
         };
         let schedule =
             std::sync::Arc::new(schedule::Schedule::from_toml(table.remove("schedule"))?);
+        let attribute_maxima = AttributeMaxima::from_toml(table.remove("attributes"))?;
         rename_tables(&mut table);
         let world_sections = match table.remove("worlds") {
             Some(toml::Value::Table(worlds)) => {
@@ -803,6 +808,7 @@ impl Config {
             worlds,
             extra_worlds,
             schedule,
+            attribute_maxima,
             explicit,
             explicit_worlds,
         };
@@ -875,12 +881,33 @@ impl Config {
         Ok(changed)
     }
 
+    /// The dimension keys with a section of their own (`worlds.<dimension>`).
+    pub fn world_sections(&self) -> impl Iterator<Item = &str> {
+        self.worlds.keys().map(String::as_str)
+    }
+
     /// The rules of a world, by its dimension key (e.g. `minecraft:the_nether`).
     pub fn world_rules(&self, dimension: &str) -> WorldRules {
         self.worlds
             .get(dimension)
             .unwrap_or(&self.world_defaults)
             .clone()
+    }
+}
+
+/// `message` of a mistake in `text` (`<key>: <reason>`) with the line of its key, where the
+/// text has it.
+fn located(text: &str, message: String) -> String {
+    let line = message.split_once(": ").and_then(|(key, _)| {
+        let path = toml_edit::Key::parse(key).ok()?;
+        soulshale_toml::line_of(
+            text,
+            &path.iter().map(toml_edit::Key::get).collect::<Vec<_>>(),
+        )
+    });
+    match line {
+        Some(line) => format!("line {line}: {message}"),
+        None => message,
     }
 }
 
@@ -1283,6 +1310,8 @@ pub(crate) fn soulshale_toml(
          # \"the_end\", generator = \"normal\" | \"flat\" | \"void\" | \"amplified\" |\n\
          # \"large_biomes\" | a data pack dimension key | \"plugin:<name>[:<id>]\" |\n\
          # \"bukkit:<Plugin>[:<id>]\", seed = \"\", generate-structures.\n\
+         # The highest values of attributes go into an [attributes.max] section, e.g.\n\
+         # max_health = 10000.\n\
          # Environment variables SOULSHALE_<KEY> override the file, e.g.\n\
          # SOULSHALE_PERFORMANCE__TICK__PARALLEL_DIMENSIONS=false.\n",
     );

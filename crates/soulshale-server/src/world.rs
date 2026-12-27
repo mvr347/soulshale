@@ -58,7 +58,10 @@ pub(crate) mod idle;
 mod initial_spawn;
 mod joining;
 mod joint_input;
-pub(crate) use joint_input::{clear_shared_input, decide_shared_input, shared_input};
+pub(crate) use joint_input::{
+    clear_shared_input, decide_shared_input, hears_input_in_step, joint_classes,
+    wait_for_joint_input,
+};
 mod lead;
 mod night_skip;
 mod portal_command;
@@ -67,6 +70,7 @@ mod raids;
 mod recording;
 mod refresh;
 pub(crate) mod remote_kill;
+mod rest;
 mod save;
 mod tickets;
 mod track_events;
@@ -236,8 +240,10 @@ pub struct ServerWorld {
     input_time: Option<Duration>,
     /// When the joint input phase started the world's input, between its two parts.
     input_started: Option<soulshale_platform::time::Instant>,
-    /// The players' positions before this tick's packets, for `PLAYERS_MOVED`.
-    moved_from: Option<Vec<(u128, [f64; 3])>>,
+    /// The short ticks left before the next whole one while the world is at rest ([`rest`]).
+    rested_ticks: u8,
+    /// Where the players were earlier in this tick, for the plugins' lists of moves.
+    noted: riders::Noted,
     /// A `/soulshale profile` runs this tick.
     profiling: bool,
     /// What this world measured for the running or last profile, until the server takes it.
@@ -257,6 +263,7 @@ macro_rules! lap {
     };
 }
 
+mod riders;
 mod tick_phases;
 pub(crate) use tick_phases::republish;
 
@@ -424,8 +431,9 @@ impl ServerWorld {
             pregen: None,
             phase: Arc::default(),
             input_time: None,
+            rested_ticks: 0,
             input_started: None,
-            moved_from: None,
+            noted: riders::Noted::default(),
             profiling: false,
             profile: None,
         }
@@ -465,7 +473,7 @@ impl ServerWorld {
     /// The dragon fight's player scan as after its first tick (parity scenarios after their
     /// warm-up ticks, like `ScenarioRecorder.freshDragonFights`).
     pub fn fresh_dragon_fight(&mut self) {
-        self.mobs.fresh_dragon_fight();
+        crate::mobs::WorldMobs::fresh_dragon_fight(&mut self.level);
     }
 
     /// The game state of this world, mutably (block changes go through [`Level::set_block`]).
@@ -584,7 +592,7 @@ impl ServerWorld {
         &self,
         entity: soulshale_world::entity::EntityId,
     ) -> &[soulshale_world::entity::EntityId] {
-        crate::players::trackers_of(&self.level.entities, entity)
+        crate::players::trackers_of(&self.level, entity)
     }
 
     /// The entities of this world.
@@ -614,20 +622,10 @@ impl ServerWorld {
         arrival: crate::players::Arrival,
     ) {
         let mut arrival = arrival;
-        // Saved in a former fork (which no longer loads): it lands at this world's spawn.
-        if let Some(saved) = arrival.saved.as_mut()
-            && frame.operator.retired.was_fork(&saved.dimension)
-        {
-            let (spawn, yaw) = effective_spawn(&self.level, self.players.level.spawn);
-            log::info!(
-                "{} was in the former fork {}: joins at the spawn of {}",
-                arrival.profile.name,
-                saved.dimension,
-                self.dimension()
-            );
-            self.dimension().clone_into(&mut saved.dimension);
-            saved.pos = [spawn.x, spawn.y, spawn.z];
-            saved.rotation = [yaw, 0.0];
+        let saved = arrival.saved.as_ref();
+        if saved.is_some_and(|saved| saved.dimension != self.dimension()) {
+            let spawn = effective_spawn(&self.level, self.players.level.spawn);
+            arrival.join_at_spawn(self.dimension(), spawn);
         }
         // Where it will stand: its saved position, else where a plugin or the harness puts a
         // new player, else the world spawn.
@@ -796,7 +794,7 @@ impl ServerWorld {
         self.level.chunks.set_max_relights(
             usize::try_from(rules.simulation.max_relights_per_tick).unwrap_or(usize::MAX),
         );
-        self.mobs.set_rules(&rules);
+        self.mobs.set_rules(&rules, &self.level);
         self.packets
             .set_anti_xray(&rules.anti_xray, &self.dimension);
         self.packets.set_rules(&rules.chunks);
@@ -816,6 +814,9 @@ impl ServerWorld {
     /// clients see: light and block changes, events, chunk sending, entity tracking and the
     /// connection tick.
     pub(crate) fn tick(&mut self, ctx: &mut TickContext<'_>) {
+        if self.tick_at_rest(ctx) {
+            return;
+        }
         let (global, clock) = (ctx.global, ctx.global.ticking.clock);
         if let Some(left) = self.tick_left(global) {
             left.began(ctx.tick, self.input_time.is_some(), clock.now());
@@ -851,6 +852,7 @@ impl ServerWorld {
         self.tick_entity_phase(ctx);
         self.plugin_phase_end(ctx);
         self.level.chunks.end_tick();
+        self.updates.owe_light(self.packets.left_out());
         let (light, ready) = self.updates.light_and_ready();
         self.level.chunks.take_light_changes(light);
         // Masked blocks revealed by the tick's changes go out with this tick's broadcast.
@@ -907,7 +909,7 @@ impl ServerWorld {
         self.pair_entities(ctx.compute, ctx.global, ctx.frame);
         self.check_tracked();
         // Joins whose spawn chunks became full this tick are placed now (Vanilla: between ticks).
-        self.expire_prepared_spawns(ctx.tick);
+        self.expire_prepared_spawns(ctx.global, ctx.tick);
         if !ctx
             .global
             .plugin
@@ -936,7 +938,7 @@ impl ServerWorld {
         ) {
             self.apply_relief(&change, ctx.global);
         }
-        self.update_memory(ctx.tick);
+        self.update_memory(ctx.tick, ctx.global);
         self.report_rules();
         // Save rounds take only the time left in the tick (#47).
         let left = ctx.deadline.saturating_sub(ctx.global.ticking.clock.now());
@@ -944,13 +946,19 @@ impl ServerWorld {
         self.step_save_round(Duration::from_nanos(left), &fork);
         lap!(self, Saving);
         self.phase.end();
+        self.pump_until(ctx);
+        self.note_rest(global);
+        if let Some(left) = self.tick_left(global) {
+            left.ended(clock.now());
+        }
+    }
+
+    /// Chunks may go live between the ticks until shortly before the next one.
+    fn pump_until(&mut self, ctx: &TickContext<'_>) {
         let left = ctx.deadline.saturating_sub(ctx.global.ticking.clock.now());
         self.between_until = Duration::from_nanos(left)
             .checked_sub(BETWEEN_TICKS_MARGIN)
             .map(|rest| soulshale_platform::time::now() + rest);
-        if let Some(left) = self.tick_left(global) {
-            left.ended(clock.now());
-        }
     }
 
     /// `applyEffectsFromBlocks` after the players' moves: pressure plates, tripwire and other
@@ -1048,10 +1056,16 @@ impl ServerWorld {
         self.reported = now;
     }
 
+    /// Whether the next tick releases the memory of the empty world.
+    fn releases_next(&self) -> bool {
+        self.empty_ticks
+            .is_some_and(|empty| (empty + 1).is_multiple_of(EMPTY_WORLD_RELEASE_TICKS))
+    }
+
     /// The memory steps of a tick: the view distance under memory pressure
     /// (`performance.overload.memory-percent`) and the release of an empty world
     /// ([`crate::budget::MemoryPlan::release_empty_worlds`]).
-    fn update_memory(&mut self, tick: u64) {
+    fn update_memory(&mut self, tick: u64, global: &Global) {
         let occupied = self.level.entities.player_count() > 0;
         if let Some(empty) = self.empty_ticks.filter(|_| self.id != WorldId(0)) {
             let empty = if occupied { 0 } else { empty + 1 };
@@ -1068,7 +1082,7 @@ impl ServerWorld {
             self.memory_limit,
             self.rule_view_distance,
             occupied,
-            crate::budget::held_memory,
+            || global.held_memory.at(tick),
         ) {
             if starting {
                 log::info!(
@@ -1250,9 +1264,13 @@ impl ServerWorld {
             self.players.checkpoint(&self.level, global, id);
         }
         self.level.save_cut(fork);
-        // Pending chunks keep their disk entities. Wait for the normal load before
-        // committing, or a stack moved into such a chunk would be missing. Not for one that
-        // cannot be read, nor for ever: that would cost every other change.
+        !self.awaits_entities(global)
+    }
+
+    /// Whether a joint cut has to wait for this world: pending chunks keep their disk entities.
+    /// It waits for the normal load before committing, or a stack moved into such a chunk would be
+    /// missing. Not for one that cannot be read, nor for ever: that would cost every other change.
+    pub(crate) fn awaits_entities(&self, global: &Global) -> bool {
         if global
             .world
             .level
@@ -1260,11 +1278,11 @@ impl ServerWorld {
             .journal()
             .is_some_and(|j| j.overdue())
         {
-            return true;
+            return false;
         }
         let store = &self.level.entities.store;
         let sections = store.sections();
-        if sections.chunks().any(|(x, z)| {
+        sections.chunks().any(|(x, z)| {
             let pos = soulshale_base::ChunkPos::new(x, z);
             !self.level.entities_loaded(pos)
                 && !self.level.chunks.blocked_by_refusal(pos)
@@ -1273,15 +1291,20 @@ impl ServerWorld {
                         .get(id)
                         .is_some_and(|e| e.kind() != soulshale_data::entity::ids::PLAYER)
                 })
-        }) {
-            return false;
-        }
-        true
+        })
     }
 
+    /// The plugins were told that their open chunk requests ended when the world was taken out,
+    /// but it stays.
+    pub(crate) fn end_chunk_requests(&mut self) {
+        let requests = &mut self.plugin_tickets.requests;
+        requests.end_open(&mut self.level.chunks);
+    }
+
+    /// Whether players or entities are in it or about to arrive. The open chunk requests of
+    /// plugins do not count: they end with the world.
     pub(crate) fn occupied(&self) -> bool {
         self.level.entities.all_players().next().is_some()
-            || !self.plugin_tickets.requests.is_empty()
             || !self.spawn_waiting.is_empty()
             || !self.spawn_prepared.is_empty()
             || !self.travel_areas.is_empty()

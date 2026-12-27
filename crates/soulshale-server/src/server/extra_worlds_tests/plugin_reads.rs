@@ -31,6 +31,36 @@ fn plugins_read_the_current_motd() {
     assert_eq!(motd(), json!({"text": "Event", "color": "gold"}));
 }
 
+/// A message that would make the status answer longer than clients read is refused, and the
+/// server list keeps the old one.
+#[test]
+fn a_too_long_motd_is_refused() {
+    let (_dir, server) = start("plugin-motd-long", "");
+    let services = server.services();
+    let caller = Caller::server();
+    let set = |len| ServerGlobal::set_motd(&services, &caller, Text::Plain(&"x".repeat(len)));
+    let refused = set(32_000).unwrap_err().code;
+    assert_eq!(refused, soulshale_abi::status::INVALID_ARGUMENT);
+    let now = parsed(ServerGlobal::motd(&services, &caller));
+    assert_eq!(now, plain("A Minecraft Server"));
+    assert!(server.global.edge.motd.take_new().is_none());
+    set(30_000).unwrap();
+    assert!(server.global.edge.motd.take_new().is_some());
+}
+
+/// The offset from UTC follows `schedule.timezone` and its daylight saving time.
+#[test]
+fn plugins_read_the_offset_of_the_time_zone() {
+    let (_dir, server) = start("plugin-zone", "[schedule]\ntimezone = \"Europe/Berlin\"\n");
+    let services = server.services();
+    let offset = |ms| ServerGlobal::utc_offset(&services, &Caller::server(), ms);
+    // 2026-01-01 and 2026-07-01, 00:00 UTC.
+    assert_eq!(offset(1_767_225_600_000).unwrap(), 3600);
+    assert_eq!(offset(1_782_864_000_000).unwrap(), 7200);
+    let beyond = offset(i64::MAX).unwrap_err().code;
+    assert_eq!(beyond, soulshale_abi::status::INVALID_ARGUMENT);
+}
+
 /// Display and player list name are two values: each its own, the plain name when unset.
 #[test]
 fn plugins_read_display_and_list_names() {
@@ -104,4 +134,33 @@ fn the_console_shows_the_texts_of_plugins() {
     )
     .expect("the plugin stops");
     assert_eq!(edge.english(&nested), "[Arena] texts.saved");
+}
+
+/// Loads for the SDK's calls alone.
+struct Folders;
+
+impl soulshale_plugin::Plugin for Folders {
+    fn load(_: &mut soulshale_plugin::Load<Self>) -> soulshale_plugin::Result<Self> {
+        Ok(Self)
+    }
+}
+
+extern "C" fn folders() -> *const soulshale_plugin::abi::PluginInfo {
+    soulshale_plugin::__private::info::<soulshale_plugin::__private::AsSerialized<Folders>>()
+}
+
+/// The folder a plugin finds a world's region files in, relative to the server's.
+#[test]
+fn plugins_read_the_folder_of_a_worlds_chunks() {
+    if !own_process::is_own(module_path!(), "plugins_read_the_folder_of_a_worlds_chunks") {
+        return;
+    }
+    let (_dir, server) = start("plugin-folders", "");
+    let host = &server.global.plugin.plugins;
+    let manifest = "id = \"folders\"\nname = \"folders\"\nversion = \"1.0.0\"\napi = \"1.0\"\nlibrary = \"folders\"\n";
+    host.load_linked(manifest, folders)
+        .expect("the plugin loads");
+    let nether = soulshale_plugin::World::find("minecraft:the_nether").unwrap();
+    let dir = nether.dimension_dir().unwrap();
+    assert_eq!(dir, "world/dimensions/minecraft/the_nether");
 }

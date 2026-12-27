@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
 
+use soulshale_abi::events::event::STRUCTURE_GENERATE;
 use soulshale_abi::{Status, status};
 
 use crate::serial_lock::{self, SerialLock};
@@ -23,13 +24,14 @@ pub(crate) enum NotRun {
 
 impl Plugin {
     /// A call that runs also while the plugin is disabled.
-    pub(crate) fn enter_always(
+    pub(crate) fn enter_always<H: context::Held>(
         &self,
         what: &str,
         event: Option<(u32, bool)>,
-        f: impl FnOnce() -> Status,
+        held: H,
+        f: impl FnOnce(H) -> Status,
     ) -> Status {
-        self.enter_if(|_| true, what, event, true, (), |()| f())
+        self.enter_if(|_| true, what, event, true, held, f)
     }
 
     /// A call that runs only while the plugin takes calls.
@@ -151,7 +153,7 @@ impl Plugin {
     /// Takes the lock of a serialized plugin for `call`, or hands `call` to the thread holding
     /// it when that thread waits for this one, which cannot serve it: the holder runs it nested
     /// in its own call ([`serial_lock::Lock::Help`]). `Err` with the call's status when it ran
-    /// there.
+    /// there, or did not run as the server stops ([`serial_lock::Lock::GivenUp`]).
     fn lock_or_help<'s, H: context::Held, F: FnOnce(H) -> Status>(
         &self,
         serial: &'s SerialLock,
@@ -166,6 +168,7 @@ impl Plugin {
             let holder = match serial.lock(held) {
                 serial_lock::Lock::Held(guard) => return Ok(guard),
                 serial_lock::Lock::Help(holder) => holder,
+                serial_lock::Lock::GivenUp => return Err(status::DISABLED),
             };
             let state = events::bus::CallState::current();
             let mut ran = None;
@@ -176,7 +179,7 @@ impl Plugin {
                 let Some((held, f)) = call.take() else {
                     return false;
                 };
-                ran = Some(self.run_helped(what, event, held, f, state));
+                ran = Some(self.run_helped(what, event, held, f, state.clone()));
                 true
             });
             match helped {
@@ -187,6 +190,9 @@ impl Plugin {
                     state.resume();
                     if result == status::WRONG_PHASE && event.is_some_and(|(k, _)| k != u32::MAX) {
                         self.refuse(crash::Refused::InUse, what, event);
+                        if event.is_some_and(|(k, _)| k == STRUCTURE_GENERATE) {
+                            holder.refuse();
+                        }
                         return Err(events::failure::UNDECIDED);
                     }
                     return Err(self.panicked(result, what, event));

@@ -277,6 +277,13 @@ impl<'a> CraftPrepareEvent<'a> {
     pub fn flags(&self) -> u32 {
         self.raw.flags
     }
+
+    ///  Since 1.84. The menu type: `minecraft:inventory` for the 2 × 2 grid of the player's
+    ///  own inventory, `minecraft:crafting` for a crafting table, `minecraft:crafter_3x3`
+    ///  for a crafter.
+    pub fn menu_type(&self) -> &'a str {
+        self.lent.str(self.raw.menu_type)
+    }
 }
 
 ///  `CRAFT_ITEM`.
@@ -338,6 +345,12 @@ impl<'a> CraftEvent<'a> {
     ///  Since 1.65. One of `click_action`, see `ClickEvent::action`.
     pub fn action(&self) -> u32 {
         self.raw.action
+    }
+
+    ///  Since 1.84. The menu type: `minecraft:inventory` for the 2 × 2 grid of the player's
+    ///  own inventory, `minecraft:crafting` for a crafting table.
+    pub fn menu_type(&self) -> &'a str {
+        self.lent.str(self.raw.menu_type)
     }
 }
 
@@ -580,19 +593,22 @@ impl<'a> FurnaceExtractEvent<'a> {
 ///  `INVENTORY_MOVE_ITEM`: a hopper, hopper minecart or dropper moves one item. Since 1.72
 ///  also a crafter that puts a stack it crafted (the result, then each remainder) into the
 ///  container in front: cancelled, the stack drops there; its ingredients are used up either
-///  way.
+///  way. Since 1.75 also a copper golem (`entity`) that takes a stack out of a chest or puts
+///  it into one: cancelled, the items stay where they are and the golem looks for another
+///  container.
 ///
 /// The record of [`InventoryMoveItem`](super::super::InventoryMoveItem).
 #[derive(Debug)]
 pub struct ItemMoveEvent<'a> {
     raw: &'a mut abi::events::ItemMoveEvent,
+    lent: crate::event::Lent,
 }
 
 impl<'a> Event<'a> for ItemMoveEvent<'a> {
     type Raw = abi::events::ItemMoveEvent;
 
-    fn wrap(raw: &'a mut abi::events::ItemMoveEvent, _lent: crate::event::Lent) -> Self {
-        Self { raw }
+    fn wrap(raw: &'a mut abi::events::ItemMoveEvent, lent: crate::event::Lent) -> Self {
+        Self { raw, lent }
     }
 
     fn header(&self) -> &abi::EventHeader {
@@ -615,12 +631,12 @@ impl<'a> ItemMoveEvent<'a> {
         self.raw.world
     }
 
-    ///  The source container's centre.
+    ///  The source container's centre; the golem's place when a copper golem puts items down.
     pub fn from(&self) -> abi::Vec3 {
         self.raw.from
     }
 
-    ///  The target container's centre.
+    ///  The target container's centre; the golem's place when a copper golem takes items.
     pub fn to(&self) -> abi::Vec3 {
         self.raw.to
     }
@@ -632,15 +648,40 @@ impl<'a> ItemMoveEvent<'a> {
 
     ///  The stack moved. Since 1.53 changeable: write another stack, which the host
     ///  copies and puts into the target. A hopper gives one item for it; a dropper keeps
-    ///  its item then.
+    ///  its item then. Not changeable for a copper golem.
+    ///  Later handlers read what earlier ones set.
     pub fn item(&self) -> crate::event::ItemRef<'a> {
         crate::event::ItemRef::new(self.raw.item)
     }
 
     ///  Since 1.72. Whether the source moves it (a hopper, dropper or crafter that puts it
-    ///  into the target), not a hopper that takes it out of the source.
+    ///  into the target), not a hopper that takes it out of the source. For a copper golem:
+    ///  it puts the items into the target.
     pub fn pushed(&self) -> bool {
         self.raw.pushed != 0
+    }
+
+    ///  Since 1.75. The copper golem that moves the items (`Uuid::NIL` for none).
+    pub fn entity(&self) -> abi::Uuid {
+        self.raw.entity
+    }
+
+    ///  Since 1.76. The entity the source container belongs to: a chest or hopper minecart
+    ///  or a chest boat (`Uuid::NIL` for a block).
+    pub fn from_entity(&self) -> abi::Uuid {
+        self.raw.from_entity
+    }
+
+    ///  Since 1.76. The entity the target container belongs to (`Uuid::NIL` for a block);
+    ///  for a hopper minecart that takes an item the same as `minecart`.
+    pub fn to_entity(&self) -> abi::Uuid {
+        self.raw.to_entity
+    }
+
+    ///  Since 1.85. Replaces `item`: a list of one stack, which the host copies during the
+    ///  call, or an empty one for no item. The effect is that of another stack in `item`.
+    pub fn set_item(&mut self, items: &[abi::ItemStack]) {
+        self.lent.set_items(self.raw.item_out, items);
     }
 }
 
@@ -704,6 +745,7 @@ impl<'a> EnchantEvent<'a> {
     }
 
     ///  The enchantments as SNBT.
+    ///  Later handlers read what earlier ones set.
     pub fn enchantments(&self) -> &'a str {
         self.lent.str(self.raw.enchantments)
     }
@@ -763,6 +805,7 @@ impl<'a> BrewEvent<'a> {
     }
 
     ///  The results.
+    ///  Later handlers read what earlier ones set.
     pub fn results(&self) -> Vec<crate::event::ItemRef<'a>> {
         self.lent.items(self.raw.results).iter().map(|&h| crate::event::ItemRef::new(h)).collect()
     }

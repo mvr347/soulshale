@@ -28,13 +28,21 @@ load.command(
   menus, moves items, places blocks and spawns entities, and it gets the answer of every call. A
   few writes apply right after the step the command runs in: `World` settings, explosions, and the
   calls that change how a player is shown to others (`set_profile`, hiding).
-- A few calls still answer `WRONG_OWNER` in a command, for example breaking a block as a player,
-  actions of the dragon fight and `restore_saved`, or opening a menu after an explosion and a
-  change of the player's items in the same command. Run a task of the world for them. The console
-  names the plugin, the command and the call when a call is refused.
+- A call that gives an answer cannot pass a write that waits. After an explosion in the same
+  command these calls answer `WRONG_OWNER`: breaking a block as a player, actions of the dragon
+  fight, `restore_saved`, and opening a menu once the player's items changed too. So do breaking a
+  block as a player and `restore_saved` in a command that runs while a player acts (a clicked
+  sign). Run a task of the world for them. The console names the plugin, the command and the call
+  when a call is refused.
+- `raw::menu_storage::restore_saved` answers `DENIED` in a command while the player's items are not
+  on disk as they are now: a world cannot be saved in the middle of its step. The server then saves
+  all worlds soon. Keep the stack and its receipt, and make the call again with the same receipt,
+  best in a task of the world, which can save the world itself. For a dead player it answers `false`
+  (no room) everywhere: the player would lose the stack at the respawn.
 - Arguments: `inv.string`, `int`, `float`, `bool`, `players`, `entities`, `block_pos`, `vec3`;
   `inv.sender()` tells who runs it (console, player, command block, entity), `inv.player()`
-  fails for anything but a player.
+  fails for anything but a player. A kind of sender that is newer than the SDK is
+  `Sender::Unknown` (SDK 2.1): it is not the console, so do not give it the console's rights.
 - Argument types follow Paper's and parse exactly like Vanilla's: besides words, strings,
   numbers, players, entities, positions, rotations, identifiers, block states, items, text,
   SNBT, game modes, durations and UUIDs there are `World`, `FinePosition`, `Resource(registry)`
@@ -150,6 +158,12 @@ Being an operator and the defaults of nodes never count as set. When the permiss
 `Undefined`. Open Bukkit Layers older than this call report the default of a registered Bukkit
 permission as `Allow` or `Deny`.
 
+`Player::permission_states(nodes, flags)` (commands 1.15) asks for 1 to 4096 nodes at once. It
+answers in the order of the nodes, or with an error for all of them when the permission plugin fails
+for one. The flag `abi::commands::permission_flag::WITHOUT_OWN_GRANTS` leaves out the grants of the
+calling plugin; those of other plugins still count. For a WebAssembly plugin these are its own
+grants, not those of the layer or of other WebAssembly plugins.
+
 After a player's permissions change, `soulshale_plugin::update(player)` sends the player its
 command tree again.
 
@@ -158,6 +172,27 @@ for a while (0 ticks: until it is revoked, the player leaves or the plugin is di
 grants answer before the permission provider, the latest grant of a node wins.
 `revoke(grant)` ends one early. Each change sends the player its command tree again and fires
 `event::PermissionsChanged` (granted, revoked, expired).
+
+`soulshale_plugin::grant_many(player, nodes, value, ticks)` (commands 1.14) does the same for 1 to
+4096 nodes at once, for example a preset that brings a whole set of commands: one command tree and
+one event for all of them, instead of one of each per node. It returns one handle, and the list ends
+as a whole (`revoke`, time, the player leaves, the plugin is disabled), again with one tree and one
+event. All nodes are checked first: when one is invalid, none is granted. A list of one node is an
+ordinary grant. The event of several nodes has the change `ANNOUNCED` and an **empty node**, so that
+listeners which know only one node per event ask again for all; `e.nodes()` (events 1.83) names the
+nodes that changed.
+
+A bundle that must not override a denial grants only the nodes that are `Undefined`. Its own grant
+answers before the permission plugin, so ask with `WITHOUT_OWN_GRANTS` whether that is still so when
+`event::PermissionsChanged` comes:
+
+- **The same nodes as before:** do nothing.
+- **Other nodes:** grant the new list first, then revoke the old one. The player has the permissions
+  at every moment.
+
+Remember the new list before you grant it: when you call `grant_many` and `revoke` on a thread of your
+own, their events reach your handler too, and it must find nothing to change. For calls in a callback
+it does not run (see nested events in [Events](plugins-events.md)).
 
 A permission plugin (the server's permission provider) calls
 `soulshale_plugin::permissions_changed(Some(player))` after it changed what it answers for a
@@ -175,14 +210,17 @@ The server announces a changed operator level itself, in the same way (events 1.
 again. A permission provider that keeps answers of its own per operator renews them in a handler of
 the event with the priority `LOWEST`, so that the plugins after it already get the new ones.
 
-A plugin that remembers answers of `has_permission` forgets those of the player when the node is
-empty, and else only the one of the node:
+A plugin that remembers answers of `has_permission` forgets those of the nodes the event names, and
+all of the player when it names none (any may have changed):
 
 ```rust
 load.on::<event::PermissionsChanged>().handle(|plugin, _, e| {
-    match e.node() {
-        "" => plugin.answers.forget_player(e.player()),
-        node => plugin.answers.forget(e.player(), node),
+    let nodes = e.nodes();
+    if nodes.is_empty() {
+        plugin.answers.forget_player(e.player());
+    }
+    for node in nodes {
+        plugin.answers.forget(e.player(), node);
     }
     Ok(())
 })?;
@@ -191,7 +229,16 @@ load.on::<event::PermissionsChanged>().handle(|plugin, _, e| {
 A plugin another plugin hosts in a sandbox (a WebAssembly plugin) registers and grants only nodes
 that do not belong to somebody else: the server's (`minecraft.…`, `bukkit.…`, `soulshale.…`),
 those of another loaded plugin and wildcards answer `DENIED`. It has at most 4096 nodes with a
-default, 4096 grants at once and 1024 commands at once.
+default, 4096 granted nodes at once and 1024 commands at once.
+
+What such a plugin leaves behind keeps its limits: a command block, an item, a structure, a sign or
+an advancement it made runs its commands later with the limits of the plugin (no settings under
+`[plugins]`, no commands that manage plugins, no scheduled tasks with a command), whoever uses it.
+The same holds for your plugin while it runs a command for such a plugin, and for the tasks it
+starts there. The server cannot tell what your own threads work on: once your plugin ran a command
+for such a plugin, commands from its own threads have these limits until it is loaded again. The
+Open Bukkit Layer is one plugin here, so this covers the threads of all Java plugins together. A
+scheduler task that starts outside such a command has no limits.
 
 The command storage (what `/data ... storage` reads and writes) is open to plugins too:
 `raw::commands::storage(id)` returns the compound of an id as NBT, `set_storage(id, nbt)`
@@ -201,7 +248,7 @@ saves it with the world.
 ## Suggestions
 
 `suggests` on an argument gives the values the client offers. The server leaves out those that do
-not continue what is typed. They replace the whole argument, unless the provider says where they
+not match what is typed. They replace the whole argument, unless the provider says where they
 begin: `req.set_start(offset)` takes a byte offset into `req.remaining()`. An argument that holds a
 whole line can so complete its last word:
 
@@ -220,6 +267,12 @@ Command::<Self>::literal("place").then(
   `InvalidArgument`, and the start stays as it was. `typed.len()` is allowed: the suggestions are
   added at the end.
 - The start counts for all suggestions of one answer; the last call wins.
+- A suggestion matches when the typed text is at its beginning or follows a `.`, `_` or `/` in it. An
+  id also matches without its namespace: `stone` finds `minecraft:stone` and `sto` finds
+  `minecraft:end_stone`.
+- A provider that chooses its suggestions itself calls `req.show_all()?` (commands 1.13): the player
+  sees all of them, for example `50%stone,dirt` for the typed `50%stone,di`. An older server answers
+  `Unsupported`.
 - When several arguments are possible at the same place, each provider has its own start. The
   client knows only one, so the server takes the earliest and puts the typed text before the
   suggestions that begin later.

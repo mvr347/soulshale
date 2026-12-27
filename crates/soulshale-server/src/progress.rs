@@ -893,7 +893,7 @@ fn give_loot(env: &mut Env<'_>, id: EntityId, tables: &[String]) {
         }
     }
     if changed {
-        crate::commands::items::sync_inventory(&mut env.level.entities, id);
+        crate::commands::items::sync_inventory(env.level, id);
     }
 }
 
@@ -1029,6 +1029,8 @@ pub(crate) fn grant_rewards(global: &Global, env: &mut Env<'_>, id: EntityId) {
                 // `withSuppressedOutput().withPermission(GAMEMASTER)`.
                 source.silent = true;
                 source.level = soulshale_command_exec::syntax::level::GAMEMASTERS;
+                source.sandboxed =
+                    rewards.sandboxed || soulshale_plugin_host::api::calling_sandboxed();
                 crate::commands::functions::run_function(f, &source, env);
             }
         }

@@ -26,13 +26,11 @@ use crate::context::CallCtx;
 
 impl WorldsHost for HostCall<'_> {
     fn save_now(&self, ctx: &mut CallCtx<'_, '_>, world: WorldHandle, flush: bool) -> Result<()> {
-        ctx.exclusive()?.save_now(world, flush).map_err(Error::from)
+        ctx.exclusive()?.save_now(world, flush)
     }
 
     fn unload_now(&self, ctx: &mut CallCtx<'_, '_>, world: WorldHandle, save: bool) -> Result<()> {
-        ctx.exclusive()?
-            .unload_now(world, save)
-            .map_err(Error::from)
+        ctx.exclusive()?.unload_now(world, save)
     }
 
     fn tick_time_left(&self, ctx: &mut CallCtx<'_, '_>, world: WorldHandle) -> Result<u64> {
@@ -66,6 +64,7 @@ impl WorldsHost for HostCall<'_> {
             generator,
             seed: (spec.flags & world_create_flag::SEED != 0).then_some(spec.seed),
             structures: spec.flags & world_create_flag::NO_STRUCTURES == 0,
+            bonus_chest: spec.flags & world_create_flag::BONUS_CHEST != 0,
             dimension_type: "",
             spawn: None,
             base: crate::WorldCreator::base_of(spec.flags),
@@ -84,8 +83,7 @@ impl WorldsHost for HostCall<'_> {
         if let Some(worlds) = ctx.worlds.as_deref_mut() {
             return worlds
                 .open_world(&creator, create)
-                .map(|index| world_handle(server.api(), index))
-                .map_err(Error::from);
+                .map(|index| world_handle(server.api(), index));
         }
         // A world callback has no exclusive access: as `create`, the world is created now and
         // opens in the next global phase (Paper's createWorld returns the world there too).

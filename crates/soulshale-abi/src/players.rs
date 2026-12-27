@@ -188,7 +188,9 @@ decl! {
             pub title: Text,
             /// The subtitle; empty for none.
             pub subtitle: Text,
-            /// Ticks to fade in.
+            /// Ticks to fade in. Since 1.32: when this, `stay_ticks` and `fade_out_ticks` are all
+            /// negative, no times are sent and the client keeps those it has, from an earlier
+            /// title of any plugin or `/title times`, else 10, 70 and 20.
             pub fade_in_ticks: i32,
             /// Ticks to stay.
             pub stay_ticks: i32,
@@ -441,7 +443,7 @@ output_by_pointer!(PlayerInfo, PlayerState, PlayTimes, PlayerPosition);
 
 interface! {
     /// Online players.
-    pub interface Players = "soulshale.players" (1, 29), export soulshale_players {
+    pub interface Players = "soulshale.players" (1, 33), export soulshale_players {
         /// The online players.
         fn online(plugin: PluginId) -> Each<Uuid> [global];
         /// The UUID of an online player by name (case-insensitive); [`status::NOT_FOUND`] for
@@ -502,7 +504,14 @@ interface! {
         fn set_advancement(ctx: Ctx, player: Uuid, advancement: Str, criterion: Str, granted: Bool) [write(player)];
         /// Since 1.1. Hides an entity from the player (non-zero) or shows it again
         /// (`Player.hideEntity` / `showEntity`), in any world, also one whose
-        /// [`super::entities::prop::VISIBLE_BY_DEFAULT`] is off. Kept with the player while it
+        /// [`super::entities::prop::VISIBLE_BY_DEFAULT`] is off. Every plugin has its own say,
+        /// as in Bukkit: the entity stays hidden while any plugin hides it, so showing it ends
+        /// only the caller's hide, and one hidden by default is seen while any plugin shows it.
+        /// (Servers with a minor below 30 keep only the last call of all plugins.) What a plugin
+        /// said ends when it is turned off or reloaded, or with `clear_entity_hidden`. When a
+        /// plugin changes `VISIBLE_BY_DEFAULT`, what it said itself about the entity ends and so
+        /// does every show; the hides of the other plugins stay, also those said while the entity
+        /// was hidden by default. (Before 1.33 all of them ended.) Kept with the player while it
         /// is online, and since 1.25 no longer than the entity: it ends when a hidden player
         /// quits and when another entity leaves its world (unloaded and moved to another world
         /// included). Hidden, the entity leaves the player's view at once (before 1.25 with the
@@ -628,9 +637,9 @@ interface! {
         /// Since 1.14. Writes the online player's data file from its live state now (Paper's
         /// `Player.saveData`, `PlayerDataStorage.save`): position, rotation, game mode and
         /// what [`load_data`](Self::load_data) reads; statistics and advancements are not part
-        /// of it. Returns after the data file has been written; while the player's world shares
-        /// unsaved changes with another world the state goes into the next joint save, which this
-        /// call requests.
+        /// of it. Returns after the data file has been written; if the player's items changed
+        /// since its last save, or its world shares unsaved changes with another one, the state
+        /// goes into a joint save of all worlds right after the tick, which this call requests.
         /// [`status::NOT_FOUND`] for a player not in this world.
         fn save_live(ctx: Ctx, player: Uuid) [write(player)];
 
@@ -746,6 +755,36 @@ interface! {
         /// are saved on their own after `/save-off`. With a `player-data` store of a plugin, 1
         /// means that the store took the write.
         fn data_on_disk(plugin: PluginId, player: Uuid) -> Bool [global];
+        /// Since 1.30. What the plugins other than the caller told the online player `viewer`
+        /// about `entity` with `set_entity_hidden`: 0 when one of them hides it, 1 when they only
+        /// show it, -1 when none said anything. For a plugin that keeps its own say itself, also
+        /// while a `set_entity_hidden` of it waits for the player's world; `can_see` has the
+        /// outcome of all. [`status::NOT_FOUND`] when the viewer is not online.
+        fn told_by_others(plugin: PluginId, viewer: Uuid, entity: Uuid) -> i32 [global];
+        /// Since 1.31. Where the online player's compass points (Bukkit's
+        /// `Player.getCompassTarget`): what its client was last told, the server's spawn or a
+        /// plugin's `set_compass_target`. `pos` is a block position. A lodestone compass points
+        /// to its lodestone instead. [`status::NOT_FOUND`] for a player that is not online or
+        /// whose client was not told yet (before its join event), and when the target's world
+        /// is not loaded any more.
+        fn compass_target(plugin: PluginId, player: Uuid) -> Location [global];
+        /// Since 1.31. Points the online player's compass to the block of `to` at once
+        /// (Bukkit's `Player.setCompassTarget`); in another world than `to.world` the compass
+        /// spins. Not saved. As on Paper it lasts until the client is told the spawn again: when
+        /// the player respawns or changes its world, with `refresh`, and with
+        /// `/setworldspawn`. Set it again in the events of those.
+        /// [`status::INVALID_ARGUMENT`] for a location that is not finite or whose world is not
+        /// loaded, [`status::NOT_FOUND`] for a player that is not online.
+        fn set_compass_target(plugin: PluginId, player: Uuid, to: In<Location>) [global];
+        /// Since 1.31. Points the online player's compass to the server's spawn again.
+        /// [`status::NOT_FOUND`] for a player that is not online.
+        fn reset_compass_target(plugin: PluginId, player: Uuid) [global];
+        /// Since 1.33. Takes back what the caller told the player about `entity` with
+        /// `set_entity_hidden`; nothing to take back is fine. The player then sees it as the
+        /// other plugins and its default say. For a plugin that only ends its own hide, such as
+        /// an area protection when somebody leaves the area: `set_entity_hidden` with 0 would
+        /// show the player also somebody whom another plugin hides by default.
+        fn clear_entity_hidden(ctx: Ctx, player: Uuid, entity: Uuid) [write(player)];
     }
 }
 

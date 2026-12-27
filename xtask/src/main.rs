@@ -84,6 +84,7 @@ mod idlecpu;
 mod joinstall;
 mod keys;
 mod layer_check;
+mod layer_methods;
 mod lightcheck;
 mod lints;
 mod loadtest;
@@ -100,6 +101,7 @@ mod platform_check;
 mod realclients;
 mod robustness;
 mod roundtrip;
+mod run_dirs;
 mod size;
 mod split_reads;
 mod toml_check;
@@ -281,7 +283,7 @@ pub const USAGE: &str = "usage:
       equal synthetic scenarios fast parity scenarios (scenarios/fluid_fuzz_<seed>.json)
       with their goldens.
   cargo xtask parity coverage [--jobs N] [--heap SIZE] [--fuzz-minutes N] [--report-only]
-                              [--history FILE] [<scenario>...]
+                              [--history FILE] [--part K/N] [<scenario>...]
   cargo xtask parity coverage --trend [FILE]
       Which Vanilla code the parity scenarios exercise (#257): the recorder plays every
       Vanilla-recorded scenario (fast and bulk) on the pinned jar under the JaCoCo agent
@@ -293,6 +295,8 @@ pub const USAGE: &str = "usage:
       names record just those. --heap sets each recorder JVM's -Xmx (default 4g). --history
       appends the run's gameplay and per-system figures (instructions/branches %) as one JSON
       line to FILE; --trend prints that history as Markdown (default FILE target/parity-coverage/history.jsonl).
+      --part records part K (from 0) of N and reports it with the other parts' last recordings
+      on the same jar; no figures until every part is there.
   cargo xtask roundtrip [--legs a,b] [--jobs N] [--release] [--compare-only]
       World round trips (#476): a test world built from xtask/roundtrip/seed.commands (block
       entities, entities, items with components, a player, game rules, saved data, PDC) goes
@@ -488,7 +492,7 @@ pub const USAGE: &str = "usage:
       profile, Vanilla and Paper (taking turns on 30900), or the proxies Velocity and soulshale-proxy,
       with the same settings and a new world each (`soulshale-bench` on the benchmark server
       set by SOULSHALE_BENCH_HOST). Player load from tools/loadbot
-      there; command-built scenarios (redstone, mobs, farm, monsters, villagers, mobs-far,
+      there; command-built scenarios (redstone, mobs, farm, crowd, monsters, villagers, mobs-far,
       items, hoppers, TNT, fluids, light) use console commands and one observer bot. A server
       that lacks a
       command is reported as n/a. Writes target/bench/<time>/results.json and keeps the raw
@@ -511,7 +515,7 @@ pub const USAGE: &str = "usage:
                  -- loadtest <args> | bench <scenario>... <args>
                  | pregen [--workers <n,...>] [--radius <blocks,...>] [--cpus <list>|auto] [--chunky]
                    [--chunky-working <n,...>] [--b-layer <dir>] [--generator <name>=<file.soul>]
-                   [--trace]
+                   [--profile <name,...>] [--trace]
                  | micro -p <package> --bench <name> [<filter>] [--rounds <n>]
       Before/after comparison of two server builds on the first free A/B machine
       (SOULSHALE_AB_HOST, SOULSHALE_NIGHTLY_HOST outside its reserved window,
@@ -541,7 +545,8 @@ pub const USAGE: &str = "usage:
       --publish, --repeat) under the hardware profile 3c6g unless the command sets --limits
       (the A/B machine has four cores: three for the server, the fourth for the bots), and
       only against Soulshale unless it names servers (loadtest --server soulshale; bench
-      --servers soulshale,soulshale-paper). Prints and writes target/ab/<time>/summary.md: the machine's CPU
+      --servers soulshale,soulshale-paper). Prints and writes target/ab/<time>/summary.md (each
+      run's own results next to it in runs/): the machine's CPU
       model, kernel, governor and virtualisation, then per metric (loadtest: MSPT p50/p95 and
       chunks/s per step; bench: each headline; steal per run) the values of every run, the
       medians, B against A with its 95 % confidence interval, the spread of each side, why it

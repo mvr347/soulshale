@@ -82,7 +82,9 @@ impl Plugin {
         let Some(count) = self.count_panic(kind) else {
             return;
         };
-        let cancelled = if cancels(kind) {
+        let cancelled = if kind == event::PORTAL_CREATE {
+            "; a nether portal is cancelled, the exit portal of the End is not"
+        } else if cancels(kind) {
             "; what the event was about is cancelled if it can be"
         } else {
             ""
@@ -128,8 +130,14 @@ impl Plugin {
     }
 
     /// Whether the event of `kind` must end cancelled after a handler of the plugin answered
-    /// `result`.
+    /// `result`. A handler of a batch that panicked decided about some of its events: each has
+    /// its own outcome there.
     pub(crate) fn fails_closed(&self, result: abi::Status, kind: u32) -> bool {
-        matches!(result, status::PANICKED | UNDECIDED) && self.survives_events() && cancels(kind)
+        let failed = match result {
+            UNDECIDED => true,
+            status::PANICKED => kind != event::BLOCK_PHYSICS_BATCH,
+            _ => false,
+        };
+        failed && self.survives_events() && cancels(kind)
     }
 }

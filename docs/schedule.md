@@ -101,13 +101,15 @@ All need permission level 4 by default; each action has its own permission node.
 
 | Command | Permission | |
 |---|---|---|
-| `/soulshale schedule [list [<page>]]` | `soulshale.command.schedule` | The time zone and every task with its type, time and next run (relative, the full date on hover); paused and skipped tasks are marked. Buttons run (`[skip]`, `[pause]`/`[resume]`) or fill in (`[run]`, `[remove]`) the actions. |
+| `/soulshale schedule [list [<page>]]` | `soulshale.command.schedule` | The time zone and every task with its type, time and next run (relative, the full date on hover); paused and skipped tasks are marked. Clicks fill in `run`, `skip`, `pause` or `resume`, and `remove`. |
 | `/soulshale schedule add <name> restart\|backup <when>` | `soulshale.command.schedule.add` | Adds a restart or backup task, e.g. `/soul schedule add nightly restart daily 04:00`. |
 | `/soulshale schedule add <name> announce\|command "<when>" <text>` | `soulshale.command.schedule.add` | Adds an announcement or command task; the time in quotes, e.g. `/soul schedule add vote announce "every 30m" &6Vote for us!`. |
 | `/soulshale schedule remove <task>` | `soulshale.command.schedule.remove` | Removes the task (and cancels its running restart countdown). |
 | `/soulshale schedule run <task>` | `soulshale.command.schedule.run` | Runs the task now (a restart: its full countdown); its times stay. |
 | `/soulshale schedule skip <task>` | `soulshale.command.schedule.skip` | Skips the task's next run; again: no longer. During a restart countdown of the task: cancels it. |
 | `/soulshale schedule pause <task>`, `resume <task>` | `soulshale.command.schedule.pause` | Pauses the task (`paused = true` in the file) or resumes it. |
+
+WebAssembly plugins can add, change and run every task except those that run a command.
 
 Every answer says what happened or why not (unknown task, invalid time, a task of that name
 exists, the file could not be written). Tab completion offers the task names and examples of

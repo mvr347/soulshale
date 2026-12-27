@@ -18,6 +18,7 @@ pub(crate) mod cut;
 mod detached;
 pub(crate) mod difficulty;
 mod entity_storage;
+mod existing_blocks;
 mod listed;
 pub use detached::load_detached;
 pub(crate) use detached::{finalize_loaded, save_detached_mob};
@@ -54,6 +55,9 @@ pub use crate::random_sequences::RandomSequences;
 mod block_changes;
 mod block_level;
 mod travelled;
+mod unloaded;
+#[cfg(test)]
+mod unloaded_tests;
 mod upgrade_data;
 
 /// The loot random sequences the levels of a server share.
@@ -63,6 +67,8 @@ pub type SharedRandomSequences = Arc<std::sync::Mutex<RandomSequences>>;
 mod block_entity_runtime_tests;
 #[cfg(test)]
 mod cut_tests;
+#[cfg(test)]
+mod existing_blocks_tests;
 #[cfg(test)]
 mod load_tests;
 #[cfg(test)]
@@ -88,6 +94,7 @@ use crate::block::weather::Climate;
 use crate::block::{self, Behaviours};
 use crate::state::Entities;
 
+pub use crate::state::level::spawning::Spawning;
 pub use crate::state::level::values::WorldValues;
 pub use crate::state::level::{EntitySession, OwnSpawn};
 pub use block_entity::{BlockEntities, BlockEntity, stored_block_entity};
@@ -122,7 +129,7 @@ pub use structure_refs::{SAVED_DATA as STRUCTURE_REFS_SAVED_DATA, StructureRefer
 pub use tiles::{Fork, MIN_CHUNKS, Phases, TileCosts, TileRun, inline_fork};
 pub use timings::{BlockCost, BlockTimings};
 
-pub use generation::Generation;
+pub use generation::{Generation, GenerationSpawns};
 pub use settings::{
     ExploitSettings, LevelSettings, SpawnProtection, StructureSearchSettings, VoidDamage,
     WritingSettings,
@@ -418,6 +425,7 @@ impl Level {
         let min_y = info.min_y;
         let max_y = info.min_y + info.height.cast_signed() - 1;
         let mut entities = Entities::new();
+        entities.limits = settings.attribute_limits.clone();
         entities.item_obfuscation = settings.item_obfuscation;
         entities.dimension = info.dimension.as_str().into();
         let mut level = Level {
@@ -429,6 +437,7 @@ impl Level {
             updater: NeighborUpdater::new(settings.max_chained_neighbor_updates),
             settings,
             values: Arc::default(),
+            spawning: std::sync::Mutex::default(),
             behaviours,
             game_data: None,
             seeds: crate::seeds::Seeds::default(),
@@ -438,9 +447,11 @@ impl Level {
             block_entities: BlockEntities::default(),
             pushed_up_players: Vec::new(),
             own_spawn: crate::state::level::OwnSpawn::default(),
+            dragon_fight: crate::state::mob::boss::dragon::fight::FightSlot::default(),
             border: border::WorldBorder::default(),
             forced: forced::ForcedChunks::default(),
             generation: None,
+            generation_spawns: None,
             pistons: crate::block::piston::Scratch::default(),
             handling_tick: false,
             timings: None,
@@ -448,12 +459,14 @@ impl Level {
             redstone_memo: redstone_memo::RedstoneMemo::default(),
             torch_toggles: Vec::new(),
             prepared_chunks: Vec::new(),
+            load_events: Vec::new(),
             chunk_scratch: Vec::new(),
             visibility_scratch: Vec::new(),
             pending_entity_loads: Vec::new(),
             entity_loads_next_tick: Vec::new(),
             entity_nbt: FxHashMap::default(),
             parked_entities: FxHashMap::default(),
+            unloaded_watched: crate::state::level::unloaded::UnloadedWatched::default(),
             record_cut: crate::state::cut::RecordCut::default(),
             entity_chunks: FxHashSet::default(),
             block_events: Vec::new(),
@@ -710,6 +723,7 @@ impl Level {
     pub fn set_settings(&mut self, settings: LevelSettings) {
         self.updater
             .set_max_chained(settings.max_chained_neighbor_updates);
+        self.entities.limits = settings.attribute_limits.clone();
         self.entities.item_obfuscation = settings.item_obfuscation;
         self.settings = settings;
     }
@@ -936,6 +950,13 @@ impl Level {
         self.handling_tick = handling;
     }
 
+    /// The world's mob caps and spawn intervals, locked for one read or change.
+    pub fn spawning(&self) -> std::sync::MutexGuard<'_, Spawning> {
+        self.spawning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Lowest block Y.
     pub fn min_y(&self) -> i32 {
         self.min_y
@@ -1036,10 +1057,19 @@ impl Level {
 
     /// [`Level::load_chunk`] for a plugin that holds the level writable (its task, or a hook
     /// site that lent [`crate::hooks::LentWrites::World`] and re-validates on
-    /// [`Level::plugin_writes`]): the `CHUNK_LOAD` handlers write blocks at once, as on Paper.
+    /// [`Level::plugin_writes`]): the `CHUNK_LOAD` handlers write blocks at once, as on Paper,
+    /// and the plugin finds the chunk's entities when it returns.
     pub fn load_chunk_for_plugin(&mut self, chunk: ChunkPos) {
-        if self.load_now(chunk) {
+        if self.load_live(chunk) || !self.prepared_chunks.is_empty() {
             self.finish_promotions(&mut Vec::new(), crate::hooks::LentWrites::World);
+        }
+        // One that went live with others whose handlers run now has its events first.
+        if let Some(i) = self.load_events.iter().position(|&c| c == Some(chunk)) {
+            self.load_events[i] = None;
+            self.chunk_load_event(chunk, crate::hooks::LentWrites::World);
+        }
+        if self.chunks.is_promoted(chunk) && self.load_promoted_entities(chunk) {
+            self.entities_load_event(chunk);
         }
     }
 

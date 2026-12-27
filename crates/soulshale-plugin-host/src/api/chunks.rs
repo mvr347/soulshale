@@ -1,6 +1,10 @@
 //! `soulshale.chunks`: the host side of [`soulshale_abi::chunks`].
 
-use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, PoisonError};
+
+use soulshale_handover::Refused;
+use soulshale_platform::time::Duration;
 
 use crate::lockcheck::CheckedMutex;
 #[allow(
@@ -128,7 +132,21 @@ const fn unpack(packed: i64) -> (i32, i32) {
     (packed as i32, (packed >> 32) as i32)
 }
 
-/// Runs `f` on the world's owner from a thread outside plugin callbacks, waiting for it.
+/// How often a call that waits for a world's owner looks whether the owner is in plugin code.
+const LOOK: Duration = Duration::from_millis(10);
+
+/// The work of a queued call until the thread that runs it takes it: the world's owner or, while
+/// that is in plugin code, the caller itself. Whoever takes it runs it, so it runs once at most
+/// and never after its call returned.
+type Job<F> = Arc<CheckedMutex<Option<F>>>;
+
+fn take_job<F>(job: &Job<F>) -> Option<F> {
+    job.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// Runs `f` on the world's owner from a thread outside plugin callbacks, waiting for it. While
+/// the owner runs plugin code with its worlds open (a plugin's `disable`), which may wait for
+/// this thread, `f` runs here on the world the owner lends.
 fn run_on_owner<R: Send + 'static>(
     inner: &crate::Inner,
     world: u32,
@@ -144,21 +162,83 @@ fn run_on_owner<R: Send + 'static>(
         ));
     }
     let server = inner.server().ok_or_else(Error::wrong_phase)?;
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let task = Box::new(move |w: &mut dyn crate::api::World| {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(w)))
-            .unwrap_or_else(|_| {
-                log::error!("A batch block call panicked on the world's owner; it failed");
-                Err(Error::code(soulshale_abi::status::ERROR))
-            });
-        let _ = tx.send(result);
-    });
-    if !server.run_on_world(world, task) {
-        return Err(Error::not_found("the world is not loaded"));
+    let handover = server.handover();
+    let away = || handover.filter(|handover| handover.is_away(world));
+    let unloaded = || Error::not_found("the world was unloaded");
+    let mut f = f;
+    if let Some(handover) = away() {
+        match run_lent(handover, world, f) {
+            Ok(result) => return result,
+            Err((_, Refused::Closed)) => return Err(unloaded()),
+            Err((back, _)) => f = back,
+        }
     }
-    // The task holds the sender: it answers, or it is dropped unrun (the world unloaded).
-    rx.recv()
-        .unwrap_or_else(|_| Err(Error::not_found("the world was unloaded")))
+    loop {
+        let job: Job<_> = Arc::new(CheckedMutex::new("queued chunk call", Some(f)));
+        let queued = Arc::clone(&job);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let task = Box::new(move |w: &mut dyn crate::api::World| {
+            if let Some(f) = take_job(&queued) {
+                let _ = tx.send(caught(w, f));
+            }
+        });
+        if !server.run_on_world(world, task) {
+            return Err(Error::not_found("the world is not loaded"));
+        }
+        let (handover, back) = loop {
+            // The task holds the sender: it answers, or it is dropped unrun (the world unloaded).
+            match rx.recv_timeout(LOOK) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Disconnected) => return Err(unloaded()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            // Without its work the owner is at it and answers.
+            if let Some(handover) = away()
+                && let Some(back) = take_job(&job)
+            {
+                break (handover, back);
+            }
+        };
+        match run_lent(handover, world, back) {
+            Ok(result) => return result,
+            Err((_, Refused::Closed)) => return Err(unloaded()),
+            // The owner went on meanwhile and cannot lend the world: it runs the call.
+            Err((back, _)) => f = back,
+        }
+    }
+}
+
+/// Runs `f`, the work of a queued call, on the whole world handed to this thread; gives it back
+/// unrun when the world is not lent.
+fn run_lent<R, F: FnOnce(&mut dyn crate::api::World) -> crate::api::Result<R>>(
+    handover: &dyn crate::Handover,
+    world: u32,
+    f: F,
+) -> std::result::Result<crate::api::Result<R>, (F, Refused)> {
+    let mut f = Some(f);
+    let mut result = None;
+    let lent = handover.with_world(world, true, &mut |w, _| {
+        if let Some(f) = f.take() {
+            result = Some(caught(w, f));
+            w.apply_waiting();
+        }
+    });
+    match (result, f) {
+        (Some(result), _) => Ok(result),
+        (None, Some(f)) => Err((f, lent.err().unwrap_or(Refused::Reentrant))),
+        (None, None) => Ok(Err(crate::api::Error::code(soulshale_abi::status::ERROR))),
+    }
+}
+
+/// The answer of `f`; a panic in it fails the call alone.
+fn caught<R>(
+    w: &mut dyn crate::api::World,
+    f: impl FnOnce(&mut dyn crate::api::World) -> crate::api::Result<R>,
+) -> crate::api::Result<R> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(w))).unwrap_or_else(|_| {
+        log::error!("A batch block call panicked on the world's owner; it failed");
+        Err(crate::api::Error::code(soulshale_abi::status::ERROR))
+    })
 }
 
 /// Before `chunks.load` on a thread that holds no world and runs no callback (a plugin's own
@@ -224,7 +304,7 @@ fn queued_once(
             return Err(crate::api::Error::not_found("the world handle is stale"));
         }
         // SAFETY: the plugin's record is valid for its call, whose thread waits until this
-        // returns.
+        // returns or runs it itself (`Job`).
         f(w, world, unsafe { &mut *data.0.cast::<ChunkData>() })
     })
 }
@@ -424,6 +504,50 @@ pub unsafe fn write_batch(
     }
     data.changed = write(&batch)?;
     Ok(())
+}
+
+/// The marked blocks of a section: its Y and a bit per block ([`SectionMask::blocks`]).
+pub type MarkedSection = (i32, [u64; 64]);
+
+/// The marked blocks of `chunks.update_blocks`, checked but for the world's height.
+///
+/// # Safety
+/// As [`read_batch`], for the records of `sections`.
+pub unsafe fn marked_blocks(
+    sections: &[SectionMask],
+    flags: u32,
+) -> crate::api::Result<Vec<MarkedSection>> {
+    use crate::api::Error;
+    if flags & !(block_update_flag::SHAPES | block_update_flag::NEIGHBORS) != 0 {
+        return Err(Error::invalid("unknown block update flags"));
+    }
+    if sections.len() > MAX_SECTIONS {
+        return Err(Error::invalid("too many sections"));
+    }
+    let mut marked: Vec<MarkedSection> = Vec::with_capacity(sections.len());
+    let mut count = 0u32;
+    for section in sections {
+        // A longer record of a newer minor would also put the next one elsewhere.
+        if section.size != soulshale_abi::size_of::<SectionMask>() {
+            return Err(Error::invalid("invalid section mask record"));
+        }
+        // SAFETY: guaranteed by the caller.
+        let words = unsafe { section.blocks.as_slice() };
+        let words = <[u64; 64]>::try_from(words)
+            .map_err(|_| Error::invalid("a section mask needs 64 words"))?;
+        if marked.iter().any(|(y, _)| *y == section.y) {
+            return Err(Error::invalid("a section is named twice"));
+        }
+        count += words.iter().map(|word| word.count_ones()).sum::<u32>();
+        marked.push((section.y, words));
+    }
+    if count > chunk_limits::MAX_UPDATE_BLOCKS {
+        return Err(Error::new(
+            soulshale_abi::status::LIMIT,
+            "too many blocks for one update call",
+        ));
+    }
+    Ok(marked)
 }
 
 /// Captures plugins may hold at once: a plugin that never completes its captures cannot grow

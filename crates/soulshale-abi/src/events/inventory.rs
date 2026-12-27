@@ -98,6 +98,10 @@ decl! {
             /// Since 1.48. `INVENTORY_CLOSE`: the menu cannot stay open: its block, entity or world is
             /// gone or out of reach, or the player is dead.
             UNUSABLE = 32,
+            /// Since 1.76. `INVENTORY_CLICK`, `INVENTORY_CLOSE`: `inventories.close_menu` and the
+            /// calls that open a menu act at once, for this player. The click is over then. A menu
+            /// opened inside the close closes with it. Without it they answer `WRONG_OWNER`.
+            CHANGES = 64,
         }
         /// Recipe books, Vanilla's `RecipeBookType` ids.
         pub mod recipe_book: u32 {
@@ -228,6 +232,10 @@ decl! {
             pub result: ItemStack,
             /// Since 1.43. Bits of [`craft_prepare`].
             pub flags: u32,
+            /// Since 1.84. The menu type: `minecraft:inventory` for the 2 × 2 grid of the player's
+            /// own inventory, `minecraft:crafting` for a crafting table, `minecraft:crafter_3x3`
+            /// for a crafter.
+            pub menu_type: Str,
         }
         /// `CRAFT_ITEM`.
         pub struct CraftEvent {
@@ -245,6 +253,9 @@ decl! {
             pub button: i32,
             /// Since 1.65. One of [`click_action`], see [`ClickEvent::action`].
             pub action: u32,
+            /// Since 1.84. The menu type: `minecraft:inventory` for the 2 × 2 grid of the player's
+            /// own inventory, `minecraft:crafting` for a crafting table.
+            pub menu_type: Str,
         }
         /// `ANVIL_PREPARE`.
         pub struct AnvilPrepareEvent {
@@ -320,25 +331,40 @@ decl! {
         /// `INVENTORY_MOVE_ITEM`: a hopper, hopper minecart or dropper moves one item. Since 1.72
         /// also a crafter that puts a stack it crafted (the result, then each remainder) into the
         /// container in front: cancelled, the stack drops there; its ingredients are used up either
-        /// way.
+        /// way. Since 1.75 also a copper golem (`entity`) that takes a stack out of a chest or puts
+        /// it into one: cancelled, the items stay where they are and the golem looks for another
+        /// container.
         pub struct ItemMoveEvent {
             /// Header; cancellable.
             pub header: EventHeader,
             /// The world.
             pub world: WorldHandle,
-            /// The source container's centre.
+            /// The source container's centre; the golem's place when a copper golem puts items down.
             pub from: Vec3,
-            /// The target container's centre.
+            /// The target container's centre; the golem's place when a copper golem takes items.
             pub to: Vec3,
             /// The hopper minecart ([`Uuid::NIL`] for a hopper).
             pub minecart: Uuid,
             /// The stack moved. Since 1.53 changeable: write another stack, which the host
             /// copies and puts into the target. A hopper gives one item for it; a dropper keeps
-            /// its item then.
+            /// its item then. Not changeable for a copper golem.
+            /// Later handlers read what earlier ones set.
             pub item: ItemStack,
             /// Since 1.72. Whether the source moves it (a hopper, dropper or crafter that puts it
-            /// into the target), not a hopper that takes it out of the source.
+            /// into the target), not a hopper that takes it out of the source. For a copper golem:
+            /// it puts the items into the target.
             pub pushed: Bool,
+            /// Since 1.75. The copper golem that moves the items ([`Uuid::NIL`] for none).
+            pub entity: Uuid,
+            /// Since 1.76. The entity the source container belongs to: a chest or hopper minecart
+            /// or a chest boat ([`Uuid::NIL`] for a block).
+            pub from_entity: Uuid,
+            /// Since 1.76. The entity the target container belongs to ([`Uuid::NIL`] for a block);
+            /// for a hopper minecart that takes an item the same as `minecart`.
+            pub to_entity: Uuid,
+            /// Since 1.85. Replaces `item`: a list of one stack, which the host copies during the
+            /// call, or an empty one for no item. The effect is that of another stack in `item`.
+            pub item_out: *const ItemsOut,
         }
         /// `ENCHANT_ITEM`.
         pub struct EnchantEvent {
@@ -356,6 +382,7 @@ decl! {
             /// Since 1.53 changeable; above the player's level nothing is enchanted.
             pub cost: i32,
             /// The enchantments as SNBT.
+            /// Later handlers read what earlier ones set.
             pub enchantments: Str,
             /// Since 1.53. The button (0 to 2).
             pub button: i32,
@@ -373,6 +400,7 @@ decl! {
             /// The brewing stand.
             pub pos: BlockPos,
             /// The results.
+            /// Later handlers read what earlier ones set.
             pub results: Items<ItemStack>,
             /// Replaces the results.
             pub results_out: *const ItemsOut,
@@ -484,7 +512,12 @@ decl! {
             /// The recipe.
             pub recipe: Str,
             /// The result; changeable.
+            /// Later handlers read what earlier ones set.
             pub result: ItemStack,
+            /// Since 1.85. Replaces `result`: a list of one stack, which the host copies during
+            /// the call, or an empty one for no result: the crafter then fails and keeps its
+            /// ingredients.
+            pub result_out: *const ItemsOut,
         }
         /// Since 1.5. `INVENTORY_CREATIVE`.
         pub struct CreativeSlotEvent {
@@ -538,6 +571,7 @@ decl! {
             /// The trade's index (the next one for a new trade).
             pub index: i32,
             /// The trade as Vanilla's offer SNBT ([`PlayerTradeEvent::trade`]).
+            /// Later handlers read what earlier ones set.
             pub trade: Str,
             /// Replaces the trade (offer SNBT).
             pub trade_out: *const TextOut,
@@ -579,6 +613,7 @@ decl! {
             /// The index selected.
             pub index: i32,
             /// The recipe or banner pattern selected.
+            /// Later handlers read what earlier ones set.
             pub key: Str,
             /// Replaces the selection with another recipe or pattern of the menu's list.
             pub key_out: *const TextOut,

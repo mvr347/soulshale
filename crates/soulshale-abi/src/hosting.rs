@@ -17,9 +17,18 @@ decl! {
         pub mod hosting_limits: u32 {
             /// The most entries one `set_hosted` call reports.
             MAX_HOSTED_PLUGINS = 4096,
-            /// Since 1.5. The most rights of a child (`set_child_rights`), each of at most 128
-            /// bytes.
+            /// Since 1.5. The most rights of a child (`set_child_rights`), each of at most 160
+            /// bytes (128 before 1.6).
             MAX_CHILD_RIGHTS = 1024,
+        }
+        /// Since 1.7. Bits of [`ChildPlugin::flags`] beside those of
+        /// [`plugin_flag`](crate::plugin_flag). An older host ignores them.
+        pub mod child_flag: u32 {
+            /// The child expects each world to have its own game rules, weather, time and
+            /// difficulty, as `separate-values = true` in a `plugin.toml` does
+            /// (`worlds.separate-values`). Read once when the server starts, after every plugin's
+            /// `load`: a child added later counts from the next start on.
+            SEPARATE_VALUES = 65536,
         }
         /// Since 1.1. States of a child plugin (`set_child_state`).
         pub mod child_state: u32 {
@@ -36,6 +45,11 @@ decl! {
             /// counts as not running: `/plugins` lists it as disabled, and `plugins.required`
             /// lets only operators join.
             CRASHED = 3,
+            /// Since 1.6. In its `enable`: as [`child_state::LOADING`], but it may call the
+            /// functions of other plugins. Its own are not called before
+            /// [`child_state::ENABLED`]. An older host refuses the state
+            /// ([`status::INVALID_ARGUMENT`]) and the child stays loading.
+            ENABLING = 4,
         }
         /// Since 1.4. How a wait for a lock ended (`wait_lock`).
         pub mod lock_wait: u32 {
@@ -92,7 +106,8 @@ decl! {
             pub website: Str,
             /// The section `/plugins` lists it under (`WASM`); empty: with the native plugins.
             pub group: Str,
-            /// Bits of [`plugin_flag`](crate::plugin_flag) for its calls (`REGION_SAFE`).
+            /// Bits 0 to 15: [`plugin_flag`](crate::plugin_flag) for its calls (`REGION_SAFE`).
+            /// Since 1.7 from bit 16 on: [`child_flag`].
             pub flags: u32,
             /// The SHA-256 of its code as lowercase hex, for crash reports; may be empty.
             pub sha256: Str,
@@ -133,7 +148,9 @@ decl! {
             /// Size of this record in bytes.
             pub size: u32,
             /// The dangerous rights the child has, by their names (`commands.console`). Among
-            /// them `plugins.call.<id>`: it may call every function of the plugin `<id>`.
+            /// them `plugins.call.<id>`: it may call every function of the plugin `<id>`; since
+            /// 1.6 also `plugins.call.<name of an API>` (`plugins.call.shop:orders`): only the
+            /// functions of that API. An API named as its plugin has no right of its own.
             pub rights: Items<Str>,
             /// The command that gives a child a right when the child's id and the right follow
             /// (`/wasm grant`): refusals tell it to the operator. At most 64 bytes; empty: none.
@@ -151,7 +168,7 @@ interface! {
     /// its id) and drops what it registered when it is removed. The hosting plugin calls into
     /// the host with the child's id and passes the contexts the host hands to the child's
     /// callbacks; it runs the child's lifecycle itself.
-    pub interface Hosting = "soulshale.hosting" (1, 5), export soulshale_hosting {
+    pub interface Hosting = "soulshale.hosting" (1, 7), export soulshale_hosting {
         /// Replaces the plugins this plugin hosts (at most
         /// [`hosting_limits::MAX_HOSTED_PLUGINS`]; none clears them), from any thread. On
         /// [`status::INVALID_ARGUMENT`] (bad UTF-8, too long, too many) the previous list stays.

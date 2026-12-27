@@ -1,6 +1,8 @@
 //! The events of the generic hook kinds: one Rust record ([`GameEvent`]) the server fills per
 //! kind, fired as the typed record of the kind.
 
+use soulshale_abi::events::{event, portal_kind};
+
 use super::bus;
 use super::{NewText, TextSlot};
 use crate::api::events::convert::Conv;
@@ -44,8 +46,13 @@ pub struct GameEvent<'a> {
     pub from: Location,
     /// Where to.
     pub to: Location,
+    /// A third place of the kind.
+    pub place: Location,
     /// An item or a list of items as SNBT.
     pub item: &'a str,
+    /// The stack of the kinds that hand one over as it is, in place of its text in `item`. The
+    /// server owns the handle.
+    pub stack: soulshale_abi::ItemStack,
     /// A second item as SNBT.
     pub other_item: &'a str,
     /// A text.
@@ -60,8 +67,12 @@ pub struct GameEvent<'a> {
     pub flags: u32,
     /// Out: the item (SNBT) a handler put in place of `item`.
     pub item_out: Option<String>,
+    /// Out: a handle of the stack a handler put in place of `stack`; the server releases it.
+    pub stack_out: Option<soulshale_abi::ItemStack>,
     /// Out: the text a handler put in place of `text`.
     pub text_out: Option<NewText>,
+    /// Out: `text_out` comes from a sandboxed plugin.
+    pub text_sandboxed: bool,
     /// A list of entities (UUIDs), for the kinds about many.
     pub entities: &'a [u128],
     /// The blocks about to change, for `GROWTH_BLOCKS`; the handlers' changes come back in it.
@@ -92,7 +103,7 @@ impl PluginHost {
     }
 
     /// [`Self::game_event`] while the global owner holds the worlds (shared menu actions, closed
-    /// connections).
+    /// connections, kicks of the joint input phase).
     pub fn menu_event(
         &self,
         worlds: &mut dyn crate::GlobalWorlds,
@@ -125,9 +136,13 @@ impl PluginHost {
 
     fn fire_game(&self, scope: bus::Scope<'_>, event: &mut GameEvent<'_>) -> bool {
         let kind = event.kind;
-        let Some(list) = bus::Slot::of(kind).and_then(|slot| self.inner.events.list(slot)) else {
+        let Some(mut list) = bus::Slot::of(kind).and_then(|slot| self.inner.events.list(slot))
+        else {
             return false;
         };
+        if kind == event::PORTAL_CREATE && event.cause == portal_kind::END {
+            list = super::exit_portal::hearing(&list);
+        }
         let cancelled = event.cancelled;
         let mut text = TextSlot::new();
         let cancelled = self.inner.fire_list(
@@ -141,6 +156,7 @@ impl PluginHost {
             },
         );
         event.cancelled = cancelled;
+        event.text_sandboxed = text.sandboxed();
         event.text_out = text.take();
         true
     }
@@ -240,11 +256,14 @@ impl PluginHost {
                 if taker.stops() && record.fired != 0 {
                     fired = usize::try_from(record.fired).map_or(count, |n| n.min(count));
                 }
-                // The entries are outside the record: a cancel counts as its change.
+                // The entries are outside the record: a cancel counts as its change. The whole
+                // batch is cancelled when a handler could not run (`Plugin::fails_closed`).
+                let undecided = record.header.cancelled != 0;
                 let mut cancels = false;
                 for e in entries.iter_mut() {
-                    cancels |= e.cancelled != 0;
-                    e.cancelled = u32::from(e.cancelled != 0);
+                    let cancelled = undecided || e.cancelled != 0;
+                    cancels |= cancelled;
+                    e.cancelled = u32::from(cancelled);
                 }
                 if cancels {
                     bus::note_out_write();

@@ -193,6 +193,77 @@ fn an_event_a_plugin_in_use_cannot_decide_fails_closed() {
     }
 }
 
+/// The state of a serialized plugin: whether a call of it runs, and whether an event found it so.
+static IN_USE: AtomicU32 = AtomicU32::new(0);
+static ASKED_IN_USE: AtomicU32 = AtomicU32::new(0);
+
+/// A handler as the SDK's: it answers `WRONG_PHASE` while the plugin's state is in use.
+extern "C" fn takes_batches(
+    _: *mut c_void,
+    _: soulshale_abi::Ctx,
+    _: *mut soulshale_abi::EventHeader,
+) -> soulshale_abi::Status {
+    if IN_USE.load(Ordering::SeqCst) == 0 {
+        return status::OK;
+    }
+    ASKED_IN_USE.fetch_add(1, Ordering::SeqCst);
+    status::WRONG_PHASE
+}
+
+/// [`an_event_a_plugin_in_use_cannot_decide_fails_closed`] for a batch: every event of it.
+#[test]
+fn a_batch_a_plugin_in_use_cannot_decide_fails_closed() {
+    use soulshale_abi::events::{PhysicsEntry, SubscribeSpec, event, subscribe_flag};
+    let pos = soulshale_abi::BlockPos { x: 0, y: 0, z: 0 };
+    let entry = PhysicsEntry {
+        pos,
+        state: 1,
+        source: pos,
+        cancelled: 0,
+    };
+    // Which of the two threads waits last, and so whose call the other runs, is up to them.
+    for _ in 0..1000 {
+        let (host, a, b) = two_plugins(Some(SerialLock::default()));
+        let spec = SubscribeSpec {
+            size: soulshale_abi::size_of::<SubscribeSpec>(),
+            kind: event::BLOCK_PHYSICS,
+            priority: 0,
+            flags: subscribe_flag::BATCH,
+            run: takes_batches,
+            drop: None,
+            user: std::ptr::null_mut(),
+        };
+        assert!(host.inner.events.add(&b, &spec).is_ok());
+        let (inside, before) = (Barrier::new(2), ASKED_IN_USE.load(Ordering::SeqCst));
+        let mut entries = [entry; 2];
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                b.call("a handler", || {
+                    IN_USE.store(1, Ordering::SeqCst);
+                    inside.wait();
+                    a.call("a nested handler", || status::OK);
+                    IN_USE.store(0, Ordering::SeqCst);
+                    status::OK
+                })
+            });
+            a.call("a handler", || {
+                inside.wait();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let taker = host.physics_batch_taker().expect("it takes batches");
+                let changed = AtomicU32::new(0);
+                host.physics_batch(&taker, None, (0, 2), (&changed, None), &mut entries);
+                status::OK
+            });
+        });
+        let undecided = ASKED_IN_USE.load(Ordering::SeqCst) != before;
+        assert_eq!(entries.map(|e| e.cancelled != 0), [undecided; 2]);
+        if undecided {
+            return;
+        }
+    }
+    panic!("the handler never ran while its plugin was in use");
+}
+
 /// `wait_lock` refuses a record it cannot use.
 #[test]
 fn a_lock_without_a_holder_is_refused() {
@@ -224,4 +295,26 @@ fn a_call_that_must_not_wait_is_refused() {
     assert_eq!(ran.load(Ordering::Relaxed), 0);
     lock.unlock();
     assert_eq!(lock.run(&layer, &ran, true), lock_wait::TAKEN);
+}
+
+/// A chunk job needs a hosted plugin that cannot run nested, while the holder of its lock waits
+/// for the chunk: the call is refused instead of both waiting for each other.
+#[test]
+fn a_chunk_job_is_refused_by_a_hosted_plugin_that_waits_for_the_chunk() {
+    use soulshale_handover::{Wait, as_job, owner_wait};
+    let (_host, _, hosting) = two_plugins(None);
+    let (lock, ran) = (Hosted::default(), AtomicU32::new(0));
+    let (send, done) = std::sync::mpsc::channel();
+    let ended = std::thread::scope(|scope| {
+        hosting.call("a hosted handler", || {
+            lock.0.store(token(), Ordering::SeqCst);
+            scope.spawn(|| send.send(as_job(1, || lock.run(&hosting, &ran, false))));
+            let ended = owner_wait(Wait::ChunkLoad, || done.try_recv().ok());
+            lock.unlock();
+            assert_eq!(ended, lock_wait::REFUSED);
+            status::OK
+        })
+    });
+    assert_eq!(ended, status::OK);
+    assert_eq!(ran.load(Ordering::Relaxed), 0);
 }

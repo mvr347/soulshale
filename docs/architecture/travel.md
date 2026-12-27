@@ -20,9 +20,10 @@ world) reaches the world it is in, like any other player's.
 
 1. **Request** (source world, its tick or a task sent to it): the route and the plugins' event
    that may redirect or cancel it (`EntityPortalEvent`, `PlayerTeleportEvent` of commands and
-   pearls) as today. The source records a `Departure`; a newer request for the same player
-   replaces it (its ticket goes). Requests from another world (a pearl landing there) go to the
-   source as a task.
+   pearls) as today. For a nether portal it also sets how the exit is searched and built
+   (`ExitSearch`), which the route carries. The source records a `Departure`; a newer request for
+   the same player replaces it (its ticket goes). Requests from another world (a pearl landing
+   there) go to the source as a task.
 2. **Wait** (target): the area of the route gets a ticket. Meanwhile the player is ticked,
    saved, tracked and reachable in the source like any player, except that it enters no
    portal (no `EntityPortalEnterEvent`: Vanilla's teleport takes no time).
@@ -56,8 +57,9 @@ world) reaches the world it is in, like any other player's.
      listening costs one mask check.
    - *`PlayerTeleportEvent`* of portals fires against the source (the player is there), the
      target held. Cancelled: aborted as above.
-   - *Take and place:* `take_player` in the source (menu close, bed, untrack events while it is
-     still there), then `place` in the target at once. No plugin event runs between the two.
+   - *Take and place:* `take_player` in the source (menu close, bed, untrack events and the
+     removal event while it is still there, then the plugin writes that wait; for a rider before
+     its vehicle is copied, so nothing moves out of a copy), then `place` in the target at once. No plugin event runs between the two.
      Events after placement run in the target, the source held: `PlayerChangedWorldEvent`
      first, then the rest of a portal's player tick (its portal events in the target). A
      command tree held back for plugins goes out in the next server tick, as on Paper.

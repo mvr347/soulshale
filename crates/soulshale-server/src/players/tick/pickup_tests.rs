@@ -17,6 +17,7 @@ use soulshale_world::tracking::{
 };
 
 use super::*;
+use soulshale_world::entity::EntityFlags;
 
 #[derive(Default)]
 struct Recorder(Mutex<Vec<Vec<u8>>>);
@@ -87,7 +88,7 @@ fn collect(level: &mut Level, hooks: Option<&(dyn GameHooks + Send)>) {
     }
     level.entities.restore_players(players);
     for (item, picker, amount) in lists.shown_pickups {
-        show_pickup(&level.entities, item, picker, amount);
+        show_pickup(level, item, picker, amount);
     }
     for take in lists.taken {
         take.deliver(level);
@@ -156,6 +157,7 @@ fn check_pickup(profile: Profile) {
     let mut tracker = ChunkTracker::new(TrackerSettings::new(4, 100, &rules.tracking));
     let spawn = |level: &mut Level, net| {
         level.entities.spawn_item(
+            None,
             NetworkId(net),
             99,
             pos,
@@ -367,12 +369,17 @@ fn an_item_a_pickup_handler_removed_is_removed_again_by_the_pickup() {
                 self.0.lock().unwrap().push(event.cause);
             }
         }
-        fn event_entities(&self, _: Option<&Level>, entities: &mut Entities, event: &mut Event) {
+        fn event_entities(
+            &self,
+            level: Option<&Level>,
+            entities: &mut Entities,
+            event: &mut Event,
+        ) {
             if event.kind == EventKind::EntityPickupItem {
                 let item = entities.store.by_uuid(event.other).unwrap();
                 assert!(entities.remove_by_plugin(item));
             } else {
-                self.event(HookWorld::entities(entities), event);
+                self.event(HookWorld::split(level, entities), event);
             }
         }
     }
@@ -428,6 +435,7 @@ fn player_at_item(hooks: &Arc<dyn GameHooks + Send>) -> (Level, EntityId, Entity
         PlayerData::placeholder(),
     );
     let item = level.entities.spawn_item(
+        None,
         NetworkId(2),
         99,
         pos,
@@ -595,5 +603,53 @@ fn an_attempt_leaves_the_item_and_what_its_handler_moved() {
         let logs = items.iter().filter(|s| s.item == OAK_LOG.0);
         assert_eq!((lies, logs.map(|s| s.count).sum()), left, "{name}");
         assert_eq!(*hooks.1.lock().unwrap(), events, "{name}");
+    }
+}
+
+/// The handlers of an arrow's pickup read the player who takes it (`PlayerPickupArrowEvent`),
+/// and the arrow goes to that player once, or stays when they cancel it.
+#[test]
+fn the_player_is_in_the_level_while_an_arrow_is_picked_up() {
+    #[derive(Default)]
+    struct Reads {
+        cancel: bool,
+        seen: Mutex<Vec<bool>>,
+    }
+    impl GameHooks for Reads {
+        fn wants(&self, kind: EventKind) -> bool {
+            kind == EventKind::PlayerPickupArrow
+        }
+        fn event(&self, world: HookWorld<'_>, event: &mut Event) {
+            let entities = &world.level.unwrap().entities;
+            let player = entities.player_by_uuid(event.entity);
+            let found = player.is_some_and(|id| entities.player(id).is_some());
+            self.seen.lock().unwrap().push(found);
+            event.cancelled = self.cancel;
+        }
+    }
+    use soulshale_nbt::{Compound, List, Tag};
+    for cancel in [false, true] {
+        let reads = Arc::new(Reads {
+            cancel,
+            ..Reads::default()
+        });
+        let hooks: Arc<dyn GameHooks + Send> = reads.clone();
+        let (mut level, player, item) = player_at_item(&hooks);
+        assert!(level.entities.remove_by_plugin(item));
+        let arrow = Compound::new()
+            .with("id", "minecraft:arrow")
+            .with("UUID", Tag::uuid(50))
+            .with(
+                "Pos",
+                Tag::List(List([0.5, -60.0, 0.5].map(Tag::Double).to_vec())),
+            )
+            .with("inGround", true)
+            .with("pickup", 1_i8);
+        assert!(level.load_entity(arrow));
+        collect(&mut level, None);
+        assert_eq!(*reads.seen.lock().unwrap(), [true], "cancel {cancel}");
+        let held = &level.entities.player(player).unwrap().inventory.items;
+        let arrows: i32 = held.iter().map(|stack| stack.count).sum();
+        assert_eq!(arrows, i32::from(!cancel), "cancel {cancel}");
     }
 }

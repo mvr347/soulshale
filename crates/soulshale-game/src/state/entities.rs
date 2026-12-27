@@ -39,6 +39,8 @@ pub struct KnotData {
     pub held: bool,
     /// `ticksSinceLastCheck`.
     pub since_check: i32,
+    /// `tickCount` (not saved).
+    pub tick_count: i32,
 }
 
 /// The kind data of a `falling_block` (`FallingBlockEntity`).
@@ -112,6 +114,12 @@ pub struct EntityExtra {
     pub death_loot_seed: i64,
     /// The `attributes` a mob was given by NBT or a base value change, which its save keeps.
     pub attributes: crate::state::mob::entity_nbt::NbtAttributes,
+    /// `getCustomName` as network NBT, `isSilent`, `ticksFrozen` and `fallDistance` of a kind
+    /// without a field for it ([`crate::entity_fields`]).
+    pub custom_name: Option<Box<[u8]>>,
+    pub silent: bool,
+    pub ticks_frozen: i32,
+    pub fall_distance: f64,
 }
 
 /// How long [`Entities::look_candidate`] knows a removed player or mob: the longest a mob walks
@@ -134,9 +142,13 @@ pub struct Entities {
     /// The players that stand in the level for a command inside their own event: their action
     /// goes on with the menu it has.
     pub(crate) standing: Vec<EntityId>,
+    /// The one of them whose action has let go of its open menu ([`Self::menu_in_use`]).
+    pub(crate) menu_free: Option<EntityId>,
     /// Whether the world has the `minecart_improvements` experiment
     /// (`AbstractMinecart.useExperimentalMovement`): minecarts move with `NewMinecartBehavior`.
     pub minecart_improvements: bool,
+    /// The highest values of attributes, the server's one table (the level's settings').
+    pub limits: soulshale_item::effect::limits::AttributeLimits,
     /// What the world hides of the items other players see (`anticheat.obfuscation.items`).
     pub item_obfuscation: crate::item_obfuscation::ItemObfuscation,
     /// The level's game time now, for what a mob reads of its level when it is created
@@ -213,7 +225,7 @@ pub struct Entities {
     pub projectile_spawned: Vec<(EntityId, crate::item::ItemStack)>,
     /// The plugin hooks of the world (a copy of the level's), so the code that only holds the
     /// entities (mob ticks, spawning) reaches them; `None` without plugins.
-    pub(crate) hooks: EntityHooks,
+    pub(crate) hooks: crate::state::hooks::EntityHooks,
     /// The players of the other worlds (projectile owners that went through a portal).
     pub elsewhere: crate::state::presence::Elsewhere,
     /// What the tick owes projectile owners in other worlds, sent there after it.
@@ -246,11 +258,6 @@ pub struct Entities {
     pub(crate) cut: crate::state::cut::CutMarks,
 }
 
-/// The plugin hooks [`Entities`] keeps ([`Entities::hooks_for`]).
-#[derive(Clone, Default)]
-pub(crate) struct EntityHooks(
-    pub(crate) Option<std::sync::Arc<dyn crate::state::hooks::GameHooks + Send>>,
-);
 pub(crate) mod access;
 pub(crate) mod kinds;
 pub(crate) mod membership;
@@ -359,9 +366,10 @@ impl Entities {
     }
 
     /// Whether the open menu of `player` belongs to its running action, which stands still for a
-    /// plugin's command: it cannot close, nor another one open, before the action goes on.
+    /// plugin's command: it cannot close, nor another one open, before the action goes on. An
+    /// action that looks again which menu is open lets go of it.
     pub fn menu_in_use(&self, player: EntityId) -> bool {
-        self.standing.contains(&player)
+        self.standing.contains(&player) && self.menu_free != Some(player)
     }
 
     /// Whether the acting player's inventory here misses its open menu, which its event's site
@@ -383,6 +391,16 @@ impl Entities {
     ) -> Option<&crate::state::inventory::PlayerInventory> {
         let acting = self.acting.as_deref()?.find(|a| a.uuid == player)?;
         acting.inventory.as_ref()
+    }
+
+    /// The hooks of the own world of the acting player `player`, whose entity is there and not
+    /// here: it acts in a menu of this world.
+    pub fn guest_hooks(
+        &self,
+        player: u128,
+    ) -> Option<&(dyn crate::state::hooks::GameHooks + Send)> {
+        let acting = self.acting.as_deref()?.find(|a| a.uuid == player)?;
+        acting.home.0.as_deref()
     }
 
     /// The living data of the acting player `player`.

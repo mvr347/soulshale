@@ -5,8 +5,9 @@
 
 use super::effects::listed;
 
-/// The functions by interface table that [`crate::Settings::constants`] answers in every phase.
-const AT_LOAD: &[(&str, &[&str])] = &[
+/// The functions by interface table that [`crate::Settings::constants`] answers in every phase:
+/// all it implements, since a call of another one never reaches it.
+pub const AT_LOAD: &[(&str, &[&str])] = &[
     (
         "Blocks",
         &[
@@ -16,6 +17,7 @@ const AT_LOAD: &[(&str, &[&str])] = &[
             "face_sturdy",
             "state_shape",
             "state_outline",
+            "transform_states",
             "upgrade_state",
         ],
     ),
@@ -26,13 +28,16 @@ const AT_LOAD: &[(&str, &[&str])] = &[
             "block_type",
             "item_type",
             "block_state_info",
+            "block_state_facts",
             "entity_type",
             "attribute",
+            "set_attribute_max",
             "upgrade_nbt",
             "upgrade_biome",
+            "upgrade_chunk",
         ],
     ),
-    ("Server", &["version", "resources"]),
+    ("Server", &["version", "resources", "uptime"]),
 ];
 
 /// Whether `function` of the interface table `table` answers before the server runs.

@@ -142,7 +142,15 @@ pub fn use_rod(
         )
     });
     let lure_speed = (lure * 20.0) as i32;
-    cast(env.seeds, ents, network_ids, player, luck, lure_speed);
+    cast(
+        env.seeds,
+        Some(level),
+        ents,
+        network_ids,
+        player,
+        luck,
+        lure_speed,
+    );
     if let Some(p) = ents.player_mut(player) {
         p.stats.award(
             crate::stats::Stat::of(crate::stats::StatType::Used, stack.item),
@@ -155,6 +163,7 @@ pub fn use_rod(
 /// `new FishingHook(player, level, luck, lureSpeed)` and `addFreshEntity`.
 fn cast(
     seeds: &crate::seeds::Seeds,
+    level: Option<&crate::state::Level>,
     ents: &mut Entities,
     network_ids: &NetworkIds,
     player: EntityId,
@@ -208,7 +217,7 @@ fn cast(
         synced_state: LegacyRandom::new(0).state(),
         ..Bobber::default()
     }));
-    let id = missile::spawn(ents, network_ids, hook_uuid, start, m, r, d);
+    let id = missile::spawn(level, ents, network_ids, hook_uuid, start, m, r, d);
     if let Some(p) = ents.player_mut(player) {
         p.survival.fishing = Some(id);
     }
@@ -300,7 +309,8 @@ fn water_height(level: &Level, pos: BlockPos) -> f32 {
 /// `FishingHook.tick`.
 pub fn tick(t: &mut MissileTick<'_, '_>) {
     let id = t.id;
-    let Some(mut d) = t.ents.missile(id).filter(|d| !d.removed).cloned() else {
+    let live = t.ents.missile(id).filter(|d| !d.removed);
+    let Some(mut d) = live.map(crate::state::cut::lent_copy) else {
         return;
     };
     let Some(mut b) = d.bobber.take().map(|b| *b) else {
@@ -697,7 +707,7 @@ fn find_hit(t: &mut MissileTick<'_, '_>, d: &MissileData, pos: Vec3, v: Vec3, aa
     let to = pos + v;
     let block_hit = physics::clip(t.level as &dyn Blocks, pos, to);
     let end = block_hit.map_or(to, |(_, p)| p);
-    let m = missile::margin(d.life);
+    let m = missile::margin(d.tick_count);
     let area = aabb.expand_towards(v.x, v.y, v.z).inflate(1.0, 1.0, 1.0);
     let mut candidates = std::mem::take(&mut t.cx.ids);
     candidates.clear();

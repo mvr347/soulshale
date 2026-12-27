@@ -392,6 +392,7 @@ impl Digging {
             ),
             permission_level: ctx.actor.permission_level,
             sink,
+            hooks: None,
         };
         if hand == Hand::MainHand
             && let Some(level) = ctx.level.level_mut()
@@ -834,7 +835,15 @@ impl Digging {
                 }
             } else if kind == soulshale_data::entity::ids::CUSHION {
                 crate::decoration::cushion::use_on(
-                    level, pos, face, hit.y, y_rot, &mut held, player, creative,
+                    level,
+                    pos,
+                    face,
+                    hit.y,
+                    y_rot,
+                    &mut held,
+                    player,
+                    creative,
+                    hand_index(hand),
                 )
             } else {
                 crate::decoration::hanging::use_on(
@@ -1046,9 +1055,11 @@ impl Digging {
                 ctx.lend_level(|level| level.set_block(target, new_state, update::ALL_IMMEDIATE));
             }
             Some(existing) => {
-                if let Some(level) = ctx.level.level_mut() {
-                    level.finish_placement(target, existing);
-                }
+                ctx.lend_level(|level| {
+                    if let Some(level) = level.level_mut() {
+                        level.finish_placement(target, existing);
+                    }
+                });
             }
         }
         // `BLOCK_PLACE` at the clicked block for fire, `BLOCK_CHANGE` for a lit block.

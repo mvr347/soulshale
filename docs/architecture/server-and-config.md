@@ -60,6 +60,9 @@ The `player-data` slot opens one store per server. Its writes run on the storage
 in the order the server made them; reads run where Vanilla reads (a join on the server thread).
 A join whose read fails is refused with a message, and nothing is written for that player
 until a join reads it: a player never plays without its saved data and then saves over it.
+Changes of a player whose record cannot be read wait in their order (`player_data/waiting.rs`) and
+are merged into it together once it can; joins are refused until then. At the end of a stop a
+waiting live state replaces the unreadable record, which is kept aside.
 Damaged data of which the store kept a copy starts the player anew, like Vanilla. At shutdown
 the plugins are disabled, the players saved, the writes flushed, and only then the store is
 closed.
@@ -178,13 +181,47 @@ the embedder's defaults through `Config::adapt_default`, values it fixes by assi
 - A redo log with records outside the level folder is replayed only for the server that wrote it:
   the server folder and the world hold the same id then (`journal::owner`), so a copied world
   never writes into the other worlds of the server it was copied to.
-- Synchronous plugin saves can commit an independent world. While a transfer links owners,
-  `save_player_data` and `restore_saved` return `DENIED` and request a joint save. Keep
-  the source and receipt. After a successful global player save or world flush, retry the
-  call with the same receipt. The server never executes a rejected request later.
-- Shutdown (Ctrl-C, SIGTERM, `stop`): stops ticking, saves every world with flush on its
-  owner thread, joins the world threads, drains the compute pool, releases `session.lock`
+- No plugin call commits one world alone: an item can have come from another one on ways the
+  journal knows nothing of (a command, block entity data). `save_player_data` and
+  `restore_saved` write a player's file at once only while its record on disk has the items it
+  has now and no transfer links its world. Otherwise `save_player_data` puts the live state into a
+  joint save right after the tick, and `restore_saved` returns `DENIED` and requests one. Keep the
+  source and receipt then and retry the call with the same receipt after it. The server never
+  executes a rejected request later. A dead player has no room for a returned stack.
+- An unload without a save drops what no save took. Records its world already has in the open group
+  are written with those of the other worlds; while something is between two worlds the unload is
+  refused.
+- An unload with a save takes one joint cut like any other save point. The world changes no more after
+  it, so what the cut left out may be published for this dimension alone
+  (`Journal::publish_dimension`), once the cut itself is on the disk. A kill in between loses only
+  what is made again: light and chunks being generated.
+- `unload_now` returns while the writer still brings the other worlds and the players up to date from
+  the published journal. Its caller may delete or replace the folder at once, so
+  `soulshale/transfer.done` first names the folders that journal no longer counts for
+  (`journal/let_go.rs`): a start after a kill replays the rest and leaves those alone. The file
+  holds the journal's checksum and means nothing beside any other one. If it cannot be written, the
+  unload waits for the whole group.
+- A command for another world that is not at hand (`execute in` of a plugin's command line) runs
+  between the ticks of that world. `HeldCommands` keeps it until then, and a save point waits for it
+  for up to 5 ticks, so that it never parts what the caller changed from what the command changes.
+  A save that must be on disk at once, and one that waited 5 ticks, runs the waiting commands
+  itself, in their order.
+- Shutdown (Ctrl-C, SIGTERM, `stop`): stops ticking, waits for worlds that are being unloaded, saves
+  every world with flush on its
+  owner thread, joins the world threads, drains the compute pool (code of a plugin that does not
+  return is left behind after 10 s and ends with the process), releases `session.lock`
   (held with an OS file lock so a second server cannot open the same world).
+- The plugins' `disable` comes before that save, on the server thread. `PluginHost::disable_all_watched`
+  watches it (`stop.rs`): while one lasts, a thread of `server/shutdown/held.rs` takes every world
+  through its slot, one inside the other, and saves them as one point in time, every 30 s. The worlds
+  the server thread has are open while the plugin runs its own code. After 2 min in one plugin
+  (the plugins of a hosting plugin count each) that thread makes the last save, keeps the worlds and
+  ends the process (`Server::end_with`), as the server thread never returns. If the plugin is in a
+  host call that does not return, the worlds stay with it and keep the last save.
+- A plugin's player data store is called by the storage writer on a thread of its own
+  (`player_data/bounded.rs`). At a stop a call that takes more than 20 s counts as failed, and no
+  other goes to the store until it returned. What it never confirmed is unsaved, and written to files
+  aside (`PlayerDataStore::keep_aside`).
 - After a panic the crashed world is not saved, after one of the server thread none is: the unwind
   may have dropped what a phase had taken out of a world. With the journal all worlds and players
   keep the last common save; without it (a plugin's store) the other worlds are saved.

@@ -86,11 +86,11 @@ decl! {
             /// The hand ([`hand`]) whose item a living entity uses now, -1 while it uses none
             /// (read only).
             ITEM_USE_HAND = 34,
-            /// Ticks the item use still takes (0 while none goes on). Set (players): the use
+            /// Ticks the item use still takes (0 while none goes on). Set: the use
             /// going on ends that many ticks from now.
             ITEM_USE_REMAINING = 35,
             /// Setting it to a hand ([`hand`]) starts using the item in that hand as
-            /// `LivingEntity.startUsingItem` does (players; reads 0).
+            /// `LivingEntity.startUsingItem` does (reads 0).
             ITEM_USE_START = 36,
             /// Setting it ends the item use as one of [`item_use_end`] says; mobs take only
             /// `STOP` (reads 0).
@@ -273,8 +273,8 @@ decl! {
             /// [`value_tag::VEC3`]; [`value_tag::NONE`] when it is not known. Recorded with
             /// [`prop::SPAWN_REASON`], saved as Paper's `Paper.Origin`; read only.
             ORIGIN = 151,
-            /// Since 1.8. The world of [`prop::ORIGIN`], a [`value_tag::UUID`] (Java's
-            /// `UUID.nameUUIDFromBytes` of its dimension key); nil without an origin. Read only.
+            /// Since 1.8. The world of [`prop::ORIGIN`], a [`value_tag::UUID`]: the world's `uid`
+            /// (`WorldInfo.uid`); nil without an origin. Read only.
             ORIGIN_WORLD = 152,
             /// Since 1.8. Whether the entity moves through blocks without collisions
             /// (`Entity.noPhysics`). Mobs keep a plugin's value (not saved, as on Paper); Vanilla
@@ -685,6 +685,16 @@ decl! {
             /// [`value_tag::UUID`] (nil: none). Setting it, nil too, makes the bullet choose its
             /// direction again as a new one does.
             BULLET_TARGET = 297,
+            /// Since 1.33. Who lit a primed TNT or a sulfur cube with TNT, or who shot or threw a
+            /// projectile (`owner`), a [`value_tag::UUID`]; nil: nobody, or not known. The one it
+            /// names can be gone. Read only.
+            OWNER = 298,
+            /// Since 1.34. What holds a mob or boat on a leash (`getLeashHolder`: a player, another
+            /// entity or the knot on a fence), a [`value_tag::UUID`]; nil: nothing. Just after a
+            /// chunk loaded, before the entity's first tick finds its holder again, it is the UUID
+            /// that was saved, and nil for a knot. Read only: [`entity_action::LEASH`] ties and
+            /// unties.
+            LEASH_HOLDER = 299,
         }
         /// Since 1.13. Why an experience orb was added ([`prop::XP_ORB_REASON`]; Paper's
         /// `ExperienceOrb.SpawnReason`).
@@ -830,7 +840,8 @@ decl! {
             CAN_USE_SLOT = 53,
             /// Since 1.11. A player attacks the entity `target` with the item in its main hand
             /// as when the client attacks (`Player.attack`: strength, critical hits, sweeping,
-            /// knockback, the damage events). Writes true.
+            /// knockback, the damage events). Writes true. In an event in the middle of an action
+            /// of the player (an item that wears, a move) it comes right after the action.
             PLAYER_ATTACK = 54,
             /// Since 1.11. A player's attack strength starts charging anew
             /// (`resetAttackStrengthTicker`). Writes true.
@@ -1063,7 +1074,8 @@ decl! {
             pub yaw: f32,
             /// Pitch in degrees.
             pub pitch: f32,
-            /// Data as `/summon` takes it (SNBT); empty for none.
+            /// Data as `/summon` takes it (SNBT); empty for none. A `Motion` above 10 is kept
+            /// as `set_velocity` takes it.
             pub nbt: Str,
         }
         /// An entity as `in_box` reports it.
@@ -1117,6 +1129,22 @@ decl! {
             /// Bits of [`effect_flag`].
             pub flags: u32,
         }
+        /// Since 1.34. An effect an entity has (`effects`).
+        pub struct ActiveEffect {
+            /// Size of this record in bytes.
+            pub size: u32,
+            /// The effect, e.g. the key of `minecraft:speed`.
+            pub effect: Key,
+            /// The ticks left (-1: infinite).
+            pub duration_ticks: i32,
+            /// Amplifier (0 is level I).
+            pub amplifier: i32,
+            /// Bits of [`effect_flag`].
+            pub flags: u32,
+            /// 0 for the effect that works now. A weaker one of the same effect that lasts longer
+            /// is hidden behind it and takes over when it ends: 1, and 2 for the one behind that.
+            pub hidden: u32,
+        }
         /// Since 1.2. An action of an entity ([`Entities::act`]).
         pub struct ActionSpec {
             /// Size of this record in bytes.
@@ -1140,7 +1168,7 @@ output_by_pointer!(AttributeValue);
 
 interface! {
     /// Entities on their owner.
-    pub interface Entities = "soulshale.entities" (1, 32), export soulshale_entities {
+    pub interface Entities = "soulshale.entities" (1, 35), export soulshale_entities {
         /// Where the entity is.
         fn location(ctx: Ctx, entity: Uuid) -> Location [read(entity)];
         /// Its type.
@@ -1148,7 +1176,7 @@ interface! {
         /// Teleports the entity (`teleport_with` without flags); players may go to another
         /// world, other entities only within theirs (`move_now` takes them to another).
         fn teleport(ctx: Ctx, entity: Uuid, to: In<Location>) [write(entity)];
-        /// Sets the entity's motion in blocks per tick (at most 10 per axis).
+        /// Sets the entity's motion in blocks per tick; above 1024 per axis it counts as 1024.
         fn set_velocity(ctx: Ctx, entity: Uuid, velocity: Vec3) [write(entity)];
         /// Spawns an entity as `/summon` does; writes its UUID.
         fn spawn(ctx: Ctx, world: WorldHandle, spec: In<SpawnSpec>) -> Uuid [write(world)];
@@ -1195,7 +1223,10 @@ interface! {
         fn remove_effect(ctx: Ctx, entity: Uuid, effect: Key) [write(entity)];
         /// The entity's data as `/data get entity` shows it, as SNBT.
         fn nbt(ctx: Ctx, entity: Uuid) -> Str [read(entity)];
-        /// Merges SNBT into the entity's data as `/data merge entity` (not players).
+        /// Merges SNBT into the entity's data as `/data merge entity`. For players only `Tags`
+        /// (as `/tag`), `HasVisualFire` and `respawn` (the respawn point as saved: `dimension`,
+        /// `pos`, `yaw`, `pitch`, `forced`; an empty compound clears it); with any other key
+        /// nothing changes and it answers [`status::INVALID_ARGUMENT`].
         fn merge_nbt(ctx: Ctx, entity: Uuid, snbt: Str) [write(entity)];
         /// A persistent data value (one element); [`status::NOT_FOUND`] when there is none.
         /// Keys are `namespace:path`; without a namespace the plugin's id. Saved with the
@@ -1366,6 +1397,23 @@ interface! {
         fn add_prepared_modifier(plugin: PluginId, draft: u64, attribute: Key, modifier: In<AttributeModifier>, saved: Bool) [global];
         /// Since 1.32. `remove_modifier` of a prepared mob.
         fn remove_prepared_modifier(plugin: PluginId, draft: u64, attribute: Key, id: Str) [global];
+        /// Since 1.34. The effects a living entity has (`activeEffects`), each followed by the
+        /// weaker ones hidden behind it. `add_effect` for each from the last to the first gives a
+        /// living entity without effects the same ones again, the hidden ones too.
+        /// [`status::INVALID_ARGUMENT`] for an entity that is not living.
+        fn effects(ctx: Ctx, entity: Uuid) -> Each<ActiveEffect> [read(entity)];
+        /// Since 1.35. Whether `entity` left the world with its chunk while its removal was
+        /// watched (`watch_removal`) and is still the same entity: the chunk stayed in memory
+        /// since. Either it is stored there, where `remove_unloaded` removes it, or the chunk
+        /// loaded again and it is back in the world. The chunk of an entity a plugin made stays
+        /// in memory for at least 10 seconds and as long as it is within 11 chunks of a loaded
+        /// one; `chunks.unload` ends that.
+        fn is_unloaded(ctx: Ctx, world: WorldHandle, entity: Uuid) -> Bool [read(world)];
+        /// Since 1.35. Removes an entity of `is_unloaded` from its chunk's saved entities without
+        /// loading the chunk: it does not come back with it. Its passengers stay, what it holds
+        /// drops. No event is fired. Writes 0 when there is no such entity (any more), also when
+        /// it is loaded again: it is another one then.
+        fn remove_unloaded(ctx: Ctx, world: WorldHandle, entity: Uuid) -> Bool [write(world)];
     }
 }
 

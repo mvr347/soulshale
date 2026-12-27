@@ -100,6 +100,12 @@ fn mob_tick(t: &mut Tick<'_, '_>) {
     if t.mob_ref().removed {
         return;
     }
+    if t.mob_ref().plugin_use.is_some() {
+        super::consume::plugin_use_tick(t);
+        if !t.exists() || t.mob_ref().removed {
+            return;
+        }
+    }
     // `updatingUsingItem` of the zombies' spears.
     if matches!(
         t.mob_ref().kind,
@@ -127,7 +133,9 @@ fn mob_tick(t: &mut Tick<'_, '_>) {
         return;
     }
     // Paper's `EntityMoveEvent` at the end of `aiStep`: a cancelled move goes back.
-    if let Some((pos, y_rot, x_rot)) = crate::gameplay_actions::entity_move(t.ents, t.id, start) {
+    if let Some((pos, y_rot, x_rot)) =
+        crate::gameplay_actions::entity_move(t.level, t.ents, t.id, start)
+    {
         let mut rot = t.core().rot();
         rot.y_rot = y_rot;
         rot.x_rot = x_rot;
@@ -346,8 +354,6 @@ fn tick_air(t: &mut Tick<'_, '_>) {
                 m,
                 names::attribute::OXYGEN_BONUS,
                 0.0,
-                0.0,
-                1024.0,
             );
             if !(bonus > 0.0 && m.random.next_double() >= 1.0 / (bonus + 1.0)) {
                 set_air(t, m_air(t) - 1);
@@ -469,7 +475,7 @@ fn tick_jumping(t: &mut Tick<'_, '_>) {
             jump_in_liquid(t);
         } else if on_ground && t.mob_ref().no_jump_delay == 0 {
             // Paper's `EntityJumpEvent`: a cancelled jump stops jumping.
-            if crate::gameplay_actions::entity_jump(t.ents, t.id) {
+            if crate::gameplay_actions::entity_jump(t.level, t.ents, t.id) {
                 jump_from_ground(t);
                 t.mob().no_jump_delay = 10;
             } else {
@@ -741,7 +747,7 @@ fn jump_in_liquid(t: &mut Tick<'_, '_>) {
         0.3
     };
     let v = t.velocity();
-    t.set_velocity(Vec3::new(v.x, v.y + dy, v.z));
+    t.set_velocity(v + Vec3::new(0.0, dy, 0.0));
 }
 
 /// `jumpFromGround`.
@@ -824,8 +830,6 @@ fn block_speed_factor(t: &Tick<'_, '_>) -> f32 {
         m,
         names::attribute::MOVEMENT_EFFICIENCY,
         m.attrs.movement_efficiency,
-        0.0,
-        1.0,
     ) as f32;
     factor + efficiency * (1.0 - factor)
 }

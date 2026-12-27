@@ -2,6 +2,14 @@
 
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::Ordering;
+
+use soulshale_abi::events::event;
+use soulshale_data::version::DATA_VERSION;
+use soulshale_plugin_host::api::Error as ApiError;
+
+use super::world_convert::{Chosen, Done, Opening, Work, WorldFiles};
 
 /// Where a player stands at a saved spawn (the middle of its block), and its yaw.
 fn middle_of_spawn(spawn: &soulshale_storage::level_dat::Spawn) -> (soulshale_base::Vec3, f32) {
@@ -12,6 +20,7 @@ fn middle_of_spawn(spawn: &soulshale_storage::level_dat::Spawn) -> (soulshale_ba
 impl Server {
     /// Opens the extra worlds of `[extra-worlds]` (at the start).
     pub(super) fn open_extra_worlds(&mut self) {
+        self.record_configured();
         for world in &self.config.extra_worlds.clone() {
             let opened = crate::worlds::WorldSpec::from_config(world)
                 .and_then(|spec| self.open_world(&spec, true).map_err(|e| e.to_string()));
@@ -19,6 +28,14 @@ impl Server {
                 log::error!("Cannot load the extra world {:?}: {e}", world.name);
             }
         }
+    }
+
+    /// Tells the registry which worlds `[extra-worlds]` names, and the plugins' clock the zone.
+    pub(super) fn record_configured(&self) {
+        self.frame.operator.zone.set(&self.config.schedule.timezone);
+        let names = self.config.extra_worlds.iter().map(|w| &*w.name);
+        let keys = names.filter_map(|n| crate::worlds::dimension_key(n).ok());
+        self.global.world.dimensions.set_configured(keys);
     }
 
     /// Loads the extra world of `spec` from its folder; with `create` a missing world is created
@@ -38,6 +55,9 @@ impl Server {
         }
         let id = self.open_world_unannounced(spec, create)?;
         self.announce_world(id);
+        if self.preparations.release.take() == Some(id) {
+            lent::LentWorlds::new(self).release_search(id);
+        }
         Ok(id)
     }
 
@@ -61,16 +81,63 @@ impl Server {
         create: bool,
     ) -> Result<WorldId, StartError> {
         let key = crate::worlds::dimension_key(&spec.name).map_err(StartError::Io)?;
-        if let Some(id) = self.global.world.dimensions.world(&key)
-            && self.global.world.dimensions.is_loaded(id)
-        {
-            return Ok(id);
+        if let Some(id) = self.global.world.dimensions.world_or_leaving(&key) {
+            // It opens again from its files.
+            if self.open_after_leaving(id, spec, create) {
+                return Ok(id);
+            }
+            self.finish_unload(id);
+            if self.global.world.dimensions.is_loaded(id) {
+                return Ok(id);
+            }
         }
         let id = self.open_world_with(spec, create, true)?;
         if self.global.world.dimensions.is_loaded(id) {
             self.announce_world(id);
         }
         Ok(id)
+    }
+
+    /// [`Server::open_world_in_background`] for the plugin that asked for the world `key` of
+    /// `spec` in a call that has returned: a failure is told as an event.
+    pub(crate) fn open_requested(
+        &mut self,
+        spec: &crate::worlds::WorldSpec,
+        create: bool,
+        key: &str,
+    ) {
+        if let Err(e) = self.open_world_in_background(spec, create) {
+            self.load_failed(key, &e.to_string());
+        }
+    }
+
+    /// Logs why the world `key`, which a call before asked for, was not loaded, and tells the
+    /// plugins in the next global phase
+    /// ([`soulshale_abi::events::event::WORLD_LOAD_FAILED`]).
+    pub(super) fn load_failed(&mut self, key: &str, why: &str) {
+        log::error!("Cannot load the world {key}: {why}");
+        self.world_failed(event::WORLD_LOAD_FAILED, key, why);
+    }
+
+    /// Logs why the extra world `id`, which a call before asked to unload, stays loaded, and
+    /// tells the plugins in the next global phase
+    /// ([`soulshale_abi::events::event::WORLD_UNLOAD_FAILED`]).
+    pub(super) fn unload_failed(&mut self, id: WorldId, why: &ApiError) {
+        let key = self
+            .global
+            .world
+            .dimensions
+            .name_or_overworld(id)
+            .to_owned();
+        log::warn!("Cannot unload the world {key}: {}", why.message());
+        self.world_failed(event::WORLD_UNLOAD_FAILED, &key, why.message());
+    }
+
+    fn world_failed(&self, kind: u32, key: &str, why: &str) {
+        let (key, why) = (key.to_owned(), why.to_owned());
+        self.handle().run_global(move |server| {
+            crate::operator::events::world_failed(server, kind, &key, &why);
+        });
     }
 
     pub(super) fn open_world_with(
@@ -82,15 +149,23 @@ impl Server {
         let name = spec.name.as_str();
         let key = crate::worlds::dimension_key(name).map_err(StartError::Io)?;
         if let Some(&id) = self.preparing.get(&key) {
+            if !background && let Some(converting) = self.converting.remove(&key) {
+                let done = converting.wait();
+                let (opening, done) = done.inspect_err(|_| self.forget_preparation(&key))?;
+                return self.open_done(opening, done, false);
+            }
             return Ok(id);
+        }
+        if let Some(id) = self.global.world.dimensions.world_or_leaving(&key) {
+            self.settle_leaving(id);
+            if self.global.world.dimensions.is_loaded(id) {
+                return Ok(id);
+            }
         }
         let level_name = &self.config.properties.level_name;
         let dims = &self.global.world.dimensions;
-        if let Some(id) = dims.world(&key)
-            && dims.is_loaded(id)
-        {
-            return Ok(id);
-        }
+        // Before its folder is read: nobody deletes it until it is open.
+        let reserved = dims.reserve(&key).map_err(StartError::Io)?;
         let taken = dims
             .worlds()
             .filter(|&w| dims.folder(w).is_none())
@@ -104,9 +179,7 @@ impl Server {
         if taken {
             return Err(StartError::Io(format!("{name} is a default world folder")));
         }
-        crate::worlds::adopt_old_plugin_world(&self.dir, &self.dir.join(level_name), &key)
-            .map_err(StartError::Io)?;
-        let mut place = crate::worlds::world_folder(&self.dir, level_name, name, &key)?;
+        let mut place = crate::worlds::settled_folder(dims, &self.dir, level_name, name, &key)?;
         let folder = place.path.clone();
         let packs = self.factory.packs.clone();
         let saved = crate::worlds::saved_world(&folder, &key, spec.environment)?;
@@ -122,9 +195,15 @@ impl Server {
             }
         };
         let id = dims
-            .register(&key, &kind, Some(name), packs.as_deref(), world_gen.seed)
+            .open(
+                &reserved,
+                &kind,
+                Some(name),
+                packs.as_deref(),
+                world_gen.seed,
+            )
             .map_err(StartError::Io)?;
-        if self.extra_locks.contains_key(&id) {
+        if self.extra_locks.contains_key(&key) {
             return Err(StartError::Io(format!(
                 "world {name} has not finished closing"
             )));
@@ -147,53 +226,153 @@ impl Server {
                 place.relative(&self.dir)
             );
         }
-        let built = self.build_extra(
+        let files = WorldFiles {
+            config: self.config.clone(),
+            dir: self.dir.clone(),
+            place: place.clone(),
+            files,
+            key: key.clone(),
+            kind,
+            packs,
+            world_gen,
+            threads: self.compute.scheduler().workers(),
+            copied: dims.unless_copying(|| ()).is_none(),
+        };
+        let opening = Opening {
             id,
-            (&key, &kind),
             place,
-            &files,
-            &world_gen,
-            (&spec.generator, new_world),
-        );
+            generator: spec.generator.clone(),
+            spawn: spec.spawn,
+            new_world,
+            reserved,
+            lock,
+        };
+        // The table of all block ids, which a new world and one of an older version get, takes a
+        // good part of a tick to make.
+        let table = soulshale_storage::upgrade::id_table_path(&folder, DATA_VERSION);
+        if background && (self.config.server.storage.convert_world || !table.is_file()) {
+            // The other half ticks the worlds.
+            let mut files = files;
+            files.threads = (files.threads / 2).max(1);
+            self.work_later(opening, Work::Files(files));
+            return Ok(id);
+        }
+        let format = files.settle();
+        self.open_settled(opening, (files, format), background)
+    }
+
+    /// Opens the world of `opening`, whose `files` are in the format found or converted into. With
+    /// `background` a thread makes the server's own generator first.
+    fn open_settled(
+        &mut self,
+        opening: Opening,
+        (files, format): (WorldFiles, Result<WorldFormat, StartError>),
+        background: bool,
+    ) -> Result<WorldId, StartError> {
+        let chosen = format.and_then(|format| self.choose_generator(&opening, &files, format));
+        match (chosen, &self.factory.generator) {
+            (Ok(chosen), crate::world_setup::GeneratorSlot::BuiltIn(built_in))
+                if background && chosen.generator.generator.is_empty() =>
+            {
+                let id = opening.id;
+                let trees = self.factory.trees.clone();
+                let trees = trees.filter(|_| files.world_gen.seed != self.factory.seed);
+                let make = world_convert::MakeAhead {
+                    built_in: Arc::clone(built_in),
+                    trees,
+                };
+                self.work_later(opening, Work::Generator(files, Box::new(chosen), make));
+                Ok(id)
+            }
+            (chosen, _) => self.open_chosen(opening, files, chosen, background),
+        }
+    }
+
+    /// Goes on with the world of `opening` after a thread did its part.
+    pub(super) fn open_done(
+        &mut self,
+        opening: Opening,
+        done: Done,
+        background: bool,
+    ) -> Result<WorldId, StartError> {
+        match done {
+            Done::Files(settled) => self.open_settled(opening, settled, background),
+            Done::Generator(files, chosen) => {
+                self.open_chosen(opening, files, Ok(*chosen), background)
+            }
+        }
+    }
+
+    /// Builds the world of `opening` with the `chosen` generator and attaches it at once or, with
+    /// `background`, when it is prepared.
+    fn open_chosen(
+        &mut self,
+        opening: Opening,
+        files: WorldFiles,
+        chosen: Result<Chosen, StartError>,
+        background: bool,
+    ) -> Result<WorldId, StartError> {
+        let built = chosen.and_then(|chosen| self.build_extra(&opening, &files, chosen));
+        let WorldFiles { key, .. } = files;
+        let Opening {
+            id,
+            spawn,
+            reserved,
+            lock,
+            ..
+        } = opening;
         let (mut world, mut prep) = match built {
             Ok(built) => built,
             Err(e) => return self.finish_open(id, &key, lock, Err(e)),
         };
         if let Some(new) = prep.spawn.as_mut() {
-            new.fixed = spec.spawn;
+            new.fixed = spawn;
         }
         self.announce_built(&mut world);
+        let crowded = prep.searches() && self.preparations.crowded(self.tick_count);
         if !background || !prep.has_work(&world) {
             let prepared = prep.run(&self.global, &mut world).map(|()| world);
-            return self.finish_open(id, &key, lock, prepared);
+            let id = self.finish_open(id, &key, lock, prepared)?;
+            if crowded {
+                self.preparations.release = Some(id);
+            }
+            return Ok(id);
         }
         world.set_off_tick(true);
         self.preparing.insert(key.clone(), id);
         let preparing = key.clone();
         let handle = self.handle();
         let global = Arc::clone(&self.global);
-        let spawned =
-            soulshale_platform::thread::named(format!("Prepare world {name}")).spawn(move || {
-                let prepared = prep.run(&global, &mut world).map(|()| {
-                    world.set_off_tick(false);
-                    world
-                });
-                handle.run_global(move |server| {
-                    match server.finish_open(id, &key, lock, prepared) {
-                        Ok(id) => server.announce_world(id),
-                        Err(e) => log::error!("Cannot load the world {key}: {e}"),
-                    }
-                });
+        let run = move || {
+            // A panic must not keep the turn of the worlds that wait.
+            let ran = catch_unwind(AssertUnwindSafe(|| prep.run(&global, &mut world)));
+            let ran = ran.unwrap_or_else(|_| Err(StartError::Io("its preparation crashed".into())));
+            let prepared = ran.map(|()| {
+                if crowded {
+                    world.chunks_mut().unload_early();
+                }
+                world.set_off_tick(false);
+                world
             });
-        if let Err(e) = spawned {
-            self.preparing.remove(&preparing);
-            self.factory
-                .extra_gens
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&preparing);
-            return Err(StartError::Io(format!("cannot prepare world {name}: {e}")));
-        }
+            handle.run_global(move |server| {
+                let _reserved = reserved;
+                server.preparation_ended();
+                match server.finish_open(id, &key, lock, prepared) {
+                    Ok(id) => {
+                        server.announce_world(id);
+                        if crowded && server.global.plugin.paused.load(Ordering::Relaxed) {
+                            // No tick comes that unloads them.
+                            server.run_in_world(id, Box::new(ServerWorld::release_search));
+                        }
+                    }
+                    Err(e) => server.load_failed(&key, &e.to_string()),
+                }
+            });
+        };
+        self.prepare_later(world_prep::Preparation {
+            key: preparing,
+            run: Box::new(run),
+        });
         Ok(id)
     }
 
@@ -233,7 +412,7 @@ impl Server {
                     (stem, kind),
                     generator.as_ref(),
                     seed,
-                    spec.generate_structures,
+                    (spec.generate_structures, spec.bonus_chest),
                 )
             })?
             .renamed(stem, key);
@@ -254,16 +433,12 @@ impl Server {
         lock: WorldLock,
         prepared: Result<ServerWorld, StartError>,
     ) -> Result<WorldId, StartError> {
-        self.preparing.remove(key);
         self.global.world.dimensions.set_building_spawn(id, None);
+        self.preparing.remove(key);
         let world = match prepared {
             Ok(world) => world,
             Err(e) => {
-                self.factory
-                    .extra_gens
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(key);
+                self.forget_preparation(key);
                 return Err(e);
             }
         };
@@ -278,7 +453,7 @@ impl Server {
             &self.watch,
         )?;
         self.global.world.dimensions.set_loaded(id, true);
-        self.extra_locks.insert(id, lock);
+        self.extra_locks.insert(key.to_owned(), lock);
         let name = self
             .global
             .world
@@ -292,10 +467,11 @@ impl Server {
 
     /// Tells plugins that an extra world is built, before its first chunk
     /// ([`soulshale_abi::events::event::WORLD_INIT`]). No thread has the world yet: this one
-    /// holds it for the handlers' calls.
-    fn announce_built(&self, world: &mut ServerWorld) {
+    /// holds it for the handlers' calls, with the other worlds it has.
+    fn announce_built(&mut self, world: &mut ServerWorld) {
         let id = world.id();
-        let dims = &self.global.world.dimensions;
+        let global = Arc::clone(&self.global);
+        let dims = &global.world.dimensions;
         let (Some(key), Some(name)) = (dims.name(id), dims.folder(id)) else {
             return;
         };
@@ -304,8 +480,10 @@ impl Server {
             text: name.to_owned(),
             ..soulshale_game::hooks::Event::new(soulshale_game::hooks::EventKind::WorldInit)
         };
-        crate::plugins::holding(&self.global, world, || {
-            crate::plugins::hooks_of_world(&self.global, id).event(&mut ev);
+        self.holding_worlds(|| {
+            crate::plugins::holding(&global, world, || {
+                crate::plugins::hooks_of_world(&global, id).event(&mut ev);
+            });
         });
         // The distances go through the world's queue, which it has once it is attached.
         if let Some((view, simulation)) = dims.distances(id)
@@ -340,55 +518,22 @@ impl Server {
         crate::worlds::level_overrides_defaults(&world.level, world.values(id))
     }
 
-    /// Builds the extra world `id` stored in `place` (chunks in the folder of the dimension
-    /// `files`) with its generator choice (`generator` of its spec, whether it is new), and
-    /// what it still prepares before it ticks.
-    pub(super) fn build_extra(
-        &mut self,
-        id: WorldId,
-        (key, kind): (&str, &str),
-        place: crate::worlds::WorldFolder,
-        files: &str,
-        world_gen: &crate::world_setup::WorldGen,
-        (generator, new_world): (&str, bool),
-    ) -> Result<(ServerWorld, WorldPrep), StartError> {
+    /// Reads what the extra world of `opening`, whose `files` are in `format`, is generated with;
+    /// a new one gets its `level.dat`.
+    fn choose_generator(
+        &self,
+        opening: &Opening,
+        files: &WorldFiles,
+        format: WorldFormat,
+    ) -> Result<Chosen, StartError> {
+        let (place, new_world) = (&opening.place, opening.new_world);
+        let key = files.key.as_str();
+        let generator = opening.generator.as_str();
         let folder = place.path.as_path();
-        let direct = place.direct;
         let name = folder
             .file_name()
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let relative = place.relative(&self.dir);
-        let packs = self.factory.packs.clone();
-        let dir = place.dimension_dir(files);
-        let plan = place.write(|| {
-            crate::world_format::plan_in(
-                &self.config,
-                &self.dir,
-                &relative,
-                std::slice::from_ref(&dir),
-            )
-        })?;
-        let format = if plan.convert_to.is_some() {
-            let info = crate::world_setup::world_info(
-                packs.as_deref(),
-                dir.clone(),
-                key,
-                kind,
-                world_gen.seed,
-            )?;
-            crate::world_format::convert_on_start(
-                plan,
-                &self.config,
-                &self.dir,
-                &relative,
-                &[info],
-                world_gen,
-                self.compute.scheduler().workers(),
-            )
-        } else {
-            plan.format
-        };
         if new_world {
             // Written at once (after the format is chosen: a level.dat marks an Anvil world),
             // not initialized until its spawn is searched: a world whose creation stopped is
@@ -404,8 +549,8 @@ impl Server {
                 .map_err(|e| StartError::Io(format!("world \"{name}\": {e}")))?,
             WorldFormat::Anvil => soulshale_storage::upgrade::Upgrades::none(),
         };
-        let mut level_data =
-            crate::worlds::read_level_data(&place).map_err(|e| StartError::io(folder, &e))?;
+        let level_data =
+            crate::worlds::read_level_data(place).map_err(|e| StartError::io(folder, &e))?;
         let saved_spawn = level_data
             .as_ref()
             .filter(|l| l.initialized)
@@ -413,7 +558,11 @@ impl Server {
         let generation = self.config.world_rules(key).generation;
         let (generator, store) = crate::generator_choice::resolve(
             &name,
-            level_data.as_ref().and_then(|l| l.generator(key)),
+            level_data.as_ref().and_then(|l| {
+                let copied = !VANILLA_DIMENSIONS.contains(&&*files.files);
+                l.generator(key)
+                    .or_else(|| l.generator(&files.files).filter(|_| copied))
+            }),
             crate::generator_choice::configured(
                 &generation,
                 Some(generator),
@@ -423,6 +572,43 @@ impl Server {
             generation.switch,
         )
         .map_err(StartError::Io)?;
+        Ok(Chosen {
+            name,
+            format,
+            upgrades,
+            level_data,
+            saved_spawn,
+            generator,
+            store,
+            ahead: None,
+        })
+    }
+
+    /// Builds the extra world of `opening` with the `chosen` generator, and what it still prepares
+    /// before it ticks.
+    fn build_extra(
+        &mut self,
+        opening: &Opening,
+        files: &WorldFiles,
+        chosen: Chosen,
+    ) -> Result<(ServerWorld, WorldPrep), StartError> {
+        let &Opening { id, new_world, .. } = opening;
+        let (key, kind) = (files.key.as_str(), files.kind.as_str());
+        let (place, world_gen) = (opening.place.clone(), &files.world_gen);
+        let folder = place.path.as_path();
+        let direct = place.direct;
+        let packs = self.factory.packs.clone();
+        let dir = files.dimension_dir();
+        let Chosen {
+            name,
+            format,
+            upgrades,
+            mut level_data,
+            saved_spawn,
+            generator,
+            store,
+            ahead,
+        } = chosen;
         let plugin_generator = crate::generator_choice::is_plugin(&generator);
         let spawn = saved_spawn
             .as_ref()
@@ -450,6 +636,7 @@ impl Server {
         self.settle_uid(id, key, &place, &dir, new_world)?;
         let build = crate::worlds::WorldPlace {
             dir,
+            root: folder.to_path_buf(),
             seed: world_gen.seed,
             format,
             upgrades,
@@ -457,6 +644,7 @@ impl Server {
             name: &name,
             generator,
             keep_without_generator: false,
+            ahead,
         };
         // A plugin generator runs plugin code while the world is built (its `WorldInitEvent`):
         // reads of the spawn get the level data's until the world is attached (finish_open).
@@ -535,10 +723,37 @@ impl Server {
         }
     }
 
+    /// Unloads the extra world `id` for a plugin's `unload`. If it saves, it leaves in one of the
+    /// next global phases with a joint cut, and the rest of it is written beside the ticks
+    /// ([`Server::leave_later`]); without the journal at once. The world was marked before
+    /// ([`crate::dimensions::Dimensions::begin_closing`]), which says whether it saves.
+    pub(crate) fn unload_closing(&mut self, id: WorldId) {
+        let dims = &self.global.world.dimensions;
+        let (Some(how), Some(generation)) = (dims.closing(id), dims.generation(id)) else {
+            // It was opened again since.
+            return;
+        };
+        if how.saves() && self.global.world.level.writer().journal().is_some() {
+            self.leave_later(id, generation);
+        } else {
+            self.finish_unload(id);
+        }
+    }
+
+    /// Unloads the world `id` now if it was asked to and still is loaded.
+    fn finish_unload(&mut self, id: WorldId) {
+        let Some(how) = self.global.world.dimensions.end_closing(id) else {
+            return;
+        };
+        if let Err(e) = self.unload_world(id, how.saves()) {
+            self.unload_failed(id, &e);
+        }
+    }
+
     /// Unloads the extra world `id`, its chunks saved first with `save` (Bukkit's
     /// `unloadWorld`). Fails for the default world's dimensions, a world with players in it
     /// and when a plugin cancels it.
-    pub(crate) fn unload_world(&mut self, id: WorldId, save: bool) -> Result<(), String> {
+    pub(crate) fn unload_world(&mut self, id: WorldId, save: bool) -> Result<(), ApiError> {
         use soulshale_plugin_host::GlobalWorlds;
         let handle = soulshale_abi::WorldHandle {
             index: u32::from(id.0),
@@ -547,12 +762,10 @@ impl Server {
                 .world
                 .dimensions
                 .generation(id)
-                .ok_or("unknown world")?,
+                .ok_or_else(|| ApiError::not_found("unknown world"))?,
         };
         let mut worlds = lent::LentWorlds::new(self);
         worlds.lend();
-        worlds
-            .unload_now(handle, save)
-            .map_err(|status| format!("cannot unload world {} (status {status})", id.0))
+        worlds.unload_now(handle, save)
     }
 }

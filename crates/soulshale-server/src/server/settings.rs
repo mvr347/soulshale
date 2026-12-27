@@ -36,6 +36,22 @@ pub(super) fn command_limits(config: &Config) -> soulshale_command::limits::Limi
     }
 }
 
+/// The name and colours of the server's own messages (`chat.design`).
+fn look(design: &soulshale_config::ChatDesignRules) -> soulshale_protocol::text::style::Look {
+    use soulshale_protocol::text::Color;
+    use soulshale_protocol::text::style::{self, Look};
+    // The configuration takes only what `Color::parse` knows.
+    let color = |c: &soulshale_config::ChatColor, or| Color::parse(c.as_str()).unwrap_or(or);
+    Look {
+        name: design.name.trim().to_owned(),
+        accent: color(&design.accent, style::ACCENT),
+        marks: color(&design.marks, style::MARKS),
+        text: color(&design.text, style::TEXT),
+        values: color(&design.values, style::VALUE),
+        errors: color(&design.errors, style::ERROR),
+    }
+}
+
 /// The chat settings: secure chat is enforced when `enforce-secure-profile` is on, the server
 /// runs in online mode and Mojang's keys could be fetched (`enforceSecureProfile`).
 pub(super) fn chat_settings(
@@ -63,6 +79,7 @@ pub(super) fn chat_settings(
         book_resolution_for_everyone: config.server.commands.book_resolution_for_everyone,
         joined_parse_error: config.server.commands.joined_parse_error,
         max_data_bytes: usize::try_from(config.server.commands.max_data_bytes).unwrap_or(0),
+        look: look(&config.server.chat_design),
     }
 }
 
@@ -97,6 +114,17 @@ impl super::Server {
             &net.resource_packs,
         ));
         warnings
+    }
+
+    /// Gives every world the game data a reload just installed. A world with a thread of its own
+    /// takes it there, before its next message.
+    pub(crate) fn share_game_data(&mut self) {
+        if let super::Worlds::Sequential(worlds) = &mut self.worlds {
+            for world in worlds.iter_mut().flatten() {
+                let data = self.global.world.game();
+                world.level_mut().set_game_data(Some(data));
+            }
+        }
     }
 
     /// The server owner's stand-in blocks for older clients, while the network runs.
@@ -135,7 +163,9 @@ pub(super) fn changed_rules<R: RuleSet>(
             Some(w) => format!("{w}/{}", info.key),
             None => info.key.to_owned(),
         };
-        let list = if info.restart {
+        let list = if world.is_some_and(|w| soulshale_config::edit::applies_on_load(w, info.key)) {
+            &mut report.on_load
+        } else if info.restart {
             &mut report.restart
         } else {
             &mut report.applied

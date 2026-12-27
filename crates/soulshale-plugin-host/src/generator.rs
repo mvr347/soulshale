@@ -76,22 +76,20 @@ impl std::fmt::Debug for GeneratorProvider {
 }
 
 impl PluginHost {
-    /// The generator of the plugin that fills the `chunk-generator` slot, if any (once).
-    pub fn take_chunk_generator(&self) -> Option<GeneratorProvider> {
-        let (local, spec) = self
+    /// The generator of the plugin that fills the `chunk-generator` slot, if any; none once that
+    /// plugin is removed, as for [`Self::named_generator`].
+    pub fn chunk_generator(&self) -> Option<GeneratorProvider> {
+        let slot = self
             .inner
             .generator
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()?;
-        Some(GeneratorProvider {
-            host: Arc::clone(&self.inner),
-            plugin: self.inner.plugin(local)?,
-            spec,
-        })
+            .unwrap_or_else(PoisonError::into_inner);
+        let (local, spec) = slot.as_ref()?;
+        self.provider(*local, *spec)
     }
 
-    /// The generator a plugin registered as `name`, if any.
+    /// The generator a plugin registered as `name`, if any; none once that plugin is removed: it
+    /// generates nothing more, also when another one took its id.
     pub fn named_generator(&self, name: &str) -> Option<GeneratorProvider> {
         let named = self
             .inner
@@ -99,10 +97,19 @@ impl PluginHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let (_, local, spec) = named.iter().find(|(n, _, _)| n == name)?;
+        self.provider(*local, *spec)
+    }
+
+    /// The provider of the plugin `local`, unless that is removed.
+    fn provider(&self, local: u32, spec: Shared<GeneratorSpec>) -> Option<GeneratorProvider> {
+        let plugin = self.inner.plugin(local)?;
+        if plugin.removed.load(Ordering::Acquire) {
+            return None;
+        }
         Some(GeneratorProvider {
             host: Arc::clone(&self.inner),
-            plugin: self.inner.plugin(*local)?,
-            spec: *spec,
+            plugin,
+            spec,
         })
     }
 
@@ -522,6 +529,33 @@ impl GeneratorInstance {
         true
     }
 
+    /// Whether the plugin says which chunks its populate step has something to do for.
+    pub fn has_populates(&self) -> bool {
+        self.spec.populates.is_some()
+    }
+
+    /// Whether the plugin's populate step has something to do for chunk (`x`, `z`)
+    /// ([`slots::GeneratorPopulatesFn`]); false (and the generator failed) when the plugin fails
+    /// or has failed before.
+    pub fn populates(&self, x: i32, z: i32) -> bool {
+        let Some(populates) = self.spec.populates else {
+            return true;
+        };
+        if self.broken.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut out = 1;
+        let s = generating(&self.plugin, || {
+            // SAFETY: the instance comes from `create`; `out` is valid for the call.
+            unsafe { populates(self.instance.0, x, z, &raw mut out) }
+        });
+        if s != status::OK {
+            self.fail("populate question", s);
+            return false;
+        }
+        out != 0
+    }
+
     /// The plugin density functions that replace named density functions of the built-in
     /// parts in `world` ([`slots::GenDensity`]), each created for `world`; empty when the
     /// plugin replaces none. An error when the plugin fails, reports an invalid record or
@@ -802,10 +836,12 @@ impl PluginPopulator {
             })
             .collect();
         let spec = &self.spec;
-        let s = self.plugin.call("a chunk populator", || {
-            // SAFETY: the plugin's function and user data live as long as its library; the
-            // records and arrays are valid for the call.
-            unsafe { (spec.populate)(spec.user, &raw const info, Items::new(&records)) }
+        let s = soulshale_handover::as_generator(|| {
+            self.plugin.call_populator(|| {
+                // SAFETY: the plugin's function and user data live as long as its library; the
+                // records and arrays are valid for the call.
+                unsafe { (spec.populate)(spec.user, &raw const info, Items::new(&records)) }
+            })
         });
         s == status::OK
     }

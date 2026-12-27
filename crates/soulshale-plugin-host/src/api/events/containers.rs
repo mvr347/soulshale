@@ -8,6 +8,7 @@
 //!   damage type, `amount` the damage (out for `VEHICLE_DAMAGE`).
 //! - `VEHICLE_MOVE`: `entity` the vehicle, `from` and `to`.
 //! - `VEHICLE_UPDATE`: `entity` the vehicle.
+//! - `VEHICLE_STEER`: `entity` the vehicle, `player` who steers it, `from`, `to` and `flags`.
 //! - `VEHICLE_BLOCK_COLLISION`: `entity` the vehicle, `pos` the block, `to.pos` the velocity.
 //! - `VEHICLE_ENTITY_COLLISION`: `entity` the vehicle, `other` the entity, `flags` the
 //!   `vehicle_collision` bits (out).
@@ -251,6 +252,24 @@ fn vehicle(e: &mut GameEvent<'_>, c: &mut bool, conv: &mut Conv, h: Handlers<'_>
                 ev::VehicleMoveEvent { vehicle, from, to }
             );
         }
+        event::VEHICLE_STEER => {
+            let (from, to): (Location, Location) = (conv.location(e.from), conv.location(e.to));
+            let placed: Location = conv.location(e.place);
+            record!(
+                h,
+                c,
+                event::VEHICLE_STEER,
+                ev::VehicleSteerEvent {
+                    player: u(e.player),
+                    vehicle,
+                    from,
+                    to,
+                    flags: e.flags,
+                    teleport: int(e.value),
+                    placed
+                }
+            );
+        }
         event::VEHICLE_BLOCK_COLLISION => {
             record!(
                 h,
@@ -341,8 +360,8 @@ fn containers(
         }
         event::CRAFTER_CRAFT => {
             let (world, result) = (conv.world(e.world), conv.item(e.item));
-            let before = conv.snbt(result);
-            let r = record!(
+            let (before, slot) = (conv.snbt(result), conv.items_slot());
+            let mut r = record!(
                 h,
                 c,
                 event::CRAFTER_CRAFT,
@@ -350,9 +369,16 @@ fn containers(
                     world,
                     pos: pos(e.pos),
                     recipe: s(e.key),
-                    result
+                    result,
+                    result_out: slot.record()
+                },
+                later | r,
+                _ | {
+                    conv.set_item(&mut r.result, &slot);
                 }
             );
+            // What the last handler set.
+            conv.set_item(&mut r.result, &slot);
             take_item(e, conv, before.as_deref(), r.result);
         }
         event::INVENTORY_CREATIVE => {
@@ -421,6 +447,10 @@ fn trades(
                     index: int(e.value),
                     trade: s(e.text),
                     trade_out: text.out()
+                },
+                later | r,
+                _ | {
+                    conv.set_text(&mut r.trade, text);
                 }
             );
         }
@@ -477,6 +507,10 @@ fn menus(
                     index: int(e.value),
                     key: s(e.text),
                     key_out: text.out()
+                },
+                later | r,
+                _ | {
+                    conv.set_text(&mut r.key, text);
                 }
             );
         }

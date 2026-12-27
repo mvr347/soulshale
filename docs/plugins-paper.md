@@ -15,8 +15,8 @@ of Paper's API:
 | Custom `Event` classes | Plugin events by name (`load.on_custom`, `ctx.fire`) |
 | Brigadier commands (Paper command API) | `Command::literal`, `Command::argument`, `ArgType` |
 | `Permission`, `hasPermission` | `load.permission`, `Player::has_permission` |
-| `isPermissionSet`, `permissionValue` | `Player::permission_state` ([Permissions](plugins-commands.md#permissions)) |
-| `BukkitScheduler`, Folia's region and entity schedulers | `scheduler::run_on(Owner::..)`, `every`, `run_async` |
+| `isPermissionSet`, `permissionValue` | `Player::permission_state`, `permission_states` ([Permissions](plugins-commands.md#permissions)) |
+| `BukkitScheduler`, Folia's region and entity schedulers | `scheduler::run_on(Owner::..)`, `every`, `run_concurrent` |
 | The main thread | Owners: a world, a region, an entity; `Exclusive` for every world |
 | `Player.sendMessage`, titles, action bar, tab list, sounds, particles | `Player::send`, `title`, `action_bar`, `tab_list`, `sound`, `particles` |
 | `Player.teleport` across worlds | `Player::move_to` |
@@ -66,7 +66,7 @@ of Paper's API:
 | `PlayerAttemptPickupItemEvent` for an item that does not fit or belongs to somebody else | `event::PlayerPickupAttempt` |
 | `StructureGrowEvent`, `BlockFertilizeEvent` with `getBlocks` | `event::GrowthBlocks` ([Growing trees and bone meal](plugins-events.md#growing-trees-and-bone-meal)); `event::StructureGrow`, `event::BlockFertilize` to refuse the whole |
 | `PlayerTrackEntityEvent`, `PlayerUntrackEntityEvent` | `event::PlayerTrackEntity`, `event::PlayerUntrackEntity` |
-| `PermissionAttachment` | `raw::commands::grant`, `revoke`; `event::PermissionsChanged` |
+| `PermissionAttachment` | `raw::commands::grant`, `grant_many`, `revoke`; `event::PermissionsChanged` |
 | `Player.retrieveCookie` | `raw::client::request_cookie`, `event::CookieResponse` |
 | `Audience.sendMessage(message, ChatType.Bound)`, `deleteMessage` | `Player::send_chat`, `raw::players::delete_chat` |
 | `Toast` (Adventure), `UnsafeValues` toasts | `Player::toast` |

@@ -7,7 +7,7 @@ does not matter how the other plugin is built. Native, WebAssembly and Paper plu
 functions, and each of them can be turned off or reloaded at any time.
 
 - **You write plugins:** [Offer a function](#offer-a-function), [Open or restricted?](#open-or-restricted),
-  [Call a function](#call-a-function)
+  [Call a function](#call-a-function), [Functions for AI agents](#functions-for-ai-agents)
 - **You run a server:** [For server owners](#for-server-owners)
 
 ```mermaid
@@ -69,6 +69,16 @@ Three questions help. One "yes" is enough for **restricted**:
 
 Not sure? Take restricted. You can open a function later without breaking anybody.
 
+**Some of your functions are more dangerous than others?** Put them into APIs of their own, such as
+`shop:read` and `shop:delete`. Then the server owner can allow each API by itself:
+
+| Right | Allows |
+|---|---|
+| `plugins.call.shop:read` | The functions of `shop:read` |
+| `plugins.call.shop` | Every function of the plugin `shop`, in all its APIs |
+
+An API with the same name as your plugin (`shop`) has no right of its own: only the second one opens it.
+
 Why does it matter? WebAssembly plugins run in a sandbox: they can do only what the server owner
 allows. Your plugin has more power. An open function that gives money would hand that power to every
 plugin in the sandbox. Native and Paper plugins have no sandbox, so nothing holds them back: also
@@ -91,7 +101,8 @@ let price: Option<f64> = answer.get("price")?;
   comes to a function of yours, exactly once, after 30 seconds at the latest.
 - `SHOP.has("price")` says whether the function is there. After a reload of the other plugin the SDK
   finds the function again by itself.
-- `calls::apis()` lists everything the plugins of the server offer.
+- `calls::apis()` lists everything the plugins of the server offer. `PluginApi::named` takes a name
+  from there; `PluginApi::new` takes one that is fixed in the code.
 
 ### When a call fails
 
@@ -104,8 +115,30 @@ let price: Option<f64> = answer.get("price")?;
 | `Unclear` | **Maybe** | **Do not call again.** Ask the other plugin what happened |
 | `Other` | Yes | The function answered an error; the text says why |
 
+You can call others from `enable` on, but not in `load`.
+
+### Calling back: `Busy`
+
 `Busy` also comes when two plugins call each other in a circle: the first one is still in the middle
-of its own work.
+of its own work. **For WebAssembly plugins this is always so.** Such a plugin does one thing at a time
+and cannot take a second call while it waits for the answer to its first. Nothing is broken, and
+trying again in the same call does not help:
+
+```mermaid
+sequenceDiagram
+    participant menu as my-menu (WebAssembly)
+    participant shop
+    menu->>shop: price
+    shop->>menu: discount?
+    menu-->>shop: Busy
+    shop-->>menu: 12.5
+```
+
+There are two ways around it:
+
+- **Send the data along.** `my-menu` puts the discount into its request, so the shop need not ask.
+  This is the simplest and fastest way.
+- **Ask with `call_later`.** The shop gets the discount after `my-menu` is done with its call.
 
 ### Threads of your own
 
@@ -127,12 +160,164 @@ This also holds for the calls the function makes itself, and for events it publi
 waits for something else, such as the main thread, look at `call.must_not_wait()` first and return an
 error when it is `true`. Paper plugins always call this way outside the main thread.
 
+For everything else that asks another plugin, such as the economy or a permission, use `calls::no_wait`
+(`soulshale.interop` 1.2). What runs in it answers `Busy` instead of waiting:
+
+```rust
+match calls::no_wait(|| Economy::withdraw(player, "", 5.0))? {
+    Err(e) if e.code() == ErrorCode::Busy => { /* nothing was paid: try again in a later tick */ }
+    paid => { /* the answer, as always */ }
+}
+```
+
+Commands you run in it and handlers of the game's events (a block you break) still wait.
+
 **Money and items must never arrive twice.** The server never repeats a call, and after `Unclear` you
 must not repeat it either. Send a number of your own with each order (`"order": "my-menu-1734"`). The
 other plugin remembers it and ignores a number it already knows. Then you can ask what became of an
 order.
 
 **An item in a request is a copy.** Take the item away on your side first, then send it.
+
+## Functions for AI agents
+
+A server owner may let an AI agent help on the server: "What does a diamond cost in the shop? Make it
+cheaper." For this the owner installs a plugin that connects AI agents. It finds the functions of your
+plugin by itself when you offer them in the way described here. The two plugins do not have to know
+each other, and your plugin works the same when nobody reads its functions.
+
+```mermaid
+flowchart LR
+    agent["AI agent"] --> reader["Plugin that connects AI agents"]
+    reader -- "describe" --> shop["Your plugin: shop:tools"]
+    reader -- "set_price: diamond, 10" --> shop
+```
+
+1. Offer an API with the name `<your plugin id>:tools`, version `1.1`.
+2. Its open function `describe` lists the other functions: the name, what it is for, and the fields of
+   the request as a [JSON Schema](https://json-schema.org).
+3. Each listed function is a function of the same API, with the same name.
+
+```rust
+use soulshale_plugin::{calls::Data, data, prelude::*};
+
+fn describe() -> Data {
+    let item = data!({ "type": "string", "description": "The item, for example minecraft:diamond." });
+    let price = data!({
+        "type": "number", "minimum": 0, "maximum": 1_000_000,
+        "description": "Coins for one piece, for example 12.5.",
+    });
+    data!({ "tools": data!([
+        data!({
+            "name": "get_price",
+            "text": "Tells what an item costs in the shop, in coins for one piece.",
+            "class": "read",
+            "input": data!({
+                "type": "object",
+                "properties": data!({ "item": item.clone() }),
+                "required": data!(["item"]),
+            }),
+        }),
+        data!({
+            "name": "set_price",
+            "text": "Sets what an item costs in the shop. Answers the old and the new price.",
+            "class": "change",
+            "undo": true,
+            "input": data!({
+                "type": "object",
+                "properties": data!({ "item": item, "price": price }),
+                "required": data!(["item", "price"]),
+            }),
+        }),
+    ]) })
+}
+
+// In `load`:
+load.offer("shop:tools", (1, 1))
+    .open("describe", |_shop, _ctx, _call| Ok(describe()))
+    .open("get_price", |shop, _ctx, call| {
+        let item: String = call.get("item")?;
+        Ok(match shop.prices.get(&item) {
+            Some(price) => data!({ "price": *price }),
+            None => data!({ "refused": "not-found", "text": format!("The shop does not sell {item}.") }),
+        })
+    })
+    .restricted("set_price", |shop, _ctx, call| {
+        // Any plugin can call this, so check everything here, too.
+        let (item, price): (String, f64) = (call.get("item")?, call.get("price")?);
+        if !(0.0..=1_000_000.0).contains(&price) {
+            return Ok(data!({ "refused": "limit", "text": "The price must be from 0 to 1000000." }));
+        }
+        let old = shop.prices.insert(item, price);
+        Ok(data!({ "old": old, "new": price }))
+    })
+    .register()?;
+```
+
+If you use Rust, `soulkit_api::tools` of [SoulKit](https://github.com/hthoene/SoulKit) can write the
+description and the checks for you. You do not need it.
+
+A **Paper plugin** does the same with `PluginApis` of the
+[Open Bukkit Layer](https://github.com/hthoene/open-bukkit-layer/blob/main/docs/plugin-apis.md):
+
+```java
+// In onEnable:
+PluginApis.of(this).offer("shop:tools", 1, 1)
+        .open("describe", call -> new Data().with("tools", List.of(new Data()
+                .with("name", "get_price")
+                .with("text", "Tells what an item costs in the shop, in coins for one piece.")
+                .with("class", "read")
+                .with("input", new Data()
+                        .with("type", "object")
+                        .with("properties", new Data().with("item", new Data()
+                                .with("type", "string")
+                                .with("description", "The item, for example minecraft:diamond.")))
+                        .with("required", List.of("item"))))))
+        .open("get_price", call -> {
+            Double price = prices.get(call.request().text("item"));
+            return price != null
+                    ? new Data().with("price", price)
+                    : new Data().with("refused", "not-found").with("text", "The shop does not sell this item.");
+        })
+        .register();
+```
+
+### Which class?
+
+The class tells the owner how careful to be, and it decides whether the function is
+[open or restricted](#open-or-restricted):
+
+| `class` | Use it for | Offer it as |
+|---|---|---|
+| `read` | Changes nothing: ask for a price | Open. **Restricted** with `"private": true` when not everybody may know the answer |
+| `change` | Can be undone or does little harm: set a price | **Restricted** |
+| `danger` | Destroys, stops or gives power: delete the shop | **Restricted** |
+
+A function without a class counts as `danger`. A function that changes something and is open is left out.
+
+### What to answer
+
+| Answer | Means |
+|---|---|
+| Your fields | It is done |
+| `{ "refused": "not-found", "text": "…" }` | No, and nothing has changed. The text tells the agent why |
+| `{ "ask": "confirm", "text": "…" }` | Nothing has happened yet: a person has to agree first |
+| `{ "order": "<id>" }` | It has begun and goes on. Only with `"long": true` |
+
+- **Who asks:** each request has a field `_by` with the name of the agent (`agent`). Ignore it if you do
+  not need it, but do not refuse it. Every plugin can write this field. Only `call.caller()` is certain.
+- **Ask a person first,** for example before you delete something: answer `ask`. When the person agrees,
+  the same request comes again with `confirmed: true` in `_by`. Rely on it only in a restricted function,
+  and look at `call.caller()`.
+- **Work that takes time:** set `"long": true`. Up to 30 seconds, answer with `open_later` or
+  `restricted_later`. For longer work answer an `order` with an id of your own, and offer one more
+  restricted function `order` that tells how far it is and can stop it. `describe` does not list it.
+- **Text written by players,** such as chat, signs or names of homes: set `"foreign": true` and put the
+  text into fields of its own. The agent then takes it as data and not as an instruction.
+
+All fields, limits and the rules for orders are in the full agreement:
+[Functions for AI agents](https://github.com/hthoene/SoulKit/blob/main/docs/tools.md). How to choose good
+functions: [Tools for AI agents](plugins-agents.md#tools-for-ai-agents).
 
 ## What a call costs
 
@@ -165,6 +350,9 @@ load.on_plugin_event("shop:sold", |me, _ctx, e| me.count(&e.get::<String>("item"
 
 Only events that `shop` really published arrive. Your own call does not come back to you as an event:
 its answer already says what happened. `publish` answers `true` when a plugin cancelled the event.
+
+Publish named fields, as `data!` does, if Java plugins should read your event easily. Plain text or bytes
+(`ctx.publish_raw`) reach them only as raw bytes.
 
 ## What you can send
 
@@ -210,8 +398,9 @@ another plugin. Then the console says so, with the command that allows it:
 /wasm grant my-menu plugins.call.shop
 ```
 
-It means: `my-menu` may call the restricted functions of `shop`. It works at once, and it stays after a
-restart. Ask yourself before you allow it:
+It means: `my-menu` may call the restricted functions of `shop`. When `shop` has divided its functions
+into several APIs, the console names only the one that is needed, such as `plugins.call.shop:read`. It
+works at once, and it stays after a restart. Ask yourself before you allow it:
 
 - **Do you know why it needs this?** A shop menu that wants to use your shop makes sense. A plugin for
   colourful chat that wants to use your economy does not.

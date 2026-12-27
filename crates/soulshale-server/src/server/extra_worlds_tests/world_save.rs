@@ -1,5 +1,9 @@
 use super::*;
 
+use soulshale_game::effect::limits::AttributeLimits;
+
+mod chunks_on_disk;
+
 #[test]
 fn explicit_world_saves_preserve_player_reloads_with_auto_save_off() {
     use soulshale_data::item::ids::OAK_LOG;
@@ -36,10 +40,13 @@ fn explicit_world_saves_preserve_player_reloads_with_auto_save_off() {
         set(world, 1);
         assert!(world.save_player_data(&global, uuid).unwrap());
         set(world, 6);
+        // Every world and player goes with it, so that a kill doubles no item.
         worlds.save_now(lobby, true).unwrap();
-        assert_eq!(on_disk(), 1);
-        worlds.save_now(main, true).unwrap();
+        assert!(level.writer().barrier());
         assert_eq!(on_disk(), 6);
+        set(worlds.world(0).unwrap(), 5);
+        worlds.save_now(main, true).unwrap();
+        assert_eq!(on_disk(), 5);
         set(worlds.world(0).unwrap(), 4);
         worlds.save_now(main, false).unwrap();
     }
@@ -51,13 +58,13 @@ fn explicit_world_saves_preserve_player_reloads_with_auto_save_off() {
         worlds.lend();
         set(worlds.world(0).unwrap(), 2);
         worlds.save_now(main, false).unwrap();
+        // Shared unsaved changes: the save takes the other worlds with it.
         journal.link(0);
-        assert_eq!(worlds.save_now(main, true), Err(status::DENIED));
+        worlds.save_now(main, true).unwrap();
+        assert_eq!(on_disk(), 2);
     }
-    server.commit_transfers(false);
     assert!(level.writer().barrier());
     assert!(journal.independent(0).is_ok());
-    assert_eq!(on_disk(), 2);
     {
         let mut worlds = lent::LentWorlds::new(&mut server);
         worlds.lend();
@@ -70,7 +77,6 @@ fn explicit_world_saves_preserve_player_reloads_with_auto_save_off() {
         );
         set(world, 3);
         assert!(world.save_player_data(&global, uuid).unwrap());
-        assert_eq!(on_disk(), 3);
         // Reading back the same stacks changes no equipment (no EntityEquipmentChangedEvent).
         let player = |world: &mut ServerWorld| {
             let entities = &mut world.level_mut().entities;
@@ -85,10 +91,12 @@ fn explicit_world_saves_preserve_player_reloads_with_auto_save_off() {
         assert!(world.reload_player(&global, uuid).unwrap());
         assert_eq!(player(world), 0);
     }
-    assert_eq!(
-        server.player_store.load_for_reload(uuid).unwrap(),
-        disk.load(uuid).unwrap()
-    );
+    // With the other worlds after the tick.
+    server.commit_transfers(false);
+    assert!(level.writer().barrier());
+    assert_eq!(on_disk(), 3);
+    let reload = server.player_store.load_for_reload(uuid).unwrap().unwrap();
+    assert_eq!(PlayerInventory::load(&reload.other).items[0].count, 3);
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -133,7 +141,7 @@ fn values_a_player_no_longer_has_leave_its_file() {
     values.insert("Paper.Origin", place());
     values.insert("Bukkit.MaxAirSupply", Tag::Int(600));
     values.insert("Silent", Tag::Byte(1));
-    let first = save(&|survival| *survival = Survival::load(&values));
+    let first = save(&|survival| *survival = Survival::load(&values, &AttributeLimits::default()));
     let then = save(&|survival| *survival = Survival::default());
     for (key, _) in values.iter().filter(|(key, _)| *key != "Health") {
         assert!(first.get(key).is_some(), "{key} is saved");
@@ -372,7 +380,10 @@ fn failed_save_keeps_a_lent_world_and_its_generation() {
     {
         let mut worlds = lent::LentWorlds::new(&mut server);
         worlds.lend();
-        assert_eq!(worlds.unload_now(handle, true), Err(status::ERROR));
+        assert_eq!(
+            worlds.unload_now(handle, true).map_err(|e| e.code),
+            Err(status::ERROR)
+        );
         assert!(dims.is_loaded(id));
         assert_eq!(dims.generation(id), Some(generation));
         // Without a save the failed file, which is not the world's, does not keep it.
@@ -388,8 +399,37 @@ fn failed_save_keeps_a_lent_world_and_its_generation() {
         worlds.unload_now(handle, true).unwrap();
         assert!(!dims.is_loaded(id));
         assert_ne!(dims.generation(id), Some(generation));
-        assert_eq!(worlds.save_now(handle, true), Err(status::NOT_FOUND));
+        assert_eq!(
+            worlds.save_now(handle, true).map_err(|e| e.code),
+            Err(status::NOT_FOUND)
+        );
     }
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// `[attributes.max]` counts in every world and stays after the configuration is read again; a
+/// maximum a plugin sets counts in every world at once.
+#[test]
+fn attribute_maxima_count_in_every_world() {
+    use soulshale_game::effect::attribute::Attribute;
+
+    let toml = "[attributes.max]\nmax_health = 5000\n[extra-worlds.lobby]\ngenerator = \"void\"\n";
+    let (dir, mut server) = start("attribute-maxima", toml);
+    let maxima = |server: &Server| -> Vec<f64> {
+        let Worlds::Sequential(worlds) = &server.worlds else {
+            unreachable!("sequential test server");
+        };
+        let entities = worlds.iter().flatten().map(|w| &w.level().entities);
+        entities
+            .map(|e| e.limits.range(Attribute::MAX_HEALTH).1)
+            .collect()
+    };
+    assert_eq!(maxima(&server), [5000.0; 4]);
+    server.reload_config_report().unwrap();
+    let limits = server.global.world.attribute_limits.clone();
+    assert!(limits.set_max(Attribute::MAX_HEALTH, 7000.0));
+    assert_eq!(maxima(&server), [7000.0; 4]);
+    server.shutdown();
+    let _ = fs::remove_dir_all(dir);
 }

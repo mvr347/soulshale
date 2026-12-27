@@ -123,14 +123,47 @@ impl CommandsHost for HostCall<'_> {
         let server = self.inner.server().ok_or_else(Error::wrong_phase)?;
         let player = player.to_u128();
         let operator = server.is_operator(player);
-        Ok(crate::permissions::has_permission(
-            self.inner, player, node, operator, None,
-        ))
+        crate::permissions::unless_busy(self.inner, player, node, || {
+            Ok(crate::permissions::has_permission(
+                self.inner, player, node, operator, None,
+            ))
+        })
     }
 
     fn permission_state(&self, player: Uuid, node: &str) -> Result<u32> {
         self.inner.server().ok_or_else(Error::wrong_phase)?;
-        crate::permissions::permission_state(self.inner, player.to_u128(), node)
+        let player = player.to_u128();
+        crate::permissions::unless_busy(self.inner, player, node, || {
+            crate::permissions::permission_state(self.inner, player, node)
+        })
+    }
+
+    fn permission_states(
+        &self,
+        player: Uuid,
+        nodes: &[Str],
+        flags: u32,
+        out: &mut [u32],
+    ) -> Result<()> {
+        use crate::permissions::{check_count, check_names, permission_states};
+        self.inner.server().ok_or_else(Error::wrong_phase)?;
+        if flags & !permission_flag::WITHOUT_OWN_GRANTS != 0 {
+            return Err(Error::invalid("unknown permission flags"));
+        }
+        check_count(nodes.len())?;
+        if out.len() != nodes.len() {
+            return Err(Error::invalid("one state per permission node is needed"));
+        }
+        let nodes = nodes
+            .iter()
+            // SAFETY: the strings of the list the plugin passed, valid for the call.
+            .map(|node| unsafe { crate::api::record_str(*node) })
+            .collect::<Result<Vec<_>>>()?;
+        check_names(&nodes)?;
+        let without = (flags & permission_flag::WITHOUT_OWN_GRANTS != 0).then(|| self.plugin.id());
+        let states = permission_states(self.inner, player.to_u128(), &nodes, without)?;
+        out.copy_from_slice(&states);
+        Ok(())
     }
 
     fn permissions_changed(&self, player: Option<&Uuid>, commands: bool) -> Result<()> {

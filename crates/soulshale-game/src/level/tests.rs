@@ -149,7 +149,7 @@ pub(crate) fn tick(level: &mut Level) {
 
 /// A flat generator whose chunk (8, 0) gets an end crystal from generation, kept in its stored
 /// tags without a UUID like the `end_spike` feature leaves it.
-struct CrystalGenerator(FlatGenerator);
+pub(super) struct CrystalGenerator(pub(super) FlatGenerator);
 
 impl ChunkGenerator for CrystalGenerator {
     fn new_chunk(&self, pos: ChunkPos) -> ProtoChunk {
@@ -1250,6 +1250,8 @@ fn section_write_keeps_block_entity_nbt() {
 
 mod damagers;
 
+mod event_names;
+
 mod hook_reads;
 /// Containers with a loot table: what stays of it once it was rolled.
 mod loot;
@@ -1257,6 +1259,8 @@ mod loot;
 mod ridden_vehicles;
 /// Many blocks of a section written at once.
 mod section_write;
+
+mod spear_events;
 
 /// Microbenchmark of a TNT chain like `cargo xtask bench`'s `tnt` scenario: a 16 × 10 × 16
 /// block of TNT ignited once; prints the tick times. Run with

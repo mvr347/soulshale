@@ -28,7 +28,13 @@ pub fn use_boat_item(
     };
     // `blockInteractionRange()` with the creative mode modifier.
     let reach = ents.player(player).map_or(4.5, |p| {
-        Game::interaction_ranges(env.data, &p.inventory, p.game_mode).0
+        Game::interaction_ranges(
+            env.data,
+            &p.survival.effects.modifiers,
+            &p.inventory,
+            p.game_mode,
+        )
+        .0
     });
     // `getEyePosition()`: the eye height of the player's pose and scale (0.4 while swimming).
     let eye_height = crate::player_size::player_eye_height(ents, player);
@@ -98,8 +104,9 @@ pub fn use_boat_item(
         .component(soulshale_protocol::components::ids::CUSTOM_NAME)
         .map(Into::into);
     let uuid = crate::seeds::new_uuid(env.seeds);
-    let id = spawn_boat(ents, network_ids, uuid, hit, rot.y_rot, data);
+    let id = make_boat(ents, network_ids, uuid, hit, rot.y_rot, data);
     apply_stack_entity_data(ents, id, stack, false);
+    crate::gameplay_actions::added_to_world(level, ents, id);
     if !crate::minecart::hooks::created(level, ents, id, player) {
         return false;
     }

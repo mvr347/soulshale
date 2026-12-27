@@ -251,13 +251,15 @@ fn release_shoulder(
         &crate::seeds_of(&*w),
         RandomSource::next_long,
     );
-    let mut loaded = soulshale_game::mob::load_mob(tag, seed).ok_or(status::INVALID_ARGUMENT)?;
+    let mut loaded = soulshale_game::mob::load_mob(tag, seed, &w.0.entities().limits)
+        .ok_or(status::INVALID_ARGUMENT)?;
     loaded.data.owner = Some(owner);
     let pos = GameVec3::new(p.x, p.y + f64::from(0.7_f32), p.z);
     let new =
         w.0.level_mut()
             .with_spawn_world(|ents, level, network_ids| {
                 let new = soulshale_game::mob::spawn(
+                    level,
                     ents,
                     network_ids,
                     loaded.uuid,

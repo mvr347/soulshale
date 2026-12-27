@@ -56,6 +56,7 @@ mod machine_event_tests;
 pub(crate) mod note;
 pub(crate) mod piston;
 pub(crate) mod place;
+pub(crate) mod placed;
 pub(crate) mod plate;
 #[cfg(test)]
 mod plugin_data_tests;
@@ -80,6 +81,7 @@ pub(crate) mod spawner_tests;
 mod spread;
 pub(crate) mod technical;
 pub(crate) mod tnt;
+pub(crate) mod transform;
 use crate::actions::{Game, MobActions};
 
 pub use soulshale_gamedata::transformer;
@@ -134,6 +136,7 @@ pub use technical::command_block::{
     CommandOutcome, CommandRun, CommandRunner, install_local_offset,
 };
 pub use technical::placement::{Placement, PlacementDraft};
+pub use technical::sent_key;
 pub use technical::templates::PlaceSettings;
 pub use technical::test_block::{BlockBasedTest, Failure};
 pub use technical::test_instance;

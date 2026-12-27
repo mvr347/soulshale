@@ -4,6 +4,7 @@
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
+use soulshale_abi::interop::interop_status;
 use soulshale_abi::{self as abi, status};
 
 use crate::api::{Error, Result};
@@ -33,10 +34,76 @@ impl Answer {
     }
 }
 
+/// Runs `check`, a plugin's check of `node`. In a call that must not wait ([`crate::no_wait`])
+/// it takes the lock of the provider first: `BUSY`, and nobody was asked, when another thread
+/// holds it.
+pub(crate) fn unless_busy<T>(
+    inner: &Inner,
+    player: u128,
+    node: &str,
+    check: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if !crate::no_wait::active() || inner.grants.answer(player, node).is_some() {
+        return check();
+    }
+    provider_unless_busy(inner, check)
+}
+
+/// Runs `check`, which asks the permission provider; in a call that must not wait as
+/// [`unless_busy`] does.
+fn provider_unless_busy<T>(inner: &Inner, check: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !crate::no_wait::active() {
+        return check();
+    }
+    let provider = inner
+        .permission
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|provider| inner.plugin(provider.plugin));
+    let _lock = match provider.as_ref().and_then(|p| p.serialized.as_ref()) {
+        Some(serial) => Some(serial.lock_now().ok_or_else(|| {
+            Error::new(
+                interop_status::BUSY,
+                "the permission provider is at work and this call must not wait",
+            )
+        })?),
+        None => None,
+    };
+    check()
+}
+
 /// Whether a node was allowed or denied on purpose: one of [`abi::commands::permission`].
 pub(crate) fn permission_state(inner: &Inner, player: u128, node: &str) -> Result<u32> {
+    state(provider_answer(inner, player, node, None))
+}
+
+/// [`permission_state`] of each node of a list, an error when it fails for one. The grants of the
+/// plugin `without` do not count. In a call that must not wait it is `BUSY`, and nobody was asked,
+/// when a node needs the provider and another thread holds its lock.
+pub(crate) fn permission_states(
+    inner: &Inner,
+    player: u128,
+    nodes: &[&str],
+    without: Option<&str>,
+) -> Result<Vec<u32>> {
+    let granted = inner.grants.answers(player, nodes, without);
+    let check = || {
+        let answer = |(node, granted): (&&str, &Option<bool>)| {
+            state(granted.map_or_else(|| asked(inner, player, node, None), Answer::Set))
+        };
+        nodes.iter().zip(&granted).map(answer).collect()
+    };
+    if granted.iter().all(Option::is_some) {
+        return check();
+    }
+    provider_unless_busy(inner, check)
+}
+
+/// An answer as one of [`abi::commands::permission`]; a default is not set on purpose.
+fn state(answer: Answer) -> Result<u32> {
     use abi::commands::permission;
-    match provider_answer(inner, player, node, None) {
+    match answer {
         Answer::Set(true) => Ok(permission::ALLOW),
         Answer::Set(false) => Ok(permission::DENY),
         Answer::ByDefault(_) | Answer::Undefined => Ok(permission::UNDEFINED),
@@ -70,13 +137,18 @@ pub(crate) fn permission_answer(
         .or_else(|| registered_default(inner, node, operator))
 }
 
-/// What the grants, else the permission provider answer. A `soulshale.command.<sub>`
-/// node it does not decide falls back to the node of the old name, `vanillite.command.<sub>`
-/// (#480), so existing permission setups keep working.
+/// What the grants, else the permission provider answer.
 fn provider_answer(inner: &Inner, player: u128, node: &str, at: Option<Location>) -> Answer {
-    if let Some(granted) = inner.grants.answer(player, node) {
-        return Answer::Set(granted);
-    }
+    inner
+        .grants
+        .answer(player, node)
+        .map_or_else(|| asked(inner, player, node, at), Answer::Set)
+}
+
+/// What the permission provider answers. A `soulshale.command.<sub>` node it does not decide
+/// falls back to the node of the old name, `vanillite.command.<sub>` (#480), so existing
+/// permission setups keep working.
+fn asked(inner: &Inner, player: u128, node: &str, at: Option<Location>) -> Answer {
     match provider_answer_exact(inner, player, node, at) {
         Answer::Undefined => node
             .strip_prefix("soulshale.command.")
@@ -250,39 +322,40 @@ impl crate::PluginHost {
         permission_answer(&self.inner, player, node, operator, at)
     }
 
-    /// Whether `caller` may decide who has the permission node `node`: a child plugin only
-    /// nodes of its own ([`check_node`]).
-    pub fn check_permission_node(&self, caller: &crate::api::Caller<'_>, node: &str) -> Result<()> {
-        caller
-            .plugin()
-            .map_or(Ok(()), |plugin| check_node(&self.inner, plugin, node))
-    }
-
-    /// A plugin grants (`value`) or denies a node to a player until the server tick `until`
-    /// (`None`: until revoked), answered before the permission provider; the grant's handle.
-    pub fn grant_permission(
+    /// `caller` grants (`value`) or denies nodes to a player until the server tick `until`
+    /// (`None`: until revoked), answered before the permission provider; the grant's handle. A
+    /// child plugin decides only over nodes of its own ([`check_node`]) and has at most
+    /// [`crate::quota::GRANTS`] granted nodes; one it may not have refuses them all.
+    pub fn grant_permissions(
         &self,
-        plugin: &str,
+        caller: &crate::api::Caller<'_>,
         player: u128,
-        node: &str,
+        nodes: Nodes,
         value: bool,
         until: Option<u64>,
-    ) -> u64 {
-        self.inner.grants.add(plugin, player, node, value, until)
-    }
-
-    /// Whether `caller` may have one more grant ([`crate::PluginHost::grant_permission`]).
-    pub fn check_grants(&self, caller: &crate::api::Caller<'_>) -> Result<()> {
-        if caller.sandboxed() && self.inner.grants.count(caller.id()) >= crate::quota::GRANTS {
-            return Err(Error::new(
-                abi::status::LIMIT,
-                format!(
-                    "a sandboxed plugin has at most {} grants at once",
-                    crate::quota::GRANTS
-                ),
-            ));
+    ) -> Result<u64> {
+        let grants = &self.inner.grants;
+        if let Some(plugin) = caller.plugin().filter(|_| caller.sandboxed()) {
+            // Only the first part of a node decides, and a list mostly has nodes of one plugin.
+            let mut allowed = None;
+            for node in nodes.as_slice() {
+                let first = node.split('.').next();
+                if allowed != Some(first) {
+                    check_node(&self.inner, plugin, node)?;
+                    allowed = Some(first);
+                }
+            }
+            if grants.count(caller.id()) + nodes.as_slice().len() > crate::quota::GRANTS {
+                return Err(Error::new(
+                    status::LIMIT,
+                    format!(
+                        "a sandboxed plugin has at most {} granted nodes at once",
+                        crate::quota::GRANTS
+                    ),
+                ));
+            }
         }
-        Ok(())
+        Ok(grants.add(caller.id(), player, nodes, value, until))
     }
 
     /// Ends a plugin's grant; what it granted, `None` when it ended already.
@@ -411,13 +484,65 @@ impl Default for Announced {
     }
 }
 
-/// A permission a plugin granted or denied a player (`commands.grant`).
+/// The longest permission node of a list in bytes.
+const MAX_NODE: usize = 256;
+
+/// The most nodes of one list: as many as a sandboxed plugin may have granted at once.
+const MAX_NODES: usize = crate::quota::GRANTS;
+
+/// `INVALID` for an empty or too long list of nodes.
+pub(crate) fn check_count(nodes: usize) -> Result<()> {
+    if nodes == 0 || nodes > MAX_NODES {
+        return Err(Error::invalid(format!(
+            "a list has 1 to {MAX_NODES} permission nodes"
+        )));
+    }
+    Ok(())
+}
+
+/// `INVALID` for a node that is empty or too long.
+pub(crate) fn check_names(nodes: &[&str]) -> Result<()> {
+    if nodes.iter().any(|n| n.is_empty() || n.len() > MAX_NODE) {
+        return Err(Error::invalid(format!(
+            "a permission node has 1 to {MAX_NODE} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// The permission nodes of one grant, each once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nodes(std::sync::Arc<[String]>);
+
+impl Nodes {
+    /// The nodes of a list, sorted and without duplicates; `INVALID` for an empty or too long
+    /// list and for a node that is empty or too long. Nothing is copied before that is known.
+    pub fn new(nodes: &[&str]) -> Result<Self> {
+        check_count(nodes.len())?;
+        check_names(nodes)?;
+        let mut nodes = nodes.to_vec();
+        nodes.sort_unstable();
+        nodes.dedup();
+        Ok(Nodes(nodes.into_iter().map(str::to_owned).collect()))
+    }
+
+    /// The nodes in order.
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+
+    fn contains(&self, node: &str) -> bool {
+        self.0.binary_search_by(|n| n.as_str().cmp(node)).is_ok()
+    }
+}
+
+/// Permissions a plugin granted or denied a player (`commands.grant`, `commands.grant_many`).
 #[derive(Debug, Clone)]
 struct Grant {
     id: u64,
     plugin: String,
     player: u128,
-    node: String,
+    nodes: Nodes,
     value: bool,
     /// The server tick it runs out at; `None`: until revoked.
     until: Option<u64>,
@@ -432,8 +557,8 @@ pub(crate) struct Grants {
     list: crate::lockcheck::CheckedRwLock<Vec<Grant>>,
 }
 
-/// A grant that ended: the player and the node.
-pub type EndedGrant = (u128, String);
+/// A grant that ended: the player and the nodes.
+pub type EndedGrant = (u128, Nodes);
 
 impl Default for Grants {
     fn default() -> Self {
@@ -455,8 +580,20 @@ impl Grants {
         let list = self.list.read().unwrap_or_else(PoisonError::into_inner);
         list.iter()
             .rev()
-            .find(|g| g.player == player && g.node == node)
+            .find(|g| g.player == player && g.nodes.contains(node))
             .map(|g| g.value)
+    }
+
+    /// [`Self::answer`] for each node of a list, without the grants of the plugin `without`.
+    fn answers(&self, player: u128, nodes: &[&str], without: Option<&str>) -> Vec<Option<bool>> {
+        if !self.any.load(Ordering::Acquire) {
+            return vec![None; nodes.len()];
+        }
+        let list = self.list.read().unwrap_or_else(PoisonError::into_inner);
+        let counts = |g: &&Grant| g.player == player && Some(g.plugin.as_str()) != without;
+        let newest: Vec<&Grant> = list.iter().rev().filter(counts).collect();
+        let answer = |node: &&str| newest.iter().find(|g| g.nodes.contains(node));
+        nodes.iter().map(|n| answer(n).map(|g| g.value)).collect()
     }
 
     fn changed(&self, list: &[Grant]) {
@@ -464,10 +601,11 @@ impl Grants {
             .store(!list.is_empty(), std::sync::atomic::Ordering::Release);
     }
 
-    /// How many grants a plugin has.
+    /// How many nodes a plugin's grants hold.
     pub(crate) fn count(&self, plugin: &str) -> usize {
         let list = self.list.read().unwrap_or_else(PoisonError::into_inner);
-        list.iter().filter(|g| g.plugin == plugin).count()
+        let own = list.iter().filter(|g| g.plugin == plugin);
+        own.map(|g| g.nodes.as_slice().len()).sum()
     }
 
     /// Adds a grant; its handle.
@@ -475,7 +613,7 @@ impl Grants {
         &self,
         plugin: &str,
         player: u128,
-        node: &str,
+        nodes: Nodes,
         value: bool,
         until: Option<u64>,
     ) -> u64 {
@@ -485,7 +623,7 @@ impl Grants {
             id,
             plugin: plugin.to_owned(),
             player,
-            node: node.to_owned(),
+            nodes,
             value,
             until,
         });
@@ -503,7 +641,7 @@ impl Grants {
         list.retain(|g| {
             let gone = drop(g);
             if gone {
-                ended.push((g.player, g.node.clone()));
+                ended.push((g.player, g.nodes.clone()));
             }
             !gone
         });

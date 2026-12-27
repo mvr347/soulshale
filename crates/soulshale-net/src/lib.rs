@@ -60,9 +60,9 @@ pub use outbound::{Outbound, TickGate};
 pub use player::{ClientDetails, Injector, Joined, Latency, LoginCheck};
 pub use resource_packs::{CLIENT_VERSION_CHANNEL, FILE as RESOURCE_PACKS_FILE, ResourcePacks};
 pub use soulshale_protocol::{Inbound, SharedPacket};
-pub use status::{StatusCache, StatusInfo};
+pub use status::{MAX_STATUS, StatusCache, StatusInfo, status_fits};
 
-use soulshale_protocol::text::{Component, style};
+use soulshale_protocol::text::{Component, NamedColor, style};
 use soulshale_protocol::types::{GameProfile, Uuid};
 use std::net::SocketAddr;
 
@@ -498,6 +498,9 @@ impl Network {
             authenticator.unwrap_or_else(|| Arc::new(SessionServer::new(config.auth_timeout)));
         let (joins, joined) = std::sync::mpsc::sync_channel(config.max_pending_joins);
         let (logins, login_checks) = std::sync::mpsc::sync_channel(config.max_pending_joins);
+        if let Some(plugins) = &config.http_plugins {
+            plugins.trust(&config.trusted_proxies);
+        }
         let shared = Arc::new(Shared {
             status: StatusCache::new(status),
             keys,
@@ -566,7 +569,10 @@ impl Network {
         let accept = runtime
             .spawn(accept_loop(listener, Arc::clone(&shared)))
             .abort_handle();
-        log::info!("Listening on {}", style::console(style::VALUE, local_addr));
+        log::info!(
+            "Listening on {}",
+            style::console(NamedColor::White, local_addr)
+        );
         Ok((
             Self {
                 runtime,

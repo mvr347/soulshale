@@ -5,7 +5,9 @@
 # A crate not named here has none and forbids it (`#![forbid(unsafe_code)]`).
 # 33: the allocators with their settings read before `main` (`alloc.rs`), the Windows console
 # (`terminal.rs`) and taking over an inherited process (`main.rs`).
-"crates/soulshale" = 33
+# 38: + the stop signals across `exec` (`stop_signal.rs`): two handlers installed, `_exit` and
+# the thread's mask in them, a signal to one thread. None has a safe wrapper in nix or `ctrlc`.
+"crates/soulshale" = 38
 # 51: + the function pointer type of hosting 1.2's hang report (`HangReportFn`), a C ABI
 # callback the host calls; like every callback type of the ABI it cannot be a safe `fn`.
 # 56: + the five function pointer types of slots 1.2's player data store (`PlayerData*Fn`).
@@ -31,7 +33,9 @@
 # 95: + `FunctionFn` and `ReplyFn` of calls between plugins (`soulshale.interop`), the C ABI
 # callbacks that run a function and take its answer.
 # 96: + `ProtectionAreaFn` of services 1.2's area answers, a C ABI callback the host calls.
-"crates/soulshale-abi" = 96
+# 97: + the type of a generator's question whether a chunk is populated (`GeneratorPopulatesFn`).
+# 98: + `NoWaitFn` of interop 1.2, the C ABI callback `no_wait` runs.
+"crates/soulshale-abi" = 98
 # 17: the floating point environment, prefetching and the FMA kernels (CPU instructions without a
 # safe function) and the counting allocator of the memory tests.
 "crates/soulshale-base" = 17
@@ -106,12 +110,26 @@
 # 385: + functions plugins offer each other (`calls/`): the three C callbacks with the reads of their
 # records, the calls that pass borrowed bytes, and the reads of the listed functions, whose records
 # may be longer than this SDK's.
-"crates/soulshale-plugin" = 385
+# 387: + the generator's answer whether a chunk is populated (`Generator::populates`): its C
+# callback and the write of the answer.
+# 388: + `WorldMut::update_blocks` passes its masks as records that borrow them.
+# 389: + `data.block_state_facts` (`data.rs`), whose record holds two arrays borrowed for the call.
+# 395: + `BLOCK_PHYSICS` in batches (`event/batched.rs`): the C callback with the reads of its
+# records, its subscription, and the single event it passes on or makes of an entry.
+# 396: + the test of a batch's outcome (`event/batched.rs`) lends its own record.
+# 397: + `grant_many` passes its nodes as strings that borrow them.
+# 400: + `calls::no_wait`: the C function that runs the closure, its record, and the call.
+# 401: + `Player::permission_states` passes its nodes as strings that borrow them.
+"crates/soulshale-plugin" = 401
 # 27: the plugin bridge's calls into the host's C views and buffers, moved from soulshale-server.
 # 29: + the test level that answers a plugin's chunk calls (`chunk_batch/sdk_tests.rs`): the
 # host's `read_batch` and `write_batch`, as `chunks.rs` calls them for a world.
 # 30: + `chunks.capture_read` reads the plugin's record through `read_batch`, as `chunks.read`.
-"crates/soulshale-plugin-bridge" = 30
+# 31: + `chunks.write` through an event's view (`chunks.rs`): the host's `write_batch`, as for a world.
+# 32: + `chunks.update_blocks` reads the plugin's masks through the host's `marked_blocks`.
+# 34: + the two arrays of a plugin's `data.block_state_facts` record (`data.rs`), and in the test
+# (`tests/constants_in_load.rs`) the raw call with a record that is refused.
+"crates/soulshale-plugin-bridge" = 34
 # 157: + the calls into a plugin's player data store and the push of its player list
 # (`player_data.rs`).
 # 166: + the calls into a plugin's density functions (create, sample, destroy), the call of a
@@ -143,7 +161,29 @@
 # 286: + the C event handler of the `HANDLERS_CHANGED` test, which reads the record it is lent.
 # 295: + the calls of a protection provider's two C functions for `may_area` and, in its tests,
 # a provider in C functions of its own.
-"crates/soulshale-plugin-host" = 295
+# 299: + the reads of the modifier ids and data keys the world lends a read that queued writes
+# change (`api/write_behind/`), and of the keys in its test.
+# 300: + the call that asks a generator whether a chunk is populated (`GeneratorInstance::populates`).
+# 303: + `marked_blocks` reads the masks of `chunks.update_blocks` (the function, the read of a
+# plugin's list) and its test.
+# 307: + the refresh of a record's inputs between two handlers (`settle`, its call per record
+# and the block that now ends before the handlers run, so that no caller's code is inside it).
+# 309: + the C function of the providers in the test of `may` (`api/services/tests.rs`): it reads
+# the record it is lent, also as a provider built before `soulshale.services` 1.3 knows it.
+# 310: + the C event handler of the `PERMISSIONS_CHANGED` test, which reads the record it is lent
+# also as plugins built before events 1.83 know it.
+# 315: + `interop.no_wait` runs the plugin's C function, and the C functions of the providers in the
+# tests of refused calls (`refusal_tests.rs`), which read what they are lent.
+# 316: + the C event handler of the structure event tests (`chunk_wait_tests.rs`), which reads the
+# record it is lent.
+# 314: - the reads of the plugin a thread is in go through `Slot::plugin` (`crash.rs`); + a test
+# handler that replaces a command line.
+# 315: + `commands.permission_states` reads the nodes of the list a plugin passed.
+# 316: + a test handler that moves the place a joining player appears at.
+# 322: + the owner of the state lent to handlers (`held.rs`): the two reads of its value and the
+# two ways to free it (a `Box` ends the pointers taken from it when it moves), and the two writes
+# through a lent pointer in its test.
+"crates/soulshale-plugin-host" = 322
 # 23: + reading the configuration event and its call of `ResourcePacksOut::add`.
 "crates/soulshale-plugin-host/tests/plugins/conformance" = 23
 # 3: the allocator setting jemalloc reads by symbol name and the two steps of taking over an
@@ -152,7 +192,13 @@
 # 2: what stayed after the plugin bridge (27) moved to soulshale-plugin-bridge.
 # 3: + the read of the ticking thread's waiting worlds that its plugin calls reach
 # (`world/idle.rs`, registered for the scope of the tick).
-"crates/soulshale-server" = 3
+# 4: + a test plans a tree with the raw record SDK 2.0.0 sends, which the safe call no longer makes
+# (`server/extra_worlds_tests/plugin_data_packs_tests.rs`).
+# 5: + a test plugin adds a child plugin with the raw `hosting.add_child`, which has no safe call
+# (`server/extra_worlds_tests/plugin_limits.rs`).
+# 6: + a test calls with the context of an outer callback, as the Java layer does, which the safe
+# SDK does not hand out (`server/extra_worlds_tests/structure_event_tests.rs`).
+"crates/soulshale-server" = 6
 # 2: reading a section a holder keeps alive through its raw pointer (`chunks/holders.rs`).
 "crates/soulshale-world" = 2
 # 2: the AVX2 noise kernel and its gather instruction (`noise/perlin.rs`).

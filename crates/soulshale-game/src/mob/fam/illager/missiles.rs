@@ -105,7 +105,7 @@ fn hit_on_move(
         .aabb()
         .expand_towards(v.x, v.y, v.z)
         .inflate(1.0, 1.0, 1.0);
-    let m = margin(d.life);
+    let m = margin(d.tick_count);
     let mut best: Option<(EntityId, f64, Vec3)> = None;
     ents.store.for_each_in(&area, false, |other| {
         if !can_hit(ents, d, me, other) {
@@ -266,7 +266,7 @@ fn discard_hit(t: &mut MissileTick<'_, '_>) {
 /// `AbstractHurtingProjectile.tick`.
 fn fireball_tick(t: &mut MissileTick<'_, '_>) {
     let me = t.id;
-    let Some(mut d) = t.ents.missile(me).cloned() else {
+    let Some(mut d) = t.ents.missile(me).map(crate::state::cut::lent_copy) else {
         return;
     };
     let Some(e) = t.ents.store.get(me) else {
@@ -296,7 +296,7 @@ fn fireball_tick(t: &mut MissileTick<'_, '_>) {
     place(t.ents, me, new_pos, v, rotate_towards_movement);
     check_left_owner(t.ents, me, &mut d);
     if let Some(slot) = t.ents.missile_mut(me) {
-        *slot = d.clone();
+        *slot = crate::state::cut::lent_copy(&d);
     }
     crate::mob::missile::shoot_after_move(t);
     crate::mob::missile::update_fluids(t);
@@ -352,7 +352,7 @@ fn fireball_hit(t: &mut MissileTick<'_, '_>, d: &MissileData, hit: Hit, at: Vec3
             src.cause = src.cause.or(Some(me));
             if d.kind == MissileKind::SmallFireball {
                 let before = fire_ticks(t.ents, target);
-                crate::mob::living::ignite_by(t.level.game_data(), t.ents, target, 100, Some(me));
+                crate::mob::living::ignite_by(t.level, t.ents, target, 100, Some(me));
                 if combat::hurt(t.level, t.ents, t.env, t.cx, target, src, 5.0) {
                     crate::mob::attack::post_attack_effects(
                         t.level, t.ents, t.env, t.cx, target, &src,
@@ -410,7 +410,8 @@ fn explode_fireball(t: &mut MissileTick<'_, '_>, d: &MissileData, at: Vec3) {
         .ents
         .incendiary(me)
         .unwrap_or_else(|| t.env.rules.bool(Rule::MOB_GRIEFING));
-    let Some((radius, fire)) = crate::gameplay_actions::explosion_prime(t.ents, me, radius, fire)
+    let Some((radius, fire)) =
+        crate::gameplay_actions::explosion_prime(Some(t.level), t.ents, me, radius, fire)
     else {
         return;
     };
@@ -577,7 +578,7 @@ fn bullet_tick(t: &mut MissileTick<'_, '_>) {
         discard(t);
         return;
     }
-    let Some(mut d) = t.ents.missile(me).cloned() else {
+    let Some(mut d) = t.ents.missile(me).map(crate::state::cut::lent_copy) else {
         return;
     };
     let Some(e) = t.ents.store.get(me) else {
@@ -615,7 +616,7 @@ fn bullet_tick(t: &mut MissileTick<'_, '_>) {
     let hit = hit_on_move(t.level, t.ents, me, &d, pos, v);
     let new_pos = pos + v;
     if let Some(slot) = t.ents.missile_mut(me) {
-        *slot = d.clone();
+        *slot = crate::state::cut::lent_copy(&d);
     }
     if let Some(mut e) = t.ents.store.get_mut(me) {
         e.set_pos(new_pos);
@@ -785,7 +786,7 @@ fn land(t: &mut MissileTick<'_, '_>, hit: Hit) {
 /// `EvokerFangs.tick`.
 fn fangs_tick(t: &mut MissileTick<'_, '_>) {
     let me = t.id;
-    let Some(mut d) = t.ents.missile(me).cloned() else {
+    let Some(mut d) = t.ents.missile(me).map(crate::state::cut::lent_copy) else {
         return;
     };
     d.ints[0] -= 1;
@@ -874,7 +875,7 @@ fn fangs_bite(t: &mut MissileTick<'_, '_>, d: &MissileData) {
 /// `ThrowableProjectile.tick` of a thrown potion.
 fn potion_tick(t: &mut MissileTick<'_, '_>) {
     let me = t.id;
-    let Some(mut d) = t.ents.missile(me).cloned() else {
+    let Some(mut d) = t.ents.missile(me).map(crate::state::cut::lent_copy) else {
         return;
     };
     let Some(e) = t.ents.store.get(me) else {
@@ -890,7 +891,7 @@ fn potion_tick(t: &mut MissileTick<'_, '_>) {
     place(t.ents, me, new_pos, v, update_rotation);
     check_left_owner(t.ents, me, &mut d);
     if let Some(slot) = t.ents.missile_mut(me) {
-        *slot = d.clone();
+        *slot = crate::state::cut::lent_copy(&d);
     }
     crate::mob::missile::shoot_after_move(t);
     crate::mob::missile::update_fluids(t);
@@ -944,7 +945,7 @@ fn splash(t: &mut MissileTick<'_, '_>, d: &MissileData, p: Potion, at: Vec3) {
         bb.max_z + off.z,
     );
     let area = potion_aabb.inflate(4.0, 2.0, 4.0);
-    let m = margin(d.life);
+    let m = margin(d.tick_count);
     let mut ids = std::mem::take(&mut t.cx.ids);
     ids.clear();
     t.ents.store.for_each_in(&area, false, |id| ids.push(id));

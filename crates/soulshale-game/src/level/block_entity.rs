@@ -29,6 +29,7 @@ mod capture;
 pub use capture::stored_block_entity;
 mod chunk_tags;
 mod item_components;
+mod missing;
 mod nbt;
 mod order;
 mod pass;
@@ -434,13 +435,21 @@ impl BlockEntities {
     /// what one keeps set. Scans the change sequence of every block entity.
     pub(crate) fn cut_chunks(&self) -> Vec<ChunkPos> {
         let mut out: Vec<ChunkPos> = self.touched.iter().copied().collect();
-        for (chunk, entries) in &self.chunks {
-            let written = self.written_seq.get(chunk).copied().unwrap_or(0);
-            if !self.touched.contains(chunk) && entries.values().any(|e| e.changed > written) {
-                out.push(*chunk);
-            }
-        }
+        out.extend(
+            self.chunks
+                .keys()
+                .filter(|c| !self.touched.contains(c) && self.unwritten(**c)),
+        );
         out
+    }
+
+    /// Whether the block entities of `chunk` changed since they were last written
+    /// ([`Self::cut_chunks`]).
+    pub(crate) fn unwritten(&self, chunk: ChunkPos) -> bool {
+        let written = self.written_seq.get(&chunk).copied().unwrap_or(0);
+        self.touched.contains(&chunk)
+            || (self.chunks.get(&chunk))
+                .is_some_and(|entries| entries.values().any(|e| e.changed > written))
     }
 }
 
@@ -1075,6 +1084,7 @@ impl Level {
         } else {
             self.block_entities.touch(chunk);
         }
+        self.create_missing_block_entities(chunk);
     }
 
     /// Writes the live block entities of a chunk into its stored list: live ones replace
@@ -1121,6 +1131,7 @@ impl Level {
     /// The chunk runtime's tick (`Chunks::tick`) with the block entities of chunks that unload
     /// written back first and those of chunks that became live loaded.
     pub fn tick_chunk_runtime(&mut self) {
+        self.hold_unloaded();
         let mut chunks = std::mem::take(&mut self.chunk_scratch);
         chunks.clear();
         self.chunks.unloading_next_tick(&mut chunks);
@@ -1246,36 +1257,8 @@ impl Level {
             self.take_generation_entities(chunk);
             self.load_block_entities(chunk);
         }
-    }
-
-    /// Fires `CHUNK_LOAD` for chunks that became live (`flags` 1: generated now); the
-    /// handlers' writes within `writes` apply at once, as on Paper. The chunk runtime's tick,
-    /// the promotions between ticks and the loads plugins ask for run no action that depends
-    /// on the world and lend [`crate::hooks::LentWrites::World`]; a synchronous load inside a
-    /// running game action ([`Level::load_chunk`]) lends the chunks' plugin data only.
-    pub(super) fn finish_promotions(
-        &mut self,
-        chunks: &mut Vec<ChunkPos>,
-        writes: crate::hooks::LentWrites,
-    ) {
-        if !self.prepared_chunks.is_empty() {
-            std::mem::swap(chunks, &mut self.prepared_chunks);
-        }
-        self.activate_promoted(chunks);
-        let Some(hooks) = self.hooks_for(crate::hooks::EventKind::ChunkLoad) else {
-            return;
-        };
-        for &chunk in chunks.iter() {
-            let mut ev = crate::hooks::Event {
-                pos: BlockPos::new(chunk.x, 0, chunk.z),
-                flags: u32::from(self.chunks.generated_now(chunk)),
-                ..crate::hooks::Event::new(crate::hooks::EventKind::ChunkLoad)
-            };
-            let mut lent = crate::hooks::LentLevel {
-                writes,
-                ..crate::hooks::LentLevel::of(self)
-            };
-            hooks.event_level(&mut lent, &mut ev);
+        for chunk in self.chunks.take_patched() {
+            self.create_missing_block_entities(chunk);
         }
     }
 
@@ -1297,6 +1280,21 @@ impl Level {
         if flush {
             self.load_pending_entities();
         }
+        self.write_records(fork);
+        self.chunks.save_all(flush);
+    }
+
+    /// Saves what a joint cut ([`Level::save_cut`]) left out, of a world that goes: the light, the
+    /// chunks still being generated, the positions and timers since. What players could have
+    /// moved is as the cut has it, and no plugin is asked: the caller ran
+    /// [`Level::unload_hidden`] before the cut, and nothing changed the world since.
+    pub fn save_rest(&mut self) {
+        self.write_records(&super::tiles::inline_fork);
+        self.chunks.save_all(true);
+    }
+
+    /// Writes every record back into its chunk.
+    fn write_records(&mut self, fork: &Fork<'_>) {
         let mut chunks: Vec<ChunkPos> = self.block_entities.chunks.keys().copied().collect();
         chunks.extend(self.block_entities.touched.iter().copied());
         chunks.sort_unstable_by_key(|c| (c.x, c.z));
@@ -1318,7 +1316,6 @@ impl Level {
         }
         self.write_all_entities(fork);
         self.write_all_poi();
-        self.chunks.save_all(flush);
     }
 
     /// The full ones of `chunks` as they are now, with their live block entities, entities and

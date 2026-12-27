@@ -255,9 +255,9 @@ fn killed_while_saving() {
 /// A damaged index cannot be replaced by an empty region.
 #[test]
 fn damaged_own_files_stay_in_place() {
-    let dir = temp_dir("store-damaged-vwr");
+    let dir = temp_dir("store-damaged-swr");
     soulshale_platform::fs::create_dir_all(dir.join("region")).unwrap();
-    let path = dir.join("region").join("r.0.0.vwr");
+    let path = dir.join("region").join("r.0.0.swr");
     soulshale_platform::fs::write(&path, vec![7u8; 100_000]).unwrap();
     let pool = IoPool::new(1).unwrap();
     let store = RegionStore::new(
@@ -586,12 +586,8 @@ fn joint_recovery_repeats_targets_after_interrupted_replay() {
         files
             .write_data(3, &logs(4).with("Dimension", "minecraft:the_end"))
             .unwrap();
-        writer
-            .publish_local(0, "minecraft:overworld".into())
-            .unwrap();
-        assert_eq!(disk.read_data(2).unwrap(), Some(logs(3)));
-        assert_eq!(disk.read_data(3).unwrap(), None);
         assert!(writer.publish_now());
+        assert_eq!(disk.read_data(2).unwrap(), Some(logs(3)));
         assert!(disk.read_data(3).unwrap().is_some());
         fs::remove_dir_all(&base).unwrap();
     }
@@ -609,7 +605,7 @@ fn a_foreign_journal_does_not_touch_other_worlds() {
     let other = Path::new("other/dimensions/minecraft/other");
     let pool = IoPool::new(1).unwrap();
     let open = |dir: PathBuf| RegionStore::new(dir, format, StoreSettings::default(), pool.clone());
-    let blocked = home.join(other).join("region/r.0.0.vwr");
+    let blocked = home.join(other).join("region/r.0.0.swr");
     fs::create_dir_all(&blocked).unwrap();
     fs::write(home.join("other/session.lock"), "").unwrap();
     let mut writer = FileWriter::start().unwrap();
@@ -660,6 +656,114 @@ fn a_foreign_journal_does_not_touch_other_worlds() {
     pool.shutdown();
     for dir in [home, away] {
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// A world that goes is told as soon as its own files are written. After that neither the rest of
+/// the publication, a failed file of another world, nor a start after a kill writes into its folder.
+#[test]
+fn a_world_that_goes_is_let_go_first() {
+    use crate::{
+        journal::{First, Staging, recover},
+        writer::FileWriter,
+    };
+    use soulshale_platform::fs;
+    for format in [WorldFormat::Anvil, WorldFormat::Soulshale] {
+        let base = temp_dir(&format!("let-go-{}", format.name()));
+        let level = base.join("world");
+        let pool = IoPool::new(1).unwrap();
+        let mut writer = FileWriter::start().unwrap();
+        writer.enable_journal(&base, &level);
+        let folder = |name: &str| Path::new("world/dimensions/minecraft").join(name);
+        let open = |base: &Path, name: &str| {
+            let dir = base.join(folder(name));
+            RegionStore::new(dir, format, StoreSettings::default(), pool.clone())
+        };
+        let staged = |name: &str| {
+            let mut store = open(&base, name);
+            let dir = base.join(folder(name));
+            let dimension = format!("minecraft:{name}");
+            store.staging = Staging::new(store.clone(), &writer, &dir, &dimension).unwrap();
+            store
+        };
+        let (gone, stays) = (staged("gone"), staged("stays"));
+        let (first, second) = (ChunkPos::new(0, 0), ChunkPos::new(40, 0));
+        let put = |store: &RegionStore, pos, n| {
+            for result in blocking::put(store, vec![(key(pos), record(pos, n))]) {
+                result.unwrap();
+            }
+        };
+        let region = format!("region/r.1.0.{}", format.extension());
+        fs::create_dir_all(base.join(folder("stays")).join(&region)).unwrap();
+        put(&gone, first, 1);
+        put(&stays, first, 2);
+        put(&stays, second, 3);
+        let image = base.join("image");
+        let (from, to, extra) = (
+            level.clone(),
+            image.join("world"),
+            base.join(folder("gone")),
+        );
+        let (send, told) = std::sync::mpsc::channel();
+        let publish = |leaves| {
+            let (from, to, extra) = (from.clone(), to.clone(), extra.clone());
+            let send = send.clone();
+            let done = move |ok| {
+                // Its owner deletes it, then the server is killed.
+                let written = extra.exists();
+                if leaves {
+                    fs::remove_dir_all(&extra).unwrap();
+                    fs::create_dir_all(to.join("soulshale")).unwrap();
+                    for file in ["soulshale/transfer.redo", "soulshale/transfer.done"] {
+                        fs::copy(from.join(file), to.join(file)).unwrap();
+                    }
+                }
+                send.send(ok && written).unwrap();
+            };
+            let first = First {
+                dimension: "minecraft:gone".to_owned(),
+                leaves,
+                done: Box::new(done),
+            };
+            let (ended, end) = std::sync::mpsc::channel();
+            writer.publish_when(
+                || true,
+                || {},
+                Some(first),
+                move |ok| ended.send(ok).unwrap(),
+            );
+            end.recv().unwrap()
+        };
+        assert!(!publish(true), "a file of the other world is blocked");
+        assert_eq!(told.recv(), Ok(true), "{format:?}");
+        assert!(!base.join(folder("gone")).exists(), "{format:?}");
+        // The log was rewritten without it: the note is of no use any more.
+        assert!(level.join("soulshale/transfer.redo").exists());
+        assert!(!level.join("soulshale/transfer.done").exists());
+
+        let of = |base: &Path, name: &str, pos| {
+            let store = open(base, name);
+            blocking::get(&store, &[key(pos)]).pop().unwrap().unwrap()
+        };
+        recover(&image, &image.join("world")).unwrap();
+        assert!(!image.join(folder("gone")).exists(), "{format:?}");
+        assert!(!image.join("world/soulshale/transfer.done").exists());
+        assert_eq!(of(&image, "stays", first), Some(record(first, 2)));
+        assert_eq!(of(&image, "stays", second), Some(record(second, 3)));
+
+        // A new world in the same folder is not the old one.
+        drop(gone);
+        let gone = staged("gone");
+        put(&gone, first, 4);
+        fs::remove_dir(base.join(folder("stays")).join(&region)).unwrap();
+        assert!(publish(false));
+        assert_eq!(told.recv(), Ok(true), "{format:?}");
+        assert_eq!(of(&base, "gone", first), Some(record(first, 4)));
+        assert_eq!(of(&base, "stays", second), Some(record(second, 3)));
+        assert!(!level.join("soulshale/transfer.redo").exists());
+        drop((gone, stays));
+        pool.shutdown();
+        fs::remove_dir_all(&base).unwrap();
     }
 }
 
@@ -815,8 +919,10 @@ fn players_are_published_without_the_worlds() {
         assert_eq!((saved(2), players.on_disk(2)), (Some(2), true));
         assert_eq!(writer.health().unwritten(), 0);
         assert!(!region.exists(), "{format:?}");
+        assert!(!store.on_disk(pos), "{format:?}: only in the open group");
 
         assert!(writer.publish_now());
+        assert!(store.on_disk(pos), "{format:?}");
         assert!(region.exists(), "{format:?}");
         drop(store);
         pool.shutdown();
@@ -849,4 +955,176 @@ fn a_failed_small_file_does_not_hold_back_a_group() {
     assert!(writer.health().unsaved().contains("statistics"));
     drop(writer);
     soulshale_platform::fs::remove_dir_all(&base).unwrap();
+}
+
+/// Terrain the store deleted itself is absent at every stage of the deletion: in the journal, in
+/// the queue, in the open file before and after its sync, and in the file opened again. An
+/// external file is only a trace of lost terrain once no deletion is on its way.
+#[test]
+fn deleted_terrain_is_absent_at_every_stage() {
+    use crate::{journal, writer::FileWriter};
+    let home = temp_dir("deleted-terrain");
+    let dir = home.join("world/dimensions/minecraft/overworld");
+    soulshale_platform::fs::create_dir_all(&dir).unwrap();
+    let pool = IoPool::new(1).unwrap();
+    let open = || {
+        RegionStore::new(
+            dir.clone(),
+            WorldFormat::Anvil,
+            StoreSettings::default(),
+            pool.clone(),
+        )
+    };
+    let (small, large, kept) = (
+        ChunkPos::new(0, 0),
+        ChunkPos::new(1, 0),
+        ChunkPos::new(2, 0),
+    );
+    let external = dir.join("region/c.1.0.mcc");
+    let mut big = vec![7; 2 << 20];
+    big[0] = Compression::None.id();
+    let put = |store: &RegionStore| {
+        let records = vec![
+            (key(small), record(small, 1)),
+            (key(large), Arc::from(big.clone())),
+            (key(kept), record(kept, 1)),
+        ];
+        blocking::put(store, records);
+    };
+    let absent = |store: &RegionStore, stage: &str| {
+        for pos in [small, large] {
+            let read = blocking::get(store, &[key(pos)]).pop().unwrap().unwrap();
+            assert!(read.is_none(), "{stage}");
+            store.confirm_missing(pos).expect(stage);
+        }
+    };
+    let delete = || [small, large].map(|pos| StoreOp::Delete(key(pos))).to_vec();
+
+    let store = open();
+    put(&store);
+    blocking::commit(&store).unwrap();
+    assert!(external.exists());
+    let (to, inbox) = CompletionTarget::channel();
+    {
+        // The queue is held back: the open file still has the chunks.
+        let fk = (Stream::Chunk, 0, 0);
+        let mut state = lock(&store.inner.shard(fk).state);
+        state.files.get_mut(&fk).unwrap().busy = true;
+        drop(state);
+        store.submit(Token(1), delete(), Priority::Urgent, to);
+        let waiting = store.clone();
+        let asked = std::thread::spawn(move || {
+            [small, large].map(|pos| waiting.confirm_missing(pos).is_ok())
+        });
+        let mut state = lock(&store.inner.shard(fk).state);
+        state.files.get_mut(&fk).unwrap().busy = false;
+        drop(state);
+        store.inner.shard(fk).idle.notify_all();
+        assert_eq!(asked.join().unwrap(), [true; 2], "queued");
+        store.inner.run_file(fk);
+    }
+    for _ in 0..2 {
+        assert!(matches!(
+            inbox.recv(),
+            Ok(Completion::Op {
+                result: StoreResult::Done,
+                ..
+            })
+        ));
+    }
+    assert!(external.exists(), "goes with the sync");
+    absent(&store, "written");
+    blocking::commit(&store).unwrap();
+    assert!(!external.exists());
+    absent(&store, "synced");
+    drop(store);
+    absent(&open(), "opened again");
+
+    let mut writer = FileWriter::start().unwrap();
+    writer.enable_journal(&home, &home.join("world"));
+    let mut store = open();
+    put(&store);
+    blocking::commit(&store).unwrap();
+    store.staging =
+        journal::Staging::new(store.clone(), &writer, &dir, "minecraft:overworld").unwrap();
+    blocking::run(&store, delete());
+    assert!(external.exists());
+    absent(&store, "in the journal");
+    assert!(writer.publish_now());
+    absent(&store, "published");
+    assert!(!external.exists());
+
+    // Not deleted by anybody: the external file has lost its entry.
+    std::fs::write(&external, &big).unwrap();
+    assert!(store.confirm_missing(large).is_err());
+    assert_eq!(std::fs::read(&external).unwrap(), big);
+    let read = blocking::get(&store, &[key(kept)]).pop().unwrap().unwrap();
+    assert_eq!(read, Some(record(kept, 1)));
+    drop(store);
+    pool.shutdown();
+    soulshale_platform::fs::remove_dir_all(&home).unwrap();
+}
+
+/// A journal that a version before the rename to `.swr` left is replayed into the old files,
+/// which get their new names later; nothing is split over two files.
+#[test]
+fn an_old_journal_goes_into_the_old_files() {
+    use crate::{journal, writer::FileWriter};
+    use soulshale_platform::fs;
+    let base = temp_dir("journal-old-names");
+    let level = base.join("world");
+    let dir = level.join("dimensions/minecraft/overworld");
+    let region = dir.join("region");
+    let pool = IoPool::new(1).unwrap();
+    let store = || {
+        let (dir, pool) = (dir.clone(), pool.clone());
+        RegionStore::new(dir, WorldFormat::Soulshale, StoreSettings::default(), pool)
+    };
+    let (kept, saved, new) = (
+        ChunkPos::new(1, 0),
+        ChunkPos::new(0, 0),
+        ChunkPos::new(40, 0),
+    );
+    let first = store();
+    blocking::put(
+        &first,
+        vec![(key(kept), record(kept, 1)), (key(saved), record(saved, 1))],
+    );
+    blocking::commit(&first).unwrap();
+    drop(first);
+    let (now, before) = (region.join("r.0.0.swr"), region.join("r.0.0.vwr"));
+    fs::rename(&now, &before).unwrap();
+    // The journal waits, because the regions cannot be written.
+    let far = region.join("r.1.0.swr");
+    for blocked in [&now, &far] {
+        fs::create_dir(blocked).unwrap();
+    }
+    let mut writer = FileWriter::start().unwrap();
+    writer.enable_journal(&base, &level);
+    let mut staged = store();
+    staged.staging =
+        journal::Staging::new(staged.clone(), &writer, &dir, "minecraft:overworld").unwrap();
+    blocking::put(
+        &staged,
+        vec![(key(saved), record(saved, 2)), (key(new), record(new, 2))],
+    );
+    assert!(!writer.publish_now());
+    let redo = level.join("soulshale/transfer.redo");
+    let mut log = fs::read(&redo).unwrap();
+    assert_eq!(log.pop(), Some(2));
+    log.push(1);
+    fs::write(&redo, log).unwrap();
+    for blocked in [&now, &far] {
+        fs::remove_dir(blocked).unwrap();
+    }
+
+    journal::recover(&base, &level).unwrap();
+    assert!(!now.exists() && !far.exists());
+    fs::rename(&before, &now).unwrap();
+    fs::rename(far.with_extension("vwr"), &far).unwrap();
+    let read = blocking::get(&store(), &[key(kept), key(saved), key(new)]);
+    let read: Vec<_> = read.into_iter().map(|r| r.unwrap().unwrap()).collect();
+    assert_eq!(read, [record(kept, 1), record(saved, 2), record(new, 2)]);
+    pool.shutdown();
+    fs::remove_dir_all(&base).unwrap();
 }

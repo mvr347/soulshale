@@ -18,7 +18,8 @@ use soulshale_data::names;
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
 use soulshale_data::entity::ids;
 use soulshale_nbt::{Compound, Tag};
-use soulshale_world::entity::{Dimensions, EntityId, NetworkIds, NewEntity};
+use soulshale_world::entity::{Dimensions, EntityId, KindSet, NetworkIds, NewEntity};
+use std::sync::LazyLock;
 
 use super::living::{add_to_entity_by, with_host_from};
 use super::potion::{self, PotionContents};
@@ -26,6 +27,7 @@ use super::{EffectInstance, HurtKind, active};
 use crate::hook_events::{SplashSource, Splashed};
 use crate::hooks::codes::potion_water;
 use crate::item::ItemStack;
+use crate::level::particle_options;
 use crate::state::Entities;
 use crate::state::Level;
 use crate::state::context::Env;
@@ -33,6 +35,13 @@ use crate::state::context::MobContext;
 use crate::state::mob::world_action::WorldAction;
 
 pub use crate::state::effect::cloud::CloudData;
+
+/// `LivingEntity`, what potions and clouds look for: every kind of mob, and players. Clouds
+/// lying on each other do not list each other.
+static LIVING: LazyLock<KindSet> = LazyLock::new(|| {
+    let mobs = crate::mob_kind::Kind::ALL.iter().map(|k| k.type_id());
+    KindSet::of(&mobs.chain([ids::PLAYER]).collect::<Vec<_>>())
+});
 
 impl Default for CloudData {
     fn default() -> CloudData {
@@ -50,7 +59,7 @@ impl Default for CloudData {
             owner_uuid: None,
             contents: PotionContents::default(),
             duration_scale: 1.0,
-            dragon_breath: false,
+            custom_particle: None,
             victims: Vec::new(),
             custom_name: None,
         }
@@ -58,7 +67,7 @@ impl Default for CloudData {
 }
 
 impl CloudData {
-    /// `DATA_PARTICLE`: `entity_effect` in the opaque potion colour.
+    /// `DATA_PARTICLE` without a custom particle: `entity_effect` in the opaque potion colour.
     pub fn particle_color(&self) -> i32 {
         self.contents.color() | -16_777_216
     }
@@ -80,11 +89,12 @@ impl CloudData {
         {
             out.insert("CustomName", tag);
         }
-        if self.dragon_breath {
-            let mut p = Compound::new();
-            p.insert("type", Tag::String(names::item::DRAGON_BREATH.into()));
-            p.insert("power", Tag::Float(1.0));
-            out.insert("custom_particle", Tag::Compound(p));
+        if let Some(p) = self
+            .custom_particle
+            .as_deref()
+            .and_then(particle_options::to_nbt)
+        {
+            out.insert("custom_particle", p);
         }
         if let Some(uuid) = self.owner_uuid {
             out.insert("Owner", Tag::uuid(uuid));
@@ -97,8 +107,8 @@ impl CloudData {
         }
     }
 
-    /// Reads the `area_effect_cloud` entity NBT (`readAdditionalSaveData`); custom particles
-    /// other than the dragon's breath fall back to the potion colour.
+    /// Reads the `area_effect_cloud` entity NBT (`readAdditionalSaveData`); a custom
+    /// particle that does not read falls back to the potion colour.
     pub fn load(tag: &Compound) -> CloudData {
         let int = |key: &str, default: i32| {
             tag.get(key)
@@ -110,11 +120,10 @@ impl CloudData {
             Some(Tag::Float(f)) if f.is_finite() => *f,
             _ => default,
         };
-        let dragon_breath = matches!(
-            tag.get("custom_particle"),
-            Some(Tag::Compound(p))
-                if matches!(p.get("type"), Some(Tag::String(s)) if s == names::particle_type::DRAGON_BREATH)
-        );
+        let custom_particle = tag
+            .get("custom_particle")
+            .and_then(|p| particle_options::from_nbt(p).ok())
+            .map(Box::new);
         let contents = match tag.get("potion_contents") {
             Some(Tag::Compound(c)) => PotionContents::from_nbt(c),
             _ => PotionContents::default(),
@@ -136,7 +145,7 @@ impl CloudData {
                 .and_then(crate::entity_nbt::tag_component),
             contents,
             duration_scale: float("potion_duration_scale", 1.0).max(0.0),
-            dragon_breath,
+            custom_particle,
             victims: Vec::new(),
         }
     }
@@ -288,7 +297,7 @@ pub fn water_splash(
     if hurts || extinguishes || rehydrates {
         let center = b.center();
         let area = b.aabb.inflate(4.0, 2.0, 4.0);
-        ents.store.for_each_in(&area, false, |id| {
+        ents.store.for_each_of_kinds_in(&area, &LIVING, |id| {
             let near = ents
                 .store
                 .get(id)
@@ -390,14 +399,13 @@ fn linger(
     if listened {
         let hit = uuid_of(ents, b.entity);
         ents.unadded.push(cloud);
-        let fired =
-            crate::gameplay_actions::fire_split(level, ents, LINGERING_SPLASH, b.potion, |a| {
-                let a = a.other_of(ents, Some(cloud)).holder(hit);
-                match b.block {
-                    Some((pos, face)) => a.pos(pos).cause(face as u32).flags(1),
-                    None => a,
-                }
-            });
+        let fired = crate::gameplay_actions::fire(level, ents, LINGERING_SPLASH, b.potion, |a| {
+            let a = a.other_of(ents, Some(cloud)).holder(hit);
+            match b.block {
+                Some((pos, face)) => a.pos(pos).cause(face as u32).flags(1),
+                None => a,
+            }
+        });
         ents.unadded.pop();
         let cancelled = fired.is_some_and(|f| f.cancelled);
         let Some(filled) = ents.cloud(cloud).map(|c| c.contents.has_effects()) else {
@@ -511,7 +519,8 @@ fn splash(
     let effects = contents.all_effects();
     let area = potion_box.inflate(4.0, 2.0, 4.0);
     let mut targets = Vec::new();
-    ents.store.for_each_in(&area, false, |id| targets.push(id));
+    ents.store
+        .for_each_of_kinds_in(&area, &LIVING, |id| targets.push(id));
     let margin = f64::from(b.margin);
     let mut affected = Vec::new();
     for id in targets {
@@ -684,7 +693,7 @@ pub fn spawn_cloud(
 /// The area effect cloud `id` of [`make_cloud`] joins the world.
 fn add_cloud(ents: &mut Entities, level: Option<&crate::state::Level>, id: EntityId) {
     let parent = ents.cloud(id).and_then(|c| c.owner_uuid).unwrap_or(0);
-    crate::gameplay_actions::added_to_world(ents, id);
+    crate::gameplay_actions::added_to_world(level, ents, id);
     ents.spawned(
         level,
         id,
@@ -786,7 +795,8 @@ pub fn tick(
         return;
     };
     let mut targets = Vec::new();
-    ents.store.for_each_in(&area, false, |t| targets.push(t));
+    ents.store
+        .for_each_of_kinds_in(&area, &LIVING, |t| targets.push(t));
     let pass = Pass {
         id,
         owner,

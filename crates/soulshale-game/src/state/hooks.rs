@@ -1,5 +1,5 @@
 use crate::event::{Death, Dying, Event, FishCatch, GoalAction, GoalMob, PhysicsEntry, codes};
-use crate::event::{EventKind, item_snbt};
+use crate::event::{EventKind, event_item};
 use crate::state::callback::{World, WorldTypes};
 use soulshale_base::BlockPos;
 use soulshale_data::block::BlockState;
@@ -486,6 +486,11 @@ pub trait GameHooks<C: WorldTypes = World>: Sync {
     /// (the player whose packets are handled).
     fn safe_point(&self, _level: &mut C::Level, _held: Option<u128>) {}
 
+    /// An apply point between two entities of an explosion: as [`Self::safe_point`], and the
+    /// writes move and remove entities at once ([`LentWrites::Released`]), except `held`, which
+    /// exploded. Does nothing while the plugins' writes apply (one of them made the explosion).
+    fn turn_point(&self, _level: &mut C::Level, _held: u128) {}
+
     /// Runs `run`, a turn of a synchronous chunk load of `level`: it runs a chunk job on this
     /// thread or answers the threads that run them. Generator code in these jobs (generators,
     /// populators, structure events) reaches `level` meanwhile, in the middle of the step that
@@ -746,7 +751,7 @@ pub trait GameHooks<C: WorldTypes = World>: Sync {
             source: catch.caught,
             flags: catch.hand,
             value: i64::from(catch.experience),
-            item: catch.item.as_ref().map(item_snbt).unwrap_or_default(),
+            item: catch.item.as_ref().map(event_item).unwrap_or_default(),
             ..Event::new(EventKind::PlayerFish)
         };
         self.event(world, &mut ev);

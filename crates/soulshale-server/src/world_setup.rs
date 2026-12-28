@@ -16,6 +16,7 @@ use std::sync::Arc;
 use soulshale_chunk::slots::{
     BuiltInChanges, ChunkGenerator, ChunkGeneratorProvider, FlatGenerator, WorldInfo,
 };
+use soulshale_data::registry::qualify;
 use soulshale_datapack::LoadedPacks;
 use soulshale_storage::OldChunks;
 use soulshale_worldgen::settings::NoiseGeneratorSettings;
@@ -23,7 +24,8 @@ use soulshale_worldgen::{DimensionSpec, TerrainGenerator, VanillaChunkGenerator}
 
 mod debug_generator;
 mod executor;
-mod flat_settings;
+pub(crate) mod flat_settings;
+mod inline_types;
 mod spawn_table;
 use crate::server::StartError;
 use debug_generator::DebugGenerator;
@@ -99,13 +101,19 @@ pub(crate) struct WorldGen {
     pub(crate) bonus_chest: bool,
     /// The dimensions in Vanilla's order (`WorldDimensions.keysInOrder`).
     stems: Vec<Stem>,
+    /// The heights checked against the stored chunks.
+    checked: Vec<inline_types::Checked>,
 }
 
 /// One dimension (`LevelStem`): its key, its dimension type and its generator JSON.
 #[derive(Debug, Clone)]
 struct Stem {
     id: String,
+    /// The key of the dimension type.
     kind: String,
+    /// A dimension type written into the dimension itself, until it has a key
+    /// ([`WorldGen::name_types`]); `kind` is the dimension's own key meanwhile.
+    inline_type: Option<serde_json::Value>,
     generator: Option<serde_json::Value>,
     /// Whether `generator` was NBT, where booleans are numbers (else a data pack's JSON).
     saved: bool,
@@ -116,16 +124,15 @@ struct Stem {
 }
 
 impl Stem {
-    /// A stem from its JSON (`{"type": ..., "generator": ...}`); a type given inline is taken
-    /// as the dimension's own key.
+    /// A stem from its JSON (`{"type": ..., "generator": ...}`).
     fn from_json(id: &str, json: &serde_json::Value) -> Stem {
         Stem {
             id: id.to_owned(),
             kind: json
                 .get("type")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or(id)
-                .to_owned(),
+                .map_or_else(|| id.to_owned(), |t| qualify(t).into_owned()),
+            inline_type: json.get("type").filter(|t| t.is_object()).cloned(),
             generator: json.get("generator").cloned(),
             saved: false,
             seed: None,
@@ -148,6 +155,30 @@ impl WorldGen {
         Ok(None)
     }
 
+    /// Gives the dimension `from` in the settings [`WorldGen::load`] finds in `level_dir` the key
+    /// `to`; nothing without it.
+    pub(crate) fn rename_dimension(level_dir: &Path, from: &str, to: &str) -> std::io::Result<()> {
+        use soulshale_nbt::Tag;
+        use soulshale_storage::files;
+        let overworld = soulshale_storage::dimension_dir(level_dir, names::dimension::OVERWORLD);
+        for dir in [level_dir, overworld.as_path()] {
+            let path = soulshale_storage::saved_data_path(dir, WORLD_GEN_SETTINGS);
+            let Some(mut root) = files::read_saved_nbt(&path)? else {
+                continue;
+            };
+            if let Some(Tag::Compound(data)) = root.get_mut("data")
+                && let Some(Tag::Compound(dimensions)) = data.get_mut("dimensions")
+                && let Some(stem) = dimensions.remove(from)
+            {
+                dimensions.insert(to, stem);
+                files::write_gzip_nbt(&path, &root, false)?;
+                files::sync_parent(&path)?;
+            }
+            return Ok(());
+        }
+        Ok(())
+    }
+
     /// No saved settings: seed 0, no saved dimensions.
     pub(crate) fn empty() -> Self {
         Self {
@@ -155,6 +186,7 @@ impl WorldGen {
             generate_structures: true,
             bonus_chest: false,
             stems: Vec::new(),
+            checked: Vec::new(),
         }
     }
 
@@ -180,6 +212,7 @@ impl WorldGen {
                 self.stems.push(Stem {
                     id: id.to_owned(),
                     kind: id.to_owned(),
+                    inline_type: None,
                     generator: None,
                     saved: false,
                     seed: None,
@@ -197,11 +230,16 @@ impl WorldGen {
         self
     }
 
-    /// The dimensions the server loads, in tick order.
-    pub(crate) fn dimensions(&self, packs: Option<&LoadedPacks>) -> crate::dimensions::Dimensions {
+    /// The dimensions of the world without the `closed` ones, in tick order.
+    pub(crate) fn dimensions(
+        &self,
+        packs: Option<&LoadedPacks>,
+        closed: &[&str],
+    ) -> crate::dimensions::Dimensions {
         crate::dimensions::Dimensions::new(
             self.stems
                 .iter()
+                .filter(|s| !closed.contains(&s.id.as_str()))
                 .map(|s| (s.id.clone(), s.kind.clone(), s.seed.unwrap_or(self.seed)))
                 .collect(),
             packs,
@@ -229,7 +267,7 @@ impl WorldGen {
             "" | "default" | names::dispense_behavior::DEFAULT => {
                 names::worldgen::world_preset::NORMAL.to_owned()
             }
-            name => soulshale_data::registry::qualify(name).into_owned(),
+            name => qualify(name).into_owned(),
         };
         let dimensions = packs
             .and_then(|p| p.registry(names::registry::WORLDGEN_WORLD_PRESET))
@@ -243,12 +281,13 @@ impl WorldGen {
                 generate_structures: properties.generate_structures,
                 bonus_chest,
                 stems: Vec::new(),
+                checked: Vec::new(),
             }
             .bake(packs));
         };
         let mut dimensions = dimensions;
         if preset == names::worldgen::world_preset::FLAT
-            && let Some(generator) = flat_settings::flat_generator(&generator_settings, &|r, id| {
+            && let Some(generator) = flat_settings::lenient(&generator_settings, &|r, id| {
                 flat_settings::registry_has(packs, r, id)
             })
             && let Some(serde_json::Value::Object(overworld)) =
@@ -376,10 +415,12 @@ impl WorldGen {
                     log::error!("Skipping the dimension {key:?} of the world: not a valid key");
                     continue;
                 }
-                stems.push(Stem {
-                    saved: true,
-                    ..Stem::from_json(key, &nbt_to_json(stem))
-                });
+                let mut read = Stem::from_json(key, &nbt_to_json(stem));
+                read.saved = true;
+                if let Some(inline) = &mut read.inline_type {
+                    inline_types::restore_booleans(inline);
+                }
+                stems.push(read);
             }
         }
         // Vanilla reads a missing or non-numeric value as `true`.
@@ -389,6 +430,7 @@ impl WorldGen {
             generate_structures,
             bonus_chest: data.get_bool_or("bonus_chest", false),
             stems,
+            checked: Vec::new(),
         }
     }
 
@@ -416,10 +458,7 @@ impl WorldGen {
                 .generator(dimension)
                 .and_then(|g| g.get("type")?.as_str())
                 .unwrap_or(names::worldgen::chunk_generator::FLAT);
-            (
-                dimension.to_owned(),
-                soulshale_data::registry::qualify(generator).into_owned(),
-            )
+            (dimension.to_owned(), qualify(generator).into_owned())
         }))
     }
 
@@ -518,9 +557,7 @@ impl WorldGen {
     pub(crate) fn has_flat_generator(&self, dimension: &str) -> bool {
         self.generator(dimension)
             .and_then(|g| g.get("type")?.as_str())
-            .is_some_and(|t| {
-                soulshale_data::registry::qualify(t) == names::worldgen::chunk_generator::FLAT
-            })
+            .is_some_and(|t| qualify(t) == names::worldgen::chunk_generator::FLAT)
     }
 
     /// Whether a dimension uses no noise generator (`is_flat` of the login packet).
@@ -590,10 +627,22 @@ impl BuiltInGenerators {
     }
 }
 
+/// Makes the terrain of another seed (`None`: the world's) with a plugin's changes (`None`: the
+/// world's), for chunks generated apart from the world.
+type OtherTables = Box<
+    dyn Fn(
+            Option<i64>,
+            Option<&BuiltInChanges>,
+        ) -> Result<TerrainGenerator, soulshale_worldgen::Error>
+        + Send
+        + Sync,
+>;
+
 /// What is slow to make of a world's generator. It needs neither the world nor the server's thread.
 enum Made {
     Terrain {
         terrain: soulshale_worldgen::SharedTerrain,
+        other_tables: OtherTables,
         structures: bool,
     },
     /// Another generator, which is quick to make.
@@ -664,17 +713,17 @@ impl BuiltInGenerators {
         let height = i32::try_from(world.height).map_err(|e| e.to_string())?;
         // Validate the packs while opening the world can still fail. After a memory release
         // the generator rebuilds from the same registries.
-        let terrain = {
+        let build = {
             let (packs, biome_source) = (Arc::clone(packs), biome_source.clone());
-            let (seed, dimension) = (world_gen.seed_of(&world.dimension), world.dimension.clone());
+            let dimension = world.dimension.clone();
             let parts = Arc::clone(&self.parts);
-            let feature_seed = self.config.world_rules(&dimension).generation.feature_seed;
             let dense_chunks = self.dense_chunks;
             let cache_shift = self.worldgen_cache_shift;
             let java_math = self.java_math.clone();
             let changes = changes.clone();
             let settings_were_nbt = world_gen.settings_were_nbt(&world.dimension);
-            soulshale_worldgen::SharedTerrain::rebuildable(move || {
+            Arc::new(move |seed, feature_seed, other: Option<&BuiltInChanges>| {
+                let changes = other.unwrap_or(&changes);
                 let started = soulshale_platform::time::now();
                 let spec = DimensionSpec {
                     noise_settings: noise_settings.as_str().unwrap_or_default(),
@@ -705,22 +754,25 @@ impl BuiltInGenerators {
                     started.elapsed()
                 );
                 if let Ok(t) = &mut terrain
-                    && let Err(e) = apply_feature_rules(t, &packs, &changes)
+                    && let Err(e) = apply_feature_rules(t, &packs, changes)
                 {
                     terrain = Err(e);
                 }
                 if let Ok(terrain) = &mut terrain {
                     terrain.limit_dense_chunks(dense_chunks);
                     terrain.shrink_caches(cache_shift);
-                    let seed = &terrain.features().feature_seed;
-                    seed.store(feature_seed, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(oracle) = &java_math {
-                        let _ = terrain.features().env.java_math.set(Arc::clone(oracle));
-                    }
+                    set_feature_values(terrain, feature_seed, java_math.as_ref());
                 }
                 terrain
             })
-            .map_err(|e| format!("cannot load world generation data: {e}"))?
+        };
+        let seed = world_gen.seed_of(&world.dimension);
+        let rules = self.config.world_rules(&world.dimension);
+        let feature_seed = rules.generation.feature_seed;
+        let terrain = {
+            let build = Arc::clone(&build);
+            soulshale_worldgen::SharedTerrain::rebuildable(move || build(seed, feature_seed, None))
+                .map_err(|e| format!("cannot load world generation data: {e}"))?
         };
         let key = soulshale_worldgen::memo_key(
             packs,
@@ -736,21 +788,28 @@ impl BuiltInGenerators {
         }
         Ok(Made::Terrain {
             terrain,
+            // The world's feature seed belongs to its own seed only.
+            other_tables: Box::new(move |other, changes| match other {
+                Some(other) => build(other, 0, changes),
+                None => build(seed, feature_seed, changes),
+            }),
             structures: world_gen.generate_structures,
         })
     }
 
     /// The generator of `world` from what [`BuiltInGenerators::make`] made.
     fn finish(&self, world: &WorldInfo, made: Made) -> Arc<dyn ChunkGenerator> {
-        let (terrain, structures) = match made {
+        let (terrain, other_tables, structures) = match made {
             Made::Terrain {
                 terrain,
+                other_tables,
                 structures,
-            } => (terrain, structures),
+            } => (terrain, other_tables, structures),
             Made::Other(generator) => return generator,
         };
-        let generator =
-            VanillaChunkGenerator::new(terrain, world.clone()).with_structures(structures);
+        let generator = VanillaChunkGenerator::new(terrain, world.clone())
+            .with_structures(structures)
+            .with_other_tables(other_tables);
         self.created
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -855,6 +914,20 @@ impl ChunkGeneratorProvider for MadeAhead {
         changes: &BuiltInChanges,
     ) -> Result<Arc<dyn ChunkGenerator>, String> {
         self.built_in.create_with(world, changes)
+    }
+}
+
+/// Sets the seed the features of a new generator use, and Java's math for their placement.
+fn set_feature_values(
+    terrain: &TerrainGenerator,
+    feature_seed: i64,
+    java_math: Option<&Arc<dyn soulshale_base::jmath::MathOracle>>,
+) {
+    let features = terrain.features();
+    let seed = &features.feature_seed;
+    seed.store(feature_seed, std::sync::atomic::Ordering::Relaxed);
+    if let Some(oracle) = java_math {
+        let _ = features.env.java_math.set(Arc::clone(oracle));
     }
 }
 

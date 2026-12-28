@@ -46,7 +46,10 @@ impl LootTables {
             }
             let data = root.join("data");
             let Ok(dir) = soulshale_datapack::files::read_dir(&data) else {
-                log::warn!("loot tables: {} has no data directory", root.display());
+                // A pack may have no data, like Vanilla's `minecart_improvements`.
+                if !soulshale_datapack::files::is_file(&root.join("pack.mcmeta")) {
+                    log::warn!("loot tables: {} has no data directory", root.display());
+                }
                 continue;
             };
             let mut namespaces: Vec<(String, PathBuf)> = dir

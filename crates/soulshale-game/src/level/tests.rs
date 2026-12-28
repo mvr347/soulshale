@@ -19,8 +19,8 @@ use soulshale_block::StateExt;
 use soulshale_chunk::ProtoChunk;
 use soulshale_chunk::light::ChunkLight;
 use soulshale_chunk::slots::{
-    ChunkGenerator, ChunkStatus, FlatGenerator, LightEngine, Neighbours, NullCodec, NullStore,
-    WorldInfo,
+    ChunkCodec, ChunkGenerator, ChunkStatus, ChunkStore, FlatGenerator, LightEngine, Neighbours,
+    NullCodec, NullStore, WorldInfo,
 };
 use soulshale_data::block::{BlockState, ids};
 use soulshale_world::chunks::{
@@ -82,6 +82,23 @@ pub(super) fn level_on(
     generator: impl FnOnce(&WorldInfo) -> Arc<dyn ChunkGenerator>,
     executor: Arc<dyn Executor>,
 ) -> Level {
+    level_stored(
+        behaviours,
+        generator,
+        executor,
+        Arc::new(NullStore),
+        Arc::new(NullCodec),
+    )
+}
+
+/// [`level_on`] whose chunks are saved in `store`.
+pub(super) fn level_stored(
+    behaviours: Behaviours,
+    generator: impl FnOnce(&WorldInfo) -> Arc<dyn ChunkGenerator>,
+    executor: Arc<dyn Executor>,
+    store: Arc<dyn ChunkStore>,
+    codec: Arc<dyn ChunkCodec>,
+) -> Level {
     soulshale_chunk::facts::install_vanilla(&[], &[], 1);
     install_tags();
     let info = WorldInfo {
@@ -96,8 +113,8 @@ pub(super) fn level_on(
         air: BlockState::AIR.0,
     };
     let slots = ChunkSlots {
-        store: Arc::new(NullStore),
-        codec: Arc::new(NullCodec),
+        store,
+        codec,
         generator: generator(&info),
         light: Arc::new(NoLight),
         executor,
@@ -1251,6 +1268,8 @@ fn section_write_keeps_block_entity_nbt() {
 mod damagers;
 
 mod event_names;
+
+mod explosion_ignores_tests;
 
 mod hook_reads;
 /// Containers with a loot table: what stays of it once it was rolled.

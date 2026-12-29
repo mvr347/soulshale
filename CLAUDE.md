@@ -1,0 +1,11 @@
+# Notes for Claude on the fork
+
+Rules of the upstream project are in `AGENTS.md`. Below: what already went wrong here.
+
+## Lessons
+
+- **A failed account lookup in hybrid mode must refuse the login (2026-12-29).** `is_premium_username` answered `false` on any HTTP error, so during an outage or a
+  rate limit of the account service anybody could join offline under a premium name. A security check that cannot run answers "unknown", never "no".
+- **Hybrid mode is not offline mode for names (2026-12-29).** `/ban`, `/op`, `/whitelist` and plugin profile lookups gave the offline UUID to a premium name the
+  server had not seen, so the ban did nothing. Code that turns a name into a UUID checks `Roster::hybrid_auth` next to `online_mode`.
+- **A cache keyed by client input needs a hard size limit**: dropping only expired entries does not bound it.

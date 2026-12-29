@@ -29,6 +29,9 @@ pub struct Roster {
     /// Whether names belong to Minecraft accounts: `online-mode`, or a proxy whose players
     /// are checked (`proxy.online-mode`).
     pub online_mode: bool,
+    /// `hybrid-auth` without `online-mode`: a name that is an account's has that account's
+    /// UUID, every other name its offline UUID.
+    pub hybrid_auth: bool,
     /// Account names in commands of players without operator rights.
     pub lookups: soulshale_net::profiles::PlayerLookup,
     /// `force-gamemode`.

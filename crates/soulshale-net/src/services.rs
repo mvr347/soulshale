@@ -4,6 +4,8 @@
 use soulshale_platform::http;
 use std::time::Duration;
 
+use crate::profiles::{Fetched, Mojang, ProfileSource as _};
+
 /// Where Vanilla's authlib fetches the services key set.
 pub const PUBLIC_KEYS_URL: &str = "https://api.minecraftservices.com/publickeys";
 
@@ -38,26 +40,17 @@ pub(crate) fn parse_lookup(body: &str) -> Option<(u128, String)> {
     account_name(found).then(|| (id.0, found.to_owned()))
 }
 
-/// `ProfileRepository.findProfileByName`: the UUID and the name as the account spells it;
-/// `None` when no account has the name or the service does not answer within `timeout`.
+/// [`lookup_account`] for callers that treat "no answer" like "no such account".
 pub fn lookup_profile(name: &str, timeout: Duration) -> Option<(u128, String)> {
-    if !account_name(name) {
-        return None;
+    match lookup_account(name, timeout) {
+        Fetched::Found(found) => Some(found),
+        Fetched::Missing | Fetched::Unavailable | Fetched::Limited => None,
     }
-    let client = http::Client::new(&http::Config {
-        timeout: Some(timeout),
-        any_status: true,
-        ..http::Config::default()
-    });
-    let response = client
-        .get(format!("{PROFILE_LOOKUP_URL}{name}"))
-        .call()
-        .ok()?;
-    if response.status() != 200 {
-        return None;
-    }
-    let body = response.read_to_string(16 * 1024).ok()?;
-    parse_lookup(&body)
+}
+
+/// The UUID and the account's spelling of a name, from the account service (not cached).
+pub fn lookup_account(name: &str, timeout: Duration) -> Fetched<(u128, String)> {
+    Mojang::with_timeout(timeout).by_name(name)
 }
 
 /// Parses the key set JSON.

@@ -113,13 +113,16 @@ pub(super) fn lookup_profile(
                 (p.uuid.0, Some(p.name))
             } else if let Some((id, spelled)) = roster.access.find_name(name) {
                 (id, Some(spelled))
-            } else if !online_mode {
+            } else if !online_mode && !roster.hybrid_auth {
                 (Uuid::offline(name).0, Some(name.to_owned()))
             } else {
                 match lookups.by_name(name, cached) {
                     Fetched::Found((id, spelled)) => {
                         roster.access.remember_user(id, &spelled);
                         (id, Some(spelled))
+                    }
+                    Fetched::Missing if roster.hybrid_auth => {
+                        (Uuid::offline(name).0, Some(name.to_owned()))
                     }
                     Fetched::Unavailable if cached => {
                         return Err(Error::not_found("the server does not know that name"));

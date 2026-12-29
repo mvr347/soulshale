@@ -150,8 +150,10 @@ pub trait Authenticator: Send + Sync + 'static {
     fn prepare(&self) {}
 
     /// Checks whether `name` is a registered Mojang/Minecraft account (for hybrid mode).
-    fn is_premium_username(&self, _name: &str) -> bool {
-        false
+    /// `None` if the account service did not answer: the login must then be refused, or
+    /// anybody could join under an account's name while the service is down.
+    fn is_premium_username(&self, _name: &str) -> Option<bool> {
+        Some(false)
     }
 }
 
@@ -162,6 +164,11 @@ const WARM_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long a username's premium-status lookup is cached.
 const USERNAME_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// Cached premium-status answers at most: names come from clients.
+const USERNAME_CACHE_SIZE: usize = 4096;
+
+/// `lowercase_name -> (is_premium, expires_at)`.
+type UsernameCache = std::collections::HashMap<String, (bool, soulshale_platform::time::Instant)>;
 
 /// Mojang's session server.
 #[derive(Debug)]
@@ -170,10 +177,8 @@ pub struct SessionServer {
     client: soulshale_platform::http::Client,
     /// When the last request to the session server ended.
     last_used: std::sync::Mutex<Option<soulshale_platform::time::Instant>>,
-    /// Cached `lowercase_name -> (is_premium, expires_at)` for hybrid mode.
-    username_cache: std::sync::Mutex<
-        std::collections::HashMap<String, (bool, soulshale_platform::time::Instant)>,
-    >,
+    /// Cached premium status for hybrid mode.
+    username_cache: std::sync::Mutex<UsernameCache>,
 }
 
 impl SessionServer {
@@ -247,7 +252,11 @@ impl Authenticator for SessionServer {
         self.touch();
     }
 
-    fn is_premium_username(&self, name: &str) -> bool {
+    fn is_premium_username(&self, name: &str) -> Option<bool> {
+        // No account can have such a name: nothing to ask.
+        if !crate::services::account_name(name) {
+            return Some(false);
+        }
         let key = name.to_ascii_lowercase();
         let now = soulshale_platform::time::now();
         {
@@ -258,30 +267,46 @@ impl Authenticator for SessionServer {
             if let Some(&(premium, expires)) = cache.get(&key)
                 && now < expires
             {
-                return premium;
+                return Some(premium);
             }
         }
-        let url = format!("https://api.minecraftservices.com/minecraft/profile/lookup/name/{key}");
-        let Ok(resp) = self.client.get(&url).call() else {
-            return false;
-        };
+        let url = format!("{}{key}", crate::services::PROFILE_LOOKUP_URL);
+        let resp = self.client.get(&url).call().ok()?;
         let premium = match resp.status() {
             200 => true,
             204 | 404 => false,
-            _ => return false,
+            _ => return None,
         };
-        let mut cache = self
-            .username_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.len() >= 4096 {
-            cache.retain(|_, (_, exp)| *exp > now);
-        }
         if let Some(expires) = now.checked_add(USERNAME_CACHE_TTL) {
-            cache.insert(key, (premium, expires));
+            let mut cache = self
+                .username_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            remember(&mut cache, key, (premium, expires), now);
         }
-        premium
+        Some(premium)
     }
+}
+
+/// Keeps at most [`USERNAME_CACHE_SIZE`] names: expired ones go first, then the oldest.
+fn remember(
+    cache: &mut UsernameCache,
+    key: String,
+    value: (bool, soulshale_platform::time::Instant),
+    now: soulshale_platform::time::Instant,
+) {
+    if cache.len() >= USERNAME_CACHE_SIZE && !cache.contains_key(&key) {
+        cache.retain(|_, (_, expires)| *expires > now);
+        if cache.len() >= USERNAME_CACHE_SIZE
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, (_, expires))| *expires)
+                .map(|(name, _)| name.clone())
+        {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(key, value);
 }
 
 /// Parses the session server's profile JSON with the protocol's limits.
@@ -432,5 +457,23 @@ mod tests {
         );
         assert!(changed_profile(&long, &current).is_none());
         assert!(changed_profile("not json", &current).is_none());
+    }
+}
+
+#[cfg(test)]
+mod username_cache_tests {
+    use super::*;
+
+    #[test]
+    fn the_cache_of_names_stays_bounded() {
+        let now = soulshale_platform::time::now();
+        let mut cache = UsernameCache::new();
+        for n in 0..USERNAME_CACHE_SIZE + 10 {
+            let expires = now + std::time::Duration::from_secs(u64::try_from(n).unwrap_or(0) + 1);
+            remember(&mut cache, format!("name{n}"), (false, expires), now);
+        }
+        assert_eq!(cache.len(), USERNAME_CACHE_SIZE);
+        assert!(!cache.contains_key("name0"), "the oldest went");
+        assert!(cache.contains_key(&format!("name{}", USERNAME_CACHE_SIZE + 9)));
     }
 }

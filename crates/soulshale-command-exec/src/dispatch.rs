@@ -7,6 +7,7 @@ use soulshale_command::selector::EntitySelector;
 use soulshale_command::values::Anchor;
 use soulshale_command::{GameProfileArg, Message, Parsed, Source as _};
 use soulshale_game::player::ChatMessage;
+use soulshale_net::profiles::Fetched;
 use soulshale_protocol::packets::play::clientbound::{LookAtEntity, PlayerLookAt};
 use soulshale_protocol::text::Component;
 
@@ -95,35 +96,44 @@ pub fn profiles_of(
                     .find_name(name)
                     .map(|(uuid, name)| Profile { uuid, name })
             };
-            // `nameToIdCache().get`: the account service in online mode (and the name is known
-            // from then on), else the offline UUID.
-            let looked_up = || {
-                if global.roster.online_mode {
-                    // Vanilla's commands that take such names need operator rights; a plugin's
-                    // command may be open to everybody, who must not hold the server up.
-                    let (uuid, name) = if source.level >= OPERATOR_LEVEL {
-                        soulshale_net::services::lookup_profile(
-                            name,
-                            std::time::Duration::from_secs(5),
-                        )
-                    } else {
-                        global.roster.lookups.by_name(name)
-                    }?;
-                    global.roster.access.remember_user(uuid, &name);
-                    Some(Profile { uuid, name })
-                } else {
-                    Some(Profile {
-                        uuid: soulshale_protocol::types::Uuid::offline(name).0,
-                        name: name.clone(),
-                    })
-                }
-            };
+            // `nameToIdCache().get`: the account service in online mode and in hybrid mode
+            // (and the name is known from then on), else the offline UUID.
+            let looked_up = || looked_up(env, source, name);
             online
                 .or_else(known)
                 .or_else(looked_up)
                 .map(|p| vec![p])
                 .ok_or_else(|| CommandError::new("argument.player.unknown", vec![]))
         }
+    }
+}
+
+/// The profile of a name no player or list has.
+fn looked_up(env: &Env<'_>, source: &CommandSource, name: &str) -> Option<Profile> {
+    let roster = &env.global.roster;
+    let offline = || Profile {
+        uuid: soulshale_protocol::types::Uuid::offline(name).0,
+        name: name.to_owned(),
+    };
+    if !roster.online_mode && !roster.hybrid_auth {
+        return Some(offline());
+    }
+    // Vanilla's commands that take such names need operator rights; a plugin's command may be
+    // open to everybody, who must not hold the server up.
+    let found = if source.level >= OPERATOR_LEVEL {
+        soulshale_net::services::lookup_account(name, std::time::Duration::from_secs(5))
+    } else {
+        roster.lookups.find(name)
+    };
+    match found {
+        Fetched::Found((uuid, name)) => {
+            roster.access.remember_user(uuid, &name);
+            Some(Profile { uuid, name })
+        }
+        // In hybrid mode a name without an account joins offline. Without an answer the name
+        // stays unknown: a ban of the wrong UUID would look done and do nothing.
+        Fetched::Missing if roster.hybrid_auth => Some(offline()),
+        Fetched::Missing | Fetched::Unavailable | Fetched::Limited => None,
     }
 }
 

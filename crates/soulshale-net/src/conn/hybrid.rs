@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use tokio::time::Instant;
 
-use super::{Conn, End, Result};
+use super::{Conn, End, Result, kick};
+use soulshale_protocol::text::Component;
 use soulshale_protocol::types::GameProfile;
 
 use crate::Shared;
@@ -31,11 +32,18 @@ impl Conn {
             None => acquire.await,
         }
         .map_err(|_| End::Closed(None))?;
-        Ok(
-            tokio::task::spawn_blocking(move || auth.is_premium_username(&name))
-                .await
-                .unwrap_or(false),
-        )
+        // No answer from the account service refuses the login: letting the name in offline
+        // would hand an account's name to whoever asks during an outage.
+        tokio::task::spawn_blocking(move || auth.is_premium_username(&name))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                kick(Component::translatable(
+                    "multiplayer.disconnect.authservers_down",
+                    vec![],
+                ))
+            })
     }
 
     /// The encrypted login of a name that goes through the session server: the legacy one for

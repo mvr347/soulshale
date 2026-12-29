@@ -65,7 +65,7 @@ impl Default for Mojang {
 
 impl Mojang {
     /// Waits at most `timeout` for an answer.
-    fn with_timeout(timeout: Duration) -> Self {
+    pub(crate) fn with_timeout(timeout: Duration) -> Self {
         Self {
             client: OnceLock::new(),
             timeout,
@@ -278,6 +278,14 @@ impl PlayerLookup {
 
     /// The UUID and the account's spelling of a name.
     pub fn by_name(&self, name: &str) -> Option<(u128, String)> {
+        match self.find(name) {
+            Fetched::Found(found) => Some(found),
+            _ => None,
+        }
+    }
+
+    /// [`Self::by_name`] that tells "no such account" from "no answer".
+    pub fn find(&self, name: &str) -> Fetched<(u128, String)> {
         let started = soulshale_platform::time::now();
         let mut waited = self.waited.lock().unwrap_or_else(PoisonError::into_inner);
         if started.saturating_duration_since(waited.0) >= PLAYER_WINDOW {
@@ -285,10 +293,7 @@ impl PlayerLookup {
         }
         let found = self.lookup.by_name(name, waited.1 >= PLAYER_WAIT);
         waited.1 = waited.1.saturating_add(started.elapsed());
-        match found {
-            Fetched::Found(found) => Some(found),
-            _ => None,
-        }
+        found
     }
 }
 

@@ -898,6 +898,21 @@ struct GlobalParts<'a> {
 /// The shared random sequences of the worlds and `/random`.
 type RandomSequences = Arc<std::sync::Mutex<soulshale_game::random_sequences::RandomSequences>>;
 
+/// The operators, whitelist and bans.
+fn load_access(
+    dir: &std::path::Path,
+    writer: FileWriter,
+    config: &Config,
+) -> crate::access::Access {
+    crate::access::Access::load(
+        dir,
+        writer,
+        config.properties.white_list,
+        config.properties.op_permission_level,
+        config.properties.enforce_whitelist,
+    )
+}
+
 /// Builds the commands, the game data and the level state, and [`Global`] of them, and loads
 /// the game systems; also its clock and the random sequences. Registry loading errors of the
 /// data packs stop the start, like Vanilla's.
@@ -959,17 +974,12 @@ fn new_global(
         roster: crate::global::Roster {
             players: PlayerList::new(max_players),
             logins: soulshale_server_state::logins::Logins::default(),
-            access: crate::access::Access::load(
-                dir,
-                env.writer.clone(),
-                config.properties.white_list,
-                config.properties.op_permission_level,
-                config.properties.enforce_whitelist,
-            ),
+            access: load_access(dir, env.writer.clone(), config),
             network_ids: Arc::new(NetworkIds::new()),
             chat: parts.chat,
             chat_types: parts.chat_types,
             online_mode: config.players_have_accounts(),
+            hybrid_auth: !config.players_have_accounts() && config.server.security.hybrid_auth,
             lookups: soulshale_net::profiles::PlayerLookup::default(),
             force_game_mode: config.properties.force_gamemode,
         },

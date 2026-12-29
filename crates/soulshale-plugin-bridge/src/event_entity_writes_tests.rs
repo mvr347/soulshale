@@ -760,3 +760,51 @@ fn plugins_set_motions_above_ten() {
         }
     }
 }
+
+/// `Player.hasCooldown` in `PlayerInteractEvent`: the clicking player's data is out of the level
+/// while its packet is handled, and the cooldown is read from the lent data.
+#[test]
+fn acting_players_read_their_item_cooldowns() {
+    use soulshale_game::hooks::{LentAttributes, SeenConnection};
+    use soulshale_game::player::PlayerData;
+    use soulshale_plugin_host::api::PlayersRead;
+    use soulshale_world::entity::Rotation;
+
+    let mut level = crate::test_level::flat_level();
+    let ids = std::sync::Arc::clone(level.network_ids_arc());
+    let me = level.entities.spawn_player(
+        &ids,
+        1,
+        soulshale_base::Vec3::ZERO,
+        Rotation::default(),
+        PlayerData::placeholder(),
+    );
+    let row = level.entities.player_row(me).expect("row");
+    let mut players = level.entities.lend_players();
+    let data = players.get_mut(row).expect("player");
+    let sink = std::sync::Arc::clone(&data.connection.sink);
+    data.survival
+        .cooldowns
+        .add_group("minecraft:compass", 10, sink.as_ref());
+    let lent = LentAttributes {
+        uuid: 1,
+        own: &data.survival.effects.modifiers,
+        equipment: &data.survival.equipment_modifiers,
+        survival: &data.survival,
+        game_mode: data.game_mode,
+        selected: data.inventory.selected,
+        on_ground: None,
+        connection: SeenConnection::new(&data.connection, data.survival.flying),
+        stats: None,
+    };
+    let stacks = crate::items::Stacks::default();
+    let world = HookWorld {
+        level: Some(&level),
+        ..HookWorld::NONE
+    }
+    .with_attributes(Some(lent));
+    let view = LevelView::new(world, 0, 0, &stacks);
+    let left = view.cooldown(Uuid::from_u128(1), "compass");
+    assert_eq!(left.map_err(|e| e.code), Ok(10));
+    level.entities.restore_players(players);
+}

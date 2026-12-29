@@ -361,14 +361,17 @@ pub(super) fn set_list_entry(
 
 /// The ticks left of a player's item cooldown group.
 pub(super) fn cooldown(w: &impl ReadWorld, player: u128, group: &str) -> Result<i32> {
+    let group = soulshale_data::registry::qualify(group);
+    // While the player's own packet is handled, its data is lent out of the level.
+    if let Some(lent) = w.lent_attributes(player) {
+        return Ok(lent.survival.cooldowns.remaining(&group));
+    }
     let entities = w.entities()?;
     let p = entities
         .player_by_uuid(player)
         .and_then(|id| entities.player(id))
         .ok_or_else(|| Error::not_found("no such player in this world"))?;
-    Ok(p.survival
-        .cooldowns
-        .remaining(&soulshale_data::registry::qualify(group)))
+    Ok(p.survival.cooldowns.remaining(&group))
 }
 
 /// Starts (or with 0 ticks ends) an item cooldown group of a player.

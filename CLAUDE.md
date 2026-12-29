@@ -11,3 +11,5 @@ Rules of the upstream project are in `AGENTS.md`. Below: what already went wrong
 - **A cache keyed by client input needs a hard size limit**: dropping only expired entries does not bound it.
 - **A crash loop must not take the whole Java layer out (2026-12-29).** The crash review skipped any native plugin after two crashes in a row. For `openbukkit` that
   is every Java plugin, the login plugin included, so the next start was open to anybody.
+- **A player read must try the lent data first (2026-12-29).** While a player's own packet is handled (`PlayerInteractEvent`), its data is out of the level:
+  `entities.player(id)` is `None`, so `Player.getCooldown` threw "not loaded or not found" into the plugin's handler. Read `lent_attributes` first, as `player_get` does.

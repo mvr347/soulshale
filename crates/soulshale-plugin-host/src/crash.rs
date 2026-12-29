@@ -21,6 +21,9 @@ use std::sync::{OnceLock, PoisonError};
 /// The crash file in the plugin folder.
 pub(crate) const CRASH_FILE: &str = ".crashed";
 
+/// The plugin that runs the Java plugins (Open Bukkit Layer).
+const JAVA_LAYER: &str = "openbukkit";
+
 /// What a crash records about a plugin: its id and a ready line for the crash file.
 #[derive(Debug)]
 pub(crate) struct Tag {
@@ -506,7 +509,9 @@ fn decide(
             }
             _ => 1,
         };
-        if streak >= 2 {
+        // The layer that runs every Java plugin is never left out: a start without it would be
+        // one without the login and protection plugins. It leaves out single plugins itself.
+        if streak >= 2 && id != JAVA_LAYER {
             // Skipped once; without a record it is loaded again at the next start.
             verdicts.push(Crashed::Skip {
                 id: id.to_owned(),
@@ -568,6 +573,18 @@ mod tests {
             decide("a\t1\t1\t100\n", &INSTALLED, 200, false),
             (Vec::new(), String::new())
         );
+    }
+
+    #[test]
+    fn the_java_layer_loads_even_in_a_crash_loop() {
+        let installed = [("openbukkit", "1")];
+        let (v, _) = decide(
+            "openbukkit\t1\t1\t100\nopenbukkit\t1\n",
+            &installed,
+            110,
+            false,
+        );
+        assert_eq!(v, [retry("openbukkit", 2)]);
     }
 
     #[test]

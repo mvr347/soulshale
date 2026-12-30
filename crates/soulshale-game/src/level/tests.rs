@@ -157,7 +157,7 @@ pub(crate) fn tick(level: &mut Level) {
             continue;
         }
         if let Some(kind) = level.entities.store.get(id).map(|e| e.kind()) {
-            crate::entities::tick_entity(level, id, kind);
+            crate::entity_tick::tick_entity(level, id, kind);
         }
     }
     level.tick_block_entities();
@@ -1272,6 +1272,8 @@ mod event_names;
 mod explosion_ignores_tests;
 
 mod hook_reads;
+/// Paper's `block-updates` settings.
+mod kept_states;
 /// Containers with a loot table: what stays of it once it was rolled.
 mod loot;
 /// Plugin hooks that read the world they are lent while the level fires its events.

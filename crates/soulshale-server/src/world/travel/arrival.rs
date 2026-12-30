@@ -212,13 +212,10 @@ impl ServerWorld {
     ) -> Result<(), soulshale_abi::Status> {
         use soulshale_abi::status;
         let (center, radius) = super::arrival_area(route).ok_or(status::ERROR)?;
-        crate::plugins::holding(global, self, || {
-            for x in center.x - radius..=center.x + radius {
-                for z in center.z - radius..=center.z + radius {
-                    target.level.load_chunk(ChunkPos::new(x, z));
-                }
-            }
-        });
+        let area: Vec<ChunkPos> = (center.x - radius..=center.x + radius)
+            .flat_map(|x| (center.z - radius..=center.z + radius).map(move |z| ChunkPos::new(x, z)))
+            .collect();
+        crate::plugins::holding(global, self, || target.level.load_chunks(&area));
         if target.area_loaded(center, radius) {
             Ok(())
         } else {
@@ -254,7 +251,7 @@ impl ServerWorld {
     }
 
     /// Whether a chunk within `radius` of `center` cannot be read.
-    fn area_refused(&self, center: ChunkPos, radius: i32) -> bool {
+    pub(super) fn area_refused(&self, center: ChunkPos, radius: i32) -> bool {
         (center.x - radius..=center.x + radius).any(|x| {
             (center.z - radius..=center.z + radius)
                 .any(|z| self.level.chunks.blocked_by_refusal(ChunkPos::new(x, z)))
@@ -318,6 +315,7 @@ impl ServerWorld {
             data,
             tags,
             persistent,
+            marks,
             mount,
             attributes,
             sent_data,
@@ -329,10 +327,12 @@ impl ServerWorld {
             x_rot: body.x_rot,
             y_head_rot: body.y_rot,
         };
-        let id = self
-            .level
-            .entities
-            .spawn_player_as(network_id, uuid, body.pos, rotation, data);
+        let presence = Arc::clone(&data.connection.presence);
+        let entities = &mut self.level.entities;
+        let id = entities.spawn_player_as(network_id, uuid, body.pos, rotation, data);
+        entities.set_plugin_marks(id, marks);
+        // Plugins may have changed it on the way.
+        entities.read_pushing(id, &presence);
         if let Some(died) = died {
             self.hand_over_menus(global, from_world, died, id);
         }
@@ -351,7 +351,7 @@ impl ServerWorld {
         if let Some(mut entity) = self.level.entities.store.get_mut(id) {
             entity.set_flags(EntityFlags::SPRINTING, sprinting);
             if let Some((pose, dims)) = pose {
-                entity.set_pose(pose);
+                entity.set_fixed_pose(pose);
                 entity.set_dims(dims);
             }
             entity.set_velocity(body.velocity);
@@ -593,10 +593,14 @@ impl ServerWorld {
                 let died_in = global.world.values(traveller.from);
                 let keep = died_in.rules.bool(Rule::KEEP_INVENTORY);
                 let java = crate::plugins::java_plugins(global);
+                let frozen = data.survival.ticks_frozen;
                 if traveller.asked || java {
                     data.restore_all_but_inventory(keep, java);
                 } else {
                     data.restore_after_death(keep);
+                }
+                if traveller.marks.freeze_locked() {
+                    data.survival.ticks_frozen = frozen;
                 }
                 // `restoreFrom` → `setGameModeForPlayer`: the new player's abilities.
                 data.survival.update_abilities(data.game_mode);

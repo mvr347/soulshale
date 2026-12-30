@@ -12,10 +12,10 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use soulshale_abi::fakeplayers::fake_player_limits::KEPT_PACKETS;
-use soulshale_game::player::PacketSink;
+use soulshale_game::player::{Ended, PacketSink};
 use soulshale_protocol::packets::play::clientbound::relative;
 use soulshale_protocol::packets::play::clientbound::{
     AddEntityMotion, Login, PlayerPosition, SetEntityMotion,
@@ -23,6 +23,7 @@ use soulshale_protocol::packets::play::clientbound::{
 use soulshale_protocol::packets::play::serverbound::AcceptTeleportation;
 use soulshale_protocol::sets::{ClientboundPlay, ServerboundPlay};
 use soulshale_protocol::tap::packet_id;
+use soulshale_protocol::text::Component;
 use soulshale_protocol::{Inbound, InboundReceiver, InboundSender, Packet, Reader, SharedPacket};
 
 /// Where the client stands, as it last told the server or was teleported.
@@ -47,6 +48,7 @@ struct Kept {
 pub(crate) struct MemoryConnection {
     inbound: InboundSender,
     closed: AtomicBool,
+    kicked: OnceLock<Box<Component>>,
     answer_teleports: bool,
     pos: Mutex<ClientPos>,
     kept: Mutex<Kept>,
@@ -62,6 +64,7 @@ impl MemoryConnection {
         let connection = MemoryConnection {
             inbound,
             closed: AtomicBool::new(false),
+            kicked: OnceLock::new(),
             answer_teleports,
             pos: Mutex::new(ClientPos::default()),
             kept: Mutex::new(Kept::default()),
@@ -201,6 +204,17 @@ impl PacketSink for MemoryConnection {
 
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    fn ended(&self) -> Ended {
+        match self.kicked.get() {
+            Some(reason) => Ended::Kicked(reason.clone()),
+            None => Ended::Closed,
+        }
+    }
+
+    fn set_kicked(&self, reason: &Component) {
+        let _ = self.kicked.set(Box::new(reason.clone()));
     }
 
     /// The oldest kept packet body of the player's own motion; `None` when none is left.

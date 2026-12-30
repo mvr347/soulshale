@@ -28,7 +28,7 @@ impl Conn {
         let _permit = match deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, acquire)
                 .await
-                .map_err(|_| End::Timeout)?,
+                .map_err(|_| End::Timeout(super::Late::State))?,
             None => acquire.await,
         }
         .map_err(|_| End::Closed(None))?;

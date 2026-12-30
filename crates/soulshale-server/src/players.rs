@@ -869,7 +869,8 @@ impl WorldPlayers {
 }
 
 /// The keys of a player data file that only exist for some live states: dropped before the
-/// live state is written, so a stale value never stays.
+/// live state is written, so a stale value never stays; also those of
+/// [`soulshale_game::plugin_state::MARK_KEYS`].
 const LIVE_KEYS: [&str; 26] = [
     "Silent",
     "soulshale:menu_items",
@@ -983,8 +984,8 @@ pub(crate) use game_mode::{game_mode_by_id, game_mode_id};
 #[cfg(test)]
 mod gate_tests;
 
-/// The entry of a player that joins into `world`.
-/// Lists an arriving client in the player list; `false` when a world placed a plugin's player
+/// Lists an arriving client in the player list, where commands and plugins do not find it until
+/// its world places it ([`crate::player_list::PlayerList::arrived`]); `false` when a world placed a plugin's player
 /// with its UUID since the server checked (world threads may): the client is kicked as a
 /// duplicate login, as its data, read before that player leaves, would be a second copy of its
 /// items.
@@ -1006,6 +1007,7 @@ pub(crate) fn list_arrival(
     listed
 }
 
+/// The entry of a player that joins into `world`.
 pub(crate) fn player_entry(
     arrival: &Arrival,
     world: crate::world::WorldId,

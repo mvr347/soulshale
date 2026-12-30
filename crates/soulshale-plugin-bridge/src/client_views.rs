@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use soulshale_abi::client::client_limits;
 use soulshale_game::player::PacketSink;
+use soulshale_game::presence::{Presence, PushSide};
 use soulshale_plugin_host::api::{Error, Result};
 use soulshale_plugin_host::lockcheck::{CheckedMutex, CheckedMutexGuard};
 use soulshale_protocol::SharedPacket;
@@ -260,10 +261,47 @@ pub fn viewers(global: &dyn PluginFrame, named: &[u128]) -> Result<Vec<u128>> {
 /// reconfiguration), else the main scoreboard.
 pub fn send_scoreboard(global: &dyn PluginFrame, sink: &dyn PacketSink, player: u128) {
     let views = &global.plugin().client_views;
-    if views.used() && boards::send_shown(&mut views.lock(), sink, player) {
+    if views.used() && boards::send_shown(&mut views.lock(), global, sink, player) {
         return;
     }
     soulshale_command_exec::scoreboard::send_all(&global.parts(), sink, player);
+}
+
+/// What plugins say about pushing an online player on its client changed; `name`: in teams.
+pub fn set_pushed(
+    global: &dyn PluginFrame,
+    (player, name): (u128, &str),
+    sink: &dyn PacketSink,
+    presence: &Presence,
+) {
+    boards::with_seen(global, player, true, |board| {
+        let pushes = &global.parts().systems.game.pushes;
+        pushes.set((player, name), sink, board, || {
+            presence.pushed(PushSide::Client)
+        });
+    });
+}
+
+/// Sends a packet of a plugin to an online player with `send`. A team packet can change the team
+/// its client has the player in.
+pub fn send_packet(
+    global: &dyn PluginFrame,
+    player: u128,
+    body: &[u8],
+    send: impl FnOnce() -> bool,
+) -> bool {
+    let Some(packet) = soulshale_command_exec::pushed::team_packet(body) else {
+        return send();
+    };
+    let players = &global.parts().roster.players;
+    let entry = players.with(Uuid(player), |p| (p.name.clone(), Arc::clone(&p.sink)));
+    let Some((name, sink)) = entry else {
+        return send();
+    };
+    boards::with_seen(global, player, false, |board| {
+        let pushes = &global.parts().systems.game.pushes;
+        pushes.send((player, &name), sink.as_ref(), board, &packet, send)
+    })
 }
 
 /// A player joined (also after a reconfiguration), after the level info: its bars, the tab list
@@ -307,6 +345,7 @@ pub fn left(global: &dyn PluginFrame, player: u128, reconfigured: bool) {
     if !reconfigured {
         global.plugin().plugins.forget_entity_views(player);
     }
+    (global.parts().systems.game.pushes).left(player);
     let views = &global.plugin().client_views;
     if !views.used() {
         return;

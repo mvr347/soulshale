@@ -32,7 +32,7 @@ use soulshale_data::names;
 use soulshale_datapack::LoadedPacks;
 
 use crate::Error;
-use crate::anchor::WorldGenerationContext;
+use crate::anchor::{WorldGenerationContext, codec_int};
 use crate::biome::BiomeRegistry;
 use crate::blocks::BlockSet;
 use soulshale_data::registry::{HolderSetRef, qualify};
@@ -279,13 +279,14 @@ impl<'a> FeatureParser<'a> {
         self.registry
     }
 
-    fn registry_json(&self, registry: &str, id: &str) -> Result<Value, Error> {
+    fn registry_json(&self, registry: &'static str, id: &str) -> Result<Value, Error> {
         let entry = self
             .packs
             .registry(registry)
             .and_then(|r| r.get(id))
             .ok_or_else(|| Error::new(format!("unknown {registry} entry {id}")))?;
-        serde_json::from_str(entry.json.get()).map_err(|e| Error::new(format!("{id}: {e}")))
+        serde_json::from_str(entry.json.get())
+            .map_err(|e| Error::from(e).of_entry(registry, id).within(id))
     }
 
     /// A `Holder<Feature>`: a registry id or an inline definition.
@@ -296,9 +297,10 @@ impl<'a> FeatureParser<'a> {
                 return Ok(id);
             }
             let definition = self.registry_json(names::registry::WORLDGEN_FEATURE, &name)?;
-            let feature = self
-                .parse_feature(&definition)
-                .map_err(|e| Error::new(format!("feature {name}: {e}")))?;
+            let feature = self.parse_feature(&definition).map_err(|e| {
+                e.of_entry(names::registry::WORLDGEN_FEATURE, &name)
+                    .within(format_args!("feature {name}"))
+            })?;
             let id = self.push_feature(feature, Some(name.clone()));
             self.feature_ids.insert(name, id);
             return Ok(id);
@@ -340,7 +342,10 @@ impl<'a> FeatureParser<'a> {
             let definition = self.registry_json(names::registry::WORLDGEN_PLACED_FEATURE, &name)?;
             let placed = self
                 .parse_placed(&definition, Some(name.clone()))
-                .map_err(|e| Error::new(format!("placed feature {name}: {e}")))?;
+                .map_err(|e| {
+                    e.of_entry(names::registry::WORLDGEN_PLACED_FEATURE, &name)
+                        .within(format_args!("placed feature {name}"))
+                })?;
             let id = self.push_placed(placed);
             self.placed_ids.insert(name, id);
             return Ok(id);
@@ -436,8 +441,10 @@ impl<'a> FeatureParser<'a> {
             if exists {
                 let definition =
                     self.registry_json(names::registry::WORLDGEN_BLOCK_STATE_PROVIDER, &name)?;
-                let provider = BlockStateProvider::parse(&definition, self)
-                    .map_err(|e| Error::new(format!("block state provider {name}: {e}")))?;
+                let provider = BlockStateProvider::parse(&definition, self).map_err(|e| {
+                    e.of_entry(names::registry::WORLDGEN_BLOCK_STATE_PROVIDER, &name)
+                        .within(format_args!("block state provider {name}"))
+                })?;
                 self.providers.insert(name, provider.clone());
                 return Ok(provider);
             }
@@ -511,19 +518,28 @@ pub fn field<'v>(json: &'v Value, name: &str) -> Result<&'v Value, Error> {
         .ok_or_else(|| Error::new(format!("missing field {name}")))
 }
 
-/// A required integer field.
+/// `json` if it is an object: for records whose fields are all optional.
+pub fn object(json: &Value) -> Result<&Value, Error> {
+    if json.is_object() {
+        Ok(json)
+    } else {
+        Err(Error::new(format!("not an object: {json}")))
+    }
+}
+
+/// A required integer field (`Codec.INT`).
 pub fn int_field(json: &Value, name: &str) -> Result<i32, Error> {
-    field(json, name)?
-        .as_i64()
-        .map(jcast::l2i)
+    codec_int(field(json, name)?)
         .ok_or_else(|| Error::new(format!("field {name} is not an integer")))
 }
 
-/// An optional integer field with a default.
-pub fn int_or(json: &Value, name: &str, default: i32) -> i32 {
-    json.get(name)
-        .and_then(Value::as_i64)
-        .map_or(default, jcast::l2i)
+/// An optional integer field with a default (`Codec.INT.optionalFieldOf(name, default)`): a
+/// value of another type is an error, not the default.
+pub fn int_or(json: &Value, name: &str, default: i32) -> Result<i32, Error> {
+    match json.get(name) {
+        None => Ok(default),
+        Some(_) => int_field(json, name),
+    }
 }
 
 /// A required float field (`float` in Java).
@@ -534,18 +550,21 @@ pub fn float_field(json: &Value, name: &str) -> Result<f32, Error> {
         .ok_or_else(|| Error::new(format!("field {name} is not a number")))
 }
 
-/// An optional float field with a default.
-pub fn float_or(json: &Value, name: &str, default: f32) -> f32 {
-    json.get(name)
-        .and_then(Value::as_f64)
-        .map_or(default, jcast::d2f)
+/// An optional float field with a default, strict like [`int_or`].
+pub fn float_or(json: &Value, name: &str, default: f32) -> Result<f32, Error> {
+    match json.get(name) {
+        None => Ok(default),
+        Some(_) => float_field(json, name),
+    }
 }
 
-/// An optional boolean field with a default.
-pub fn bool_or(json: &Value, name: &str, default: bool) -> bool {
-    json.get(name)
-        .and_then(soulshale_nbt::json::as_bool)
-        .unwrap_or(default)
+/// An optional boolean field with a default, strict like [`int_or`].
+pub fn bool_or(json: &Value, name: &str, default: bool) -> Result<bool, Error> {
+    match json.get(name) {
+        None => Ok(default),
+        Some(value) => soulshale_nbt::json::as_bool(value)
+            .ok_or_else(|| Error::new(format!("field {name} is not a boolean"))),
+    }
 }
 
 /// The features the data packs define. No seed goes into them, so every world with the same data
@@ -789,11 +808,7 @@ impl ParsedFeatures {
             let steps = biome.features(packs)?;
             let mut parsed = Vec::with_capacity(steps.len());
             for step in &steps {
-                parsed.push(
-                    parser
-                        .placed_list(step)
-                        .map_err(|e| Error::new(format!("biome {}: {e}", biome.name)))?,
-                );
+                parsed.push(parser.placed_list(step).map_err(|e| biome.error(e))?);
             }
             biome_steps[usize::from(biome.id)] = parsed;
         }
@@ -855,11 +870,13 @@ impl ParsedFeatures {
         // is open; the structures find them by their JSON.
         if let Some(pools) = packs.registry(names::registry::WORLDGEN_TEMPLATE_POOL) {
             for entry in pools.entries() {
-                let json: Value = serde_json::from_str(entry.json.get())
-                    .map_err(|e| Error::new(format!("template pool {}: {e}", entry.id)))?;
-                parser
-                    .pool_placed(&json)
-                    .map_err(|e| Error::new(format!("template pool {}: {e}", entry.id)))?;
+                serde_json::from_str::<Value>(entry.json.get())
+                    .map_err(Error::from)
+                    .and_then(|json| parser.pool_placed(&json))
+                    .map_err(|e| {
+                        e.of_entry(names::registry::WORLDGEN_TEMPLATE_POOL, &entry.id)
+                            .within(format_args!("template pool {}", entry.id))
+                    })?;
             }
         }
         let biome_feature_sets = biome_steps

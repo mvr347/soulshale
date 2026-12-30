@@ -49,6 +49,9 @@ pub struct AllocatorMemory {
     /// Freed pages kept for reuse; they go back to the system about a second after they were
     /// freed.
     pub reserve: Option<u64>,
+    /// What the C library's own allocator has handed out, where the server does not use it:
+    /// to a JVM and to the libraries plugins load.
+    pub libraries: Option<u64>,
 }
 
 /// Share of the quota background work may fill in a period before the tick's reserve.
@@ -287,6 +290,8 @@ pub struct Budget {
     /// Bumped by [`Budget::release_memory`]: threads that saw an older round run
     /// `thread_release` at their next idle point ([`Budget::release_thread_memory`]).
     release_round: AtomicU64,
+    /// A [`Budget::release_memory_aside`] is queued and has not begun.
+    release_queued: AtomicBool,
     /// Wake threads that sleep until work comes, so they reach their idle point.
     idle_wakers: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
     /// Idle releases keep what is slow to build or read again ([`Budget::keep_rebuildable`]).
@@ -342,6 +347,7 @@ impl Budget {
             allocator: OnceLock::new(),
             worker_heap: OnceLock::new(),
             release_round: AtomicU64::new(0),
+            release_queued: AtomicBool::new(false),
             idle_wakers: Mutex::new(Vec::new()),
             keep_rebuildable: AtomicBool::new(false),
             keep_program: AtomicBool::new(false),
@@ -500,6 +506,27 @@ impl Budget {
         }
     }
 
+    /// [`Budget::release_memory`] on the file writer's thread. The release takes the locks of
+    /// every arena of the allocators in turn (glibc's `malloc_trim` holds each while it returns
+    /// its pages), so it runs neither on a tick thread nor on a compute worker: one in the idle
+    /// class that lost its core inside such a lock kept a tick thread waiting for hundreds of
+    /// milliseconds. That thread has the normal priority and runs one job at a time, so two
+    /// releases never overlap.
+    pub(crate) fn release_memory_aside(
+        self: &Arc<Self>,
+        writer: &soulshale_storage::writer::FileWriter,
+    ) {
+        if self.release_queued.swap(true, Ordering::AcqRel) {
+            // The one that waits returns what was freed up to now too.
+            return;
+        }
+        let budget = Arc::clone(self);
+        writer.submit_aside(move || {
+            budget.release_queued.store(false, Ordering::Release);
+            budget.release_memory();
+        });
+    }
+
     /// Called by long-lived threads where they are idle (before they sleep, between ticks):
     /// hands back what this thread's allocator heap keeps, once per [`Budget::release_memory`].
     /// Otherwise one atomic load.
@@ -524,10 +551,16 @@ impl Budget {
     /// [`Budget::release_memory`] for a server nobody plays on: the program's own code and
     /// constant tables leave memory as well. The system reads them from the program file
     /// again when they are used, so this is not for a busy server. Not with
-    /// [`Budget::keep_rebuildable`] or [`Budget::keep_program`].
-    pub fn release_idle_memory(&self) {
+    /// [`Budget::keep_rebuildable`] or [`Budget::keep_program`]. `join_expected`: the pages
+    /// stay in the system's file cache, so that a join does not wait for the disk.
+    pub fn release_idle_memory(&self, join_expected: bool) {
         self.release_memory();
-        if self.pages_out_program() {
+        if !self.pages_out_program() {
+            return;
+        }
+        if join_expected {
+            platform::limits::unmap_program();
+        } else {
             platform::limits::page_out_program();
         }
     }

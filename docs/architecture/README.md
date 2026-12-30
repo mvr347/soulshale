@@ -82,11 +82,12 @@ A module can use its own layer and the layers below it.
 | Layer | Responsibility |
 | --- | --- |
 | Foundation | Item and block facts, rules, seeds, packet sinks, event payloads and queued output |
-| World state | `state` owns the definitions of `Level`, `Entities`, kind stores, player and mob data, and the callback signatures stored with them |
+| World state | `state` owns the definitions of `Level`, `Entities`, kind stores, player and mob data, the access to them, and the callback signatures stored with them |
 | Hooks | World views and plugin hook access |
 | Events | Building and firing gameplay, inventory and entity events |
 | Mechanics | Shared operations such as slot transfers, inventory, status effects, equipment and maps |
 | Contracts | `actions` declares the synchronous operations mechanics need from higher layers |
+| Entity lifecycle | `entities` lets entities enter and leave a world: spawn, launch and removal with their events, and the pairing at entry |
 | World queries | Read entity NBT and expose the level for collision checks |
 | Simulation | Live block, mob, player, level and other interacting behaviours |
 | Integration | `integration` binds the contracts. Entity dispatch, plugin state access and cross-world presence also live at this layer |
@@ -105,8 +106,7 @@ The layer check rejects cycles both between top-level game modules and between d
 `state`. It follows explicit production paths and named imports at each graph root.
 Keep those modules in separate files so dependencies have an unambiguous owner.
 It also rejects a call of a method that only a higher layer defines, such as one of an
-`impl Level` in `menu`. The calls from before that rule are listed in `xtask/src/layer_methods.rs`;
-the methods in `entities` do not count yet.
+`impl Level` in `menu`. The calls from before that rule are listed in `xtask/src/layer_methods.rs`.
 
 The other crates use `soulshale-game` through its facade: the top-level modules. A top-level
 module keeps its child modules `pub(crate)` and re-exports by name what the other crates use, so
@@ -130,7 +130,7 @@ change.
 
 | Crate | Depends on | Role and boundary |
 |---|---|---|
-| `soulshale-platform` | — | The one place of the core that talks to the operating system: clock, threads, limits, system random, files, sockets, HTTP, environment, the process (its id and program, programs it starts, the descriptors a restart hands over), libraries loaded at run time, fatal fault handlers, stack samples of running threads; the WASI build's allocator. Backends (`native`, `wasi`) chosen at compile time. |
+| `soulshale-platform` | — | The one place of the core that talks to the operating system: clock, threads, limits, system random, files, console lines, sockets, HTTP, environment, the process (its id and program, programs it starts, the descriptors a restart hands over), libraries loaded at run time, fatal fault handlers, stack samples of running threads; the WASI build's allocator. Backends (`native`, `wasi`) chosen at compile time. |
 | `soulshale-handover` | `soulshale-platform` | Hands a world between owner threads without deadlock: the per-world request slot, lending a held world to a waiting caller, and `owner_wait` for every blocking wait of a world owner (with the chain report of long waits). Holds the only `unsafe` of this handover and its soundness argument. |
 | `soulshale-release` | — | Whether the files of a release or a development build are the ones the project's workflow published: the Sigstore signature of `SHA256SUMS`. No I/O. |
 | `soulshale-base` | `soulshale-platform` | Java-exact maths and random generators (`mth_next_int`), positions (`BlockPos`, `ChunkPos`, `SectionPos` with their packed longs; the protocol uses the same types), bounding boxes, slot maps, bit sets, the per-tick arena, ordered work (`order`). No Minecraft data. |
@@ -362,6 +362,8 @@ On a machine with fewer than two cores, background work and disk writers run bet
    wait for that thread, which needs nothing from the server thread. Bukkit's `unloadWorld`
    (`worlds.unload_now`) has to be done when it returns: it takes the same cut, waits until the
    journal and the files of its own world are on the disk, and leaves the other files to the writer.
+   While a world is copied it is refused, like an unload without a save: the writer first copies
+   aside what it changes, and the tick would wait for that.
 6. What is slow before an extra world is built happens on a preparation thread
    (`server/world_convert.rs`): its files, if `storage.convert-world` may convert them, then the
    built-in generator (`MadeAhead`). That thread owns the folder's lock meanwhile and needs

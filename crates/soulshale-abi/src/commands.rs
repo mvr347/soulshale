@@ -4,7 +4,10 @@ use super::prelude::*;
 
 decl! {
     types {
-        /// Runs a command; `result` receives the command's result value.
+        /// Runs a command; `result` receives the command's result value. Since 1.20 a plugin that
+        /// another one hosts (WebAssembly) may answer
+        /// [`interop_status::BUSY`](crate::interop::interop_status::BUSY) when it did nothing: the
+        /// server tells the sender to try again, in place of Vanilla's general error.
         pub type CommandFn = unsafe extern "C" fn(
             user: *mut c_void,
             ctx: Ctx,
@@ -257,6 +260,13 @@ decl! {
             /// before); it changed nothing.
             NOT_RUN = 8,
         }
+        /// Flags of [`ProgramSender::flags`]. Since 1.21.
+        pub mod program_sender_flag: u32 {
+            /// Its lines are not logged, and neither the log nor the operators are told what its
+            /// commands changed: for a sender that only hands the output to the plugin itself, as
+            /// Paper's `createCommandSender`.
+            QUIET = 1,
+        }
         /// Who has a registered permission node when no provider decides.
         pub mod permission_default: u32 {
             /// Nobody.
@@ -471,6 +481,9 @@ decl! {
             pub output: Option<ProgramOutputFn>,
             /// Passed to `permission` and `output`; in use until `CLOSED` was delivered.
             pub user: *mut c_void,
+            /// Since 1.21 (a smaller record has none). Bits of [`program_sender_flag`]; unknown
+            /// ones are refused with [`status::INVALID_ARGUMENT`].
+            pub flags: u32,
         }
         /// Since 1.16. Something for a program ([`ProgramSender::output`]); valid for the call.
         pub struct ProgramOutput {
@@ -497,12 +510,14 @@ output_by_pointer!(CommandResult);
 
 interface! {
     /// Command trees, running commands and permissions.
-    pub interface Commands = "soulshale.commands" (1, 19), export soulshale_commands {
+    pub interface Commands = "soulshale.commands" (1, 21), export soulshale_commands {
         /// Adds a command tree, also after `load`: the server adds the trees registered during
         /// a tick at its next tick and sends every player its command tree again. A top-level
         /// name of a server command replaces it, also `stop` and `op` (the server's stays as
         /// `minecraft:<name>`); one of an earlier plugin stays with that plugin. Neither is an
-        /// error: [`Commands::taken_commands`] lists the names the plugin did not get.
+        /// error: [`Commands::taken_commands`] lists the names the plugin did not get. A plugin
+        /// that runs in a sandbox (WebAssembly) replaces no command of the server: its command is
+        /// then only there as `<plugin>:<name>`, and `taken_commands` lists the name.
         /// [`Commands::remove`] removes a tree; adding one of the name again afterwards replaces
         /// it.
         fn add(plugin: PluginId, spec: In<CommandSpec>) [host];

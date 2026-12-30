@@ -12,7 +12,7 @@ use soulshale_game::player::{
     ClientInformation, GameProfile, LevelInfo, PacketSink, ProfileProperty,
 };
 use soulshale_net::{ConfigurationData, Joined, NetConfig, Network, StatusInfo};
-use soulshale_protocol::chat::RAW_CHAT_TYPE;
+use soulshale_protocol::chat::{FRAMED_CHAT_TYPE, RAW_CHAT_TYPE};
 use soulshale_protocol::text::Component;
 use soulshale_protocol::types::Identifier;
 use soulshale_storage::player_data::PlayerDataStore;
@@ -259,6 +259,34 @@ fn closed_dimensions(dir: &Path) -> Vec<&'static str> {
         .collect()
 }
 
+/// The network ids of the chat types; `with_raw`: the server adds its own two.
+fn chat_types(packs: Option<&LoadedPacks>, with_raw: bool) -> crate::global::ChatTypes {
+    let chat_type = |name: &str| {
+        i32::try_from(registry_index(packs, names::registry::CHAT_TYPE, name)).unwrap_or(0)
+    };
+    // Appended after the packs' chat types in this order (`from_packs_with`) unless a pack has
+    // them.
+    let added = packs
+        .and_then(|p| p.registry(names::registry::CHAT_TYPE))
+        .filter(|_| with_raw);
+    let raw = added.map(|r| r.id_of(RAW_CHAT_TYPE).unwrap_or(r.entries().len()));
+    let framed = added.zip(raw).map(|(r, raw)| {
+        let next = r.entries().len().max(raw.saturating_add(1));
+        r.id_of(FRAMED_CHAT_TYPE).unwrap_or(next)
+    });
+    crate::global::ChatTypes {
+        chat: chat_type(names::chat_type::CHAT),
+        say_command: chat_type(names::chat_type::SAY_COMMAND),
+        msg_incoming: chat_type(names::chat_type::MSG_COMMAND_INCOMING),
+        msg_outgoing: chat_type(names::chat_type::MSG_COMMAND_OUTGOING),
+        emote_command: chat_type(names::chat_type::EMOTE_COMMAND),
+        team_msg_incoming: chat_type(names::chat_type::TEAM_MSG_COMMAND_INCOMING),
+        team_msg_outgoing: chat_type(names::chat_type::TEAM_MSG_COMMAND_OUTGOING),
+        raw: raw.and_then(|i| i32::try_from(i).ok()),
+        framed: framed.and_then(|i| i32::try_from(i).ok()),
+    }
+}
+
 /// Selects and loads the data packs (only the Vanilla pack in safe mode) and prepares each
 /// world's players' side.
 pub(crate) fn prepare(
@@ -304,14 +332,27 @@ pub(crate) fn prepare(
     world_gen.name_types(packs.as_mut(), crate::world_format::stored_dir(config, dir))?;
     phases.lap("world gen settings");
     let features: Vec<&str> = selected.packs.features.iter().map(String::as_str).collect();
-    // Paper's raw chat type, for chat lines plugins format; Vanilla has none.
+    // Paper's raw chat type, for chat lines plugins format, and the one for lines they add to;
+    // Vanilla has neither.
     let raw_chat_type = serde_json::json!({
         "chat": {"translation_key": "%s", "parameters": ["content"]},
         "narration": {"translation_key": "%s", "parameters": ["content"]},
     });
+    let framed = serde_json::json!({
+        "translation_key": "%s%s%s",
+        "parameters": ["sender", "content", "target"],
+    });
+    let framed_chat_type = serde_json::json!({"chat": framed, "narration": framed});
     let with_raw = config.profile != soulshale_config::Profile::Vanilla;
     let extra: &[(&str, &str, &serde_json::Value)] = if with_raw {
-        &[(names::registry::CHAT_TYPE, RAW_CHAT_TYPE, &raw_chat_type)]
+        &[
+            (names::registry::CHAT_TYPE, RAW_CHAT_TYPE, &raw_chat_type),
+            (
+                names::registry::CHAT_TYPE,
+                FRAMED_CHAT_TYPE,
+                &framed_chat_type,
+            ),
+        ]
     } else {
         &[]
     };
@@ -360,30 +401,7 @@ pub(crate) fn prepare(
             WorldPlayers::new(level, player_store.clone())
         })
         .collect();
-    let chat_type = |name: &str| {
-        i32::try_from(registry_index(
-            packs.as_ref(),
-            names::registry::CHAT_TYPE,
-            name,
-        ))
-        .unwrap_or(0)
-    };
-    let chat_types = crate::global::ChatTypes {
-        chat: chat_type(names::chat_type::CHAT),
-        say_command: chat_type(names::chat_type::SAY_COMMAND),
-        msg_incoming: chat_type(names::chat_type::MSG_COMMAND_INCOMING),
-        msg_outgoing: chat_type(names::chat_type::MSG_COMMAND_OUTGOING),
-        emote_command: chat_type(names::chat_type::EMOTE_COMMAND),
-        team_msg_incoming: chat_type(names::chat_type::TEAM_MSG_COMMAND_INCOMING),
-        team_msg_outgoing: chat_type(names::chat_type::TEAM_MSG_COMMAND_OUTGOING),
-        // Appended after the packs' chat types (`from_packs_with`) unless a pack has it.
-        raw: packs
-            .as_ref()
-            .and_then(|p| p.registry(names::registry::CHAT_TYPE))
-            .filter(|_| with_raw)
-            .map(|r| r.id_of(RAW_CHAT_TYPE).unwrap_or(r.entries().len()))
-            .and_then(|i| i32::try_from(i).ok()),
-    };
+    let chat_types = chat_types(packs.as_ref(), with_raw);
     let registries = [
         names::registry::TIMELINE,
         names::registry::WORLD_CLOCK,
@@ -582,6 +600,7 @@ impl NetState {
             max_new_connections_per_ip: security.max_new_connections_per_ip,
             max_inbound_bytes_per_second: security.max_inbound_bytes_per_second,
             write_timeout: std::time::Duration::from_secs(u64::from(security.write_timeout)),
+            keepalive_timeout: keepalive_timeout(config.profile),
             log_ips: p.log_ips,
             resource_pack: crate::admin::resource_pack(p),
             resource_packs: resource_packs.clone(),
@@ -602,12 +621,7 @@ impl NetState {
         };
         warn_unprotected_bungee(&net);
         let trusted = net.trusted_proxies.clone();
-        if direct_players_unverified(&net) {
-            log::warn!(
-                "proxy.allow-direct-connections is on while online-mode=false: players who \
-                 connect directly can join under any name"
-            );
-        }
+        warn_unverified_direct_players(&net);
         let status = StatusInfo {
             description: Component::text(p.motd.clone()),
             max_players: p.max_players,
@@ -794,6 +808,8 @@ fn start_bedrock(
             soulshale_config::AttackIndicator::Title => soulshale_bedrock::AttackIndicator::Title,
             soulshale_config::AttackIndicator::Off => soulshale_bedrock::AttackIndicator::Off,
         },
+        resource_packs: b.resource_packs.clone(),
+        require_resource_packs: b.require_resource_packs,
         ..soulshale_bedrock::BedrockConfig::default()
     };
     let frontend = soulshale_bedrock::Frontend::start_inherited(
@@ -1017,9 +1033,34 @@ pub(crate) fn load_http_tls(
     Ok(Some(tls))
 }
 
+fn warn_unverified_direct_players(net: &NetConfig) {
+    if direct_players_unverified(net) {
+        log::warn!(
+            "proxy.allow-direct-connections is on while online-mode=false: players who \
+             connect directly can join under any name"
+        );
+    }
+}
+
+/// How long a player may leave a keepalive unanswered. Vanilla and Spigot wait 15 s; the other
+/// profiles wait 30 s like Paper, so a short outage of a player's line drops nobody.
+fn keepalive_timeout(profile: soulshale_config::Profile) -> std::time::Duration {
+    use soulshale_config::Profile;
+    std::time::Duration::from_secs(match profile {
+        Profile::Vanilla | Profile::Spigot => 15,
+        Profile::Balanced | Profile::Performance | Profile::Crowd => 30,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_vanilla_like_profiles_give_up_after_15_s() {
+        let secs = soulshale_config::Profile::ALL.map(|p| keepalive_timeout(p).as_secs());
+        assert_eq!(secs, [15, 30, 15, 30, 30]);
+    }
 
     #[test]
     fn half_configured_http_tls_is_rejected() {

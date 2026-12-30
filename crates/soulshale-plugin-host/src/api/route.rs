@@ -49,38 +49,57 @@ fn called<R>(
     result
 }
 
-/// Runs the `[write]` call `f` on the world that owns `subject`, reached from `ctx`.
+/// Runs the `[write]` call `f` on the world that owns `subject`, reached from `ctx`. Only the
+/// usual case is compiled for every host function: the context's own world makes it at once.
 pub(crate) fn on_owner<R>(
     ctx: &mut CallCtx<'_, '_>,
     subject: &Subject,
     mut f: impl FnMut(&mut dyn World) -> Result<R>,
 ) -> Result<R> {
-    let mut f = |world: &mut dyn World| called(world, subject, &mut f);
+    let mut asked = false;
     if let Some(world) = ctx.world.as_deref_mut()
         && world.owns(subject)
+        && !world.lends_whole()
     {
-        let result = on_whole(world, subject, &mut f).unwrap_or_else(|| f(world));
-        if !at_home(world, subject, &result, true) {
-            return result;
+        let result = called(world, subject, &mut f);
+        match &result {
+            Err(e) if at_home(world, subject, e, true) => asked = true,
+            _ => return result,
         }
     }
     let answer = Cell::new(None);
-    reach(
-        ctx,
-        subject,
-        &mut |w| f(w).map(|r| answer.set(Some(r))),
-        None,
-    )?;
+    write_on(ctx, subject, asked, &mut |w| {
+        f(w).map(|r| answer.set(Some(r)))
+    })?;
     answer.take().ok_or_else(Error::wrong_owner)
 }
 
-/// Whether `result`, the answer of `world` for a guest ([`super::Owned::lends_guest`]), says that
+/// [`on_owner`] for a call that keeps its answer itself; `asked`: the context's own world
+/// answered that the subject's own one has what the call is about.
+fn write_on(
+    ctx: &mut CallCtx<'_, '_>,
+    subject: &Subject,
+    asked: bool,
+    f: &mut Call<'_>,
+) -> Result<()> {
+    let mut f = |world: &mut dyn World| called(world, subject, &mut *f);
+    if !asked
+        && let Some(world) = ctx.world.as_deref_mut()
+        && world.owns(subject)
+    {
+        let result = on_whole(world, subject, &mut f).unwrap_or_else(|| f(world));
+        match &result {
+            Err(e) if at_home(world, subject, e, true) => {}
+            _ => return result,
+        }
+    }
+    reach(ctx, subject, &mut f, None)
+}
+
+/// Whether `e`, the answer of `world` for a guest ([`super::Owned::lends_guest`]), says that
 /// the guest's own world has what the call is about: its entity. `needs`: a call the view cannot
 /// make now is made there too.
-fn at_home<R>(world: &dyn World, subject: &Subject, result: &Result<R>, needs: bool) -> bool {
-    let Err(e) = result else {
-        return false;
-    };
+fn at_home(world: &dyn World, subject: &Subject, e: &Error, needs: bool) -> bool {
     (matches!(e.code, status::NOT_FOUND | status::UNSUPPORTED)
         || needs && e.code == status::WRONG_OWNER)
         && world.lends_guest(subject)
@@ -89,11 +108,7 @@ fn at_home<R>(world: &dyn World, subject: &Subject, result: &Result<R>, needs: b
 /// Runs `f` on the whole of `world` where its view lends it ([`super::Owned::lend_whole`]);
 /// `None` when it does not, or when the call needs what the server keeps beside the level: it
 /// changed nothing then, and the view answers.
-fn on_whole<R>(
-    world: &mut dyn World,
-    subject: &Subject,
-    f: &mut impl FnMut(&mut dyn World) -> Result<R>,
-) -> Option<Result<R>> {
+fn on_whole(world: &mut dyn World, subject: &Subject, f: &mut Call<'_>) -> Option<Result<()>> {
     if !world.lends_whole() {
         return None;
     }
@@ -102,8 +117,8 @@ fn on_whole<R>(
     result.filter(|r| !matches!(r, Err(e) if e.code == status::WRONG_OWNER))
 }
 
-/// A call on the way to another world's owner. Every call shares that way: it keeps its answer
-/// itself, so the way is compiled once instead of once per host function.
+/// A call on the way to the world that owns its subject. Every call shares that way: it keeps its
+/// answer itself, so the way is compiled once instead of once per host function.
 type Call<'f> = dyn FnMut(&mut dyn World) -> Result<()> + 'f;
 
 /// How a write that a view cannot make now waits for its world's next apply point (W): it
@@ -125,7 +140,7 @@ fn reach(
         if world.owns(subject) && !world.lends_guest(subject) {
             return f(world);
         }
-        return match peer(ctx.plugin, Some(world), subject, f) {
+        return match peer(&ctx.plugin, Some(world), subject, f) {
             Ok(result) => result,
             Err(f) => handover(ctx, subject, true, |w, step| {
                 try_on(w, step, subject, plugin, f, queue.as_deref_mut())
@@ -136,7 +151,7 @@ fn reach(
         return lent(ctx, subject, f);
     }
     // An event without a world, inside a use that has the other worlds (a global phase).
-    let f = match peer(ctx.plugin, None, subject, f) {
+    let f = match peer(&ctx.plugin, None, subject, f) {
         Ok(result) => return result,
         Err(f) => f,
     };
@@ -183,56 +198,96 @@ fn try_on(
 pub(crate) fn on_owner_or_queue<R>(
     ctx: &mut CallCtx<'_, '_>,
     subject: &Subject,
-    mut f: impl FnMut(&mut dyn World) -> Result<R>,
+    f: impl FnMut(&mut dyn World) -> Result<R>,
     queue: impl FnOnce(&CallArgs, &dyn World) -> Result<(R, write_behind::Queued)>,
 ) -> Result<R> {
-    let mut f = |world: &mut dyn World| called(world, subject, &mut f);
+    answered(f, queue, |call, f, queue| {
+        write_or_queue_on(ctx, subject, call, f, queue)
+    })
+}
+
+/// [`on_owner_or_queue`] through the context `raw` names, counted as a `[write]` call of the
+/// plugin. Taking the context is compiled once, not for every host function.
+pub(super) fn count_write_or_queue<R>(
+    raw: abi::Ctx,
+    subject: &Subject,
+    f: impl FnMut(&mut dyn World) -> Result<R>,
+    queue: impl FnOnce(&CallArgs, &dyn World) -> Result<(R, write_behind::Queued)>,
+) -> Result<R> {
+    answered(f, queue, |call, f, queue| {
+        count_write_or_queue_on(raw, subject, call, f, queue)
+    })
+}
+
+/// [`count_write_or_queue`] for the call `call` that keeps its answer itself.
+fn count_write_or_queue_on(
+    raw: abi::Ctx,
+    subject: &Subject,
+    call: &'static str,
+    f: &mut Call<'_>,
+    queue: &mut Queue<'_>,
+) -> Result<()> {
+    super::with_context(raw, |ctx| {
+        ctx.plugin.writes.fetch_add(1, Ordering::Relaxed);
+        write_or_queue_on(ctx, subject, call, f, queue)
+    })
+}
+
+/// The answer the write `f` or its `queue` gives in `run`, which gets both as calls that keep
+/// their answer themselves, with the name of the write.
+fn answered<R>(
+    mut f: impl FnMut(&mut dyn World) -> Result<R>,
+    queue: impl FnOnce(&CallArgs, &dyn World) -> Result<(R, write_behind::Queued)>,
+    run: impl FnOnce(&'static str, &mut Call<'_>, &mut Queue<'_>) -> Result<()>,
+) -> Result<R> {
     let answer = Cell::new(None);
     let call = std::any::type_name_of_val(&f);
     let mut queue = Some(queue);
-    let mut queue = |args: &CallArgs, world: &dyn World| match queue.take() {
-        Some(queue) => queue(args, world).map(|(r, queued)| {
-            answer.set(Some(r));
-            (call, queued)
-        }),
-        None => Err(Error::wrong_owner()),
-    };
+    run(
+        call,
+        &mut |w| f(w).map(|r| answer.set(Some(r))),
+        &mut |args, world| match queue.take() {
+            Some(queue) => queue(args, world).map(|(r, queued)| {
+                answer.set(Some(r));
+                (call, queued)
+            }),
+            None => Err(Error::wrong_owner()),
+        },
+    )?;
+    answer.take().ok_or_else(Error::wrong_owner)
+}
+
+/// [`on_owner_or_queue`] for the call `call` that keeps its answer itself.
+fn write_or_queue_on(
+    ctx: &mut CallCtx<'_, '_>,
+    subject: &Subject,
+    call: &'static str,
+    f: &mut Call<'_>,
+    queue: &mut Queue<'_>,
+) -> Result<()> {
+    let mut f = |world: &mut dyn World| called(world, subject, &mut *f);
     let plugin = ctx.plugin.abi_id;
-    let mut away = true;
     if let Some(world) = ctx.world.as_deref_mut().filter(|w| {
         w.writes_to(subject)
             .is_some_and(|b| b.is_draft(subject) || w.owns(subject))
     }) {
-        {
-            let waits = !is_draft(world, subject)
-                && world.writes_to(subject).is_some_and(|b| {
-                    b.holds_back(world, subject, &mut |w| f(w).map(drop))
-                        || (world.lends_whole() && b.comes_first(subject, call))
-                });
-            let result = if waits {
-                queue_write(world, subject, plugin, &mut queue)
-            } else {
-                let f = &mut |w: &mut dyn World| {
-                    let done = on_whole(w, subject, &mut f).unwrap_or_else(|| f(w));
-                    done.map(|r| answer.set(Some(r)))
-                };
-                try_or_queue(world, subject, plugin, f, &mut queue)
-            };
-            away = at_home(world, subject, &result, false);
-            if !away {
-                result?;
-            }
+        let waits = !is_draft(world, subject)
+            && world.writes_to(subject).is_some_and(|b| {
+                b.holds_back(world, subject, &mut f)
+                    || (world.lends_whole() && b.comes_first(subject, call))
+            });
+        let result = if waits {
+            queue_write(world, subject, plugin, queue)
+        } else {
+            let f = &mut |w: &mut dyn World| on_whole(w, subject, &mut f).unwrap_or_else(|| f(w));
+            try_or_queue(world, subject, plugin, f, queue)
+        };
+        match &result {
+            Err(e) if at_home(world, subject, e, false) => {}
+            _ => return result,
         }
     }
-    if away {
-        reach(
-            ctx,
-            subject,
-            &mut |w| f(w).map(|r| answer.set(Some(r))),
-            Some(&mut queue),
-        )?;
-    }
-    answer.take().ok_or_else(Error::wrong_owner)
+    reach(ctx, subject, &mut f, Some(queue))
 }
 
 /// Whether `subject` is a draft of the writes `world`'s view keeps: a write to it waits for
@@ -399,6 +454,8 @@ pub(crate) fn read_inventory_on_owner(
     read_on(ctx, subject, true, f)
 }
 
+/// The ways to the world that answers a read; only the usual one is compiled for every host
+/// function: the context's own world answers.
 fn read_on(
     ctx: &mut CallCtx<'_, '_>,
     subject: &Subject,
@@ -409,18 +466,32 @@ fn read_on(
         && world.owns(subject)
         && (inventory || !world.owns_inventory_only(subject) || world.lends_guest(subject))
     {
-        // What the view cannot make, its world's owner can (a callback of another thread
-        // than the owner's, such as a plugin message's on the network thread).
         match f(world) {
-            Err(e) if world.lends_whole() && e.code == status::WRONG_OWNER => {
-                return on_whole(world, subject, &mut f).unwrap_or(Err(e));
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if let Some(result) = read_whole(world, subject, e, &mut f) {
+                    return result;
+                }
             }
-            Err(e) if e.code == status::UNSUPPORTED => {}
-            result if at_home(world, subject, &result, true) => {}
-            result => return result,
         }
     }
     read_elsewhere(ctx, subject, &mut f)
+}
+
+/// What the view of the context's own world could not make (`e`), its world's owner can (a
+/// callback of another thread than the owner's, such as a plugin message's on the network
+/// thread); `None`: another world may answer.
+fn read_whole(
+    world: &mut dyn World,
+    subject: &Subject,
+    e: Error,
+    f: &mut Call<'_>,
+) -> Option<Result<()>> {
+    if world.lends_whole() && e.code == status::WRONG_OWNER {
+        return Some(on_whole(world, subject, f).unwrap_or(Err(e)));
+    }
+    let elsewhere = e.code == status::UNSUPPORTED || at_home(world, subject, &e, true);
+    (!elsewhere).then_some(Err(e))
 }
 
 /// [`read_on_owner`] once the context's own world did not answer.
@@ -437,7 +508,7 @@ fn read_elsewhere(ctx: &mut CallCtx<'_, '_>, subject: &Subject, f: &mut Call<'_>
         crate::context::visit_peer(subject, false, &mut |other, fires| {
             if result.is_none() && other.owns(subject) {
                 let own = fires.then_some(&mut *world);
-                result = Some(holding_own(ctx.plugin, own, || f(other)));
+                result = Some(holding_own(&ctx.plugin, own, || f(other)));
             }
         });
         if result.is_none() {
@@ -513,7 +584,7 @@ fn or_published(
                 .or_else(|| published(ctx, subject, f, own))
                 .unwrap_or_else(|| {
                     if let Some(why) = why {
-                        report_refused(ctx.plugin, subject, why);
+                        report_refused(&ctx.plugin, subject, why);
                     }
                     Err(e)
                 })
@@ -716,7 +787,7 @@ fn handover<R>(
     write: bool,
     mut f: impl FnMut(&mut dyn World, bool) -> Result<R>,
 ) -> Result<R> {
-    let plugin = ctx.plugin;
+    let plugin: &Plugin = &ctx.plugin;
     let inner = crate::Inner::resolve(ctx.plugin.abi_id)
         .map(|(inner, _)| inner)
         .ok_or_else(Error::wrong_phase)?;

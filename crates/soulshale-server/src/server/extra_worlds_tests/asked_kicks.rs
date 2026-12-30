@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use soulshale_abi::events::kick_cause;
+use soulshale_abi::events::{kick_cause, leave_reason};
 use soulshale_data::item::ids as items;
 use soulshale_game::item::ItemStack;
 use soulshale_game::player::ChatMessage;
@@ -16,7 +16,8 @@ use soulshale_protocol::chat::{ChatTypeBound, MessageSignature};
 use soulshale_protocol::client::{ClientError, TestClient};
 use soulshale_protocol::packets::handshake::Intent;
 use soulshale_protocol::packets::play::serverbound::{
-    Attack, ChatCommand, Hand, Interact, MoveFlags, MovePlayerPos, PlayerLoaded, SetCarriedItem,
+    Attack, ChatCommand, ClientTickEnd, Hand, Interact, MoveFlags, MovePlayerPos, PlayerLoaded,
+    SetCarriedItem,
 };
 use soulshale_protocol::sets::{ClientboundPlay, ServerboundPlay};
 use soulshale_protocol::text::Component;
@@ -30,6 +31,8 @@ use super::*;
 static HEARD: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
 /// The ids of the unknown entities players used.
 static UNKNOWN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// Who left, and the reason.
+static LEFT: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 /// Whether the plugin cancels the kicks.
 static KEEP: AtomicBool = AtomicBool::new(false);
 
@@ -53,6 +56,10 @@ impl Plugin for Hears {
                 }
                 Ok(())
             })?;
+        load.on::<event::PlayerLeave>().handle(|_, _, e| {
+            LEFT.lock().unwrap().push((e.name().to_owned(), e.reason()));
+            Ok(())
+        })?;
         load.on::<event::PlayerUseUnknownEntity>()
             .handle(|_, _, e| {
                 UNKNOWN.lock().unwrap().push(e.entity_id());
@@ -235,6 +242,7 @@ fn plugins_hear_of_kicks_the_server_decides() {
     broken_rules(&mut server);
     invalid_attacks(&mut server);
     commanded(&mut server);
+    kicked_by_the_connection(&mut server);
 
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
@@ -404,6 +412,84 @@ fn commanded(server: &mut Server) {
     // The tests run without Vanilla's language file: the answer is its key.
     assert_eq!(kick(true), "commands.kick.success");
     assert_eq!(kick(false), "commands.kick.success");
+}
+
+/// A kick that only closes the connection, as where no plugin listens to kicks, is a kick for the
+/// leave event too, and the log names its reason on one line.
+fn kicked_by_the_connection(server: &mut Server) {
+    let (connection, _) = crate::players::MemoryConnection::new(8, false);
+    let _frank = server.join_unread("Frank", 6, Some(connection), 2);
+    server.step_until_held(WorldId(0), 6);
+    log::set_logger(&Lost).expect("the only logger");
+    log::set_max_level(log::LevelFilter::Info);
+    sink(server, 6).kick(Component::text("out\r\n[INFO]: \u{1b}[2Kfor good"));
+    until(server, "Frank leaves", |s| !s.holds_player(WorldId(0), 6));
+    let left = std::mem::take(&mut *LEFT.lock().unwrap());
+    assert!(
+        left.contains(&("Frank".to_owned(), leave_reason::KICKED)),
+        "{left:?}"
+    );
+    let lost = std::mem::take(&mut *LOST.lock().unwrap());
+    let frank = lost.iter().find(|line| line.contains("Frank"));
+    assert!(
+        frank.is_some_and(|line| line.ends_with(" lost connection: out [INFO]:  [2Kfor good")),
+        "{lost:?}"
+    );
+    flooding(server);
+}
+
+/// A client that sends too much is no kick for the leave event, but the log names the reason.
+fn flooding(server: &mut Server) {
+    let opener = server.virtual_opener().unwrap();
+    let (joined, wait) = std::sync::mpsc::channel::<()>();
+    let named = soulshale_platform::thread::named("Gina".to_owned());
+    let gina = named
+        .spawn(move || {
+            let mut client = TestClient::new(crate::test_bot::Stream::open(&opener, "Gina"));
+            client
+                .handshake("localhost", 25565, Intent::Login)
+                .and_then(|()| client.login("Gina", None))
+                .and_then(|_| client.configure())
+                .expect("Gina joins");
+            wait.recv().unwrap();
+            while client.send(&ClientTickEnd).is_ok() {}
+        })
+        .unwrap();
+    let uuid = WireUuid::offline("Gina").0;
+    until(server, "Gina joins", |s| s.holds_player(WorldId(0), uuid));
+    joined.send(()).unwrap();
+    until(server, "Gina leaves", |s| !s.holds_player(WorldId(0), uuid));
+    until(server, "Gina's client ends", |_| gina.is_finished());
+    let left = std::mem::take(&mut *LEFT.lock().unwrap());
+    assert_eq!(left, [("Gina".to_owned(), leave_reason::DISCONNECTED)]);
+    let lost = std::mem::take(&mut *LOST.lock().unwrap());
+    // The tests run without Vanilla's language file: the reason is its key.
+    assert!(
+        lost.len() == 1
+            && lost[0].contains("Gina")
+            && lost[0].ends_with(" lost connection: disconnect.exceeded_packet_rate"),
+        "{lost:?}"
+    );
+}
+
+/// The log's lines about lost connections.
+static LOST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Lost;
+
+impl log::Log for Lost {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let line = record.args().to_string();
+        if line.contains(" lost connection: ") {
+            LOST.lock().unwrap().push(line);
+        }
+    }
+
+    fn flush(&self) {}
 }
 
 /// The network id of a new item at Dora, which falls out of reach soon.

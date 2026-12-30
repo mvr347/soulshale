@@ -19,9 +19,10 @@ use crate::state::damage::{DamageSource, DamageTypes};
 use crate::state::effect::cloud::CloudData;
 use crate::state::environment::Environment;
 use crate::state::experience_orb::ExperienceOrbData;
-use crate::state::game_event::EntityListener;
+use crate::state::game_event::{EntityListener, Listener};
 use crate::state::minecart::MinecartData;
 use crate::state::mob::boss::special::SpecialData;
+use crate::state::mob::brain::Brain;
 use crate::state::mob::entity_nbt::{LoadedEntity, LoadedMob, NbtAttribute};
 use crate::state::mob::fam::mount::copper_golem::CopperGolem;
 use crate::state::mob::fam::mount::creaking::Creaking;
@@ -56,6 +57,20 @@ impl MobActions for Game {
         source: &DamageSource,
     ) -> EnchantContext<'a> {
         crate::mob::attack::damage_context(world, data, types, tags, victim, source)
+    }
+    #[inline(always)]
+    fn entity_context<'a>(
+        world: &'a EnchantWorld<'a>,
+        data: Option<&GameData>,
+        types: &'a DamageTypes,
+        tags: &'a dyn EntityTags,
+        id: EntityId,
+    ) -> EnchantContext<'a> {
+        crate::mob::attack::entity_context(world, data, types, tags, id)
+    }
+    #[inline(always)]
+    fn enchanted_equipment(ents: &Entities, id: EntityId) -> Vec<(EquipmentSlot, ItemStack)> {
+        crate::mob::attack::equipment(ents, id)
     }
     #[inline(always)]
     fn baby_start_age(kind: Kind) -> i32 {
@@ -156,6 +171,10 @@ impl MobActions for Game {
     #[inline(always)]
     fn mob_view_vector(x_rot: f32, y_rot: f32) -> Vec3 {
         crate::mob::view_vector(x_rot, y_rot)
+    }
+    #[inline(always)]
+    fn item_left(brain: &mut Brain, item: EntityId, pos: Vec3) {
+        brain.item_left(item, pos);
     }
 }
 
@@ -271,6 +290,14 @@ impl MobBoss for Game {
     #[inline(always)]
     fn skull_block_resistance(dangerous: bool, state: BlockState, resistance: f32) -> f32 {
         crate::mob::boss::wither::skull_block_resistance(dangerous, state, resistance)
+    }
+    #[inline(always)]
+    fn warden_move_listener(
+        m: &mut MobData,
+        id: EntityId,
+        pos: Vec3,
+    ) -> Option<(Option<Listener>, Listener)> {
+        crate::mob::boss::warden::move_listener(m, id, pos)
     }
 }
 
@@ -544,6 +571,14 @@ impl MobMount for Game {
     #[inline(always)]
     fn new_charge(kind: MissileKind) -> MissileData {
         crate::mob::fam::mount::wind::new_charge(kind)
+    }
+    #[inline(always)]
+    fn allay_move_listeners(
+        m: &mut MobData,
+        id: EntityId,
+        pos: Vec3,
+    ) -> Option<[(Option<Listener>, Listener); 2]> {
+        crate::mob::fam::mount::allay::move_listeners(m, id, pos)
     }
 }
 

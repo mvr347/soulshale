@@ -10,7 +10,7 @@ use crate::player::{Injected, Latency};
 use crate::velocity;
 
 mod forwarded;
-use soulshale_platform::time::{Duration, UNIX_EPOCH};
+use soulshale_platform::time::Duration;
 use soulshale_protocol::frame::{FrameDecoder, Limits};
 use soulshale_protocol::packets::common::ClientInfo;
 use soulshale_protocol::packets::handshake::Intent;
@@ -22,6 +22,7 @@ use soulshale_protocol::tap::{PacketTap, Peer, Verdict};
 use soulshale_protocol::text::{Component, JsonComponent, style};
 use soulshale_protocol::types::{GameProfile, Identifier, RawBytes, Uuid};
 use soulshale_protocol::{Bucket, Direction, Error, InboundSender, State};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
@@ -35,8 +36,8 @@ pub(crate) enum End {
     Protocol(Error),
     /// The peer closed the connection, or the socket failed with this error.
     Closed(Option<std::io::ErrorKind>),
-    /// A state deadline or the read timeout passed.
-    Timeout,
+    /// A state deadline or the read timeout passed, or the keepalive was not answered.
+    Timeout(Late),
     /// Disconnect with a message to the client.
     Kick(Box<Component>),
     /// The connection finished normally (status ping answered).
@@ -172,7 +173,7 @@ mod playing;
 
 mod handshake_tap;
 mod keepalive;
-use keepalive::KeepAlive;
+use keepalive::{KeepAlive, Late};
 mod ping;
 mod resource_pack;
 use ping::status_hook;
@@ -347,7 +348,8 @@ impl Conn {
             keepalive: KeepAlive {
                 enabled: false,
                 next: now,
-                pending: None,
+                pending: VecDeque::new(),
+                restarted: false,
                 ask_again: None,
                 latency: Latency::default(),
                 login_mark: None,
@@ -432,16 +434,13 @@ impl Conn {
                 }
                 self.send_disconnect(&reason);
             }
-            End::Timeout => {
-                log::debug!("{}: timed out in {:?}", self.shown(), self.state);
+            End::Timeout(late) => {
+                log::debug!("{}: {late} in {:?}", self.shown(), self.state);
                 self.send_disconnect(&Component::translatable("disconnect.timeout", vec![]));
             }
             End::Protocol(e) => {
                 log::debug!("{}: protocol error in {:?}: {e}", self.shown(), self.state);
-                self.send_disconnect(&Component::translatable(
-                    "disconnect.genericReason",
-                    vec![Component::text("Invalid packet")],
-                ));
+                self.send_disconnect(&invalid_packet());
             }
         }
         self.out.close();
@@ -483,17 +482,22 @@ impl Conn {
             },
             End::Closed(None) => "closed by the client".to_owned(),
             End::Closed(Some(kind)) => format!("connection error: {kind}"),
-            End::Timeout => "timed out".to_owned(),
+            End::Timeout(late) => match self.out.queued_bytes() {
+                0 => late.to_string(),
+                n => format!("{late}; {} KiB still waited to be sent", n.div_ceil(1024)),
+            },
             End::Protocol(e) => format!("invalid packet: {e}"),
         };
         let sent = self.out.sent_log();
         let early = match (&self.joined, end) {
-            (Some((at, _)), End::Timeout | End::Protocol(_)) => at.elapsed() < EARLY_DROP,
+            (Some((at, _)), End::Timeout(_) | End::Protocol(_)) => at.elapsed() < EARLY_DROP,
             _ => false,
         };
         let level = match (&self.joined, end) {
             _ if early || cause.is_some() => log::Level::Warn,
-            (Some(_), End::Closed(Some(_)) | End::Timeout | End::Protocol(_)) => log::Level::Info,
+            (Some(_), End::Closed(Some(_)) | End::Timeout(_) | End::Protocol(_)) => {
+                log::Level::Info
+            }
             _ => log::Level::Debug,
         };
         if level != log::Level::Debug
@@ -562,8 +566,9 @@ impl Conn {
         // its network thread; one sent at once can arrive before the client switched its
         // outbound protocol, and the client then disconnects with "Pipeline has no outbound
         // protocol configured" (#135).
-        self.keepalive.pending = None;
+        self.keepalive.pending.clear();
         self.keepalive.ask_again = None;
+        self.keepalive.restarted = false;
         // Vanilla sends `login` right when the play listener is created; here the game sends
         // it once it placed the player, which can take longer than an interval under load. A
         // keepalive before `login` breaks the client, so the play keepalive starts after the
@@ -709,14 +714,9 @@ impl Conn {
             }
             let read_deadline = self.last_read.checked_add(self.shared.config.read_timeout);
             let mut wake = [self.deadline, read_deadline].into_iter().flatten().min();
-            if self.keepalive.enabled {
-                let ka = match self.keepalive.pending {
-                    Some((_, sent)) => sent
-                        .checked_add(self.shared.config.keepalive_interval)
-                        .max(self.keepalive.ask_again),
-                    None => Some(self.keepalive.next),
-                };
-                wake = [wake, ka].into_iter().flatten().min();
+            if self.keepalive.enabled && !self.back_to_configuration() {
+                let ka = self.keepalive.wake(self.shared.config.keepalive_timeout);
+                wake = wake.map_or(Some(ka), |w| Some(w.min(ka)));
             }
             let wake = wake.unwrap_or_else(Instant::now);
             tokio::select! {
@@ -753,69 +753,9 @@ impl Conn {
                 () = adapter_ready(self.adapter_wake.as_deref()) => {}
                 () = released(&self.holds) => return Ok(None),
                 () = self.packs.due() => return Ok(None),
-                () = evicted(self.guard.as_ref()) => return Err(End::Timeout),
+                () = evicted(self.guard.as_ref()) => return Err(End::Timeout(Late::State)),
                 () = handover::detaching(&mut self.detach) => return Err(End::Detach),
             }
-        }
-    }
-
-    fn tick(&mut self) -> Result<()> {
-        let now = Instant::now();
-        // A client whose join the world has not taken yet (a slow server) has nothing to send:
-        // its read timeout starts when the game writes to it (#601).
-        if let Some(mark) = self.keepalive.login_mark
-            && self.out.sent_log().written() == mark
-        {
-            self.last_read = now;
-        }
-        if self.deadline.is_some_and(|d| now >= d)
-            || self
-                .last_read
-                .checked_add(self.shared.config.read_timeout)
-                .is_some_and(|d| now >= d)
-        {
-            return Err(End::Timeout);
-        }
-        if !self.keepalive.enabled || self.back_to_configuration() {
-            return Ok(());
-        }
-        if let Some(mark) = self.keepalive.login_mark {
-            if self.out.sent_log().written() == mark {
-                if now >= self.keepalive.next {
-                    self.keepalive.next = now
-                        .checked_add(self.shared.config.keepalive_interval)
-                        .unwrap_or(now);
-                }
-                return Ok(());
-            }
-            self.keepalive.login_mark = None;
-        }
-        match self.keepalive.pending {
-            Some((_, sent))
-                if now.saturating_duration_since(sent) >= self.shared.config.keepalive_interval =>
-            {
-                self.keepalive_missed(now)
-            }
-            None if now >= self.keepalive.next => {
-                let id = i64::try_from(
-                    soulshale_platform::time::wall()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis(),
-                )
-                .unwrap_or_default();
-                self.keepalive.pending = Some((id, now));
-                self.keepalive.next = now
-                    .checked_add(self.shared.config.keepalive_interval)
-                    .unwrap_or(now);
-                if self.state == State::Play {
-                    self.out.send(&play::clientbound::KeepAlive { id });
-                } else {
-                    self.out.send(&cfg::clientbound::KeepAlive { id });
-                }
-                Ok(())
-            }
-            Some(_) | None => Ok(()),
         }
     }
 
@@ -1107,7 +1047,7 @@ impl Conn {
         let _permit = match self.deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, acquire)
                 .await
-                .map_err(|_| End::Timeout)?,
+                .map_err(|_| End::Timeout(Late::State))?,
             None => acquire.await,
         }
         .map_err(|_| End::Closed(None))?;
@@ -1343,6 +1283,14 @@ fn exceeded_rate() -> End {
         "disconnect.exceeded_packet_rate",
         vec![],
     ))
+}
+
+/// What a client is told whose packet could not be read.
+fn invalid_packet() -> Component {
+    Component::translatable(
+        "disconnect.genericReason",
+        vec![Component::text("Invalid packet")],
+    )
 }
 
 fn kick(reason: Component) -> End {

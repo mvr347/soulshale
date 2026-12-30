@@ -33,6 +33,7 @@ pub(crate) use crate::locate;
 mod loads;
 pub(crate) mod mob_env;
 mod neighbors;
+mod oriented_updates;
 mod root_vehicle;
 pub(crate) use crate::particles;
 pub(crate) use crate::place_area as place;
@@ -1035,6 +1036,22 @@ impl Level {
         }
     }
 
+    /// [`Level::loaded_block`] of each of `positions`, in their order, with one chunk lookup per
+    /// chunk.
+    pub fn loaded_blocks(
+        &self,
+        positions: impl IntoIterator<Item = BlockPos>,
+    ) -> impl Iterator<Item = Option<BlockState>> {
+        let mut reader = self.chunks.block_reader();
+        positions.into_iter().map(move |pos| {
+            if self.in_height(pos.y) {
+                reader.block(pos).map(BlockState)
+            } else {
+                self.is_loaded(pos).then_some(block::VOID_AIR)
+            }
+        })
+    }
+
     /// The pure read view ([`view`]): reads without side effects for collision, path finding
     /// and code on other threads.
     #[inline]
@@ -1100,6 +1117,24 @@ impl Level {
         let changed = self.forced.set(&mut self.chunks, chunk, forced);
         if forced && changed {
             self.load_chunk(chunk);
+        }
+        changed
+    }
+
+    /// [`Level::set_chunk_forced`] of all of `chunks`, which are ascending (x, then z), as
+    /// `/forceload` does; the newly forced ones load together ([`Level::load_chunks`]). Returns
+    /// those that changed.
+    pub fn set_chunks_forced(
+        &mut self,
+        chunks: impl IntoIterator<Item = ChunkPos>,
+        forced: bool,
+    ) -> Vec<ChunkPos> {
+        let changed: Vec<ChunkPos> = chunks
+            .into_iter()
+            .filter(|&chunk| self.forced.set(&mut self.chunks, chunk, forced))
+            .collect();
+        if forced {
+            self.load_chunks(&changed);
         }
         changed
     }

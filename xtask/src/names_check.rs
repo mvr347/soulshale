@@ -82,6 +82,7 @@ const NOT_REGISTRY_NAMES: &[(&str, &str)] = &[
     ("minecraft:covered", "attribute modifier"),
     ("minecraft:creative_mode_block_range", "attribute modifier"),
     ("minecraft:creative_mode_entity_range", "attribute modifier"),
+    ("minecraft:drinking", "attribute modifier"),
     ("minecraft:effect.absorption", "attribute modifier"),
     ("minecraft:effect.haste", "attribute modifier"),
     ("minecraft:effect.health_boost", "attribute modifier"),
@@ -128,6 +129,10 @@ const NOT_REGISTRY_NAMES: &[(&str, &str)] = &[
     ("minecraft:raw", "the chat type of `ChatType.RAW`"),
     // Command parts and saved forms that are no registry entry.
     ("minecraft:bonus_chest", "configured feature"),
+    (
+        "minecraft:function",
+        "the functions of data packs as a registry",
+    ),
     ("minecraft:function_tag", "timer callback type"),
     ("minecraft:load", "function tag"),
     ("minecraft:tick", "function tag"),

@@ -24,6 +24,7 @@ use soulshale_world::entity::{EntityFlags, EntityId, EntityMut};
 
 use super::attribute::{self, Attribute};
 use super::{ActiveEffects, EffectEvent, EffectHost, EffectInstance, HurtKind, MobEffect, active};
+use crate::hooks::codes::damage_origin;
 use crate::state::Entities;
 use crate::state::Level;
 use crate::state::PlayerData;
@@ -61,6 +62,7 @@ pub(super) use state_modifiers::state_modifier;
 fn source_of(env: &Env<'_>, kind: HurtKind) -> DamageSource {
     match kind {
         HurtKind::Magic => DamageSource::of(env.types.magic),
+        HurtKind::Poison => DamageSource::of(env.types.magic).from_origin(damage_origin::POISON),
         HurtKind::Wither => DamageSource::of(env.types.wither),
         HurtKind::IndirectMagic { direct, owner } => DamageSource {
             cause: owner,
@@ -778,6 +780,9 @@ pub fn update_dirty_flags(ents: &mut Entities) {
         if let Some(mut entity) = store.get_mut(id) {
             let before = synched_flags(&entity);
             let data = update_flags(&mut entity, &mut player.survival.effects);
+            if kinds.paper.get(&id).is_some_and(|p| p.invisible) {
+                entity.set_flags(EntityFlags::INVISIBLE, true);
+            }
             spectator_invisible(&mut entity, player.game_mode);
             if data || synched_flags(&entity) != before {
                 entity.mark_data_dirty();
@@ -946,17 +951,6 @@ pub fn sync_mob(seeds: &Seeds, ents: &mut Entities, out: &mut Vec<Effect>, id: E
         }
     }
     push_attributes(&entity, &dirty, &m.effects, kind, Some(&base), out);
-}
-
-/// Whether a mob was given a `waypoint_transmit_range` of its own (a base value or a
-/// modifier): only then may it transmit a waypoint (its type's default is 0).
-pub fn has_waypoint_range(m: &crate::state::MobData) -> bool {
-    let modifiers = &m.effects.modifiers;
-    modifiers.base(Attribute::WAYPOINT_TRANSMIT_RANGE).is_some()
-        || modifiers
-            .of(Attribute::WAYPOINT_TRANSMIT_RANGE)
-            .next()
-            .is_some()
 }
 
 /// Folds the effect modifiers of `dirty` attributes into the mob's `attrs` (the unmodified

@@ -21,6 +21,19 @@ decl! {
             render: Option<ChatRenderFn>,
             user: *mut c_void,
         );
+        /// Since 1.105. Adds `text` to a chat line ([`ChatPiecesOut`]); `ctx` is the handler's
+        /// context, `side` one of [`chat_side`], `format` one of [`text_format`]. The host copies
+        /// the text. [`crate::status::INVALID_ARGUMENT`] for an unknown side or format or a
+        /// context that is not the handler's, [`crate::status::LIMIT`] for more than 16 additions
+        /// of one plugin to one message or a text above 8 KiB.
+        pub type ChatPieceAddFn = unsafe extern "C" fn(
+            state: *mut c_void,
+            ctx: Ctx,
+            side: u32,
+            order: i32,
+            text: Str,
+            format: u32,
+        ) -> Status;
         /// Since 1.44. Offers a resource pack ([`ResourcePacksOut`]), with the fields of
         /// `ResourcePackSpec` (`push_resource_pack`); the host copies them.
         /// [`crate::status::INVALID_ARGUMENT`] for a missing or too long URL or a hash that is
@@ -254,6 +267,26 @@ decl! {
             /// sender stays the player and the signature stays.
             CHAT_LINE = 2,
         }
+        /// Since 1.105. Where an addition to a chat line stands ([`ChatPiecesOut`]).
+        pub mod chat_side: u32 {
+            /// In front of the line, the sender's name included.
+            BEFORE = 0,
+            /// Behind the line.
+            AFTER = 1,
+        }
+        /// Since 1.108. Why a player left ([`PlayerJoinEvent::reason`]). Later versions may add
+        /// values: treat one you do not know like `DISCONNECTED`.
+        pub mod leave_reason: u32 {
+            /// The client closed the connection, or anything not named here.
+            DISCONNECTED = 0,
+            /// The server ended it (a kick), also for a missing answer to the keepalive.
+            KICKED = 1,
+            /// Nothing came from the client any more.
+            TIMED_OUT = 2,
+            /// The connection failed: the client sent a packet that cannot be read, or reading
+            /// from the socket failed (a reset connection).
+            ERRONEOUS_STATE = 3,
+        }
         /// Since 1.50. What becomes of a dead player's level and experience
         /// ([`PlayerDeathEvent::level_fate`]).
         pub mod level_fate: u32 {
@@ -282,6 +315,8 @@ decl! {
             pub message: Str,
             /// Replaces the message; an empty text shows none.
             pub message_out: *const TextOut,
+            /// Since 1.108. For `PLAYER_LEAVE` one of [`leave_reason`]; 0 for `PLAYER_JOIN`.
+            pub reason: u32,
         }
         /// `PLAYER_LOGIN`.
         pub struct LoginEvent {
@@ -406,6 +441,24 @@ decl! {
             /// of its log; a renderer is not asked for the console's line then. 0 at first. It
             /// has no effect on what players see.
             pub unlogged: Bool,
+            /// Since 1.105. `PLAYER_CHAT` (null for commands): adds texts in front of and behind
+            /// the line, which several plugins can do for one message.
+            pub pieces_out: *const ChatPiecesOut,
+        }
+        /// Since 1.105. Where a `PLAYER_CHAT` handler adds to the chat line. The additions stand
+        /// around the finished line, whoever wrote it (the server, `text_out`, a renderer), and
+        /// every viewer and the log get the same ones. On each side they stand from left to right
+        /// by `order`, then by the id of their plugin, then in the order the plugin added them;
+        /// the order of the handlers plays no part. The message stays signed, its text and
+        /// signature do not change. With `profile = "vanilla"` such a line goes out as a system
+        /// message. Handlers do not see each other's additions.
+        pub struct ChatPiecesOut {
+            /// Size of this record in bytes.
+            pub size: u32,
+            /// Passed to `add`.
+            pub state: *mut c_void,
+            /// Adds one text.
+            pub add: ChatPieceAddFn,
         }
         /// Since 1.36. Where a `PLAYER_CHAT` handler sets the message's renderer.
         pub struct ChatRendererOut {
@@ -781,6 +834,9 @@ decl! {
             /// Since 1.86. The text an earlier handler set for the death screen, as a JSON text
             /// component; empty when none did: the screen shows `full_message` then.
             pub screen_message: Str,
+            /// Since 1.107. One of [`damage_origin`](crate::events::damage_origin), as for
+            /// [`EntityDamageEvent::origin`](crate::events::EntityDamageEvent::origin).
+            pub origin: u32,
         }
         /// `PLAYER_RESPAWN` and `PLAYER_CHANGE_WORLD`.
         pub struct PlayerWorldEvent {

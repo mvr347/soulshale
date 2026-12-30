@@ -75,8 +75,7 @@ pub(crate) use freeze::freeze_for_ticks;
 use freeze::{player_can_freeze, tick_freezing};
 pub(crate) mod lend;
 pub use lend::{
-    LendSpares, PlayerLend, event_world, forget_last_hurt_by_mob, left_world, lend_player, regain,
-    with_player,
+    LendSpares, PlayerLend, event_world, forget_last_hurt_by_mob, lend_player, regain, with_player,
 };
 use lend::{apply_item_damage, exhaust_now, fire_stats, lend_world};
 pub(crate) use lend::{event_world_if, item_damage, lend_world as lend_event_world};
@@ -731,6 +730,11 @@ impl Survival {
             // Paper keeps `getLastDamage`; a new hit sets it before it counts.
             last_hurt: self.last_hurt,
             // Only plugins set these on a player; Paper keeps them.
+            abilities: Abilities {
+                flying_speed: self.abilities.flying_speed,
+                walking_speed: self.abilities.walking_speed,
+                ..Abilities::default()
+            },
             max_damage_cooldown: self.max_damage_cooldown,
             max_air: self.max_air,
             invulnerable: self.invulnerable,

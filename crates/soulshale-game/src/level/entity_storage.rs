@@ -441,16 +441,14 @@ impl Level {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
     }
 
-    /// Runs `f` with this level's entities and their network ids. With plugins the
-    /// entities are taken out and `f` gets the level for the plugins' reads in every event it
-    /// fires ([`crate::state::Entities::spawned`]); else `None`, at no cost.
+    /// Runs `f` with this level's entities, taken out ([`Level::lend_entities`]), the level and
+    /// the network ids: spawning reads the blocks (an experience orb made inside a wall moves
+    /// out of it), and plugins the level in every event it fires
+    /// ([`crate::state::Entities::spawned`]).
     pub fn with_spawn_world<R>(
         &mut self,
         f: impl FnOnce(&mut crate::state::Entities, Option<&Level>, &NetworkIds) -> R,
     ) -> R {
-        if !self.entities.has_hooks() {
-            return f(&mut self.entities, None, &self.network_ids);
-        }
         let mut ents = self.lend_entities();
         let r = f(&mut ents, Some(self), &self.network_ids);
         self.return_entities(ents);
@@ -637,21 +635,21 @@ impl Level {
                 continue;
             }
             self.record_members(id, &mut written);
-            if self.player_passengers(id) == 1 {
+            // A dying vehicle goes with nobody.
+            if !self.dying(id) && self.player_passengers(id) == 1 {
                 continue;
             }
-            let Some(nbt) = self.save_with_passengers(id) else {
-                continue;
-            };
-            let mut bytes = Vec::new();
-            match soulshale_nbt::write::write_stored_compound(&nbt, &mut bytes) {
-                Ok(()) => list.push(bytes.into()),
-                Err(e) => log::error!(
-                    "Cannot save the entity {:?} {:?} at {:?}: {e}",
-                    nbt.get("id"),
-                    nbt.get("UUID"),
-                    nbt.get("Pos")
-                ),
+            for nbt in self.saved_or_riders(id) {
+                let mut bytes = Vec::new();
+                match soulshale_nbt::write::write_stored_compound(&nbt, &mut bytes) {
+                    Ok(()) => list.push(bytes.into()),
+                    Err(e) => log::error!(
+                        "Cannot save the entity {:?} {:?} at {:?}: {e}",
+                        nbt.get("id"),
+                        nbt.get("UUID"),
+                        nbt.get("Pos")
+                    ),
+                }
             }
         }
         (list, written)
@@ -829,7 +827,7 @@ impl Level {
             .entities
             .passengers_of(id)
             .iter()
-            .filter_map(|&p| self.save_with_passengers(p))
+            .flat_map(|&p| self.saved_or_riders(p))
             .map(Tag::Compound)
             .collect();
         if passengers.is_empty() {
@@ -838,6 +836,21 @@ impl Level {
             nbt.insert("Passengers", Tag::List(List(passengers)));
         }
         Some(nbt)
+    }
+
+    /// Whether `id` is a mob that is dying or removed: it is not saved any more.
+    pub(super) fn dying(&self, id: EntityId) -> bool {
+        self.entities.mob(id).is_some_and(|m| !m.is_alive())
+    }
+
+    /// The entity with its passengers, or in place of a dying mob those who still ride it: they
+    /// live on without it.
+    fn saved_or_riders(&self, id: EntityId) -> Vec<Compound> {
+        if !self.dying(id) {
+            return self.save_with_passengers(id).into_iter().collect();
+        }
+        let riders = self.entities.passengers_of(id).iter();
+        riders.flat_map(|&p| self.saved_or_riders(p)).collect()
     }
 
     /// `Entity.save`: the stored data of a live entity of a modelled kind, `None` for players

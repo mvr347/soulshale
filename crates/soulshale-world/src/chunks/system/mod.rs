@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use soulshale_base::hash::{FxHashMap, FxHashSet};
 use soulshale_base::{BlockPos, ChunkPos};
 use soulshale_chunk::light::ChunkLight;
-use soulshale_chunk::slots::{CompletionTarget, Token, WorldInfo};
+use soulshale_chunk::slots::{ChangedStart, CompletionTarget, Token, WorldInfo};
 use soulshale_chunk::{BlockStateId, ChunkStatus, ProtoChunk};
 
 use super::levels::required_status;
@@ -69,13 +69,16 @@ pub(super) trait LivePort {
     /// A chunk became full: the world takes it over and makes it live if its level asks for a
     /// full chunk ([`super::Chunks::promote`]).
     fn adopt(&mut self, pos: ChunkPos, adopted: Adopted);
-    /// Lets a full chunk that waited for its level go live.
-    fn promote(&mut self, pos: ChunkPos);
+    /// Lets a full chunk that waited for its level go live; `false` if it has to wait for its
+    /// turn in the area a load waits for ([`super::load_area`]).
+    fn promote(&mut self, pos: ChunkPos) -> bool;
     /// Light a neighbour's light step brought into a full chunk.
     fn merge_light(&mut self, from: &ProtoChunk);
     /// Blocks a neighbour's features wrote into a full chunk ([`super::finished`]); the blocks
     /// whose change can change light are queued for a light update.
     fn patch(&mut self, patch: super::finished::Patch);
+    /// Stores a structure start a features step changed in the full chunk it starts in.
+    fn store_start(&mut self, start: &ChangedStart);
     /// Sets the light of a full chunk. With `change` (the sections whose light levels changed,
     /// sent to the players) the chunk counts as changed only if the light did; without, it
     /// changes quietly (light that unloading a neighbour took away).
@@ -355,6 +358,9 @@ pub(super) struct ChunkSystem {
     /// The chunks a waiting tick needs, with their distance from the chunk it waits for: a
     /// step is needed if it reaches that far ([`ChunkSystem::want`]).
     wanted: FxHashMap<ChunkPos, u8>,
+    /// The chunks a waiting tick loads together, with the distance to a player that keeps
+    /// their features in their order ([`ChunkSystem::want_area`]).
+    area: FxHashMap<ChunkPos, u64>,
     /// Whether a step a waiting tick may need was given up since it was last asked
     /// ([`soulshale_chunk::slots::give_up_step`]).
     pub(super) given_up: bool,
@@ -391,8 +397,8 @@ pub(super) struct ChunkSystem {
     /// Chunks whose level left [`MAX_LEVEL`].
     unload_candidates: FxHashSet<ChunkPos>,
     /// The chunks whose changes the light updates in flight handle (none: no update in
-    /// flight), with the [`RelightQueue::since`] of the changes. Light updates do not count against the job budget of loading and generation.
-    pub(super) relighting: FxHashMap<ChunkPos, u64>,
+    /// flight). Light updates do not count against the job budget of loading and generation.
+    pub(super) relighting: FxHashMap<ChunkPos, light::Running>,
     /// The chunks whose changes light updates handled since the world last took its light
     /// changes: their light may not be broadcast yet.
     pub(super) just_relit: FxHashMap<ChunkPos, u64>,
@@ -402,18 +408,23 @@ pub(super) struct ChunkSystem {
     relight_jobs: Vec<light::Changed>,
     /// The owner waits for the light ([`Self::wait_for_light`]).
     light_waited: bool,
-    /// A large edit is updated in parts (`LightEngine::relight_part`), until no change
-    /// is left.
+    /// A large edit, or changes while chunks are lit from the blocks alone, are updated in parts
+    /// (`LightEngine::relight_part`), until no change is left.
     light_parts: bool,
-    /// How many light updates a save still waits for, per changed chunk
-    /// ([`ChunkSystem::await_light`]).
-    awaited_light: FxHashMap<ChunkPos, u8>,
+    /// How many light updates a save still waits for, per chunk and whether it is lit from the
+    /// blocks alone ([`ChunkSystem::await_light`]).
+    awaited_light: FxHashMap<(ChunkPos, bool), u8>,
     /// The most chunks the next light update takes (at most `max_relights`): halved when most
     /// of an update was thrown away, doubled when none was ([`Self::apply_relit`]).
     relight_cap: usize,
     /// Blocks a features job wrote into finished chunks below full that another job held
     /// when it ended: they go in when that job is done ([`Self::patch_finished`]).
     deferred_patches: FxHashMap<ChunkPos, Vec<(BlockPos, BlockStateId, BlockStateId)>>,
+    /// Structure starts a features step changed whose chunk another job held when it ended
+    /// ([`Self::store_starts`]).
+    deferred_starts: Vec<ChangedStart>,
+    /// The chunks whose features step is queued or runs ([`Self::may_change_starts`]).
+    decorating: Vec<ChunkPos>,
     /// Light updates after block changes.
     pub(super) relights: Relights,
     /// Chunk work for nothing in the system ([`super::Chunks::waste`]).
@@ -446,6 +457,7 @@ impl ChunkSystem {
             focus: Vec::new(),
             urgent: Vec::new(),
             wanted: FxHashMap::default(),
+            area: FxHashMap::default(),
             given_up: false,
             given_up_once: FxHashSet::default(),
             waiters: FxHashMap::default(),
@@ -471,6 +483,8 @@ impl ChunkSystem {
             awaited_light: FxHashMap::default(),
             relight_cap: usize::MAX,
             deferred_patches: FxHashMap::default(),
+            deferred_starts: Vec::new(),
+            decorating: Vec::new(),
             relights: Relights::default(),
             waste: ChunkWaste::default(),
             recent_unloads: RecentUnloads::default(),
@@ -786,7 +800,7 @@ impl ChunkSystem {
                         && (save_allowed || !holder.unsaved())
                 })
             })
-            .filter(|&pos| !self.relight_reaches(pos, queue))
+            .filter(|&pos| !self.relight_reaches(pos, queue) && !self.may_change_starts(pos))
             .collect();
         let mut unloaded = 0;
         for pos in ready {
@@ -841,6 +855,16 @@ impl ChunkSystem {
         })
     }
 
+    /// Whether a features step under way may change pieces of a structure start the chunk at
+    /// `pos` stores: it stays loaded until the step is applied, so what the step placed is not
+    /// saved without the start that says so. A step somebody needs keeps these chunks anyway.
+    pub(super) fn may_change_starts(&self, pos: ChunkPos) -> bool {
+        let reach = ChunkStatus::Features.requirement_radius().cast_signed();
+        self.decorating
+            .iter()
+            .any(|target| target.chessboard_distance(pos) <= reach)
+    }
+
     /// The chunks that wait for their unload go at tick `at` ([`super::Chunks::unload_early`]).
     pub(super) fn unload_early(&mut self, at: u64) {
         for pos in &self.unload_candidates {
@@ -857,7 +881,12 @@ impl ChunkSystem {
             return None;
         }
         light::around(pos)
-            .flat_map(|center| [queue.since(center), self.relighting.get(&center).copied()])
+            .flat_map(|center| {
+                [
+                    queue.since(center),
+                    self.relighting.get(&center).map(|run| run.since),
+                ]
+            })
             .flatten()
             .min()
     }
@@ -1047,6 +1076,11 @@ impl ChunkSystem {
         self.loads.shrink_to_fit();
         self.queued.shrink_to_fit();
         self.unload_candidates.shrink_to_fit();
+    }
+
+    /// Whether the light engine can light chunks from the blocks alone.
+    pub(super) fn lights_from_blocks(&self) -> bool {
+        self.slots.light.light_from_blocks().is_some()
     }
 
     /// The light computations after block changes.

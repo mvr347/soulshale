@@ -15,6 +15,9 @@ use super::*;
 #[path = "copies_and_moves.rs"]
 mod copies_and_moves;
 
+#[path = "saves_during_copies.rs"]
+mod saves_during_copies;
+
 /// Chests in chunks of two region files.
 const CHESTS: [soulshale_abi::BlockPos; 2] = [
     soulshale_abi::BlockPos { x: 8, y: 80, z: 8 },
@@ -25,8 +28,10 @@ const CHESTS: [soulshale_abi::BlockPos; 2] = [
     },
 ];
 
-/// A region file no server opens: whoever holds its gate stops a copy among the chunk records.
-const HELD: &str = "r.99.99.swr";
+/// The first region file a copy or backup comes to. No server opens it: whoever holds its gate
+/// stops them before the files with the chests. No file of the tests shares that gate (that of
+/// `r.-99.-99.swr` is also that of `r.1.-1.swr`): the saves would wait for the test.
+const HELD: &str = "r.-98.-98.swr";
 
 /// What the event told: the copied dimension, the name, whether it is there, and why not.
 static TOLD: Mutex<Vec<(String, String, bool, String)>> = Mutex::new(Vec::new());
@@ -162,6 +167,12 @@ fn copied_under_load(parallel: bool) {
     // The state changes in every tick, before, during and after the copy.
     let (asked, mut n) = (5, 1);
     let mut copying = false;
+    // Keeps the copy running until the unload is refused: after the copy the world would go.
+    let region = folder(&dir, "gone/region");
+    fs::create_dir_all(&region).unwrap();
+    fs::write(region.join(HELD), "held").unwrap();
+    let mut gate = Some(soulshale_storage::region::gate(HELD));
+    let gone_id = WorldId(u16::try_from(gone.index).unwrap());
     // The count starts again at 1 when the copies take long.
     let mut again = false;
     let deadline = Instant::now() + WAIT;
@@ -180,12 +191,16 @@ fn copied_under_load(parallel: bool) {
             snapshot(&server, main, "main_copy").unwrap();
             assert_eq!(snapshot(&server, gone, "copy"), Err(status::DENIED));
             assert!(open(&services, "copy", 0).is_err());
-            // Refused in the next global phase: the world goes on below.
+            // Refused while the world is copied: it goes on below.
             services.unload(&Caller::server(), gone, true).unwrap();
             copying = true;
         }
         server.step_once();
+        if copying && server.global.world.dimensions.closing(gone_id).is_none() {
+            gate = None;
+        }
     }
+    assert!(gate.is_none(), "the unload is refused");
     let mut told = std::mem::take(&mut *TOLD.lock().unwrap());
     told.sort();
     let fine = |from: &str, name: &str| (from.to_owned(), name.to_owned(), true, String::new());
@@ -302,6 +317,46 @@ fn an_unfinished_copy_leaves_nothing() {
     let mut server = start_in(&dir, "");
     let gone = open_gone(&mut server);
     assert_eq!(read_state(&mut server, gone), [9; 3]);
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A copy with a limit is a whole one, and tells how far it is until it can be opened.
+#[test]
+fn a_copy_with_a_limit_tells_its_progress() {
+    if !own_process::is_own(module_path!(), "a_copy_with_a_limit_tells_its_progress") {
+        return;
+    }
+    let (dir, mut server, gone) = prepared("copy-limit", "");
+    listen(&mut server);
+    let services = server.services();
+    let copy = |limit| {
+        let copied = services.snapshot_limited(&Caller::server(), gone, "copy", limit);
+        copied.map_err(|e| e.code)
+    };
+    let progress = || {
+        let progress = services.snapshot_progress(&Caller::server(), "copy");
+        progress.map(|p| (p.done, p.total)).map_err(|e| e.code)
+    };
+    assert_eq!(copy((1 << 20) - 1), Err(status::INVALID_ARGUMENT));
+    assert_eq!(progress(), Err(status::NOT_FOUND));
+    copy(1 << 20).unwrap();
+    assert_eq!(progress(), Ok((0, 0)));
+    let deadline = Instant::now() + WAIT;
+    let mut last = (0, 0);
+    while TOLD.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the copy ends");
+        server.step_once();
+        if let Ok(now) = progress() {
+            assert!(now.0 >= last.0 && now.0 <= now.1, "{last:?} {now:?}");
+            last = now;
+        }
+    }
+    assert!(TOLD.lock().unwrap()[0].2);
+    assert_eq!(progress(), Err(status::NOT_FOUND));
+    let copy = open_in(&services, "copy", 0, environment::NORMAL).unwrap();
+    server.step_until_loaded(WorldId(u16::try_from(copy.index).unwrap()));
+    assert_eq!(read_state(&mut server, copy.index), [1; 3]);
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }

@@ -35,9 +35,19 @@ const BLOCKING: [&str; 5] = [
 /// Raw blocking calls that cannot close a wait cycle: (file, code of the line, reason).
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
+        "crates/soulshale-server/src/diagnostics/java_memory.rs",
+        "answered.recv_timeout(LIMIT)",
+        "the thread of a memory report owns no world; it waits at most 3 s for Java",
+    ),
+    (
         "crates/soulshale-command-exec/src/packs.rs",
         "previous.recv()",
         "the thread of a reload owns no world; it waits for the reload started before it",
+    ),
+    (
+        "crates/soulshale-server/src/packs/check.rs",
+        "end.recv()",
+        "the bridge refuses a check of data packs on a thread that owns a world (`may_wait`)",
     ),
     (
         "crates/soulshale-server/src/server/extra_worlds_tests/failed_reloads.rs",
@@ -234,6 +244,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "crates/soulshale-server/src/server/extra_worlds_tests/asked_kicks.rs",
         "first.join().unwrap()",
         "a test's client that has ended (`is_finished`)",
+    ),
+    (
+        "crates/soulshale-server/src/server/extra_worlds_tests/asked_kicks.rs",
+        "wait.recv().unwrap()",
+        "a test's client on its own thread, which owns no world",
     ),
     (
         "crates/soulshale-server/src/server/extra_worlds_tests/held_stops.rs",

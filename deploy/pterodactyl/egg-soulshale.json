@@ -655,7 +655,7 @@
     },
     {
       "name": "Performance: Threads › Compute Idle",
-      "description": "Runs the compute workers at the idle CPU priority (Linux `SCHED_IDLE`) when the server may use two cores or more: a tick thread, tick helper or network thread that wakes takes a core from a worker at once instead of waiting for the end of the worker's time slice. Workers still get every core nobody else wants, so generation runs as fast as before on a machine with spare cores. `false`: only `compute-nice`. With less than two cores `compute-nice` applies anyway, and so it does when the CPU budget is below the CPUs the server may run on (a CPU quota or `performance.budget.cpu` on a larger machine): those cores are shared with other processes, and idle-priority workers would lose them to every one of them. default: soulshale.toml decides, else the profile (balanced profile: true). soulshale.toml: performance.threads.compute-idle.",
+      "description": "Runs the compute workers at the idle CPU priority (Linux `SCHED_IDLE`) when the server may use two cores or more: a tick thread, tick helper or network thread that wakes takes a core from a worker at once instead of waiting for the end of the worker's time slice. Workers still get every core nobody else wants, so generation runs as fast as before on a machine with spare cores. `false`: only `compute-nice`. With less than two cores `compute-nice` applies anyway, and so it does when the CPU budget is below the CPUs the server may run on (a CPU quota or `performance.budget.cpu` on a larger machine): those cores are shared with other processes, and idle-priority workers would lose them to every one of them. On a machine that other programs keep busy all the time, a worker without a core can hold a lock of the memory allocator, and a tick then waits for it now and then, mostly less than 0.1 s. `false` avoids these waits, but ticks take longer on average, and the workers use more CPU time and memory. default: soulshale.toml decides, else the profile (balanced profile: true). soulshale.toml: performance.threads.compute-idle.",
       "env_variable": "SOULSHALE_PERFORMANCE__THREADS__COMPUTE_IDLE",
       "default_value": "default",
       "user_viewable": true,
@@ -735,7 +735,7 @@
     },
     {
       "name": "Performance: Memory › Release When Empty",
-      "description": "Seconds without players after which the server frees what it can build again: the tables of the world generators, structure templates and caches (the first time 2 seconds after the start if nobody joined). What a join needs (the advancements, the spawn world's generator) is built again in the background right after the start's release and when a client pings the server list (then kept for 5 minutes after the last ping); the rest when a player logs in (new chunks then start a moment later, chunks from disk do not wait). In-game behaviour does not change; disabled keeps everything in memory. Range: 1 to 86400. Also accepts disabled. Empty: soulshale.toml decides, else the profile (balanced profile: 60). soulshale.toml: performance.memory.release-when-empty.",
+      "description": "Seconds without players after which the server frees what it can build again: the tables of the world generators, structure templates and caches (the first time 2 seconds after the start if nobody joined). What a join needs (the advancements, the spawn world's generator) is built again in the background right after the start's release and when a client pings the server list (then only this is kept for 5 minutes after the last ping); the rest when a player logs in (new chunks then start a moment later, chunks from disk do not wait). In-game behaviour does not change; disabled keeps everything in memory. Range: 1 to 86400. Also accepts disabled. Empty: soulshale.toml decides, else the profile (balanced profile: 60). soulshale.toml: performance.memory.release-when-empty.",
       "env_variable": "SOULSHALE_PERFORMANCE__MEMORY__RELEASE_WHEN_EMPTY",
       "default_value": "",
       "user_viewable": true,
@@ -2465,12 +2465,12 @@
     },
     {
       "name": "Commands: Max Redirect Depth",
-      "description": "Nested redirects followed while parsing one command. Range: 1 to 1024. Empty: soulshale.toml decides, else the profile (balanced profile: 64). soulshale.toml: commands.max-redirect-depth.",
+      "description": "Subcommands of `execute` (`as`, `if`, `run` …) in one command. The default is more than a command of `max-command-length` can hold; only the lines of functions can be longer. Range: 1 to 65536. Empty: soulshale.toml decides, else the profile (balanced profile: 8192). soulshale.toml: commands.max-redirect-depth.",
       "env_variable": "SOULSHALE_COMMANDS__MAX_REDIRECT_DEPTH",
       "default_value": "",
       "user_viewable": true,
       "user_editable": true,
-      "rules": "nullable|integer|between:1,1024",
+      "rules": "nullable|integer|between:1,65536",
       "field_type": "text"
     },
     {
@@ -3034,6 +3034,26 @@
       "field_type": "text"
     },
     {
+      "name": "Bedrock: Resource Packs",
+      "description": "Folder with resource packs for Bedrock players (`.mcpack` or `.zip`), relative to the server folder. Players are asked to download them when they join. Several packs are used in the order of their file names, the first one on top. The packs are read when the server starts. Empty: none. Empty: soulshale.toml decides, else the profile (balanced profile: ). soulshale.toml: bedrock.resource-packs.",
+      "env_variable": "SOULSHALE_BEDROCK__RESOURCE_PACKS",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Bedrock: Require Resource Packs",
+      "description": "Only Bedrock players who take the packs of `resource-packs` may join. default: soulshale.toml decides, else the profile (balanced profile: false). soulshale.toml: bedrock.require-resource-packs.",
+      "env_variable": "SOULSHALE_BEDROCK__REQUIRE_RESOURCE_PACKS",
+      "default_value": "default",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string|in:default,true,false",
+      "field_type": "text"
+    },
+    {
       "name": "Plugins: Enabled",
       "description": "Load the plugins in `plugins/`. default: soulshale.toml decides, else the profile (balanced profile: true). soulshale.toml: plugins.enabled.",
       "env_variable": "SOULSHALE_PLUGINS__ENABLED",
@@ -3285,7 +3305,7 @@
     },
     {
       "name": "Network: Compression Level",
-      "description": "zlib level of compressed packets: 1 (fastest) to 9 (smallest) as in zlib, 10 to 12 smaller still but many times slower (a chunk packet takes about 15 times as long at 10 as at 4). \"auto\": level 4; while a player's connection is slower than what is sent (a slow upload), its chunk packets get the smallest of the levels 6, 9 and 10 that still compresses at least four times as fast as the connection carries the data, measured per connection: 4 to 10 % fewer bytes, and the CPU never holds the connection up. On weak hardware (`performance.hardware`) level 2 instead of 4. With a single network thread always that level. A chunk packet compressed at a slower level is kept and serves every player. Range: 1 to 12. Also accepts auto. Empty: soulshale.toml decides, else the profile (balanced profile: auto). soulshale.toml: network.compression-level.",
+      "description": "zlib level of compressed packets: 1 (fastest) to 9 (smallest) as in zlib, 10 to 12 smaller still but many times slower (a chunk packet takes about 15 times as long at 10 as at 4). \"auto\": level 4; while a player's connection is slower than what is sent (a slow upload), its chunk packets get the smallest of the levels 6, 9 and 10 that still compresses at least four times as fast as the connection carries the data, measured per connection: 4 to 10 % fewer bytes, and the CPU never holds the connection up. On weak hardware (`performance.hardware`) level 2 instead of 4. With a single network thread always that level. At most half of the network threads use a slower level at the same time. A chunk packet compressed at a slower level is kept and serves every player. Range: 1 to 12. Also accepts auto. Empty: soulshale.toml decides, else the profile (balanced profile: auto). soulshale.toml: network.compression-level.",
       "env_variable": "SOULSHALE_NETWORK__COMPRESSION_LEVEL",
       "default_value": "",
       "user_viewable": true,
@@ -3361,6 +3381,46 @@
       "user_viewable": true,
       "user_editable": true,
       "rules": "nullable|string",
+      "field_type": "text"
+    },
+    {
+      "name": "Block Updates: Disable Chorus Plant Updates",
+      "description": "Chorus plants do not connect to their neighbours and stay without support; chorus flowers grow and break as always. Applies to every world. default: soulshale.toml decides, else the profile (balanced profile: false). soulshale.toml: block-updates.disable-chorus-plant-updates.",
+      "env_variable": "SOULSHALE_BLOCK_UPDATES__DISABLE_CHORUS_PLANT_UPDATES",
+      "default_value": "default",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string|in:default,true,false",
+      "field_type": "text"
+    },
+    {
+      "name": "Block Updates: Disable Mushroom Block Updates",
+      "description": "Mushroom blocks and mushroom stems keep the look of their sides, whatever is next to them and when a structure turns them. Applies to every world. default: soulshale.toml decides, else the profile (balanced profile: false). soulshale.toml: block-updates.disable-mushroom-block-updates.",
+      "env_variable": "SOULSHALE_BLOCK_UPDATES__DISABLE_MUSHROOM_BLOCK_UPDATES",
+      "default_value": "default",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string|in:default,true,false",
+      "field_type": "text"
+    },
+    {
+      "name": "Block Updates: Disable Noteblock Updates",
+      "description": "Note blocks keep their instrument, note and power: the block below or above does not matter, a use plays without tuning, and redstone does not play them. Applies to every world. default: soulshale.toml decides, else the profile (balanced profile: false). soulshale.toml: block-updates.disable-noteblock-updates.",
+      "env_variable": "SOULSHALE_BLOCK_UPDATES__DISABLE_NOTEBLOCK_UPDATES",
+      "default_value": "default",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string|in:default,true,false",
+      "field_type": "text"
+    },
+    {
+      "name": "Block Updates: Disable Tripwire Updates",
+      "description": "Tripwire does not connect, and nobody who walks through it or cuts it triggers a tripwire hook. Applies to every world. default: soulshale.toml decides, else the profile (balanced profile: false). soulshale.toml: block-updates.disable-tripwire-updates.",
+      "env_variable": "SOULSHALE_BLOCK_UPDATES__DISABLE_TRIPWIRE_UPDATES",
+      "default_value": "default",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string|in:default,true,false",
       "field_type": "text"
     },
     {

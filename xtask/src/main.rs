@@ -69,6 +69,7 @@ mod callgrind;
 mod clean;
 mod clientparity;
 mod configdoc;
+mod copies;
 mod coverage;
 mod crate_map;
 mod data;
@@ -171,13 +172,15 @@ pub const USAGE: &str = "usage:
       client is downloaded from Mojang into <cache> (default the data cache's clients/, never
       the repository), runs in its own Xvfb display with software OpenGL and is played with
       xdotool: join, walk, break and place a block, inventory, chest, chat, /tp, nether
-      portal, death and respawn, disconnect; RCON checks every step on the server and the
+      portal, death and respawn, a tour of common events (explosions, particles, mobs,
+      containers, ...), disconnect; RCON checks every step on the server and the
       client log must stay free of errors. --jobs clients at a time (default 3). Writes
       report.md, result.json, the logs and screenshots to <work> (default
       target/real-clients); fails if a version fails. Needs Java, Xvfb and xdotool.
   cargo xtask multiversion client-parity [--versions <a,b,...>] [--jobs N] [--port N]
                                         [--shard i/n] [--binary FILE] [--profile P] [--work DIR]
-                                        [--cache DIR]
+                                        [--cache DIR] [--soulshale-only]
+                                        [--groups '<a>;<b>']
       The session of real-clients for each version twice, against Mojang's server of that
       version and against Soulshale (each its own server with only this client, void
       superflat world, no compression), with a relay that reads what the client gets.
@@ -187,7 +190,11 @@ pub const USAGE: &str = "usage:
       into lost by the translation and changed by the server's version, which therefore
       always runs too. Every difference must be listed in
       crates/soulshale-multiversion/client-differences.toml (cause and owner), else the run
-      fails. --shard i/n takes every n-th version from the i-th. Writes report.md and
+      fails. --soulshale-only leaves Mojang's servers and the comparison out: only failed
+      steps and events without effect count. --groups plays only these groups of the 'events'
+      step, also without Mojang's servers; the comparison itself plays the rare groups for a
+      third of the versions each day and names those it left out. --shard i/n takes every n-th version from the i-th.
+      Writes report.md and
       result.json to <work> (default target/client-parity). Ports: from --port (default 25600),
       six per version from it (both servers with RCON, two relays).
   cargo xtask codegen [--check]
@@ -330,8 +337,8 @@ pub const USAGE: &str = "usage:
       --seed, default the day number; or the given --world-seed values) and every kind
       (overworld, nether, end, amplified, large_biomes, flat; --kinds picks some), Vanilla's
       code generates the size×size chunks around the origin (default 16) and a far area of half
-      the size in-process (tools/extractor/.../golden/WorldSweep.java), then the ignored test
-      soulshale-worldgen/tests/vanilla_sweep.rs generates them with Soulshale and compares
+      the size in-process (tools/extractor/.../golden/WorldSweep.java), then the program
+      soulshale-test/src/bin/vanilla_sweep.rs generates them with Soulshale and compares
       blocks, biomes, heightmaps, ticks, structure starts and references and block entities.
       Writes target/worldgen-sweep/summary.md (--keep keeps the Vanilla areas in vanilla/).
   cargo xtask worldgen packs [--sets a,b] [--world-seed N] [--size N] [--area X,Z,N]... [--keep]
@@ -483,8 +490,10 @@ pub const USAGE: &str = "usage:
       the overworld's view distance never reached --expect-view-distance (memory pressure,
       performance.overload.memory-percent), fell below --hold-view-distance after reaching
       it, or the memory the server holds itself (its
-      cgroup's anon + shmem) went above --max-owned-mib; the smallest machines: --small --memory-mib 128
-      --expect-view-distance 4.
+      cgroup's anon + shmem) went above --max-owned-mib. The view distance reached depends on
+      the page cache too; to judge only the server's memory fix it: --small --memory-mib 128
+      --rule performance.distances.view-distance=3
+      --rule performance.overload.memory-percent=disabled --max-owned-mib <n>.
   cargo xtask bench all|<scenario>... [--servers <server,...>] [--publish] [--no-deploy | --binary <file>]
                                      [--limits 4c8g|1c1g] [--repeat <n>]
       Benchmark suite (`bench list` shows the scenarios): every scenario against Soulshale
@@ -516,7 +525,7 @@ pub const USAGE: &str = "usage:
                  -- loadtest <args> | bench <scenario>... <args>
                  | pregen [--workers <n,...>] [--radius <blocks,...>] [--cpus <list>|auto] [--chunky]
                    [--chunky-working <n,...>] [--b-layer <dir>] [--generator <name>=<file.soul>]
-                   [--profile <name,...>] [--trace]
+                   [--profile <name,...>] [--trace] [--forceload]
                  | micro -p <package> --bench <name> [<filter>] [--rounds <n>]
       Before/after comparison of two server builds on the first free A/B machine
       (SOULSHALE_AB_HOST, SOULSHALE_NIGHTLY_HOST outside its reserved window,
@@ -574,7 +583,9 @@ pub const USAGE: &str = "usage:
       --generator <name>=<file.soul> generates both sides' overworld with that native plugin's
       generator plugin:<name>; --b-layer <dir> installs that layer build (the files of plugins/openbukkit/) for side B's
       Chunky runs instead of the released layer; --trace adds each run's memory over time
-      (a sample a second: RSS, memory parts, loaded chunks, entities, chunk work, JVM heap).
+      (a sample a second: RSS, memory parts, loaded chunks, entities, chunk work, JVM heap);
+      --forceload loads the same areas with Vanilla's `forceload add` in 16 x 16 chunk pieces
+      (synchronous loads on the server thread) instead of the built-in pre-generation.
       `micro` runs one micro bench binary (tools/microbench) of both revisions (release-fast,
       all features of the package) pinned to one thread of every physical core but the first,
       500 ms per benchmark, 6 rounds unless --rounds; compares each benchmark's median time per

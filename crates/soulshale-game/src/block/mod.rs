@@ -133,7 +133,8 @@ pub use sculk_shrieker::{tick_player_tracker, try_shriek};
 pub use sign::{DYE_COLORS, Sign, SignText};
 pub use spawner::SpawnerEnv;
 pub use technical::command_block::{
-    CommandOutcome, CommandRun, CommandRunner, install_local_offset,
+    CommandOutcome, CommandRun, CommandRunner, Owner as CommandOwner,
+    ended_later as command_ended_later, facing as command_facing, install_local_offset,
 };
 pub use technical::placement::{Placement, PlacementDraft};
 pub use technical::sent_key;
@@ -484,16 +485,11 @@ pub fn hurt_used_item(
 
 /// The player `player` of `level` as the owner of an item for the plugins' item events.
 fn item_owner<'a>(
-    level: &'a Level,
+    level: &'a mut Level,
     hooks: Option<&'a (dyn crate::hooks::GameHooks + Send)>,
     player: EntityId,
 ) -> Option<crate::gameplay_events::ItemOwner<'a>> {
-    crate::gameplay_events::ItemOwner::of(
-        &level.entities,
-        hooks?,
-        crate::hooks::HookWorld::of(level),
-        player,
-    )
+    crate::gameplay_events::ItemOwner::of(level.into(), hooks?, player)
 }
 
 /// `level.findBlocksIn(from, to).filterState(predicate).forEach`: the matching positions in

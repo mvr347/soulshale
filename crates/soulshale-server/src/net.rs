@@ -586,7 +586,7 @@ impl NetState {
             allow_direct_connections: config.server.proxy.allow_direct_connections,
             reasonable_player_names: security.reasonable_player_names,
             hybrid_auth: security.hybrid_auth,
-            multiversion: accepted_versions(config, stand_ins.clone())?,
+            multiversion: accepted_versions(config, stand_ins.clone(), &language)?,
             enable_status: p.enable_status,
             rate_limit: u32::try_from(p.rate_limit).unwrap_or(0),
             rate_limits: soulshale_net::RateLimit::buckets(
@@ -847,9 +847,14 @@ fn lan_discovery(on: bool, bind: &str) -> Option<std::net::SocketAddr> {
 fn accepted_versions(
     config: &Config,
     stand_ins: soulshale_multiversion::StandIns,
+    language: &Arc<soulshale_protocol::text::Language>,
 ) -> Result<soulshale_multiversion::Accepted, StartError> {
     soulshale_multiversion::Accepted::parse(&config.server.multiversion.versions)
-        .map(|accepted| accepted.with_stand_ins(stand_ins))
+        .map(|accepted| {
+            accepted
+                .with_stand_ins(stand_ins)
+                .with_language(Arc::clone(language))
+        })
         .map_err(|e| StartError::Io(format!("soulshale.toml multiversion.versions: {e}")))
 }
 

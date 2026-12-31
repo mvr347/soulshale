@@ -146,7 +146,7 @@ change.
 | `soulshale-datafix` | `soulshale-data`, `soulshale-nbt`, `soulshale-platform` | Data fixers: stored records of older Minecraft versions (chunks, entities, players, saved data, structure templates) upgraded to the current data version. Pure NBT to NBT, no files. |
 | `soulshale-world` | `soulshale-base`, `soulshale-chunk`, `soulshale-config`, `soulshale-data`, `soulshale-handover`, `soulshale-platform` | World runtime without gameplay: chunk map, tickets, chunk scheduler, block access and updates, scheduled ticks, entity store, the entity tracker slot. |
 | `soulshale-block` | `soulshale-base`, `soulshale-data`, `soulshale-datapack`, `soulshale-nbt` | Block behaviour that world generation and the live world share: survival checks, shape updates, face sturdiness and faces of shapes, post-processing marks, portal shapes, the block and fluid tags it reads (`BlockSet`), the `StateExt`/`DirExt` helpers over typed properties and directions. Reads and schedules through the small `BlockLevel` trait, which the generation region and the game's `Level` implement; holds no state besides the resolved tags. |
-| `soulshale-worldgen` | `soulshale-base`, `soulshale-block`, `soulshale-chunk`, `soulshale-data`, `soulshale-datafix`, `soulshale-datapack`, `soulshale-nbt`, `soulshale-platform` | Vanilla world generation: noise, biomes, surface rules, carvers, features, structures. The built-in chunk generator. |
+| `soulshale-worldgen` | `soulshale-base`, `soulshale-block`, `soulshale-chunk`, `soulshale-data`, `soulshale-datafix`, `soulshale-datapack`, `soulshale-nbt`, `soulshale-platform` | Vanilla world generation: noise, biomes, surface rules, carvers, features, structures. The built-in chunk generator. Within the terrain stage the noise step fills whole cells of the density's interpolations at once where their corners prove them solid or open (`generator/fill.rs`), and hands its columns to the surface step as bits (`noise_columns::NoiseColumns`: solid and fluid rows, fluids to post-process), so the surface step walks a column by its runs; the blocks themselves are in the chunk. |
 | `soulshale-light` | `soulshale-base`, `soulshale-chunk`, `soulshale-data` | The built-in light engine. |
 | `soulshale-storage` | `soulshale-base`, `soulshale-chunk`, `soulshale-data`, `soulshale-datafix`, `soulshale-nbt`, `soulshale-platform` | Persistence: the own world format and Anvil, entities, POI, player data, `level.dat`, folder layouts, conversion, backups; the built-in chunk storage on the disk I/O threads. |
 | `soulshale-command` | `soulshale-data`, `soulshale-nbt`, `soulshale-protocol` | Brigadier-compatible command tree, argument parsers and suggestions. No command logic. |
@@ -276,7 +276,13 @@ One server tick (`Server::tick_game` in `soulshale-server/src/server.rs`):
    worlds tick in parallel. Each world's input runs in two parts, chat and commands ahead of the other
    packets as in Vanilla; after each part the server runs what the world queued for it: joins,
    chat, commands, plugin messages and leaves of players whose events have listeners
-   (`players/joint.rs`). Their events see every world (`EventWorlds::All`), so a handler reads
+   (`players/joint.rs`). With the worlds side by side, or while a command waits for its turn in
+   another world, every leave waits for this phase: no command runs beside it, so the server
+   first runs those that wait (`run_held_commands`) and saves the player with what they told
+   they did to it. A command that counts what it changes there (`/clear`) sends the change, and
+   its execution goes on with the answer (`asked.rs` in `soulshale-command-exec`); the ones
+   that would start meanwhile follow it (`turns.rs`).
+   Their events see every world (`EventWorlds::All`), so a handler reads
    and changes other worlds and moves the player to another world at once, as on Paper; the
    request then finishes in the world the player is in. The phase runs only while such
    input waits (`world/joint_input.rs`, `decide_shared_input`): before the worlds tick, the
@@ -286,11 +292,32 @@ One server tick (`Server::tick_game` in `soulshale-server/src/server.rs`):
    `joint_input::sources`): with a listener for block breaking, a click does and a move does not.
    All worlds up to the last one with such input take part, so the input of the worlds keeps its
    order; the others handle theirs as they tick, in parallel. A packet that needs the phase but
-   came after that decision waits for the next tick, with the packets behind it. Damage without
+   came after that decision waits for the next tick, with the packets behind it. Where
+   the worlds have threads, the plugins' world and entity tasks stay out of the phase: they run on
+   the world's own thread as it ticks (`ServerWorld::tasks_after_joint_input`), only what a handler
+   of this input deferred (a task without a delay) runs right after the world's packets. Damage without
    an attack (a fall, an explosion) is not looked for: it counts as the world's own, like the
    damage of its entity phase, and other worlds are reached as from there. The same goes for the
    chunk and entity load and unload events of a step that enters another chunk: they are those of
    the chunk source.
+   **Chat beside the ticks** (`chat/beside.rs`): while every handler of the chat event has the flag
+   `BESIDE_TICKS`, a message needs no such phase. The player's world unpacks it, counts it as spam
+   and puts it into the player's chain (`ChatChains`, owned by the player handling); a chat thread
+   (`soulshale-chat-N`, started when needed, at most 64) runs the event without a world
+   (`EventWorlds::Beside`) and sends the message. One chain runs one link at a time, so a player's
+   messages keep their order; signed messages of its commands and a new chat session join the chain
+   while it exists, since the clients check that order. A chain whose listeners changed meanwhile goes
+   back to the joint input phase and runs there to its end. A chat thread holds neither a world nor a
+   lock of the server around a handler, so nothing waits for it but a plugin's `disable` and the stop
+   (at most 5 seconds, with the worlds lent, `beside.rs` of the plugin host; the stop also runs the
+   tasks between ticks meanwhile, which a handler may wait for). What a handler reads of a world stays
+   true while its calls follow each other: it is a steady caller of the hand-over (`as_steady`, which
+   waits for the whole world also for a read and keeps it through pauses of up to 0.2 ms, 10 ms in
+   all). Where plugin code keeps the world from it for 50 ms, or anything for a second, it takes the
+   world for single calls until it is lent the whole one again. A plugin's other threads (its tasks
+   beside the ticks, threads of its own) keep the world in the same way after each read of an
+   inventory (`as_look`), but 1 ms in all at most, and give up the wait for the whole world after 2 ms
+   and 50 ms.
 6. **Global post-phase**: console commands first (Vanilla's `handleConsoleInputs` after the
    levels ticked: a command's effects show from the next tick on), then player list and server
    list data, autosave countdown, backups, scheduled operator tasks. RCON and the control socket
@@ -342,6 +369,10 @@ On a machine with fewer than two cores, background work and disk writers run bet
    storage slot for the chunk and generates it with the generator slot when it does not exist.
    Records of older versions go through `soulshale-datafix` first.
 2. Generation and light run on the compute pool. Live play schedules one chunk per step.
+   Whether the chunks around a chunk are far enough for its next step is read from a map with one
+   byte per loaded chunk (`chunks/system/reached.rs`); it may lag behind the chunks, never run
+   ahead. Chunks known to have no structure starts are handed to the steps before the features only
+   where they are next to the chunk being made.
    Only single-worker pregeneration uses groups. With multiple workers the driver uses
    ordinary deferred tickets to preserve parallel throughput. The world's `Chunks` owns the
    ticket index, including the reach of each pregeneration ticket and the number of player
@@ -350,6 +381,9 @@ On a machine with fewer than two cores, background work and disk writers run bet
    and applies features in order. When a player arrives or pregeneration ends, the scheduler
    releases pending reservations for individual checks. Submitted jobs retain exclusive
    write access until the world thread applies their results. Light stays per chunk.
+   While no player is in the world, a chunk is lit once the features that write into the chunks
+   around it ran, so its light is not computed again; at the border of the loaded area, where they
+   never run, it does not wait. With a player it is lit at once, so that it is shown early.
 3. The chunk packet is encoded once and sent to every player who sees the chunk; clients of
    older versions and Bedrock clients get it through their translation layer.
 4. Changed chunks are saved in save rounds after the world tick and on unload, and written by

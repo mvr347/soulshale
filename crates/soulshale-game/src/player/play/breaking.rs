@@ -390,7 +390,7 @@ impl Digging {
         let tool = ctx.inventory.selected_item().clone();
         let amount = item_damage_event(
             ctx,
-            &tool,
+            (Hand::MainHand, &tool),
             amount,
             i32::try_from(damage).unwrap_or(i32::MAX),
             infinite,
@@ -428,7 +428,7 @@ impl PlayContext<'_> {
     }
 }
 
-pub(super) struct PlayLoan<'a, 'b> {
+pub(crate) struct PlayLoan<'a, 'b> {
     pub(super) ctx: &'a mut PlayContext<'b>,
     pub(super) active: Vec<BlockPos>,
     pub(super) motion: Option<super::PacketMotion<'a>>,
@@ -474,13 +474,7 @@ impl crate::hooks::LentPlay for PlayLoan<'_, '_> {
             });
         }
         let survival = ctx.survival.as_deref_mut()?;
-        Some(crate::effect::add_lent(
-            Some(level),
-            &level.entities,
-            id,
-            survival,
-            new,
-        ))
+        Some(crate::effect::add_lent(level, id, survival, new))
     }
 
     fn with_survival(
@@ -504,20 +498,17 @@ impl crate::hooks::LentPlay for PlayLoan<'_, '_> {
         };
         // Without the packet's own movement the move waits for the player's world; so does one
         // to a place that is not loaded.
-        let (Some(motion), Some(id)) = (&mut self.motion, ctx.actor.entity) else {
+        let (Some(_), Some(id)) = (&self.motion, ctx.actor.entity) else {
             return None;
         };
         ctx.level.level()?.entities.store.get(id)?;
         if !loaded(ctx, to.vec()) {
             return None;
         }
-        let Some(place) = crate::player::teleport_event(
-            Some(ctx.hooks),
-            ctx.hook_world(),
-            id,
-            crate::hooks::codes::teleport_cause::PLUGIN,
-            to,
-        ) else {
+        let hooks = ctx.hooks;
+        let place = crate::player::movement::acting_teleport_event(Some(hooks), self, id, to);
+        let ctx = &mut *self.ctx;
+        let (Some(place), Some(motion)) = (place, &mut self.motion) else {
             return Some(false);
         };
         let Some((pos, yaw, pitch)) = crate::player::movement::checked_place(&place) else {
@@ -609,16 +600,11 @@ impl crate::hooks::LentPlay for PlayLoan<'_, '_> {
         let sink = self.motion.as_ref()?.sink;
         let ctx = &mut *self.ctx;
         let found = if unlock && ctx.hooks.wants(crate::hooks::EventKind::RecipeDiscover) {
-            let known = ctx.recipe_book.as_deref()?;
+            let new = crate::player::new_recipes(ctx.recipe_book.as_deref()?, ctx.data, &[key]);
             let (hooks, uuid) = (ctx.hooks, ctx.actor.uuid);
-            Some(crate::player::recipe_discoveries(
-                hooks,
-                ctx.hook_world(),
-                uuid,
-                known,
-                ctx.data,
-                &[key],
-            ))
+            let mut play = ctx.loan();
+            let world = crate::hooks::DamageWorld::Play(&mut play);
+            Some(crate::player::recipe_discoveries(hooks, world, uuid, new))
         } else {
             None
         };

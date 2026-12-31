@@ -178,8 +178,11 @@ impl LevelView<'_> {
             }
             return self.write_shown(uuid, data, new, kept);
         }
-        // The acting player's own menu, which its event lends or its inventory has.
-        let menu = self.picker.is_none() && self.player_inventory(player).is_some();
+        // The acting player's own menu, which its event lends or its inventory has, or that of a
+        // player whose data the event lends.
+        let menu = self.picker.is_none() && self.player_inventory(player).is_some()
+            || self.settles == Some(player)
+            || self.player_apart(player).is_ok();
         let cursor_out = self
             .entities()
             .is_ok_and(|entities| entities.menu_out_of(player).is_some())
@@ -245,6 +248,28 @@ impl LevelView<'_> {
         Ok(())
     }
 
+    /// Puts `stack` into the inventory slot of `player` that slot `slot` of its open menu shows, as
+    /// a write to that slot by its own name; `WRONG_OWNER` for any other slot.
+    pub(super) fn set_shown_slot(
+        &mut self,
+        player: Uuid,
+        slot: u32,
+        stack: ItemStack,
+    ) -> Result<()> {
+        let there = match menu_place(self, player, slot) {
+            Some((owner, place)) if owner == player.to_u128() => match place {
+                0..36 => Some(place),
+                99 => Some(40),
+                100..104 => Some(place - 100 + 36),
+                _ => None,
+            },
+            _ => None,
+        };
+        let there = there.ok_or_else(Error::wrong_owner)?;
+        let there = EntitySlot::Inventory(there as usize);
+        self.write_player_slots(player, vec![(there, stack)], false)
+    }
+
     /// Puts stacks into the slots of a player from `first` on, numbered as [`slot`] does.
     pub(super) fn write_player(
         &mut self,
@@ -306,6 +331,25 @@ pub(super) fn send(w: &mut PluginWorld<'_>, uuid: Uuid, id: EntityId) {
         inventories::craft_prepare(w, id, uuid.to_u128());
     }
     soulshale_game::player::send_inventory(&mut w.0.level_mut().entities, id);
+}
+
+/// Whether the living player `player` of `w` drops what it carries when it dies, unless a plugin
+/// decides otherwise in the event of its death.
+pub(super) fn drops_items(w: &impl ReadWorld, player: u128) -> bool {
+    let entities = w.entities().ok();
+    let here = || entities.and_then(|e| e.player(e.player_by_uuid(player)?));
+    let (dead, mode) = if let Some(acting) = w.lent_attributes(player) {
+        (acting.survival.is_dead_or_dying(), acting.game_mode)
+    } else if let Some(data) = here() {
+        (data.survival.is_dead_or_dying(), data.game_mode)
+    } else {
+        return false;
+    };
+    let keeps = w.level().is_ok_and(|level| {
+        let rule = soulshale_game::survival::Rule::KEEP_INVENTORY;
+        level.values.rules.bool(rule)
+    });
+    !dead && !keeps && mode != soulshale_config::GameMode::Spectator
 }
 
 /// The type of the menu `uuid` has open (`open_menu_type`); empty without one.

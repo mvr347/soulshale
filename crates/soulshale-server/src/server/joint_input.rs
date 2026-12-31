@@ -11,24 +11,41 @@ use soulshale_protocol::text::Component;
 
 use super::LentWorlds;
 use crate::chat::JointRequest;
+use crate::chat::beside::Link;
 use crate::players::{JointInput, Leave};
 use crate::plugins::asked_kicks::AskedKick;
 
 impl LentWorlds<'_> {
     /// Runs what world `index` queued for the server's part of the joint input phase.
     pub(super) fn run_joint(&mut self, index: usize) {
+        let (mut joins, mut joining) = (0, std::time::Duration::ZERO);
         while let Some(input) = self
             .visit_world(index, crate::world::ServerWorld::take_joint)
             .flatten()
         {
             match input {
-                JointInput::Join { uuid, name, back } => self.joint_join(index, uuid, &name, back),
+                JointInput::Join {
+                    uuid,
+                    name,
+                    old_name,
+                    address,
+                    resumed,
+                } => {
+                    let names = (&*name, old_name.as_deref());
+                    let began = soulshale_platform::time::now();
+                    self.joint_join(index, uuid, names, &address, resumed);
+                    joins += 1;
+                    joining += began.elapsed();
+                }
                 JointInput::Requests(uuid) => self.joint_requests(uuid),
                 JointInput::Idle(uuid) => {
                     self.joint_kick(uuid, crate::players::idling(), kick_cause::IDLING);
                 }
                 JointInput::Leave(uuid, how) => self.joint_leave(uuid, how),
             }
+        }
+        if joins > 0 {
+            self.visit_world(index, |w| w.joins_took(joins, joining));
         }
     }
 
@@ -52,11 +69,18 @@ impl LentWorlds<'_> {
     /// The join event of a player world `index` placed, then the join message and the
     /// player's first chunks there. A player kicked in its join event leaves at once, before
     /// any of its input and without a join message (`PlayerList.placeNewPlayer` on Paper).
-    fn joint_join(&mut self, index: usize, uuid: u128, name: &str, back: bool) {
+    fn joint_join(
+        &mut self,
+        index: usize,
+        uuid: u128,
+        (name, old_name): (&str, Option<&str>),
+        address: &str,
+        resumed: Option<std::time::Duration>,
+    ) {
         let global = Arc::clone(&self.global);
         let frame = Arc::clone(&self.server.frame);
         let plugins = global.plugin.plugins.clone();
-        let message = crate::players::joined_message(&global, name, uuid);
+        let message = crate::players::joined_message(&global, name, uuid, old_name);
         let world = u32::try_from(index).unwrap_or_default();
         // A client that is gone already still has the input it sent before handled.
         let open = self
@@ -77,14 +101,42 @@ impl LentWorlds<'_> {
             self.joint_leave(uuid, Leave::Disconnected);
             return;
         }
-        if let Some(message) = message.filter(|_| !back) {
-            global
-                .roster
-                .players
-                .broadcast_join(crate::player_list::Uuid(uuid), message);
+        if let Some(message) = message.filter(|_| resumed.is_none()) {
+            crate::players::announce_join(&global, uuid, message);
         }
         crate::players::send_player_list(&global, &frame, uuid);
         self.visit_world(index, |w| w.send_joined_chunks(uuid));
+        self.on_player(uuid, |w| w.log_joined(uuid, address, resumed));
+    }
+
+    /// The chat chains with a message whose handlers need the server ([`crate::chat::beside`]):
+    /// all that waits in them, before anything new of their players.
+    pub(super) fn chats_for_server(&mut self) {
+        let global = Arc::clone(&self.global);
+        for uuid in global.chats.for_server() {
+            while let Some(link) = global.chats.next_for_server(uuid) {
+                let said = match link {
+                    Link::Chat(said) => said,
+                    Link::Send(send) => {
+                        send(&global);
+                        continue;
+                    }
+                    Link::Kick(kick) => {
+                        crate::players::kick_asking(&global, kick);
+                        continue;
+                    }
+                };
+                // A player that is in no world left.
+                let Some(index) = self.world_holding(uuid) else {
+                    continue;
+                };
+                let worlds = EventWorlds::All {
+                    worlds: self,
+                    world: u32::try_from(index).unwrap_or_default(),
+                };
+                crate::chat::deliver(&global, worlds, &said.name, uuid, said.message);
+            }
+        }
     }
 
     /// The chat requests of the player `uuid` in order, each where the player is then.
@@ -200,8 +252,10 @@ impl LentWorlds<'_> {
     }
 
     /// The player `uuid` leaves: its quit event with every world lent, then it is saved and
-    /// removed on the world it is in then, and its connection closes.
+    /// removed on the world it is in then, and its connection closes. What commands of other
+    /// worlds told they did to it, also those of the event's handlers, is done before its save.
     fn joint_leave(&mut self, uuid: u128, how: Leave) {
+        self.run_held_commands();
         let global = Arc::clone(&self.global);
         let frame = Arc::clone(&self.server.frame);
         let plugins = global.plugin.plugins.clone();
@@ -227,6 +281,7 @@ impl LentWorlds<'_> {
                 leaving.reason,
             )
         });
+        self.run_held_commands();
         // Where the handlers left the player: it is saved and removed there.
         let index = self.world_holding(uuid).unwrap_or(index);
         let closed = self.visit_world(index, |w| {

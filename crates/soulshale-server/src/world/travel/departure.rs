@@ -58,7 +58,7 @@ impl ServerWorld {
     /// world and route, which a handler may point elsewhere, also into another world (the exit
     /// portal search starts there, or the entity lands there). Without listeners one branch.
     fn portal_event(
-        &self,
+        &mut self,
         global: &Global,
         id: EntityId,
         kind: PortalKind,
@@ -72,7 +72,7 @@ impl ServerWorld {
             return Some((target, route));
         };
         let entity = self.level.entities.store.get(id)?;
-        let rot = entity.rot();
+        let (rot, kind_of) = (entity.rot(), entity.kind());
         let to = match &route {
             // `getExitPortal`: the block of the scaled position, where the search starts.
             Route::NetherPortal { scaled, .. } => {
@@ -113,7 +113,7 @@ impl ServerWorld {
             },
             ..soulshale_game::hooks::Event::new(soulshale_game::hooks::EventKind::EntityPortal)
         };
-        hooks.event(soulshale_game::hooks::HookWorld::of(&self.level), &mut ev);
+        soulshale_game::hooks::DamageWorld::from(&mut self.level).fire(&*hooks, &mut ev, None);
         if ev.cancelled {
             return None;
         }
@@ -144,7 +144,7 @@ impl ServerWorld {
                     search,
                     entry,
                 },
-                _ if entity.kind() == soulshale_data::entity::ids::PLAYER => Route::Command {
+                _ if kind_of == soulshale_data::entity::ids::PLAYER => Route::Command {
                     pos: new,
                     y_rot: rot.y_rot,
                     x_rot: rot.x_rot,
@@ -620,7 +620,7 @@ impl ServerWorld {
         let mut seen = Vec::new();
         if !removed {
             self.survival.tracker.seen_of(id, &mut seen);
-            super::super::track_events::untrack_seen(&self.level, id, &seen);
+            super::super::track_events::untrack_seen(&mut self.level, id, &seen);
         }
         if !seen.is_empty()
             && let Some(player) = self.level.entities.player(id)
@@ -688,7 +688,7 @@ impl ServerWorld {
                 let hooks: &dyn soulshale_game::hooks::GameHooks = &*hooks;
                 let Some(place) = soulshale_game::player::teleport_event(
                     Some(hooks),
-                    soulshale_game::hooks::HookWorld::of(&self.level),
+                    (&mut self.level).into(),
                     id,
                     cause,
                     to,
@@ -844,9 +844,9 @@ impl ServerWorld {
     /// it is still in it (its handlers read the player): what it saw (`seen`) leaves its view,
     /// then it leaves its viewers', whose removal the tracker then does not announce again.
     fn untrack_leaving(&mut self, id: EntityId, seen: &[soulshale_world::entity::NetworkId]) {
-        crate::world::untrack_seen(&self.level, id, seen);
-        let viewers = self.level.entities.seen_by().get(id);
-        if !viewers.is_empty() && crate::world::untrack_viewers(&self.level, viewers, id) {
+        crate::world::untrack_seen(&mut self.level, id, seen);
+        let viewers = self.level.entities.seen_by().get(id).to_vec();
+        if !viewers.is_empty() && crate::world::untrack_viewers(&mut self.level, &viewers, id) {
             self.survival.untracked_dead.push(id);
         }
     }
@@ -1002,10 +1002,17 @@ impl ServerWorld {
                     && !self.area_refused(pos, around.min(2))
             })
             .collect();
+        // Nor does it pass for a portal ticket while something at it waits for other chunks.
+        let waiting = self.waiting_places();
+        let waits = |t: &super::PortalTicket| {
+            let around = i32::from(FULL_LEVEL) - i32::from(t.level);
+            (waiting.iter())
+                .any(|&(pos, radius)| pos.chessboard_distance(t.pos) <= radius.max(around))
+        };
         let chunks = &mut self.level.chunks;
         let before = self.portal_tickets.len();
         self.portal_tickets.retain_mut(|t| {
-            t.until += u64::from(loads.contains(&(t.pos, t.level)));
+            t.until += u64::from(loads.contains(&(t.pos, t.level)) || waits(t));
             let keep = now < t.until;
             if !keep {
                 chunks.remove_ticket(t.load);

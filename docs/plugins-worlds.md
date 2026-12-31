@@ -318,6 +318,11 @@ if w.block(pos)? == BlockState::parse("minecraft:dirt")? {
   plugin's. The world's and chunks' data is Paper's `BukkitValues` and `ChunkBukkitValues`,
   shared with every plugin; its lists and compounds are reached through
   `raw::worlds::plugin_data`.
+- A text that is saved has at most 65,535 bytes, a limit of the world format (in Java's modified
+  UTF-8, where most emojis take 6 bytes). `put_data` answers `InvalidArgument` for a longer one and
+  the old value stays, also for a text inside a list or compound. So do the functions that take
+  SNBT (`merge_nbt`, `from_snbt`, `spawn`) and the names in scoreboards and boss bars. Store long
+  or growing texts as bytes, which have no such limit: `put_data("log", text.into_bytes())`.
 - `block_entity_at(pos)` also has typed views of the common block entities: `sign_side(front)`
   and `set_sign_side` (lines as `Text`, colour, glow), `sign_waxed`, `contents` and
   `set_contents` of containers (one half of a double chest), `spawner`/`set_spawner` and
@@ -1268,6 +1273,30 @@ World::find("world")?.play_sound(&ding, pos)?;
 player.show_particles(&Particles::new("minecraft:flame").count(20).speed(0.1), pos)?;
 ```
 
+A sound can also move along with a player or mob, such as a spoken line or music (Bukkit's
+`playSound(Entity, ...)`; since `soulshale.players` 1.40 and `soulshale.worlds` 1.39):
+
+```rust
+let line = Sound::new("myplugin:voice.greeting").source(sound_source::VOICE);
+// Everyone in range hears it from the mob, wherever it walks.
+ctx.entity(mob).play_sound(&line)?;
+// Only this player hears it, and it stays with the player.
+let own = ctx.entity(player.uuid()).network_id()?;
+player.play_entity_sound(&line, own)?;
+```
+
+`Player::play_entity_sound` and `World::play_entity_sound` take the entity's network id and work from
+any thread, also for a `FakeEntity` that only clients know. WebAssembly plugins have both as
+`play-entity-sound` of `soulshale:players/api` and `soulshale:worlds/api`. What to know:
+
+- **The client must know the entity when the sound starts.** If it is out of tracking range, hidden from
+  the listener, in another world or gone, the listener hears nothing. The call still succeeds, as on
+  Paper.
+- **The range counts once, at the start.** Who comes near later does not hear the sound.
+- **It ends with the entity,** for example when a mob dies or the listener walks out of its tracking range.
+- **`Player::stop_sound` stops it** like every other sound.
+- **On Bedrock** the sound plays where the entity is at the start and does not move.
+
 Players are entities too: `ctx.player(uuid)` adds their movement state, statistics,
 advancements, inventories and menus; `Player::new(uuid)` works from any thread for messages,
 titles, sounds, particles, kicks, transfers and moves to other worlds (`move_to`).
@@ -1654,9 +1683,37 @@ server's own generator is trimmed like any other. Up to 0.1.0-beta.39 such world
 
 Mobs follow goals: `ctx.entity(mob).add_goal(Goal::new(priority, flags, can_use, tick))` adds
 one that reads the mob's state each tick and answers with actions (move, look, jump, target).
-`set_target`, `navigate`, `move_to`, `attack` and `clear_goals` steer a mob directly;
+`set_target`, `navigate`, `move_to`, `attack` and `clear_goals` steer a mob directly.
 A goal that has to ask the API implements `MobGoal`: its functions get a context that reads the
 world and steers the mob (`add_context_goal(ContextGoal::new(key, priority, flags, goal))`).
+
+**Take a mob over completely** (since `soulshale.ai` 1.4):
+
+```rust
+use soulshale_plugin::abi::ai::goal_clear::{BRAIN, GOALS, TARGETS};
+
+let mob = ctx.entity(mob);
+mob.clear_goals(GOALS | TARGETS | BRAIN)?;
+mob.navigate(there, 1.0)?;
+```
+
+- **Goals and brains.** Some mobs follow goals, others have a brain: villagers, piglins, hoglins,
+  sniffers, goats, axolotls, frogs, camels, allays, wardens and more. `GOALS` and `TARGETS` do not reach a
+  brain, `BRAIN` switches it off. A mob without a brain ignores `BRAIN`, so the line above works for
+  every mob with AI. Older servers refuse `BRAIN` with `INVALID_ARGUMENT`.
+- **The order matters.** `BRAIN` stops at once what the mob does: its path ends, it stands up or wakes up
+  and forgets its target. Call `navigate` and `set_target` after it.
+- **What goes on:** movement and physics, ageing, taking damage, trading, and saving.
+- **Back again:** `restore_brain()` for the brain, `raw::ai::add_vanilla_goal` for single goals.
+- **How long it lasts:** until the mob is unloaded, changes worlds or turns into another mob. Nothing of it is
+  saved: after a restart, or when its chunk loads again, the mob has its goals and its brain back. Clear
+  them again when the entity is loaded.
+
+**Far from players** the server lets mobs tick less often (`performance.activation-range`). Since
+`soulshale.ai` 1.4 a mob on a path of `navigate` ticks every time, until the path ends or the mob is
+stuck; each `move_to` gives it one full tick. A path is only as long as the mob's pathfinding
+reaches: call `navigate` again for the next part. The chunks on the way have to be loaded and ticking.
+This does not apply to the paths of Java plugins, as on Paper.
 
 `ctx.world(world).spawn_npc(&Npc::player("Guard").ai(true), pos, yaw, pitch)` spawns an NPC that
 clients see as a player (with a `skin`), `Npc::mob(kind)` one of another type. See the example

@@ -1,0 +1,313 @@
+//! Which events let a plugin hurt and kill players at once.
+//!
+//! On Paper `damage` and `setHealth(0)` are over when the call returns, and the plugin finds the
+//! inventory as the death left it. Here an event whose place lends its world to read only cannot do
+//! that: the hit waits until the place is done, and the plugin still finds the items. Every kind of
+//! event is in [`AT_ONCE`], in [`WAITS`], or belongs to no world (`bus::WORLDLESS`).
+//!
+//! A new event belongs in [`AT_ONCE`]: fire it with `GameHooks::event_level`, `event_entities` or
+//! `event_hurting`.
+
+use soulshale_abi::events::event;
+
+/// A hit is over when its call returns, at each place that fires the event; a debug build checks it
+/// ([`check`]). Only the player whose packet the place handles may be apart from its world, and
+/// the hit on it waits then.
+const AT_ONCE: &[u32] = &[
+    event::ANVIL_DAMAGE,
+    event::ANVIL_PREPARE,
+    event::AREA_EFFECT_CLOUD_APPLY,
+    event::ARMOR_CHANGE,
+    event::BEACON_ACTIVATE,
+    event::BEACON_APPLY_EFFECT,
+    event::BEACON_DEACTIVATE,
+    event::BEACON_EFFECT,
+    event::BELL_RESONATE,
+    event::BELL_RING,
+    event::BLOCK_BREAK,
+    event::BLOCK_BREAK_BLOCK,
+    event::BLOCK_BREAK_PROGRESS,
+    event::BLOCK_BURN,
+    event::BLOCK_CAN_BUILD,
+    event::BLOCK_COMMAND,
+    event::BLOCK_DAMAGE,
+    event::BLOCK_DAMAGE_ABORT,
+    event::BLOCK_DESTROY,
+    event::BLOCK_DISPENSE,
+    event::BLOCK_DISPENSE_ARMOR,
+    event::BLOCK_DISPENSE_LOOT,
+    event::BLOCK_DROP,
+    event::BLOCK_EXP,
+    event::BLOCK_FADE,
+    event::BLOCK_FAILED_DISPENSE,
+    event::BLOCK_FERTILIZE,
+    event::BLOCK_FLUID_FLOW,
+    event::BLOCK_FORM,
+    event::BLOCK_GROW,
+    event::BLOCK_IGNITE,
+    event::BLOCK_PHYSICS,
+    event::BLOCK_PISTON,
+    event::BLOCK_PLACE,
+    event::BLOCK_PRE_DISPENSE,
+    event::BLOCK_RECEIVE_GAME_EVENT,
+    event::BLOCK_REDSTONE,
+    event::BLOCK_SHAPE,
+    event::BLOCK_SHEAR_ENTITY,
+    event::BLOCK_SPREAD,
+    event::BORDER_CENTER_CHANGE,
+    event::BORDER_SIZE_CHANGE,
+    event::BORDER_SIZE_FINISH,
+    event::BREW,
+    event::BREWING_FUEL,
+    event::BREWING_START,
+    event::BUNDLE_SELECT,
+    event::CAMPFIRE_COOK,
+    event::CAMPFIRE_START,
+    event::CAULDRON_LEVEL_CHANGE,
+    event::CHUNKS_SAVED,
+    event::CHUNK_LOAD,
+    event::CHUNK_UNLOAD,
+    event::CLIENT_TICK_END,
+    event::COMMAND_MESSAGE,
+    event::COMPOST_ITEM,
+    event::CRAFTER_CRAFT,
+    event::CRAFT_ITEM,
+    event::CRAFT_PREPARE,
+    event::DIFFICULTY_CHANGE,
+    event::DRAGON_EGG_FORM,
+    event::ENCHANT_ITEM,
+    event::ENCHANT_PREPARE,
+    event::ENDERMAN_ATTACK_PLAYER,
+    event::ENTITIES_LOAD,
+    event::ENTITIES_MOVED,
+    event::ENTITIES_UNLOAD,
+    event::ENTITY_AIR_CHANGE,
+    event::ENTITY_ATTRIBUTE_CHANGE,
+    event::ENTITY_BLOCK_FORM,
+    event::ENTITY_BREED,
+    event::ENTITY_CHANGE_BLOCK,
+    event::ENTITY_COLLIDE,
+    event::ENTITY_COMBUST,
+    event::ENTITY_DAMAGE,
+    event::ENTITY_DEATH,
+    event::ENTITY_DROPS,
+    event::ENTITY_DROP_ITEM,
+    event::ENTITY_DYING,
+    event::ENTITY_EFFECT_TICK,
+    event::ENTITY_EXHAUSTION,
+    event::ENTITY_EXPLODE,
+    event::ENTITY_INSIDE_BLOCK,
+    event::ENTITY_JUMP,
+    event::ENTITY_LOAD_CROSSBOW,
+    event::ENTITY_MERGE,
+    event::ENTITY_MOVE,
+    event::ENTITY_PATHFIND,
+    event::ENTITY_PICKUP_ITEM,
+    event::ENTITY_PORTAL,
+    event::ENTITY_PORTAL_ENTER,
+    event::ENTITY_PORTAL_EXIT,
+    event::ENTITY_PORTAL_READY,
+    event::ENTITY_POTION_EFFECT,
+    event::ENTITY_REGAIN_HEALTH,
+    event::ENTITY_RESURRECT,
+    event::ENTITY_SHOOT_BOW,
+    event::ENTITY_SPAWN,
+    event::ENTITY_TAME,
+    event::ENTITY_TARGET,
+    event::ENTITY_TOGGLE,
+    event::ENTITY_TRANSFORM,
+    event::ENTITY_WORLD_CHANGE,
+    event::EQUIPMENT_CHANGE,
+    event::EXPLOSION_BLOCKS,
+    event::FLUID_LEVEL_CHANGE,
+    event::FURNACE_BURN,
+    event::FURNACE_EXTRACT,
+    event::FURNACE_SMELT,
+    event::FURNACE_START_SMELT,
+    event::GAMEPLAY_ACTION,
+    event::GAME_RULE_CHANGE,
+    event::GENERIC_GAME_EVENT,
+    event::GROWTH_BLOCKS,
+    event::HOPPER_SEARCH,
+    event::INVENTORY_CLICK,
+    event::INVENTORY_CLOSE,
+    event::INVENTORY_CREATIVE,
+    event::INVENTORY_DRAG,
+    event::INVENTORY_MOVE_ITEM,
+    event::INVENTORY_OPEN,
+    event::INVENTORY_PICKUP_ITEM,
+    event::INVENTORY_SLOT_CHANGE,
+    event::ITEM_BREAK,
+    event::ITEM_CRAFTED,
+    event::ITEM_DAMAGE,
+    event::ITEM_DESPAWN,
+    event::LEAVES_DECAY,
+    event::LECTERN_INSERT,
+    event::LECTERN_PAGE,
+    event::LECTERN_TAKE,
+    event::LIGHTNING_STRIKE,
+    event::LOOT_GENERATE,
+    event::MENU_LOCK,
+    event::MENU_SELECT,
+    event::MOISTURE_CHANGE,
+    event::NOTE_PLAY,
+    event::PLAYERS_CARRIED,
+    event::PLAYERS_MOVED,
+    event::PLAYER_ADVANCEMENT_CRITERION_REVOKE,
+    event::PLAYER_ADVANCEMENT_REVOKE,
+    event::PLAYER_ARM_SWING,
+    event::PLAYER_ATTACK_ENTITY,
+    event::PLAYER_BED_ENTER,
+    event::PLAYER_BED_LEAVE,
+    event::PLAYER_BUCKET,
+    event::PLAYER_CHANGE_WORLD,
+    event::PLAYER_CHUNK_SEND,
+    event::PLAYER_CLIENT_LOADED,
+    event::PLAYER_COMMAND,
+    event::PLAYER_CUSTOM_CLICK,
+    event::PLAYER_DEATH,
+    event::PLAYER_DROP_ITEM,
+    event::PLAYER_EDIT_BOOK,
+    event::PLAYER_EGG_THROW,
+    event::PLAYER_EXP_CHANGE,
+    event::PLAYER_FISH,
+    event::PLAYER_FOOD_LEVEL_CHANGE,
+    event::PLAYER_GAME_MODE_CHANGE,
+    event::PLAYER_HARVEST_BLOCK,
+    event::PLAYER_INPUT,
+    event::PLAYER_INTERACT,
+    event::PLAYER_INTERACT_ENTITY,
+    event::PLAYER_ITEM_CONSUME,
+    event::PLAYER_ITEM_FRAME_CHANGE,
+    event::PLAYER_ITEM_HELD,
+    event::PLAYER_ITEM_MEND,
+    event::PLAYER_JOIN,
+    event::PLAYER_LAUNCH_PROJECTILE,
+    event::PLAYER_LEAVE,
+    event::PLAYER_LEVEL_CHANGE,
+    event::PLAYER_LOCALE_CHANGE,
+    event::PLAYER_MOVE,
+    event::PLAYER_NATURAL_SPAWN,
+    event::PLAYER_PICKUP_ARROW,
+    event::PLAYER_PICKUP_ATTEMPT,
+    event::PLAYER_PICK_BLOCK,
+    event::PLAYER_PICK_ENTITY,
+    event::PLAYER_PLUGIN_MESSAGE,
+    event::PLAYER_RECIPE_BOOK_CLICK,
+    event::PLAYER_RECIPE_BOOK_SETTINGS,
+    event::PLAYER_RESOURCE_PACK,
+    event::PLAYER_RESPAWN,
+    event::PLAYER_RESPAWN_LOCATION,
+    event::PLAYER_SHEAR_BLOCK,
+    event::PLAYER_SPAWN_CHANGE,
+    event::PLAYER_STATISTIC,
+    event::PLAYER_SWAP_HANDS,
+    event::PLAYER_TELEPORT,
+    event::PLAYER_TOGGLE_FLIGHT,
+    event::PLAYER_TOGGLE_SNEAK,
+    event::PLAYER_TOGGLE_SPRINT,
+    event::PLAYER_TRADE,
+    event::PLAYER_UNTRACK_ENTITY,
+    event::PLAYER_USE_UNKNOWN_ENTITY,
+    event::PORTAL_CREATE,
+    event::POTION_SPLASH,
+    event::POTION_WATER_SPLASH,
+    event::PREPARE_RESULT,
+    event::PROJECTILE_HIT,
+    event::PROJECTILE_LAUNCH,
+    event::RAID_FINISH,
+    event::RAID_SPAWN_WAVE,
+    event::RAID_STOP,
+    event::RAID_TRIGGER,
+    event::RECIPE_DISCOVER,
+    event::SCULK_BLOOM,
+    event::SHEEP_DYE_WOOL,
+    event::SIGN_CHANGE,
+    event::SLIME_PATHFIND,
+    event::SPAWN_CHANGE,
+    event::SPONGE_ABSORB,
+    event::STRUCTURE_GROW,
+    event::TARGET_HIT,
+    event::TIME_SKIP,
+    event::TNT_PRIME,
+    event::TRADE_RESULT_UPDATE,
+    event::TRADE_SELECT,
+    event::UNKNOWN_COMMAND,
+    event::VAULT_CHANGE_STATE,
+    event::VAULT_DISPLAY_ITEM,
+    event::VEHICLE_BLOCK_COLLISION,
+    event::VEHICLE_CREATE,
+    event::VEHICLE_DAMAGE,
+    event::VEHICLE_DESTROY,
+    event::VEHICLE_ENTER,
+    event::VEHICLE_ENTITY_COLLISION,
+    event::VEHICLE_EXIT,
+    event::VEHICLE_MOVE,
+    event::VEHICLE_STEER,
+    event::VEHICLE_UPDATE,
+    event::VILLAGER_ACQUIRE_TRADE,
+    event::VILLAGER_REPLENISH_TRADE,
+    event::WEATHER_CHANGE,
+    event::WORLD_OVERLOAD,
+    event::WORLD_SAVE,
+];
+
+/// At one of its places at least the hit waits, for the reason next to it, and takes effect after the
+/// event. The items of a player that dies still drop once then; only a plugin that copies them after
+/// the hit has them twice. No new event belongs here without such a reason.
+#[cfg(test)]
+const WAITS: [u32; 13] = [
+    // Beside the ticks a message has no world. In a tick the hit is at once.
+    event::PLAYER_CHAT,
+    // On the connection's thread, without a world.
+    event::TAB_COMPLETE,
+    // On the voice server's threads, without a world.
+    event::VOICE_CONNECTED,
+    event::VOICE_DISCONNECTED,
+    event::VOICE_SPEAK,
+    // The check of the criteria holds the player's progress and reads the player and its level.
+    event::PLAYER_ADVANCEMENT_CRITERION,
+    event::PLAYER_ADVANCEMENT_DONE,
+    // The spawn rounds of one tick share the level.
+    event::PRE_CREATURE_SPAWN,
+    // The search runs inside a tick or a loot roll that reads the level.
+    event::STRUCTURES_LOCATE,
+    // It tells of an edit from inside the plugin call that makes it, which holds the level.
+    event::BLOCKS_EDITED,
+    // The level is only read while a hopper's items move and for handlers that do not end the batch at
+    // their own changes. `BLOCK_PHYSICS` itself is at once.
+    event::BLOCK_PHYSICS_BATCH,
+    // The entity is being shown to its viewers, whose lists the place reads.
+    event::PLAYER_TRACK_ENTITY,
+    // Nothing fires it.
+    event::SERVER_MAINTENANCE,
+];
+
+/// Panics when a place that fires an event of [`AT_ONCE`] would let a hit wait.
+pub(super) fn check(kind: u32, world: &mut dyn crate::api::World) {
+    assert!(
+        !AT_ONCE.contains(&kind) || world.hits_at_once(),
+        "a hit in event {kind:#x} waits: the place that fires it lends its world to read only"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::bus::WORLDLESS;
+    use soulshale_abi::meta::EVENT_RECORDS;
+
+    /// Each kind of event is in one of the lists, and no new one joins those that wait.
+    #[test]
+    fn every_event_says_whether_a_hit_waits() {
+        for record in EVENT_RECORDS {
+            let lists = [AT_ONCE, &WAITS, WORLDLESS];
+            let found = lists.iter().filter(|l| l.contains(&record.kind)).count();
+            assert_eq!(
+                found, 1,
+                "event {:#x} ({}) is in {found} lists: add a new one to `AT_ONCE`",
+                record.kind, record.record
+            );
+        }
+    }
+}

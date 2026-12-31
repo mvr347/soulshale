@@ -355,11 +355,12 @@ pub fn apply_entity_data_component(
     if let Some(u) = uuid {
         tag.insert("UUID", u);
     }
-    let (game_time, day_time) = (ents.game_time, ents.day_time);
+    crate::entity_nbt::load_persistent(ents, id, &data);
+    let (game_time, scheduled) = (ents.game_time, ents.scheduled);
     if !super::apply_nbt(game_data, ents, id, &tag)
         && let Some(m) = ents.mob_mut(id)
     {
-        crate::mob::nbt::apply_mob(m, &tag, game_time, day_time);
+        crate::mob::nbt::apply_mob(m, &tag, game_time, scheduled);
         if let Some(mut e) = ents.store.get_mut(id) {
             e.mark_data_dirty();
         }
@@ -583,14 +584,15 @@ fn swap(
         ents,
         crate::gameplay_actions::action::ARMOR_STAND_MANIPULATE,
         player,
-        |a| {
+        |a, ents| {
             a.other_of(ents, Some(id))
                 .cause(crate::gameplay_events::equipment_slot(slot))
                 .value(i64::from(hand == Hand::OffHand))
                 .item(&held)
                 .other_item(&current)
         },
-    ) {
+    ) || !crate::gameplay_actions::still_uses(ents, player)
+    {
         return true;
     }
     let infinite = crate::mob::animal::infinite(ents, player);

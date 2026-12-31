@@ -15,6 +15,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use std::sync::Arc;
+
 use soulshale_data::names;
 
 use soulshale_base::{BlockPos, ChunkPos, Vec3};
@@ -170,6 +172,8 @@ enum Route {
 /// (`teleportCrossDimension` without passengers).
 pub(crate) struct EntityTraveller {
     _transit: Option<soulshale_storage::journal::Transit>,
+    /// Its world knows by it that it is still on its way ([`ServerWorld::waiting_places`]).
+    _left: Arc<()>,
     /// The world it goes back to when it finds no landing; none when its landing is known, or
     /// when it is gone in its world all the same ([`portal::TravelRequest::Portal`]).
     home: Option<WorldId>,
@@ -294,7 +298,7 @@ impl ServerWorld {
 
     /// The plugins' portal event (`soulshale_abi::events::event::ENTITY_PORTAL`) of an entity about to
     /// go through an End gateway to `exit`.
-    fn gateway_event(&self, id: EntityId, exit: BlockPos) -> GatewayExit {
+    fn gateway_event(&mut self, id: EntityId, exit: BlockPos) -> GatewayExit {
         let Some(hooks) = self
             .level
             .hooks_for(soulshale_game::hooks::EventKind::EntityPortal)
@@ -319,7 +323,7 @@ impl ServerWorld {
             flags: 1,
             ..soulshale_game::hooks::Event::new(soulshale_game::hooks::EventKind::EntityPortal)
         };
-        hooks.event(soulshale_game::hooks::HookWorld::of(&self.level), &mut ev);
+        soulshale_game::hooks::DamageWorld::from(&mut self.level).fire(&*hooks, &mut ev, None);
         let new = ev.to.vec();
         if ev.cancelled {
             GatewayExit::Cancelled
@@ -356,7 +360,7 @@ impl ServerWorld {
                 let to = soulshale_game::hooks::Place::looking(pos, rot.y_rot, rot.x_rot);
                 let Some(place) = soulshale_game::player::teleport_event(
                     Some(hooks),
-                    soulshale_game::hooks::HookWorld::of(&self.level),
+                    (&mut self.level).into(),
                     id,
                     soulshale_abi::events::teleport_cause::END_GATEWAY,
                     to,
@@ -513,7 +517,7 @@ impl ServerWorld {
             let hooks: &dyn soulshale_game::hooks::GameHooks = &*hooks;
             let place = soulshale_game::player::teleport_event(
                 Some(hooks),
-                soulshale_game::hooks::HookWorld::of(&self.level),
+                (&mut self.level).into(),
                 id,
                 soulshale_abi::events::teleport_cause::ENDER_PEARL,
                 to,

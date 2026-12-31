@@ -75,6 +75,10 @@ const MAX_COMMANDS: usize = 1000;
 /// How many commands it runs for each one that waits: a line may read in other worlds first.
 const PER_COMMAND: usize = 16;
 
+/// How many it runs while a function or command block waits for its count: what it took is paid by
+/// its next lines, so both belong to one save.
+const MAX_WAITING: usize = 200_000;
+
 /// Why no world can be saved now: an item on its way would be in none of them.
 const NO_JOINT_SAVE: &str = "the worlds cannot be saved together now: players or entities are \
                              changing worlds, or a world crashed";
@@ -110,10 +114,13 @@ impl LentWorlds<'_> {
         }
         let global = Arc::clone(&self.global);
         let waiting = global.held_commands.count();
-        for _ in 0..waiting
+        let most = waiting
             .saturating_mul(PER_COMMAND)
-            .saturating_add(MAX_COMMANDS)
-        {
+            .saturating_add(MAX_COMMANDS);
+        for ran in 0..MAX_WAITING {
+            if ran >= most && !global.held_commands.turns().waiting() {
+                return;
+            }
             let Some((world, command)) = global.held_commands.take_first() else {
                 return;
             };
@@ -235,7 +242,7 @@ impl LentWorlds<'_> {
         let drained = Arc::clone(&fence);
         let writer = self.global.world.level.writer();
         let health = writer.health().clone();
-        let taken = Taken::now(&self.global, begun);
+        let taken = Taken::now(&self.global, &self.server.frame, begun);
         writer.publish_when(
             move || drained.drained(),
             move || fence.release(),
@@ -298,9 +305,15 @@ impl LentWorlds<'_> {
 
     /// Commits the rounds of [`LentWorlds::begin_group`] (behind the cut's publication).
     pub(crate) fn finish_group(&mut self, begun: &[WorldId]) {
+        let early = self.server.bulk.cutting;
         for id in begun {
             if let Some(world) = self.world(id.index()) {
-                world.level_mut().chunks.finish_group();
+                let chunks = &mut world.level_mut().chunks;
+                if early {
+                    chunks.end_group();
+                } else {
+                    chunks.finish_group();
+                }
             }
         }
     }
@@ -362,6 +375,16 @@ impl LentWorlds<'_> {
             return Ok(id);
         };
         Err(denied(why))
+    }
+
+    /// Refuses the unload of the world `id` while commands wait for it, once
+    /// [`LentWorlds::run_held_commands`] ran: the rest of a function pays for what the function
+    /// took in another world.
+    fn no_command_waits(&self, id: WorldId) -> ApiResult<()> {
+        if self.global.held_commands.waits_for(id) {
+            return Err(denied("commands wait for the world"));
+        }
+        Ok(())
     }
 
     /// Refuses what would wait for the file writer on this thread while a world is copied: the
@@ -472,7 +495,7 @@ impl LentWorlds<'_> {
         if flush && !unloading {
             self.check_joint()?;
         }
-        let taken = Taken::now(&global, &[id]);
+        let taken = Taken::now(&global, &self.server.frame, &[id]);
         let world = self.world(id.index()).ok_or_else(not_loaded)?;
         let data_errors = world.data.writes.failures();
         let level_errors = level.level_writes.failures();
@@ -528,8 +551,10 @@ impl LentWorlds<'_> {
     }
 
     pub(super) fn unload_checked(&mut self, handle: WorldHandle, save: bool) -> ApiResult<()> {
+        self.run_held_commands();
         let id = self.removable(handle)?;
         self.writer_is_free()?;
+        self.no_command_waits(id)?;
         let queue = self.global.plugin.plugins.close_world_queue(handle.index);
         let _queue = queue.map_err(|_| denied("tasks of plugins wait for the world"))?;
         let mut closing = Closing::begin(&self.server.routes, id)?;

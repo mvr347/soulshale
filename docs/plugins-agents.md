@@ -166,7 +166,7 @@ manifest](https://github.com/hthoene/soulshale-wasm/blob/main/docs/wasm-plugins.
 Rust, native and WASM from one project (the default for a new plugin):
 
 ```sh
-cargo install --locked --git https://github.com/hthoene/soulshale-wasm --tag v0.1.7 soulshale-wasm-pack   # the soulshale-wasm tool
+cargo install --locked --git https://github.com/hthoene/soulshale-wasm --tag v0.1.8 soulshale-wasm-pack   # the soulshale-wasm tool
 soulshale-wasm new my-plugin                  # once; the folder's name is the id
 cd my-plugin
 soulshale-wasm build                          # dist/my-plugin.soul and dist/my-plugin.wasm
@@ -239,6 +239,8 @@ A background task may not touch the game; it schedules a task on an owner for th
 ([Scheduler](plugins-scheduler.md)). Tasks get no plugin state: capture an `Arc` or UUIDs.
 Use `run_concurrent` for all work that waits. A `run_async` task of a `serialized` plugin keeps the
 plugin's events and commands waiting, and the world with them, until it returns.
+A chat handler that has to wait for its answer before the message goes out uses
+[`beside_ticks()`](plugins-events.md#handlers-that-wait).
 
 **Never hold a lock of your own while you call into the server.** A call may wait for another
 world's thread, and that thread may be inside your handler waiting for the same lock: both wait
@@ -268,6 +270,25 @@ wait for the others in your plugin. Such plugins are `concurrent`: `ConcurrentPl
 plugins use `threading = "per-owner"` for the same reason (shared WASM plugins run one call at a
 time); each world then has its own instance with its own state, so keep shared state in files or
 the server's data.
+
+**Keep repeating work on the world's thread.** `Owner::World`, `Owner::Region` and `Owner::Entity`
+tasks run on their world's thread, beside the other worlds. `Owner::Global` and `Owner::Exclusive` tasks
+run on the server's thread while every world waits. A task for a mob scheduled from a global or
+background task makes the server borrow every world to find the mob: make one repeating task per mob or
+world, not a new task per tick. A `PlayerMove` or `PlayersMoved` listener together with a listener of joins, clicks,
+attacks, `EntityDamage` or the like moves the handling of nearly all player packets to the server's
+thread, one world after another
+([Which thread a task runs on](plugins-scheduler.md#which-thread-a-task-runs-on)).
+
+```rust
+// Bad: a new task per mob and tick, each looked for in every world.
+scheduler::every(Owner::Global, 0, 1, move |_| {
+    scheduler::run_on(Owner::of_entity(mob), 0, move |ctx| think(ctx, mob))?;
+    Ok(())
+})?;
+// Good: made once, runs on the mob's world and ends with the mob.
+scheduler::every(Owner::of_entity(mob), 1, 1, move |ctx| think(ctx, mob))?;
+```
 
 ### Performance
 
@@ -467,7 +488,7 @@ let radius = config.int("radius").unwrap_or(16).clamp(1, 256);
 
 **Persistence.** Values of an entity, player or item stack go into their persistent data
 (`put_data`, `get_data`, [Items](plugins-items.md)); they are saved with the world and travel with
-the item. Everything else goes into the plugin's folder (`soulshale_plugin::data_dir()`; for WASM
+the item. A `String` has at most 65,535 bytes (`InvalidArgument` above): store long ones as `Vec<u8>`. Everything else goes into the plugin's folder (`soulshale_plugin::data_dir()`; for WASM
 `/data`): write to a temporary file and rename it, off the tick for native plugins
 (`scheduler::run_concurrent`, with a `Mutex` around the writing: two such tasks can run at once). Save on change or periodically and in `disable`, never only in
 `disable`. `save_state` and `restore_state` only carry state across development reloads.

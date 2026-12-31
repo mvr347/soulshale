@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use soulshale_command_exec::NotSaved;
+use soulshale_plugin_host::GlobalWorlds as _;
 use soulshale_protocol::text::style;
 use soulshale_storage::player_data::PlayerDataStore;
 
@@ -21,6 +22,11 @@ const STORAGE_WAIT: soulshale_platform::time::Duration =
 
 /// How long it waits between two tries.
 const RETRY: soulshale_platform::time::Duration = soulshale_platform::time::Duration::from_secs(5);
+
+/// How long the plugins have together for what they do after the last save. Docker ends a server
+/// 10 seconds after the stop, and with `restart.keep-players` clients wait 30 without a word.
+const AFTER_SAVE: soulshale_platform::time::Duration =
+    soulshale_platform::time::Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 
 impl Server {
     /// Vanilla's `stopServer`: save everything with flush, stop the threads, release the world.
@@ -43,6 +49,7 @@ impl Server {
         self.announce_waiting_backup();
         self.frame.operator.pregen.save(self.frame.operator.dir());
         crate::operator::trim::stop(&self.frame);
+        self.end_chat();
         // As at `enable`: the worlds are lent to the plugins' `disable` (between ticks), and
         // go back to their threads before they stop.
         let global = std::sync::Arc::clone(&self.global);
@@ -155,10 +162,18 @@ impl Server {
         self.global.world.level.save();
         self.global.world.level.writer().flush();
         let saved = self.end_saves(unsaved.is_empty());
+        if saved {
+            let operator = &self.frame.operator;
+            operator.pregen.all_saved(operator.dir());
+        }
         // After the last player save: a store a plugin provides answers until here.
         self.player_store.close();
         self.io.shutdown();
-        tell_end(&self.global, saved, &unsaved);
+        let missing = tell_end(&self.global, saved, &unsaved);
+        // Before the backup, which may take long, and before the players and worlds go to a new
+        // process.
+        let plugins = &self.global.plugin.plugins;
+        plugins.after_last_save(saved, &missing, AFTER_SAVE);
         self.frame.operator.copies.join();
         self.finish_waiting_backup(saved);
         if let Some(backup) = self.backup.take()
@@ -203,9 +218,34 @@ impl Server {
             return;
         }
         for msg in std::mem::take(&mut self.global_queue) {
-            if let ServerMsg::Global(task) = msg {
+            if let ServerMsg::Global(task) | ServerMsg::Soon(task) = msg {
                 task(self);
             }
+        }
+    }
+
+    /// Before the plugins are disabled: a message goes through all of them, or none. Those that
+    /// run have a while to end. One may wait for a task of its plugin on this thread (Bukkit's
+    /// synchronous chat events), so those tasks run meanwhile.
+    fn end_chat(&mut self) {
+        use soulshale_plugin_host::beside::{WAIT, wait_until};
+        let global = Arc::clone(&self.global);
+        let (chats, plugins) = (&global.chats, &global.plugin.plugins);
+        chats.end();
+        let until = soulshale_platform::time::now() + WAIT;
+        while !chats.is_over() {
+            self.run_plugin_tasks_between_ticks();
+            let left = until.saturating_duration_since(soulshale_platform::time::now());
+            if left.is_zero() {
+                log::warn!(
+                    "A plugin still handles a chat message after {} s: the server stops without it",
+                    WAIT.as_secs()
+                );
+                return;
+            }
+            self.holding_worlds(|| {
+                wait_until(left, || chats.is_over() || plugins.between_ticks_pending());
+            });
         }
     }
 
@@ -237,8 +277,13 @@ impl Server {
     /// ([`crate::world::ServerWorld::leave_all`]), then the requests their leaves sent to other
     /// worlds run (the ender pearls a player owns in another world go to its data from there).
     /// In parallel mode those requests are queued on the world threads ahead of their `Stop`;
-    /// in sequential mode they come through the server's channel and run here.
+    /// in sequential mode they come through the server's channel and run here. The commands that
+    /// wait for their turn in another world come first: their players are still there.
     fn players_leave_all(&mut self) {
+        let mut worlds = super::lent::LentWorlds::new(self);
+        worlds.lend();
+        worlds.run_held_commands();
+        drop(worlds);
         let (global, frame) = (Arc::clone(&self.global), Arc::clone(&self.frame));
         match &mut self.worlds {
             Worlds::Sequential(_) => self.sequential_leave_all(),
@@ -307,6 +352,9 @@ impl Server {
 /// Returns whether everything is saved; what storage did not take is in its health.
 fn write_the_rest(global: &Global, players: &PlayerDataStore, complete: bool) -> bool {
     let writer = global.world.level.writer();
+    // What plugins changed of offline players until now goes with this save.
+    players.end_offline_changes();
+    writer.flush();
     let health = writer.health();
     health.stop();
     let joint = match writer.journal() {
@@ -340,33 +388,39 @@ fn write_the_rest(global: &Global, players: &PlayerDataStore, complete: bool) ->
     }
 }
 
-/// Tells how the last save ended; `unsaved`: the worlds a crash kept from it.
-fn tell_end(global: &Global, saved: bool, unsaved: &[String]) {
+/// Tells how the last save ended; `unsaved`: the worlds a crash kept from it. Returns what is
+/// missing in it, empty when everything is saved.
+fn tell_end(global: &Global, saved: bool, unsaved: &[String]) -> String {
     if saved {
         log::info!(
             "{}",
             style::console(style::SUCCESS, "All dimensions are saved")
         );
-        return;
+        return String::new();
     }
     let writer = global.world.level.writer();
     // Not after the joint save: a world that crashed keeps all at the last one.
     let left = writer.health().unsaved();
+    let crashed = if unsaved.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Not saved after a crash: {}{}",
+            unsaved.join(", "),
+            if writer.journal().is_some() {
+                ", and with it the last changes of all worlds and players"
+            } else {
+                ", and the players in it"
+            }
+        )
+    };
+    let missing = format!("{crashed}{left}");
     log::error!(
         "NOT EVERYTHING IS SAVED. What is missing below has its last saved version at the next \
-         start.{}{left}",
-        if unsaved.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " Not saved after a crash: {}{}",
-                unsaved.join(", "),
-                if writer.journal().is_some() {
-                    ", and with it the last changes of all worlds and players"
-                } else {
-                    ", and the players in it"
-                }
-            )
-        }
+         start.{missing}"
     );
+    match missing.trim() {
+        "" => "a player or world is missing in the last save".to_owned(),
+        missing => missing.to_owned(),
+    }
 }

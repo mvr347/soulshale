@@ -18,6 +18,7 @@ use soulshale_game::entities::Entities;
 use soulshale_game::item::ItemStack;
 use soulshale_game::menu::{self, MenuSlots, SharedContainer};
 use soulshale_game::mob::Kind;
+use soulshale_plugin_host::api::write_behind::WriteBehind;
 use soulshale_plugin_host::api::{
     Caller, Error, InventoriesGlobal, InventoriesRead, InventoriesWrite, Result,
     calling_plugin_number, generate, may_use_handle,
@@ -1069,6 +1070,7 @@ impl LevelView<'_> {
                     store.link_inventory(world);
                 }
                 for (i, stack) in (start..end).zip(new) {
+                    inventory.note_menu_write(i, &stack);
                     inventory.container_set_item(data, i, stack);
                 }
                 Ok(())
@@ -1197,6 +1199,25 @@ impl LevelView<'_> {
                 .and_then(|level| level.entities.acting_inventory_mut(player))
                 .ok_or_else(Error::wrong_owner);
         }
+        // What waited because the event lends no player's items, before a hit that does not wait.
+        if self.settles == Some(player) && self.level_mut.is_some() {
+            let level = self
+                .level_mut
+                .as_deref_mut()
+                .ok_or_else(Error::wrong_owner)?;
+            let id = level.entities.player_by_uuid(player);
+            let data = id.and_then(|id| level.entities.player_mut(id));
+            return data
+                .map(|p| &mut p.inventory)
+                .ok_or_else(Error::wrong_owner);
+        }
+        // Its items too, so a hit after them need not wait. The slot of an item that takes damage
+        // changes with its event.
+        if self.hurts_only && !self.behind.is_some_and(WriteBehind::wears) {
+            let (_, entities, id) = self.player_apart(player)?;
+            let data = entities.player_mut(id).ok_or_else(Error::wrong_owner)?;
+            return Ok(&mut data.inventory);
+        }
         let entities = self.event_entities()?;
         let id = entities
             .player_by_uuid(player)
@@ -1281,7 +1302,12 @@ impl InventoriesWrite for LevelView<'_> {
             (self.pick_menu(player.to_u128())?, slot as usize)
         } else {
             let Some(lent) = self.lent_menu(player.to_u128()) else {
-                return self.standing(|w| w.set_menu_slot(player, slot, handle));
+                return match self.standing(|w| w.set_menu_slot(player, slot, handle)) {
+                    Err(e) if e.code == soulshale_abi::status::WRONG_OWNER => {
+                        self.set_shown_slot(player, slot, stack)
+                    }
+                    done => done,
+                };
             };
             let slot = lent_menu_slot(lent, slot)?;
             (lent.slots_mut(), slot)

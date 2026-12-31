@@ -149,7 +149,53 @@ flowchart TD
   the level, and are refused behind a waiting explosion or item move (`PluginLevel::in_order`).
   In a command that runs while a player acts (a clicked sign), nothing applies before that step's
   next apply point: the player's data is out of the level.
-  Events fired by the applied writes fire there, on the owner, as their own events. Writes the
+- **Players a plugin hurts or kills inside an event.** `setHealth(0)` and `damage` of a player run
+  inside the call, also where a tick lends the entities apart from their level (`Split`, the damage
+  of another entity): what the plugin reads and writes next is the inventory after the death. The
+  drops, packets and the kill reach the level at the next apply point, in the order of the writes
+  (`LevelView::hurt_apart`). The dead player's open menu, also one of another world,
+  is out of reach meanwhile, with the stack on its cursor. It is back before the first write that
+  waits applies (`WriteBehind::push_first`), so what the plugin wrote to it before the death counts,
+  and closes with the drops.
+  The same goes for a pickup and for the events of the player's own tick and of its tools
+  (`GameHooks::event_hurting`: health, food, exhaustion, effects, worn and changed equipment). They
+  lend the entities only for hurting, killing and loading a player, and for its slots, its health
+  and its damage pause; all else waits. Their sites go on with what they find afterwards, also a
+  dead player. So a hit meets armour, effects and events before the plugin reads again, and who
+  survives never looks empty. `players.load_data` loads inside the call too.
+  A write to the player's inventory that waits (made while an item wears, or in an event before)
+  applies first (`WriteBehind::apply_before_hurt`), so armour, totem and drops are what the plugin
+  left; the other writes stay in the queue. A plugin that hurts in each damage event ends at the
+  depth limit of calls: its handler is not asked about the hurts below, which happen at once too.
+  Events that lend their whole level (hoppers, pistons, furnaces, explosions, a player that leaves)
+  do the same with each player in it (`LevelView::on_player_apart`). The player whose packet is
+  being handled is out of the level there, and its hit waits where the place holds the stack it uses
+  and would drop it twice (a block placed next to a redstone wire).
+  So do the events of mobs, vehicles, projectiles, commands and most of a player's own packets. A
+  place that goes on with what a dead player held asks first whether it still lives: a boat, a book
+  or an item in a frame would exist twice.
+  In the events of menus, dropped items, broken blocks, books on lecterns and rolled loot the acting
+  player stands in its level for the hit (`LentPlay::stand_in`). A stack is with its player or with
+  the action, never with both: the death drops the inventory, and the click goes on with the stack in
+  its hand. The open menu closes with the death, or, while its click is under way, right after it in
+  the player's tick (`Entities::menu_in_use`). What the action still puts into the inventory of the
+  dead player drops there too (`PlayerData::take_late_items`); the respawn would delete it.
+  Hit and death wait only where the event does not lend the player. The items still drop once.
+  `events/hits.rs` of the plugin host lists every kind of event as one or the other, with the reason
+  for each that waits (no world, a level that others read, a check that holds the player).
+  An eye of ender flies on when its player dies in an event of the throw: the death drops the rest of
+  the stack (`PlayerInventory::flying`), so the eye is there once.
+- **A player looks empty only when its death is certain.** A hit that waits hides nothing: armour, a
+  totem or a plugin may still save the player, and a plugin that saved an empty inventory then would
+  lose its items. The same goes for a `setHealth(0)` that waits while a plugin listens to the death
+  event, which can cancel the death or keep the items, and with the `keepInventory` rule. Without
+  such a listener reads see the player's inventory, cursor and open menu empty by every name from
+  that `setHealth(0)` until it applies (`Aspect::Carried` in the overlay, one entry of the death's
+  own). Writes made before it apply before it, so they are in the drops; writes made after it wait
+  behind it and land in the dead player's inventory, as on Paper. The death takes the drops once,
+  from what is there then. Should the player live on after all, a write made to a slot that only
+  looked empty is refused with a warning instead of replacing what lies there.
+- **Events of applied writes.** Events fired by the applied writes fire there, on the owner, as their own events. Writes the
   handlers of those events queue apply in the same apply point, at most 64 rounds; the rest is
   dropped with an error line.
 - **The acting player's slots.** An event of a packet may lend the inventory of the player whose
@@ -287,7 +333,10 @@ flowchart TD
   (`WriteBehind::begin_wear`, `end_wear`): only that counts as unchanged for the writes that wait.
   Everything else the game does to the slot in the same step (the item dropped, thrown or moved)
   still drops the write, and a write of the same content to that slot is queued. So a handler that
-  moves the item to another slot leaves one item, not two.
+  moves the item to another slot leaves one item, not two. Where the write applies inside the event
+  after all, before a hit, the inventory notes the slot (`PlayerInventory::start_watch`), and the
+  new stack in it does not wear. The old one still wears, in no slot: when it breaks, that counts and
+  `PlayerItemBreakEvent` fires (`view::damage_replaced`).
 - **The item a player uses in the step.** On Paper a handler that clears or refills the slot of an
   item that is eaten, thrown, placed or shot leaves the game with a stack that lies in no slot: what
   the use takes off it is taken from nothing, and what the plugin put there stays. Here the write
@@ -449,7 +498,8 @@ flowchart TD
   nine times as long as they had the world, so they get a tenth of the tick at most. For callers
   others wait for (threads that own worlds, the server's thread, chunk jobs, holders of a plugin's
   lock another thread waits for) it is as long as they had it. A caller not served yet in that time
-  gets its call at the next safe point. In an owner's waits a turn is as long and nobody rests: the
+  gets its call at the next safe point; threads that read inventories count as one caller there, since
+  each keeps the world for a moment, for the write that may follow. In an owner's waits a turn is as long and nobody rests: the
   wait looks at its own condition after it. A host call that waits for its open worlds goes before
   the threads that take them.
 - **Chunk loads that wait.** While a synchronous chunk load of the level waits for its chunk
@@ -508,8 +558,8 @@ flowchart TD
   for a lock the handler holds, but waits in the world's queue, or without one for the owner's
   next point with the whole world; and an entity the step has out of the level is not reported
   as not found (`Owned::may_lack`): a player answers as its last tick left it, anything else
-  waits like such a write. Events open worlds only for a plugin that hosts plugins, is hosted
-  or has used a context on a thread of its own, so handlers of other plugins cost nothing more. A callback
+  waits like such a write. Events open worlds only for a plugin that hosts plugins, is hosted,
+  has chat handlers beside the ticks, or has used a context on a thread of its own, so handlers of other plugins cost nothing more. A callback
   inside a host call or a hold (the handler of an event the host call fires) opens the world it got
   and those its thread has around it and does not use, all with the limits of an event handler's:
   that call is a step of its world. It has a gate of its own, the one around the host call stays
@@ -660,7 +710,7 @@ microseconds.
 | Event listeners, other world (also teleport) | At once | `WRONG_OWNER` (only player values readable); joint input lends all worlds | H; teleport as before (end of phase) with the target visible at once |
 | Netty threads: plugin decoders, packet listeners (ProtocolLib, PacketEvents), Emotecraft `getTrackedBy` | Racy live reads and writes, `AsyncCatcher` refusals | Status 7 (no context) | H from the network thread; R as Paper |
 | Bukkit plugin messages | Main thread | Joint input (all worlds) or own read view | All worlds: as before. Own view: W plus H |
-| Async events (`AsyncChatEvent`, `AsyncPlayerChatEvent`, `AsyncPlayerPreLoginEvent`, tab complete) | Async thread, racy, `AsyncCatcher` refusals | Chat: joint input or own read view. Pre-login: login thread without a world | H (W on the own view); R as Paper |
+| Async events (`AsyncChatEvent`, `AsyncPlayerChatEvent`, `AsyncPlayerPreLoginEvent`, tab complete) | Async thread, racy, `AsyncCatcher` refusals | Chat: joint input or own read view; a chat thread without a world when every handler has `BESIDE_TICKS`. Pre-login: login thread without a world | H (W on the own view); R as Paper |
 | Scheduler `runTask`, `runTaskTimer`, entity and region tasks | Main thread, everything | Exclusive between ticks (all worlds) or the world's owner | Unchanged (already exact); a cross-world call from a world task uses H |
 | `runTaskAsynchronously`, plugin threads and executors | Racy, `AsyncCatcher` refusals | `onWorldAndWait` for ~30 calls (up to 1 tick each), other calls refused | H for every call, R as Paper |
 | Console, RCON, control socket | Main thread | Global phases; worlds not lent | H. The worlds are between ticks, so they are lent at once |
@@ -687,7 +737,7 @@ microseconds.
 | The dragon fight's exit portal | PortalCreate | W after the fight's step |
 | Beds (18) | PlayerBedEnter | W after the player step |
 | Portals, orbs, save (19) | EntityPortal, PlayerTeleport, WorldSave | W; a change of world's own events (PortalCreate, the portal PlayerTeleport, PlayerChangedWorld) fire in its hand-over step with the other world of the pair held (H), while the player is still in its world (`travel.md`). No player is ever between worlds: the bridge's `between_worlds` is always false |
-| Joint input, joins, chat, commands, plugin messages (20, 21, 22) | PlayerJoin, AsyncChatEvent, PlayerCommandPreprocess | L (all worlds) as before; own-view fallback W plus H |
+| Joint input, joins, chat, commands, plugin messages (20, 21, 22) | PlayerJoin, AsyncChatEvent, PlayerCommandPreprocess | L (all worlds) as before; own-view fallback W plus H; chat beside the ticks H |
 | Detached and global events (17, 23) | WorldLoad, WeatherChange, ServerListPing, AsyncPlayerPreLogin | H (between ticks: immediate) |
 | Tracking (PlayerTrackEntityEvent, untrack) | #1832 | W after the tracking step, others H |
 | Network-thread plugin code (no event) | Emotecraft decoder, packet listeners | H |

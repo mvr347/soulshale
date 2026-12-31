@@ -154,6 +154,7 @@ impl LentWorlds<'_> {
         worlds: usize,
     ) {
         self.lend();
+        self.chats_for_server();
         for (index, outbox) in outboxes.iter_mut().enumerate().take(worlds) {
             self.input_part(index, outbox, ServerWorld::shared_input_ahead);
             self.run_joint(index);
@@ -163,7 +164,7 @@ impl LentWorlds<'_> {
     }
 
     /// One part of world `index`'s input in the joint input phase.
-    fn input_part(
+    pub(in crate::server) fn input_part(
         &mut self,
         index: usize,
         outbox: &mut Vec<(WorldId, WorldTask)>,
@@ -176,6 +177,7 @@ impl LentWorlds<'_> {
         let deadline = self.server.next_tick;
         let packet_time = global.world.level.game_time();
         let running = global.ticking.tick_rate().runs_normally();
+        let threads = matches!(self.server.worlds, Worlds::Parallel(_));
         self.visit_world(index, |world| {
             let mut ctx = TickContext::new(
                 world.id(),
@@ -187,7 +189,8 @@ impl LentWorlds<'_> {
                 &global,
                 &frame,
                 outbox,
-            );
+            )
+            .with_tasks_later(threads);
             part(world, &mut ctx);
         });
     }

@@ -269,7 +269,7 @@ pub fn tick(t: &mut SpecialTick<'_, '_>) {
     }
     let hit_entity = best.map(|(e, _, at)| (e, at));
     // Bukkit's `ProjectileHitEvent`: a cancelled hit is ignored, the potion flies on.
-    let hit_event = |what| Game::hit_event(t.level, t.ents, id, owner, what);
+    let mut hit_event = |what| Game::hit_event(t.level, t.ents, id, owner, what);
     let hit_entity = hit_entity
         .filter(|&(target, _)| hit_event(crate::state::mob::missile::HitWhat::Entity(target)));
     let block_hit = block_hit.filter(|&(block, at)| {
@@ -421,8 +421,9 @@ fn douse_fire(t: &mut SpecialTick<'_, '_>, pos: BlockPos, owner: Option<EntityId
     let blocks = &soulshale_block::tags().blocks;
     let lit = state.get(LIT) == Some(true);
     let (level, id) = (t.level, t.id);
-    let allowed =
-        |ents: &Entities, state| crate::hook_events::change_block_of(level, ents, id, pos, state);
+    let allowed = |ents: &mut Entities, state| {
+        crate::hook_events::change_block_of(level, ents, id, pos, state)
+    };
     if state.is(block_ids::FIRE) || state.is(block_ids::SOUL_FIRE) {
         if !allowed(t.ents, BlockState::AIR) {
             return;

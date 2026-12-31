@@ -10,7 +10,7 @@ use soulshale_world::entity::EntityId;
 
 use super::departure::passenger_landing;
 use super::landing::{Asked, Landing};
-use super::placement::size;
+use super::placement::{containing, size};
 use super::{EntityTraveller, Route};
 use crate::global::Global;
 use crate::player_list::Uuid;
@@ -123,7 +123,7 @@ impl ServerWorld {
     /// Fires the teleport event of every player on `vehicle` while all still ride, also of who
     /// gets on meanwhile, and notes them in `asked`: whether all go where the vehicle takes them.
     pub(super) fn riders_agree(
-        &self,
+        &mut self,
         vehicle: EntityId,
         target: WorldId,
         landing: &Landing,
@@ -359,6 +359,7 @@ impl ServerWorld {
     ) -> Option<EntityTraveller> {
         let entity = self.level.entities.store.get(id)?;
         let (width, height) = size(&entity.aabb());
+        let from = containing(entity.pos()).chunk();
         let mut nbt = self.level.save_entity(id)?;
         nbt.remove("Passengers");
         let cooldown = self
@@ -381,7 +382,10 @@ impl ServerWorld {
         }
         self.level
             .with_lent_entities(|level, ents| ents.despawn_moved(Some(level), id));
+        let left = Arc::new(());
+        self.left.push((from, Arc::downgrade(&left)));
         Some(EntityTraveller {
+            _left: left,
             _transit: global
                 .world
                 .level

@@ -35,6 +35,16 @@ const BLOCKING: [&str; 5] = [
 /// Raw blocking calls that cannot close a wait cycle: (file, code of the line, reason).
 const ALLOWED: &[(&str, &str, &str)] = &[
     (
+        "crates/soulshale-server/src/server/extra_worlds_tests/chat_beside_ticks_tests.rs",
+        "go.join()",
+        "test code (`#[cfg(test)]`)",
+    ),
+    (
+        "crates/soulshale-server/src/chat/beside.rs",
+        "Condvar",
+        "the chat threads own no world; they wait here for messages",
+    ),
+    (
         "crates/soulshale-server/src/diagnostics/java_memory.rs",
         "answered.recv_timeout(LIMIT)",
         "the thread of a memory report owns no world; it waits at most 3 s for Java",
@@ -103,6 +113,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "crates/soulshale-plugin-host/src/api/chunks.rs",
         "rx.recv_timeout(LOOK)",
         "refused inside callbacks: only threads without a world wait here",
+    ),
+    (
+        "crates/soulshale-plugin-host/src/last_save.rs",
+        "told.recv_timeout(until.saturating_duration_since(now()))",
+        "the worlds are saved and gone; the plugins it waits for get no answer from the host, and it \
+         waits at most for the limit",
     ),
     (
         "crates/soulshale-plugin-host/src/hang_report.rs",

@@ -44,6 +44,8 @@ pub enum Aspect {
     Edits(u128),
     /// The stack of an item entity, which an edit of its data replaces: only a guard.
     LyingStack(u128),
+    /// All a player carries, which a death that waits drops ([`dropped`]).
+    Carried(u128),
 }
 
 impl Aspect {
@@ -114,7 +116,26 @@ impl Overlay {
     }
 
     pub(super) fn get(&self, aspect: &Aspect) -> Option<&Seen> {
-        self.values.get(aspect).map(|(seen, _)| seen)
+        let own = self.values.get(aspect);
+        self.dropped(aspect)
+            .filter(|(_, since)| own.is_none_or(|(_, seq)| seq < since))
+            .or(own)
+            .map(|(seen, _)| seen)
+    }
+
+    /// The empty stack of a slot whose player's death waits, with the order number of the death.
+    fn dropped(&self, slot: &Aspect) -> Option<&(Seen, u64)> {
+        let Aspect::Slot(slot) = slot else {
+            return None;
+        };
+        self.values.get(&Aspect::Carried(slot.carrier()?))
+    }
+
+    /// Whether `aspect` is a slot that reads see empty for a death that waits, and no write since.
+    pub(super) fn drops(&self, aspect: &Aspect) -> bool {
+        let own = self.values.get(aspect);
+        self.dropped(aspect)
+            .is_some_and(|(_, since)| own.is_none_or(|(_, seq)| seq < since))
     }
 
     /// What a write after the one of order number `since` changed `aspect` to.
@@ -128,7 +149,10 @@ impl Overlay {
     pub(super) fn of_entity(&self, entity: u128) -> impl Iterator<Item = (&Aspect, &Seen, u64)> {
         self.values.iter().filter_map(move |(aspect, (seen, seq))| {
             let ours = match aspect {
-                Aspect::Prop(e, _) | Aspect::Location(e) | Aspect::Velocity(e) => *e == entity,
+                Aspect::Prop(e, _)
+                | Aspect::Location(e)
+                | Aspect::Velocity(e)
+                | Aspect::Carried(e) => *e == entity,
                 Aspect::Slot(slot) => slot.owner() == Some(entity) && slot.equipment().is_some(),
                 _ => false,
             };
@@ -164,6 +188,25 @@ pub fn seen_of_set(entity: Uuid, prop: u32, value: &abi::Value) -> Vec<(Aspect, 
     })
 }
 
+/// What a player carries once a `setHealth(0)` that waits killed it: nothing, for all reads and
+/// for the writes after it, until the death applies and its items lie on the ground. A plugin that
+/// copied or moved them meanwhile would double them. Empty unless that is certain
+/// ([`api::Owned::drops_items`]): a plugin that saves a player who lives on would lose its items.
+pub(crate) fn dropped(
+    args: &CallArgs,
+    world: &dyn api::World,
+    entity: Uuid,
+) -> Result<Vec<(Aspect, Seen)>> {
+    if !world.drops_items(entity) {
+        return Ok(Vec::new());
+    }
+    let empty = args.stack(abi::item_stack::EMPTY)?;
+    Ok(vec![(
+        Aspect::Carried(entity.to_u128()),
+        Seen::Stack(empty),
+    )])
+}
+
 /// Tells what the `[write]` call `$f` of trait `$w` with arguments `($p…)` changes, for reads
 /// of the same world until it applies (a `Result<Vec<(Aspect, Seen)>>`).
 macro_rules! seen {
@@ -197,7 +240,7 @@ macro_rules! seen {
         )])
     };
     ($args:ident, EntitiesWrite set_data ($entity:ident, $key:ident, $value:ident)) => {
-        $crate::api::write_behind::keep::Keep::keep($value, &$args).map(|v| {
+        $crate::api::write_behind::overlay::kept_data($value, &$args).map(|v| {
             vec![(
                 $crate::api::write_behind::Aspect::Data($entity.to_u128(), $key.to_owned()),
                 $crate::api::write_behind::Seen::Data(Some(v)),
@@ -211,7 +254,7 @@ macro_rules! seen {
         )])
     };
     ($args:ident, BlocksWrite set_data ($world:ident, $pos:ident, $key:ident, $value:ident)) => {
-        $crate::api::write_behind::keep::Keep::keep($value, &$args).map(|v| {
+        $crate::api::write_behind::overlay::kept_data($value, &$args).map(|v| {
             vec![(
                 $crate::api::write_behind::Aspect::BlockData(
                     ($pos.x, $pos.y, $pos.z),
@@ -220,6 +263,10 @@ macro_rules! seen {
                 $crate::api::write_behind::Seen::Data(Some(v)),
             )]
         })
+    };
+    ($args:ident, BlocksWrite merge_entity_nbt ($world:ident, $pos:ident, $nbt:ident)) => {
+        $crate::api::persistent::check_queued($crate::abi::data_type::COMPOUND, $nbt.as_bytes())
+            .map(|()| Vec::new())
     };
     ($args:ident, BlocksWrite remove_data ($world:ident, $pos:ident, $key:ident)) => {
         Ok::<_, $crate::api::Error>(vec![(
@@ -318,6 +365,15 @@ macro_rules! seen {
 }
 
 pub(crate) use seen;
+
+/// The copy of a persistent data value a queued write keeps; refuses a text that cannot be saved.
+pub fn kept_data(value: &abi::DataValue, args: &CallArgs) -> Result<KeptData> {
+    let kept = value.keep(args)?;
+    let value = abi::DataValue::lend(&kept);
+    // SAFETY: the bytes are those of `kept`.
+    api::persistent::check_queued(value.kind, unsafe { value.bytes.as_slice() })?;
+    Ok(kept)
+}
 
 /// What `set_slots` changes.
 pub fn seen_of_slots(
@@ -723,7 +779,7 @@ pub(crate) fn aspect_stamp(world: &dyn api::World, aspect: &Aspect) -> Option<u6
             Some(hash(target.map_or(0, Uuid::to_u128)))
         }
         Aspect::LyingStack(entity) => super::edits::lying_stack(read, Uuid::from_u128(*entity)),
-        Aspect::Data(..) | Aspect::BlockData(..) | Aspect::Edits(_) => None,
+        Aspect::Data(..) | Aspect::BlockData(..) | Aspect::Edits(_) | Aspect::Carried(_) => None,
     }
 }
 

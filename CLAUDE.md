@@ -13,3 +13,6 @@ Rules of the upstream project are in `AGENTS.md`. Below: what already went wrong
   is every Java plugin, the login plugin included, so the next start was open to anybody.
 - **A player read must try the lent data first (2026-12-29).** While a player's own packet is handled (`PlayerInteractEvent`), its data is out of the level:
   `entities.player(id)` is `None`, so `Player.getCooldown` threw "not loaded or not found" into the plugin's handler. Read `lent_attributes` first, as `player_get` does.
+- **Merging an upstream release (2026-12-31, beta.43).** Fork patches live in `bridge/profiles.rs` (hybrid-auth name rule), `world/chunks/access.rs` (wait for an
+  accessible 3×3) and `net/conn/hybrid.rs`. A resolved hunk left a doubled `continue;`, and `hybrid.rs` broke without any conflict when `End::Timeout` gained a
+  reason. Re-read every resolved hunk and build before committing.

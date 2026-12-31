@@ -111,7 +111,13 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         .store
         .get(ix.target)
         .map_or(0.0, |e| f64::from(e.dims().height));
-    if name == names::item::SHEARS && has_body_item(m) && crate::gameplay_actions::shear_ok(ix) {
+    if name == names::item::SHEARS && has_body_item(m) {
+        if !crate::gameplay_actions::shear_ok(ix) {
+            return Interaction::Pass;
+        }
+        let Some(m) = ix.ents.mob(ix.target) else {
+            return Interaction::Pass;
+        };
         // `shear`: the block pops out at the passenger point.
         let sheared = crate::state::advancements::trigger::TriggerKind::PLAYER_SHEARED_EQUIPMENT;
         let award = crate::advancements::view::listens(ix.ents, ix.player, sheared)
@@ -459,23 +465,40 @@ fn apply_archetypes(
         let (min, max) = limits.range(attribute);
         crate::item::attribute_value(base, modifiers, min, max)
     };
-    m.attrs.knockback_resistance = value(
-        base.knockback_resistance,
-        &kb,
-        Attribute::KNOCKBACK_RESISTANCE,
-    );
-    m.attrs.explosion_knockback_resistance = value(
-        base.explosion_knockback_resistance,
-        &ekb,
-        Attribute::EXPLOSION_KNOCKBACK_RESISTANCE,
-    );
-    m.attrs.friction_modifier = value(
-        base.friction_modifier,
-        &friction,
-        Attribute::FRICTION_MODIFIER,
-    );
-    m.attrs.air_drag_modifier = value(base.air_drag_modifier, &drag, Attribute::AIR_DRAG_MODIFIER);
+    let values = [
+        (
+            Attribute::KNOCKBACK_RESISTANCE,
+            value(
+                base.knockback_resistance,
+                &kb,
+                Attribute::KNOCKBACK_RESISTANCE,
+            ),
+        ),
+        (
+            Attribute::EXPLOSION_KNOCKBACK_RESISTANCE,
+            value(
+                base.explosion_knockback_resistance,
+                &ekb,
+                Attribute::EXPLOSION_KNOCKBACK_RESISTANCE,
+            ),
+        ),
+        (
+            Attribute::FRICTION_MODIFIER,
+            value(
+                base.friction_modifier,
+                &friction,
+                Attribute::FRICTION_MODIFIER,
+            ),
+        ),
+        (
+            Attribute::AIR_DRAG_MODIFIER,
+            value(base.air_drag_modifier, &drag, Attribute::AIR_DRAG_MODIFIER),
+        ),
+    ];
     traits.bounciness = value(traits.bounciness, &bounce, Attribute::BOUNCINESS);
+    for (attribute, v) in values {
+        crate::effect::living::put_mob_attribute_base(m, attribute, v);
+    }
     cs_mut(m).traits = traits;
 }
 

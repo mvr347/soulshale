@@ -113,12 +113,9 @@ pub fn hurt_with(
             return taken;
         }
         let (hooks, types, world) = (env.hooks, env.types, env.hook_world);
-        lend_world(env, entity, player, |lent| {
-            hurt.ask(
-                hooks,
-                types,
-                lent.unwrap_or(crate::hooks::DamageWorld::Read(world)),
-            );
+        lend_world(env, entity, player, |lent| match lent {
+            Some(lent) => hurt.ask(hooks, types, lent),
+            None => hurt.ask(hooks, types, crate::hooks::DamageWorld::Read(world)),
         });
     }
 }
@@ -287,7 +284,7 @@ impl PlayerHurt {
                     if env.hooks.wants(crate::hooks::EventKind::EntityResurrect) {
                         let uuid = self.uuid;
                         event_world(env, entity, player, |hooks, world| {
-                            hooks.item_use(uuid, crate::hooks::ItemUse::Ends(world));
+                            hooks.item_use(uuid, crate::hooks::ItemUse::Ends(world.read()));
                         });
                     }
                     if saved {
@@ -358,7 +355,7 @@ impl PlayerHurt {
             HurtStage::Totem { hand, revive, .. } => {
                 hooks.item_use(uuid, crate::hooks::ItemUse::Starts);
                 let saved = hooks.entity_resurrect(
-                    world.read(),
+                    world.lend(),
                     uuid,
                     names::entity_type::PLAYER,
                     hand.is_none(),
@@ -374,7 +371,7 @@ impl PlayerHurt {
             HurtStage::Drops { drops, .. } => {
                 if let Some(ev) = &mut drops.event {
                     ev.other = attacker.unwrap_or(0);
-                    hooks.event(world.read(), ev);
+                    world.fire(hooks, ev, None);
                 }
             }
             HurtStage::Start(_) | HurtStage::Done => {}
@@ -505,6 +502,11 @@ fn hurt_apply(
         damage = 0.0;
     }
     let (blocked_amount, blocker) = apply_item_blocking(entity, player, env, &source, damage);
+    // A handler of an event of this hurt killed the player: its death is over, a second one would
+    // drop its experience again.
+    if player.survival.is_dead_or_dying() {
+        return None;
+    }
     damage -= blocked_amount;
     let blocked = blocked_amount > 0.0;
     // `#damages_helmet` (falling anvils, blocks, stalactites) with a helmet on: `hurtHelmet`
@@ -526,16 +528,21 @@ fn hurt_apply(
             return None;
         }
         let delta = damage - s.last_hurt;
-        actually_hurt(entity, player, env, source, delta, hit, names);
+        if !actually_hurt(entity, player, env, source, delta, hit, names) {
+            return None;
+        }
         player.survival.last_hurt = damage;
         false
     } else {
         s.last_hurt = damage;
         s.damage_cooldown = s.max_damage_cooldown;
-        actually_hurt(entity, player, env, source, damage, hit, names);
+        if !actually_hurt(entity, player, env, source, damage, hit, names) {
+            return None;
+        }
         player.survival.hurt_time = 10;
         true
     };
+    let died = player.survival.is_dead_or_dying();
     let id = entity.as_ref().id();
     let pos = entity.as_ref().pos();
     // A projectile's owner in another world (`getEntityInAnyDimension`) is remembered there.
@@ -617,6 +624,9 @@ fn hurt_apply(
         }
         velocity::hurt_marked(entity, player, env, before);
     }
+    if !died && player.survival.is_dead_or_dying() {
+        return None;
+    }
     Some((
         HurtTail {
             damage,
@@ -687,6 +697,7 @@ fn hurt_tail(
 }
 
 /// `Player.actuallyHurt`: apply reductions before recording damage and awarding statistics.
+/// `false` when a handler of one of its events killed the player: nothing is left to hurt.
 fn actually_hurt(
     entity: &mut EntityMut<'_>,
     player: &mut PlayerData,
@@ -695,19 +706,22 @@ fn actually_hurt(
     damage: f32,
     hit: HitFacts<'_>,
     names: SourceNames,
-) {
+) -> bool {
     let types = env.types;
     let kind = source.kind;
     if is_invulnerable_to(player, env, kind)
         || invulnerable_tag(player, env, &source)
         || immune_to_damage(entity, player, env, &source, hit.attackers)
     {
-        return;
+        return true;
     }
     let mut damage = damage;
     if !types.is(kind, tag::BYPASSES_ARMOR) {
         // `hurtArmor`, then `getDamageAfterArmorAbsorb` with the equipment's armour.
         hurt_armor(entity, player, env, &source, damage, 36..40);
+        if player.survival.is_dead_or_dying() {
+            return false;
+        }
         let (armor, toughness) = armor_values(player);
         damage = combat::damage_after_absorb_with(damage, armor, toughness, hit.armor);
     }
@@ -743,6 +757,9 @@ fn actually_hurt(
     if remaining != 0.0 {
         let reason = crate::gameplay_events::exhaustion_reason::DAMAGED;
         exhaust_now(entity, player, env, types.get(kind).exhaustion, reason);
+        if player.survival.is_dead_or_dying() {
+            return false;
+        }
         let s = &mut player.survival;
         let entry = CombatEntry::new(
             &source,
@@ -775,6 +792,7 @@ fn actually_hurt(
             Some(entity.as_ref().id()),
         );
     }
+    true
 }
 
 /// What reduces a player's damage after the plugins' damage event ([`actually_hurt`] and the
@@ -877,7 +895,7 @@ fn apply_item_blocking(
     let points = blocks.item_damage(blocked);
     if points > 0 {
         let creative = player.game_mode == GameMode::Creative;
-        let points = item_damage(entity, player, env, &stack, points, creative);
+        let points = item_damage(entity, player, env, (index, &stack), points, creative);
         if points != 0 {
             let d = crate::item::damage(player.inventory.get(index)) + points;
             let slot = if index == crate::inventory::OFFHAND {

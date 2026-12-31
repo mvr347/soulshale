@@ -97,6 +97,9 @@ pub trait CommandFrame: Send + Sync + 'static {
     /// Queues `task` on the owner of `world`; false when the server or the world is gone.
     fn queue_in_world(&self, world: WorldId, task: WorldTask) -> bool;
 
+    /// Whose turn it is while an execution waits for other worlds.
+    fn turns(&self) -> &crate::turns::Turns;
+
     /// Saves every world (`/save-all`) over the next ticks, with `flush` also the light of the
     /// blocks changed so far, then passes the result to `then`. Returns false when the request
     /// could not be queued.
@@ -155,6 +158,15 @@ pub trait CommandFrame: Send + Sync + 'static {
         log_key: &str,
     );
 
+    /// Runs `send`, which sends a chat message of the player `sender` (0: of no player). Behind
+    /// the messages of that player which still wait for plugins, as the clients refuse those of
+    /// one player out of order; at once when none waits.
+    fn send_in_turn(
+        &self,
+        sender: u128,
+        send: Box<dyn FnOnce(&soulshale_server_state::parts::Roster) + Send>,
+    );
+
     /// A world border packet to the players of `entities` who see the world's own border
     /// (not those a plugin gave a border of their own).
     fn broadcast_border(&self, entities: &Entities, packet: &Arc<SharedPacket>);
@@ -169,7 +181,7 @@ pub trait CommandFrame: Send + Sync + 'static {
     fn fire_event(
         &self,
         world: WorldId,
-        level: Option<&Level>,
+        level: Option<&mut Level>,
         event: &mut soulshale_game::hooks::Event,
     );
 
@@ -177,7 +189,7 @@ pub trait CommandFrame: Send + Sync + 'static {
     /// player's level and world when the command has it at hand (the handlers read it).
     fn game_mode_change(
         &self,
-        at: Option<(&Level, WorldId)>,
+        at: Option<(&mut Level, WorldId)>,
         player: u128,
         from: soulshale_config::GameMode,
         to: soulshale_config::GameMode,
@@ -187,7 +199,7 @@ pub trait CommandFrame: Send + Sync + 'static {
     /// world `at`, may be set; handlers change it and read that world.
     fn spawn_change(
         &self,
-        at: (WorldId, &Level),
+        at: (WorldId, &mut Level),
         player: u128,
         change: &mut soulshale_game::hooks::SpawnChange,
     ) -> bool;
@@ -207,7 +219,7 @@ pub trait CommandFrame: Send + Sync + 'static {
     /// the handlers read; `from`: the player and the id of the RCON answer (0: none).
     fn unknown_command(
         &self,
-        at: Option<(&Level, WorldId)>,
+        at: Option<(&mut Level, WorldId)>,
         from: (Option<u128>, u64),
         command: &str,
         message: &Component,
@@ -231,7 +243,7 @@ pub trait CommandFrame: Send + Sync + 'static {
     /// `minecart` its UUID (0 for a block). Answers like [`Self::server_command`].
     fn block_command<'a>(
         &self,
-        _at: (&Level, WorldId),
+        _at: (&mut Level, WorldId),
         _sender: (soulshale_base::Vec3, u128),
         command: &'a str,
     ) -> Option<(Cow<'a, str>, bool)> {
@@ -242,7 +254,7 @@ pub trait CommandFrame: Send + Sync + 'static {
     /// world the command runs in, which the handlers read: the message a plugin put in its place.
     fn command_message(
         &self,
-        _at: (&Level, WorldId),
+        _at: (&mut Level, WorldId),
         _player: Option<u128>,
         _message: &Component,
     ) -> Option<Component> {
@@ -252,7 +264,7 @@ pub trait CommandFrame: Send + Sync + 'static {
     /// Bukkit's `PlayerCommandPreprocessEvent` with the player's world readable.
     fn player_command(
         &self,
-        level: &Level,
+        level: &mut Level,
         world: WorldId,
         player: u128,
         name: &str,

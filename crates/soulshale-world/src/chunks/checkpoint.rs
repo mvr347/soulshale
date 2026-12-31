@@ -60,6 +60,7 @@ impl Chunks {
     /// [`Chunks::autosave_step`] from the remaining time of the next ticks. A round that is
     /// still running takes the new changes over. `then` runs with the round's result.
     pub fn start_save_round(&mut self, then: Option<SavedCallback>) {
+        self.retry_failed_writes();
         let retry = self.save.start_round(self.changed.drain(..), then);
         self.retry_unloaded(retry);
     }
@@ -95,9 +96,10 @@ impl Chunks {
     }
 
     /// [`Chunks::start_save_round`] that also saves the light of every block changed so far: the
-    /// chunks that light can reach are captured once it is computed and applied, which the ticks
-    /// do not wait for, the others at once. The round takes up to half of each tick's remaining
-    /// time and at least [`PROMPT_TIME`], as somebody waits for it.
+    /// chunks that light can reach, and those still being generated, are captured once it is
+    /// computed and applied, which the ticks do not wait for, the others at once. The round takes
+    /// up to half of each tick's remaining time and at least [`PROMPT_TIME`], as somebody waits
+    /// for it.
     pub fn save_with_light(&mut self) {
         self.start_save_round(None);
         self.save.hurry();
@@ -163,7 +165,19 @@ impl Chunks {
     /// but at least the minimum per tick; seals and commits the round once every chunk is
     /// captured and submitted. Saves of unloaded chunks are committed every commit interval.
     pub fn autosave_step(&mut self, budget: Duration) {
+        if self.save.retry_due(self.tick) {
+            self.start_save_round(None);
+        }
         self.with_system(|system, world| world.autosave_step_with(budget, system));
+    }
+
+    /// [`Chunks::autosave_step`] between ticks for a save round somebody waits for
+    /// ([`Chunks::save_with_light`]): it does not wait for the next tick once its chunks are
+    /// encoded. `left`: the time until the next tick; one step takes at most [`PROMPT_TIME`] of it.
+    pub fn save_between_ticks(&mut self, left: Duration) {
+        if self.save.prompt() && left > PROMPT_TIME {
+            self.autosave_step(PROMPT_TIME);
+        }
     }
 
     fn autosave_step_with(&mut self, budget: Duration, system: &mut system::ChunkSystem) {
@@ -187,7 +201,8 @@ impl Chunks {
             let mut unlit = Vec::new();
             while let Some(pos) = self.save.next_in_round() {
                 visited += 1;
-                if !lit && system.awaited_light_reaches(pos) {
+                // A chunk still being generated would be written once more at the round's end.
+                if !lit && (system.awaited_light_reaches(pos) || system.goes_on(pos)) {
                     unlit.push(pos);
                 } else if let Some(chunk) = self.capture(pos, system) {
                     batch.push(chunk);
@@ -392,10 +407,15 @@ impl Chunks {
     /// Commits the round of [`Chunks::begin_group`] once the fence is held, then starts a
     /// save round over the chunks it left changed.
     pub fn finish_group(&mut self) {
-        self.save.finish_cut(self.tick);
+        self.end_group();
         if !self.changed.is_empty() {
             self.start_save_round(None);
         }
+    }
+
+    /// [`Chunks::finish_group`] that leaves the chunks still changed to the next save.
+    pub fn end_group(&mut self) {
+        self.save.finish_cut(self.tick);
     }
 
     /// Waits until a held [`SaveFence`] is released and starts the jobs it kept back. Applies what
@@ -462,6 +482,7 @@ impl Chunks {
     }
 
     fn write_outstanding(&mut self, round: bool) {
+        self.retry_failed_writes();
         let pending = self.save.take_round();
         if round {
             let mut captured = Vec::with_capacity(pending.len());

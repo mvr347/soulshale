@@ -72,11 +72,49 @@ const fn mask(bits: u8) -> u64 {
     (1u64 << bits) - 1
 }
 
+/// Calls `body!(BITS)` with `BITS` a constant equal to `bits` for the common widths (1 to 8:
+/// every paletted form), else `fallback`: loops over constant widths unroll per word.
+macro_rules! with_const_bits {
+    ($bits:expr, $body:ident, $fallback:expr) => {
+        match $bits {
+            1 => $body!(1),
+            2 => $body!(2),
+            3 => $body!(3),
+            4 => $body!(4),
+            5 => $body!(5),
+            6 => $body!(6),
+            7 => $body!(7),
+            8 => $body!(8),
+            _ => $fallback,
+        }
+    };
+}
+
 /// Reads entry `index`.
 #[inline(always)]
 pub fn get(data: &[Word], bits: u8, index: usize) -> u32 {
     let (word, shift) = locate(index, bits);
     ((u64::from_be_bytes(data[word]) >> shift) & mask(bits)) as u32
+}
+
+/// Whether `test` holds for an entry at one of `indices`; none after the first one is taken.
+#[inline]
+pub(crate) fn any(
+    data: &[Word],
+    bits: u8,
+    mut indices: impl Iterator<Item = usize>,
+    test: impl Fn(u32) -> bool,
+) -> bool {
+    macro_rules! fixed {
+        ($b:literal) => {
+            indices.any(|index| test(get(data, $b, index)))
+        };
+    }
+    with_const_bits!(
+        bits,
+        fixed,
+        indices.any(|index| test(get(data, bits, index)))
+    )
 }
 
 /// Prefetch hint for the word of entry `index` (no read; any index is harmless).
@@ -105,24 +143,6 @@ pub fn get_and_set(data: &mut [Word], bits: u8, index: usize, value: u32) -> u32
 #[inline]
 pub fn set(data: &mut [Word], bits: u8, index: usize, value: u32) {
     get_and_set(data, bits, index, value);
-}
-
-/// Calls `body!(BITS)` with `BITS` a constant equal to `bits` for the common widths (1 to 8:
-/// every paletted form), else `fallback`: loops over constant widths unroll per word.
-macro_rules! with_const_bits {
-    ($bits:expr, $body:ident, $fallback:expr) => {
-        match $bits {
-            1 => $body!(1),
-            2 => $body!(2),
-            3 => $body!(3),
-            4 => $body!(4),
-            5 => $body!(5),
-            6 => $body!(6),
-            7 => $body!(7),
-            8 => $body!(8),
-            _ => $fallback,
-        }
-    };
 }
 
 /// Count palette indices, folding a uniform word into a single increment.
@@ -170,6 +190,40 @@ pub fn pack(entries: usize, bits: u8, mut value_at: impl FnMut(usize) -> u32) ->
         pack_words_any(&mut data, bits, entries, &mut value_at)
     );
     data
+}
+
+/// [`pack`] for the 4096 values of rows of 16 values, four bits each from the lowest up and all
+/// below `1 << bits` (at most 4 bits).
+pub(crate) fn pack_rows(bits: u8, rows: &[u64; 256]) -> Box<[Word]> {
+    /// `rows` with each squeezed into the lowest `16 * bits` bits, `per_word` to a word.
+    fn squeezed(per_word: usize, rows: &[u64; 256], squeeze: impl Fn(u64) -> u64) -> Box<[Word]> {
+        let width = 64 / per_word;
+        rows.chunks_exact(per_word)
+            .map(|rows| {
+                let word = rows.iter().rev();
+                word.fold(0u64, |word, &row| {
+                    word.checked_shl(width as u32).unwrap_or(0) | squeeze(row)
+                })
+                .to_be_bytes()
+            })
+            .collect()
+    }
+    match bits {
+        1 => squeezed(4, rows, |row| {
+            let row = (row | (row >> 3)) & 0x0303_0303_0303_0303;
+            let row = (row | (row >> 6)) & 0x000F_000F_000F_000F;
+            let row = (row | (row >> 12)) & 0x0000_00FF_0000_00FF;
+            (row | (row >> 24)) & 0xFFFF
+        }),
+        2 => squeezed(2, rows, |row| {
+            let row = (row | (row >> 2)) & 0x0F0F_0F0F_0F0F_0F0F;
+            let row = (row | (row >> 4)) & 0x00FF_00FF_00FF_00FF;
+            let row = (row | (row >> 8)) & 0x0000_FFFF_0000_FFFF;
+            (row | (row >> 16)) & 0xFFFF_FFFF
+        }),
+        4 => squeezed(1, rows, |row| row),
+        _ => pack(4096, bits, |i| (rows[i >> 4] >> (4 * (i & 15))) as u32 & 15),
+    }
 }
 
 #[inline(always)]

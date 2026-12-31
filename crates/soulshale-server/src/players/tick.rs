@@ -317,7 +317,7 @@ impl WorldPlayers {
                 else {
                     continue;
                 };
-                events.fire(&hooks, soulshale_game::hooks::HookWorld::of(level), uuid);
+                events.fire(&hooks, (&mut *level).into(), uuid);
                 if let Some(p) = level.entities.player_mut(picker) {
                     p.stats.apply_new(events);
                 }
@@ -391,6 +391,9 @@ impl WorldPlayers {
         id: EntityId,
         how: Leave,
     ) -> Option<Leaving> {
+        if let Some(uuid) = level.entities.store.get(id).map(|e| e.uuid()) {
+            global.chats.close(uuid);
+        }
         close_menu_of_leaving(level, id, matches!(how, Leave::Disconnected));
         // `ServerPlayer.disconnect`: its passengers get off, and it gets out of bed, before the
         // player is saved.
@@ -405,7 +408,7 @@ impl WorldPlayers {
             .stats
             .prepare_increases(&mut changes, soulshale_game::hooks::listened(&hooks))
         {
-            events.fire(&hooks, soulshale_game::hooks::HookWorld::of(level), uuid);
+            events.fire(&hooks, (&mut *level).into(), uuid);
             if let Some(player) = level.entities.player_mut(id) {
                 changes.append(&mut player.stats.apply(events));
             }
@@ -498,10 +501,17 @@ impl WorldPlayers {
                 }
             }
         }
+        // Bedrock players are not taken along, they connect again.
+        let handed_over = frame.operator.restart.keeps_players()
+            && (level.entities.player(id)).is_some_and(|p| !p.connection.is_bedrock());
         level.despawn(id);
         // Vanilla's order: the message, the entity removal (sent by the tracker this tick),
         // then the tab list entry.
         if let Some(message) = message {
+            // A restart takes it along: it joins again without a join message.
+            if !handed_over {
+                log::info!("System chat: {}", global.edge.console_text(&message));
+            }
             global
                 .roster
                 .players
@@ -868,7 +878,7 @@ fn player_events(
     hooks: &soulshale_plugin_bridge::Hooks<'_>,
     chunks: &[(soulshale_base::ChunkPos, bool)],
 ) {
-    use soulshale_game::hooks::{EventKind, HookWorld};
+    use soulshale_game::hooks::{DamageWorld, EventKind};
     let chunks = if hooks.wants(EventKind::PlayerChunkSend) {
         chunks
     } else {
@@ -887,12 +897,17 @@ fn player_events(
         return;
     };
     level.player_chunk_events(hooks, uuid, chunks);
-    let prepared = level.entities.player(id).and_then(|p| {
-        p.inventory
-            .craft_prepared(level.game_data(), hooks, HookWorld::of(level), uuid)
+    let prepared = level
+        .entities
+        .player(id)
+        .and_then(|p| p.inventory.craft_prepared(level.game_data(), hooks, uuid));
+    let prepared = prepared.and_then(|mut event| {
+        DamageWorld::Level(level).fire(hooks, &mut event, None);
+        event.new_item()
     });
     if let Some(new) = prepared
         && let Some(p) = level.entities.player_mut(id)
+        && !p.survival.is_dead_or_dying()
     {
         p.inventory.set_craft_prepared(new);
     }
@@ -1034,9 +1049,8 @@ fn pick_up_items(
         }
         // Paper's `playerTouch` discards the emptied item again: one more `EntityRemoveEvent`.
         if let Some(uuid) = detached.filter(|_| emptied) {
-            soulshale_game::gameplay_actions::removed_again(
-                &*level,
-                &level.entities,
+            soulshale_game::gameplay_actions::removed_again_in(
+                level,
                 uuid,
                 names::entity_type::ITEM,
                 PICKED_UP,
@@ -1198,11 +1212,8 @@ fn tick_inventory(
         use soulshale_game::menu;
         let in_range = |pos| actor.within_block_range(pos, 4.0);
         let in_entity_range = |b: &soulshale_base::Aabb| actor.within_entity_range(b, 4.0);
-        // Bukkit's plugins hear of a dead player's menu now, Vanilla closes it when it respawns.
-        let dead = player.survival.is_dead_or_dying()
-            && level
-                .hooks_for(soulshale_game::hooks::EventKind::InventoryClose)
-                .is_some();
+        // With plugins a dead player's menu closes now, Vanilla closes it when it respawns.
+        let dead = player.survival.is_dead_or_dying() && level.hooks().is_some();
         if dead
             || !menu::still_valid(
                 &player.inventory,
@@ -1234,6 +1245,11 @@ fn tick_inventory(
                 );
             });
         }
+    }
+    if player.survival.died_in_action {
+        let rules = &level.values.rules;
+        let keep = rules.bool(soulshale_game::survival::Rule::KEEP_INVENTORY);
+        drops.extend(player.take_late_items(keep, level.game_data()));
     }
     drops
 }

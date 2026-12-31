@@ -2,6 +2,8 @@
 
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
+use crate::join_time::JoinPace;
+use soulshale_protocol::text::{java_double, style};
 
 /// How long after its arrival a join waits for a busy plugin at most (`hosting.set_join_gate`).
 /// No keepalive goes out before the first play packet, and the client gives up after 30 seconds.
@@ -14,7 +16,7 @@ pub(super) struct WaitingJoin {
     center: ChunkPos,
     arrival: crate::players::Arrival,
     since: soulshale_platform::time::Instant,
-    /// Its chunks are ready and it waits for a plugin.
+    /// Its chunks are ready and it waits for a plugin or for its turn.
     gated: bool,
 }
 
@@ -33,9 +35,26 @@ impl WaitingJoin {
         }
     }
 
-    /// Whether the client left while the join waited for a plugin.
+    /// Whether the client left while the join waited for a plugin or for its turn.
     fn left(&self) -> bool {
         self.gated && (self.arrival.sink.is_closed() || self.arrival.inbound.peek().ended())
+    }
+}
+
+/// The players on the way into this world, in the order they came.
+#[derive(Default)]
+pub(super) struct WaitingJoins {
+    list: Vec<WaitingJoin>,
+    pace: JoinPace,
+}
+
+impl WaitingJoins {
+    pub(super) fn push(&mut self, join: WaitingJoin) {
+        self.list.push(join);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.list.is_empty()
     }
 }
 
@@ -102,15 +121,19 @@ impl ServerWorld {
     }
 
     /// Paper's `Player.loadData` on an online player of this world: its saved data over the
-    /// live state ([`WorldPlayers::reload_player`]). `false` for a player that is not in this
+    /// live state ([`reload_player`]). `false` for a player that is not in this
     /// world.
     ///
-    /// [`WorldPlayers::reload_player`]: crate::players::WorldPlayers::reload_player
+    /// [`reload_player`]: crate::players::reload_player
+    #[cfg(test)]
     pub(crate) fn reload_player(&mut self, global: &Global, uuid: u128) -> std::io::Result<bool> {
         let Some(id) = self.level.entities.player_by_uuid(uuid) else {
             return Ok(false);
         };
-        self.players.reload_player(&mut self.level, global, id)?;
+        let store = &self.players.store;
+        self.level.with_lent_entities(|level, entities| {
+            crate::players::reload_player(store, (level, entities), global, id)
+        })?;
         Ok(true)
     }
 
@@ -163,6 +186,7 @@ impl ServerWorld {
         let mut areas: Vec<(ChunkPos, u8)> = Vec::new();
         let centers = self
             .spawn_waiting
+            .list
             .iter()
             .map(|join| join.center)
             .chain(self.spawn_prepared.iter().map(|p| p.chunk));
@@ -226,7 +250,8 @@ impl ServerWorld {
 
     /// Places the waiting joins whose spawn chunks are full, once the advancements are not
     /// being read in the background and the plugins can take the join event: the world's thread
-    /// waits for none of them.
+    /// waits for none of them. While plugins listen, only as many as the tick has time for are
+    /// placed ([`JoinPace`]), in the order they came; the others keep their place.
     pub(super) fn place_ready_spawns(
         &mut self,
         global: &Global,
@@ -252,7 +277,7 @@ impl ServerWorld {
         let mut finished = Vec::new();
         // The same answer for every join of this tick.
         let mut free = None;
-        for mut join in std::mem::take(&mut self.spawn_waiting) {
+        for mut join in std::mem::take(&mut self.spawn_waiting.list) {
             if join.left() {
                 finished.push((join, Placing::Left));
                 continue;
@@ -284,7 +309,24 @@ impl ServerWorld {
         if !finished.is_empty() {
             self.update_urgent_spawns();
         }
-        for (join, placing) in finished {
+        let first = finished
+            .iter()
+            .find(|(_, placing)| *placing == Placing::Now);
+        let mut turns = match first {
+            Some((join, _)) if heard => self.spawn_waiting.pace.turns(join.since.elapsed()),
+            _ => usize::MAX,
+        };
+        let mut later = false;
+        for (mut join, placing) in finished {
+            if placing == Placing::Now {
+                if turns == 0 {
+                    join.gated = true;
+                    self.spawn_waiting.push(join);
+                    later = true;
+                    continue;
+                }
+                turns -= 1;
+            }
             let WaitingJoin {
                 ticket, arrival, ..
             } = join;
@@ -307,12 +349,21 @@ impl ServerWorld {
             }
             self.level.chunks.remove_ticket(ticket);
         }
+        if later {
+            self.spawn_waiting.list.sort_by_key(|join| join.since);
+            self.update_urgent_spawns();
+        }
+    }
+
+    /// The join events of the `count` players placed in this tick took `time`.
+    pub(crate) fn joins_took(&mut self, count: usize, time: Duration) {
+        self.spawn_waiting.pace.took(count, time);
     }
 
     /// The joins that wait for a plugin have waited as long as they may.
     #[cfg(test)]
     pub(crate) fn end_join_waits(&mut self) {
-        for join in &mut self.spawn_waiting {
+        for join in &mut self.spawn_waiting.list {
             join.since = join.since.checked_sub(GATE_LIMIT).unwrap_or(join.since);
         }
     }
@@ -333,16 +384,12 @@ impl ServerWorld {
         });
         let center = self.spawn_chunk(at);
         let radius = i32::from(PREPARE_CHUNK_RADIUS);
-        let area = || {
-            (-radius..=radius).flat_map(move |dz| {
-                (-radius..=radius).map(move |dx| ChunkPos::new(center.x + dx, center.z + dz))
-            })
-        };
-        for pos in area() {
-            self.level.load_chunk(pos);
-        }
+        let area: Vec<ChunkPos> = (center.x - radius..=center.x + radius)
+            .flat_map(|x| (center.z - radius..=center.z + radius).map(move |z| ChunkPos::new(x, z)))
+            .collect();
+        self.level.load_chunks(&area);
         if !global.systems.game.advancements_ready()
-            || !area().all(|pos| self.level.chunks.is_full(pos))
+            || !area.iter().all(|&pos| self.level.chunks.is_full(pos))
         {
             return Err(Box::new(arrival));
         }
@@ -391,7 +438,9 @@ impl ServerWorld {
         }
         let weather = self.survival.join_weather();
         let (uuid, name) = (arrival.uuid, arrival.profile.name.clone());
-        let back = arrival.resumed().is_some();
+        let resumed = arrival.resumed();
+        let address = arrival.address.clone();
+        let old_name = crate::players::old_name(global, &arrival);
         let vehicle = arrival
             .saved
             .as_ref()
@@ -431,6 +480,7 @@ impl ServerWorld {
             frame,
             self.id,
             arrival,
+            old_name.as_deref(),
             fresh,
             &weather,
             &state,
@@ -454,11 +504,16 @@ impl ServerWorld {
         if plugins.wants(soulshale_abi::events::event::PLAYER_JOIN) {
             if self.players.in_joint() {
                 // The join event gets every world: the server runs it next.
-                self.players
-                    .queue_joint(crate::players::JointInput::Join { uuid, name, back });
+                self.players.queue_joint(crate::players::JointInput::Join {
+                    uuid,
+                    name,
+                    old_name,
+                    address,
+                    resumed,
+                });
                 return;
             }
-            let message = crate::players::joined_message(global, &name, uuid);
+            let message = crate::players::joined_message(global, &name, uuid, old_name.as_deref());
             let message = crate::plugins::player_message(&**frame, message, |json| {
                 plugins.player_join(
                     soulshale_plugin_host::EventWorlds::Own(Some(
@@ -469,15 +524,44 @@ impl ServerWorld {
                     json,
                 )
             });
-            if let Some(message) = message.filter(|_| !back) {
-                global
-                    .roster
-                    .players
-                    .broadcast_join(crate::player_list::Uuid(uuid), message);
+            if let Some(message) = message.filter(|_| resumed.is_none()) {
+                crate::players::announce_join(global, uuid, message);
             }
             crate::players::send_player_list(global, frame, uuid);
         }
         self.send_joined_chunks(uuid);
+        self.log_joined(uuid, &address, resumed);
+    }
+
+    /// The end of `placeNewPlayer` as Paper has it: the log line of the login, with the place
+    /// the join listeners left the player at. `None` for no such player here.
+    pub(crate) fn log_joined(
+        &self,
+        uuid: u128,
+        address: &str,
+        resumed: Option<std::time::Duration>,
+    ) -> Option<()> {
+        let entities = &self.level.entities;
+        let id = entities.player_by_uuid(uuid)?;
+        let name = &entities.player(id)?.profile.name;
+        let entity = entities.store.get(id)?;
+        let pos = entity.pos();
+        log::info!(
+            "{}[{address}] logged in with entity id {} at ([{}]{}, {}, {})",
+            style::console(style::NAME, name),
+            entity.network_id().0,
+            self.dimension(),
+            java_double(pos.x),
+            java_double(pos.y),
+            java_double(pos.z)
+        );
+        if let Some(pause) = resumed {
+            log::info!(
+                "{name} is back after the restart ({:.1}s)",
+                pause.as_secs_f64()
+            );
+        }
+        Some(())
     }
 
     /// The first chunks of a joined player still in this world, after the join listeners

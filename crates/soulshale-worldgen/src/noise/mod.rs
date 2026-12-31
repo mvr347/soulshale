@@ -19,6 +19,7 @@ mod simplex;
 mod stack;
 
 pub use blended::{BlendedFbmSet, blended_fbm_set, blended_noise_range};
+pub(crate) use normal::as_int;
 pub use normal::{NormalNoise, Normalization};
 
 use crate::interval::Interval;
@@ -27,6 +28,7 @@ use crate::volume::DensityVolume;
 use perlin::{PerlinNoise, SmearedPerlinNoise};
 use simplex::SimplexNoise;
 use stack::{NoiseStack, Octave};
+pub(crate) use stack::{POINT_LANES, PointLanes};
 
 /// A sampled noise (`net.minecraft.world.level.levelgen.synth.Noise`).
 #[derive(Clone, Debug)]
@@ -67,6 +69,11 @@ impl Noise {
     /// `get(x, y, z)`.
     pub fn get(&self, x: f64, y: f64, z: f64) -> f32 {
         dispatch!(self, n => n.get(x, y, z))
+    }
+
+    /// [`Self::get`] at every point of `points`.
+    pub(crate) fn get_lanes(&self, points: &PointLanes) -> [f32; POINT_LANES] {
+        dispatch!(self, n => n.get_lanes(points))
     }
 
     /// `addToVolume(buffer, volume, xzScale, yScale, amplitude)`: adds `amplitude` times the

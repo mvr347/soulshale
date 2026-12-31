@@ -311,8 +311,9 @@ In the Rust SDK these are methods of `PlayerView` ([Client views](plugins-packet
   offer it in [`event::PlayerConfigure`](plugins-events.md#resource-packs-before-the-join).
 - `set_list_name` and `set_list_order` change the player's entry in everyone's player list,
   also for players that join later. A player hidden with `set_entity_hidden` also leaves the
-  viewer's player list. The hide ends when that player quits: hide it again when it joins, before
-  its entry goes out (in the join event). Every plugin has its own say, Bukkit plugins included: a
+  viewer's player list. The hide ends when that player quits or goes back to the configuration phase
+  (`Network.reconfigure`), as on Paper: hide it again in the join event, before its entry goes out.
+  Every plugin has its own say, Bukkit plugins included: a
   player stays hidden while any plugin hides it, and what a plugin said ends when it is turned off
   or reloaded. `told_by_others` tells what the other plugins said (both since `soulshale.players`
   1.30). A hide also stays when another plugin changes `VISIBLE_BY_DEFAULT`; what the changing
@@ -333,6 +334,24 @@ In the Rust SDK these are methods of `PlayerView` ([Client views](plugins-packet
   lasts until the player respawns or changes its world, or until `/setworldspawn`. Set it again
   after the player arrived (`PLAYER_RESPAWN`, `PLAYER_CHANGE_WORLD`). In another world than the
   target's the compass spins.
+- `PUSHED_ON_SERVER` = 0 (`set_pushed_on_server`) and `PUSHED_ON_CLIENT` = 0
+  (`set_pushed_on_client`, both since `soulshale.entities` 1.39) keep a player from being pushed. The
+  server and the player's own client both push, so set both for a player whom nobody should push. No
+  team changes for it: names, colours, name tags, the player list, `/team` and what other plugins read
+  stay as they are.
+  - Every plugin has its own say. The player is pushed only while no plugin says 0, and 1 takes back
+    only your own 0. Reading them gives your own say; `PUSHED_ON_SERVER_NOW` and
+    `PUSHED_ON_CLIENT_NOW` (`pushed_on_server_now`, `pushed_on_client_now`) give the result of all.
+  - Your say stays through deaths and world changes. It ends when the player leaves the server and when
+    your plugin is turned off or reloaded: set it again for the players who are online when it starts.
+  - A client moves only its own player. So somebody without `PUSHED_ON_CLIENT` = 0 still moves away from
+    this player. In an area where nobody should push anybody, set it for everybody there.
+  - If a plugin puts the player into a team with a packet of its own (`SET_PLAYER_TEAM`), the
+    collision rule in that packet counts.
+- `COLLIDABLE` = 0 (`set_collidable`) is Bukkit's `setCollidable`, for all living entities, and works on
+  the server's side only, as on Paper. It is one state for all plugins: the last call wins, and it stays
+  when your plugin is turned off. For players, use `PUSHED_ON_SERVER` instead. The server pushes a
+  player only if neither forbids it.
 - `cooldown` and `set_cooldown` read and set item cooldowns by group (the `use_cooldown`
   group or the item id, e.g. `minecraft:ender_pearl`).
 - `open_book` opens a book's screen without touching the player's items; `open_sign` opens
@@ -518,7 +537,7 @@ Every report has `schema` (1), `kind` and `uptime_millis`, and since `soulshale.
 |---|---|
 | `LAG` | `seconds`, `ticks`, `mspt`, `tps` and `rankings` with the rows of `chunks`, `entities`, `blocks`, `worlds` and `plugins`, the most time first, at most 100 of each |
 | `PROFILE` | `seconds`, `ticks`, `mspt`, `tps`, the rows of `phases`, `unattributed`, `entity_types`, `chunks`, `plugins`, `block_work` and `spawning`, and the counts `sync_loads`, `relights` and `waste` |
-| `MEMORY` | The figures of the process (`process_rss_bytes`, `memory_limit_bytes`, `program_bytes`, `other_bytes` …), `network`, the parts of each world in `worlds` and their sums in `totals`. `null`: the system does not tell the value |
+| `MEMORY` | The figures of the process (`process_rss_bytes`, `memory_limit_bytes`, `program_bytes`, `other_bytes` …), `network`, the parts of each world in `worlds` and their sums in `totals`. With the Open Bukkit Layer also `java`, the figures of the JVM (`heap_used`, `heap_reserved`, `heap_resident`, `heap_limit`, `classes`, `code`, `direct`, `threads` …). `java_bytes`, `libraries_bytes` (memory of the C library in use) and `unassigned_bytes` add up to `outside_heap_bytes`, or to `other_bytes` where that is `null`. `null`: the system or Java does not tell the value |
 
 A row has `name`, `millis_per_tick`, `percent` (of the server's tick time) and `count`. The row of a
 chunk also has `chunk` with `dimension`, `x` and `z`, a row of `LAG` also has `details`, the lines the
@@ -586,10 +605,32 @@ user cache answer first. In online mode the account service resolves an unknown 
 session server an unknown UUID and, with `profile_flag::TEXTURES`, the skin (`textures`). In
 offline mode a name gets its offline UUID and nothing is requested. The server caches the answers
 (six hours, ten minutes for unknown accounts) and rate-limits the requests of all plugins
-together (`LIMIT` when exceeded). A lookup waits for Mojang, so it is called from a background
-task or a plugin's own thread; elsewhere it fails with `WRONG_OWNER`, unless
-`profile_flag::CACHED` restricts it to what the server knows already. In the Rust SDK:
-`OfflinePlayer::lookup(name, flags)` and `OfflinePlayer::profile(flags)`.
+together (`LIMIT` when exceeded).
+
+| | `begin_lookup_profile` (1.38) | `lookup_profile` |
+|---|---|---|
+| Waits for Mojang | No: it returns at once | Yes, for up to 10 seconds |
+| Works in | any place, also events and commands | a background task or a plugin's own thread; elsewhere it fails with `WRONG_OWNER`, unless `profile_flag::CACHED` restricts it to what the server knows already |
+| The profile | comes later in `done`, on the global owner, once and also when the server knew it already | is the return value |
+| Rust SDK | `OfflinePlayer::begin_lookup(name, flags, done)`, `OfflinePlayer::begin_profile(flags, done)` | `OfflinePlayer::lookup(name, flags)`, `OfflinePlayer::profile(flags)` |
+
+```rust
+use soulshale_plugin::abi::players::profile_flag;
+use soulshale_plugin::{OfflinePlayer, Result, log};
+
+fn show_skin(name: &str) -> Result<()> {
+    OfflinePlayer::begin_lookup(name, profile_flag::TEXTURES, |_ctx, profile| {
+        log::info!("{}", profile?);
+        Ok(())
+    })
+}
+```
+
+- **WebAssembly plugins use `begin_lookup_profile`.** A plugin that waits in `lookup_profile` is busy.
+  When a player leaves or a mob dies meanwhile and the plugin listens to it, the whole server waits too.
+- At most 32 lookups of a plugin run or wait at once; the next one gets `LIMIT` at once. One ends when
+  its `done` returned. The limit of all plugins together comes as the result in `done`.
+- A plugin that is reloaded or turned off meanwhile hears nothing of its lookups.
 
 ## When players played
 

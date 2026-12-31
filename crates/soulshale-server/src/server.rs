@@ -46,9 +46,8 @@ pub use soulshale_server_state::VANILLA_DIMENSIONS;
 const OVERLOADED_THRESHOLD: u64 = NANOS_PER_SECOND;
 /// Ticks between the hand-backs of freed memory to the system ([`Budget::release_memory`]).
 const MEMORY_RELEASE_TICKS: u64 = 600;
-/// Compute pool priority of the hand-backs: before chunk jobs. On one core generation for
-/// explorers never catches up, so a job behind chunk jobs never ran and freed memory stayed
-/// resident for the whole time (#321); a hand-back takes a few milliseconds.
+/// Compute pool priority of the job that drops unused templates: before chunk jobs. On one core
+/// generation for explorers never catches up, so a job behind chunk jobs never ran (#321).
 const MEMORY_RELEASE_PRIORITY: u32 = 0;
 /// Minimum time between two "Can't keep up!" warnings (plus 100 ticks).
 const OVERLOADED_WARNING_INTERVAL: u64 = 10 * NANOS_PER_SECOND;
@@ -666,23 +665,21 @@ impl Server {
         self.heartbeat.leave();
         self.budget.leave_tick(elapsed_nanos);
         if self.tick_count.is_multiple_of(MEMORY_RELEASE_TICKS) {
-            let budget = Arc::clone(&self.budget);
+            // On a worker: a generation job on another one may hold the templates' lock.
             let templates = Arc::clone(&self.global.world.templates);
             self.compute
-                .spawn_background(MEMORY_RELEASE_PRIORITY, move || {
-                    templates.trim_unused();
-                    budget.release_memory();
-                });
+                .spawn_background(MEMORY_RELEASE_PRIORITY, move || templates.trim_unused());
+            self.release_memory_soon();
         }
         self.watch.progress.store(clock.now(), Ordering::Relaxed);
     }
 
-    /// Hands freed memory back to the system on a background thread, after work that peaks
-    /// well above what it keeps (the start, `/reload`).
+    /// Hands freed memory back to the system on the file writer's thread
+    /// ([`Budget::release_memory_aside`]): regularly, and after work that peaks well above what
+    /// it keeps (the start, `/reload`).
     pub(crate) fn release_memory_soon(&self) {
-        let budget = Arc::clone(&self.budget);
-        self.compute
-            .spawn_background(MEMORY_RELEASE_PRIORITY, move || budget.release_memory());
+        self.budget
+            .release_memory_aside(self.global.world.level.writer());
     }
 
     /// G1: global tasks, with `&mut` to everything (no world is ticking). Console commands
@@ -782,7 +779,7 @@ impl Server {
                 .global
                 .roster
                 .players
-                .contains(Uuid(joined.profile.id.0))
+                .is_taken(Uuid(joined.profile.id.0))
             {
                 self.kick_older_session(joined.profile.id.0);
                 self.accept_waiting(joined, self.tick_count);
@@ -799,7 +796,7 @@ impl Server {
             .global
             .roster
             .players
-            .contains(Uuid(joined.profile.id.0))
+            .is_taken(Uuid(joined.profile.id.0))
         {
             self.accept(joined);
         } else if self.tick_count.saturating_sub(since) >= 600 {
@@ -887,7 +884,7 @@ impl Server {
         uuid: u128,
         connection: std::sync::Weak<soulshale_net::ClientDetails>,
     ) {
-        if self.global.roster.players.contains(Uuid(uuid)) {
+        if self.global.roster.players.is_taken(Uuid(uuid)) {
             return;
         }
         let saved = self.player_store.load(uuid).ok().flatten();
@@ -933,7 +930,7 @@ impl Server {
             (login_reason::BANNED, Some(reason))
         } else if let Some(reason) = self.required_refusal(uuid, test_bot) {
             (login_reason::MAINTENANCE, Some(reason))
-        } else if players.count() >= players.max_players() && !access.bypasses_player_limit(uuid) {
+        } else if players.taken() >= players.max_players() && !access.bypasses_player_limit(uuid) {
             (
                 login_reason::FULL,
                 Some(Component::translatable(
@@ -1327,9 +1324,9 @@ impl Server {
         self.budget.limits()
     }
 
-    /// What the allocator holds, as far as it tells.
-    pub(crate) fn allocator_memory(&self) -> crate::budget::AllocatorMemory {
-        self.budget.allocator_memory()
+    /// The CPU and memory budget.
+    pub(crate) fn budget(&self) -> &Arc<Budget> {
+        &self.budget
     }
 
     /// Runs `each` on every loaded world between its ticks (on its thread), then `then` with

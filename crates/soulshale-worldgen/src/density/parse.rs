@@ -14,7 +14,7 @@ use super::function::{
 use super::spline::{Multipoint, Spline};
 use super::upscale::{UpscaleAxis, UpscaleMode};
 use crate::Error;
-use crate::noise::NormalNoise;
+use crate::noise::{NormalNoise, as_int};
 
 /// `DensityFunctions.MAX_REASONABLE_NOISE_VALUE` (`NOISE_VALUE_CODEC` bounds).
 const MAX_REASONABLE_NOISE_VALUE: f32 = 1_000_000.0;
@@ -70,10 +70,7 @@ fn noise_value(value: &Value, name: &str) -> Result<f32, Error> {
 }
 
 fn i32_field(map: &Map<String, Value>, name: &str) -> Result<i32, Error> {
-    field(map, name)?
-        .as_i64()
-        .and_then(|v| i32::try_from(v).ok())
-        .ok_or_else(|| err(format!("{name} is not an int")))
+    as_int(field(map, name)?).ok_or_else(|| err(format!("{name} is not an int")))
 }
 
 fn positive_i32_field(map: &Map<String, Value>, name: &str) -> Result<i32, Error> {
@@ -177,8 +174,13 @@ impl<'a> DensityParser<'a> {
             .packs
             .entry_json(DENSITY_FUNCTION_REGISTRY, &id)
             .ok_or_else(|| err(format!("unknown density function {id}")))?;
-        let json: Value = serde_json::from_str(entry).map_err(|e| err(format!("{id}: {e}")))?;
-        let value = self.nested(|p| p.parse(&json));
+        let value = serde_json::from_str::<Value>(entry)
+            .map_err(Error::from)
+            .and_then(|json| self.nested(|p| p.parse(&json)))
+            .map_err(|e| {
+                e.of_entry(DENSITY_FUNCTION_REGISTRY, &id)
+                    .within(format_args!("density function {id}"))
+            });
         self.in_progress.remove(&id);
         let function = DensityFunction::new(Kind::Reference(Arc::new(Holder {
             id: id.as_str().into(),
@@ -211,10 +213,16 @@ impl<'a> DensityParser<'a> {
             .packs
             .entry_json(NOISE_REGISTRY, &id)
             .ok_or_else(|| err(format!("unknown noise {id}")))?;
-        let json: Value = serde_json::from_str(entry).map_err(|e| err(format!("{id}: {e}")))?;
+        let params = serde_json::from_str::<Value>(entry)
+            .map_err(Error::from)
+            .and_then(|json| NormalNoise::from_json(&json))
+            .map_err(|e| {
+                e.of_entry(NOISE_REGISTRY, &id)
+                    .within(format_args!("noise {id}"))
+            })?;
         let noise = NoiseRef {
             id: id.as_str().into(),
-            params: Arc::new(NormalNoise::from_json(&json)?),
+            params: Arc::new(params),
         };
         self.noises.insert(id, noise.clone());
         Ok(noise)
@@ -408,10 +416,7 @@ impl<'a> DensityParser<'a> {
             .ok_or_else(|| err("point must be a list of 3 ints"))?;
         let mut coords = [0i32; 3];
         for (c, v) in coords.iter_mut().zip(point) {
-            *c = v
-                .as_i64()
-                .and_then(|v| i32::try_from(v).ok())
-                .ok_or_else(|| err("point must be a list of 3 ints"))?;
+            *c = as_int(v).ok_or_else(|| err("point must be a list of 3 ints"))?;
         }
         let metric = match str_field(map, "metric")? {
             "euclidean" => DistanceMetric::Euclidean,

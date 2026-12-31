@@ -24,7 +24,7 @@ use crate::state::Entities;
 use crate::state::Level;
 use crate::state::context::Env;
 
-pub use crate::state::mob::missile::{MissileData, MissileKind};
+pub use crate::state::mob::missile::{MissileData, MissileKind, is_missile_kind};
 
 impl MissileKind {
     /// Whether its tick moves before `Projectile.tick` (`ThrowableProjectile`,
@@ -46,51 +46,6 @@ impl MissileKind {
         )
     }
 
-    pub const ALL: [MissileKind; 18] = [
-        MissileKind::SmallFireball,
-        MissileKind::Fireball,
-        MissileKind::ShulkerBullet,
-        MissileKind::EvokerFangs,
-        MissileKind::SplashPotion,
-        MissileKind::LingeringPotion,
-        MissileKind::LlamaSpit,
-        MissileKind::Snowball,
-        MissileKind::IceBall,
-        MissileKind::EnderPearl,
-        MissileKind::Egg,
-        MissileKind::ExperienceBottle,
-        MissileKind::EyeOfEnder,
-        MissileKind::FireworkRocket,
-        MissileKind::FishingBobber,
-        MissileKind::Trident,
-        MissileKind::WindCharge,
-        MissileKind::BreezeWindCharge,
-    ];
-
-    /// The entity type.
-    pub fn type_id(self) -> EntityTypeId {
-        match self {
-            MissileKind::SmallFireball => ids::SMALL_FIREBALL,
-            MissileKind::Fireball => ids::FIREBALL,
-            MissileKind::ShulkerBullet => ids::SHULKER_BULLET,
-            MissileKind::EvokerFangs => ids::EVOKER_FANGS,
-            MissileKind::SplashPotion => ids::SPLASH_POTION,
-            MissileKind::LingeringPotion => ids::LINGERING_POTION,
-            MissileKind::LlamaSpit => ids::LLAMA_SPIT,
-            MissileKind::Snowball => ids::SNOWBALL,
-            MissileKind::IceBall => ids::ICE_BALL,
-            MissileKind::EnderPearl => ids::ENDER_PEARL,
-            MissileKind::Egg => ids::EGG,
-            MissileKind::ExperienceBottle => ids::EXPERIENCE_BOTTLE,
-            MissileKind::EyeOfEnder => ids::EYE_OF_ENDER,
-            MissileKind::FireworkRocket => ids::FIREWORK_ROCKET,
-            MissileKind::FishingBobber => ids::FISHING_BOBBER,
-            MissileKind::Trident => ids::TRIDENT,
-            MissileKind::WindCharge => ids::WIND_CHARGE,
-            MissileKind::BreezeWindCharge => ids::BREEZE_WIND_CHARGE,
-        }
-    }
-
     /// A `ThrowableProjectile` (snowballs, ender pearls, thrown potions).
     pub fn is_throwable(self) -> bool {
         matches!(
@@ -103,11 +58,6 @@ impl MissileKind {
                 | MissileKind::SplashPotion
                 | MissileKind::LingeringPotion
         )
-    }
-
-    /// The kind of an entity type.
-    pub fn of(t: EntityTypeId) -> Option<MissileKind> {
-        MissileKind::ALL.into_iter().find(|k| k.type_id() == t)
     }
 
     /// The family that implements the projectile's flight and impact.
@@ -132,12 +82,6 @@ impl MissileKind {
             MissileKind::WindCharge | MissileKind::BreezeWindCharge => Family::Mount,
         }
     }
-}
-
-/// Whether entities of `t` keep their data in the missile store. Thrown potions are special
-/// entities ([`crate::effect::thrown`]), not missiles.
-pub fn is_missile_kind(t: EntityTypeId) -> bool {
-    MissileKind::of(t).is_some() && !crate::effect::thrown::is_thrown_potion(t)
 }
 
 impl MissileData {

@@ -264,8 +264,7 @@ pub trait CommandFrame: Send + Sync + 'static {
         false
     }
 
-    /// Runs the plugin command `command` of `source` with the command's world lent whole: its
-    /// result, `None` when it failed.
+    /// Runs the plugin command `command` of `source` with the command's world lent whole.
     fn plugin_command(
         &self,
         env: &mut crate::Env<'_>,
@@ -273,7 +272,7 @@ pub trait CommandFrame: Send + Sync + 'static {
         command: u64,
         input: &str,
         args: &[soulshale_plugin_host::Arg],
-    ) -> Option<i32>;
+    ) -> soulshale_plugin_host::CommandEnd;
 
     /// Whether a player has a plugin permission node (`operator`: whether it is an operator).
     fn has_permission(
@@ -348,7 +347,8 @@ pub trait CommandFrame: Send + Sync + 'static {
     ) -> bool;
 
     /// `/reload` and `/datapack`: reloads the data packs `ids` (see `packs::reload` of the
-    /// server); `cause` is the plugins' `soulshale_abi::events::reload_cause`.
+    /// server); `cause` is the plugins' `soulshale_abi::events::reload_cause`. Its result comes
+    /// as an event.
     fn reload_packs(&self, ids: &[String], source: &CommandSource, cause: u32);
 
     // --- Game services of the server ---
@@ -403,16 +403,28 @@ impl dyn CommandFrame {
     }
 
     /// [`Self::run_in_world`] for a command's part that changes the player (or other entity)
-    /// `uuid` there ([`CommandFrame::player_changed`]).
+    /// `uuid` there ([`CommandFrame::player_changed`]), or where the player went when it changed
+    /// worlds first.
     pub fn change_in_world(
         &self,
         world: WorldId,
         uuid: u128,
         task: impl FnOnce(&mut dyn WorldPorts) + Send + 'static,
     ) -> bool {
+        self.queue_change(world, uuid, Box::new(task))
+    }
+
+    fn queue_change(&self, world: WorldId, uuid: u128, task: WorldTask) -> bool {
         self.run_in_world(world, move |w| {
-            task(w);
             let id = w.id();
+            let (level, frame) = w.level_and_frame();
+            if crate::select::find_uuid(&level.entities, uuid).is_none()
+                && let Some(now) = crate::items::moved_on(&frame.parts(), id, uuid)
+            {
+                frame.queue_change(now, uuid, task);
+                return;
+            }
+            task(w);
             let (level, frame) = w.level_and_frame();
             if frame.players_read_elsewhere() {
                 frame.player_changed(level, id, Some(uuid));

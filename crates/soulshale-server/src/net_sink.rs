@@ -3,12 +3,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use soulshale_game::player::PacketSink;
-use soulshale_net::{Injector, Latency, Outbound};
+use soulshale_game::player::{Ended, PacketSink};
+use soulshale_net::{Cut, Injector, Latency, Outbound};
 use soulshale_protocol::SharedPacket;
 use soulshale_protocol::frame::for_each_body;
 use soulshale_protocol::packets::play::clientbound::Disconnect;
 use soulshale_protocol::tap::{BatchMark, packet_id};
+use soulshale_protocol::text::Component;
 
 /// A network connection as the game's packet sink.
 pub(crate) struct NetSink {
@@ -165,6 +166,22 @@ impl PacketSink for NetSink {
 
     fn is_closed(&self) -> bool {
         self.out.is_closed()
+    }
+
+    fn ended(&self) -> Ended {
+        match self.out.cut() {
+            None => Ended::Closed,
+            Some(Cut::Silent) => Ended::TimedOut,
+            Some(Cut::Unanswered) => Ended::KeepAliveMissed,
+            Some(Cut::Failed) => Ended::Failed,
+            Some(Cut::Unreadable(told)) => Ended::Unreadable(told),
+            Some(Cut::Flooded(told)) => Ended::Flooded(told),
+            Some(Cut::Kicked(reason)) => Ended::Kicked(reason),
+        }
+    }
+
+    fn set_kicked(&self, reason: &Component) {
+        self.out.kicked(reason);
     }
 
     fn latency_ms(&self) -> u32 {

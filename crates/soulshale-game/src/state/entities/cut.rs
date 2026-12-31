@@ -9,6 +9,7 @@ use soulshale_world::entity::{Dense, EntityId};
 
 use super::Entities;
 use super::kinds::{KindData, KindStore};
+use super::riding::root_vehicle;
 use crate::state::cut::CutTracked;
 
 /// A kind store the cut looks at: its rows' tracked fields.
@@ -74,6 +75,7 @@ impl KindData {
             equipment_seen: _,
             pathing: _,
             wanted_items: _,
+            replaced_feet: _,
             // The kind stores, scanned above.
             players: _,
             items: _,
@@ -158,7 +160,7 @@ impl Entities {
 
     /// The chunk whose entity record holds `id` now: its root vehicle's.
     pub(crate) fn record_chunk(&self, id: EntityId) -> Option<ChunkPos> {
-        let root = crate::mob::root_vehicle(self, id);
+        let root = root_vehicle(self, id);
         let section = self.store.get(root)?.section();
         Some(ChunkPos::new(section.x, section.z))
     }

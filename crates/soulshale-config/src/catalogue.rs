@@ -53,6 +53,10 @@ rules! {
             /// does when the CPU budget is below the CPUs the server may run on (a CPU quota or
             /// `performance.budget.cpu` on a larger machine): those cores are shared with other
             /// processes, and idle-priority workers would lose them to every one of them.
+            /// On a machine that other programs keep busy all the time, a worker without a core can
+            /// hold a lock of the memory allocator, and a tick then waits for it now and then,
+            /// mostly less than 0.1 s. `false` avoids these waits, but ticks take longer on
+            /// average, and the workers use more CPU time and memory.
             compute_idle: bool = "compute-idle", Setting, restart = true, vanilla = true;
             /// I/O threads of the network (connections, encryption, compression of outgoing
             /// packets). 0 = one per two cores, at least 2; 1 with less than two cores, so the
@@ -110,14 +114,14 @@ rules! {
         }
         /// Memory of an empty server.
         memory: MemoryRules = "performance.memory" {
-            /// Seconds without players after which the server frees what it can build again:
-            /// the tables of the world generators, structure templates and caches (the first
-            /// time 2 seconds after the start if nobody joined). What a join needs (the
-            /// advancements, the spawn world's generator) is built again in the background
-            /// right after the start's release and when a client pings the server list (then
-            /// kept for 5 minutes after the last ping); the rest when a player logs in (new
-            /// chunks then start a moment later, chunks from disk do not wait). In-game
-            /// behaviour does not change; disabled keeps everything in memory.
+            /// Seconds without players after which the server frees what it can build again: the
+            /// tables of the world generators, structure templates and caches (the first time 2
+            /// seconds after the start if nobody joined). What a join needs (the advancements, the
+            /// spawn world's generator) is built again in the background right after the start's
+            /// release and when a client pings the server list (then only this is kept for 5 minutes
+            /// after the last ping); the rest when a player logs in (new chunks then start a moment
+            /// later, chunks from disk do not wait). In-game behaviour does not change; disabled
+            /// keeps everything in memory.
             release_when_empty: DisabledOr<u32> = "release-when-empty", Setting,
                 range = [1, 86_400], vanilla = DisabledOr::Value(60);
             /// Transparent huge pages (Linux): where the system backs all memory with them
@@ -543,9 +547,11 @@ rules! {
             /// Entity selectors inside one message argument.
             max_message_selectors: u32 = "max-message-selectors", Security, range = [0, 256],
                 vanilla = 16;
-            /// Nested redirects followed while parsing one command.
-            max_redirect_depth: u32 = "max-redirect-depth", Security, range = [1, 1024],
-                vanilla = 64;
+            /// Subcommands of `execute` (`as`, `if`, `run` …) in one command. The default is
+            /// more than a command of `max-command-length` can hold; only the lines of
+            /// functions can be longer.
+            max_redirect_depth: u32 = "max-redirect-depth", Security, range = [1, 65536],
+                vanilla = 8192;
             /// Paper's `/version` (also `/ver` and `/about`): the server's version or that of
             /// a plugin, for everyone with `bukkit.command.version` (all players by default);
             /// Vanilla's version dump moves to `/minecraft:version`. Off, `/version` is
@@ -619,7 +625,9 @@ rules! {
             /// by tick. When the first player joins, every dimension is saved and its chunks are
             /// copied (each dimension's tick waits for its copy); then every tick the players'
             /// serverbound play packets and their changes of dimension are written, until the
-            /// last player has left. Chat,
+            /// last player has left. The recording ends by itself before less than 256 MiB of the
+            /// disk are free, what it has so far can be replayed, and the next one starts once
+            /// 1 GiB is free. Chat,
             /// commands other than the game commands of game masters, signs, books and plugin
             /// messages are left out, and players get anonymous ids instead of their names,
             /// addresses and UUIDs. Where a command of the console, RCON or the server, an own
@@ -659,8 +667,9 @@ rules! {
             /// 9 and 10 that still compresses at least four times as fast as the connection
             /// carries the data, measured per connection: 4 to 10 % fewer bytes, and the CPU
             /// never holds the connection up. On weak hardware (`performance.hardware`) level 2
-            /// instead of 4. With a single network thread always that level. A
-            /// chunk packet compressed at a slower level is kept and serves every player.
+            /// instead of 4. With a single network thread always that level. At most half of the
+            /// network threads use a slower level at the same time. A chunk packet compressed at
+            /// a slower level is kept and serves every player.
             compression_level: AutoOr<u8> = "compression-level", Performance, range = [1, 12],
                 restart = true, vanilla = AutoOr::Auto;
             /// PEM file with the certificate chain (certbot's `fullchain.pem`) for HTTPS on the game
@@ -866,6 +875,15 @@ rules! {
             /// namespace each (Docker macvlan).
             lan_discovery_bind: String = "lan-discovery-bind", Setting, restart = true,
                 vanilla = String::from("0.0.0.0:7551");
+            /// Folder with resource packs for Bedrock players (`.mcpack` or `.zip`), relative to
+            /// the server folder. Players are asked to download them when they join. Several
+            /// packs are used in the order of their file names, the first one on top. The packs
+            /// are read when the server starts. Empty: none.
+            resource_packs: String = "resource-packs", Setting, restart = true,
+                vanilla = String::new();
+            /// Only Bedrock players who take the packs of `resource-packs` may join.
+            require_resource_packs: bool = "require-resource-packs", Setting, restart = true,
+                vanilla = false;
         }
         /// Play with friends without port forwarding (`/soulshale tunnel`): the server connects
         /// outward to a relay, and players join the address the relay gives it. Off costs

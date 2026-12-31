@@ -167,8 +167,9 @@ impl WorldMobs {
         }
         let is_mob = is_mob_kind(kind);
         let is_special = is_special_kind(kind);
-        let is_boat = BoatKind::of(kind).is_some();
-        let is_minecart = MinecartKind::of(kind).is_some();
+        // Compares names; mobs are never one.
+        let is_boat = !is_mob && BoatKind::of(kind).is_some();
+        let is_minecart = !is_mob && MinecartKind::of(kind).is_some();
         let is_missile = soulshale_game::mob::is_missile_kind(kind);
         let is_decor = soulshale_game::decoration::ticks(kind);
         if !is_mob
@@ -197,7 +198,7 @@ impl WorldMobs {
                 return;
             }
             std::mem::swap(&mut *level.entities, ents);
-            soulshale_game::entities::tick_entity(level, id, kind);
+            soulshale_game::entity_tick::tick_entity(level, id, kind);
             std::mem::swap(&mut *level.entities, ents);
             portal::enter_portals(level, &mut *ents, id, &mut self.cx.gateways);
             return;

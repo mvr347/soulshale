@@ -8,6 +8,25 @@ use soulshale_protocol::tap::BatchMark;
 use soulshale_protocol::text::Component;
 use soulshale_protocol::{Packet, SharedPacket};
 
+/// How a player's connection ended ([`PacketSink::ended`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// The client closed it.
+    Closed,
+    /// Nothing came from the client any more.
+    TimedOut,
+    /// The client still sent, but did not answer the keepalive.
+    KeepAliveMissed,
+    /// Reading from the socket failed.
+    Failed,
+    /// A packet could not be read; what the client was told.
+    Unreadable(Box<Component>),
+    /// The client sent too much; what it was told. No kick for the leave event, as on Paper.
+    Flooded(Box<Component>),
+    /// The server kicked the player for this reason ([`PacketSink::set_kicked`]).
+    Kicked(Box<Component>),
+}
+
 /// Where a player's clientbound packets go. The network layer implements it for its connections
 /// (the game never depends on the network crate); tests implement it in memory. Sends never
 /// block; a connection that cannot keep up is closed by the implementation (SEC-17).
@@ -97,6 +116,13 @@ pub trait PacketSink: Send + Sync {
     fn close(&self);
     /// Whether the connection is closed.
     fn is_closed(&self) -> bool;
+    /// How the connection ended without the world closing it.
+    fn ended(&self) -> Ended {
+        Ended::Closed
+    }
+    /// The server kicks the player for `reason`: from now on [`Self::ended`] says so. Called
+    /// before the connection closes. The default does not keep it.
+    fn set_kicked(&self, _reason: &Component) {}
     /// The smoothed keepalive round trip in milliseconds.
     fn latency_ms(&self) -> u32;
     /// The oldest packet body a connection without a client keeps for the plugin that holds
@@ -112,8 +138,10 @@ impl dyn PacketSink + '_ {
         self.send_body(encode_body(packet))
     }
 
-    /// Sends the play `disconnect` packet and closes the connection.
+    /// Sends the play `disconnect` packet and closes the connection: the leave event says that
+    /// the player was kicked.
     pub fn kick(&self, reason: Component) {
+        self.set_kicked(&reason);
         self.send(&Disconnect { reason });
         self.close();
     }

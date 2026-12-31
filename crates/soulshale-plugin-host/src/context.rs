@@ -27,10 +27,48 @@ pub(crate) struct CallCtx<'w, 'p> {
     /// Whether this is the callback of a plugin's command, which may select
     /// ([`crate::api::Owned::select`]).
     pub(crate) command: bool,
-    /// The plugin called.
-    pub(crate) plugin: &'p Plugin,
+    /// The plugin the calls through it count for.
+    pub(crate) plugin: Speaker<'p>,
     /// The callback on this thread, for the writes it queues ([`calling_callback`]).
     serial: u64,
+}
+
+/// The plugin the calls of a callback count for: the one called, or the child plugin it speaks for
+/// meanwhile ([`abi::hosting::Hosting::speak_for`]).
+pub(crate) struct Speaker<'p> {
+    called: &'p Plugin,
+    child: Option<Arc<Plugin>>,
+}
+
+impl<'p> Speaker<'p> {
+    fn new(called: &'p Plugin) -> Self {
+        Speaker {
+            called,
+            child: None,
+        }
+    }
+
+    /// The plugin called.
+    pub(crate) fn called(&self) -> &'p Plugin {
+        self.called
+    }
+
+    /// The calls count for `child` from now on; `None`: for the plugin called.
+    pub(crate) fn speak_for(&mut self, child: Option<Arc<Plugin>>) {
+        self.child = child;
+    }
+}
+
+impl std::ops::Deref for Speaker<'_> {
+    type Target = Plugin;
+
+    fn deref(&self) -> &Plugin {
+        // A removed child says nothing any more.
+        self.child
+            .as_deref()
+            .filter(|child| !child.removed.load(Ordering::Acquire))
+            .unwrap_or(self.called)
+    }
 }
 
 impl<'w, 'p> CallCtx<'w, 'p> {
@@ -50,7 +88,7 @@ impl<'w, 'p> CallCtx<'w, 'p> {
             handed: Handed(0),
             thread: false,
             command: false,
-            plugin,
+            plugin: Speaker::new(plugin),
             serial: next_serial(),
         }
     }
@@ -88,7 +126,7 @@ impl<'w, 'p> CallCtx<'w, 'p> {
             handed: Handed(0),
             thread: false,
             command: false,
-            plugin,
+            plugin: Speaker::new(plugin),
             serial: next_serial(),
         }
     }
@@ -433,10 +471,15 @@ impl std::ops::DerefMut for CtxRef<'_> {
 }
 
 impl Drop for CtxRef<'_> {
+    // Once in the program instead of in every host function.
+    #[inline(never)]
     fn drop(&mut self) {
         let addr = std::ptr::from_mut(&mut *self.ctx).addr();
         IN_USE.with_borrow_mut(|held| {
-            if let Some(i) = held.iter().rposition(|&(a, _)| a == addr) {
+            // Nearly always the last one.
+            if held.last().is_some_and(|&(a, _)| a == addr) {
+                held.pop();
+            } else if let Some(i) = held.iter().rposition(|&(a, _)| a == addr) {
                 held.remove(i);
             }
         });
@@ -453,15 +496,18 @@ impl Drop for CtxRef<'_> {
 /// a running callback of this thread.
 pub(crate) unsafe fn ctx<'a>(raw: *mut abi::Context) -> Option<CtxRef<'a>> {
     let addr = raw.addr();
-    if raw.is_null()
-        || !LIVE.with_borrow(|live| live.iter().any(|&(a, _)| a.addr() == addr))
-        || IN_USE.with_borrow(|held| held.iter().any(|&(a, _)| a == addr))
-    {
+    if raw.is_null() || !LIVE.with_borrow(|live| live.iter().any(|&(a, _)| a.addr() == addr)) {
         return None;
     }
-    // SAFETY: guaranteed by the caller; no host function of this thread holds it.
-    let ctx = unsafe { raw.cast::<CallCtx<'a, 'a>>().as_mut() }?;
-    IN_USE.with_borrow_mut(|held| held.push((addr, Some(Caller::of(ctx.plugin, ctx.serial)))));
+    let ctx = IN_USE.with_borrow_mut(|held| {
+        if held.iter().any(|&(a, _)| a == addr) {
+            return None;
+        }
+        // SAFETY: guaranteed by the caller; no host function of this thread holds it.
+        let ctx = unsafe { raw.cast::<CallCtx<'a, 'a>>().as_mut() }?;
+        held.push((addr, Some(Caller::of(&ctx.plugin, ctx.serial))));
+        Some(ctx)
+    })?;
     let back = soulshale_handover::back();
     if back.was_taken()
         && let Some(world) = ctx.world.as_deref_mut()

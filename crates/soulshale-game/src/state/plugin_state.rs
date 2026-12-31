@@ -14,6 +14,10 @@ pub(crate) mod entity {
     pub struct PaperState {
         /// `LivingEntity.collides`: false, it neither pushes nor is pushed.
         pub collidable: bool,
+        /// A plugin's own say keeps the player from being pushed, whatever `collidable` is: the
+        /// result of [`Presence::says_pushed`](crate::state::presence::Presence::says_pushed)
+        /// for the pushes of its world.
+        pub unpushed: bool,
         /// The UUIDs of the entities it collides with against [`PaperState::collidable`]
         /// (`collidableExemptions`; only matters while collidable).
         pub exemptions: Vec<u128>,
@@ -36,6 +40,9 @@ pub(crate) mod entity {
         pub cart: CartMods,
         /// `Entity.noPhysics` a plugin set: a mob moves through blocks without collisions.
         pub no_physics: bool,
+        /// `Entity.persistentInvisibility` of a player (a mob has its own): it stays invisible
+        /// when its effects change.
+        pub invisible: bool,
         /// Paper's `setRiptiding`: the riptide spin flag (living flag 4) without a spin.
         pub riptide: bool,
         /// A fishing hook's wait times and lure angles.

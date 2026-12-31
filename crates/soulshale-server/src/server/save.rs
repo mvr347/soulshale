@@ -70,6 +70,11 @@ pub(super) struct AskedSaves {
 }
 
 impl WaitingSaves {
+    #[cfg(test)]
+    pub(super) fn waiting(&self) -> usize {
+        self.saves.len()
+    }
+
     /// Answers all of them at the stop, after the last save and before the server waits for a
     /// backup that is one of them.
     pub(super) fn answer(&mut self, saved: Result<(), NotSaved>) {
@@ -137,7 +142,9 @@ impl SaveDone {
         // Also when a chunk could not be saved: the others are published without it.
         if let Some(handle) = self.group.clone() {
             handle.run_global(move |server| {
-                server.publish_soon(Box::new(move |saved| self.finish(saved)));
+                // The rounds of large worlds took many ticks.
+                let data = Box::new(|worlds: &mut LentWorlds<'_>| worlds.save_all_data());
+                server.publish_soon(Some(data), Box::new(move |saved| self.finish(saved)));
             });
             return;
         }
@@ -206,11 +213,15 @@ impl Server {
     /// changed before. `then` receives the result after the chunk commits and small file writes.
     pub(crate) fn save_everything(&mut self, flush: bool, force: bool, then: Option<AfterSave>) {
         let skip_chunks = !force && !self.global.world.level.auto_save.load(Ordering::Relaxed);
-        self.global.systems.game.save(&self.global.world.level);
-        self.global.world.level.save();
-        self.level_saved = Some(self.tick_count / self.commit_ticks());
-        let loaded = self.loaded_worlds();
         let joint = self.global.world.level.writer().journal().is_some();
+        // The joint cut has them otherwise: a kill before it must not find newer scores than items.
+        if skip_chunks || !joint {
+            self.global.systems.game.save(&self.global.world.level);
+            self.global.world.level.save();
+            self.level_saved = Some(self.tick_count / self.commit_ticks());
+        }
+        let loaded = self.loaded_worlds();
+        let awaited = then.is_some();
         let done = Arc::new(SaveDone {
             group: (!skip_chunks && joint).then(|| self.handle()),
             taken: (!skip_chunks && !joint).then(|| Taken::now(&self.global, &loaded)),
@@ -229,6 +240,9 @@ impl Server {
                 Box::new(move |w| {
                     // The autosave writes the entities like a journal cut.
                     w.save_in_ticks(flush, skip_chunks, force);
+                    if awaited {
+                        w.level_mut().chunks.await_save_round();
+                    }
                     w.when_saved(Box::new(move |ok| done.world_saved(ok)));
                 }),
             );
@@ -247,23 +261,23 @@ impl Server {
         self.publish_for(done.map(WaitingSave::new).into_iter().collect());
     }
 
-    /// [`Server::publish_worlds`] that does not wait for a cut still being written: its turn
-    /// comes in a later tick then.
-    pub(super) fn publish_after_cut(&mut self, done: AfterSave) {
-        self.publish_when_free(WaitingSave::new(done));
-    }
-
-    /// [`Server::publish_worlds`], but not while a backup or the copy of a world may hold up the
-    /// previous cut for minutes: the ticks must not wait for it ([`Server::publish_after_cut`]).
-    pub(crate) fn publish_soon(&mut self, done: AfterSave) {
+    /// [`Server::publish_worlds`] that runs `at_cut` with the cut, but not while a backup or the
+    /// copy of a world may slow down the previous cut, which first copies the files it changes:
+    /// the ticks must not wait for it.
+    pub(crate) fn publish_soon(&mut self, at_cut: Option<AtCut>, done: AfterSave) {
+        let save = WaitingSave {
+            at_cut,
+            ..WaitingSave::new(done)
+        };
         if self.backup_running() || self.global.world.dimensions.copies_worlds() {
-            self.publish_after_cut(done);
+            self.publish_when_free(save);
         } else {
-            self.publish_worlds(Some(done));
+            self.publish_for(vec![save]);
         }
     }
 
-    /// [`Server::publish_after_cut`] that runs `at_cut` with the cut.
+    /// [`Server::publish_worlds`] that runs `at_cut` with the cut and does not wait for one still
+    /// being written: its turn comes in a later tick then.
     pub(crate) fn publish_with(&mut self, at_cut: AtCut, done: AfterSave) {
         self.publish_when_free(WaitingSave {
             at_cut: Some(at_cut),

@@ -300,7 +300,14 @@ pub(crate) fn item_damage(
     amount: i32,
     infinite: bool,
 ) -> i32 {
-    let n = crate::durability::change(env.data, stack, amount, infinite, env.random);
+    let n = crate::durability::change(
+        env.data,
+        stack,
+        amount,
+        infinite,
+        &crate::loot::EffectLevel::item(env.level),
+        env.random,
+    );
     if !env.hooks.wants(EventKind::ItemDamage)
         || !crate::durability::fires_damage_event(stack, amount, infinite)
     {
@@ -390,29 +397,6 @@ pub(super) fn fire_stats(entity: &mut EntityMut<'_>, player: &mut PlayerData, en
         events.fire(hooks, world, uuid);
     });
     player.stats.apply_new(events);
-}
-
-/// The player leaves its world ([`crate::state::Entities::despawn_player`]): the ids of the
-/// entities it remembers there may belong to others in the next world. Its attackers stay
-/// remembered by UUID (`EntityReference`) and are found again where the player is
-/// ([`forget_last_hurt_by_mob`]). `lastHurtMob` and the spear's hits only matter to entities
-/// that see the player (pets, the spear's targets), so they are forgotten.
-pub fn left_world(s: &mut crate::state::survival::player::Survival, store: &EntityStore) {
-    let uuid_of = |by: Option<EntityId>| by.and_then(|by| store.get(by)).map(|e| e.uuid());
-    if let Some((by, _)) = &mut s.last_hurt_by_mob {
-        if s.last_hurt_by_mob_uuid == 0 {
-            s.last_hurt_by_mob_uuid = uuid_of(*by).unwrap_or(0);
-        }
-        *by = None;
-    }
-    if let Some((by, _)) = &mut s.last_hurt_by_player {
-        if s.last_hurt_by_player_uuid == 0 {
-            s.last_hurt_by_player_uuid = uuid_of(*by).unwrap_or(0);
-        }
-        *by = None;
-    }
-    s.last_hurt_mob = None;
-    s.stabbed.clear();
 }
 
 /// The id in `store` of an attacker remembered as `by` with `uuid`: `by` while it is still

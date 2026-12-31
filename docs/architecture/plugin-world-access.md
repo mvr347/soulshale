@@ -743,5 +743,8 @@ WebAssembly alike. `soulshale.scheduler` 1.2 appends `thread_ctx(plugin)`: the c
 code that runs on a thread outside every callback (its own threads and executors, network
 threads, async events). It owns no world, so every owner-bound call through it goes the H way;
 it stays valid on its thread until the thread ends. A null context stays `WRONG_PHASE`: the host
-cannot tell the plugin. The Rust SDK and the plugin docs drop the advice to reschedule after
+cannot tell the plugin. A plugin that hosts others runs their `enable` and `disable` in callbacks of
+its own: `soulshale.hosting` 1.9 `speak_for(ctx, child)` makes the calls through that context count for
+the child (`context::Speaker`), so the names it stores, its handles, tickets and limits are its own,
+while the callback keeps its worlds. The Rust SDK and the plugin docs drop the advice to reschedule after
 `WRONG_OWNER`.

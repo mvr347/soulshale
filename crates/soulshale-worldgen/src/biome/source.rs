@@ -23,6 +23,7 @@ use super::climate::{
 };
 use super::preset::Preset;
 use crate::Error;
+use crate::anchor::codec_int;
 use crate::density::{Program, SamplerContext};
 use crate::proto::ProtoChunk;
 use crate::volume::DensityVolume;
@@ -157,13 +158,14 @@ impl BiomeSource {
                 if biomes.is_empty() {
                     return Err(Error::new("checkerboard biome source: no biomes"));
                 }
-                let scale = json.get("scale").map_or(Some(2), Value::as_u64);
+                let scale = json.get("scale").map_or(Some(2), codec_int);
                 let scale = scale
+                    .and_then(|s| u32::try_from(s).ok())
                     .filter(|s| *s <= 62)
                     .ok_or_else(|| Error::new("checkerboard biome source: scale not in 0..=62"))?;
                 Ok(Self::Checkerboard {
                     biomes,
-                    shift: scale as u32 + 2,
+                    shift: scale + 2,
                 })
             }
             other => Err(Error::new(format!("unsupported biome source {other}"))),
@@ -414,23 +416,27 @@ impl BiomeSource {
 /// The preset of a `preset` field: a parameter list registry id or an inline
 /// `{"preset": ...}` (`MultiNoiseBiomeSourceParameterList.CODEC`).
 fn preset_of(json: &Value, packs: &LoadedPacks) -> Result<Preset, Error> {
-    let inline;
-    let entry = match json {
-        Value::String(id) => {
-            let entry = packs
-                .registry(PARAMETER_LIST_REGISTRY)
-                .and_then(|r| r.get(id))
-                .ok_or_else(|| Error::new(format!("unknown parameter list {id}")))?;
-            inline = serde_json::from_str::<Value>(entry.json.get())
-                .map_err(|e| Error::new(format!("parameter list {id}: {e}")))?;
-            &inline
-        }
-        other => other,
+    let Value::String(id) = json else {
+        return inline_preset(json);
     };
-    let name = entry
+    let entry = packs
+        .registry(PARAMETER_LIST_REGISTRY)
+        .and_then(|r| r.get(id))
+        .ok_or_else(|| Error::new(format!("unknown parameter list {id}")))?;
+    serde_json::from_str::<Value>(entry.json.get())
+        .map_err(Error::from)
+        .and_then(|json| inline_preset(&json))
+        .map_err(|e| {
+            e.of_entry(PARAMETER_LIST_REGISTRY, id)
+                .within(format_args!("parameter list {id}"))
+        })
+}
+
+fn inline_preset(json: &Value) -> Result<Preset, Error> {
+    let name = json
         .get("preset")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("parameter list: preset missing"))?;
+        .ok_or_else(|| Error::new("preset missing"))?;
     Preset::by_id(name).ok_or_else(|| Error::new(format!("Unknown preset: {name}")))
 }
 

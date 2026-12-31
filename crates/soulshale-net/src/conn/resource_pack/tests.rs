@@ -8,7 +8,9 @@ use soulshale_protocol::packets::handshake::Intent;
 use soulshale_protocol::sets::{ClientboundConfiguration, ServerboundPlay};
 
 use super::*;
-use crate::{Arrivals, ConfigurationData, ConfigureHook, ConfigureRequest, NetConfig, Network};
+use crate::{
+    Arrivals, ConfigurationData, ConfigureHook, ConfigureRequest, Cut, NetConfig, Network,
+};
 
 fn pack(id: u128, url: &str, required: bool) -> ResourcePackInfo {
     ResourcePackInfo {
@@ -253,6 +255,7 @@ fn the_game_decides_about_kicks_in_play() {
         bind: ([127, 0, 0, 1], 0).into(),
         online_mode: false,
         keepalive_interval: interval,
+        keepalive_timeout: interval,
         resource_pack: Some(pack(1, "https://example.com/own.zip", true)),
         kick_hook: Some(Arc::<Game>::clone(&game)),
         ..NetConfig::default()
@@ -324,20 +327,33 @@ fn the_game_decides_about_kicks_in_play() {
     assert!(!joined.outbound.is_closed(), "the game keeps the player");
     // Now it is silent.
     assert!(ends(&joined.outbound));
+    assert_eq!(joined.outbound.cut(), Some(Cut::Silent));
 
     // Nobody listens: the connection kicks by itself.
     game.takes.store(false, Ordering::Relaxed);
     let (mut client, joined) = play();
     client.send(&decline).expect("send");
     assert!(ends(&joined.outbound));
+    assert_eq!(
+        joined.outbound.cut(),
+        Some(Cut::Kicked(Box::new(Component::translatable(
+            "multiplayer.requiredTexturePrompt.disconnect",
+            vec![]
+        ))))
+    );
     let (mut client, joined) = play();
     client.send(&unasked).expect("send");
     assert!(ends(&joined.outbound));
     let (mut client, joined) = play();
     client.send(&bad_mods).expect("send");
     assert!(ends(&joined.outbound));
+    assert_eq!(
+        joined.outbound.cut(),
+        Some(Cut::Kicked(Box::new(crate::conn::invalid_packet())))
+    );
     let (mut client, joined) = play();
     ticks(&mut client, interval * 4);
     assert!(joined.outbound.is_closed());
+    assert_eq!(joined.outbound.cut(), Some(Cut::Unanswered));
     network.shutdown();
 }

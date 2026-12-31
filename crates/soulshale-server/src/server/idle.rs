@@ -3,7 +3,7 @@
 
 use super::Server;
 use crate::global::Global;
-use crate::world::ServerWorld;
+use crate::world::{ServerWorld, WorldId};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -14,8 +14,8 @@ const EMPTY_RELEASE_SETTLE_TICKS: u32 = 100;
 /// (`performance.memory.release-when-empty`): the start's world generation is over by then.
 pub(super) const START_RELEASE_TICKS: u64 = 40;
 /// Empty ticks (paused ones too) after a server-list ping without a join during which an empty
-/// server does not release its memory again: clients refresh the list every few minutes, and
-/// every release would make the next ping read the advancements and build the spawn generator
+/// server keeps what a join needs, the advancements and the spawn world's generator: clients
+/// refresh the list every few minutes, and every release would make the next ping build them
 /// again.
 const HINT_HOLD_TICKS: u64 = 5 * 60 * 20;
 
@@ -109,7 +109,7 @@ impl Server {
             .plugin
             .plugin_chunk_work
             .swap(false, Ordering::Relaxed);
-        if self.global.roster.players.count() == 0
+        if self.global.roster.players.taken() == 0
             && !self.global.ticking.tick_rate().is_sprinting()
             && !plugin_work
         {
@@ -118,6 +118,14 @@ impl Server {
             self.empty_ticks = 0;
             self.worlds_used();
         }
+    }
+
+    /// Whether someone is watching the server list: what a join needs then stays instead of
+    /// being built again after every ping. Counted in empty ticks: the tick count stands while
+    /// the server is paused, so a ping just before the pause would keep it for the whole pause.
+    fn join_expected(&self) -> bool {
+        self.last_join_hint
+            .is_some_and(|hint| self.empty_ticks.saturating_sub(hint) < HINT_HOLD_TICKS)
     }
 
     /// `performance.memory.release-when-empty`: after that time without players (and again
@@ -134,8 +142,10 @@ impl Server {
         if self.memory_settle_ticks > 0 {
             self.memory_settle_ticks -= 1;
             if self.memory_settle_ticks == 0 {
-                // On this thread: nobody is online to notice, and the workers stay untouched.
-                self.budget.release_idle_memory();
+                let budget = std::sync::Arc::clone(&self.budget);
+                let join_expected = self.join_expected();
+                let writer = self.global.world.level.writer();
+                writer.submit_aside(move || budget.release_idle_memory(join_expected));
             }
         }
         let Some(seconds) = self.config.server.memory.release_when_empty.get() else {
@@ -147,33 +157,26 @@ impl Server {
         if !after_start && !self.empty_ticks.is_multiple_of(u64::from(seconds) * 20) {
             return;
         }
-        // Before the release, so what it frees is not filled up to huge pages again; also while
-        // pings hold the release back, as nothing a join needs depends on them.
+        // Before the release, so what it frees is not filled up to huge pages again.
         self.budget.huge_pages().set_idle(true);
-        // Counted in empty ticks: the tick count stands while the server is paused, so a ping
-        // just before the pause would hold the release back for the whole pause.
-        if self
-            .last_join_hint
-            .is_some_and(|hint| self.empty_ticks.saturating_sub(hint) < HINT_HOLD_TICKS)
-        {
-            // Someone is watching the server list: keep what a join needs instead of building
-            // it again after every ping.
-            return;
-        }
+        let watched = self.join_expected();
         log::debug!("Server empty: releasing memory");
         self.global.world.templates.trim();
-        self.global.systems.game.release_advancements();
+        if !watched {
+            self.global.systems.game.release_advancements();
+        }
         soulshale_datapack::files::release_index();
         self.compute.release_memory();
         let keep_generators = self.budget.keeps_rebuildable();
         for id in self.loaded_worlds() {
+            let keep = keep_generators || (watched && id == WorldId(0));
             self.run_in_world(
                 id,
-                Box::new(move |w: &mut ServerWorld| w.release_memory(keep_generators)),
+                Box::new(move |w: &mut ServerWorld| w.release_memory(keep)),
             );
         }
         self.memory_settle_ticks = EMPTY_RELEASE_SETTLE_TICKS;
-        self.generators_released = !keep_generators;
+        self.generators_released |= !keep_generators;
     }
 }
 

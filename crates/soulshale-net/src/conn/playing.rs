@@ -1,7 +1,8 @@
 //! The play read loop, and the way back to configuration when the world sends the player there
 //! (Vanilla's `switchToConfig`).
 
-use super::{Conn, End, Result, exceeded_rate, kick};
+use super::{Conn, End, Result, exceeded_rate, invalid_packet, kick};
+use crate::Cut;
 use crate::outbound::Session;
 use crate::player::{Injected, Joined};
 use soulshale_protocol::State;
@@ -109,9 +110,31 @@ impl Conn {
                 ServerboundPlay::ResourcePack(play::serverbound::ResourcePack { id, action });
             self.queue(&tx, &session, Inbound { seq, packet }).await?;
         }
+        let end = self.play_packets(&tx, &session, client_info).await;
+        // Said while `tx` lives: the world sees the end once it is dropped.
+        match &end {
+            // The other kicks told the game themselves, which counts first.
+            Err(End::Kick(reason)) => self.out.set_cut(Cut::Flooded(reason.clone())),
+            Err(End::Protocol(_)) => {
+                self.out
+                    .set_cut(Cut::Unreadable(Box::new(invalid_packet())));
+            }
+            Err(End::Closed(Some(_))) => self.out.set_cut(Cut::Failed),
+            _ => {}
+        }
+        end
+    }
+
+    /// Handles the player's packets until its play session or the connection ends.
+    async fn play_packets(
+        &mut self,
+        tx: &InboundSender,
+        session: &Session,
+        client_info: ClientInfo,
+    ) -> Result<ClientInfo> {
         loop {
             let Some(packet) = self
-                .recv_or_released(ServerboundPlay::decode, Some(&tx))
+                .recv_or_released(ServerboundPlay::decode, Some(tx))
                 .await?
             else {
                 continue;
@@ -127,9 +150,7 @@ impl Conn {
                         self.session = None;
                         return Ok(client_info);
                     }
-                    ServerboundPlay::KeepAlive(k)
-                        if self.keepalive.pending.is_some_and(|(id, _)| id == k.id) =>
-                    {
+                    ServerboundPlay::KeepAlive(k) if self.keepalive.awaits(k.id) => {
                         self.keepalive_answer(k.id)?;
                     }
                     _ => {}
@@ -151,6 +172,7 @@ impl Conn {
                         // Paper's reason; without a plugin that listens, Vanilla's.
                         let reason = Component::text("Invalid custom payload payload!");
                         if !self.game_kicks(&reason, crate::KickCause::InvalidPayload) {
+                            self.out.kicked(&invalid_packet());
                             return Err(e.into());
                         }
                     }
@@ -162,7 +184,7 @@ impl Conn {
                         self.resource_pack_answer(p.id, p.action)?;
                     }
                     let seq = soulshale_platform::time::monotonic_nanos();
-                    self.queue(&tx, &session, Inbound { seq, packet }).await?;
+                    self.queue(tx, session, Inbound { seq, packet }).await?;
                 }
             }
         }

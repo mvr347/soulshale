@@ -21,6 +21,7 @@ use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::goals::with_mob;
 use super::player_props::any_entity;
+use super::pushing;
 use super::{PluginWorld, ReadWorld};
 
 type Result<T> = std::result::Result<T, i32>;
@@ -31,7 +32,7 @@ const MAX_DISTANCE: i32 = 32;
 const KILLER_MEMORY: i32 = 100;
 
 pub(super) fn ours(p: u32) -> bool {
-    (prop::SPAWN_REASON..=prop::HOOK_MAX_LURE_TIME).contains(&p)
+    pushing::ours(p) || (prop::SPAWN_REASON..=prop::HOOK_MAX_LURE_TIME).contains(&p)
 }
 
 pub(super) fn value(tag: u32) -> Value {
@@ -195,6 +196,9 @@ pub(super) fn get(w: &impl ReadWorld, entity: u128, p: u32) -> Option<Result<Val
 }
 
 fn read(w: &impl ReadWorld, entity: u128, p: u32) -> Result<Value> {
+    if pushing::ours(p) {
+        return pushing::get(w, entity, p);
+    }
     let ents = w.entities()?;
     let id = any_entity(ents, entity)?;
     if p == prop::JUMPING
@@ -419,6 +423,7 @@ fn read_player(
 pub(super) fn set(w: &mut PluginWorld<'_>, entity: u128, p: u32, v: &Value) -> Option<Result<()>> {
     (ours(p) && needs_world(w.0.entities(), entity, p)).then(|| match p {
         prop::DANCING | prop::DANCE_TICKS => piglin_dance(w, entity, p, v),
+        _ if pushing::ours(p) => pushing::set(w, entity, p, v),
         _ => write_distance(w, entity, p, v),
     })
 }
@@ -427,6 +432,7 @@ pub(super) fn set(w: &mut PluginWorld<'_>, entity: u128, p: u32, v: &Value) -> O
 fn needs_world(ents: &Entities, entity: u128, p: u32) -> bool {
     match p {
         prop::PLAYER_VIEW_DISTANCE | prop::PLAYER_SIMULATION_DISTANCE => true,
+        _ if pushing::ours(p) => true,
         prop::DANCING | prop::DANCE_TICKS => ents
             .store
             .by_uuid(entity)

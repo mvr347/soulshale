@@ -351,6 +351,14 @@ fn a_program_has_never_more_rights_than_its_plugin_gives() {
     for line in ["closed", "execute as @e run closed"] {
         assert!(!parses(server, line), "`{line}` with every node");
     }
+    let is_told = |why: &str| {
+        let is_why = |o: &ProgramOutput| matches!(o, ProgramOutput::Message { text, .. } if text.as_str().contains(why));
+        assert!(outputs().iter().any(is_why), "{why}: {:?}", outputs());
+    };
+    assert!(!parses(server, "closed"));
+    is_told("A program cannot run this command.");
+    run(server, "soulshale schedule run own");
+    is_told("A program cannot add, change or run tasks that run a command.");
     let is_agent = |senders: Vec<Sender>| {
         assert_eq!(senders.len(), 1);
         matches!(senders[0], Sender::Program(p) if p == agent)
@@ -362,6 +370,15 @@ fn a_program_has_never_more_rights_than_its_plugin_gives() {
         assert!(is_agent(opened()), "`{line}`");
         let text = |o: &ProgramOutput| matches!(o, ProgramOutput::Message { text, .. } if text.as_str() == "opened");
         assert!(outputs().iter().any(text), "its answer");
+    }
+    // The server's own answers, also those it gives in a later tick.
+    for (line, title) in [
+        ("soulshale status", "Status"),
+        ("soulshale memory", "Memory"),
+    ] {
+        assert_eq!(run(server, line).parsed, 1, "`{line}`");
+        let text = |o: &ProgramOutput| matches!(o, ProgramOutput::Message { text, .. } if text.as_str().contains(title));
+        assert!(outputs().iter().any(text), "`{line}`: {:?}", outputs());
     }
     // The layer's own nodes hide its commands from players only; nobody gives them.
     open(0, &["-openbukkit.command:layer"]);

@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 
 use soulshale_base::ChunkPos;
 use soulshale_base::hash::FxHashMap;
@@ -17,6 +17,7 @@ use soulshale_chunk::slots::{
     ChunkCodec, ChunkStatus, ChunkStore, CompletionTarget, DimensionId, Priority, RecordKey,
     StoreOp, Token,
 };
+use soulshale_platform::time::{Duration, Instant, now};
 
 use super::{
     ChunkSlots, Dead, Done, DoneSender, MAX_LEVEL, NOT_URGENT, SaveSettings, SavedCallback,
@@ -48,6 +49,8 @@ struct Encoding {
     moment: u32,
     /// A record could not be made: what the store gets is not all that was captured.
     failed: bool,
+    /// Its started jobs run at the normal priority ([`SavePipeline::await_saved`]).
+    awaited: bool,
 }
 
 impl Encoding {
@@ -59,6 +62,7 @@ impl Encoding {
             batch: Token(0),
             moment: 0,
             failed: false,
+            awaited: false,
         }
     }
 }
@@ -135,22 +139,94 @@ impl Drop for InFlight {
     }
 }
 
-/// A started encode job until a worker takes it. The pool may hold it twice, at its own
-/// priority and at a save point's ([`SavePipeline::submit_group`]): it runs once.
-type Waiting = Mutex<Option<(EncodeJob, InFlight)>>;
+/// A started encode job until its records are submitted. The pool may hold it several times, at
+/// its own priority, at a save point's ([`SavePipeline::submit_group`]) and as an awaited one
+/// ([`SavePipeline::await_saved`]): the first thread that takes it encodes it. If that one may
+/// lose its core ([`super::Executor::may_stall`]), a second one encodes it again after a while
+/// ([`SavePipeline::take_over`]). Whoever is done first submits the records, the other one's are
+/// dropped.
+struct Waiting {
+    taken: AtomicBool,
+    /// It was taken by a thread that may lose its core.
+    may_stall: AtomicBool,
+    /// A second thread took it over.
+    taken_over: AtomicBool,
+    /// Whoever sets it submits.
+    encoded: AtomicBool,
+    /// Until then. A thread at the normal priority never waits for this lock.
+    job: Mutex<Option<(Arc<EncodeJob>, InFlight)>>,
+}
 
-fn run_waiting(waiting: &Waiting) {
-    let job = waiting
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    if let Some((job, counted)) = job {
-        if !job.run() {
-            counted.0.failed.store(true, Ordering::Release);
+impl Waiting {
+    fn new(job: EncodeJob, counted: InFlight) -> Arc<Self> {
+        Arc::new(Waiting {
+            taken: AtomicBool::new(false),
+            may_stall: AtomicBool::new(false),
+            taken_over: AtomicBool::new(false),
+            encoded: AtomicBool::new(false),
+            job: Mutex::new(Some((Arc::new(job), counted))),
+        })
+    }
+
+    /// Runs the job unless a thread took it. With `take_over` also if that one may have lost its
+    /// core.
+    fn run(&self, stalls: fn() -> bool, take_over: bool) {
+        if !self.taken.swap(true, Ordering::AcqRel) {
+            self.may_stall.store(stalls(), Ordering::Release);
+        } else if !take_over
+            || !self.may_stall.load(Ordering::Acquire)
+            || self.encoded.load(Ordering::Acquire)
+            || self.taken_over.swap(true, Ordering::AcqRel)
+        {
+            return;
         }
-        drop(counted);
+        let job = match self.job.try_lock() {
+            Ok(slot) => slot.as_ref().map(|(job, _)| Arc::clone(job)),
+            Err(TryLockError::Poisoned(slot)) => {
+                let slot = slot.into_inner();
+                slot.as_ref().map(|(job, _)| Arc::clone(job))
+            }
+            // The other thread is taking or giving back the job at this moment.
+            Err(TryLockError::WouldBlock) => {
+                self.taken_over.store(false, Ordering::Release);
+                return;
+            }
+        };
+        let Some(job) = job else {
+            return;
+        };
+        let records = job.encode();
+        if self.encoded.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Submitted before it counts as ended, and without the lock.
+        let slot = self
+            .job
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let whole = job.submit(records);
+        if let Some((_, counted)) = slot {
+            if !whole {
+                counted.0.failed.store(true, Ordering::Release);
+            }
+            drop(counted);
+        }
     }
 }
+
+/// A started encode job, to be queued again ahead of others.
+struct Started {
+    job: Weak<Waiting>,
+    chunks: Box<[ChunkPos]>,
+    /// It was queued behind all generation and not brought forward yet.
+    behind: bool,
+    since: Instant,
+}
+
+/// How long a save somebody waits for leaves its encode jobs to the workers while the ticks go
+/// on. Only where other programs keep every core busy do they need longer.
+const LATE: Duration = Duration::from_secs(1);
 
 /// A save round: chunks changed before it started, captured from the ticks' remaining time.
 #[derive(Default)]
@@ -163,6 +239,9 @@ struct SaveRound {
     /// Somebody waits for the round (`save-all flush`): it takes more of each tick, and its
     /// encode jobs run before generation.
     prompt: bool,
+    /// Somebody waits for the round, which takes no more of the ticks for it
+    /// ([`super::Chunks::await_save_round`]).
+    awaited: bool,
 }
 
 /// Encoding, submitting and committing the saves of one world.
@@ -186,8 +265,12 @@ pub(super) struct SavePipeline {
     submit_order: Arc<Mutex<()>>,
     /// Encode jobs whose records are not submitted yet.
     encode_jobs: usize,
-    /// Those started behind all generation, for the next save point to bring forward.
-    behind: Vec<Weak<Waiting>>,
+    /// Those started, for the next save point or a wait for a chunk to bring forward.
+    started: Vec<Started>,
+    /// Since when somebody waits for all of them ([`SavePipeline::take_over`]).
+    waited_since: Option<Instant>,
+    /// Chunks somebody waits for, and until which tick ([`SavePipeline::await_saved`]).
+    awaited: FxHashMap<ChunkPos, u64>,
     /// Heap bytes of the unloaded chunks in `encoding` (their only copy).
     unloaded_bytes: usize,
     /// Bytes of the snapshots in the encode jobs whose records are not submitted yet, but for
@@ -242,7 +325,9 @@ impl SavePipeline {
             encoding: FxHashMap::default(),
             submit_order: Arc::default(),
             encode_jobs: 0,
-            behind: Vec::new(),
+            started: Vec::new(),
+            waited_since: None,
+            awaited: FxHashMap::default(),
             unloaded_bytes: 0,
             waiting_bytes: 0,
             unsaved_unloaded: Vec::new(),
@@ -284,26 +369,119 @@ impl SavePipeline {
     }
 
     fn start(&mut self, priority: u32, job: EncodeJob) {
-        let waiting = Arc::new(Mutex::new(Some((job, InFlight::new(&self.fence)))));
-        if priority != FIRST {
-            if self.behind.len() > 2 * self.encode_jobs + 64 {
-                self.behind.retain(|job| job.strong_count() > 0);
+        let chunks: Box<[ChunkPos]> = job.batch.iter().map(|s| s.chunk.pos).collect();
+        let awaited =
+            !self.awaited.is_empty() && chunks.iter().any(|pos| self.awaited.contains_key(pos));
+        for pos in &chunks {
+            if let Some(encoding) = self.encoding.get_mut(pos) {
+                encoding.awaited &= awaited;
             }
-            self.behind.push(Arc::downgrade(&waiting));
         }
-        self.slots
-            .executor
-            .spawn(priority, Box::new(move || run_waiting(&waiting)));
+        let waiting = Waiting::new(job, InFlight::new(&self.fence));
+        if self.started.len() > 2 * self.encode_jobs + 64 {
+            self.started.retain(|s| s.job.strong_count() > 0);
+        }
+        self.started.push(Started {
+            job: Arc::downgrade(&waiting),
+            chunks,
+            behind: priority != FIRST && !awaited,
+            since: now(),
+        });
+        let stalls = self.slots.executor.may_stall();
+        let run = Box::new(move || waiting.run(stalls, false));
+        if awaited {
+            self.slots.executor.spawn_awaited(FIRST, run);
+        } else {
+            self.slots.executor.spawn(priority, run);
+        }
     }
 
     /// Puts the started encode jobs no worker took yet ahead of generation.
     fn bring_forward(&mut self) {
-        for waiting in std::mem::take(&mut self.behind) {
-            if let Some(waiting) = waiting.upgrade() {
+        let stalls = self.slots.executor.may_stall();
+        self.started.retain_mut(|started| {
+            let Some(waiting) = started.job.upgrade() else {
+                return false;
+            };
+            if std::mem::take(&mut started.behind) {
                 self.slots
                     .executor
-                    .spawn(FIRST, Box::new(move || run_waiting(&waiting)));
+                    .spawn(FIRST, Box::new(move || waiting.run(stalls, false)));
             }
+            true
+        });
+    }
+
+    /// Somebody waits until tick `until` for the store to have the last state of `chunks`: their
+    /// encode jobs, those started already and those to come, run before generation and at the
+    /// normal OS priority ([`super::Executor::spawn_awaited`]).
+    pub(super) fn await_saved(&mut self, chunks: &[ChunkPos], until: u64) {
+        let mut waiting = false;
+        for &pos in chunks {
+            self.awaited.insert(pos, until);
+            if let Some(encoding) = self.encoding.get_mut(&pos) {
+                waiting |= !std::mem::replace(&mut encoding.awaited, true);
+            }
+        }
+        if !waiting {
+            return;
+        }
+        let stalls = self.slots.executor.may_stall();
+        for started in &mut self.started {
+            if !started.chunks.iter().any(|pos| chunks.contains(pos)) {
+                continue;
+            }
+            if let Some(waiting) = started.job.upgrade() {
+                started.behind = false;
+                self.slots
+                    .executor
+                    .spawn_awaited(FIRST, Box::new(move || waiting.run(stalls, false)));
+            }
+        }
+    }
+
+    /// Has the encode jobs somebody waits for run at the normal OS priority once they waited for
+    /// `after`: those no worker took, and those of a worker that may have lost its core
+    /// ([`Waiting`]). On a host whose cores other programs keep busy, a worker in the idle class
+    /// gets next to no CPU time, and one single job held up the save, and with it every later joint
+    /// save point, for half a minute. `blocked`: the owner itself waits.
+    pub(super) fn take_over(&mut self, after: Duration, blocked: bool) {
+        let all = blocked
+            || self.fence.holding()
+            || (self.round.as_ref()).is_some_and(|r| (r.awaited || r.prompt) && !r.light);
+        if self.started.is_empty() || !(all || !self.awaited.is_empty()) {
+            self.waited_since = None;
+            return;
+        }
+        let now = now();
+        let since = *self.waited_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < after {
+            return;
+        }
+        let stalls = self.slots.executor.may_stall();
+        let (awaited, executor) = (&self.awaited, &self.slots.executor);
+        self.started.retain_mut(|started| {
+            let Some(waiting) = started.job.upgrade() else {
+                return false;
+            };
+            if waiting.encoded.load(Ordering::Acquire) {
+                return false;
+            }
+            let wanted = all || started.chunks.iter().any(|pos| awaited.contains_key(pos));
+            if wanted && now.saturating_duration_since(started.since) >= after {
+                // Looked at again after the same time.
+                started.since = now;
+                started.behind = false;
+                executor.spawn_awaited(FIRST, Box::new(move || waiting.run(stalls, true)));
+            }
+            true
+        });
+    }
+
+    /// Somebody waits for the running round ([`super::Chunks::await_save_round`]).
+    pub(super) fn await_round(&mut self) {
+        if let Some(round) = &mut self.round {
+            round.awaited = true;
         }
     }
 
@@ -312,7 +490,8 @@ impl SavePipeline {
     #[cfg(test)]
     pub(super) fn limit_waiting(&mut self, bytes: usize) -> (usize, usize) {
         self.settings.max_unsaved_unloaded = bytes;
-        (self.waiting_bytes, self.behind.len())
+        let behind = self.started.iter().filter(|s| s.behind).count();
+        (self.waiting_bytes, behind)
     }
 
     /// The version of a chunk being saved, which a load must take.
@@ -472,7 +651,9 @@ impl SavePipeline {
     /// Seals and commits the round once every chunk is captured and submitted; else commits
     /// the saves of unloaded chunks every commit interval.
     pub(super) fn seal(&mut self, tick: u64) {
+        self.awaited.retain(|_, until| *until > tick);
         self.release_held();
+        self.take_over(LATE, false);
         let sealed = self
             .round
             .as_ref()
@@ -759,6 +940,15 @@ struct EncodeJob {
     token: Token,
 }
 
+/// What an [`EncodeJob`] made of its snapshots.
+struct Records<'a> {
+    /// With the place that says which job wrote the record last.
+    ops: Vec<(&'a AtomicU64, StoreOp)>,
+    errors: Vec<(ChunkPos, io::Error)>,
+    /// The parts to save again.
+    failed: Vec<Snapshot>,
+}
+
 /// Runs an encoder; a panic in it is an error of its chunk, and the job goes on.
 fn attempt<T>(encode: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode))
@@ -766,27 +956,25 @@ fn attempt<T>(encode: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
 }
 
 impl EncodeJob {
-    /// Encodes and submits; whether every record could be.
-    fn run(self) -> bool {
+    /// Whether a newer job submitted the record.
+    fn newer(&self, written: &AtomicU64) -> bool {
+        written.load(Ordering::Relaxed) > self.token.0
+    }
+
+    /// Makes the records; changes nothing.
+    fn encode(&self) -> Records<'_> {
         let EncodeJob {
             batch,
             submitted,
-            round,
-            bytes,
-            order,
             codec,
-            store,
-            dimension,
-            tx,
-            inbox,
-            token,
+            ..
         } = self;
-        let seq = token.0;
-        let newer = |written: &AtomicU64| written.load(Ordering::Relaxed) > seq;
+        let dimension = self.dimension;
+        let newer = |written: &AtomicU64| self.newer(written);
         let mut ops = Vec::with_capacity(batch.len());
         let mut errors = Vec::new();
         let mut failed = Vec::new();
-        for (snapshot, written) in batch.iter().zip(&submitted) {
+        for (snapshot, written) in batch.iter().zip(submitted) {
             let chunk = &snapshot.chunk;
             let mut retry = Snapshot {
                 chunk: Arc::clone(chunk),
@@ -848,27 +1036,42 @@ impl EncodeJob {
                 failed.push(retry);
             }
         }
+        Records {
+            ops,
+            errors,
+            failed,
+        }
+    }
+
+    /// Submits the records; whether every one could be made.
+    fn submit(&self, records: Records<'_>) -> bool {
+        let Records {
+            ops,
+            errors,
+            failed,
+        } = records;
         if !ops.is_empty() {
             // A newer snapshot's job may have run first (it went first above the limit, or
             // ran on another worker): its records stay.
-            let _order = order.lock().unwrap_or_else(PoisonError::into_inner);
+            let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
             let ops: Vec<StoreOp> = ops
                 .into_iter()
-                .filter(|(written, _)| !newer(written))
+                .filter(|(written, _)| !self.newer(written))
                 .map(|(written, op)| {
-                    written.store(seq, Ordering::Relaxed);
+                    written.store(self.token.0, Ordering::Relaxed);
                     op
                 })
                 .collect();
             if !ops.is_empty() {
-                store.submit(token, ops, Priority::Background, inbox);
+                let to = self.inbox.clone();
+                (self.store).submit(self.token, ops, Priority::Background, to);
             }
         }
         let whole = errors.is_empty();
-        tx.send(Done::Encoded {
-            round,
-            bytes,
-            chunks: batch,
+        self.tx.send(Done::Encoded {
+            round: self.round,
+            bytes: self.bytes,
+            chunks: self.batch.clone(),
             errors,
             failed,
         });

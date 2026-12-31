@@ -73,6 +73,7 @@ pub use soulshale_world::entity::Dimensions;
 mod tick_access;
 mod world_action;
 
+pub use crate::state::entities::riding::root_vehicle;
 pub use crate::state::mob::boss::dragon::fight::FightSlot;
 pub use activation::{
     Activation, ActivationSettings, Decision, Dynamic, WakeUp, age as activation_age,
@@ -156,7 +157,7 @@ pub use fam::village::trader::spawner::{
     TraderData, TraderInput, TraderSpawner, tick as spawner_tick,
 };
 pub use fam::village::villager::{
-    start_sleeping, stop_sleeping, vs as villager_vs, vs_mut as villager_vs_mut,
+    start_sleeping, stop_sleeping, villager_data_of, vs as villager_vs, vs_mut as villager_vs_mut,
 };
 pub use fam::wildlife::bee::enter_hive;
 pub use fam::wildlife::ender_pearl::{
@@ -367,6 +368,7 @@ impl MobData {
             random: LegacyRandom::new(seed),
             attrs,
             health,
+            recorded: false,
             tick_count: 0,
             hurt_time: 0,
             damage_cooldown: 0,
@@ -496,9 +498,7 @@ impl MobData {
                 let egg_time = mob.random.next_int_bounded(6000) + 6000;
                 fam::classic::chicken_mut(&mut mob).egg_time = egg_time;
             }
-            Kind::Rabbit => {
-                let _ = mob.random.next_int_bounded(40);
-            }
+            Kind::Rabbit => _ = mob.random.next_int_bounded(40),
             // `Guardian`: `clientSideTailAnimation = random.nextFloat()`.
             Kind::Guardian | Kind::ElderGuardian => {
                 let _ = mob.random.next_float();
@@ -568,6 +568,17 @@ impl MobData {
     /// `isAlive`.
     pub fn is_alive(&self) -> bool {
         !self.removed && self.health > 0.0
+    }
+
+    /// Whether the mob died or lives again since its chunk's record was last written
+    /// (`#[cut(presence)]`).
+    pub(crate) fn cut_presence_changed(&self) -> bool {
+        self.recorded != self.is_alive()
+    }
+
+    /// The record is written: with the mob while it lives, without it once it is dying.
+    pub(crate) fn cut_presence_written(&mut self) {
+        self.recorded = self.is_alive();
     }
 
     /// `isOnFire` on the server: burning ticks left.
@@ -932,15 +943,6 @@ pub fn controlled_mob_vehicle(
 ) -> Option<EntityId> {
     let vehicle = ents.vehicle_of(id)?;
     (controlling_mob_passenger(data, ents, vehicle) == Some(id)).then_some(vehicle)
-}
-
-/// `getRootVehicle`: the lowest vehicle under `id`, or `id` itself.
-pub fn root_vehicle(ents: &Entities, id: EntityId) -> EntityId {
-    let mut root = id;
-    while let Some(v) = ents.vehicle_of(root) {
-        root = v;
-    }
-    root
 }
 
 /// The end of the [`controlled_mob_vehicle`] chain from `id` (`getNavigation` recurses).

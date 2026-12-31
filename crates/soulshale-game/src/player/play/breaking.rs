@@ -2,9 +2,9 @@
 
 use super::super::sink::PacketSink;
 use super::{
-    Digging, FAST_BREAK_GRACE_TICKS, LevelRandom, LevelReader, PlayContext,
-    block_action_restricted, block_update, crack_state, destroy_progress, dig_events,
-    drop_resources, events_ids, is_double_plant, is_game_master_block, item_use, wear,
+    Digging, FAST_BREAK_GRACE_TICKS, LevelReader, PlayContext, block_action_restricted,
+    block_update, crack_state, destroy_progress, dig_events, drop_resources, events_ids,
+    is_double_plant, is_game_master_block, item_use, wear,
 };
 use crate::block::place;
 use crate::item;
@@ -17,6 +17,7 @@ use soulshale_base::jcast;
 use soulshale_data::block::{BlockKind, BlockState, flags as block_flags};
 use soulshale_protocol::packets::play::serverbound::{DigAction, Hand};
 use wear::break_event_stack;
+use wear::durability_change;
 use wear::equipment_broken;
 use wear::item_break_event;
 use wear::item_damage_event;
@@ -159,82 +160,15 @@ impl Digging {
         }
         if pos.y > ctx.level.max_y() {
             block_update(sink, ctx.level, pos);
+            if action == DigAction::StartDestroyBlock {
+                self.start_refused(ctx, pos, sink);
+            }
             return;
         }
         match action {
             DigAction::StartDestroyBlock => {
-                if (ctx.spawn_protected)(pos) {
-                    spawn_protection_message(sink, pos);
-                    return;
-                }
-                if !ctx.level.within_border(pos) {
-                    block_update(sink, ctx.level, pos);
-                    return;
-                }
-                if !ctx.level.is_loaded(pos) {
-                    block_update(sink, ctx.level, pos);
-                    return;
-                }
-                // Bukkit's `PlayerInteractEvent` `LEFT_CLICK_BLOCK`: a cancelled hit leaves
-                // the block as it is and corrects the client.
-                let click = ctx.interact_event(
-                    crate::hooks::codes::interact::LEFT_CLICK_BLOCK,
-                    Hand::MainHand,
-                    Some((pos, u32::from(direction % 6), ctx.level.block(pos), None)),
-                    crate::hooks::Click::default(),
-                );
-                if click.refuses_block() {
-                    block_update(sink, ctx.level, pos);
-                    return;
-                }
-                if ctx.actor.creative() {
-                    Self::destroy_and_ack(ctx, pos, sink);
-                    return;
-                }
-                if block_action_restricted(ctx, pos) {
-                    block_update(sink, ctx.level, pos);
-                    return;
-                }
-                self.destroy_progress_start = self.game_ticks;
-                let state = ctx.level.block(pos);
-                let mut progress = 1.0;
-                if !state.is_air() {
-                    self.hit_block = Some((pos, state));
-                    if let Some(player) = ctx.actor.entity
-                        && let Some(level) = ctx.level.level_mut()
-                    {
-                        level.attack_block(pos, player);
-                    }
-                    progress = destroy_progress(ctx, state);
-                    // A plugin refused the item: the block is hit, but not dug.
-                    if click.refuses_item() {
-                        block_update(sink, ctx.level, pos);
-                        return;
-                    }
-                    let Some(p) = dig_events::damage(ctx, pos, direction, progress) else {
-                        block_update(sink, ctx.level, pos);
-                        return;
-                    };
-                    progress = p;
-                }
-                if !state.is_air() && progress >= 1.0 {
-                    Self::destroy_and_ack(ctx, pos, sink);
-                } else {
-                    // Its loot drops when it breaks, which waits for no search.
-                    if let Some(level) = ctx.level.level_mut() {
-                        crate::block::chest_loot::ready(level, pos, None);
-                    }
-                    if self.is_destroying
-                        && let Some(old) = self.destroy_pos
-                    {
-                        block_update(sink, ctx.level, old);
-                    }
-                    self.is_destroying = true;
-                    self.destroy_pos = Some(pos);
-                    self.destroy_direction = direction % 6;
-                    let crack = crack_state(progress);
-                    ctx.level.destroy_progress(ctx.actor.network_id, pos, crack);
-                    self.last_sent_state = crack;
+                if !self.start(ctx, pos, direction, sink) {
+                    self.start_refused(ctx, pos, sink);
                 }
             }
             DigAction::ChangeDestroyDirection => self.destroy_direction = direction % 6,
@@ -282,6 +216,113 @@ impl Digging {
             }
             DigAction::AbortDestroyBlock => self.abort(ctx, pos),
             _ => {}
+        }
+    }
+
+    /// `START_DESTROY_BLOCK`: false when the start is refused, by the rules or by a plugin.
+    fn start(
+        &mut self,
+        ctx: &mut PlayContext<'_>,
+        pos: BlockPos,
+        direction: u8,
+        sink: &dyn PacketSink,
+    ) -> bool {
+        if (ctx.spawn_protected)(pos) {
+            spawn_protection_message(sink, pos);
+            return false;
+        }
+        if !ctx.level.within_border(pos) {
+            block_update(sink, ctx.level, pos);
+            return false;
+        }
+        if !ctx.level.is_loaded(pos) {
+            block_update(sink, ctx.level, pos);
+            return false;
+        }
+        // Bukkit's `PlayerInteractEvent` `LEFT_CLICK_BLOCK`: a cancelled hit leaves
+        // the block as it is and corrects the client.
+        let click = ctx.interact_event(
+            crate::hooks::codes::interact::LEFT_CLICK_BLOCK,
+            Hand::MainHand,
+            Some((pos, u32::from(direction % 6), ctx.level.block(pos), None)),
+            crate::hooks::Click::default(),
+        );
+        if click.refuses_block() {
+            block_update(sink, ctx.level, pos);
+            return false;
+        }
+        if ctx.actor.creative() {
+            Self::destroy_and_ack(ctx, pos, sink);
+            return true;
+        }
+        if block_action_restricted(ctx, pos) {
+            block_update(sink, ctx.level, pos);
+            return false;
+        }
+        self.destroy_progress_start = self.game_ticks;
+        let state = ctx.level.block(pos);
+        let mut progress = 1.0;
+        if !state.is_air() {
+            self.hit_block = Some((pos, state));
+            if let Some(player) = ctx.actor.entity
+                && let Some(level) = ctx.level.level_mut()
+            {
+                level.attack_block(pos, player);
+            }
+            progress = destroy_progress(ctx, state);
+            // A plugin refused the item: the block is hit, but not dug.
+            if click.refuses_item() {
+                block_update(sink, ctx.level, pos);
+                return false;
+            }
+            let Some(p) = dig_events::damage(ctx, pos, direction, progress) else {
+                block_update(sink, ctx.level, pos);
+                return false;
+            };
+            progress = p;
+        }
+        if !state.is_air() && progress >= 1.0 {
+            Self::destroy_and_ack(ctx, pos, sink);
+        } else {
+            // Its loot drops when it breaks, which waits for no search.
+            if let Some(level) = ctx.level.level_mut() {
+                crate::block::chest_loot::ready(level, pos, None);
+            }
+            if self.is_destroying
+                && let Some(old) = self.destroy_pos
+            {
+                block_update(sink, ctx.level, old);
+            }
+            self.is_destroying = true;
+            self.destroy_pos = Some(pos);
+            self.destroy_direction = direction % 6;
+            let crack = crack_state(progress);
+            ctx.level.destroy_progress(ctx.actor.network_id, pos, crack);
+            self.last_sent_state = crack;
+        }
+        true
+    }
+
+    /// After a refused start at `pos` no earlier dig there can break the block any more, neither
+    /// with a stop nor as a delayed destroy: that takes a new start. A dig running elsewhere ends
+    /// like with an abort; the client may still go on with it later without a new start.
+    fn start_refused(&mut self, ctx: &mut PlayContext<'_>, pos: BlockPos, sink: &dyn PacketSink) {
+        if self.is_destroying
+            && let Some(old) = self.destroy_pos
+        {
+            self.abort(ctx, old);
+            self.last_sent_state = -1;
+            if old != pos {
+                block_update(sink, ctx.level, old);
+            }
+        }
+        if self.destroy_pos == Some(pos) {
+            self.destroy_pos = None;
+        }
+        if self.has_delayed_destroy && self.delayed_destroy_pos == pos {
+            self.has_delayed_destroy = false;
+            ctx.level.destroy_progress(ctx.actor.network_id, pos, -1);
+            self.last_sent_state = -1;
         }
     }
 
@@ -339,12 +380,12 @@ impl Digging {
             ctx.data.tools.damage_per_block(tool)
         };
         let infinite = ctx.actor.creative();
-        let amount = crate::durability::change(
-            Some(ctx.data),
+        let amount = durability_change(
+            &mut *ctx.level,
+            ctx.data,
             ctx.inventory.selected_item(),
             i32::try_from(damage).unwrap_or(i32::MAX),
             infinite,
-            &mut LevelRandom(&mut *ctx.level),
         );
         let tool = ctx.inventory.selected_item().clone();
         let amount = item_damage_event(
@@ -824,8 +865,11 @@ fn remove_block(
     }
     let player = ctx.actor.entity;
     let replacement = state.fluid_state().block_state();
+    let unseen = breaks_unseen(ctx, state);
     let changed = ctx.lend_level(|level| {
-        level.game_event(events_ids().block_destroy, pos, player, Some(state));
+        if !unseen {
+            level.game_event(events_ids().block_destroy, pos, player, Some(state));
+        }
         match level.level_mut() {
             Some(level) => level.remove_for_player(pos, replacement, &mut drops),
             None => level.set_block(pos, replacement, update::ALL),
@@ -1007,6 +1051,13 @@ fn player_will_destroy(
     state
 }
 
+/// Whether the players and mobs around notice nothing of the break: Paper's tripwire that keeps its
+/// state skips all of `Block.playerWillDestroy`.
+fn breaks_unseen(ctx: &PlayContext<'_>, state: BlockState) -> bool {
+    state.block() == soulshale_data::block::ids::TRIPWIRE
+        && (ctx.level.level()).is_some_and(|level| level.settings.kept_states.tripwire)
+}
+
 /// `playerWillDestroy`: the break particles, the other half of double blocks and the shulker
 /// box loot.
 fn will_destroy_effects(
@@ -1017,12 +1068,14 @@ fn will_destroy_effects(
 ) {
     // `playerWillDestroy`: break particles and sound for everyone else, and the other half
     // of double blocks.
-    ctx.level.level_event(
-        Some(ctx.actor.network_id),
-        events::PARTICLES_DESTROY_BLOCK,
-        pos,
-        i32::from(state.0),
-    );
+    if !breaks_unseen(ctx, state) {
+        ctx.level.level_event(
+            Some(ctx.actor.network_id),
+            events::PARTICLES_DESTROY_BLOCK,
+            pos,
+            i32::from(state.0),
+        );
+    }
     // `DoorBlock.playerWillDestroy`: also without the correct tool for drops the lower
     // half goes without dropping (`preventDropFromBottomPart`).
     let door = matches!(

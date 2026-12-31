@@ -46,6 +46,10 @@
 //! Full chunks carry their scheduled block and fluid ticks in the world's [`LevelTicks`] while
 //! they are live; they go back into the chunk when it is saved or unloaded. Simulation tickets
 //! (Vanilla's `SimulationChunkTracker`) decide which chunks tick.
+#[cfg(test)]
+mod area_tests;
+#[cfg(test)]
+mod awaited_save_tests;
 mod block_changes;
 mod cold;
 mod finished;
@@ -77,6 +81,8 @@ mod stall_tests;
 #[cfg(test)]
 mod standalone_tests;
 #[cfg(test)]
+mod start_tests;
+#[cfg(test)]
 mod step_tests;
 mod system;
 #[cfg(test)]
@@ -86,12 +92,15 @@ mod ticking_area_tests;
 #[cfg(test)]
 mod unsaveable_tests;
 mod view;
+mod waiting;
 mod waste;
 pub use block_changes::{BlockChangeMark, BlockChanges};
 pub use view::ChunkView;
 use view::full_blocks_in;
 pub use waste::{ChunkWaste, RELOAD_WINDOW_TICKS};
 mod access;
+mod area;
+pub use access::{MAX_RELIGHT_CHUNKS, RelightRefused};
 mod checkpoint;
 mod completion;
 mod reads;
@@ -101,6 +110,7 @@ mod tickets;
 
 use std::collections::VecDeque;
 
+pub use area::load_area;
 use cold::{Slot, ThawLog};
 use holders::Holders;
 pub use light_change::LightChange;
@@ -135,6 +145,7 @@ pub use levels::{
 use levels::{generation_ticket_level, visibility_of_level};
 
 use simulation::SimulationLevels;
+use waiting::Waiting;
 
 /// How long a synchronous load ([`Chunks::run_blocking`]) waits without any progress (no job
 /// finished, none dispatched, none run by the waiting thread) before it fails with an error:
@@ -165,7 +176,8 @@ pub trait Executor: Send + Sync {
     fn spawn(&self, priority: u32, job: Box<dyn FnOnce() + Send>);
 
     /// Queues a job a player waits for: a step or load of a chunk in an urgent area
-    /// ([`Chunks::set_urgent`]: a join's spawn, a traveller's destination). An executor whose
+    /// ([`Chunks::set_urgent`]: a join's spawn, a traveller's destination), or a save somebody
+    /// waits for ([`Chunks::await_stored`]). An executor whose
     /// workers run below the tick threads' OS priority may also run it at the normal priority,
     /// so it does not wait for cores that other processes keep busy.
     fn spawn_awaited(&self, priority: u32, job: Box<dyn FnOnce() + Send>) {
@@ -685,14 +697,10 @@ pub struct Chunks {
     game_time: i64,
     /// The level's sub-tick counter (`nextSubTickCount`).
     sub_tick: i64,
-    /// Live chunks with post-processing marks not handled yet, with the neighbour (index in
-    /// the 3 x 3 area) that was not full at their last check: it is checked first, so a chunk
-    /// still waiting costs one lookup.
-    post_process: Vec<(ChunkPos, u8)>,
+    /// Live chunks with post-processing marks not handled yet.
+    post_process: Waiting,
     /// Live chunks whose stored ticks wait for the chunk to tick (`startTickingChunk`).
-    unpack_ticks: Vec<ChunkPos>,
-    /// Whether a chunk became full or a level changed since [`Self::unpack_ticks`] was checked.
-    ticking_changed: bool,
+    unpack_ticks: Waiting,
     /// Moves on with every change that can change [`Chunks::is_block_ticking`] of a chunk
     /// ([`Chunks::ticking_epoch`]).
     ticking_epoch: u64,
@@ -744,6 +752,8 @@ pub struct Chunks {
     /// A synchronous load runs now ([`LoadWait`]): the chunks answer reads, no other
     /// synchronous load can start.
     loading: bool,
+    /// The chunks it waits for together ([`load_area`]).
+    area: area::Area,
     /// How long a synchronous load may wait without any progress before it gives up
     /// ([`STALL_LIMIT`]).
     stall_limit: Duration,
@@ -917,9 +927,8 @@ impl Chunks {
             fluid_ticks: LevelTicks::default(),
             game_time: 0,
             sub_tick: 0,
-            post_process: Vec::new(),
-            unpack_ticks: Vec::new(),
-            ticking_changed: false,
+            post_process: Waiting::default(),
+            unpack_ticks: Waiting::default(),
             ticking_epoch: 0,
             defer_ticking: false,
             generated: Vec::new(),
@@ -937,6 +946,7 @@ impl Chunks {
             sync_loads: SyncLoads::default(),
             off_tick: false,
             loading: false,
+            area: area::Area::default(),
             stall_limit: STALL_LIMIT,
             sync_loads_in_tick: false,
             waste: ChunkWaste::default(),
@@ -1350,7 +1360,7 @@ impl Chunks {
     pub fn is_idle(&self) -> bool {
         self.system.as_ref().is_none_or(|s| s.is_idle())
             && self.save.is_idle()
-            && (self.defer_ticking || !self.ticking_changed || self.unpack_ticks.is_empty())
+            && (self.defer_ticking || !self.unpack_ticks.is_due())
             && self.unload_candidates.is_empty()
             && self.visibility_changes.is_empty()
     }

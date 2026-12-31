@@ -80,7 +80,7 @@ fn start_release(
     trident::award_use(ents, player);
     let e = ents.store.get(player)?;
     let (uuid, pos) = (e.uuid(), e.pos());
-    let world = crate::hooks::HookWorld::split(env.level, ents);
+    let world = (env.level, &mut *ents).into();
     if !env
         .hooks
         .projectile_launch(world, uuid, names::entity_type::TRIDENT)
@@ -131,7 +131,7 @@ fn thrown(ents: &mut Entities, env: &mut Env<'_>, player: EntityId, i: usize, th
     // As on Paper, the one that flies is the one of before the launch and wears itself.
     let mut item = ents.missile(throw.id).map(|d| ItemStack::clone(&d.item));
     if !creative && let Some(item) = &mut item {
-        let points = trident::wear_of(ents, env, player, item);
+        let points = trident::wear_of(ents, env, player, (i, item));
         if let Some(p) = ents.player_mut(player) {
             trident::add_wear(&mut p.advancements, &mut p.stats, item, points);
         }

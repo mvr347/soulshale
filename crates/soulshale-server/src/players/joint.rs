@@ -21,8 +21,11 @@ pub(crate) enum JointInput {
     Join {
         uuid: u128,
         name: String,
-        /// It came back from configuration (no join message).
-        back: bool,
+        /// Its [`old_name`](super::old_name).
+        old_name: Option<String>,
+        address: String,
+        /// How long the restart took that it was kept through (no join message).
+        resumed: Option<std::time::Duration>,
     },
     /// A player's chat requests (chat messages, commands, plugin messages) in order.
     Requests(u128),
@@ -41,16 +44,26 @@ pub(crate) struct JointQueue {
 }
 
 /// Whether a plugin listens to the event of a chat request.
-fn listened(global: &Global, request: &ChatRequest) -> bool {
+fn listened(global: &Global, uuid: u128, request: &ChatRequest) -> bool {
     let plugins = &global.plugin.plugins;
     match request {
-        ChatRequest::Chat { .. } => plugins.wants(event::PLAYER_CHAT),
+        ChatRequest::Chat { .. } => crate::chat::waits_for_server(global, uuid),
         ChatRequest::Command { .. } => plugins.wants(event::PLAYER_COMMAND),
         ChatRequest::Admin(AdminRequest::PluginMessage { channel, .. }) => {
             plugins.wants_channel(channel)
         }
         _ => false,
     }
+}
+
+/// Whether players leave in the joint input phase only: a plugin listens to the quit event, or a
+/// command of another world may have changed the player and told so, while the change waits for
+/// this world's turn. No command runs beside that phase, so the server applies what waits and
+/// then saves the player with it.
+pub(crate) fn leaves_in_joint_phase(global: &Global) -> bool {
+    global.plugin.plugins.wants(event::PLAYER_LEAVE)
+        || global.ticking.side_by_side
+        || global.held_commands.waiting()
 }
 
 impl WorldPlayers {
@@ -96,7 +109,7 @@ impl WorldPlayers {
                     .chat
                     .requests
                     .iter()
-                    .any(|r| listened(global, r))
+                    .any(|r| listened(global, uuid, r))
             });
         if !joint {
             crate::chat::handle_requests(level, global, frame, id, world, &mut self.leaving);
@@ -116,9 +129,8 @@ impl WorldPlayers {
         }
     }
 
-    /// The player `id` leaves. Where a plugin listens to its quit event, that event runs in the
-    /// joint input phase with every world lent, then the player is saved and removed; outside
-    /// that phase it stays for the next tick's.
+    /// The player `id` leaves: in the joint input phase where it has to
+    /// ([`leaves_in_joint_phase`]), outside of which it stays for the next tick's, else now.
     pub(super) fn leave_now_or_joint(
         &mut self,
         level: &mut Level,
@@ -127,7 +139,7 @@ impl WorldPlayers {
         id: EntityId,
         how: Leave,
     ) {
-        if global.plugin.plugins.wants(event::PLAYER_LEAVE) {
+        if leaves_in_joint_phase(global) {
             if self.joint.active {
                 if let Some(uuid) = level.entities.store.get(id).map(|e| e.uuid()) {
                     self.queue_joint(JointInput::Leave(uuid, how));

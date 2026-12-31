@@ -212,12 +212,12 @@ impl Primer {
 
 /// Whether plugins let the TNT at `pos` prime (`TNT_PRIME`, Bukkit's `TNTPrimeEvent`). `true`
 /// when no plugin listens.
-pub fn may_prime(level: &Level, pos: BlockPos, primer: Primer) -> bool {
+pub fn may_prime(level: &mut Level, pos: BlockPos, primer: Primer) -> bool {
     let Some(hooks) = level.hooks_for(crate::hooks::EventKind::TntPrime) else {
         return true;
     };
     let mut ev = primer.event(&level.entities, pos);
-    hooks.event(crate::hooks::HookWorld::of(level), &mut ev);
+    crate::hooks::DamageWorld::from(&mut *level).fire(&*hooks, &mut ev, None);
     !ev.cancelled
 }
 
@@ -252,7 +252,7 @@ pub fn prime(level: &mut Level, pos: BlockPos, source: Option<EntityId>) -> bool
 /// `source` is behind the explosion of the entity `exploding`, or of the block at `center`
 /// without one.
 pub fn may_explode(
-    level: &Level,
+    level: &mut Level,
     pos: BlockPos,
     source: Option<EntityId>,
     exploding: Option<EntityId>,
@@ -616,13 +616,9 @@ fn explode(level: &mut Level, id: EntityId, pos: Vec3, data: PrimedTntData, fire
     let height = f64::from(entity_ids::TNT.info().height);
     let center = Vec3::new(pos.x, pos.y + height * 0.0625, pos.z);
     // Bukkit's `ExplosionPrimeEvent`: cancelled, the TNT goes without exploding.
-    let Some((power, fire)) = crate::gameplay_actions::explosion_prime(
-        Some(level),
-        &level.entities,
-        id,
-        data.explosion_power,
-        fire,
-    ) else {
+    let Some((power, fire)) =
+        crate::gameplay_actions::explosion_prime_in(level, id, data.explosion_power, fire)
+    else {
         return;
     };
     // `USED_PORTAL_DAMAGE_CALCULATOR` after a portal.

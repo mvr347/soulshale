@@ -86,7 +86,7 @@ fn opt_name(kind: Key) -> Result<Option<&'static str>> {
 
 /// Parses SNBT of a plugin as a compound (empty text: an empty compound).
 pub(super) fn parse_snbt(text: &str) -> Result<Compound> {
-    super::items::snbt_compound(text)
+    super::items::saved_compound(text)
 }
 
 /// Whether a property is one of the player-only ones `player_props` handles.
@@ -121,6 +121,8 @@ fn number(value: &Value) -> Result<f64> {
 pub(super) trait PersistentData {
     /// The data of an entity; `None` when it has none.
     fn persistent(&self, entity: u128) -> Result<Option<&Compound>>;
+    /// The data a spawn event holds for its entity meanwhile.
+    fn lent_persistent(&self) -> Option<(u128, &Compound)>;
     /// The data of an entity to change.
     fn persistent_mut(&mut self, entity: u128) -> Result<&mut Compound>;
 }
@@ -145,6 +147,10 @@ impl PersistentData for PluginWorld<'_> {
         Ok(entities.persistent_data(id))
     }
 
+    fn lent_persistent(&self) -> Option<(u128, &Compound)> {
+        None
+    }
+
     fn persistent_mut(&mut self, entity: u128) -> Result<&mut Compound> {
         persistent_mut(self.0.entities_mut(), entity)
     }
@@ -163,6 +169,12 @@ impl PersistentData for LevelView<'_> {
             .by_uuid(entity)
             .ok_or_else(|| Error::not_found("no such entity"))?;
         Ok(entities.persistent_data(id))
+    }
+
+    fn lent_persistent(&self) -> Option<(u128, &Compound)> {
+        self.entity_data
+            .as_ref()
+            .map(|(uuid, data)| (*uuid, &**data))
     }
 
     fn persistent_mut(&mut self, entity: u128) -> Result<&mut Compound> {
@@ -490,6 +502,10 @@ macro_rules! entities_read {
                 Ok(())
             }
 
+            fn shown_passengers(&self, entity: Uuid) -> Result<u32> {
+                entity_props::shown_passengers(self, entity.to_u128()).map_err(err)
+            }
+
             fn vehicle(&self, entity: Uuid) -> Result<Uuid> {
                 entity_props::vehicle(self, entity.to_u128())
                     .map_err(err)?
@@ -756,6 +772,11 @@ impl EntitiesWrite for PluginWorld<'_> {
 
     fn dismount(&mut self, entity: Uuid) -> Result<()> {
         entity_props::dismount(self, entity.to_u128()).map_err(err)
+    }
+
+    fn set_shown_passengers(&mut self, entity: Uuid, network_ids: &[i32]) -> Result<()> {
+        entity_ops::set_shown_passengers(self.0.level_mut(), entity.to_u128(), network_ids)
+            .map_err(err)
     }
 
     fn set_attribute_base(&mut self, entity: Uuid, attribute: Key, base: f64) -> Result<()> {
@@ -1218,17 +1239,21 @@ impl EntitiesWrite for LevelView<'_> {
                 return Ok(());
             }
         }
-        let mut is_player = || {
-            self.lent_play(uuid).is_some()
-                || (self.event_entities()).is_ok_and(|e| e.player_by_uuid(uuid).is_some())
-        };
-        if p == prop::HEALTH && number(value)? == 0.0 && is_player() {
+        if p == prop::HEALTH && number(value)? == 0.0 && self.has_player(uuid) {
             // CraftBukkit's `setHealth(0)`: the player dies inside the event. It waits only where
-            // the event's site holds a part of the level.
+            // the event's site holds a player's data.
             match self.standing(|w| EntitiesWrite::set(w, entity, p, value)) {
                 Err(e) if e.code == soulshale_abi::status::WRONG_OWNER => {}
                 done => return done,
             }
+            // Where it cannot die now the death waits: no health of 0 without one.
+            return self.hurt_apart(uuid, |_, _| Ok(None)).map(|_| ());
+        }
+        // What a hit after it finds, in an event of the player's own tick too.
+        if self.hurts_only && matches!(p, prop::HEALTH | prop::NO_DAMAGE_TICKS) {
+            let value = number(value)?;
+            let (_, entities, id) = self.player_apart(uuid)?;
+            return player_props::set_live_player(entities, id, p, value).map_err(err);
         }
         if self.lent_play(uuid).is_none() {
             let (seeds, data) = (crate::seeds_of(&*self), crate::game_data_of(&*self));
@@ -1288,6 +1313,23 @@ impl EntitiesWrite for LevelView<'_> {
         Ok(())
     }
 
+    fn damage(&mut self, entity: Uuid, amount: f32, spec: &DamageSpec) -> Result<bool> {
+        // As `setHealth(0)`: a player is hurt inside the event.
+        if !self.has_player(entity.to_u128()) {
+            return Err(Error::wrong_owner());
+        }
+        match self.standing(|w| EntitiesWrite::damage(w, entity, amount, spec)) {
+            Err(e) if e.code == soulshale_abi::status::WRONG_OWNER => {}
+            done => return done,
+        }
+        self.hurt_apart(entity.to_u128(), |entities, frame| {
+            let types = &frame.parts().world.level.damage_types;
+            let mut source = super::hurt_props::plugin_source(entities, types, amount, spec)?;
+            source.responsible_player = source.cause.filter(|&c| entities.player(c).is_some());
+            Ok(Some((source, amount)))
+        })
+    }
+
     fn merge_nbt(&mut self, entity: Uuid, snbt: &str) -> Result<()> {
         self.merge_event_nbt(entity, &parse_snbt(snbt)?)
     }
@@ -1315,6 +1357,11 @@ impl EntitiesWrite for LevelView<'_> {
     fn dismount(&mut self, entity: Uuid) -> Result<()> {
         let level = self.released_level().ok_or_else(Error::wrong_owner)?;
         entity_ops::dismount_in_event(level, entity.to_u128()).map_err(err)
+    }
+
+    fn set_shown_passengers(&mut self, entity: Uuid, network_ids: &[i32]) -> Result<()> {
+        let level = self.released_level().ok_or_else(Error::wrong_owner)?;
+        entity_ops::set_shown_passengers(level, entity.to_u128(), network_ids).map_err(err)
     }
 
     fn teleport(&mut self, entity: Uuid, to: &Location) -> Result<()> {

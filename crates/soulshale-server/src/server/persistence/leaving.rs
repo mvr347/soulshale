@@ -318,7 +318,9 @@ impl Server {
 
     /// Drops what the server keeps of the unloaded world `id` beside its lock.
     pub(in crate::server) fn forget_world(&mut self, id: WorldId, key: &str) {
-        self.frame.operator.trim.close(id);
+        let operator = &self.frame.operator;
+        operator.trim.close(id);
+        operator.pregen.forget(id, operator.dir());
         let (gens, terrains) = (&self.factory.extra_gens, &self.factory.terrains);
         gens.lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -387,6 +389,7 @@ impl LentWorlds<'_> {
         if asked.is_empty() {
             return Vec::new();
         }
+        self.run_held_commands();
         let mut going: Vec<ApiResult<(Going, _)>> = Vec::with_capacity(asked.len());
         for a in asked {
             let going_out = self.ask_to_leave(a.handle());
@@ -439,6 +442,7 @@ impl LentWorlds<'_> {
     /// save. Its queue and its route are closed from here on until the result drops.
     fn ask_to_leave(&mut self, handle: WorldHandle) -> ApiResult<(Going, impl Drop + use<>)> {
         let id = self.removable(handle)?;
+        self.no_command_waits(id)?;
         let queue = self.global.plugin.plugins.close_world_queue(handle.index);
         let queue = queue.map_err(|_| denied("tasks of plugins wait for the world"))?;
         let route = Closing::begin(&self.server.routes, id)?;

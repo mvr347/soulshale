@@ -498,6 +498,8 @@ at the start) stops the start.
   with the chunks (`storage.commit-interval`), and with it the main world's game rules, time and
   weather, and the border and spawn of each world. Everything else, such as scoreboards and maps,
   comes with the autosave.
+- **A large generation while nobody is online** (`/pregen`, `/forceload`) is saved early: during a
+  pregeneration after every 2,048 new chunks, else once no chunk was generated for two seconds.
 - **A plugin that saves one world** (Bukkit's `World.save()`) saves what changed in all worlds and the
   players with it, so that after a crash no item is in two worlds or in none. All worlds saved in one
   tick share one save. `World.save(true)` returns when that world's files are written and the changes
@@ -599,7 +601,9 @@ covers and how much disk space they take (see [Commands](commands.md)):
   chunk, so there the server reads it from the chunk first; the default format has it in its
   index.
 - It uses the spare capacity of the server at full speed and admits no new chunks while ticks
-  get slow, so players online do not lag. Its progress survives restarts.
+  get slow, so players online do not lag. Its progress survives restarts and crashes: once every
+  chunk is generated the console says that it is finished, and the server keeps the job until the
+  last chunks are saved too. After a crash before that it goes on by itself.
 - Every generated chunk takes disk space: about 5 KiB in the overworld in the default format,
   about twice that in Anvil. A circle with a radius of 5000 blocks is about 300,000 chunks,
   1.5 GiB (3 GiB in Anvil).

@@ -325,44 +325,33 @@ impl EffectHost for MobHost<'_, '_, '_> {
             .is_some()
     }
     fn effect_tick(&mut self, effect: MobEffect, amplifier: i32) -> bool {
-        let ents = &*self.t.ents;
+        let (level, ents) = (self.t.level, &mut *self.t.ents);
         let Some(hooks) = ents.hooks_for(crate::hooks::EventKind::EntityEffectTick) else {
             return true;
         };
         let Some(e) = ents.store.get(self.t.id) else {
             return true;
         };
-        crate::gameplay_actions::effect_tick(
-            &*hooks,
-            crate::hooks::HookWorld::split(self.t.level, ents),
-            e.uuid(),
-            e.kind().name(),
-            effect,
-            amplifier,
-        )
+        let (uuid, kind) = (e.uuid(), e.kind().name());
+        crate::gameplay_actions::effect_tick(&*hooks, (level, ents), uuid, kind, effect, amplifier)
     }
     fn effect_change(
         &mut self,
         mut change: active::EffectChange<'_>,
         source: Option<EntityId>,
     ) -> active::EffectVerdict {
-        let ents = &*self.t.ents;
+        let (level, ents) = (self.t.level, &mut *self.t.ents);
         let Some(hooks) = ents.hooks_for(crate::hooks::EventKind::EntityPotionEffect) else {
             return active::EffectVerdict::Go { replace: true };
         };
         let Some(e) = ents.store.get(self.t.id) else {
             return active::EffectVerdict::Go { replace: true };
         };
+        let (uuid, kind) = (e.uuid(), e.kind().name());
         change.source = source
             .and_then(|s| ents.store.get(s))
             .map_or(0, |s| s.uuid());
-        crate::gameplay_actions::effect_change(
-            &*hooks,
-            crate::hooks::HookWorld::split(self.t.level, ents),
-            e.uuid(),
-            e.kind().name(),
-            change,
-        )
+        crate::gameplay_actions::effect_change(&*hooks, (level, ents), uuid, kind, change)
     }
     fn health(&self) -> f32 {
         self.t.mob_ref().health
@@ -1088,6 +1077,24 @@ pub fn set_mob_attribute_base(m: &mut crate::state::MobData, a: Attribute, value
     *field = value;
     m.effects.modifiers.touch(a);
     true
+}
+
+/// [`set_mob_attribute_base`] of an attribute kept in `Attrs` whose value follows at once, without
+/// an update to the trackers (a kind's own values).
+pub fn put_mob_attribute_base(m: &mut crate::state::MobData, a: Attribute, value: f64) {
+    if m.base_attrs.is_none() {
+        if let Some(field) = attr_field(&mut m.attrs, a) {
+            *field = value;
+        }
+        return;
+    }
+    let with_modifiers = m.effects.attribute(a, value);
+    if let Some(field) = m.base_attrs.as_deref_mut().and_then(|b| attr_field(b, a)) {
+        *field = value;
+    }
+    if let Some(field) = attr_field(&mut m.attrs, a) {
+        *field = with_modifiers;
+    }
 }
 
 /// Runs `f` with the effect host of a living entity and syncs it afterwards; `None` when it

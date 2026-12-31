@@ -14,6 +14,9 @@ use super::*;
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// How often the server asked the gate.
 static ASKED: AtomicU32 = AtomicU32::new(0);
+/// The join handler works longer than the joins of a tick may take.
+static SLOW: AtomicBool = AtomicBool::new(false);
+static JOINED: Mutex<Vec<u128>> = Mutex::new(Vec::new());
 static LOG: Mutex<Vec<&str>> = Mutex::new(Vec::new());
 
 extern "C" fn ready(_: *mut std::ffi::c_void) -> Bool {
@@ -26,8 +29,12 @@ struct Layer;
 
 impl Plugin for Layer {
     fn load(load: &mut Load<Self>) -> Result<Self> {
-        load.on::<event::PlayerJoin>().handle(|_, _, _| {
+        load.on::<event::PlayerJoin>().handle(|_, _, e| {
             LOG.lock().unwrap().push("join");
+            JOINED.lock().unwrap().push(e.player().to_u128());
+            if SLOW.load(Ordering::Relaxed) {
+                soulshale_platform::thread::sleep(std::time::Duration::from_millis(30));
+            }
             Ok(())
         })?;
         load.on::<event::PlayerLeave>().handle(|_, _, _| {
@@ -63,6 +70,13 @@ impl Plugin for Layer {
 
 extern "C" fn entry() -> *const abi::PluginInfo {
     soulshale_plugin::__private::info::<soulshale_plugin::__private::AsSerialized<Layer>>()
+}
+
+/// A player joins while the plugin is busy.
+fn joins_with(server: &mut Server, player: u128) -> InboundSender {
+    BUSY.store(true, Ordering::Relaxed);
+    let line = Some(Arc::new(Line::default()) as Arc<dyn soulshale_game::player::PacketSink>);
+    server.join_saved(&format!("Waiter{player}"), player, line, 2, None, None)
 }
 
 /// A player joins while the plugin is busy, up to the first "no" and some ticks more.
@@ -184,6 +198,45 @@ fn a_join_waits_for_a_busy_plugin_and_the_world_does_not() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Many players come at once to a plugin with a slow join handler: one after the other, in the order
+/// they came, and one who leaves before its turn was never there.
+#[test]
+fn slow_joins_share_the_ticks_in_their_order() {
+    if !own_process::is_own(module_path!(), "slow_joins_share_the_ticks_in_their_order") {
+        return;
+    }
+    let (dir, mut server) = start_layer("slow-joins");
+    let joined = || JOINED.lock().unwrap().clone();
+    let mut all: Vec<_> = (1..=5)
+        .map(|player| joins_with(&mut server, player))
+        .collect();
+    let deadline = Instant::now() + WAIT;
+    while ASKED.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+        server.step_once();
+    }
+    steps(&mut server, 2);
+    assert_eq!(joined(), [0; 0]);
+    SLOW.store(true, Ordering::Relaxed);
+    BUSY.store(false, Ordering::Relaxed);
+    steps(&mut server, 1);
+    assert_eq!(joined(), [1]);
+    steps(&mut server, 1);
+    assert_eq!(joined(), [1, 2]);
+    drop(all.remove(2));
+    steps(&mut server, 1);
+    assert_eq!(joined(), [1, 2, 4]);
+    // Fast ones share a tick.
+    SLOW.store(false, Ordering::Relaxed);
+    all.push(joins_with(&mut server, 6));
+    BUSY.store(false, Ordering::Relaxed);
+    steps(&mut server, 4);
+    assert_eq!(joined(), [1, 2, 4, 5, 6]);
+    assert_eq!(events(), ["join"; 5]);
+    assert_eq!(server.global.roster.players.taken(), 5);
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The player's stacks of the main inventory and its level.
 fn holds(server: &Server, player: u128) -> (Vec<(u16, i32)>, i32) {
     let Worlds::Sequential(worlds) = &server.worlds else {
@@ -269,6 +322,119 @@ fn commands_do_not_find_a_player_before_its_world_has_it() {
     steps(&mut server, 2);
     assert_eq!(server.global.roster.players.taken(), 0);
     BUSY.store(false, Ordering::Relaxed);
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A plugin moves a player that quits before its world's turn: it is saved where it was moved to.
+#[test]
+fn a_moved_player_that_leaves_is_saved_where_it_went() {
+    const PLAYER: u128 = 0x2916;
+    let (dir, mut server) = start("moved-and-left", "");
+    let inbound = server.join_unread("Mover", PLAYER, None, 2);
+    server.step_until_held(WorldId(0), PLAYER);
+    let services = server.services();
+    let mut there = to(&services, WorldId(0));
+    (there.pos.x, there.pos.y) = (7.5, 120.0);
+    (services.move_to(&Caller::server(), Uuid::from_u128(PLAYER), &there)).unwrap();
+    assert!(server.global.held_commands.waiting());
+    {
+        let mut worlds = lent::LentWorlds::new(&mut server);
+        soulshale_plugin_host::GlobalWorlds::lend(&mut worlds);
+        drop(inbound);
+        worlds.input_part(0, &mut Vec::new(), ServerWorld::input_ahead);
+    }
+    steps(&mut server, 3);
+    assert_eq!(server.global.roster.players.taken(), 0);
+    server.global.world.level.writer().flush();
+    let saved = server.player_store.load(PLAYER).unwrap().unwrap();
+    assert!((saved.pos[0] - 7.5).abs() < 0.01, "{:?}", saved.pos);
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Records a plugin writes for a player whose join waits would come on top of the state the server
+/// has loaded and saves again: items twice, or gone. They are refused, as for an online player.
+#[test]
+fn records_of_a_player_are_not_replaced_before_its_world_has_it() {
+    use soulshale_abi::slots::player_record;
+    use soulshale_data::item::ids as items;
+    use soulshale_nbt::{Compound, List, Tag};
+
+    const PLAYER: u128 = 0x2903;
+    if !own_process::is_own(
+        module_path!(),
+        "records_of_a_player_are_not_replaced_before_its_world_has_it",
+    ) {
+        return;
+    }
+    let (dir, mut server) = start_layer("records-while-joining");
+    let comes = |server: &mut Server| {
+        let saved = server.player_store.load(PLAYER).unwrap();
+        let inbound = server.join_saved("Waiter", PLAYER, None, 2, saved, None);
+        server.step_until_held(WorldId(0), PLAYER);
+        inbound
+    };
+    // What it owns, from an earlier visit.
+    let inbound = comes(&mut server);
+    server.run_console_command("give Waiter stone 5");
+    steps(&mut server, 1);
+    let own = (vec![(items::STONE.0, 5)], 0);
+    assert_eq!(holds(&server, PLAYER), own);
+    drop(inbound);
+    steps(&mut server, 3);
+    assert_eq!(events(), ["join", "leave"]);
+
+    let diamonds = Compound::new()
+        .with("Slot", 1i8)
+        .with("id", "minecraft:diamond")
+        .with("count", 64);
+    let root = Compound::new()
+        .with("DataVersion", soulshale_data::version::DATA_VERSION)
+        .with("Pos", List([1.0, 70.0, 2.0].map(Tag::Double).to_vec()))
+        .with("Inventory", List(vec![Tag::Compound(diamonds)]))
+        .with("XpLevel", 9);
+    let mut other = Vec::new();
+    soulshale_nbt::write::write_named("", &root, &mut other).unwrap();
+    let stats = "{\"stats\":{},\"DataVersion\":4000}";
+
+    let inbound = joins_busy(&mut server, PLAYER);
+    let services = server.services();
+    let (caller, id) = (Caller::server(), Uuid::from_u128(PLAYER));
+    let before = services.saved_data(&caller, id).unwrap();
+    let refused = [
+        services.save_data(&caller, id, &other),
+        services.replace_record(&caller, id, player_record::DATA, &other),
+        services.replace_record(&caller, id, player_record::STATS, stats.as_bytes()),
+        services.replace_record(
+            &caller,
+            id,
+            player_record::ADVANCEMENTS,
+            b"{\"DataVersion\":4000}",
+        ),
+    ];
+    assert_eq!(
+        refused.map(|r| r.err().map(|e| e.code)),
+        [Some(status::WRONG_PHASE); 4]
+    );
+    assert_eq!(services.saved_data(&caller, id).unwrap(), before);
+
+    // Neither its live state nor what is saved of it has any of that.
+    BUSY.store(false, Ordering::Relaxed);
+    steps(&mut server, 2);
+    assert_eq!(holds(&server, PLAYER), own);
+    drop(inbound);
+    steps(&mut server, 3);
+    let inbound = comes(&mut server);
+    assert_eq!(holds(&server, PLAYER), own);
+    drop(inbound);
+    steps(&mut server, 3);
+
+    // Once it is gone, the same record is taken.
+    (services.replace_record(&caller, id, player_record::DATA, &other)).unwrap();
+    let _inbound = comes(&mut server);
+    let theirs = (vec![(items::DIAMOND.0, 64)], 9);
+    assert_eq!(holds(&server, PLAYER), theirs);
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }

@@ -53,6 +53,8 @@ mod awaited_save_tests;
 mod block_changes;
 mod cold;
 mod finished;
+#[cfg(test)]
+mod foreign_store_tests;
 mod guard;
 mod holders;
 mod idle;
@@ -61,6 +63,7 @@ mod left_out_tests;
 pub mod levels;
 mod light_change;
 mod order;
+mod owed;
 mod port;
 mod promote;
 mod random_ticking;
@@ -594,6 +597,8 @@ enum Done {
     },
     /// An encode job submitted its records.
     Encoded {
+        /// Its batch.
+        token: soulshale_chunk::slots::Token,
         /// Captured for the save round.
         round: bool,
         /// Bytes of the snapshots counted while the job waited.
@@ -628,6 +633,9 @@ pub struct Chunks {
     /// While a pregeneration runs: the ticks a chunk that leaves the loaded levels waits before
     /// it unloads while no player ticket is in the world ([`Chunks::set_pregen_hold`]).
     pregen_hold: Option<u64>,
+    /// The chunks [`Chunks::expect_pregen`] announced that got their ticket or need none, until
+    /// the ticket levels are applied.
+    pregen_came: Vec<ChunkPos>,
     /// Chunks that leave the loaded levels before this tick while no player ticket is in the
     /// world unload at once ([`Chunks::unload_early`]).
     early_until: u64,
@@ -887,6 +895,7 @@ impl Chunks {
             pregen: TicketLevels::default(),
             player_centers: Vec::new(),
             pregen_hold: None,
+            pregen_came: Vec::new(),
             early_until: 0,
             requests_open: false,
             revisits: revisits::Revisits::default(),
@@ -1159,6 +1168,12 @@ impl Chunks {
     /// ([`soulshale_chunk::slots::ChunkGenerator::spawn_origin`]).
     pub fn generator_spawn_origin(&self) -> Option<soulshale_base::BlockPos> {
         self.slots.generator.spawn_origin()
+    }
+
+    /// The exact spawn the generator names for a new world
+    /// ([`soulshale_chunk::slots::ChunkGenerator::exact_spawn`]).
+    pub fn generator_exact_spawn(&self) -> Option<soulshale_chunk::slots::InitialSpawn> {
+        self.slots.generator.exact_spawn()
     }
 
     /// The generator's jobs running now and the heap bytes of the chunk copies they work on

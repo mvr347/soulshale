@@ -17,6 +17,7 @@ mod group;
 mod job;
 mod light;
 mod order;
+mod reached;
 mod step;
 
 pub(super) use job::STALLED_AFTER;
@@ -346,6 +347,10 @@ pub(super) struct ChunkSystem {
     chunks_stand_alone: bool,
     /// The chunks below full.
     pub(super) protos: FxHashMap<ChunkPos, ProtoHolder>,
+    /// The statuses of these chunks and of the full chunks of the world, for the checks.
+    reached: reached::Reached,
+    /// What each step needs around its chunk.
+    needs: reached::Needs,
     /// Chunks to check, ordered by [`CheckKey`]; full chunks of the world too (their
     /// generation ticket goes, and they go live once their level asks for it).
     check: BTreeSet<CheckKey>,
@@ -361,6 +366,15 @@ pub(super) struct ChunkSystem {
     /// The chunks a waiting tick loads together, with the distance to a player that keeps
     /// their features in their order ([`ChunkSystem::want_area`]).
     area: FxHashMap<ChunkPos, u64>,
+    /// Chunks a pregeneration gives their tickets soon ([`ChunkSystem::expect_pregen`]).
+    pregen_next: FxHashSet<ChunkPos>,
+    /// Chunks whose light step waits until one of [`Self::pregen_next`] got its ticket.
+    pregen_waits: FxHashSet<ChunkPos>,
+    /// Light steps do not wait for the features around them ([`ChunkSystem::light_waits_for`]):
+    /// some may never come, as a stored chunk was refused or the generator failed.
+    lights_at_once: bool,
+    /// Whether a player was in the world at the last [`ChunkSystem::note_players`].
+    had_players: bool,
     /// Whether a step a waiting tick may need was given up since it was last asked
     /// ([`soulshale_chunk::slots::give_up_step`]).
     pub(super) given_up: bool,
@@ -452,12 +466,18 @@ impl ChunkSystem {
             chunks_stand_alone: slots.generator.chunks_stand_alone(),
             slots,
             protos: FxHashMap::default(),
+            reached: reached::Reached::default(),
+            needs: reached::Needs::default(),
             check: BTreeSet::new(),
             queued: FxHashMap::default(),
             focus: Vec::new(),
             urgent: Vec::new(),
             wanted: FxHashMap::default(),
             area: FxHashMap::default(),
+            pregen_next: FxHashSet::default(),
+            pregen_waits: FxHashSet::default(),
+            lights_at_once: false,
+            had_players: false,
             given_up: false,
             given_up_once: FxHashSet::default(),
             waiters: FxHashMap::default(),
@@ -525,6 +545,7 @@ impl ChunkSystem {
         debug_assert_eq!(chunk.status, ChunkStatus::Full);
         debug_assert!(!holder.busy, "a job works on chunk {pos:?} handed over");
         self.unload_candidates.remove(&pos);
+        self.reached.note(&chunk);
         port.adopt(
             pos,
             Adopted {
@@ -686,20 +707,15 @@ impl ChunkSystem {
     ) {
         if new > MAX_LEVEL {
             self.dequeue(pos);
-            if self.settings.vanilla_feature_order {
-                self.wake(pos, port);
-            }
+            self.pregen_waits.remove(&pos);
+            self.features_dropped(pos, port);
             return;
         }
         self.requeue(pos, new);
         if new < old && required_status(new) != required_status(old) {
             self.enqueue(pos, port);
-        } else if new > old
-            && required_status(new) != required_status(old)
-            && self.settings.vanilla_feature_order
-        {
-            // Chunks waiting to decorate after it may not have to any more.
-            self.wake(pos, port);
+        } else if new > old && required_status(new) != required_status(old) {
+            self.features_dropped(pos, port);
         }
     }
 
@@ -809,6 +825,7 @@ impl ChunkSystem {
                 continue;
             };
             unloaded += 1;
+            self.reached.forget(pos);
             self.recent_unloads.unloaded(now, pos);
             if let Some(chunk) = holder.chunk.as_ref() {
                 self.waste.unloaded_unfinished += 1;
@@ -939,6 +956,12 @@ impl ChunkSystem {
         })
     }
 
+    /// Whether the chunk's generation goes on: its level asks for more than it has.
+    pub(super) fn goes_on(&self, pos: ChunkPos) -> bool {
+        (self.protos.get(&pos))
+            .is_some_and(|holder| holder.status() < required_status(holder.level))
+    }
+
     /// Marks a loaded chunk, here or in the world, for another save with its light.
     pub(super) fn note_unsaved(&mut self, pos: ChunkPos, port: &mut impl LivePort) {
         match self.protos.get_mut(&pos) {
@@ -950,18 +973,22 @@ impl ChunkSystem {
 
     /// Marks what an encode job could not write unsaved again: `false` if the system has no
     /// loaded chunk there.
-    pub(super) fn keep_failed(&mut self, snapshot: &Snapshot, port: &mut impl LivePort) -> bool {
-        let pos = snapshot.chunk.pos;
+    pub(super) fn keep_failed(
+        &mut self,
+        pos: ChunkPos,
+        [blocks, entities, poi]: [bool; 3],
+        port: &mut impl LivePort,
+    ) -> bool {
         let Some(holder) = self.protos.get_mut(&pos).filter(|h| h.chunk.is_some()) else {
             return false;
         };
-        if snapshot.blocks {
+        if blocks {
             holder.touch(pos, port);
         }
-        if snapshot.entities {
+        if entities {
             holder.touch_entities(pos, port);
         }
-        if snapshot.poi {
+        if poi {
             holder.touch_poi(pos, port);
         }
         true
@@ -1076,6 +1103,7 @@ impl ChunkSystem {
         self.loads.shrink_to_fit();
         self.queued.shrink_to_fit();
         self.unload_candidates.shrink_to_fit();
+        self.reached.shrink_to_fit();
     }
 
     /// Whether the light engine can light chunks from the blocks alone.
@@ -1095,6 +1123,7 @@ impl ChunkSystem {
 
     /// A full chunk of the world unloaded at `tick`: a load of it soon counts as a reload.
     pub(super) fn note_unloaded(&mut self, tick: u64, pos: ChunkPos) {
+        self.reached.forget(pos);
         self.recent_unloads.unloaded(tick, pos);
     }
 

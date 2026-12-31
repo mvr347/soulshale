@@ -36,7 +36,17 @@ impl ServerWorld {
         self.save(false, skip_chunks, full || flush);
         if flush && !skip_chunks {
             self.level.chunks.save_with_light();
+            self.save_between_ticks();
         }
+    }
+
+    /// Goes on with a save round somebody waits for while the time before the next tick allows.
+    pub(crate) fn save_between_ticks(&mut self) {
+        let left = (self.between_until)
+            .map(|until| until.saturating_duration_since(soulshale_platform::time::now()));
+        self.level
+            .chunks
+            .save_between_ticks(left.unwrap_or_default());
     }
 
     /// The plugins' `WORLD_SAVE`. What they write in it is in the world when it returns, so the
@@ -46,10 +56,9 @@ impl ServerWorld {
             .level
             .hooks_for(soulshale_game::hooks::EventKind::WorldSave)
         {
-            hooks.event(
-                soulshale_game::hooks::HookWorld::of(&self.level),
-                &mut soulshale_game::hooks::Event::new(soulshale_game::hooks::EventKind::WorldSave),
-            );
+            let kind = soulshale_game::hooks::EventKind::WorldSave;
+            let mut ev = soulshale_game::hooks::Event::new(kind);
+            soulshale_game::hooks::DamageWorld::from(&mut self.level).fire(&*hooks, &mut ev, None);
             let global = Arc::clone(&self.frame.global);
             self.apply_waiting_writes(&global);
         }

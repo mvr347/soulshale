@@ -705,7 +705,7 @@ mod large_records;
 #[path = "extra_worlds_tests/new_world_files.rs"]
 mod new_world_files;
 #[path = "extra_worlds_tests/unload_transfers.rs"]
-mod unload_transfers;
+pub(super) mod unload_transfers;
 #[path = "extra_worlds_tests/unload_writes.rs"]
 mod unload_writes;
 #[path = "extra_worlds_tests/world_uids.rs"]
@@ -720,6 +720,8 @@ mod resting_worlds;
 #[path = "extra_worlds_tests/kills.rs"]
 mod kills;
 
+#[path = "extra_worlds_tests/exact_spawn_tests.rs"]
+mod exact_spawn_tests;
 #[path = "extra_worlds_tests/nether_spawn.rs"]
 mod nether_spawn;
 
@@ -1036,6 +1038,8 @@ fn load_test_can_read_each_tick_before_the_next_one() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[path = "extra_worlds_tests/chat_beside_ticks_tests.rs"]
+mod chat_beside_ticks_tests;
 #[path = "extra_worlds_tests/console.rs"]
 mod console;
 
@@ -1070,6 +1074,12 @@ mod shoot_bow;
 
 #[path = "extra_worlds_tests/riders.rs"]
 mod riders;
+
+#[path = "extra_worlds_tests/shown_passengers.rs"]
+mod shown_passengers;
+
+#[path = "extra_worlds_tests/entity_sounds_tests.rs"]
+mod entity_sounds_tests;
 
 #[path = "extra_worlds_tests/crashes.rs"]
 mod crashes;
@@ -1127,8 +1137,12 @@ mod plugin_builds;
 #[path = "extra_worlds_tests/event_write_tests.rs"]
 mod event_write_tests;
 
+#[path = "extra_worlds_tests/attacks_in_events.rs"]
+mod attacks_in_events;
 #[path = "extra_worlds_tests/background_task_tests.rs"]
 mod background_task_tests;
+#[path = "extra_worlds_tests/deaths_in_events.rs"]
+mod deaths_in_events;
 #[path = "extra_worlds_tests/trims_with_a_lock_tests.rs"]
 mod trims_with_a_lock_tests;
 
@@ -1209,6 +1223,8 @@ mod joint_saves;
 
 #[path = "extra_worlds_tests/join_input.rs"]
 mod join_input;
+#[path = "extra_worlds_tests/join_lines.rs"]
+mod join_lines;
 
 #[path = "extra_worlds_tests/join_placement.rs"]
 mod join_placement;
@@ -1230,6 +1246,9 @@ mod unsaved_chunks;
 
 #[path = "extra_worlds_tests/held_stops.rs"]
 mod held_stops;
+
+#[path = "extra_worlds_tests/moved_players.rs"]
+mod moved_players;
 
 #[path = "extra_worlds_tests/trim_own_generator_tests.rs"]
 mod trim_own_generator_tests;

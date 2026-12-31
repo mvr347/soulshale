@@ -105,6 +105,7 @@ pub fn seen_of_name(entity: Uuid, name: &crate::Text<'_>) -> Vec<(Aspect, Seen)>
 pub fn seen_of_merge(entity: Uuid, snbt: &str) -> Result<Vec<(Aspect, Seen)>> {
     let nbt = soulshale_nbt::snbt::parse_compound(snbt)
         .map_err(|e| Error::invalid(format!("SNBT: {e}")))?;
+    persistent::check_saved(&nbt)?;
     Ok(seen_of_edit(entity, EntityEdit::Merge(nbt)))
 }
 
@@ -255,6 +256,11 @@ fn set_value(data: &mut Compound, aspect: &Aspect, seen: &Seen) {
             set_property(data, *p, &super::keep::Keep::lend(kept));
         }
         (Aspect::Slot(slot), Seen::Stack(stack)) => set_equipment(data, slot, stack),
+        (Aspect::Carried(_), _) => {
+            for items in ["Inventory", "equipment", "SelectedItem"] {
+                data.remove(items);
+            }
+        }
         (Aspect::Velocity(_), Seen::Vec3(v)) => data.insert("Motion", doubles(*v)),
         (Aspect::Location(_), Seen::Location(l)) => {
             data.insert("Pos", doubles(l.pos));

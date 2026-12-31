@@ -49,21 +49,63 @@ impl std::fmt::Debug for DamageWorld<'_> {
     }
 }
 
+impl<'a> From<HookWorld<'a>> for DamageWorld<'a> {
+    fn from(world: HookWorld<'a>) -> Self {
+        DamageWorld::Read(world)
+    }
+}
+
+impl<'a> From<&'a mut Level> for DamageWorld<'a> {
+    fn from(level: &'a mut Level) -> Self {
+        DamageWorld::Level(level)
+    }
+}
+
+/// The entities, lent out of their level.
+impl<'a, L: Into<Option<&'a Level>>> From<(L, &'a mut Entities)> for DamageWorld<'a> {
+    fn from((level, entities): (L, &'a mut Entities)) -> Self {
+        DamageWorld::Split(level.into(), entities)
+    }
+}
+
 impl DamageWorld<'_> {
+    /// Fires `event`, whose handlers read this world and may hurt and kill its players at once
+    /// ([`GameHooks::event_hurting`]). `worn`: the item an item damage event is about.
+    pub fn fire(
+        self,
+        hooks: &dyn GameHooks,
+        event: &mut Event,
+        worn: Option<&crate::item::ItemStack>,
+    ) {
+        hooks.event_hurting(self, event, worn);
+    }
+
+    /// The level the handlers read.
+    pub fn level(&self) -> Option<&Level> {
+        match self {
+            Self::Level(level) => Some(level),
+            Self::Split(level, _) => *level,
+            Self::Play(play) => play.world().level,
+            Self::Read(world) => world.level,
+        }
+    }
+
     /// The live world for handlers that only read.
     pub fn read(&self) -> HookWorld<'_> {
         match self {
             Self::Level(level) => HookWorld::of(level),
             Self::Split(level, entities) => HookWorld::split(*level, entities),
+            Self::Play(play) => play.world(),
             Self::Read(world) => *world,
         }
     }
 
     /// The same world for one call.
-    pub(crate) fn lend(&mut self) -> DamageWorld<'_> {
+    pub fn lend(&mut self) -> DamageWorld<'_> {
         match self {
             Self::Level(level) => DamageWorld::Level(&mut **level),
             Self::Split(level, entities) => DamageWorld::Split(*level, &mut **entities),
+            Self::Play(play) => DamageWorld::Play(&mut **play),
             Self::Read(world) => DamageWorld::Read(*world),
         }
     }
@@ -73,7 +115,7 @@ impl DamageWorld<'_> {
         match self {
             Self::Level(level) => level.entities.refused_damage = entity,
             Self::Split(_, entities) => entities.refused_damage = entity,
-            Self::Read(_) => {}
+            Self::Play(_) | Self::Read(_) => {}
         }
     }
 }
@@ -217,7 +259,7 @@ pub struct AwardIn<'a>(pub &'a dyn GameHooks, pub HookWorld<'a>);
 impl crate::state::advancements::progress::AwardWorld for AwardIn<'_> {
     fn criterion_grant(&self, player: u128, advancement: &str, criterion: &str) -> bool {
         self.0.cancellable(
-            self.1,
+            self.1.into(),
             Event {
                 entity: player,
                 entity_type: soulshale_data::names::entity_type::PLAYER.to_owned(),
@@ -235,6 +277,6 @@ impl crate::state::advancements::progress::AwardWorld for AwardIn<'_> {
         message: &str,
     ) -> Option<crate::event::NewText> {
         self.0
-            .advancement_done(self.1, player, advancement, message)
+            .advancement_done(self.1.into(), player, advancement, message)
     }
 }

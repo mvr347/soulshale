@@ -55,13 +55,20 @@ pub(super) fn listed_drops(
 
 /// `destroyVanishingCursedItems` + `Inventory.dropAll`: the stacks that drop, taken out of the
 /// inventory, in drop order.
-pub(super) fn take_drops(
+pub(crate) fn take_drops(
     data: Option<&soulshale_gamedata::GameData>,
     inventory: &mut crate::inventory::PlayerInventory,
 ) -> Vec<crate::item::ItemStack> {
     let vanishing =
         |stack: &crate::item::ItemStack| data.is_some_and(|d| d.prevents_equipment_drop(stack));
     let inv = inventory;
+    if let Some(i) = inv.flying
+        && !inv.is_another(i)
+        && let Some(stack) = inv.get_mut(i).filter(|s| !s.is_empty())
+    {
+        stack.shrink(1);
+        inv.flying = None;
+    }
     // The main inventory, then the equipment in `EquipmentSlot` order.
     let slots = inv
         .items

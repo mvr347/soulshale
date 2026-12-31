@@ -83,13 +83,7 @@ pub fn start_fall_flying(
         let start = !flying && can_glide(&entity, data) && !f.in_water() && !f.in_lava();
         if (start || flying)
             && !crate::gameplay_events::toggle_of(
-                ents,
-                crate::hooks::HookWorld {
-                    level,
-                    entities: Some(ents),
-                    player: None,
-                    attributes: None,
-                },
+                (level, &mut *ents).into(),
                 player,
                 crate::gameplay_events::toggle_kind::GLIDE,
                 start,
@@ -191,11 +185,13 @@ pub(crate) fn hurt_slot(
     };
     let stack = player.inventory.get(index).clone();
     // Its item events read the player in the world lent back to them.
-    let change = crate::survival::player::item_damage(entity, player, env, &stack, 1, false);
+    let change =
+        crate::survival::player::item_damage(entity, player, env, (index, &stack), 1, false);
     if change == 0 {
         return;
     }
-    let Some(s) = player.inventory.get_mut(index) else {
+    let stack = player.inventory.get_mut(index);
+    let Some(s) = stack.filter(|s| !s.is_empty()) else {
         return;
     };
     let d = item::damage(s).saturating_add(change);
@@ -209,8 +205,8 @@ pub(crate) fn hurt_slot(
     if broke && let Some(before) = before {
         let uuid = entity.as_ref().uuid();
         crate::survival::player::event_world(env, entity, player, |hooks, world| {
-            let owner = crate::gameplay_events::ItemOwner::player(hooks, world, uuid);
-            crate::gameplay_events::item_break(owner, &before);
+            let owner = (uuid, names::entity_type::PLAYER);
+            crate::gameplay_events::broke(hooks, world, owner, &before);
         });
     }
     if broke {

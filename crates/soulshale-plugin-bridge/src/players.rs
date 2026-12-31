@@ -23,7 +23,7 @@ use soulshale_plugin_host::Text;
 use soulshale_plugin_host::api::{Caller, Error, PlayersGlobal, PlayersRead, PlayersWrite, Result};
 use soulshale_protocol::packets::play::clientbound::{
     DeleteChat, DisguisedChat, LevelParticles, SetActionBarText, SetSubtitleText, SetTitleText,
-    SetTitlesAnimation, SoundDirect, StopSound, SystemChat, TabList, Transfer,
+    SetTitlesAnimation, SoundDirect, SoundEntityDirect, StopSound, SystemChat, TabList, Transfer,
 };
 use soulshale_protocol::text::Component;
 use soulshale_protocol::types::Identifier;
@@ -112,6 +112,20 @@ pub(super) fn sound_packet(sound: &SoundSpec) -> Result<SoundDirect> {
         volume: sound.volume,
         pitch: sound.pitch,
         seed: sound.seed,
+    })
+}
+
+/// The packet of a plugin's sound that follows the entity with the network id `entity_id`.
+pub(super) fn entity_sound_packet(entity_id: i32, sound: &SoundSpec) -> Result<SoundEntityDirect> {
+    let s = sound_packet(sound)?;
+    Ok(SoundEntityDirect {
+        sound: s.sound,
+        fixed_range: s.fixed_range,
+        source: s.source,
+        entity_id,
+        volume: s.volume,
+        pitch: s.pitch,
+        seed: s.seed,
     })
 }
 
@@ -537,6 +551,18 @@ impl PlayersGlobal for Services {
         Ok(())
     }
 
+    fn play_entity_sound(
+        &self,
+        _caller: &Caller<'_>,
+        player: AbiUuid,
+        entity: i32,
+        sound: &SoundSpec,
+    ) -> Result<()> {
+        let packet = entity_sound_packet(entity, sound)?;
+        self.sink(player)?.send(&packet);
+        Ok(())
+    }
+
     fn stop_sound(
         &self,
         _caller: &Caller<'_>,
@@ -623,11 +649,13 @@ impl PlayersGlobal for Services {
         if g.parts().world.dimensions.generation(dest) != Some(generation) {
             return Err(Error::invalid("stale destination"));
         }
-        self.live()?.run_in_world(from, move |w| {
+        // The player does not leave before, and one that changed worlds first is followed.
+        let frame: Arc<dyn soulshale_command_exec::CommandFrame> = self.live()?.arc();
+        frame.change_in_world(from, player, move |w| {
             if g.parts().world.dimensions.generation(dest) != Some(generation) {
                 return;
             }
-            let frame = w.plugin_frame();
+            let frame = w.frame().arc();
             if dest != w.id() {
                 w.teleport_to_world(player, dest, pos, Some(rotation), 0, Some(cause));
                 return;
@@ -653,19 +681,7 @@ impl PlayersGlobal for Services {
     }
 
     fn saved_data(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<Vec<u8>> {
-        let player = player.to_u128();
-        let root = self
-            .player_store
-            .load_nbt(player)
-            .map_err(|e| {
-                self.player_store.log_unreadable(player, &e);
-                Error::new(status::ERROR, "cannot read the player's data")
-            })?
-            .ok_or_else(|| Error::not_found("the player has no saved data"))?;
-        let mut out = Vec::new();
-        soulshale_nbt::write::write_named("", &root, &mut out)
-            .map_err(|_| Error::code(status::ERROR))?;
-        Ok(out)
+        super::saved_records::saved_data(self, player.to_u128())
     }
 
     fn data_on_disk(&self, _caller: &Caller<'_>, player: AbiUuid) -> Result<bool> {
@@ -772,20 +788,22 @@ impl PlayersGlobal for Services {
         })
     }
 
-    fn save_data(&self, _caller: &Caller<'_>, player: AbiUuid, mut nbt: &[u8]) -> Result<()> {
-        let root =
-            soulshale_nbt::read::read_named(&mut nbt, &mut soulshale_nbt::read::Budget::file())
-                .map(super::items::own_commands)
-                .map_err(|_| Error::invalid("the data is no NBT compound"))?;
-        let global = self.live()?;
-        let player = Uuid(player.to_u128());
-        if self.player_store.merge_offline(player.0, root, || {
-            global.parts().roster.players.is_taken(player)
-        }) {
-            Ok(())
-        } else {
-            Err(Error::new(status::WRONG_PHASE, "the player is online"))
-        }
+    fn save_data(&self, _caller: &Caller<'_>, player: AbiUuid, nbt: &[u8]) -> Result<()> {
+        super::saved_records::save_data(self, player.to_u128(), nbt)
+    }
+
+    fn saved_record(&self, _caller: &Caller<'_>, player: AbiUuid, record: u32) -> Result<Vec<u8>> {
+        super::saved_records::saved_record(self, player.to_u128(), record)
+    }
+
+    fn replace_record(
+        &self,
+        _caller: &Caller<'_>,
+        player: AbiUuid,
+        record: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        super::saved_records::replace_record(self, player.to_u128(), record, data)
     }
 
     fn send_block_changes(
@@ -1353,13 +1371,14 @@ impl PlayersWrite for PluginWorld<'_> {
     }
 
     fn load_data(&mut self, player: AbiUuid) -> Result<()> {
-        let player = player.to_u128();
-        match self.0.ports_mut()?.reload_player(player) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Error::not_found("no such player in this world")),
-            // The world logged why.
-            Err(_) => Err(Error::new(status::ERROR, "cannot read the player's data")),
+        let level = self.0.level_mut();
+        let id = level.entities.player_by_uuid(player.to_u128());
+        let id = id.ok_or_else(|| Error::not_found("no such player in this world"))?;
+        if level.entities.player(id).is_none() {
+            return Err(Error::wrong_owner());
         }
+        let frame = self.1;
+        loaded(level.with_lent_entities(|level, entities| frame.reload_player(level, entities, id)))
     }
 
     fn save_live(&mut self, player: AbiUuid) -> Result<()> {
@@ -1422,7 +1441,16 @@ impl PlayersWrite for PluginWorld<'_> {
     }
 }
 
+/// The answer of `load_data`; the server logged why it could not read the data.
+pub(super) fn loaded(done: std::io::Result<()>) -> Result<()> {
+    done.map_err(|_| Error::new(status::ERROR, "cannot read the player's data"))
+}
+
 impl PlayersWrite for LevelView<'_> {
+    fn load_data(&mut self, player: AbiUuid) -> Result<()> {
+        self.load_player(player)
+    }
+
     fn set_statistic(&mut self, player: AbiUuid, name: &str, value: i32) -> Result<()> {
         let stats = self
             .lent_attributes(player.to_u128())

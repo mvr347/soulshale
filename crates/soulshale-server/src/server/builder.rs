@@ -668,6 +668,7 @@ fn storage(
             budget.memory_plan().min_unsaved_unloaded,
             64 << 20,
         ),
+        commits_answer_for_writes: built_in_storage.is_some(),
     };
     log_slot("chunk-storage", &origin);
     let storage = StorageSlot {
@@ -934,8 +935,7 @@ fn new_global(
     let packs = parts.packs.map(Arc::as_ref);
     let clock = Clock::new();
     let max_players = usize::try_from(config.properties.max_players).unwrap_or(0);
-    let blocked = &config.server.commands.blocked;
-    let features = &parts.data_packs.features;
+    let (blocked, features) = (&config.server.commands.blocked, &parts.data_packs.features);
     let commands = command_tree(config, features, &parts.plugins.command_trees(), blocked);
     phases.lap("commands");
     let game = Arc::new(crate::packs::checked_game_data(packs, parts.opened_packs)?);
@@ -1006,7 +1006,7 @@ fn new_global(
             answers: Arc::default(),
             blocked: blocked.clone(),
         },
-        ticking: crate::global::Ticking::new(clock, config.properties.pause_when_empty_seconds),
+        ticking: crate::global::Ticking::new(clock, config),
         diagnostics: crate::global::ServerDiagnostics {
             stats: crate::diagnostics::Diagnostics::new(phases.started),
             session: crate::session_recording::Recorder::new(
@@ -1051,6 +1051,7 @@ fn new_global(
         departures: crate::world::travel::Departures::default(),
         returning: crate::world::travel::Returning::default(),
         held_commands: crate::held_commands::HeldCommands::default(),
+        chats: crate::chat::beside::ChatChains::default(),
         respawns: crate::world::travel::Respawns::default(),
         server_tick: std::sync::atomic::AtomicU64::new(0),
         this: this.clone(),
@@ -1249,6 +1250,7 @@ impl Server {
             global_queue: VecDeque::new(),
             console_lines: VecDeque::new(),
             remote_menus: Vec::new(),
+            bulk: super::save::Bulk::default(),
             tick_count: 0,
             next_tick: 0,
             empty_ticks: 0,
@@ -1275,7 +1277,7 @@ impl Server {
             test_bots: Vec::new(),
             plugin_reload: None,
             dupe_waiting: Vec::new(),
-            joins_this_tick: 0,
+            joins_this_tick: crate::join_time::TickJoins::default(),
             pre_logins: None,
             layout: parts.layout,
             player_store: parts.player_store,

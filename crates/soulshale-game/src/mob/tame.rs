@@ -45,7 +45,7 @@ pub fn tame(m: &mut MobData, owner: u128) {
 /// The plugins' tame event (`crate::hooks::EventKind::EntityTame`) of `animal` by the player
 /// `owner` (its UUID): whether it may (`false`: the attempt fails). Without listeners one
 /// branch.
-pub fn tame_event(level: &Level, ents: &Entities, animal: EntityId, owner: u128) -> bool {
+pub fn tame_event(level: &Level, ents: &mut Entities, animal: EntityId, owner: u128) -> bool {
     let Some(hooks) = ents.hooks_for(crate::hooks::EventKind::EntityTame) else {
         return true;
     };
@@ -59,7 +59,7 @@ pub fn tame_event(level: &Level, ents: &Entities, animal: EntityId, owner: u128)
         player: owner,
         ..crate::hooks::Event::new(crate::hooks::EventKind::EntityTame)
     };
-    hooks.event(crate::hooks::HookWorld::split(level, ents), &mut ev);
+    crate::hooks::DamageWorld::from((level, &mut *ents)).fire(&*hooks, &mut ev, None);
     !ev.cancelled
 }
 
@@ -91,11 +91,9 @@ pub fn owner_of(ents: &Entities, m: &MobData) -> Option<EntityId> {
 
 /// Paper's `EntityToggleSitEvent` of the ticking mob about to sit down (`on`) or stand up:
 /// whether it may.
-pub(crate) fn may_sit(t: &Tick<'_, '_>, on: bool) -> bool {
-    let world = crate::hooks::HookWorld::split(t.level, t.ents);
+pub(crate) fn may_sit(t: &mut Tick<'_, '_>, on: bool) -> bool {
     crate::gameplay_events::toggle_of(
-        t.ents,
-        world,
+        (t.level, &mut *t.ents).into(),
         t.id,
         crate::gameplay_events::toggle_kind::SIT,
         on,
@@ -103,10 +101,14 @@ pub(crate) fn may_sit(t: &Tick<'_, '_>, on: bool) -> bool {
 }
 
 /// [`may_sit`] of the mob `id` outside its tick (hurt or used by a player).
-pub(crate) fn may_sit_in(level: Option<&Level>, ents: &Entities, id: EntityId, on: bool) -> bool {
+pub(crate) fn may_sit_in(
+    level: Option<&Level>,
+    ents: &mut Entities,
+    id: EntityId,
+    on: bool,
+) -> bool {
     crate::gameplay_events::toggle_of(
-        ents,
-        crate::hooks::HookWorld::split(level, ents),
+        (level, ents).into(),
         id,
         crate::gameplay_events::toggle_kind::SIT,
         on,
@@ -316,7 +318,10 @@ pub fn owner_hurt_by_can_use(
     }
     // `canAttack(target, TargetingConditions.DEFAULT)` (never the owner).
     let owner = owner_of(t.ents, t.mob_ref());
-    if !crate::mob::goals::can_attack(t, target) || owner == Some(target) {
+    if !crate::mob::goals::can_attack(t, target)
+        || owner == Some(target)
+        || crate::mob::attack::allied_to(t, target)
+    {
         return false;
     }
     // `Wolf.wantsToAttack`: no creepers, ghasts, armour stands, tamed horses or tamed pets
@@ -367,11 +372,7 @@ pub fn owner_hurt_stamp(t: &Tick<'_, '_>, by_owner: bool) -> i32 {
 /// and mob-ridden zombie mounts no; sulfur cubes only with a body item.
 fn can_be_leashed(ents: &Entities, id: EntityId, m: &MobData) -> bool {
     use crate::mob::brain::memory::MemoryType;
-    let mob_controlled = || {
-        ents.passengers_of(id)
-            .first()
-            .is_some_and(|&p| ents.mob(p).is_some())
-    };
+    let mob_controlled = || crate::mob::first_mob_passenger(ents, id).is_some();
     let aggravated = || {
         m.brain
             .as_ref()

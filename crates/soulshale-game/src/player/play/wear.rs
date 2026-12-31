@@ -36,7 +36,7 @@ pub(super) fn hurt_and_break(ctx: &mut PlayContext<'_>, hand: Hand, amount: i32)
         ctx.actor.creative(),
     );
     let creative = ctx.actor.creative();
-    let damage = item_damage_event(ctx, &stack, damage, amount, creative);
+    let damage = item_damage_event(ctx, (hand, &stack), damage, amount, creative);
     let slot = match hand {
         Hand::MainHand => ctx.inventory.selected_item_mut(),
         Hand::OffHand => Some(&mut ctx.inventory.offhand),
@@ -63,9 +63,13 @@ pub(super) fn hurt_and_break(ctx: &mut PlayContext<'_>, hand: Hand, amount: i32)
 
 /// Bukkit's `PlayerItemDamageEvent` of the acting player for `stack` losing `damage`
 /// (`original` before Unbreaking): the damage to apply.
+///
+/// Its handlers may hurt or kill the player, which stands in the level for that: 0 then once it is
+/// dead. 0 also when one put another stack into the slot: the item wears, and may break, in no slot
+/// then.
 pub(super) fn item_damage_event(
-    ctx: &PlayContext<'_>,
-    stack: &ItemStack,
+    ctx: &mut PlayContext<'_>,
+    (hand, stack): (Hand, &ItemStack),
     damage: i32,
     original: i32,
     infinite: bool,
@@ -78,9 +82,33 @@ pub(super) fn item_damage_event(
     {
         return damage;
     }
-    let owner =
-        crate::gameplay_events::ItemOwner::player(ctx.hooks, ctx.hook_world(), ctx.actor.uuid);
-    crate::gameplay_events::item_damage(Some(owner), stack, damage, original)
+    let (hooks, uuid) = (ctx.hooks, ctx.actor.uuid);
+    let index = ctx.inventory.hand_slot(hand);
+    let outer = ctx.inventory.start_watch();
+    let damage = ctx.lend_level(|level| {
+        let world = match level.level_mut() {
+            Some(level) => crate::hooks::DamageWorld::Level(level),
+            None => crate::hooks::DamageWorld::Read(crate::hooks::HookWorld::NONE),
+        };
+        crate::gameplay_events::player_item_damage(hooks, world, uuid, stack, (damage, original))
+    });
+    let dead = |s: &crate::survival::Survival| s.is_dead_or_dying();
+    if ctx.inventory.end_watch(index, outer) {
+        let broke = crate::advancements::view::damage_replaced(
+            ctx.advancements.as_deref_mut(),
+            ctx.stats.as_mut().map(|s| &mut **s.get_mut()),
+            stack,
+            damage,
+        );
+        if broke {
+            item_break_event(ctx, break_event_stack(ctx.hooks, stack));
+        }
+        return 0;
+    }
+    if ctx.survival.as_deref().is_some_and(dead) {
+        return 0;
+    }
+    damage
 }
 
 /// The stack before it may break while a plugin listens to `PlayerItemBreakEvent`.
@@ -94,10 +122,12 @@ pub(super) fn break_event_stack(
 }
 
 /// `PlayerItemBreakEvent` of the acting player with the stack [`break_event_stack`] kept.
-pub(super) fn item_break_event(ctx: &PlayContext<'_>, before: Option<ItemStack>) {
+pub(super) fn item_break_event(ctx: &mut PlayContext<'_>, before: Option<ItemStack>) {
     if let Some(before) = before {
-        let owner =
-            crate::gameplay_events::ItemOwner::player(ctx.hooks, ctx.hook_world(), ctx.actor.uuid);
+        let (hooks, uuid) = (ctx.hooks, ctx.actor.uuid);
+        let mut play = ctx.loan();
+        let world = crate::hooks::DamageWorld::Play(&mut play);
+        let owner = crate::gameplay_events::ItemOwner::player(hooks, world, uuid);
         crate::gameplay_events::item_break(owner, &before);
     }
 }

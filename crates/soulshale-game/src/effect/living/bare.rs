@@ -10,6 +10,7 @@ use soulshale_world::entity::EntityId;
 
 use crate::effect::active::{EffectChange, EffectVerdict};
 use crate::effect::{ActiveEffects, EffectHost, HurtKind};
+use crate::hooks::DamageWorld;
 use crate::state::Entities;
 
 /// A player as the target of effects added outside its tick and without the world's
@@ -26,7 +27,8 @@ pub(super) struct BareHost<'a> {
 /// gone.
 pub(super) enum Holder<'a, T> {
     Data(&'a mut T),
-    Lent(&'a mut T, &'a Entities),
+    /// The acting player's own, apart from the level.
+    Lent(&'a mut T, &'a mut crate::state::Level),
     Level {
         level: &'a mut crate::state::Level,
         id: EntityId,
@@ -132,7 +134,7 @@ impl<'a, T: Lookup> Holder<'a, T> {
     /// Fires the effect's event of `gate` with the entities (`None` for the data itself).
     fn fire(&mut self, gate: Option<&Gate<'_>>, change: EffectChange<'_>) -> EffectVerdict {
         let level = gate.and_then(|g| g.level);
-        let world = match self {
+        let world: DamageWorld<'_> = match self {
             Holder::Level { level, .. } => {
                 let Some(gate) = gate else {
                     return EffectVerdict::Go { replace: true };
@@ -147,9 +149,10 @@ impl<'a, T: Lookup> Holder<'a, T> {
                     },
                 );
             }
-            Holder::Data(_) => crate::hooks::HookWorld::NONE,
-            Holder::Lent(_, ents) => crate::hooks::HookWorld::split(level, ents),
-            Holder::Entities { ents, .. } => crate::hooks::HookWorld::split(level, ents),
+            Holder::Data(_) => crate::hooks::HookWorld::NONE.into(),
+            // Inside another event of the acting player: only a hit on it waits for its end.
+            Holder::Lent(_, level) => (&mut **level).into(),
+            Holder::Entities { ents, .. } => (level, &mut **ents).into(),
         };
         gate.map_or(EffectVerdict::Go { replace: true }, |g| {
             g.fire(world, change)
@@ -191,11 +194,7 @@ impl<'l> Gate<'l> {
         })
     }
 
-    fn fire(
-        &self,
-        world: crate::hooks::HookWorld<'_>,
-        mut change: EffectChange<'_>,
-    ) -> EffectVerdict {
+    fn fire(&self, world: DamageWorld<'_>, mut change: EffectChange<'_>) -> EffectVerdict {
         change.source = self.source;
         crate::gameplay_actions::effect_change(&*self.hooks, world, self.uuid, self.kind, change)
     }

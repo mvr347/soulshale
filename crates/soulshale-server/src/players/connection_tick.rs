@@ -32,8 +32,7 @@ impl crate::world::ServerWorld {
         frame: &std::sync::Arc<crate::frame::Frame>,
     ) {
         let id = self.id();
-        let entities = &mut self.level_mut().entities;
-        crate::commands::answer_suggestions(entities, &global.parts(), &**frame, id);
+        crate::commands::answer_suggestions(self.level_mut(), &global.parts(), &**frame, id);
         self.close_left(global, frame);
     }
 
@@ -225,11 +224,7 @@ impl WorldPlayers {
             if let Some(reason) =
                 frame.player_kick((world, Some(&mut *level)), uuid, *kick.reason, cause)
             {
-                if global
-                    .plugin
-                    .plugins
-                    .wants(soulshale_abi::events::event::PLAYER_LEAVE)
-                {
+                if super::joint::leaves_in_joint_phase(global) {
                     // Disconnect now. The shared input phase processes the closed connection.
                     if let Some(player) = level.entities.player(id) {
                         player.connection.sink.kick(reason);

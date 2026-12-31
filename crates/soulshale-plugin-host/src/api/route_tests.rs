@@ -950,6 +950,48 @@ fn a_player_between_worlds_reads_its_inventory_from_the_landing_and_the_rest_fro
     assert!(server.asked.lock().expect("asked").is_empty());
 }
 
+/// A thread of a plugin that reads an inventory may write what it found back changed: it gets the
+/// whole world, which it keeps for the write, not the view of a step, which any other read takes.
+#[test]
+fn a_thread_that_reads_an_inventory_gets_the_whole_world() {
+    let mut server = Server::default();
+    server.slots.push((OTHER.index, Slot::new("other")));
+    let (_host, plugin, server) = host_with(server);
+    let behind = WriteBehind::new(Arc::new(AtomicBool::new(false)));
+    let block = Subject::Block(OTHER, BlockPos { x: 1, y: 2, z: 3 });
+    for inventory in [true, false] {
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let mut answered = 0;
+                let mut ctx = CallCtx::thread(&plugin);
+                let read = |w: &mut dyn World| {
+                    answered = w.handle().generation;
+                    Ok(())
+                };
+                if inventory {
+                    read_inventory_on_owner(&mut ctx, &block, read).expect("the read");
+                } else {
+                    read_on_owner(&mut ctx, &block, read).expect("the read");
+                }
+                answered
+            });
+            let slot = server.slot(OTHER);
+            while !slot.pending() {
+                std::thread::yield_now();
+            }
+            slot.serve(&mut Turn::step(OTHER, &behind), false);
+            while !reader.is_finished() {
+                let mut whole = Turn::step(OTHER, &behind);
+                whole.whole = true;
+                slot.serve(&mut whole, true);
+                std::thread::yield_now();
+            }
+            let whole = reader.join().expect("the reader") == WHOLE;
+            assert_eq!(whole, inventory);
+        });
+    }
+}
+
 /// A permission check on the thread of a player's own world while that thread uses the world
 /// in a way it cannot lend (it sends the player's command tree): its reads of the player are
 /// answered from what the world published last, without a warning; what that cannot answer
@@ -1369,3 +1411,41 @@ mod tick_time_left;
 
 #[path = "route_tests/queued_write_tests.rs"]
 mod queued_writes;
+
+/// A text that would be saved empty is refused, also in a list, in SNBT and for a write that is
+/// queued. The Java layer may write it, as on Paper.
+#[test]
+fn only_the_java_layer_writes_texts_that_cannot_be_saved() {
+    use api::write_behind::{edits::seen_of_merge, overlay::kept_data};
+    let (host, _plugin, _server) = host();
+    let args = CallArgs::new(Arc::new(Server::default()));
+    let long = "a".repeat(65_536);
+    let list = format!("[\"{long}\"]");
+    let merge = format!("{{a:{{b:\"{long}\"}}}}");
+    for (id, answer) in [
+        ("guard", Err(status::INVALID_ARGUMENT)),
+        ("openbukkit", Ok(())),
+    ] {
+        let plugin = plugin_named(&host, id, None);
+        let done = api::with_context(crate::context::thread_ctx(&plugin), |_| {
+            for (kind, text, answer) in [
+                (abi::data_type::STRING, &long[1..], Ok(())),
+                (abi::data_type::STRING, &long[..], answer),
+                (abi::data_type::LIST, &list[..], answer),
+            ] {
+                let value = abi::DataValue {
+                    kind,
+                    bytes: abi::Bytes::new(text.as_bytes()),
+                };
+                let now = api::persistent::to_tag(&value).map(drop);
+                assert_eq!(now.map_err(|e| e.code), answer, "{id}");
+                let queued = kept_data(&value, &args).map(drop);
+                assert_eq!(queued.map_err(|e| e.code), answer, "{id}");
+            }
+            let merged = seen_of_merge(abi::Uuid::NIL, &merge).map(drop);
+            assert_eq!(merged.map_err(|e| e.code), answer, "{id}");
+            Ok(())
+        });
+        assert!(done.is_ok());
+    }
+}

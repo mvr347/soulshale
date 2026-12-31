@@ -715,7 +715,7 @@ fn tempts(data: Option<&soulshale_gamedata::GameData>, m: &MobData, item: u16) -
 }
 
 /// The nearest player within the tempt range (16) holding a tempting item.
-fn tempting_player(t: &Tick<'_, '_>) -> Option<EntityId> {
+fn tempting_player(t: &mut Tick<'_, '_>) -> Option<EntityId> {
     let range = 16.0;
     let p = t.pos();
     let eye = Vec3::new(p.x, t.eye_y(), p.z);
@@ -745,7 +745,7 @@ fn tempting_player(t: &Tick<'_, '_>) -> Option<EntityId> {
             best = Some((id, d));
         }
     });
-    best.map(|(id, _)| id)
+    crate::mob::goals::ask_tempting(t, best.map(|(id, _)| id))
 }
 
 pub fn goal_can_use(t: &mut Tick<'_, '_>, g: &mut GhastGoal) -> bool {

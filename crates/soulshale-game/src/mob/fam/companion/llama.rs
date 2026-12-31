@@ -240,7 +240,7 @@ pub fn spit_tick(t: &mut MissileTick<'_, '_>) {
         m.left_owner = left_owner;
     }
     // Bukkit's `ProjectileHitEvent`: a cancelled hit is ignored, the spit flies on.
-    let hit_event = |what| crate::mob::missile::hit_event(t.level, t.ents, t.id, d.owner, what);
+    let mut hit_event = |what| crate::mob::missile::hit_event(t.level, t.ents, t.id, d.owner, what);
     let hit = hit.filter(|&target| hit_event(crate::mob::missile::HitWhat::Entity(target)));
     let block_hit = block_hit.filter(|&(block, at)| {
         hit.is_some() || hit_event(crate::mob::missile::HitWhat::Block(block, at))
@@ -591,7 +591,9 @@ pub fn can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
             if t.ents.player(by).is_some() {
                 crate::mob::goals::test_player(t, by, true, -1.0, true)
             } else {
-                crate::mob::goals::can_attack(t, by) && crate::mob::living::has_line_of_sight(t, by)
+                crate::mob::goals::can_attack(t, by)
+                    && !crate::mob::attack::allied_to(t, by)
+                    && crate::mob::living::has_line_of_sight(t, by)
             }
         }
     }

@@ -127,7 +127,8 @@ pub fn enforce_game_mode(
         return false;
     }
     // A target of this level: its handlers read the player there.
-    let at = target.entity.is_some().then_some((&*level, target.world));
+    let here = target.entity.is_some();
+    let at = here.then_some((&mut *level, target.world));
     if !frame.game_mode_change(at, target.uuid, target.game_mode, mode) {
         return false;
     }
@@ -281,19 +282,19 @@ pub fn teleport_local(
 }
 
 fn teleport_destination(
-    level: &Level,
+    level: &mut Level,
     id: soulshale_world::entity::EntityId,
     pos: Vec3,
     yaw: f32,
     pitch: f32,
     cause: u32,
 ) -> Option<soulshale_game::hooks::Place> {
-    use soulshale_game::hooks::{EventKind, HookWorld, Place};
+    use soulshale_game::hooks::{EventKind, Place};
     let to = Place::looking(pos, yaw, pitch);
     if level.entities.player(id).is_some()
         && let Some(hooks) = level.hooks_for(EventKind::PlayerTeleport)
     {
-        return player::teleport_event(Some(&*hooks), HookWorld::of(level), id, cause, to);
+        return player::teleport_event(Some(&*hooks), level.into(), id, cause, to);
     }
     Some(to)
 }
@@ -1065,36 +1066,37 @@ pub fn msg(
         target_name: None,
     };
     let max = global.roster.chat.max_pending_messages;
-    for target in targets {
-        let outgoing = ChatTypeBound {
-            chat_type: global.roster.chat_types.msg_outgoing,
-            name: sender.clone(),
-            target_name: Some(
-                global
-                    .roster
-                    .players
-                    .chat_name(Uuid(target.uuid))
-                    .unwrap_or_else(|| display_name(&target.name, target.uuid)),
-            ),
-        };
-        let to_sender = source.uuid().is_some_and(|u| {
-            global
-                .roster
-                .players
-                .send_chat(Uuid(u), message, &outgoing, max)
-        });
-        if !to_sender {
-            log::info!(
-                "You whisper to {}: {}",
-                target.name,
-                message.decorated_content().plain()
-            );
-        }
-        global
-            .roster
-            .players
-            .send_chat(Uuid(target.uuid), message, &incoming, max);
-    }
+    let to: Vec<(Uuid, String, ChatTypeBound)> = targets
+        .iter()
+        .map(|target| {
+            let shown = (global.roster.players.chat_name(Uuid(target.uuid)))
+                .unwrap_or_else(|| display_name(&target.name, target.uuid));
+            let outgoing = ChatTypeBound {
+                chat_type: global.roster.chat_types.msg_outgoing,
+                name: sender.clone(),
+                target_name: Some(shown),
+            };
+            (Uuid(target.uuid), target.name.clone(), outgoing)
+        })
+        .collect();
+    let (own, message) = (source.uuid(), message.clone());
+    source.frame.send_in_turn(
+        message.sender,
+        Box::new(move |roster| {
+            let players = &roster.players;
+            for (target, name, outgoing) in to {
+                let to_sender =
+                    own.is_some_and(|u| players.send_chat(Uuid(u), &message, &outgoing, max));
+                if !to_sender {
+                    log::info!(
+                        "You whisper to {name}: {}",
+                        message.decorated_content().plain()
+                    );
+                }
+                players.send_chat(target, &message, &incoming, max);
+            }
+        }),
+    );
     i32::try_from(targets.len()).unwrap_or(i32::MAX)
 }
 
@@ -1249,7 +1251,7 @@ pub fn kick_unlisted(
 pub fn switch_whitelist(
     global: &Parts<'_>,
     frame: &dyn crate::CommandFrame,
-    (world, level): (crate::WorldId, Option<&Level>),
+    (world, level): (crate::WorldId, Option<&mut Level>),
     on: bool,
 ) {
     use soulshale_game::hooks::{Event, EventKind};
@@ -1278,11 +1280,10 @@ pub fn whitelist_switch(
         };
         return Err(CommandError::new(key, vec![]));
     }
-    {
-        let level = env.level_ref(source.world);
-        let place = (source.world, level.as_deref());
-        switch_whitelist(global, env.frame, place, on);
-    }
+    let frame = env.frame;
+    let mut level = env.level_mut(source.world);
+    switch_whitelist(global, frame, (source.world, level.as_deref_mut()), on);
+    drop(level);
     let key = if on {
         "commands.whitelist.enabled"
     } else {
@@ -1326,7 +1327,7 @@ pub fn whitelist_list(source: &CommandSource, global: &Parts<'_>) -> i32 {
 pub fn change_whitelist(
     global: &Parts<'_>,
     frame: &dyn crate::CommandFrame,
-    (world, level): (crate::WorldId, Option<&Level>),
+    (world, level): (crate::WorldId, Option<&mut Level>),
     (player, name): (u128, &str),
     add: bool,
 ) -> bool {
@@ -1363,9 +1364,10 @@ pub fn whitelist_change(
     for p in profiles {
         if listed.contains(&p.uuid) != add {
             // As on Paper, the command reports the change also when a plugin refused it.
-            let level = env.level_ref(source.world);
-            let place = (source.world, level.as_deref());
-            change_whitelist(global, env.frame, place, (p.uuid, &p.name), add);
+            let frame = env.frame;
+            let mut level = env.level_mut(source.world);
+            let place = (source.world, level.as_deref_mut());
+            change_whitelist(global, frame, place, (p.uuid, &p.name), add);
             drop(level);
             count += 1;
             let key = if add {

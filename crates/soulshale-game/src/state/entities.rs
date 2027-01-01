@@ -198,10 +198,16 @@ pub struct Entities {
     /// The mobs whose `waypoint_transmit_range` was updated since the last locator bar update
     /// (`onAttributeUpdated`: `trackWaypoint` remakes their connections).
     pub waypoint_retrack: FxHashSet<EntityId>,
+    /// The mobs that may hold a job site, by its position ([`Entities::note_job_site`]).
+    pub(crate) job_sites: crate::state::job_sites::JobSites,
     /// Mobs whose effects changed the synched effect data (`effectsDirty`): their invisibility
     /// and glowing flags follow after the entity tick (`ChunkMap.sendEntityChanges`, see
     /// [`crate::effect::living::update_dirty_flags`]).
     pub(crate) effect_flags: Vec<EntityId>,
+    /// The changed attributes of mobs that wait for the tracker's next update of them
+    /// (`AttributeMap.attributesToSync`, see [`crate::effect::living::take_mob_attributes`]).
+    pub(crate) mob_attributes:
+        FxHashMap<EntityId, Vec<soulshale_item::effect::attribute::Attribute>>,
     /// The UUIDs of the player NPCs removed since [`Entities::take_npcs_gone`].
     pub(crate) npcs_gone: Vec<u128>,
     /// The cause of the orbs added now ([`Entities::with_orb_cause`]).
@@ -264,9 +270,9 @@ pub struct Entities {
     pub(crate) left_behind: Vec<LeftBehind>,
     /// The source of the game event being posted when it may be gone, with its UUID.
     pub(crate) event_source: Option<(EntityId, u128)>,
-    /// The source of the explosion whose damage and blocks wait, with its UUID and type: it may
-    /// be gone before them (an end crystal hit outside the tick, [`Entities::damager`]).
-    pub(crate) exploded: Option<(EntityId, u128, soulshale_data::entity::EntityTypeId)>,
+    /// The source of the explosion whose damage and blocks wait, with its UUID, type and network id:
+    /// it may be gone before them (an end crystal hit outside the tick, [`Entities::damager`]).
+    pub(crate) exploded: Option<(EntityId, u128, soulshale_data::entity::EntityTypeId, i32)>,
     /// The UUID of the last entity whose damage a plugin cancelled (Paper's
     /// `lastDamageCancelled`), 0 for none: an explosion does not push it.
     pub(crate) refused_damage: u128,

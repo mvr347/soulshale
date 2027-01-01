@@ -27,9 +27,15 @@ pub mod trash;
 pub mod watch;
 
 use soulshale_data::names;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
+use std::ops::ControlFlow;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
+use soulshale_base::hash::FxHashSet;
 use soulshale_nbt::Tag;
+use soulshale_platform::fs;
 
 pub use rules::Rules;
 pub use run::{Guard, Offline, Target};
@@ -80,24 +86,72 @@ fn place(tag: Option<&Tag>) -> Option<(String, [i32; 3])> {
     }
 }
 
-/// The places of every player file of the world in `level_dir` in `dimension`: the last
-/// position, the respawn point (bed, anchor) and the last death location.
-pub fn player_places(level_dir: &Path, dimension: &str) -> Vec<[i32; 3]> {
-    let mut out = Vec::new();
-    let dir = level_dir.join("players").join("data");
-    let Ok(entries) = soulshale_platform::fs::read_dir(&dir) else {
-        return out;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "dat") {
-            continue;
+/// The damaged player files the log named already, so that a question asked in parts does not name
+/// them for every part.
+#[derive(Debug, Default)]
+pub struct Told(Mutex<FxHashSet<u64>>);
+
+impl Told {
+    /// The most files kept; with more it starts over and names them again.
+    const MOST: usize = 1 << 16;
+
+    /// Whether the player file `path` was not named yet as it (or its `_old` file) is now.
+    fn first(&self, path: &Path) -> bool {
+        let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+        let mut hasher = DefaultHasher::new();
+        (
+            path,
+            modified(path),
+            modified(&path.with_extension("dat_old")),
+        )
+            .hash(&mut hasher);
+        let mut told = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if told.len() >= Self::MOST {
+            told.clear();
         }
-        let Ok(Some(root)) = crate::files::read_gzip_nbt_or_old(&path) else {
-            log::warn!(
-                "Trim: cannot read {}; its places are not known",
-                path.display()
-            );
+        told.insert(hasher.finish())
+    }
+}
+
+/// Gives `each` the places of every player file of the world in `level_dir` in `dimension`, until it
+/// breaks: the last position, the respawn point (bed, anchor) and the last death location. Goes on
+/// with the number of player files that cannot be read, whose places are not known. The log names
+/// those that are not in `told`.
+///
+/// # Errors
+/// When the folder of the player files cannot be read: then no place is known.
+pub fn player_places(
+    level_dir: &Path,
+    dimension: &str,
+    told: &Told,
+    mut each: impl FnMut([i32; 3]) -> ControlFlow<()>,
+) -> io::Result<ControlFlow<(), u32>> {
+    let dir = level_dir.join("players").join("data");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ControlFlow::Continue(0)),
+        Err(e) => return Err(e),
+    };
+    let mut unread = 0;
+    for entry in entries {
+        let mut path = entry?.path();
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("dat") => {}
+            // A crash while the file was replaced leaves only this one.
+            Some("dat_old") if !path.with_extension("dat").exists() => {
+                path.set_extension("dat");
+            }
+            _ => continue,
+        }
+        let read = crate::files::read_gzip_nbt_or_old_telling(&path, || told.first(&path));
+        let Ok(Some(root)) = read else {
+            if told.first(&path) {
+                log::warn!(
+                    "Trim: cannot read {}; its places are not known",
+                    path.display()
+                );
+            }
+            unread = u32::saturating_add(unread, 1);
             continue;
         };
         let player_dimension = root
@@ -112,7 +166,9 @@ pub fn player_places(level_dir: &Path, dimension: &str) -> Vec<[i32; 3]> {
                 Tag::Double(v) => floor_block(*v),
                 _ => 0,
             };
-            out.push([block(x), block(y), block(z)]);
+            if each([block(x), block(y), block(z)]).is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
         }
         let mut places = vec![
             place(root.get("respawn")),
@@ -132,10 +188,35 @@ pub fn player_places(level_dir: &Path, dimension: &str) -> Vec<[i32; 3]> {
             places.push(Some((d.to_owned(), [int(x), int(y), int(z)])));
         }
         for (d, pos) in places.into_iter().flatten() {
-            if d == dimension {
-                out.push(pos);
+            if d == dimension && each(pos).is_break() {
+                return Ok(ControlFlow::Break(()));
             }
         }
     }
-    out
+    Ok(ControlFlow::Continue(unread))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use super::*;
+
+    #[test]
+    fn a_damaged_player_file_is_named_again_only_after_a_change() {
+        let dir = std::env::temp_dir().join(format!("soulshale-told-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.dat");
+        fs::write(&path, b"no player").unwrap();
+        let told = Told::default();
+        assert!(told.first(&path));
+        assert!(!told.first(&path));
+        assert!(told.first(&dir.join("b.dat")));
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        assert!(told.first(&path));
+        assert!(!told.first(&path));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

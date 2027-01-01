@@ -148,6 +148,32 @@ pub(super) fn player_out(entities: &Entities) -> bool {
 }
 
 impl Owned for PluginWorld<'_> {
+    fn run_led(
+        &mut self,
+        led: &std::sync::Arc<soulshale_plugin_host::Led>,
+        from: &soulshale_abi::commands::Sender,
+        line: &str,
+    ) -> soulshale_plugin_host::api::Result<soulshale_abi::commands::CommandResult> {
+        self.led_line(led, from, line)
+    }
+
+    fn run_led_in(
+        &mut self,
+        at: WorldHandle,
+        led: &std::sync::Arc<soulshale_plugin_host::Led>,
+        from: &soulshale_abi::commands::Sender,
+        line: &str,
+    ) -> soulshale_plugin_host::api::Result<()> {
+        self.led_line_in(at, led, from, line)
+    }
+
+    fn run_waiting_commands(&mut self) -> soulshale_plugin_host::api::Result<()> {
+        let ports = self.0.ports_mut();
+        let ports = ports.map_err(|_| soulshale_plugin_host::api::Error::wrong_owner())?;
+        ports.run_waiting_commands();
+        Ok(())
+    }
+
     fn handle(&self) -> WorldHandle {
         handle_of(self.1, self.world_id()).unwrap_or(WorldHandle {
             index: self.world_id(),
@@ -541,12 +567,34 @@ impl Owned for LevelView<'_> {
         crate::copies::copies(self.stacks, write, carried)
     }
 
+    fn run_led(
+        &mut self,
+        led: &std::sync::Arc<soulshale_plugin_host::Led>,
+        from: &soulshale_abi::commands::Sender,
+        line: &str,
+    ) -> soulshale_plugin_host::api::Result<soulshale_abi::commands::CommandResult> {
+        match self.standing(|level| level.run_led(led, from, line)) {
+            Err(e) if e.code == soulshale_abi::status::WRONG_OWNER => {
+                self.line_apart(Some(led), from, line)
+            }
+            done => done,
+        }
+    }
+
     fn command_ahead(
         &self,
         from: &soulshale_abi::commands::Sender,
         line: &str,
     ) -> Option<soulshale_abi::commands::CommandResult> {
         self.parses(from, line)
+    }
+
+    fn command_touches(
+        &self,
+        from: &soulshale_abi::commands::Sender,
+        line: &str,
+    ) -> soulshale_plugin_host::Touches {
+        self.touches(from, line)
     }
 
     fn taking(&self) -> Option<soulshale_abi::Uuid> {

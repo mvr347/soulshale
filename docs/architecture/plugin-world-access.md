@@ -226,6 +226,16 @@ flowchart TD
   (`Owned::command_ahead`). Entity actions and a block break with the player's tool go the same way
   (`LevelView::on_standing`). They answer, so where the site holds on to a part they are refused;
   only a player's attack, which says nothing back, waits in the queue.
+- **Commands on one named player.** Where a site does not let go of everything, a line that only
+  changes the items or effects of one player it names (`clear Ann`, `give Ann …`, `effect give Ann …`)
+  still runs at once when the event lends that player: on the player itself, not on the level
+  (`LevelView::line_apart`, `soulshale_command_exec::apart`). The plugin's own slot writes are made at
+  once there too, so without this the line came after what the plugin wrote behind it, and `/clear` took
+  the new items. It changes the only copy of the inventory, as those writes do, and the site reads it
+  again. The stack of an item that wears and the player whose packet is handled are not lent; the line
+  waits there. What waits and may do the same to players comes first (`Touches`, kept with the queue),
+  else the line waits behind it. A rest that does not fit falls at the next apply point; if the player
+  left meanwhile, where it stood.
 - **Subjects that leave.** Writes that wait apply before their subject leaves the world with a copy
   of its data: before a player is saved at its quit (`WorldPlayers::leave_end`), and before a
   player or entity goes to another world (`ServerWorld::apply_waiting_writes`,
@@ -493,7 +503,8 @@ flowchart TD
 - **Turns.** An owner lends its world for one millisecond at most, then goes on itself, however
   many threads ask again at once (plugin threads that read blocks without a pause;
   `soulshale-handover`, module `turn`). A single call is never cut short; a lease between calls
-  ends then too. Between ticks the requests left wake the owner again, once for all of them, so the
+  ends then too, that of a thread that read items before it reads some again, not between a read
+  and its write (after 3 ms at the latest). Between ticks the requests left wake the owner again, once for all of them, so the
   next tick or the stop comes in between. Inside a tick the callers a safe point served rest for
   nine times as long as they had the world, so they get a tenth of the tick at most. For callers
   others wait for (threads that own worlds, the server's thread, chunk jobs, holders of a plugin's
@@ -602,7 +613,9 @@ flowchart TD
   about to go on never costs another one its call.
   A wait for chunks names no thread, so a chunk job that needs a lock looks whether the waits of the
   lock's holder end at such a wait (`jobs.rs`), of whatever world: that world's jobs may be queued
-  behind this one. The holder then runs the job's `STRUCTURE_GENERATE` handler nested in its call.
+  behind this one. A holder in generator code that
+  waits for a world whose load answers it (above) does not count: it goes on without the chunk.
+  Otherwise the holder runs the job's `STRUCTURE_GENERATE` handler nested in its call.
   On a worker at the lowered priority the event's handlers run on a thread at the normal one
   (`Compute::at_normal_priority`), so a worker without a core never holds a plugin's lock.
   Populators and generators need no lock, and the other world events do not run in chunk jobs.

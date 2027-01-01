@@ -37,6 +37,8 @@ use serde_json::{Value, json};
 
 use crate::Result;
 pub(crate) use bukkit::Bukkit;
+pub(crate) use cpu_loss::note as cpu_loss_note;
+pub(crate) use hardware::{count_cpus, hardware, set_bot_cpus};
 pub(crate) use load::{load_sample, load_window};
 pub(crate) use lock::{LOCK_HELD, Lock, overview as lock_overview};
 use plugins::{library_file, package_name, stage_plugin};
@@ -47,6 +49,8 @@ mod bots;
 mod bukkit;
 mod charts;
 mod chunk_work;
+mod cpu_loss;
+mod hardware;
 mod load;
 mod lock;
 mod monitor;
@@ -54,6 +58,7 @@ mod mspt;
 mod plugins;
 mod target_run;
 mod validity;
+mod whole_view;
 #[allow(
     unused_imports,
     reason = "re-exports the split-off items to the sibling modules"
@@ -137,6 +142,9 @@ pub(crate) struct Options {
     pub(crate) hold: Duration,
     /// Wait between reaching a step and its measurement window.
     pub(crate) settle: Duration,
+    /// Before it settles, a step whose bots come to rest or stay in one area waits until each
+    /// has every chunk of its view ([`whole_view`]).
+    pub(crate) whole_view: bool,
     pub(crate) join_rate: f64,
     pub(crate) chat_interval: f64,
     /// The bots' chat turns also send `/list` and plugin messages on `bench:ping`.
@@ -188,6 +196,7 @@ fn parse(args: &[&str]) -> Result<Options> {
         tick_samples: false,
         hold: Duration::from_secs(60),
         settle: Duration::ZERO,
+        whole_view: true,
         join_rate: 20.0,
         chat_interval: 0.0,
         chat_mix: false,
@@ -385,7 +394,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
 
     let _lock = Lock::take(&host, &format!("xtask loadtest from {}", root.display()))?;
     install(&host, "loadbot", &bin_dir.join("loadbot"))?;
-    let hw = hardware(&host)?;
+    let mut hw = hardware(&host)?;
     println!(
         "   hardware: {}; limits {}",
         hw["baseline"].as_str().unwrap_or("?"),
@@ -408,6 +417,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
             Ok(())
         };
         let limits = reset.and_then(|()| bench_json(&host, &["limit", target.name(), &o.limits]));
+        if let Ok(limits) = &limits {
+            set_bot_cpus(&mut hw, &limits["bot_cpu_list"]);
+        }
         let result = prepare_and_ramp(&host, target, &o, &limits, &plugins, with_plugins, &bin_dir);
         stop_target(&host, target, &o, &plugins, with_plugins);
         let steps = match result {
@@ -539,6 +551,8 @@ pub(crate) enum Sample {
     Stats(f64, [u64; 7]),
     /// Cumulative cgroup `nr_periods`, `nr_throttled` and `throttled_usec`.
     CpuStat(f64, [u64; 3]),
+    /// Cumulative clock ticks of all CPUs: taken away by the host, and in all.
+    Steal(f64, [u64; 2]),
     /// A tick in nanoseconds (Soulshale).
     Tick(f64, u64),
     /// `/tick query` P50, P95, P99 and mean in milliseconds (Paper and Vanilla,
@@ -815,6 +829,13 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
         let ramp_start = session.now();
         let ramp_complete = session.wait_online(n)?;
         let ramp_end = session.now();
+        let waits = o.whole_view && whole_view::comes_to_rest(spec);
+        let whole = if waits {
+            let max = whole_view::WHOLE_VIEW_MAX;
+            session.wait_view(n, ramp_end, max, spec == "random")?
+        } else {
+            None
+        };
         std::thread::sleep(o.settle);
         let chunks_start = chunk_work::now(&session.host, session.target, session.now());
         let plugin_start = bukkit::session_stats(o, session);
@@ -844,6 +865,10 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
         step["command"] = command_latency(&session.host, session.target);
         step["movement"] = json!(spec);
         step["ramp_complete"] = json!(ramp_complete);
+        if waits {
+            step["whole_view"] = json!(whole.is_some());
+            step["whole_view_s"] = round(whole);
+        }
         step["ramp_s"] = round(Some(ramp_end - ramp_start));
         // The most bots online at any time of the step: what a step that broke off reached
         // (its hold window may have none left).
@@ -878,6 +903,9 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
             step["bots"]["teleports"],
             show(&step["command"]["seconds"]),
         );
+        if let Some(why) = cpu_loss::note(&step["mspt"]) {
+            println!("   {why}");
+        }
         let alive = step["server"]["rss_mib"].as_f64().unwrap_or(0.0) > 0.0;
         let reached = players * 100 >= n * 95;
         step["server_stopped"] = json!(!alive);
@@ -1071,6 +1099,7 @@ fn aggregate(
             "out_kbps_per_bot": round(bot_rate("bytes_out", true).map(|v| v / 1e3)),
             "packets_in_per_bot": round(bot_rate("packets_in", true)),
             "cpu_percent": round(bot_rate("cpu_ticks", false)),
+            "chunks_in_view": last["chunks_in_view"],
             "chunks_per_s": round(bot_rate("chunks", false)),
             "chunks_per_s_per_bot": round(bot_rate("chunks", true)),
             "chunks_forgotten_per_s": round(bot_rate("chunks_forgotten", false)),
@@ -1090,6 +1119,11 @@ fn aggregate(
             "near_missing_percent": round({
                 let checked = delta("near_checked");
                 (checked > 0).then(|| delta("near_missing") as f64 * 100.0 / checked as f64)
+            }),
+            // Chunks of their views the bots did not have during the window.
+            "view_missing_percent": round({
+                let checked = delta("view_checked");
+                (checked > 0).then(|| delta("view_missing") as f64 * 100.0 / checked as f64)
             }),
             // Wasted sends the client sees: chunks sent twice, chunks forgotten within a second
             // of their arrival, and far chunks that came before a missing near one; shares of
@@ -1249,10 +1283,10 @@ fn gate(host: &str, run: &Value, planned: &[(u64, String)]) -> Result<Vec<String
     let empty = Vec::new();
     let bot_cpus = run["hardware"]["bots"]["cpus"].as_f64();
     for step in run["steps"].as_array().unwrap_or(&empty) {
-        // A step that measured the load bots is no result of the server: not compared, said.
+        // A step without a valid measurement of the server is not compared, and said.
         if let Some(why) = step_invalid(step, bot_cpus) {
             println!(
-                "   WARNING {server} at {} players: not compared, it measured the load bots: {why}",
+                "   WARNING {server} at {} players: not compared: {why}",
                 step["target"]
             );
             continue;
@@ -1380,29 +1414,6 @@ pub(crate) fn bench_json(host: &str, args: &[&str]) -> Result<Value> {
 
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// The benchmark server's hardware (`soulshale-bench hw`), the CPUs the bots run on, and the
-/// `baseline`: what must stay the same for results to be compared.
-pub(crate) fn hardware(host: &str) -> Result<Value> {
-    let mut hw = bench_json(host, &["hw"])?;
-    let gib = |v: &Value| (v.as_f64().unwrap_or(0.0) / 1024.0).round();
-    hw["baseline"] = json!(format!(
-        "{}, {} CPUs and {} GiB RAM (host: {} CPUs, {} GiB)",
-        hw["cpu_model"].as_str().unwrap_or("?"),
-        hw["cpus"],
-        gib(&hw["mem_mib"]),
-        hw["host_cpus"],
-        gib(&hw["host_mem_mib"]),
-    ));
-    let bot_cpus = hw["bot_cpu_list"].as_str().unwrap_or_default().to_owned();
-    hw["bots"] = json!({
-        "cpu_model": hw["cpu_model"],
-        "cpus": bot_cpus.split(',').filter(|c| !c.is_empty()).count(),
-        "cpu_list": bot_cpus,
-        "same_machine": true,
-    });
-    Ok(hw)
 }
 
 pub(crate) fn ssh(host: &str, command: &str) -> Result<()> {

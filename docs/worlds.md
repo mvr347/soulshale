@@ -499,7 +499,8 @@ at the start) stops the start.
   weather, and the border and spawn of each world. Everything else, such as scoreboards and maps,
   comes with the autosave.
 - **A large generation while nobody is online** (`/pregen`, `/forceload`) is saved early: during a
-  pregeneration after every 2,048 new chunks, else once no chunk was generated for two seconds.
+  pregeneration after every 4,096 new chunks, else after 2,048 once no chunk was generated for two
+  seconds.
 - **A plugin that saves one world** (Bukkit's `World.save()`) saves what changed in all worlds and the
   players with it, so that after a crash no item is in two worlds or in none. All worlds saved in one
   tick share one save. `World.save(true)` returns when that world's files are written and the changes
@@ -638,8 +639,8 @@ nothing of players:
 - no data of plugins or mods, and every record of it is readable;
 - it is not within `protect-radius` chunks (4) of a place of players: their respawn points
   (beds, respawn anchors), last positions and death locations, lit nether portals and
-  lodestones; not within `spawn-radius` chunks (16) of the world spawn (in the End of
-  0 0); not loaded and no player within the view distance;
+  lodestones; not within `spawn-radius` chunks (16) of a spawn of the world (its own,
+  the server's when it lies there, and in the End 0 0); not loaded and no player within the view distance;
 - its records are still the ones the scan looked at: a chunk saved after the scan stays.
 
 Pregenerated chunks nobody visited are removed as well. Worlds of plugin generators are not

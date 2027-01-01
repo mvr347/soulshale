@@ -117,7 +117,7 @@ pub use block_entity::{
 };
 pub use border::{MAX_CENTER_COORDINATE, MAX_SIZE, Settings, WorldBorder, initialize_packet};
 pub use explosion::{
-    BlockInteraction, BlockResistance, ExplosionEvent, ExplosionHurt, ExplosionStyle,
+    BlockInteraction, BlockResistance, ExplosionEvent, ExplosionHurt, ExplosionPush, ExplosionStyle,
 };
 pub use fluid_shapes::FluidShapes;
 pub use forced::{
@@ -889,6 +889,12 @@ impl Level {
     /// known value).
     pub fn set_rand_value(&mut self, value: i32) {
         self.rand_value = value;
+    }
+
+    /// `randValue`.
+    #[cfg(feature = "test-support")]
+    pub fn rand_value(&self) -> i32 {
+        self.rand_value
     }
 
     /// Sets the rain and thunder levels (the world's weather after `advanceWeatherCycle`).

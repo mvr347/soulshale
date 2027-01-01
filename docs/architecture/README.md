@@ -280,7 +280,8 @@ One server tick (`Server::tick_game` in `soulshale-server/src/server.rs`):
    another world, every leave waits for this phase: no command runs beside it, so the server
    first runs those that wait (`run_held_commands`) and saves the player with what they told
    they did to it. A command that counts what it changes there (`/clear`) sends the change, and
-   its execution goes on with the answer (`asked.rs` in `soulshale-command-exec`); the ones
+   its execution goes on with the answer (`asked.rs` in `soulshale-command-exec`); one that
+   teleports into another world goes on once everyone is there ([travel.md](travel.md)). The ones
    that would start meanwhile follow it (`turns.rs`).
    Their events see every world (`EventWorlds::All`), so a handler reads
    and changes other worlds and moves the player to another world at once, as on Paper; the
@@ -312,12 +313,13 @@ One server tick (`Server::tick_game` in `soulshale-server/src/server.rs`):
    (at most 5 seconds, with the worlds lent, `beside.rs` of the plugin host; the stop also runs the
    tasks between ticks meanwhile, which a handler may wait for). What a handler reads of a world stays
    true while its calls follow each other: it is a steady caller of the hand-over (`as_steady`, which
-   waits for the whole world also for a read and keeps it through pauses of up to 0.2 ms, 10 ms in
-   all). Where plugin code keeps the world from it for 50 ms, or anything for a second, it takes the
-   world for single calls until it is lent the whole one again. A plugin's other threads (its tasks
+   waits for the whole world also for a read and keeps it through pauses of up to 0.2 ms, for a
+   turn of 10 ms). Where plugin code keeps the world from it for 50 ms, or anything for a second, it
+   takes the world for single calls until it is lent the whole one again. A plugin's other threads (its tasks
    beside the ticks, threads of its own) keep the world in the same way after each read of an
-   inventory (`as_look`), but 1 ms in all at most, and give up the wait for the whole world after 2 ms
-   and 50 ms.
+   inventory (`as_look`), but for a turn of 1 ms, and give up the wait for the whole world after 2 ms
+   and 50 ms. The turn of a caller that read items ends only before it reads items again, where no
+   write of what it read is open, or at the latest two turns later (module `lease`).
 6. **Global post-phase**: console commands first (Vanilla's `handleConsoleInputs` after the
    levels ticked: a command's effects show from the next tick on), then player list and server
    list data, autosave countdown, backups, scheduled operator tasks. RCON and the control socket
@@ -373,12 +375,14 @@ On a machine with fewer than two cores, background work and disk writers run bet
    byte per loaded chunk (`chunks/system/reached.rs`); it may lag behind the chunks, never run
    ahead. Chunks known to have no structure starts are handed to the steps before the features only
    where they are next to the chunk being made.
-   Only single-worker pregeneration uses groups. With multiple workers the driver uses
-   ordinary deferred tickets to preserve parallel throughput. The world's `Chunks` owns the
+   Two pairs of steps have nothing between them and share a job (`joined_step` in
+   `chunks/system/step.rs`): structure references with biomes, and features with the first light
+   layers. The generator of a plugin gets one step per job. The world's `Chunks` owns the
    ticket index, including the reach of each pregeneration ticket and the number of player
    load tickets. With no player load tickets, the chunk scheduler (`chunks/system/group.rs`)
-   can bundle steps needed by pregeneration in aligned 8×8 areas. A job shares its neighbours
-   and applies features in order. When a player arrives or pregeneration ends, the scheduler
+   can bundle steps needed by pregeneration in aligned areas: 8×8 chunks with a single worker,
+   4×4 with several, so that no worker waits long for the chunks of one job. A job shares its
+   neighbours and applies features in order. When a player arrives or pregeneration ends, the scheduler
    releases pending reservations for individual checks. Submitted jobs retain exclusive
    write access until the world thread applies their results. Light stays per chunk.
    While no player is in the world, a chunk is lit once the features that write into the chunks

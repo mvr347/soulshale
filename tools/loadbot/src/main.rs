@@ -53,7 +53,8 @@
 //! Control on stdin, one command per line: `target <n>` raises the number of bots to `n`
 //! (bots join at the join rate), `movement <spec>` switches the movement of all bots,
 //! `rate <joins per s> [<concurrent logins>]` changes the join rate (the concurrency can only
-//! grow), `say <text>` makes every joined bot send `<text>` once (a chat message, or a command
+//! grow), `say <text>` makes every joined bot send `<text>` once, one line per tick in the order
+//! of the lines (a chat message, or a command
 //! when it starts with `/`; `@<name> <text>` only for that bot; `!dig <x> <y> <z>` starts
 //! breaking that block, `!use <x> <y> <z> [face [main|off [yaw pitch]]]` right-clicks it with the held item,
 //! `!slot <0-8>` selects a hotbar slot), `quit` ends the process. With `--log-chat` every
@@ -86,13 +87,13 @@ mod near;
 mod views;
 mod voice;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
 
 /// A map keyed by chunk position, with a cheap hash: SipHash was a noticeable share of the
 /// bots' CPU time at thousands of bots, and the keys come from the benchmarked server, not from
@@ -384,6 +385,9 @@ pub const ORDER_NEAR: i32 = 3;
 /// out of order.
 pub const ORDER_SLACK: f64 = 2.0;
 
+/// When a bot was probed and the chunks it had within its view distance.
+type View = (Instant, Vec<(i32, i32)>);
+
 /// Counters shared by all bots; the reporter turns them into one JSON line per second.
 #[derive(Debug, Default)]
 pub struct Metrics {
@@ -414,6 +418,9 @@ pub struct Metrics {
     /// which `view_missing` did not grow means every bot had its whole view.
     pub view_checked: AtomicU64,
     pub view_missing: AtomicU64,
+    /// The chunks each flying bot had within its view distance at its last probe, by the bot's
+    /// index: together the part of the world the server holds for its players.
+    pub view_chunks: Mutex<HashMap<u64, View>>,
     pub bytes_in: AtomicU64,
     pub bytes_out: AtomicU64,
     pub packets_in: AtomicU64,
@@ -455,6 +462,8 @@ pub struct Metrics {
     /// and until every chunk within it (a circle) arrived.
     pub hop_first_ms: Mutex<Vec<f64>>,
     pub hop_view_ms: Mutex<Vec<f64>>,
+    /// By bot: how many `/tp` of `say` it sent, and how far the last one got.
+    pub said_tps: Mutex<BTreeMap<String, (u64, &'static str)>>,
     /// `to`: times from the start of the mode until the bot was at its point with every chunk
     /// within the view distance, in milliseconds since the last report.
     pub to_ms: Mutex<Vec<f64>>,
@@ -472,6 +481,35 @@ impl Metrics {
         if let Ok(mut errors) = self.errors.lock() {
             *errors.entry(reason).or_insert(0) += 1;
         }
+    }
+
+    /// The bot sends a `/tp` of `say`.
+    pub fn tp_sent(&self, bot: &str) {
+        if let Ok(mut tps) = self.said_tps.lock() {
+            let tp = tps.entry(bot.to_owned()).or_default();
+            *tp = (tp.0 + 1, "no teleport from the server yet");
+        }
+    }
+
+    /// How far the last `/tp` of `say` of this bot got, if it sent one.
+    pub fn tp_reached(&self, bot: &str, state: &'static str) {
+        if let Ok(mut tps) = self.said_tps.lock()
+            && let Some(tp) = tps.get_mut(bot)
+        {
+            tp.1 = state;
+        }
+    }
+
+    /// How many different chunks the bots have in view together; bots that are gone (no probe for
+    /// two intervals) do not count. `None` without probes of flying bots.
+    fn chunks_in_view(&self) -> Option<usize> {
+        let mut views = self.view_chunks.lock().ok()?;
+        views.retain(|_, (at, _)| at.elapsed() < 2 * bot::PROBE_INTERVAL);
+        let mut all: Vec<(i32, i32)> = views.values().flat_map(|(_, v)| v).copied().collect();
+        drop(views);
+        all.sort_unstable();
+        all.dedup();
+        (!all.is_empty()).then_some(all.len())
     }
 
     /// One report: cumulative counters, the samples since the last report and the CPU time
@@ -534,6 +572,19 @@ impl Metrics {
         report["hop_first_ms"] = take(&self.hop_first_ms).into();
         report["hop_view_ms"] = take(&self.hop_view_ms).into();
         report["to_ms"] = take(&self.to_ms).into();
+        report["chunks_in_view"] = self.chunks_in_view().into();
+        if let Ok(tps) = self.said_tps.lock()
+            && !tps.is_empty()
+        {
+            report["said_tps"] = tps
+                .iter()
+                .map(|(bot, (sent, state))| {
+                    let text = format!("{sent} sent, last: {state}");
+                    (bot.clone(), serde_json::Value::from(text))
+                })
+                .collect::<serde_json::Map<_, _>>()
+                .into();
+        }
         report
     }
 }
@@ -651,7 +702,7 @@ fn main() {
     let (target_tx, target_rx) = watch::channel(0u64);
     let (movement_tx, movement_rx) = watch::channel(config.movement);
     let (rate_tx, rate_rx) = watch::channel((config.join_rate, config.join_concurrency));
-    let (say_tx, say_rx) = watch::channel(String::new());
+    let say_tx = broadcast::Sender::new(control::SAY_LINES);
     let start = Instant::now();
 
     runtime.spawn(spawner(
@@ -660,7 +711,7 @@ fn main() {
         target_rx.clone(),
         movement_rx,
         rate_rx,
-        say_rx,
+        say_tx.clone(),
     ));
     let reporter_metrics = Arc::clone(&metrics);
     runtime.spawn(async move {
@@ -722,7 +773,7 @@ async fn spawner(
     mut target: watch::Receiver<u64>,
     movement: watch::Receiver<Movement>,
     mut rate: watch::Receiver<(f64, usize)>,
-    say: watch::Receiver<String>,
+    say: broadcast::Sender<String>,
 ) {
     let mut concurrency = config.join_concurrency;
     let pending = Arc::new(Semaphore::new(concurrency));
@@ -758,7 +809,7 @@ async fn spawner(
             Arc::clone(&config),
             Arc::clone(&metrics),
             movement.clone(),
-            say.clone(),
+            say.subscribe(),
             permit,
         ));
     }

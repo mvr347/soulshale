@@ -56,14 +56,20 @@ fn chat(ctx: &Ctx<'_>, e: &event::PlayerTextEvent<'_>) -> soulshale_plugin::Resu
         }
     }
     if text.starts_with("look") {
-        for _ in 0..100 {
+        // More often when a busy machine put the thread aside each time.
+        let until = Instant::now() + LIMIT / 4;
+        let mut looks = 0;
+        while looks < 100 || LOOKS[0].load(Ordering::SeqCst) == 0 && Instant::now() < until {
+            looks += 1;
+            // Before the first call: the time the world stays for may run from its end.
+            let asked = Instant::now();
             let stack = player.slot("weapon.mainhand")?;
             let start = Instant::now();
             // What a plugin does before it sets the slot.
             while start.elapsed() < Duration::from_micros(40) {}
             let now = player.slot("weapon.mainhand")?;
             // The world stays with the handler that long. A busy machine may put it aside.
-            if start.elapsed() < Duration::from_micros(200) {
+            if asked.elapsed() < Duration::from_micros(200) {
                 LOOKS[0].fetch_add(1, Ordering::SeqCst);
                 if stack.count()? != now.count()? {
                     LOOKS[1].fetch_add(1, Ordering::SeqCst);
@@ -152,7 +158,7 @@ extern "C" fn entry() -> *const abi::PluginInfo {
 
 /// What a client gets.
 #[derive(Default)]
-struct Client(Mutex<Vec<Vec<u8>>>);
+pub(super) struct Client(pub(super) Mutex<Vec<Vec<u8>>>);
 
 impl soulshale_game::player::PacketSink for Client {
     fn send_body(&self, body: Vec<u8>) -> bool {
@@ -539,18 +545,30 @@ fn plugin_ends(name: &str, parallel: bool) {
     say(&s.alex, "wait");
     say(&s.alex, "second");
     step_until(&mut s.server, "the handler runs", || waits(1));
-    let go = go_later();
     let host = s.server.global.plugin.plugins.clone();
-    let start = Instant::now();
+    // Not before the plugin is off: a busy machine may take long to get there.
+    let ends = host.clone();
+    let go = soulshale_platform::thread::named("go".to_owned())
+        .spawn(move || {
+            while ends.plugins().iter().any(|id| id == "chats") {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let start = Instant::now();
+            GO.store(true, Ordering::SeqCst);
+            start
+        })
+        .unwrap();
     let off = host.turn_off(
         "chats",
         &mut lent::LentWorlds::new(&mut s.server),
         Box::new(|_| {}),
     );
     assert_eq!(off, Ok(None));
-    assert!(start.elapsed() < Duration::from_secs(4), "within the limit");
+    let end = Instant::now();
     assert_eq!(handled(), ["wait"], "its handler ended before");
-    go.join().unwrap();
+    let took = end - go.join().unwrap();
+    assert!(took < Duration::from_secs(4), "within the limit: {took:?}");
     // The message behind it has no handler left.
     let bea = Arc::clone(&s.clients[1]);
     step_until(&mut s.server, "both arrive", || bea.texts().len() == 2);

@@ -5,7 +5,7 @@ use crate::contact_blocks::{BlockFacts, fluid_contact};
 use soulshale_data::names;
 
 use super::super::Level;
-use super::{ExplosionEvent, ExplosionHurt, ExplosionStyle, Shapes};
+use super::{ExplosionEvent, ExplosionHurt, ExplosionPush, ExplosionStyle, Shapes};
 use crate::state::level::explosion::{Blast, Reach, Struck};
 use soulshale_base::math::{floor, frac, lerp};
 use soulshale_base::{Aabb, BlockPos, Vec3};
@@ -129,11 +129,7 @@ impl Level {
 
     /// `hurtEntities`: queues the damage of the living entities in range and pushes the
     /// entities away; players get their knockback with the explosion packet instead.
-    pub(super) fn hurt_entities(
-        &mut self,
-        reach: Reach,
-        hit_players: &mut Vec<(EntityId, EntityId, Vec3)>,
-    ) {
+    pub(super) fn hurt_entities(&mut self, reach: Reach, hit_players: &mut Vec<ExplosionPush>) {
         let Reach {
             blast,
             mut shapes,
@@ -174,6 +170,15 @@ impl Level {
     /// Whether entities of the last explosion wait for [`Self::next_explosion_hurt`].
     pub fn explosion_walks(&self) -> bool {
         self.blast_walk.is_some()
+    }
+
+    /// Moves the pushes for the clients out of the explosions that wait
+    /// ([`ExplosionEvent::hit_players`]), to send each at its entity's turn. What nobody takes
+    /// goes out with its explosion.
+    pub fn take_explosion_pushes(&mut self) -> std::collections::VecDeque<ExplosionPush> {
+        let walk = self.blast_walk.as_mut().map(|w| &mut w.event);
+        let waiting = self.output.explosions.iter_mut().chain(walk);
+        waiting.flat_map(|e| e.hit_players.drain(..)).collect()
     }
 
     /// `hurtEntities` one entity after the other (`blast_walk`): pushes the
@@ -413,7 +418,7 @@ impl Level {
         &mut self,
         blast: &Blast,
         struck: &Struck,
-        hit_players: &mut Vec<(EntityId, EntityId, Vec3)>,
+        hit_players: &mut Vec<ExplosionPush>,
     ) {
         let Struck {
             id,
@@ -598,7 +603,7 @@ impl Level {
         blast: &Blast,
         id: EntityId,
         (power, knockback): (f64, Vec3),
-        hit_players: &mut Vec<(EntityId, EntityId, Vec3)>,
+        hit_players: &mut Vec<ExplosionPush>,
     ) {
         let Blast {
             source,
@@ -728,7 +733,40 @@ impl Level {
 
     /// `ServerExplosion.getSeenPercent(center, entity)`: the share of points on the entity's box
     /// from which the line to the centre hits no block.
-    fn seen_percent(&self, shapes: &mut Shapes, center: Vec3, bb: Aabb) -> f32 {
+    pub(super) fn seen_percent(&self, shapes: &mut Shapes, center: Vec3, bb: Aabb) -> f32 {
+        // Every ray lies in the box that holds the centre and the points the rays start from:
+        // with nothing there all of them are free.
+        let steps = |lo: f64, hi: f64| 1.0 / ((hi - lo) * 2.0 + 1.0);
+        let (xs, ys, zs) = (
+            steps(bb.min_x, bb.max_x),
+            steps(bb.min_y, bb.max_y),
+            steps(bb.min_z, bb.max_z),
+        );
+        if xs > 0.0 && ys > 0.0 && zs > 0.0 {
+            // The first and the last point the rays start from, on each axis.
+            let ends = |step: f64, lo: f64, hi: f64, centred: bool| {
+                let count = (1.0 / step).floor();
+                let shift = if centred {
+                    (1.0 - count * step) / 2.0
+                } else {
+                    0.0
+                };
+                (lo + shift, lerp((count * step).min(1.0), lo, hi) + shift)
+            };
+            let x = ends(xs, bb.min_x, bb.max_x, true);
+            let y = ends(ys, bb.min_y, bb.max_y, false);
+            let z = ends(zs, bb.min_z, bb.max_z, true);
+            let min = Vec3::new(x.0.min(center.x), y.0.min(center.y), z.0.min(center.z));
+            let max = Vec3::new(x.1.max(center.x), y.1.max(center.y), z.1.max(center.z));
+            if shapes.is_open(self, min, max) {
+                return 1.0;
+            }
+        }
+        self.count_rays(shapes, center, bb)
+    }
+
+    /// The rays of [`Self::seen_percent`], one by one.
+    pub(super) fn count_rays(&self, shapes: &mut Shapes, center: Vec3, bb: Aabb) -> f32 {
         let xs = 1.0 / ((bb.max_x - bb.min_x) * 2.0 + 1.0);
         let ys = 1.0 / ((bb.max_y - bb.min_y) * 2.0 + 1.0);
         let zs = 1.0 / ((bb.max_z - bb.min_z) * 2.0 + 1.0);

@@ -21,7 +21,7 @@ use soulshale_config::UpdateChannel;
 use soulshale_release::test_support::Signer;
 use soulshale_server_state::host::Build;
 
-use super::{Manual, Outcome, Source, update_now};
+use super::{Busy, Manual, Outcome, Source, update_now};
 
 /// A version newer than every real one.
 const NEWER: &str = "99.0.0";
@@ -235,7 +235,13 @@ fn an_update_keeps_the_kind_of_program() {
     let body = |kind: &str| program(NEWER, &format!(", {kind}"));
     let name = bare(NEWER);
     let (gnu, xz) = (format!("{name}-gnu"), format!("{name}.tar.xz"));
+    // The proxy's archive lies beside the server's files and is never taken for one of them.
+    let proxy = xz.replacen("soulshale-", "soulshale-proxy-", 1);
     let assets = [
+        (
+            proxy.as_str(),
+            archive(&[("soulshale-proxy", body("proxy"))]),
+        ),
         (name.as_str(), body("main")),
         (gnu.as_str(), body("gnu")),
         (
@@ -360,10 +366,14 @@ fn development_builds_only_on_the_dev_channel() {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    let assets = [(
-        name.as_str(),
-        archive(&[("soulshale", program(NEWER, ", dev-29991231-2359"))]),
-    )];
+    let proxy = name.replacen("soulshale-", "soulshale-proxy-", 1);
+    let assets = [
+        (proxy.as_str(), archive(&[("soulshale-proxy", Vec::new())])),
+        (
+            name.as_str(),
+            archive(&[("soulshale", program(NEWER, ", dev-29991231-2359"))]),
+        ),
+    ];
     let source = release_list(tag, &notes, &assets, Flaw::None);
     let dir = scratch("dev");
     let (manual, _) = host(&dir, Build::Main);
@@ -383,4 +393,16 @@ fn development_builds_only_on_the_dev_channel() {
     assert_eq!(found.name, format!("development build {tag} ({NEWER})"));
     assert!(checked.version.contains(tag), "{}", checked.version);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_refused_download_leaves_the_running_one_marked() {
+    let flag = std::sync::atomic::AtomicBool::new(false);
+    let running = Busy::take(&flag);
+    assert!(running.is_some());
+    for _ in 0..2 {
+        assert!(Busy::take(&flag).is_none());
+    }
+    drop(running);
+    assert!(Busy::take(&flag).is_some());
 }

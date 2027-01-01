@@ -6,6 +6,7 @@
 //! does not wait for runs in [`jobs`].
 
 mod jobs;
+mod places;
 mod work;
 
 use soulshale_data::names;
@@ -21,17 +22,18 @@ use soulshale_abi::status;
 use soulshale_abi::trim::{
     TrimArea, TrimChunk, TrimRemoved, TrimRestored, TrimWorld, trim_format, trim_keep,
 };
-use soulshale_base::ChunkPos;
 use soulshale_base::hash::FxHashMap;
-use soulshale_plugin_bridge::{StoredRun, TrimPorts, TrimTo};
-use soulshale_plugin_host::TrimReply;
+use soulshale_base::{BlockPos, ChunkPos};
+use soulshale_plugin_bridge::{PlacesRect, StoredRun, TrimPorts, TrimTo};
 use soulshale_plugin_host::api::{Error, Result};
+use soulshale_plugin_host::{TrimPlacesReply, TrimReply};
 use soulshale_protocol::types::Uuid;
 use soulshale_storage::WorldFormat;
 use soulshale_storage::trim::run::{self as trim_run, FileRestored};
 use soulshale_storage::trim::trash::RunDir;
 use soulshale_storage::trim::{self, Keep, Rules, Target, Watch};
 
+use self::places::area;
 use super::lock;
 use crate::frame::Frame;
 use crate::world::WorldId;
@@ -68,6 +70,8 @@ pub(crate) struct Trims {
     jobs: jobs::Jobs,
     /// The default world's folder (player files).
     level_dir: OnceLock<PathBuf>,
+    /// The unreadable player files the log named for [`TrimPorts::begin_places`].
+    told: trim::Told,
     /// The server stops: calls waiting for a world's owner give up.
     stopping: AtomicBool,
     /// Backups are set up (`backup.interval`), as of the start or the last backup asked for.
@@ -182,16 +186,6 @@ fn keep_code(keep: Keep) -> u32 {
 }
 
 /// An area of `radius` chunks around block `pos`.
-fn area(pos: [i32; 3], radius: i32, keep: u32) -> TrimArea {
-    TrimArea {
-        size: soulshale_abi::size_of::<TrimArea>(),
-        x: pos[0] >> 4,
-        z: pos[2] >> 4,
-        radius: radius.clamp(0, 64),
-        keep,
-    }
-}
-
 impl Frame {
     /// The undo stores (`trim/` in the server folder).
     fn trim_root(&self) -> PathBuf {
@@ -383,6 +377,24 @@ impl Frame {
         Ok(out)
     }
 
+    /// Where players may appear in the world `name`: its own spawn, the server's when it lies there,
+    /// and 0 0 of the End, whose portal comes back only with a dragon.
+    fn spawns(&self, name: &str, own: Option<BlockPos>) -> Vec<[i32; 3]> {
+        let mut out: Vec<[i32; 3]> = own.map(|p| [p.x, p.y, p.z]).into_iter().collect();
+        match name {
+            names::dimension::OVERWORLD => {
+                let spawn = self.global.systems.game.spawn();
+                let block = soulshale_base::math::floor;
+                out.push([block(spawn.x), block(spawn.y), block(spawn.z)]);
+            }
+            names::dimension::THE_END => out.push([0, 0, 0]),
+            _ => {}
+        }
+        let stored = self.global.world.level.spawn();
+        out.extend(stored.filter(|s| s.dimension == name).map(|s| s.pos));
+        out
+    }
+
     fn guard(&self, world: WorldId) -> work::Online {
         work::Online {
             frame: self.shared(),
@@ -504,49 +516,16 @@ impl TrimPorts for Frame {
         protect_radius: i32,
         spawn_radius: i32,
     ) -> Result<Vec<TrimArea>> {
-        let (target, _) = self.trim_target(world)?;
-        let distances = self.global.world.dimensions.distances(world);
-        let players = work::players(self, world);
-        let (Some(players), Some((view_distance, _))) = (players, distances) else {
-            return Err(Error::not_found("the world is not loaded"));
-        };
-        let mut out = Vec::new();
-        if let Some(level_dir) = self.operator.trim.level_dir.get() {
-            for place in trim::player_places(level_dir, &target.name) {
-                out.push(area(place, protect_radius, trim_keep::PROTECTED));
-            }
-        }
-        let spawn = match target.name.as_str() {
-            names::dimension::OVERWORLD => {
-                let spawn = self.global.systems.game.spawn();
-                Some([
-                    soulshale_base::math::floor(spawn.x),
-                    0,
-                    soulshale_base::math::floor(spawn.z),
-                ])
-            }
-            names::dimension::THE_END => Some([0, 0, 0]),
-            name => self
-                .global
-                .world
-                .level
-                .spawn()
-                .filter(|s| s.dimension == name)
-                .map(|s| s.pos),
-        };
-        if let Some(spawn) = spawn {
-            out.push(area(spawn, spawn_radius, trim_keep::SPAWN));
-        }
-        for pos in players {
-            out.push(TrimArea {
-                size: soulshale_abi::size_of::<TrimArea>(),
-                x: pos.x,
-                z: pos.z,
-                radius: (i32::from(view_distance) + 2).clamp(0, 64),
-                keep: trim_keep::PLAYER,
-            });
-        }
-        Ok(out)
+        self.places_in(
+            world,
+            PlacesRect::WORLD,
+            protect_radius,
+            spawn_radius,
+            usize::MAX,
+            // Its answer has no number of unread files: the log names them every time.
+            &trim::Told::default(),
+        )
+        .map(|places| places.areas)
     }
 
     fn poi_places(
@@ -726,7 +705,7 @@ impl TrimPorts for Frame {
         }
         let (_, uuid) = self.trim_target_changeable(world, Some(plugin))?;
         let work = jobs::Work::Remove { to, chunks };
-        self.begin_trim_job(plugin, uuid, work, reply)
+        self.begin_trim_job(plugin, uuid, jobs::Task::Change(work, reply))
     }
 
     fn begin_restore(
@@ -741,7 +720,26 @@ impl TrimPorts for Frame {
         let work = jobs::Work::Restore {
             run: run.to_owned(),
         };
-        self.begin_trim_job(plugin, uuid, work, reply)
+        self.begin_trim_job(plugin, uuid, jobs::Task::Change(work, reply))
+    }
+
+    fn begin_places(
+        &self,
+        plugin: &str,
+        world: WorldId,
+        rect: PlacesRect,
+        protect_radius: i32,
+        spawn_radius: i32,
+        reply: TrimPlacesReply,
+    ) -> Result<()> {
+        let (_, uuid) = self.trim_target(world)?;
+        let task = jobs::Task::Places {
+            rect,
+            protect_radius,
+            spawn_radius,
+            reply,
+        };
+        self.begin_trim_job(plugin, uuid, task)
     }
 
     fn restore(&self, plugin: &str, world: WorldId, run: &str, index: u32) -> Result<TrimRestored> {

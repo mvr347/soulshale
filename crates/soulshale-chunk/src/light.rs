@@ -343,17 +343,34 @@ impl ChunkLight {
         kept(self.sky()) == kept(other.sky()) && kept(self.block()) == kept(other.block())
     }
 
-    /// Takes the layers `other` keeps and this light lacks; with `remove`, the layers `other`
-    /// lacks go as well (same layout).
-    pub fn adopt_layers(&mut self, other: &ChunkLight, remove: bool) {
+    /// Makes the layers of this light those of `other`, which holds all of its own light
+    /// (same layout).
+    pub fn adopt_layers(&mut self, other: &ChunkLight) {
         let mine = self.sky.iter_mut().chain(self.block.iter_mut());
         for (mine, theirs) in mine.zip(other.sky.iter().chain(other.block.iter())) {
             if *theirs == LightNibbles::Absent {
-                if remove {
-                    *mine = LightNibbles::Absent;
-                }
+                *mine = LightNibbles::Absent;
             } else if *mine == LightNibbles::Absent {
                 *mine = theirs.clone();
+            }
+        }
+    }
+
+    /// Adds the layers `other` keeps and this light lacks, where `other` holds only the light
+    /// that is merged into this one (same layout). A sky layer continues the light above, as
+    /// its levels read while it was absent: `other` may hold it dark, as this light may have
+    /// lost it since ([`forget_unkept_light`]).
+    pub fn add_layers(&mut self, other: &ChunkLight) {
+        for (index, theirs) in other.sky.iter().enumerate().rev() {
+            if *theirs != LightNibbles::Absent && self.sky[index] == LightNibbles::Absent {
+                let mut layer = LightNibbles::sky_below(&self.sky[index + 1..]);
+                layer.merge_max(theirs);
+                self.sky[index] = layer;
+            }
+        }
+        for (mine, theirs) in self.block.iter_mut().zip(other.block.iter()) {
+            if *mine == LightNibbles::Absent {
+                mine.clone_from(theirs);
             }
         }
     }
@@ -380,18 +397,12 @@ pub const MASK_BITS: usize = 256;
 /// The light layers kept around the sections with blocks of `chunks` (a chunk and its
 /// neighbours): layer `i + 1` is section `i`.
 pub fn kept_layers<'c>(chunks: impl IntoIterator<Item = &'c crate::Chunk>) -> SectionMask {
-    let mut kept = SectionMask::default();
+    let mut filled = SectionMask::default();
     for chunk in chunks {
-        let layers = (chunk.section_count() + 2).min(MASK_BITS);
-        for section in 0..chunk.section_count() {
-            if !chunk.section_blocks(section).is_empty() {
-                for layer in section..(section + 3).min(layers) {
-                    kept.set(layer);
-                }
-            }
-        }
+        filled = filled.or(&chunk.filled_sections());
     }
-    kept
+    let above = filled.raised();
+    filled.or(&above).or(&above.raised())
 }
 
 /// The layers `light` has data for although no block of `area` keeps them ([`kept_layers`]): the
@@ -450,33 +461,12 @@ pub fn borrowed_layers(light: &ChunkLight, chunk: &crate::Chunk) -> SectionMask 
 /// unloaded chunk kept loses its light (block light reads 0, sky light continues the layer
 /// above). It does not come back when the neighbour loads again.
 ///
-/// `area` is the 3 × 3 chunks around the chunk (row-major, z then x; the chunk at index 4),
-/// `unloaded` the index of the neighbour that unloads. Returns whether the light changed.
-pub fn forget_unkept_light(
-    light: &mut ChunkLight,
-    area: &[Option<&crate::Chunk>; 9],
-    unloaded: usize,
-) -> bool {
-    let filled = |index: usize, section: isize| {
-        usize::try_from(section).is_ok_and(|section| {
-            area[index].is_some_and(|chunk| {
-                section < chunk.section_count() && !chunk.section_blocks(section).is_empty()
-            })
-        })
-    };
-    let kept = |section: isize, with_unloaded: bool| {
-        (0..9).any(|index| {
-            (with_unloaded || index != unloaded)
-                && (section - 1..=section + 1).any(|s| filled(index, s))
-        })
-    };
+/// `lost` are the layers the unloaded chunk keeps ([`kept_layers`]) and neither the chunk
+/// itself nor another chunk around it. Returns whether the light changed.
+pub fn forget_unkept_light(light: &mut ChunkLight, lost: &SectionMask) -> bool {
     let top = light.len() - 1;
     let mut changed = false;
-    for layer in 0..light.len() {
-        let section = layer.cast_signed() - 1;
-        if !kept(section, true) || kept(section, false) {
-            continue;
-        }
+    for layer in (0..light.len()).filter(|&layer| lost.contains(layer)) {
         let forgotten = if layer == 0 || layer == top {
             LightNibbles::Absent
         } else {
@@ -500,33 +490,10 @@ pub fn forget_unkept_light(
 /// above, `SkyLightSectionStorage.createDataLayer`) and sends them to clients. Sky light layers
 /// above all data and the one above the world stay absent (full sky light either way).
 ///
-/// `area` and `loaded` as in [`forget_unkept_light`]. Returns the layers created again.
-pub fn restore_kept_light(
-    light: &mut ChunkLight,
-    area: &[Option<&crate::Chunk>; 9],
-    loaded: usize,
-) -> crate::packet::SectionMask {
-    let filled = |index: usize, section: isize| {
-        usize::try_from(section).is_ok_and(|section| {
-            area[index].is_some_and(|chunk| {
-                section < chunk.section_count() && !chunk.section_blocks(section).is_empty()
-            })
-        })
-    };
-    let kept = |section: isize, with_loaded: bool| {
-        (0..9).any(|index| {
-            (with_loaded || index != loaded)
-                && (section - 1..=section + 1).any(|s| filled(index, s))
-        })
-    };
+/// `created` are the layers the loaded chunk keeps and none of the others around.
+pub fn restore_kept_light(light: &mut ChunkLight, created: &SectionMask) {
     let top = light.len() - 1;
-    let mut restored = crate::packet::SectionMask::default();
-    for layer in 0..light.len() {
-        let section = layer.cast_signed() - 1;
-        if !kept(section, true) || kept(section, false) {
-            continue;
-        }
-        restored.set(layer);
+    for layer in (0..light.len()).filter(|&layer| created.contains(layer)) {
         if light.block[layer] == LightNibbles::Absent {
             light.block[layer] = LightNibbles::Uniform(0);
         }
@@ -548,13 +515,29 @@ pub fn restore_kept_light(
             Some(uniform) => uniform.clone(),
         };
     }
-    restored
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{self, AIR, STONE};
+
+    /// A sky layer lost while a neighbour's light step held it dark comes back with the light
+    /// above it, not dark.
+    #[test]
+    fn an_added_sky_layer_continues_the_light_above() {
+        let mut light = ChunkLight::new(4);
+        let mut step = ChunkLight::new(4);
+        step.sky_mut()[3] = LightNibbles::Uniform(0);
+        light.add_layers(&step);
+        assert_eq!(light.sky()[3], LightNibbles::Uniform(15));
+        light.sky_mut()[3] = LightNibbles::Uniform(9);
+        step.sky_mut()[2] = LightNibbles::Uniform(0);
+        light.add_layers(&step);
+        assert_eq!(light.sky()[2], LightNibbles::Uniform(9));
+        assert_eq!(light.sky()[3], LightNibbles::Uniform(9));
+        assert_eq!(light.sky()[1], LightNibbles::Absent);
+    }
 
     #[test]
     fn nibbles() {

@@ -5,7 +5,7 @@ version shows its section.
 
 ## Unreleased
 
-- Bundles the Open Bukkit Layer 0.1.61 and the WebAssembly plugin layer 0.1.8.
+- Bundles the Open Bukkit Layer 0.1.61 and the WebAssembly plugin layer 0.1.9.
 
 ### Worlds, backups and saving
 
@@ -13,28 +13,62 @@ version shows its section.
   the last chunk was generated. A crash before the next save lost chunks, and nothing generated them
   again. Now it goes on after the restart until every chunk is saved, and says when that is so. This also
   holds when several worlds were being generated.
+- **New land looks right after a crash.** When the server crashed while it generated land, for example during
+  a `/pregen` or while players explored, trees and other things could be missing or cut off where the saved
+  land met the land generated after the restart, and some blocks, biomes and light there were different from
+  Vanilla. Now the land is the same as without the crash. This needs no change to existing worlds; places
+  where this already happened stay as they are.
 - **A save is reported as done only once chunks that unloaded earlier are written, too.** Before, this could
   come too soon on servers where a plugin stores the players or the chunks. After a crash right then, such
   chunks could be missing or older than the rest. A chunk that a plugin's storage could not write is now
   tried again with the next save.
 - **`/save-all flush` after generating many chunks is faster.** While nobody is online, the server now saves
-  a running `/pregen` every 2,048 chunks and a large `/forceload` as soon as it is done, not only every
+  a running `/pregen` every 4,096 chunks and a large `/forceload` as soon as it is done, not only every
   30 seconds. In our test the save after them took about 40 % less time. A crash meanwhile loses less, too.
 - **`/save-all flush` right after a large `/forceload` is a little faster, too.** The server no longer writes
   chunks twice that are still being generated, and it saves before it goes on generating at the edge of the
   area. Saving a chunk also needs a little less processor time.
+- **No dark spots in the air after an interrupted `/pregen`.** When a `/pregen` was cancelled or the server
+  stopped while it ran, the sky light of a 16 block high part of a chunk could in rare cases be saved as dark.
+  This no longer happens to newly generated chunks.
+- **Trimming chunks leaves the spawn of every world alone.** Before, the area around the spawn of extra
+  worlds, the Nether and the End's own spawn was not protected. `/trim` could remove chunks there when
+  players had spent only a few seconds near them and nothing showed that somebody built there. Such chunks
+  can be put back with `/trim undo` as long as the trim is kept.
+- **Plugins that remove chunks learn when homes are unknown.** When the server cannot read a player's file,
+  it does not know where that player lives. Before, only the log said so. Now plugins get the number of
+  such files, so they can warn before chunks are removed. When the whole folder of the player files cannot
+  be read, nothing is trimmed.
+- **Plugins can tell which plugin spawned an entity.** The spawn event names it (`soulshale.events` 1.111),
+  also when the entity joins the world only after an event. `skip_own()` now leaves out these later events
+  of a plugin's own calls, too: a protection plugin no longer refuses its own entity by mistake. The
+  description of `spawn` says how a plugin learns that its entity was refused.
+- **`skip_own()` also covers teleports into another world and blocks a plugin breaks for a player.** These
+  happen a moment after the plugin's call. Before, the plugin got their events as if another one had caused
+  them.
 - **Plugin calls on a world that is just being made are no longer refused by mistake.** In rare cases a
   plugin's change there failed with `reason=cycle` in the log, although the world was about to be free.
-- **An item a plugin reads and writes back beside the ticks stays the same in between in one more rare case.**
-  While the server waited for such a plugin thread, a call of a third thread could come between the read and
-  the write, so a change could be lost or an item doubled.
+- **Plugins that handle structures no longer make chunk loads fail by mistake.** When two worlds loaded
+  chunks at once, for example while a new world starts, a load could end without its chunk although the
+  plugin was about to answer. The log then said `Couldn't load chunk`, and the chunk came later.
+- **An item a plugin reads and writes back beside the ticks stays the same in between in two more rare
+  cases.** While the server waited for such a plugin thread, a call of a third thread could come between the
+  read and the write. The game could also go on right there when a plugin had worked on items for a while
+  without a pause. A change could be lost or an item doubled.
 
 ### Worlds, mobs and players
 
+- **Mob spawners from world generation data packs are saved completely, as in Vanilla.** With packs such as
+  Terralith, a spawner in a new structure could be saved without its delay, spawn count and range. It worked
+  all the same, but other tools that read the world did not find these values. The same goes for chests, bee
+  nests, campfires and other blocks with data that a structure places.
 - **Chunk loaders with Nether portals no longer stop when the chunks on the other side load slowly,** for
   example with a mob in the minecart.
 - **Mobs leave their own team alone, as in Vanilla.** Mobs, including the ender dragon, no longer choose
   players and mobs of their own `/team` as targets.
+- **Pillager farms with snow golems keep working, as in Vanilla.** A pillager, another raider or a shulker that
+  was hit now forgets its attacker after 15 seconds without seeing it. The next hit calls the others nearby
+  again, including those that spawned since. Before, only the first hit called them.
 - **Mobs spawn where they do in Vanilla.** Zombified piglins and iron golems no longer spawn inside other
   mobs, so groups in the Nether are no longer too dense. Raids, cats, wandering traders, zombie
   reinforcements and the animals of new chunks no longer appear outside the world border.
@@ -47,6 +81,11 @@ version shows its section.
   mob it first hissed at has died, and it still explodes when its target leaves the game.
 - **Animals with an armor stand or mannequin on their back walk on by themselves, as in Vanilla.** The
   sound of a horse that rears by itself has the right pitch.
+- **Drops of a dying mob or player appear before the death is shown, as in Vanilla.** Changed attributes of
+  mobs now also reach players while the game is stopped with `/tick freeze`. A dying mob no longer holds
+  or wears what it dropped, and killing a mob no longer adds a point to the score on the death screen.
+- **Exploding TNT and end crystals vanish before the damage of their explosion shows, as in Vanilla.** Players
+  hurt by an end crystal that somebody hit get the crystal as the source of the damage.
 - **Speed and spawn bonuses of mobs count as in Vanilla.** The faster pace of endermen, zombified piglins,
   baby zombies and others now adds up correctly with Speed and Slowness. `/attribute` and plugins see the
   right base values, and horses, wolves and pandas keep their follow range bonus after a restart.
@@ -55,17 +94,43 @@ version shows its section.
 - **Villagers throw food and gifts at the other one's feet, as in Vanilla,** instead of in a high arc.
 - **Players who leave a minecart or another vehicle next to scaffolding, a ladder or an open trapdoor get
   off on the same side as in Vanilla.**
+- **Magma under a bubble column burns players at the same moment as in Vanilla.** Before, the damage could
+  come one tick late, because the server did not count the pull of the column.
 - **Bottom slabs and stairs keep out sky light at every height.** Before, light could shine through
   them at full strength at every 16th height (such as y 64) when the 16 blocks below held no blocks in
   the whole chunk.
 
 ### Commands and data packs
 
+- **`/data get entity <player> equipment` answers `{}` for a player who holds an item but wears nothing,** as
+  in Vanilla. Before, it found nothing.
 - **Commands on players in another dimension report what they really changed.** This holds for `/clear`,
   `/effect`, `/recipe`, `/advancement`, `/damage`, `/experience set`, `/attribute`, `/item` and `/tag`.
   Before, a function or command block could be told that `/clear` found nothing although it took the
   items. Now the rest of the function waits for the real result, and what comes after it keeps its order.
   More in [Commands and other dimensions](docs/configuration.md#commands-and-other-dimensions).
+- **After `/tp` into another dimension, the next command finds the player there, as in Vanilla.** Before,
+  "Teleported" came at once, but the player was still in the old dimension for the next lines. A line such
+  as `execute as Ann at @s run tp @s ~ ~1 ~` then ran in the wrong place. This holds for the console, RCON,
+  typed commands, command blocks and data packs, for players, mobs and ridden vehicles.
+- **Commands of plugins reach players in other dimensions.** This holds for lines such as
+  `execute as Ann at @s run ...` and `execute at Ann run ...`, also with `@a`. Before, they did nothing when
+  Ann was in another dimension than the one the line ran in. That was the case for menu and reward plugins
+  that run console commands. In a task of the server, plugin commands now reach every dimension, as commands
+  of the console do.
+- **Items a plugin gives right after `/clear` stay, also in another dimension.** A plugin could run
+  `clear Ann` in an event and give her new items at once. When Ann was in another dimension, the command
+  took the new items as well. Now the commands of a plugin and its own changes to a player there take
+  effect in the order the plugin makes them. This also holds for `/give`, `/item`, `/effect`,
+  `/experience` and other commands on a player.
+- **`/clear` and `/give` of plugins take effect at once in more events.** When a mob spawned, hurt or
+  killed somebody, or when a player picked up an item, a plugin's commands ran only at the end of the
+  event. So `clear Ann` also took the items the plugin gave Ann right after it. Commands on one named
+  player now run right away there, and `/effect` does wherever the plugin's own effects do.
+  [Commands of plugins](docs/configuration.md) lists the events in which other commands, such as
+  `/clear @a`, still run at the end.
+- **`/spreadplayers` also moves players and mobs from other dimensions, as in Vanilla.** Before, it skipped
+  them without saying so.
 - **A command that reports success on a player in another dimension is saved with that player.** Before, its
   change could get lost in rare cases.
 - **Data packs control mob spawning and the daily routine of villagers, as in Vanilla.** Spawn settings of
@@ -89,17 +154,44 @@ version shows its section.
 
 ### Performance
 
+- **Animals, monsters and villagers cost less tick time.** Mobs now remember the blocks around them until one
+  of them changes, tell faster whether they can be pushed, and find the neighbours they react to with less
+  work. On a small PC with a Ryzen 5 5560U and the default settings, an average tick got about 11 % shorter
+  with 4,000 animals in a pen, 13 % with 400 villagers and 6 % with 1,000 goats in one place. With the
+  `vanilla` profile, 1,000 pigs in a pit take about 16 % less. Mobs behave exactly as before.
+- **Java plugins that watch packets cost much less processor time.** Tab list plugins and plugins with
+  ProtocolLib see every packet the server sends. Passing the packets to them now takes about half the time,
+  and so does sending a colourful header and footer to all players. In our test with 100 players and 9 Java
+  plugins on 4 cores of an AMD EPYC server, the whole server needed about 37 % less processor time. The
+  plugins see the same packets in the same order as before.
 - **New chunks take about 19 % less processor time.** That was our result with `/pregen` on a small PC with a
   Ryzen 5 5560U, where the server generated about 23 % more chunks per second and needed less memory at the
   peak. Terrain, surface, ores, biomes and the place of villages are worked out with less effort. The worlds
   stay the same, block for block.
+- **Caves, plants and snow of new chunks take less work.** A cave that reaches many chunks is now worked out
+  once instead of anew for almost every one of them, and the server no longer searches for a place for cave
+  plants or snow where their biome is not near. `/pregen` took about 4 % less processor time per chunk in our
+  test on the small PC with a Ryzen 5 5560U. The worlds stay the same, block for block.
+- **Terrain and surface of new chunks take less work again.** The server computes the noise for eight columns
+  at a time and works out surface blocks such as bedrock and deepslate for whole runs of stone at once. On the
+  small PC with a Ryzen 5 5560U, `/pregen` took about 6.5 % less processor time per chunk and generated about
+  7 % more chunks per second. Processors without AVX2 gain less. The worlds stay the same, block for block.
 - **`/pregen` needs less processor time for light.** The light of a new chunk is now computed once, when the
   chunks around it are ready, instead of several times. Where players are, chunks appear as early as before.
   The worlds stay the same.
+- **`/pregen` is a little faster again.** The server hands chunks between its threads less often. On the small
+  PC named above, `/pregen` needed about 2 % less processor time and generated about 2 % more chunks per
+  second, with the same memory. The worlds stay the same.
 - **Many players joining at once cost much less processor time.** The server now compresses each chunk once,
   a little more thoroughly, instead of quickly for the first player and slowly again for the next ones. The
   amount of data sent stays the same. Players with an older Minecraft version share the compressed chunks of
   their version, too. `performance.chunks.packet-recompression` is therefore now 0 by default.
+  A player in fast flight still gets new chunks as quickly as before.
+- **Flying over land that was generated before takes less processor time.** The server finds out with less
+  effort which parts of a chunk hold blocks and light when it loads, saves, lights and sends the chunk. In
+  our test on the small PC with a Ryzen 5 5560U, limited to 4 cores, the whole server needed about 7 % less
+  processor time with 10 players in fast flight, about 6 % less with 50, and about 4 % less where chunks
+  had to be lit again. Chunks arrive as quickly as before, and they are the same.
 - **With the game rule `spawn_mobs` off, the server no longer does the work for spawning mobs.** In our
   test with 60 players in three worlds, mob spawning took about 60 % less time.
 - **A high game rule `random_tick_speed` costs less.** Plants grow exactly as before. In our test with 10,900
@@ -126,6 +218,41 @@ version shows its section.
   start, when that work is slowest. In our test with 100 players and 11 Java plugins, 16 ticks took longer
   than a quarter of a second before and 4 do now. Players still join in the order they came, and at least
   one in every tick.
+- **Players on the server notice less when many others join at once.** Preparing the chunks for joining
+  players could keep the network threads busy for a long time, and what everybody else sent or did waited
+  for it. The connections now take turns every 2 milliseconds. In our test with 100 players and 11 Java
+  plugins, an answer of the server took up to 8 ticks before and takes at most 3 now.
+- **Servers with many players far apart need a little less time per tick.** The server leaves out work that
+  cannot change anything: random ticks where nothing grows, mob spawning where no player has room for more
+  mobs, and small turns in the locator bar. In our test with 500 players spread over 3,000 × 3,000 blocks on
+  the small PC with a Ryzen 5 5560U, a tick took about 4 % less time, with the same memory. The game stays
+  exactly the same.
+- **An empty server does less work.** The End now rests like other worlds while nobody is in it. Before, its
+  dragon fight woke the server's threads in every tick. With the default settings, the threads of an empty
+  server now wake up about a quarter less often, which saves processor time. The dragon fight goes on exactly
+  as before.
+- **Items lying on the ground cost much less.** An item that lies still is now only checked in full again
+  when a block near it changes or something moves it. In our test with 2,000 lying items on a server with an
+  EPYC 9655P, a tick took almost half the time. Items behave exactly as before.
+- **Experience orbs on the ground and arrows stuck in blocks cost less, too.** They are only checked in full
+  again when a block near them changes, something moves them or a player comes near an orb. In our tests on a
+  mini PC (Ryzen 5 5560U), a tick with 1,000 lying orbs took about half the time, and one with 1,000 arrows,
+  spectral arrows and tridents about 23 % less. They behave exactly as before.
+- **TNT and other explosions cost less.** Where no block is between an explosion and a player, mob or item,
+  the server no longer checks every line of sight one by one. In our test with TNT chains on the small PC with
+  a Ryzen 5 5560U, a tick took about 11 % less time and the slowest ticks about 28 % less. Damage, knockback
+  and broken blocks stay the same.
+
+### Proxy
+
+- **The proxy comes ready-made for Linux.** Releases now have `soulshale-proxy-<version>-mc<minecraft>-linux-<arch>.tar.xz`
+  for x86_64 and aarch64, dev builds have `soulshale-proxy-linux-x86_64.tar.xz`. Before, only the Docker
+  image had it, and everybody else had to build it.
+- **No more "Connecting to ..." when a plugin moves a player.** The same goes for `/send`, portals and moves
+  by the proxy itself. Players who type `/server <name>` still see it.
+- **You choose the messages that name a server.** The new `[messages]` in `proxy.toml` turns each of them off
+  or replaces its text ([Proxy](docs/proxy.md#messages-that-name-a-server)). The reason a server gives for a kick always
+  stays visible. Without these settings the other messages are as before.
 
 ### Fixes
 
@@ -137,6 +264,8 @@ version shows its section.
 - **The console and the log show who joins and leaves,** with the text plugins gave the message. Players
   who changed their name are announced with their old name, too. Do you use a tool that reads the log? The
   line `logged in with entity id` now comes after the join message and names the world, as on Paper.
+- **An advancement that a player gets for the items they join with is announced before "joined the game" on
+  servers with plugins that listen to joins,** as on Paper. Without such plugins it comes after, as in Vanilla.
 - **Items are safer when a plugin hurts or kills a player.** In rare cases items could be doubled or lost
   that way. Now the player is hurt or dies at once in many more cases, as on Paper, also while they click in
   a menu, drop, pick up, mend or throw an item, or open a chest with loot. The open menu closes with the
@@ -170,6 +299,10 @@ version shows its section.
 - **Plugins can forbid that animals follow a player with food.** The target event has the new reason
   `TEMPT` (plugin ABI `soulshale.events` 1.109). Java plugins get `EntityTargetLivingEntityEvent` with
   `TEMPT`, as on Paper.
+- **Plugins can stop the messages of `/me`, `/say`, `/msg` and `/teammsg`,** also when `/execute`, a function
+  or a command block runs them. A mute plugin cancels `CommandMessage`, and nobody gets the message (plugin
+  ABI `soulshale.events` 1.112). Before, cancelling had no effect. For Java plugins nothing changes. More in
+  [the plugin guide](docs/plugins-events.md#messages-of-commands).
 - **Texts that a plugin shows above a player can follow the player**, also when the plugin sends them only
   as packets: `set_shown_passengers` (plugin ABI `soulshale.entities` 1.40).
 - **Sounds of plugins can move along with a player or mob,** such as a spoken line or music:
@@ -186,8 +319,20 @@ version shows its section.
 - **Sidebars of plugins update in one step.** Setting a row sends one packet with its value, text and
   number format, and none when nothing changed. New rows no longer show an internal name for a moment,
   and new teams arrive with their options at once.
+- **Plugins can ask which chunks belong to players without waiting** (`trims::places`, plugin ABI
+  `soulshale.trim` 1.4): beds, deaths and last positions, also of offline players, and the spawns of the
+  world. A plugin asks for a rectangle of chunks or the whole world; a rectangle also works in worlds
+  with very many players. It works from a command or an event; WebAssembly plugins get it with the next version of their
+  layer. More in
+  [Removing chosen chunks without waiting](docs/plugins-worlds.md#removing-chosen-chunks-without-waiting).
 - **Rust SDK 2.4.0.** It adds the functions named here. Plugins that are already built keep running, and
   plugins written for 2.3 build with it unchanged.
+- **An answer of another plugin that cannot be read no longer looks like a call that did not happen.** When a
+  field of the answer is missing or of another type, `Data::get` and `Data::to` of the Rust SDK 2.4.0 now end
+  with `Unclear` instead of `InvalidArgument`. So a plugin does not pay a second time by mistake. Does your
+  plugin look for `InvalidArgument` there? Then change it when you build it again. The library for Java
+  plugins does the same in its next version. More in
+  [When a call fails](docs/plugins-calls.md#when-a-call-fails).
 - **Texts that are too long to be saved are refused.** The world format holds at most 65,535 bytes per
   text. `put_data`, `merge_nbt`, `from_snbt` and the other functions that save a text accepted longer
   ones, and after a restart they were empty; an item could lose all its plugin data. Native and
@@ -215,6 +360,13 @@ version shows its section.
   one,** as on Paper.
 - **Values that a plugin removes from an offline player stay removed,** such as the respawn point or a custom
   name. OpenInv can also open players whose world no longer exists.
+- **GrimAC 2.3.76 starts and works.** Before, the newest version stopped at its start with
+  `Failed to start TickRunner`. Tasks that a plugin queues among the players' packets now run in their
+  order, as on Paper.
+- **The console says why a plugin with a PacketEvents library that is too old cannot start,** such as
+  AntiPopup 13.3. It names the newest Minecraft version the library knows and what to install. Before a
+  plugin made for the server's version is out, it does not start on Paper either. With `nms = "off"`, the
+  console names the setting that such plugins need.
 
 ### WebAssembly plugins
 

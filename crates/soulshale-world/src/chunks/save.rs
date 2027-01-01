@@ -84,7 +84,7 @@ impl Chunks {
     /// the chunk would have new ones beside them. They count as its first change, also for a later
     /// [`Chunks::save_from_first_change`].
     pub fn note_generated_mobs(&mut self, pos: ChunkPos) {
-        if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
+        if let Some(holder) = self.holders.holder_mut(pos) {
             holder.as_generated = false;
             if holder.saving == Saving::FromFirstChange {
                 holder.touch_entities(pos, &mut self.changed);
@@ -97,7 +97,7 @@ impl Chunks {
             || (self.save.encoding(pos))
                 .is_some_and(|c| c.highest_generated() == ChunkStatus::Full);
         let new = self.generated_now(pos);
-        let holder = self.holders.map_mut().get_mut(&pos)?;
+        let holder = self.holders.holder_mut(pos)?;
         if holder.saving == saving {
             return Some(true);
         }
@@ -160,7 +160,7 @@ impl Chunks {
         streams: [bool; 3],
         system: &mut system::ChunkSystem,
     ) -> bool {
-        let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
+        let Some(holder) = self.holders.holder_mut(pos) else {
             return system.keep_failed(pos, streams, self);
         };
         let [blocks, entities, poi] = streams;
@@ -200,12 +200,36 @@ impl Chunks {
         pos: ChunkPos,
         system: &mut system::ChunkSystem,
     ) -> Option<Snapshot> {
+        self.capture_at(pos, false, system)
+    }
+
+    /// [`Chunks::capture`] for a joint save point, which captures every changed chunk at the same
+    /// moment: also while a job works on it, as it is without the job.
+    pub(super) fn capture_joint(
+        &mut self,
+        pos: ChunkPos,
+        system: &mut system::ChunkSystem,
+    ) -> Option<Snapshot> {
+        self.capture_at(pos, true, system)
+    }
+
+    fn capture_at(
+        &mut self,
+        pos: ChunkPos,
+        joint: bool,
+        system: &mut system::ChunkSystem,
+    ) -> Option<Snapshot> {
         self.light_left &= !self.relight.is_empty() || !system.relighting.is_empty();
-        let mut snapshot = self.capture_as_it_is(pos, system)?;
-        if self.light_left && snapshot.blocks && system.relight_reaches(pos, &self.relight) {
+        let mut snapshot = self.capture_as_it_is(pos, joint, system)?;
+        // After a crash nothing would do the light updates a joint save point finds waiting.
+        let light_left = joint || self.light_left;
+        if light_left && snapshot.blocks && system.relight_reaches(pos, &self.relight) {
             // Its sections are shared: the copy is small.
             let mut unlit = ProtoChunk::clone(&snapshot.chunk);
             unlit.light_on = false;
+            if unlit.status == ChunkStatus::InitializeLight {
+                unlit.status = ChunkStatus::Features;
+            }
             snapshot.chunk = Arc::new(unlit);
             // Saved again with its light, if the world goes on.
             system.note_unsaved(pos, self);
@@ -216,11 +240,12 @@ impl Chunks {
     fn capture_as_it_is(
         &mut self,
         pos: ChunkPos,
+        joint: bool,
         system: &mut system::ChunkSystem,
     ) -> Option<Snapshot> {
-        let Some(holder) = self.holders.map_mut().get_mut(&pos) else {
+        let Some(holder) = self.holders.holder_mut(pos) else {
             let mut requeue = false;
-            let snapshot = system.capture(pos, &mut requeue);
+            let snapshot = system.capture(pos, joint, &mut requeue);
             if requeue {
                 self.changed.push(pos);
             }

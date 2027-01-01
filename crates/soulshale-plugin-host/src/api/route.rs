@@ -136,6 +136,7 @@ fn reach(
     mut queue: Option<&mut Queue<'_>>,
 ) -> Result<()> {
     let plugin = ctx.plugin.abi_id;
+    lines_first(ctx, subject);
     if let Some(world) = ctx.world.as_deref_mut() {
         if world.owns(subject) && !world.lends_guest(subject) {
             return f(world);
@@ -158,6 +159,48 @@ fn reach(
     handover(ctx, subject, true, |w, step| {
         try_on(w, step, subject, plugin, f, queue.as_deref_mut())
     })
+}
+
+/// Has the command lines this callback ran reach the world of `subject` before its next call there:
+/// what they do in a world their own one did not have at hand waits for its turn there. Nothing
+/// happens where that world is not lent whole now.
+fn lines_first(ctx: &mut CallCtx<'_, '_>, subject: &Subject) {
+    if !ctx.has_run_lines() || ctx.worlds.is_some() {
+        return;
+    }
+    let Some((inner, _)) = crate::Inner::resolve(ctx.plugin.abi_id) else {
+        return;
+    };
+    let Some(server) = inner.server() else {
+        return;
+    };
+    let world = match *subject {
+        Subject::World(world) | Subject::Block(world, _) => Some(world),
+        Subject::Entity(entity) => {
+            let mut at = None;
+            server.player_worlds(&mut |player, world| {
+                if player == entity.to_u128() {
+                    at = Some(world);
+                }
+            });
+            at
+        }
+        Subject::Any => None,
+    };
+    let own = ctx.world.as_deref().map(super::Owned::handle);
+    let Some(world) = world.filter(|w| own.is_none_or(|own| own.index != w.index)) else {
+        return;
+    };
+    if !server.commands_wait(world.index) {
+        return;
+    }
+    let subject = Subject::World(world);
+    let own = ctx.world.as_deref_mut();
+    let run = |w: &mut dyn World| w.run_waiting_commands();
+    if peer(&ctx.plugin, own, &subject, run).is_err() {
+        // As a read: a world that cannot be lent whole now is no refused write.
+        let _ = handover(ctx, &subject, false, |w, _| w.run_waiting_commands());
+    }
 }
 
 /// Runs `f` on a world handed over; on the view of a step that cannot make it now but keeps
@@ -507,6 +550,7 @@ fn read_elsewhere(
         let result = lent(ctx, subject, |w| f(w));
         return or_published(ctx, subject, f, result);
     }
+    lines_first(ctx, subject);
     let handed = ctx.handed_worlds();
     if let Some(world) = ctx.world.as_deref_mut() {
         let mut result = None;
@@ -765,6 +809,34 @@ fn lent<R>(
     f: impl FnOnce(&mut dyn World) -> Result<R>,
 ) -> Result<R> {
     let worlds = ctx.worlds.as_deref_mut().ok_or_else(Error::wrong_owner)?;
+    lent_by(worlds, subject, false, f)
+}
+
+/// Runs the command line `f` on `world` with the others at hand, for a context that holds them
+/// all; `None`, with nothing run, for any other.
+pub(super) fn among_worlds<R>(
+    raw: abi::Ctx,
+    world: abi::WorldHandle,
+    f: impl FnOnce(&mut dyn World) -> Result<R>,
+) -> Option<Result<R>> {
+    let mut ran = None;
+    let _ = super::with_context(raw, |ctx| {
+        if let (None, Some(worlds)) = (&ctx.world, ctx.worlds.as_deref_mut()) {
+            ctx.plugin.writes.fetch_add(1, Ordering::Relaxed);
+            ran = Some(lent_by(worlds, &Subject::World(world), true, f));
+        }
+        Ok(())
+    });
+    ran
+}
+
+/// Runs `f` on the world of `worlds` that holds `subject`, with `among` as a command line.
+fn lent_by<R>(
+    worlds: &mut (dyn crate::GlobalWorlds + '_),
+    subject: &Subject,
+    among: bool,
+    f: impl FnOnce(&mut dyn World) -> Result<R>,
+) -> Result<R> {
     let index = match *subject {
         Subject::World(world) | Subject::Block(world, _) => world.index,
         Subject::Any => 0,
@@ -774,7 +846,7 @@ fn lent<R>(
     };
     let mut f = Some(f);
     let mut result = Err(Error::not_found("the world is not loaded"));
-    worlds.with_world(index, &mut |world| {
+    let mut run = |world: &mut dyn World| {
         world.apply_waiting();
         if let Some(f) = f.take() {
             result = if world.owns(subject) {
@@ -784,7 +856,12 @@ fn lent<R>(
             };
         }
         status::OK
-    });
+    };
+    if among {
+        worlds.with_world_among(index, &mut run);
+    } else {
+        worlds.with_world(index, &mut run);
+    }
     result
 }
 
@@ -834,6 +911,7 @@ fn handover<R>(
     };
     let (index, result) = called?;
     if write {
+        soulshale_handover::wrote();
         ctx.hand_into(index);
     }
     result

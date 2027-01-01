@@ -3,14 +3,14 @@
 //! the server reads and changes the world's records.
 
 use soulshale_abi::trim::{
-    TrimArea, TrimChunk, TrimJobSpec, TrimRegion, TrimRemoved, TrimRestored, TrimRun, TrimWorld,
-    trim_folder,
+    TrimArea, TrimChunk, TrimJobSpec, TrimPlacesSpec, TrimRegion, TrimRemoved, TrimRestored,
+    TrimRun, TrimWorld, trim_folder,
 };
 use soulshale_abi::{WorldHandle, status};
 use soulshale_base::ChunkPos;
 use soulshale_base::hash::FxHashSet;
-use soulshale_plugin_host::TrimReply;
 use soulshale_plugin_host::api::{Caller, Error, Result, TrimGlobal};
+use soulshale_plugin_host::{TrimPlacesReply, TrimReply};
 use soulshale_server_state::WorldId;
 
 use super::Services;
@@ -44,6 +44,31 @@ pub enum TrimTo {
     New(serde_json::Value),
 }
 
+/// The chunks whose places a plugin asks for, a rectangle with its corners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacesRect {
+    /// The corner with the smallest coordinates.
+    pub min: ChunkPos,
+    /// The corner with the largest ones, not below `min`.
+    pub max: ChunkPos,
+}
+
+impl PlacesRect {
+    /// Every chunk of a world.
+    pub const WORLD: Self = Self {
+        min: ChunkPos::new(i32::MIN, i32::MIN),
+        max: ChunkPos::new(i32::MAX, i32::MAX),
+    };
+
+    /// Whether a chunk of `area` is in it.
+    pub fn touches(&self, area: &TrimArea) -> bool {
+        let near = |at: i32, min: i32, max: i32| {
+            at.saturating_add(area.radius) >= min && at.saturating_sub(area.radius) <= max
+        };
+        near(area.x, self.min.x, self.max.x) && near(area.z, self.min.z, self.max.z)
+    }
+}
+
 /// The world storage of trims, implemented by the server. Every function may block for files;
 /// `places`, `remove`, `remove_chosen`, `restore` and `backup` wait for the world too.
 pub trait TrimPorts: Send + Sync {
@@ -60,7 +85,7 @@ pub trait TrimPorts: Send + Sync {
         region: (i32, i32),
         max_inhabited_ticks: i64,
     ) -> Result<Vec<TrimChunk>>;
-    /// The areas around places of players, the spawn and the players in the world.
+    /// The areas around places of players, the spawns and the players in the world, each once.
     fn places(
         &self,
         world: WorldId,
@@ -139,6 +164,17 @@ pub trait TrimPorts: Send + Sync {
         world: WorldId,
         run: &str,
         reply: TrimReply,
+    ) -> Result<()>;
+    /// Lists what of [`Self::places`] touches `rect` in the background; `reply` gets it unless this
+    /// fails.
+    fn begin_places(
+        &self,
+        plugin: &str,
+        world: WorldId,
+        rect: PlacesRect,
+        protect_radius: i32,
+        spawn_radius: i32,
+        reply: TrimPlacesReply,
     ) -> Result<()>;
     /// Makes the named backup `label` (or waits for the running one); blocks.
     fn backup(&self, label: &str) -> Result<()>;
@@ -474,6 +510,37 @@ impl TrimGlobal for Services {
         let (frame, world) = self.trim_world(world)?;
         caller.trim_job(spec, |reply| {
             (frame.trim()).begin_restore(caller.id(), world, run, reply)
+        })
+    }
+
+    fn begin_places(
+        &self,
+        caller: &Caller<'_>,
+        world: WorldHandle,
+        protect_radius: i32,
+        spawn_radius: i32,
+        spec: &TrimPlacesSpec,
+    ) -> Result<()> {
+        let (frame, world) = self.trim_world(world)?;
+        caller.trim_places(spec, |reply| {
+            let rect = PlacesRect {
+                min: ChunkPos::new(spec.min_x, spec.min_z),
+                max: ChunkPos::new(spec.max_x, spec.max_z),
+            };
+            if rect.min.x > rect.max.x || rect.min.z > rect.max.z {
+                return Err(Error::invalid(
+                    "the rectangle's smallest chunk is above its largest",
+                ));
+            }
+            let trim = frame.trim();
+            trim.begin_places(
+                caller.id(),
+                world,
+                rect,
+                protect_radius,
+                spawn_radius,
+                reply,
+            )
         })
     }
 

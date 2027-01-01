@@ -6,6 +6,7 @@
 
 pub mod advancement_cmd;
 pub mod answers;
+pub mod apart;
 pub mod asked;
 pub mod bans;
 pub mod block_runner;
@@ -29,6 +30,7 @@ pub mod game_mode;
 pub mod gametest;
 pub mod handover;
 pub mod items;
+pub mod lead;
 pub mod locate;
 pub mod loot_cmd;
 pub mod nbt_ops;
@@ -52,6 +54,7 @@ pub mod survival;
 pub mod syntax;
 pub mod system_cmd;
 pub mod teams;
+mod teleport;
 pub mod text;
 pub mod tracker;
 pub mod turns;
@@ -87,7 +90,7 @@ pub use entities_cmd::{dismount, hurt_any, kill_any, mount, mount_refusal};
 pub use exec::permission_event;
 pub use execute::{SPAWN_CANCELLED, spawn_prepared, summon_for};
 pub use locate::{plugin_locate, plugin_locate_biome_in, plugin_locate_in};
-pub use others::{LeftLevels, LevelRead, LevelSlots, LevelWrite, OtherLevels};
+pub use others::{FreeLevels, LeftLevels, LevelRead, LevelSlots, LevelWrite, OtherLevels};
 pub use particle::particle;
 pub use player_data::add_experience;
 pub use select::{find_uuid, local as local_target};
@@ -101,8 +104,8 @@ mod frame;
 mod permissions;
 
 pub use frame::{
-    AfterSave, CommandFrame, LevelPorts, NotSaved, Parts, SurvivalAction, UnknownCommand,
-    WorldPorts, WorldTask, loot_world,
+    AfterSave, CommandFrame, CommandMessage, LevelPorts, NotSaved, Parts, SurvivalAction,
+    UnknownCommand, WorldPorts, WorldTask, loot_world,
 };
 pub use permissions::{
     listed_permissions_changed, permission_level, permissions_changed, player_source,
@@ -324,6 +327,12 @@ pub struct NoOtherLevels;
 impl LevelSource for NoOtherLevels {
     fn with_levels(&self, f: &mut dyn FnMut(OtherLevels<'_>)) {
         f(OtherLevels::none());
+    }
+}
+
+impl LevelSource for OtherLevels<'_> {
+    fn with_levels(&self, f: &mut dyn FnMut(OtherLevels<'_>)) {
+        f(*self);
     }
 }
 

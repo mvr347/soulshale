@@ -52,12 +52,16 @@ mod area_tests;
 mod awaited_save_tests;
 mod block_changes;
 mod cold;
+#[cfg(test)]
+mod crash_cut_tests;
 mod finished;
 #[cfg(test)]
 mod foreign_store_tests;
 mod guard;
 mod holders;
 mod idle;
+#[cfg(test)]
+mod joined_steps_tests;
 #[cfg(test)]
 mod left_out_tests;
 pub mod levels;
@@ -121,7 +125,9 @@ use order::{NOT_URGENT, job_priority};
 pub use reads::{LoadWait, load_now};
 pub use ready::ReadyChanges;
 pub use save_pipeline::SaveFence;
-pub use settings::{ChunkSettings, PREGEN_GROUP_SIDE, PlayerArea, SaveSettings};
+pub use settings::{
+    ChunkSettings, PREGEN_GROUP_SIDE, PREGEN_GROUP_SIDE_PARALLEL, PlayerArea, SaveSettings,
+};
 use soulshale_platform::time::Duration;
 use std::fmt;
 use std::io;
@@ -1344,7 +1350,7 @@ impl Chunks {
                 self.visibility.insert(pos, new)
             }
             .unwrap_or(Visibility::Hidden);
-            if let Some(holder) = self.holders.map_mut().get_mut(&pos) {
+            if let Some(holder) = self.holders.holder_mut(pos) {
                 holder.accessible = new != Visibility::Hidden;
                 if holder.accessible && std::mem::take(&mut holder.unload_told) {
                     self.reloaded.push(pos);

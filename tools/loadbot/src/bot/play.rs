@@ -11,10 +11,10 @@ use soulshale_protocol::packets::play::clientbound::{PlayerPosition, relative};
 use soulshale_protocol::packets::play::serverbound::{
     AcceptTeleportation, Attack, ChunkBatchReceived, ClientCommand, ClientCommandAction,
     ClientTickEnd, DigAction, Hand, Interact, MoveFlags, MovePlayerPos, MovePlayerPosRot,
-    PickItemFromEntity, PlayerActionPacket, PlayerLoaded, UseItemOn,
+    MovePlayerRot, PickItemFromEntity, PlayerActionPacket, PlayerLoaded, UseItemOn,
 };
 use soulshale_protocol::types::{BlockPos, LpVec3, Vec3};
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
 
 use super::{
     ATTACK_EVERY, ATTACK_RANGE, Action, BUILD_EVERY, BotResult, Build, CHASE_RANGE, CLIMB_STEP,
@@ -33,7 +33,7 @@ pub(super) struct BotRefs<'a> {
     pub(super) config: &'a Config,
     pub(super) metrics: &'a Metrics,
     pub(super) movement: &'a mut watch::Receiver<Movement>,
-    pub(super) say: &'a mut watch::Receiver<String>,
+    pub(super) say: &'a mut broadcast::Receiver<String>,
 }
 
 /// The state of the play loop (besides the position).
@@ -45,6 +45,8 @@ pub(super) struct PlayState {
     pub(super) yaw: f64,
     /// The look (yaw, pitch) the server knows: of the last move or teleport.
     pub(super) look: Option<(f32, f32)>,
+    /// The last position sent and the ticks since then.
+    pub(super) sent: Option<((f64, f64, f64), u64)>,
     pub(super) movement: Movement,
     pub(super) next_turn: Option<tokio::time::Instant>,
     /// Spread: the point this bot flies to (picked when the mode starts).
@@ -312,6 +314,10 @@ fn teleport(
     })?;
     st.look = Some((yaw.rem_euclid(360.0) as f32, c.x_rot));
     let own = st.cheat.as_mut().is_some_and(CheatState::teleported) || st.pattern.teleported();
+    if own {
+        bot.metrics
+            .tp_reached(bot.name, "teleported, chunks of the view missing");
+    }
     if st.teleported && !own {
         bot.metrics.setbacks.fetch_add(1, Ordering::Relaxed);
     }
@@ -356,7 +362,7 @@ pub(super) fn after_read(
     if *joined && let Some((x, _, z)) = pos {
         let center = ((x / 16.0).floor() as i32, (z / 16.0).floor() as i32);
         st.pattern
-            .hop_arrived(&st.loaded, center, st.view, bot.metrics);
+            .hop_arrived(&st.loaded, center, st.view, bot.name, bot.metrics);
     }
     if *joined
         && !st.full_view
@@ -379,6 +385,30 @@ pub(super) fn after_read(
 
 /// Ticks between two position updates of an idle client.
 const POSITION_REMINDER_TICKS: u64 = 20;
+
+/// Whether the game client sends its position this tick (`LocalPlayer.sendPosition`): it moved
+/// more than 0.0002 blocks since the last one, or the position reminder is due. A bot that waits
+/// for chunks or has arrived otherwise costs the server 20 times the moves of a real player.
+fn sends_position(sent: &mut Option<((f64, f64, f64), u64)>, now: (f64, f64, f64)) -> bool {
+    if let Some((last, ticks)) = sent {
+        *ticks += 1;
+        let (dx, dy, dz) = (now.0 - last.0, now.1 - last.1, now.2 - last.2);
+        if dx * dx + dy * dy + dz * dz <= 2.0e-4 * 2.0e-4 && *ticks < POSITION_REMINDER_TICKS {
+            return false;
+        }
+    }
+    *sent = Some((now, 0));
+    true
+}
+
+#[test]
+fn a_waiting_bot_sends_its_position_like_an_idle_client() {
+    let mut sent = None;
+    let at = (0.5, 80.0, 0.5);
+    let count = (0..40).filter(|_| sends_position(&mut sent, at)).count();
+    assert_eq!(count, 2);
+    assert!(sends_position(&mut sent, (0.6, 80.0, 0.5)));
+}
 
 /// The death screen's respawn button.
 fn respawn(conn: &mut Conn) -> BotResult<()> {
@@ -404,6 +434,39 @@ fn say(conn: &mut Conn, st: &mut PlayState, text: &str) -> BotResult<()> {
     crate::control::say(conn, text, &mut st.sequence, &mut st.screen)
 }
 
+/// The bot's position and look of this tick, as far as the game client would send them.
+fn send_move(st: &mut PlayState, conn: &mut Conn, (x, y, z): (f64, f64, f64)) -> BotResult<()> {
+    let (y_rot, x_rot) = (st.yaw.rem_euclid(360.0) as f32, st.pattern.pitch());
+    let flags = MoveFlags {
+        on_ground: matches!(st.movement, Movement::Random | Movement::Survival),
+        horizontal_collision: false,
+    };
+    // Like the game client, which sends its look only when it changed (`LocalPlayer.sendPosition`):
+    // anti-cheat plugins flag the same look sent twice.
+    let turned = st.look.replace((y_rot, x_rot)) != Some((y_rot, x_rot));
+    if !sends_position(&mut st.sent, (x, y, z)) {
+        if turned {
+            conn.queue(&MovePlayerRot {
+                y_rot,
+                x_rot,
+                flags,
+            })?;
+        }
+    } else if !turned {
+        conn.queue(&MovePlayerPos { x, y, z, flags })?;
+    } else {
+        conn.queue(&MovePlayerPosRot {
+            x,
+            y,
+            z,
+            y_rot,
+            x_rot,
+            flags,
+        })?;
+    }
+    Ok(())
+}
+
 /// One tick: the view's wanted chunks, a new movement mode, the move and the chat.
 pub(super) async fn tick_moves(
     st: &mut PlayState,
@@ -421,7 +484,7 @@ pub(super) async fn tick_moves(
     st.near_wait
         .moved(center, &st.loaded, &bot.metrics.near_chunk_ms);
     st.pattern
-        .hop_arrived(&st.loaded, center, st.view, bot.metrics);
+        .hop_arrived(&st.loaded, center, st.view, bot.name, bot.metrics);
     movement_changed(st, bot, tick, (*x, *z));
     let speed = speed(st, bot, conn, (&mut *x, &mut *y, &mut *z))?;
     if let Some(ms) = st.pattern.arrival_complete(&st.loaded, center, st.view)
@@ -429,60 +492,59 @@ pub(super) async fn tick_moves(
     {
         v.push(ms);
     }
-    if bot.say.has_changed().unwrap_or(false) {
-        let text = bot.say.borrow_and_update().clone();
-        if let Some(text) = crate::control::addressed(bot.name, &text) {
-            if text == "!view" {
-                conn.view.print(bot.name);
-            } else if text == "!skins" {
-                conn.view.print_skins(bot.name);
-            } else if text == "!tablist" {
-                conn.view.print_tab_list(bot.name);
-            } else if text == "!players" {
-                conn.view.print_players(bot.name);
-            } else if text == "!names" {
-                conn.view.print_names(bot.name);
-            } else if let Some(what) = text.strip_prefix("!voice ") {
-                st.voice.command(what.trim(), bot.name, conn)?;
-            } else if let Some(what) = text.strip_prefix("!axiom") {
-                st.axiom.command(what.trim(), bot.name, conn)?;
-            } else if text == "!fly" || text == "!unfly" {
-                st.axiom.fly(text == "!fly", conn)?;
-            } else if let Some(way) = text.strip_prefix("!noclip ") {
-                st.axiom.no_clip(way);
-            } else if text == "!pickentity" {
-                // A middle click on the nearest mob the bot sees.
-                if let Some((id, ..)) = nearest_mob(&st.seen, (*x, *y, *z)) {
-                    conn.queue(&PickItemFromEntity {
-                        id,
-                        include_data: false,
-                    })?;
-                }
-            } else if text == "!attackmob" {
-                // A left click on the nearest mob the bot sees.
-                if let Some((entity_id, ..)) = nearest_mob(&st.seen, (*x, *y, *z)) {
-                    conn.queue(&Attack { entity_id })?;
-                }
-            } else if let Some(rest) = text.strip_prefix("!interactmob") {
-                // A right click on the nearest mob the bot sees; `sneak` as a sneaking player.
-                if let Some((entity_id, ..)) = nearest_mob(&st.seen, (*x, *y, *z)) {
-                    conn.queue(&Interact {
-                        entity_id,
-                        hand: Hand::MainHand,
-                        location: LpVec3(Vec3 {
-                            x: 0.0,
-                            y: 0.5,
-                            z: 0.0,
-                        }),
-                        using_secondary_action: rest.trim() == "sneak",
-                    })?;
-                }
-            } else {
-                if text.starts_with("/tp ") {
-                    st.pattern.arm_teleport();
-                }
-                say(conn, st, text)?;
+    if let Some(text) = crate::control::next_line(bot.say, bot.name) {
+        let text = text.as_str();
+        if text == "!view" {
+            conn.view.print(bot.name);
+        } else if text == "!skins" {
+            conn.view.print_skins(bot.name);
+        } else if text == "!tablist" {
+            conn.view.print_tab_list(bot.name);
+        } else if text == "!players" {
+            conn.view.print_players(bot.name);
+        } else if text == "!names" {
+            conn.view.print_names(bot.name);
+        } else if let Some(what) = text.strip_prefix("!voice ") {
+            st.voice.command(what.trim(), bot.name, conn)?;
+        } else if let Some(what) = text.strip_prefix("!axiom") {
+            st.axiom.command(what.trim(), bot.name, conn)?;
+        } else if text == "!fly" || text == "!unfly" {
+            st.axiom.fly(text == "!fly", conn)?;
+        } else if let Some(way) = text.strip_prefix("!noclip ") {
+            st.axiom.no_clip(way);
+        } else if text == "!pickentity" {
+            // A middle click on the nearest mob the bot sees.
+            if let Some((id, ..)) = nearest_mob(&st.seen, (*x, *y, *z)) {
+                conn.queue(&PickItemFromEntity {
+                    id,
+                    include_data: false,
+                })?;
             }
+        } else if text == "!attackmob" {
+            // A left click on the nearest mob the bot sees.
+            if let Some((entity_id, ..)) = nearest_mob(&st.seen, (*x, *y, *z)) {
+                conn.queue(&Attack { entity_id })?;
+            }
+        } else if let Some(rest) = text.strip_prefix("!interactmob") {
+            // A right click on the nearest mob the bot sees; `sneak` as a sneaking player.
+            if let Some((entity_id, ..)) = nearest_mob(&st.seen, (*x, *y, *z)) {
+                conn.queue(&Interact {
+                    entity_id,
+                    hand: Hand::MainHand,
+                    location: LpVec3(Vec3 {
+                        x: 0.0,
+                        y: 0.5,
+                        z: 0.0,
+                    }),
+                    using_secondary_action: rest.trim() == "sneak",
+                })?;
+            }
+        } else {
+            if text.starts_with("/tp ") {
+                st.pattern.arm_teleport();
+                bot.metrics.tp_sent(bot.name);
+            }
+            say(conn, st, text)?;
         }
     }
     if let Movement::Cheat(kind) = st.movement {
@@ -523,30 +585,7 @@ pub(super) async fn tick_moves(
     }
     let rad = st.yaw.to_radians();
     step_position(st, bot, (x, y, z), speed, rad);
-    let (y_rot, x_rot) = (st.yaw.rem_euclid(360.0) as f32, st.pattern.pitch());
-    let flags = MoveFlags {
-        on_ground: matches!(st.movement, Movement::Random | Movement::Survival),
-        horizontal_collision: false,
-    };
-    // Like the game client, which sends its look only when it changed (`LocalPlayer.sendPosition`):
-    // anti-cheat plugins flag the same look sent twice.
-    if st.look.replace((y_rot, x_rot)) == Some((y_rot, x_rot)) {
-        conn.queue(&MovePlayerPos {
-            x: *x,
-            y: *y,
-            z: *z,
-            flags,
-        })?;
-    } else {
-        conn.queue(&MovePlayerPosRot {
-            x: *x,
-            y: *y,
-            z: *z,
-            y_rot,
-            x_rot,
-            flags,
-        })?;
-    }
+    send_move(st, conn, (*x, *y, *z))?;
     conn.queue(&ClientTickEnd)?;
     if let Some(every) = st.chat_every
         && tokio::time::Instant::now() >= st.next_chat
@@ -870,11 +909,17 @@ pub(super) fn probe(
             .near_checked
             .fetch_add(((2 * NEAR + 1) * (2 * NEAR + 1)) as u64, Ordering::Relaxed);
         let (mut checked, mut missing) = (0, 0);
+        let mut there = Vec::new();
         for dz in -st.view..=st.view {
             for dx in -st.view..=st.view {
                 if dx * dx + dz * dz <= st.view * st.view {
                     checked += 1;
-                    missing += u64::from(!st.loaded.contains_key(&(cx + dx, cz + dz)));
+                    let chunk = (cx + dx, cz + dz);
+                    if !st.loaded.contains_key(&chunk) {
+                        missing += 1;
+                    } else if st.movement.flies() {
+                        there.push(chunk);
+                    }
                 }
             }
         }
@@ -884,6 +929,11 @@ pub(super) fn probe(
         bot.metrics
             .view_checked
             .fetch_add(checked, Ordering::Relaxed);
+        if !there.is_empty()
+            && let Ok(mut views) = bot.metrics.view_chunks.lock()
+        {
+            views.insert(bot.index, (Instant::now(), there));
+        }
     }
     let mut b = body(ids::play::serverbound::PING_REQUEST);
     i64::try_from(micros_since(st.started))

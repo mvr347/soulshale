@@ -92,7 +92,7 @@ impl WorldSurvival {
         let seeds = world.seeds.clone();
         let spawn = |world: &mut soulshale_game::level::Level, part: &[Effect]| {
             let mut random = world.lend_random();
-            world.with_spawn_world(|entities, level, ids| {
+            let added = world.with_spawn_world(|entities, level, ids| {
                 spawn_drops(
                     &seeds,
                     part,
@@ -102,9 +102,10 @@ impl WorldSurvival {
                     &mut random,
                     global,
                     frame,
-                );
+                )
             });
             world.restore_random(random);
+            added
         };
         super::kills::spawn_with_deaths(world, global, frame, &self.dimension, &mut fresh, spawn);
         self.effects.append(&mut fresh);
@@ -130,10 +131,20 @@ impl WorldSurvival {
         if self.effects.is_empty() {
             return;
         }
-        let effects = std::mem::take(&mut self.effects);
+        let mut effects = std::mem::take(&mut self.effects);
+        let left = leave_early(world, &mut effects);
+        for effect in &effects {
+            if let Effect::Entered(id) = *effect {
+                world.entities.pair_in_place(id);
+            }
+        }
         if world.wants_hook(soulshale_game::hooks::EventKind::PlayerTrackEntity) {
             // Paired while the level is whole: the handlers read its blocks.
-            for (entity, ..) in effects.iter().filter_map(|e| tracking(&world.entities, e)) {
+            let sent = |e: &Effect| match *e {
+                Effect::Entered(id) => Some(id),
+                _ => tracking(&world.entities, e).map(|(id, ..)| id),
+            };
+            for entity in effects.iter().filter_map(sent) {
                 world.entities.pair_now(Some(world), entity);
             }
         }
@@ -154,6 +165,12 @@ impl WorldSurvival {
         }
         out.flush(entities);
         self.outgoing = out;
+        for (entity, viewers) in left {
+            let seen = entities.tracking_parts().1;
+            for viewer in viewers {
+                self.tracker.unpair(seen, entity, viewer);
+            }
+        }
     }
 
     /// [`WorldSurvival::deliver`] to a crowd: the packets are framed once on the tick thread,
@@ -228,6 +245,33 @@ impl WorldSurvival {
                     // Not in this world: sent past the batches, which only this world's
                     // players get.
                     send_departed(entities, global, *player, packet);
+                    continue;
+                }
+                Effect::Entered(id) => {
+                    let Some(pairing) = entities.take_spawn(*id) else {
+                        continue;
+                    };
+                    let start = rows.len();
+                    let viewers = pairing.viewers.iter();
+                    rows.extend(viewers.filter_map(|&v| entities.player_row(v)));
+                    rows[start..].sort_unstable();
+                    let end = rows.len();
+                    for packet in &pairing.packets {
+                        out.packet(packet);
+                        if out.frame.is_empty() {
+                            // Not framed: on its own after what is batched.
+                            self.run_parts(&reaches, &rows, entities, out, compute);
+                            reaches.clear();
+                            out.arena.clear();
+                            for &row in &rows[start..end] {
+                                out.send_row(entities, row, packet);
+                            }
+                            continue;
+                        }
+                        let from = out.arena.len();
+                        out.arena.extend_from_slice(&out.frame);
+                        reaches.push((Reach::Tracking { start, end }, from, out.arena.len()));
+                    }
                     continue;
                 }
                 Effect::Broadcast(_) | Effect::Died { .. } => {
@@ -515,6 +559,17 @@ impl WorldSurvival {
                     out.packet(packet);
                     out.send(entities, *player, packet);
                 }
+                Effect::Entered(id) => {
+                    let Some(pairing) = entities.take_spawn(*id) else {
+                        continue;
+                    };
+                    for packet in &pairing.packets {
+                        out.packet(packet);
+                        for &viewer in &pairing.viewers {
+                            out.send(entities, viewer, packet);
+                        }
+                    }
+                }
                 Effect::DropItem { .. }
                 | Effect::Experience { .. }
                 | Effect::SpawnMob { .. }
@@ -524,10 +579,47 @@ impl WorldSurvival {
                 | Effect::DyingPose(_)
                 | Effect::DeathStats(_)
                 | Effect::DyingVelocity { .. }
+                | Effect::Leaves { .. }
                 | Effect::RocketElsewhere(_) => {}
             }
         }
     }
+}
+
+/// Turns each [`Effect::Leaves`] into the packet to the players that see the entity and returns
+/// them: they stop seeing it once the effects are out. One the tracker does not track yet leaves
+/// with [`Level::send_ghosts`](soulshale_game::level::Level::send_ghosts).
+fn leave_early(
+    world: &soulshale_game::level::Level,
+    effects: &mut Vec<Effect>,
+) -> Vec<(EntityId, Vec<EntityId>)> {
+    let mut left = Vec::new();
+    if !effects.iter().any(|e| matches!(e, Effect::Leaves { .. })) {
+        return left;
+    }
+    let untrack = world.wants_hook(soulshale_game::hooks::EventKind::PlayerUntrackEntity);
+    let seen = world.entities.seen_by();
+    effects.retain_mut(|effect| {
+        let Effect::Leaves {
+            entity,
+            pos,
+            packet,
+        } = effect
+        else {
+            return true;
+        };
+        if untrack || !seen.tracks(*entity) {
+            return false;
+        }
+        left.push((*entity, seen.get(*entity).to_vec()));
+        *effect = Effect::TrackingAt {
+            entity: *entity,
+            pos: *pos,
+            packet: Arc::clone(packet),
+        };
+        true
+    });
+    left
 }
 
 /// The rows of the receivers near `pos`: all of them when there are few, else those of the
@@ -589,7 +681,8 @@ fn tracked_packet<'a>(
 }
 
 /// Effects of a command, delivered by looking at all players of the world.
-/// `random` is the level random.
+/// `random` is the level random. With `packets_later` the packets to trackers and nearby players
+/// and the spawns of what the effects add are left to the caller. Returns what the effects added.
 #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub(super) fn deliver_simple(
     seeds: &soulshale_game::seeds::Seeds,
@@ -600,10 +693,27 @@ pub(super) fn deliver_simple(
     random: &mut LegacyRandom,
     global: &Global,
     frame: &std::sync::Arc<crate::frame::Frame>,
-) {
+    packets_later: bool,
+) -> drops::Added {
+    let added = spawn_drops(
+        seeds,
+        effects,
+        entities,
+        level,
+        network_ids,
+        random,
+        global,
+        frame,
+    );
+    let mut entered = added.iter().peekable();
     let mut built = None;
-    for effect in effects {
+    for (i, effect) in effects.iter().enumerate() {
         match effect {
+            Effect::Tracking { .. }
+            | Effect::Damage { .. }
+            | Effect::TrackingAt { .. }
+            | Effect::Nearby { .. }
+                if packets_later => {}
             Effect::Tracking { .. } | Effect::Damage { .. } | Effect::TrackingAt { .. } => {
                 let Some((entity, pos, with_self)) = tracking(entities, effect) else {
                     continue;
@@ -695,19 +805,19 @@ pub(super) fn deliver_simple(
             | Effect::DyingPose(_)
             | Effect::DeathStats(_)
             | Effect::DyingVelocity { .. }
+            | Effect::Entered(_)
+            | Effect::Leaves { .. }
             | Effect::RocketElsewhere(_) => {}
         }
+        // `addFreshEntity` pairs what the effect added at once.
+        while let Some(&(_, id)) = entered.next_if(|&&(at, _)| at == i) {
+            if !packets_later {
+                entities.pair_in_place(id);
+                entities.pair_now(level, id);
+            }
+        }
     }
-    spawn_drops(
-        seeds,
-        effects,
-        entities,
-        level,
-        network_ids,
-        random,
-        global,
-        frame,
-    );
+    added
 }
 
 #[cfg(test)]

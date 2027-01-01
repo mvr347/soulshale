@@ -254,7 +254,7 @@ impl CommandFrame for Frame {
         (level, world): (&mut Level, WorldId),
         player: Option<u128>,
         message: &Component,
-    ) -> Option<Component> {
+    ) -> soulshale_command_exec::CommandMessage {
         let hooks = crate::plugins::hooks_of_world(&self.global, world);
         let mut view = hooks.level_view(level);
         crate::plugins::command_message(self, &mut view, player, message)
@@ -524,6 +524,14 @@ impl LevelPorts for ServerWorld {
         let (level, frame) = ServerWorld::level_and_frame(self);
         (level, &**frame)
     }
+
+    fn with_others(
+        &mut self,
+        f: &mut dyn FnMut(&mut Level, &dyn CommandFrame, soulshale_command_exec::OtherLevels<'_>),
+    ) {
+        let (level, frame) = ServerWorld::level_and_frame(self);
+        crate::world::idle::with_other_levels(&frame.global, |others| f(level, &**frame, others));
+    }
 }
 
 impl WorldPorts for ServerWorld {
@@ -549,6 +557,7 @@ impl WorldPorts for ServerWorld {
         rotation: Option<(f32, f32)>,
         relatives: i32,
         cause: Option<u32>,
+        hold: Option<soulshale_command_exec::asked::Reply>,
     ) {
         let frame = Arc::clone(ServerWorld::frame(self));
         ServerWorld::teleport_to_world(
@@ -561,6 +570,7 @@ impl WorldPorts for ServerWorld {
             rotation,
             relatives,
             cause,
+            hold,
         );
     }
 

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use soulshale_abi::{WorldHandle, trim::trim_keep};
 use soulshale_plugin::prelude::ConcurrentPlugin;
-use soulshale_plugin::trims::{self, TrimEnd, TrimTo};
+use soulshale_plugin::trims::{self, PlacesIn, TrimEnd, TrimTo};
 use soulshale_plugin::{Concurrent, ErrorCode, Load, Plugin, Result, event, raw, scheduler};
 
 use super::*;
@@ -110,6 +110,22 @@ fn begin() -> Result<()> {
     assert_eq!(code(unknown), Err(ErrorCode::NotFound));
     trims::remove_chosen(HOME, TrimTo::New("{}"), &[(40, 40)], |_, end| {
         ENDS.lock().unwrap().push(end);
+        Ok(())
+    })
+}
+
+/// How the lists of [`begin_places`] came.
+static PLACES: Mutex<Vec<std::result::Result<usize, ErrorCode>>> = Mutex::new(Vec::new());
+
+/// Asks for the places; `kept` is freed with the function.
+fn begin_places(kept: Arc<()>) -> Result<()> {
+    let (min, max) = ((0, 1), (0, 0));
+    let refused = trims::places(HOME, PlacesIn::Chunks { min, max }, 1, 1, |_, _| Ok(()));
+    assert_eq!(code(refused), Err(ErrorCode::InvalidArgument));
+    trims::places(HOME, PlacesIn::World, 1, 1, move |_, places| {
+        drop(kept);
+        let mut lists = PLACES.lock().unwrap();
+        lists.push(places.map(|p| p.areas.len()).map_err(|e| e.code()));
         Ok(())
     })
 }
@@ -248,6 +264,51 @@ fn a_plugin_begins_a_removal_with_its_lock() {
         server.step_once();
     }
     assert!(ENDS.lock().unwrap().is_empty(), "nobody is there to hear");
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The same for the list of places, whose plugin is turned off while the server makes it.
+#[test]
+fn a_plugin_asks_for_the_places_with_its_lock() {
+    let name = "a_plugin_asks_for_the_places_with_its_lock";
+    if !own_process::is_own(module_path!(), name) {
+        return;
+    }
+    let (dir, mut server) = started("trim-places-begun", "serialized", serialized);
+    let begun = while_ticking(
+        &mut server,
+        || begin_places(Arc::new(())),
+        |work| {
+            scheduler::run_async(work).unwrap();
+        },
+    );
+    assert_eq!(code(begun), Ok(()));
+    let deadline = Instant::now() + WAIT;
+    while PLACES.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the plugin hears the places");
+        server.step_once();
+    }
+    for _ in 0..5 {
+        server.step_once();
+    }
+    let lists = std::mem::take(&mut *PLACES.lock().unwrap());
+    assert_eq!(lists, [Ok(1)], "once, the spawn");
+
+    // Without a tick the list cannot be done when the plugin goes.
+    let kept = Arc::new(());
+    begin_places(Arc::clone(&kept)).unwrap();
+    let host = server.global.plugin.plugins.clone();
+    host.disable_all(&mut lent::LentWorlds::new(&mut server));
+    let deadline = Instant::now() + WAIT;
+    while Arc::strong_count(&kept) > 1 {
+        assert!(Instant::now() < deadline, "its data is freed");
+        server.step_once();
+    }
+    for _ in 0..20 {
+        server.step_once();
+    }
+    assert!(PLACES.lock().unwrap().is_empty(), "nobody is there to hear");
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }

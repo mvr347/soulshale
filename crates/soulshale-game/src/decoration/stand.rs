@@ -356,11 +356,8 @@ pub fn apply_entity_data_component(
         tag.insert("UUID", u);
     }
     crate::entity_nbt::load_persistent(ents, id, &data);
-    let (game_time, scheduled) = (ents.game_time, ents.scheduled);
-    if !super::apply_nbt(game_data, ents, id, &tag)
-        && let Some(m) = ents.mob_mut(id)
-    {
-        crate::mob::nbt::apply_mob(m, &tag, game_time, scheduled);
+    if !super::apply_nbt(game_data, ents, id, &tag) && ents.mob(id).is_some() {
+        crate::mob::nbt::apply_mob(ents, id, &tag);
         if let Some(mut e) = ents.store.get_mut(id) {
             e.mark_data_dirty();
         }
@@ -1005,7 +1002,8 @@ fn broken_by_player(
     broken_by_anything(ents, env, id, source, own.into_iter().collect())
 }
 
-/// `brokenByAnything`: the break sound, then `drops` and the equipment above the stand. `false`
+/// `brokenByAnything`: `drops` (what [`broken_by_player`] pops out first), the break sound, then
+/// the equipment above the stand. `false`
 /// when a plugin lets the stand live on with its equipment.
 fn broken_by_anything(
     ents: &mut Entities,
@@ -1014,7 +1012,6 @@ fn broken_by_anything(
     source: &DamageSource,
     mut drops: Vec<(soulshale_base::BlockPos, ItemStack)>,
 ) -> bool {
-    play_broken_sound(ents, env, id);
     let Some(p) = ents.store.get(id).map(|e| e.pos()) else {
         return true;
     };
@@ -1033,6 +1030,7 @@ fn broken_by_anything(
     let shown = drops.iter().map(|(_, s)| s.clone()).collect();
     if let Some(dying) = ask(ents, env, id, source, shown) {
         if dying.cancelled {
+            play_broken_sound(ents, env, id);
             return false;
         }
         if dying.drops_changed {
@@ -1054,7 +1052,12 @@ fn broken_by_anything(
             m.equipment.set(slot, ItemStack::EMPTY);
         }
     }
-    for (at, stack) in drops {
+    let (own, worn): (Vec<_>, Vec<_>) = drops.into_iter().partition(|&(at, _)| at != above);
+    for (at, stack) in own {
+        pop_resource(env, at, stack);
+    }
+    play_broken_sound(ents, env, id);
+    for (at, stack) in worn {
         pop_resource(env, at, stack);
     }
     crate::mob::combat::dying::spawn_at(env, p, added);

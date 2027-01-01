@@ -29,7 +29,7 @@ use soulshale_protocol::sets::{ClientboundConfiguration, ClientboundLogin};
 use soulshale_protocol::text::Component;
 use soulshale_protocol::types::{BlockPos, Uuid};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, watch};
+use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
 
 use crate::{Cheat, ChunkMap, Config, Metrics, Movement};
 
@@ -53,7 +53,7 @@ const FLIGHT_Y: f64 = 300.0;
 /// Climb or descent towards the cruise altitude in blocks per tick.
 const CLIMB_SPEED: f64 = 5.0;
 /// Seconds between latency probes (`ping_request`).
-const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+pub const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 /// Chunks around the bot that count as "near" for the holes metric: a square of
 /// (2 * NEAR + 1)² chunks.
 const NEAR: i32 = 2;
@@ -117,11 +117,9 @@ pub async fn run(
     config: Arc<Config>,
     metrics: Arc<Metrics>,
     movement: watch::Receiver<Movement>,
-    mut say: watch::Receiver<String>,
+    say: broadcast::Receiver<String>,
     permit: OwnedSemaphorePermit,
 ) {
-    // Only what is said after the bot started.
-    say.mark_unchanged();
     let mut bot = Bot {
         index,
         movement,
@@ -174,7 +172,7 @@ struct Bot {
     index: u64,
     movement: watch::Receiver<Movement>,
     /// Text to send once (`say` on stdin): a chat message or, with a leading `/`, a command.
-    say: watch::Receiver<String>,
+    say: broadcast::Receiver<String>,
     name: String,
     rng: Rng,
     config: Arc<Config>,
@@ -360,6 +358,7 @@ impl Bot {
             home_reset,
             yaw,
             look: None,
+            sent: None,
             movement,
             next_turn,
             goal,

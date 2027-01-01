@@ -358,7 +358,7 @@ impl Entities {
             None => self
                 .exploded
                 .filter(|&(source, ..)| source == id)
-                .map(|(_, uuid, kind)| (uuid, kind)),
+                .map(|(_, uuid, kind, _)| (uuid, kind)),
         }
     }
 
@@ -620,6 +620,12 @@ impl Entities {
                 *seen = (pos, old);
             }
         });
+    }
+
+    /// Whether any entity still sees another block at its feet ([`Self::note_replaced_feet`]).
+    #[inline]
+    pub(crate) fn any_replaced_feet(&self) -> bool {
+        !self.kinds.replaced_feet.is_empty()
     }
 
     /// The block at `pos` the entity `id` stands in as it still sees it

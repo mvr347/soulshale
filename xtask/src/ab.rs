@@ -126,7 +126,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
             micro::ROUNDS
         });
     }
-    let stamp = command_output(Command::new("date").args(["-u", "+%Y%m%dT%H%M%SZ"]))?;
+    let stamp = stamp()?;
     let out_dir = run_dirs::fresh(&root.join("target/ab"), &stamp)?;
     let [ra, rb] = o.rules.clone();
     // Pre-generation compares the published build (release), like the measurements it
@@ -642,12 +642,71 @@ fn check_inner(inner: &[&str]) -> Result<&'static str> {
     Ok(kind)
 }
 
-/// What a side builds from a revision: the server, or a micro bench binary.
+/// What a side builds from a revision: the server, a micro bench binary or the recorder of
+/// `cargo xtask same`.
 #[derive(Clone, Copy)]
 enum Target<'a> {
     /// The profile; always with the allocator of the published builds (`release-allocator`).
     Server(&'static str),
     Micro(&'a micro::Args),
+    Recorder,
+}
+
+/// The source of the recorder, relative to the workspace.
+const RECORDER: &str = "crates/soulshale-test/src/bin/same.rs";
+/// The cargo arguments of a recorder's build.
+const RECORDER_BUILD: [&str; 8] = [
+    "build",
+    "--locked",
+    "--profile",
+    "release-fast",
+    "-p",
+    "soulshale-test",
+    "--bin",
+    "same",
+];
+
+/// The recorder of `cargo xtask same` for the revision (or finished recorder) `name`, with the
+/// name to show; `.` is this checkout with its uncommitted changes, whose recorder is copied
+/// into `dir`.
+pub(crate) fn recorder(
+    root: &Path,
+    label: &'static str,
+    name: &str,
+    dir: &Path,
+) -> Result<(String, PathBuf)> {
+    if name == "." {
+        println!("== building the recorder of this checkout");
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        let mut cmd = Command::new(cargo);
+        cmd.current_dir(root)
+            .env("CARGO_TARGET_DIR", root.join("target"));
+        crate::devenv::run(cmd.args(RECORDER_BUILD))?;
+        let built = root.join("target/release-fast/same");
+        let file = dir.join(format!("recorder-{label}"));
+        std::fs::copy(&built, &file).map_err(|e| format!("{}: {e}", built.display()))?;
+        return Ok(("this checkout".to_owned(), file));
+    }
+    if !Path::new(name).is_file()
+        && git(root, &["cat-file", "-e", &format!("{name}:{RECORDER}")]).is_err()
+    {
+        git(
+            root,
+            &["rev-parse", "--verify", &format!("{name}^{{commit}}")],
+        )
+        .map_err(|_| format!("{name}: neither a file nor a git revision"))?;
+        return Err(format!(
+            "same: {name} has no recorder ({RECORDER}): only revisions from the one that added it \
+             on can be compared. Rebase the change onto it."
+        ));
+    }
+    let side = side(root, label, name, Vec::new(), Target::Recorder)?;
+    Ok((side.name, side.binary))
+}
+
+/// The time now as the name of a run's directory.
+pub(crate) fn stamp() -> Result<String> {
+    command_output(Command::new("date").args(["-u", "+%Y%m%dT%H%M%SZ"]))
 }
 
 /// A side as a binary: an existing file as it is, else a git revision built for `target` in
@@ -690,6 +749,7 @@ fn side(
         Target::Server(p @ "release") => (format!("{commit}-{p}"), "soulshale"),
         Target::Server(p) => (format!("{commit}-{p}+release-allocator"), "soulshale"),
         Target::Micro(m) => (m.dir(&commit), "bench"),
+        Target::Recorder => (format!("{commit}-recorder"), "same"),
     };
     let binary = root.join("target/ab/bin").join(dir).join(file);
     // Another pair may be building in the worktree, or still writing this very binary.
@@ -749,13 +809,21 @@ fn build(root: &Path, commit: &str, dest: &Path, target: Target) -> Result<()> {
             profile.to_owned(),
         ),
         Target::Micro(m) => (m.remote_script(), m.shown()),
+        Target::Recorder => (
+            format!(
+                "cargo {} >&2 && echo \"$(realpath \"${{CARGO_TARGET_DIR:-target}}\")/release-fast/same\"",
+                RECORDER_BUILD.join(" ")
+            ),
+            "recorder".to_owned(),
+        ),
     };
     if build_on_box(&tree, commit, dest, &script, &what)? {
         return Ok(());
     }
     println!("== building {commit} ({what}) in {tree_arg}");
-    let profile = match target {
-        Target::Server(profile) => profile,
+    let (args, built) = match target {
+        Target::Server(profile) => (build_args(profile), format!("{profile}/soulshale")),
+        Target::Recorder => (RECORDER_BUILD.to_vec(), "release-fast/same".to_owned()),
         Target::Micro(m) => {
             let built = m.build_local(&tree)?;
             std::fs::copy(&built, dest).map_err(|e| format!("{}: {e}", built.display()))?;
@@ -767,9 +835,9 @@ fn build(root: &Path, commit: &str, dest: &Path, target: Target) -> Result<()> {
         Command::new(cargo)
             .current_dir(&tree)
             .env_remove("CARGO_TARGET_DIR")
-            .args(build_args(profile)),
+            .args(args),
     )?;
-    let built = tree.join("target").join(profile).join("soulshale");
+    let built = tree.join("target").join(built);
     std::fs::copy(&built, dest).map_err(|e| format!("{}: {e}", built.display()))?;
     Ok(())
 }
@@ -983,6 +1051,8 @@ const SHARE: &str = "(% share)";
 /// The suffix of compared tail values (MSPT p99 and max of a few rare ticks): shown, but they
 /// stay out of the stopping rule, whose interval they would keep wide.
 const TAIL: &str = "(tail)";
+/// Marks the longest tick of a window without the seconds in which the host took CPU time away.
+const OUTSIDE_LOSS: &str = "without lost CPU";
 
 /// The name of a load test step: steps with the same players but other movements are told apart
 /// by the movement.
@@ -1007,6 +1077,9 @@ fn metrics(kind: &str, result: &Value) -> Vec<(String, Option<f64>)> {
             let n = step_name(s);
             out.push((format!("{n}: MSPT p50"), s["mspt"]["p50"].as_f64()));
             out.push((format!("{n}: MSPT p95"), s["mspt"]["p95"].as_f64()));
+            out.push((format!("{n}: MSPT max {TAIL}"), s["mspt"]["max"].as_f64()));
+            let name = format!("{n}: MSPT max {OUTSIDE_LOSS} {TAIL}");
+            out.push((name, max_outside_loss(&s["mspt"])));
             // Plugin scenarios (`--scenario plugin-writes`): the tail of the ticks and the
             // plugin's own time; its failed writes are a share near zero.
             let plugin = &s["plugin"];
@@ -1065,6 +1138,8 @@ fn metrics(kind: &str, result: &Value) -> Vec<(String, Option<f64>)> {
                     out.push((format!("{scenario} {server}: MSPT p95"), mspt("p95")));
                     out.push((format!("{scenario} {server}: MSPT p99 {TAIL}"), mspt("p99")));
                     out.push((format!("{scenario} {server}: MSPT max {TAIL}"), mspt("max")));
+                    let name = format!("{scenario} {server}: MSPT max {OUTSIDE_LOSS} {TAIL}");
+                    out.push((name, max_outside_loss(&r["mspt"])));
                 }
                 let steal = r["load"]["steal_percent"].as_f64();
                 out.push((format!("{scenario} {server}: steal %"), steal));
@@ -1072,6 +1147,34 @@ fn metrics(kind: &str, result: &Value) -> Vec<(String, Option<f64>)> {
         }
     }
     out
+}
+
+/// The longest tick of a window outside the seconds in which the host took CPU time away: of the
+/// whole window when there were none.
+fn max_outside_loss(mspt: &Value) -> Option<f64> {
+    match mspt.get("cpu_loss") {
+        Some(loss) => loss["max_outside"].as_f64(),
+        None => mspt["max"].as_f64(),
+    }
+}
+
+/// The windows of a side's runs in which the host took CPU time away, and all its windows.
+fn windows_with_loss(runs: &[Run], side: usize) -> (usize, usize) {
+    let (mut lost, mut all) = (0, 0);
+    for result in runs.iter().filter(|r| r.side == side).map(|r| &r.result) {
+        let steps = result["steps"].as_array().into_iter().flatten();
+        let scenarios = result["scenarios"].as_object().into_iter().flatten();
+        let results = scenarios.flat_map(|(_, s)| s["results"].as_object().into_iter().flatten());
+        let inner = results.flat_map(|(_, r)| {
+            let steps = r["steps"].as_array().into_iter().flatten();
+            steps.chain(std::iter::once(r))
+        });
+        for window in steps.chain(inner).filter(|w| w["mspt"].is_object()) {
+            all += 1;
+            lost += usize::from(window["mspt"].get("cpu_loss").is_some());
+        }
+    }
+    (lost, all)
 }
 
 fn median(v: &[f64]) -> Option<f64> {
@@ -1220,6 +1323,14 @@ fn summary(
             pct(change),
             spread(&va).map_or("-".to_owned(), |v| format!("{v:.1} %")),
             spread(&vb).map_or("-".to_owned(), |v| format!("{v:.1} %")),
+        );
+    }
+    let [(lost_a, all_a), (lost_b, all_b)] = [0, 1].map(|side| windows_with_loss(runs, side));
+    if lost_a + lost_b > 0 {
+        let _ = writeln!(
+            md,
+            "\n**The host took CPU time away** in {lost_a} of {all_a} windows of A and {lost_b} of \
+             {all_b} of B: do not judge their p99 and longest tick, use \"MSPT max {OUTSIDE_LOSS}\"."
         );
     }
     if kind == "loadtest" {

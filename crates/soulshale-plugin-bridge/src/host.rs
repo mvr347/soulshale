@@ -123,12 +123,40 @@ impl ServerHost for Services {
         Some(self)
     }
 
+    fn player_worlds(&self, visit: &mut dyn FnMut(u128, soulshale_abi::WorldHandle)) {
+        let Some(global) = self.frame.upgrade() else {
+            return;
+        };
+        let parts = global.parts();
+        for (player, world) in parts.roster.players.worlds() {
+            if let Some(generation) = parts.world.dimensions.generation(world) {
+                let index = u32::from(world.0);
+                visit(player.0, soulshale_abi::WorldHandle { index, generation });
+            }
+        }
+    }
+
+    fn commands_wait(&self, index: u32) -> bool {
+        let id = u16::try_from(index).map(soulshale_server_state::WorldId);
+        id.is_ok_and(|id| self.frame.upgrade().is_some_and(|f| f.commands_wait(id)))
+    }
+
+    fn led(
+        &self,
+        from: &soulshale_abi::commands::Sender,
+        world: soulshale_abi::WorldHandle,
+        line: &str,
+    ) -> Option<soulshale_plugin_host::Led> {
+        self.led_players(from, world, line)
+    }
+
     fn player_world(&self, player: u128) -> Option<u32> {
         let global = self.frame.upgrade()?;
-        let players = global.parts().roster.players.snapshot();
-        players
-            .iter()
-            .find(|p| p.uuid.0 == player)
-            .map(|p| u32::from(p.world.0))
+        let world = global
+            .parts()
+            .roster
+            .players
+            .world_of(crate::player_list::Uuid(player))?;
+        Some(u32::from(world.0))
     }
 }

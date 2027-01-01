@@ -1039,6 +1039,20 @@ fn client_player(name: &str, v: &Value) -> Value {
     if let Some(health) = v["health"].as_f64() {
         player["health"] = json!(health);
     }
+    // Nor the food data besides the level and the counters: they start as a new player's.
+    for key in [
+        "saturation",
+        "exhaustion",
+        "food_timer",
+        "tick_count",
+        "air",
+        "fire_ticks",
+        "ticks_frozen",
+    ] {
+        if v[key].is_number() {
+            player[key] = v[key].clone();
+        }
+    }
     // Nor the menu counter: the player's next menu gets id 1.
     if let Some(counter) = v["container_counter"].as_i64() {
         player["container_counter"] = json!(counter);

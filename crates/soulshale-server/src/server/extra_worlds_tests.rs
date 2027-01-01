@@ -1148,6 +1148,8 @@ mod trims_with_a_lock_tests;
 
 #[path = "extra_worlds_tests/trim_jobs_tests.rs"]
 mod trim_jobs_tests;
+#[path = "extra_worlds_tests/trim_places_tests.rs"]
+mod trim_places_tests;
 
 #[path = "extra_worlds_tests/busy_commands_tests.rs"]
 mod busy_commands_tests;
@@ -1181,6 +1183,8 @@ mod operator_changes;
 mod global_events;
 #[path = "extra_worlds_tests/late_plugins.rs"]
 mod late_plugins;
+#[path = "extra_worlds_tests/own_later_events.rs"]
+mod own_later_events;
 #[path = "extra_worlds_tests/permission_lists.rs"]
 mod permission_lists;
 #[path = "extra_worlds_tests/plugin_limits.rs"]
@@ -1189,6 +1193,9 @@ mod plugin_limits;
 mod plugin_marks;
 #[path = "extra_worlds_tests/whitelist_changes.rs"]
 mod whitelist_changes;
+
+#[path = "extra_worlds_tests/command_messages.rs"]
+mod command_messages;
 
 #[path = "extra_worlds_tests/player_commands.rs"]
 mod player_commands;

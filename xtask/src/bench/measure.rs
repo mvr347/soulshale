@@ -370,7 +370,12 @@ fn run_one(ctx: &mut Ctx, scenario: &Scenario, server: &str) -> Result<Value> {
             steps,
             settle,
             hold,
-        } => players(ctx, server, target, profile, steps, *settle, *hold),
+            whole_view,
+        } => {
+            let mut o = options(steps, *settle, *hold);
+            o.whole_view = *whole_view;
+            players(ctx, server, target, profile, &o)
+        }
         Kind::Built { setup, cycle } => built(ctx, server, target, *setup, *cycle),
         Kind::Pregen => pregen(ctx, target),
         Kind::Save => save(ctx, server, target),
@@ -424,7 +429,10 @@ fn weak(
             .iter()
             .filter_map(|s| s["bots"]["teleports"].as_u64())
             .sum();
-        let bot_cpus = ctx.hardware["bots"]["cpus"].as_f64();
+        let bot_cpus = match ctx.limits["bot_cpu_list"].as_str() {
+            Some(list) => Some(loadtest::count_cpus(list) as f64),
+            None => ctx.hardware["bots"]["cpus"].as_f64(),
+        };
         let mut result = json!({
             "cpu_quota_percent": ctx.limits["cpu_quota_percent"],
             "memory_limit_mib": ctx.limits["memory_max_mib"],
@@ -451,6 +459,10 @@ fn weak(
 pub(super) fn reset(ctx: &mut Ctx, name: &str, limits: &str) -> Result<()> {
     bench_cmd(&ctx.host, &["reset", name])?;
     ctx.limits = bench_json(&ctx.host, &["limit", name, limits])?;
+    // The run's hardware describes its own profile, not that of the small container.
+    if limits == ctx.profile {
+        loadtest::set_bot_cpus(&mut ctx.hardware, &ctx.limits["bot_cpu_list"]);
+    }
     Ok(())
 }
 
@@ -678,6 +690,7 @@ pub(super) fn options(steps: &[Step], settle: u64, hold: u64) -> Options {
         tick_samples: false,
         hold: Duration::from_secs(hold),
         settle: Duration::from_secs(settle),
+        whole_view: false,
         join_rate: 20.0,
         chat_interval: 0.0,
         chat_mix: false,
@@ -700,12 +713,10 @@ fn players(
     server: &str,
     target: Target,
     profile: Option<&str>,
-    steps: &[Step],
-    settle: u64,
-    hold: u64,
+    o: &Options,
 ) -> Result<Value> {
     fresh_start(ctx, server, target, profile)?;
-    if steps.iter().any(|s| fast_movement(s.1))
+    if o.movements.iter().any(|m| fast_movement(m))
         && !matches!(target, Target::Velocity | Target::SoulshaleProxy)
     {
         // Fast flight is not a cheat here: no server teleports the bots back. A server
@@ -716,9 +727,8 @@ fn players(
             &["gamerule player_movement_check false".to_owned()],
         )?;
     }
-    let o = options(steps, settle, hold);
-    let mut session = Session::open(&ctx.host, target, &o, &[])?;
-    let measured = loadtest::ramp(&o, &mut session);
+    let mut session = Session::open(&ctx.host, target, o, &[])?;
+    let measured = loadtest::ramp(o, &mut session);
     session.close();
     let measured = measured?;
     let last = measured.last().cloned().unwrap_or_default();
@@ -796,8 +806,8 @@ fn generator_limit(step: &Value, bot_cpus: Option<f64>) -> Option<String> {
         .then(|| format!("the load bots used {busiest:.0} % of their {cpus} CPUs"))
 }
 
-/// The step metrics kept in the published results; `invalid` says why the step measured the
-/// load bots instead of the server ([`loadtest::step_invalid`]).
+/// The step metrics kept in the published results; `invalid` says why the step is no comparable
+/// measurement of the server ([`loadtest::step_invalid`]).
 fn compact_step(step: &Value, bot_cpus: Option<f64>) -> Value {
     let pick = |path: &[&str]| {
         let mut v = step;
@@ -867,6 +877,20 @@ fn compact_step(step: &Value, bot_cpus: Option<f64>) -> Value {
         "errors": step["errors"],
     });
     compact["ramp_complete"] = step["ramp_complete"].clone();
+    // The world the step was measured with: how long its bots waited for it, the different
+    // chunks they have in view (every server) and what the server holds (Soulshale tells).
+    if !step["whole_view"].is_null() {
+        compact["whole_view"] = step["whole_view"].clone();
+        compact["whole_view_s"] = step["whole_view_s"].clone();
+        compact["view_missing_percent"] = pick(&["bots", "view_missing_percent"]);
+        compact["chunks_in_view"] = pick(&["bots", "chunks_in_view"]);
+        compact["loaded_chunks"] = pick(&["server", "loaded", "chunks"]);
+        compact["entities"] = pick(&["server", "loaded", "entities"]);
+    }
+    // Only in windows that lost CPU time.
+    if let Some(loss) = step["mspt"].get("cpu_loss") {
+        compact["mspt"]["cpu_loss"] = loss.clone();
+    }
     compact
 }
 

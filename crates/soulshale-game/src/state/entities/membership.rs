@@ -50,6 +50,8 @@ pub(crate) struct Membership {
     pub(crate) ghosts: Vec<(EntityId, Pending)>,
     /// While the entity phase walks ([`Entities::pause_pairing`]): nothing pairs at entry.
     pub(crate) paused: bool,
+    /// The entities that entered since [`Entities::note_entered`] began, `None` outside of it.
+    pub(crate) noted: Option<Vec<EntityId>>,
     /// Game event listener registrations of entered entities: (registration to drop, one
     /// to add).
     pub(crate) listeners: Vec<(Option<Listener>, Listener)>,
@@ -62,6 +64,7 @@ impl std::fmt::Debug for Membership {
             .field("pending", &self.pending.len())
             .field("ghosts", &self.ghosts.len())
             .field("paused", &self.paused)
+            .field("noted", &self.noted)
             .field("listeners", &self.listeners.len())
             .finish()
     }
@@ -78,9 +81,10 @@ impl Entities {
     }
 
     /// Pauses the pairing at entry (`true`) while the entity phase walks: the effects a unit
-    /// of the walk queues (sounds, particles) reach the players at the unit's end, and a spawn
-    /// sent at entry would overtake them, so what the walk adds pairs at the tracker's next
-    /// pairing. Listeners still register at entry. Whether it was paused before.
+    /// of the walk queues (sounds, particles) reach the players after the walk, and a spawn
+    /// sent at entry would overtake them. What such an effect adds pairs at its place among them
+    /// ([`crate::output::Effect::Entered`]), the rest at the tracker's next pairing. Listeners
+    /// still register at entry. Whether it was paused before.
     pub fn pause_pairing(&mut self, paused: bool) -> bool {
         std::mem::replace(&mut self.membership.paused, paused)
     }
@@ -149,11 +153,15 @@ impl Entities {
 
     /// The network id of `id`, in the store or left it this step ([`Self::left`]).
     pub(crate) fn network_id_of(&self, id: EntityId) -> i32 {
-        self.store
-            .get(id)
-            .map(|e| e.network_id().0)
+        self.known_network_id(id).unwrap_or(0)
+    }
+
+    /// The network id of `id`, in the store, left it this step or the source of the explosion
+    /// that waits: a damage source names what exploded, also when it is gone.
+    pub(crate) fn known_network_id(&self, id: EntityId) -> Option<i32> {
+        let here = self.store.get(id).map(|e| e.network_id().0);
+        here.or_else(|| self.exploded.filter(|e| e.0 == id).map(|e| e.3))
             .or_else(|| self.left(id).map(|r| r.network_id.0))
-            .unwrap_or(0)
     }
 
     /// The removal of `id` in the store's change log, when it left the store this step.

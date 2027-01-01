@@ -442,6 +442,8 @@ typedef struct SoulPlaceSpec SoulPlaceSpec;
 typedef struct SoulTemplateInfo SoulTemplateInfo;
 typedef struct SoulTrimDone SoulTrimDone;
 typedef struct SoulTrimJobSpec SoulTrimJobSpec;
+typedef struct SoulTrimPlacesDone SoulTrimPlacesDone;
+typedef struct SoulTrimPlacesSpec SoulTrimPlacesSpec;
 typedef struct SoulTrimWorld SoulTrimWorld;
 typedef struct SoulTrimRegion SoulTrimRegion;
 typedef struct SoulTrimChunk SoulTrimChunk;
@@ -651,6 +653,9 @@ typedef struct SoulItems_Str { const SoulStr *ptr; size_t len; } SoulItems_Str;
 
 /** An array the caller passes. */
 typedef struct SoulItems_Text { const SoulText *ptr; size_t len; } SoulItems_Text;
+
+/** An array the caller passes. */
+typedef struct SoulItems_TrimArea { const SoulTrimArea *ptr; size_t len; } SoulItems_TrimArea;
 
 /** An array the caller passes. */
 typedef struct SoulItems_Uuid { const SoulUuid *ptr; size_t len; } SoulItems_Uuid;
@@ -1317,6 +1322,11 @@ typedef SoulStatus (*SoulTransformEntityFn)(void *user, SoulStr data, const Soul
  * Since 1.3. Takes how a job ended (`TrimJobSpec::done`), on the global owner.
  */
 typedef SoulStatus (*SoulTrimDoneFn)(void *user, SoulContext *ctx, const SoulTrimDone *done);
+
+/**
+ * Since 1.4. Takes the places of a world (`TrimPlacesSpec::done`), on the global owner.
+ */
+typedef SoulStatus (*SoulTrimPlacesDoneFn)(void *user, SoulContext *ctx, const SoulTrimPlacesDone *done);
 
 /**
  * Writes the value of a placeholder of the provider's namespace to `out`: `params` is
@@ -4379,6 +4389,13 @@ struct SoulEntitySpawnEvent {
      * uses a spawn egg (`SPAWN_ITEM_USE`; for a baby from an egg used on a mob that mob).
      */
     SoulUuid parent;
+    /**
+     * Since 1.111. The id of the plugin whose call adds it, also when a handler made the
+     * call and it runs after the event, or when the call only leads to it (`/summon` as a
+     * command of the plugin, the drops of a mob it kills); empty when no plugin's call
+     * does. Entities of Paper plugins have the id of the Open Bukkit Layer, `openbukkit`.
+     */
+    SoulStr plugin;
 };
 
 /**
@@ -9114,7 +9131,10 @@ struct SoulBlockCommandEvent {
  */
 struct SoulCommandMessageEvent {
     /**
-     * Header (not cancellable).
+     * Header; cancellable since 1.112: nobody gets the message, its sender neither, it is
+     * not logged, and the command ends with the result 0 without an error. An older server
+     * sends it all the same. Java plugins do not stop it: for them cancelling Paper's
+     * `AsyncChatCommandDecorateEvent` keeps the message as it was typed.
      */
     SoulEventHeader header;
     /**
@@ -15080,6 +15100,79 @@ struct SoulTrimJobSpec {
 };
 
 /**
+ * Since 1.4. The answer to `Trim::begin_places`.
+ */
+struct SoulTrimPlacesDone {
+    /**
+     * Size of this record in bytes.
+     */
+    uint32_t size;
+    /**
+     * `status::OK`, or why there are no places: `status::NOT_FOUND` when the world is
+     * not loaded any more, `status::LIMIT` when more than 65536 areas
+     * touch the rectangle (ask for smaller ones),
+     * `status::WRONG_PHASE` when the server stops. Nothing is known to be free then.
+     */
+    SoulStatus status;
+    /**
+     * The reason beside `status`; empty when it is OK.
+     */
+    SoulStr message;
+    /**
+     * What `Trim::places` lists and touches the rectangle, all of it or, with another
+     * `status`, nothing: the list is never cut short. The records are `size` bytes apart.
+     */
+    SoulItems_TrimArea areas;
+    /**
+     * Player files of the server that cannot be read, whatever the rectangle: the respawn
+     * points, last positions and death locations of these players are missing in `areas`, so
+     * a chunk in no area may be somebody's home. Tell it to who decides before chunks are
+     * removed; the log names the files. 0 with another `status`.
+     */
+    uint32_t unread_players;
+};
+
+/**
+ * Since 1.4. Which places of a world to list and who gets them (`Trim::begin_places`).
+ * The rectangle is in chunks, its corners belong to it; `i32::MIN` and `i32::MAX` in both
+ * directions stand for the whole world.
+ */
+struct SoulTrimPlacesSpec {
+    /**
+     * Size of this record in bytes.
+     */
+    uint32_t size;
+    /**
+     * Runs once with the answer; not when the calling plugin or the server stops before.
+     */
+    SoulTrimPlacesDoneFn done;
+    /**
+     * Frees `user` after `done`, or without it.
+     */
+    SoulDropFn drop;
+    /**
+     * Passed to `done` and `drop`.
+     */
+    void *user;
+    /**
+     * Smallest chunk X of the rectangle.
+     */
+    int32_t min_x;
+    /**
+     * Smallest chunk Z of the rectangle.
+     */
+    int32_t min_z;
+    /**
+     * Largest chunk X of the rectangle.
+     */
+    int32_t max_x;
+    /**
+     * Largest chunk Z of the rectangle.
+     */
+    int32_t max_z;
+};
+
+/**
  * A world as a trim needs it (`Trim::world`).
  */
 struct SoulTrimWorld {
@@ -16587,7 +16680,7 @@ struct SoulData {
 /* Tier: core. */
 #define SOUL_EVENTS_NAME "soulshale.events"
 #define SOUL_EVENTS_MAJOR 1
-#define SOUL_EVENTS_MINOR 110
+#define SOUL_EVENTS_MINOR 112
 struct SoulEvents {
     uint32_t size;
     uint16_t major;
@@ -16725,8 +16818,12 @@ struct SoulCommands {
      * `sender` and answers how it ended, like Paper's `dispatchCommand`. The console
      * (`world` the overworld) runs at the world spawn with level 4, a player with its own
      * level, another entity with level 0, a command block with level 2 at its position.
-     * The line runs on `world` only: what `execute in` sends to another world continues
-     * there in that world's next tick. The sender's feedback goes out as usual; no
+     * From a context that holds all worlds (a task on `crate::owner::EXCLUSIVE`) the line reaches
+     * every world like one of the console. Else it runs on `world` only: what `execute in`
+     * sends to another world continues there in that world's next tick. A line of the console
+     * or a player that begins with `execute as <player> at @s` or `execute at <player>` runs
+     * in the world of that player instead, one with `@a` in each world with players, and its
+     * successes and results are added up. The sender's feedback goes out as usual; no
      * `ServerCommandEvent` fires. Commands plugins added during this tick exist already;
      * a command of the calling plugin the line runs (`execute as @a run <its command>`)
      * reaches it nested, with its own context. A command run from inside a running
@@ -18072,9 +18169,8 @@ struct SoulEntities {
      */
     SoulStatus (*kind)(SoulContext *ctx, SoulUuid entity, SoulKey *out);
     /**
-     * Teleports the entity (`teleport_with` without flags); players may go to another
-     * world, other entities only within theirs (`move_to` and `move_now` take them to
-     * another).
+     * Teleports the entity (`teleport_with` without flags); players may go to another world,
+     * other entities only within theirs (`move_to` and `move_now` take them to another).
      */
     SoulStatus (*teleport)(SoulContext *ctx, SoulUuid entity, const SoulLocation *to);
     /**
@@ -18083,6 +18179,11 @@ struct SoulEntities {
     SoulStatus (*set_velocity)(SoulContext *ctx, SoulUuid entity, SoulVec3 velocity);
     /**
      * Spawns an entity as `/summon` does; writes its UUID.
+     * In an event handler the spawn often waits until the event is over. `status::OK` then
+     * does not say yet that the entity stays: a handler of `ENTITY_SPAWN` can still cancel
+     * it (at once that is `status::INVALID_ARGUMENT`), and no entity is left. To learn it, read
+     * its `kind` in a task of the world a tick later: `status::NOT_FOUND` if refused.
+     * The same goes for `drop_slot` (the item then stays), `spawn_prepared`, `ai.spawn_npc`.
      */
     SoulStatus (*spawn)(SoulContext *ctx, SoulWorldHandle world, const SoulSpawnSpec *spec, SoulUuid *out);
     /**
@@ -18174,9 +18275,8 @@ struct SoulEntities {
      */
     SoulStatus (*merge_nbt)(SoulContext *ctx, SoulUuid entity, SoulStr snbt);
     /**
-     * A persistent data value (one element); `status::NOT_FOUND` when there is none.
-     * Keys are `namespace:path`; without a namespace the plugin's id. Saved with the
-     * entity.
+     * A persistent data value (one element); `status::NOT_FOUND` when there is none. Keys
+     * are `namespace:path`; without a namespace the plugin's id. Saved with the entity.
      */
     SoulStatus (*data)(SoulContext *ctx, SoulUuid entity, SoulStr key, const SoulListSink_DataValue *out);
     /**
@@ -18197,9 +18297,8 @@ struct SoulEntities {
     SoulStatus (*viewers)(SoulContext *ctx, SoulUuid entity, const SoulListSink_Uuid *out);
     /**
      * Since 1.1. Gives a living entity an attribute its type does not have
-     * (`Attributable.registerAttribute`) at the attribute's default; writes true, also
-     * when it has the attribute already. `status::INVALID_ARGUMENT` for a key that is no
-     * attribute.
+     * (`Attributable.registerAttribute`) at the attribute's default; writes true, also when it
+     * has the attribute already. `status::INVALID_ARGUMENT` for a key that is no attribute.
      */
     SoulStatus (*register_attribute)(SoulContext *ctx, SoulUuid entity, SoulKey attribute, SoulBool *out);
     /**
@@ -18243,8 +18342,7 @@ struct SoulEntities {
      */
     SoulStatus (*nbt_bytes)(SoulContext *ctx, SoulUuid entity, const SoulByteSink *out);
     /**
-     * Since 1.17. `merge_nbt` from binary NBT (an uncompressed compound with an empty
-     * name).
+     * Since 1.17. `merge_nbt` from binary NBT (an uncompressed compound with an empty name).
      */
     SoulStatus (*merge_nbt_bytes)(SoulContext *ctx, SoulUuid entity, SoulBytes nbt);
     /**
@@ -18310,13 +18408,12 @@ struct SoulEntities {
      */
     SoulStatus (*all_into)(SoulContext *ctx, SoulWorldHandle world, SoulKey kind, SoulItemsMut_EntityInfo found, uint32_t *out);
     /**
-     * Since 1.22. Watches the removal of `entity` (`watch` true) or stops watching it:
-     * when it is about to leave its world (removed, dead, unloaded, moved to another
-     * world) the server fires its `ENTITY_WORLD_CHANGE` event `REMOVE_FROM_WORLD` also
-     * while every handler of the kind rests (`events.set_armed`), and
-     * forgets the watch. A layer that keeps the last state of the entities it handed out
-     * reads it then. From any thread; a player's removal is never watched. While no entity
-     * is watched a removal costs one load.
+     * Since 1.22. Watches the removal of `entity` (`watch` true) or stops watching it: when it
+     * is about to leave its world (removed, dead, unloaded, moved to another world) the server
+     * fires its `ENTITY_WORLD_CHANGE` event `REMOVE_FROM_WORLD` also while every handler of
+     * the kind rests (`events.set_armed`), and forgets the watch. A layer that keeps the last
+     * state of the entities it handed out reads it then. From any thread; a player's removal
+     * is never watched. While no entity is watched a removal costs one load.
      */
     SoulStatus (*watch_removal)(SoulPluginId plugin, SoulUuid entity, SoulBool watch);
     /**
@@ -21600,7 +21697,7 @@ struct SoulStructures {
  * plugin that another one hosts (WebAssembly): the world's tick may wait for the plugin's
  * lock while they wait for the world. Servers up to 0.1.0-beta.40 could hang there.
  * `Trim::begin_remove_chosen` and `Trim::begin_restore` do the same work without a wait,
- * from everywhere.
+ * from everywhere, and since 1.4 `Trim::begin_places` that of `Trim::places`.
  *
  * The others wait for no world since 1.3, but read and write files: a background task is the
  * place for `Trim::regions`, `Trim::scan_region` and `Trim::poi_places`.
@@ -21618,7 +21715,7 @@ struct SoulStructures {
 /* Tier: extension. */
 #define SOUL_TRIM_NAME "soulshale.trim"
 #define SOUL_TRIM_MAJOR 1
-#define SOUL_TRIM_MINOR 3
+#define SOUL_TRIM_MINOR 4
 struct SoulTrim {
     uint32_t size;
     uint16_t major;
@@ -21651,9 +21748,18 @@ struct SoulTrim {
     SoulStatus (*scan_region)(SoulPluginId plugin, SoulWorldHandle world, int32_t x, int32_t z, int64_t max_inhabited_ticks, const SoulListSink_TrimChunk *out);
     /**
      * The chunks that stay around places of players and the spawn: the last positions,
-     * respawn points and death locations of the player files (`protect_radius`), the world
-     * spawn (`spawn_radius`; in the End 0 0) and the players in the world now (the view
-     * distance and two chunks).
+     * respawn points and death locations of the player files (`protect_radius`), the spawns
+     * of the world (`spawn_radius`) and the players in the world now (the view distance and
+     * two chunks). An area is listed once.
+     *
+     * The spawns are the world's own (`Worlds::spawn`), the
+     * server's (`/setworldspawn`) when it lies in this world, and in the End 0 0 too. Servers
+     * up to 0.1.0-beta.44 leave out the own spawn of the Nether, the End and extra worlds:
+     * ask `Worlds::spawn` there.
+     *
+     * The places of a player whose file cannot be read are missing. Only the log of the server
+     * tells it here; `Trim::begin_places` answers with their number
+     * (`TrimPlacesDone::unread_players`).
      */
     SoulStatus (*places)(SoulPluginId plugin, SoulWorldHandle world, int32_t protect_radius, int32_t spawn_radius, const SoulListSink_TrimArea *out);
     /**
@@ -21783,6 +21889,21 @@ struct SoulTrim {
      * written into the world after an undo: its containers would be there twice.
      */
     SoulStatus (*begin_restore)(SoulPluginId plugin, SoulWorldHandle world, SoulStr run, const SoulTrimJobSpec *spec);
+    /**
+     * Since 1.4. `Trim::places` that does not wait, from any thread and callback: the server
+     * reads the player files on a thread of its own, in turn with the jobs of
+     * `Trim::begin_remove_chosen`, and `spec.done` gets at once all areas of which
+     * at least one chunk is in the rectangle of `spec`, at most 65536. An area whose centre is
+     * outside counts too, so a chunk of the rectangle that is in none of them is in no area of
+     * the world. They are those of that moment: a player may join or sleep elsewhere
+     * afterwards.
+     *
+     * Refused at once, without a call of `done` or `drop`: `status::INVALID_ARGUMENT` for a
+     * rectangle whose smallest chunk is above its largest; `status::NOT_FOUND` for an unknown
+     * world; `status::LIMIT` when 4 jobs of the plugin wait already;
+     * `status::WRONG_PHASE` while the server stops.
+     */
+    SoulStatus (*begin_places)(SoulPluginId plugin, SoulWorldHandle world, int32_t protect_radius, int32_t spawn_radius, const SoulTrimPlacesSpec *spec);
 };
 
 /**

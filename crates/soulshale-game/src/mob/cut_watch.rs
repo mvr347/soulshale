@@ -23,10 +23,12 @@ pub(crate) fn effect_changes_items(effect: &crate::output::Effect) -> bool {
         Effect::Tracking { .. }
         | Effect::Damage { .. }
         | Effect::TrackingAt { .. }
+        | Effect::Leaves { .. }
         | Effect::Nearby { .. }
         | Effect::Broadcast(_)
         | Effect::To { .. }
         | Effect::GameEvent { .. }
+        | Effect::Entered(_)
         | Effect::DyingPose(_)
         | Effect::DeathStats(_)
         | Effect::DyingVelocity { .. } => false,

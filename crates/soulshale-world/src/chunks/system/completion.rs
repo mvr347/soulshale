@@ -246,8 +246,9 @@ impl ChunkSystem {
         if relit {
             holder.light_again(&mut chunk);
             dirty = true;
-        } else if chunk.retrogen.is_some() {
-            // Its light is made from scratch once its depth is there.
+        } else if chunk.retrogen.is_some() || chunk.status == ChunkStatus::InitializeLight {
+            // Its light is made from scratch once its depth is there; before its own light step
+            // the step looks once more for what the lit chunks around give it.
             chunk.chunk.light_mut().set_gathers_lit_neighbours(true);
         }
         let lit = chunk.status >= ChunkStatus::InitializeLight;
@@ -365,6 +366,7 @@ impl ChunkSystem {
             self.put_back(pos, chunk, port);
             if let Some(holder) = self.protos.get_mut(&pos) {
                 holder.job_done();
+                holder.decorated = true;
             }
             self.wake(pos, port);
         }
@@ -399,7 +401,8 @@ impl ChunkSystem {
                 starts,
                 weight,
             } => {
-                if status == ChunkStatus::Features {
+                // The features step may have initialised the light, too.
+                if matches!(status, ChunkStatus::Features | ChunkStatus::InitializeLight) {
                     self.decorating
                         .retain(|pos| targets.iter().all(|t| t.pos != *pos));
                 }
@@ -444,7 +447,7 @@ impl ChunkSystem {
                         light.set_gathers_lit_neighbours(false);
                         // The chunk keeps the layers the step found from the whole area
                         // around it.
-                        light.adopt_layers(target.chunk.light(), true);
+                        light.adopt_layers(target.chunk.light());
                         current.chunk.adopt_packed_blocks(&target.chunk);
                         current.chunk.adopt_sky_sources(&mut target.chunk);
                         current.light_on = true;
@@ -571,7 +574,7 @@ impl ChunkSystem {
         // Layers the blocks of the chunk lit next to it added (a copy from before the
         // neighbour's own light step keeps the layers it started with).
         if from.light_on {
-            light.adopt_layers(from.chunk.light(), false);
+            light.add_layers(from.chunk.light());
         }
         holder.touch(pos, port);
     }
@@ -605,6 +608,9 @@ impl ChunkSystem {
                 continue;
             };
             if holder.busy {
+                // A joint save point meanwhile takes the start along.
+                holder.decorated = true;
+                holder.touch(pos, port);
                 self.deferred_starts.push(start);
                 continue;
             }
@@ -612,6 +618,7 @@ impl ChunkSystem {
                 && let Some(stored) = start.stored_in(chunk)
             {
                 Arc::make_mut(chunk).extra = Some(stored);
+                holder.decorated = true;
                 holder.touch(pos, port);
             }
         }

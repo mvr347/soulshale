@@ -1,5 +1,6 @@
-//! Removing chunks an operator chose and putting them back, without a wait ([`remove_chosen`],
-//! [`restore`]): from any thread and callback, also in a WebAssembly plugin.
+//! Removing chunks an operator chose, putting them back and the places to keep, without a wait
+//! ([`remove_chosen`], [`restore`], [`places`]): from any thread and callback, also in a WebAssembly
+//! plugin.
 //!
 //! ```no_run
 //! use soulshale_plugin::trims::{self, TrimTo};
@@ -14,14 +15,14 @@
 //! # }
 //! ```
 //!
-//! They need `soulshale.trim` 1.3; on an older server they answer
+//! They need `soulshale.trim` 1.3, [`places`] 1.4; on an older server they answer
 //! [`ErrorCode::Unsupported`](crate::ErrorCode::Unsupported). The other functions of a trim are in
 //! [`raw::trim`](crate::raw::trim).
 
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
-use soulshale_abi::trim::{TrimDone, TrimJobSpec};
+use soulshale_abi::trim::{TrimArea, TrimDone, TrimJobSpec, TrimPlacesDone, TrimPlacesSpec};
 use soulshale_abi::{self as abi, Status, WorldHandle, status};
 
 use crate::ctx::Ctx;
@@ -100,6 +101,101 @@ pub fn restore(
     begin(Box::new(done), |spec| {
         // SAFETY: as in `remove_chosen`.
         unsafe { raw::trim::begin_restore(world, run, spec) }
+    })
+}
+
+/// The chunks whose places [`places`] lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacesIn {
+    /// Every chunk of the world. Large worlds have more places than one answer holds.
+    World,
+    /// The rectangle with these corners, as `(x, z)` of chunks; both belong to it.
+    Chunks {
+        /// The corner with the smallest coordinates.
+        min: (i32, i32),
+        /// The corner with the largest coordinates.
+        max: (i32, i32),
+    },
+}
+
+/// The places of a world to keep ([`places`]).
+#[derive(Clone, Debug)]
+pub struct TrimPlaces {
+    /// Every area with a chunk in the rectangle asked for.
+    pub areas: Vec<TrimArea>,
+    /// Player files that cannot be read, whatever the rectangle. The homes of these players are not
+    /// in `areas`: tell the number to who decides before chunks are removed. The log names each
+    /// file once, and again after it changed or the server restarted.
+    pub unread_players: u32,
+}
+
+/// Lists the chunks of `world` that should stay: around the last positions, respawn points and death
+/// locations of all players, also those offline (`protect_radius`), around the spawns of the world
+/// (`spawn_radius`) and around the players there now. `done` gets every area with a chunk in `chunks`,
+/// also when its centre is outside, on the global owner, once. Or it gets why there are none: then
+/// nothing is known to be free, so remove nothing. The list is never cut short: when more than 65,536
+/// areas belong to it, the answer is `Limit`, and smaller rectangles still work: one of up to 32x32
+/// chunks never gets it, whatever the radii. `done` does not run when this plugin or the server stops
+/// before.
+///
+/// # Errors
+/// As `trim.begin_places`; `InvalidArgument` when `min` is above `max`, `Limit` when 4 jobs of the
+/// plugin wait. `done` does not run then.
+pub fn places(
+    world: WorldHandle,
+    chunks: PlacesIn,
+    protect_radius: i32,
+    spawn_radius: i32,
+    done: impl FnOnce(&Ctx<'_>, Result<TrimPlaces>) -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let (min, max) = match chunks {
+        PlacesIn::World => ((i32::MIN, i32::MIN), (i32::MAX, i32::MAX)),
+        PlacesIn::Chunks { min, max } => (min, max),
+    };
+    let user = Handover::<PlacesUser>::new(Mutex::new(Some(Box::new(done))));
+    let spec = TrimPlacesSpec {
+        size: abi::size_of::<TrimPlacesSpec>(),
+        done: run_places,
+        drop: Some(drop_box::<PlacesUser>),
+        user: user.user(),
+        min_x: min.0,
+        min_z: min.1,
+        max_x: max.0,
+        max_z: max.1,
+    };
+    // SAFETY: as in `remove_chosen`.
+    let asked = unsafe { raw::trim::begin_places(world, protect_radius, spawn_radius, &spec) };
+    user.settle(asked)
+}
+
+type PlacesDone = Box<dyn FnOnce(&Ctx<'_>, Result<TrimPlaces>) -> Result<()> + Send>;
+type PlacesUser = Mutex<Option<PlacesDone>>;
+
+unsafe extern "C" fn run_places(
+    user: *mut c_void,
+    ctx: abi::Ctx,
+    end: *const TrimPlacesDone,
+) -> Status {
+    guard(|| {
+        // SAFETY: as in `run_done`.
+        let (Some(done), Some(end)) =
+            (unsafe { (user.cast::<PlacesUser>().as_ref(), end.as_ref()) })
+        else {
+            return status::INVALID_ARGUMENT;
+        };
+        // SAFETY: the list and the message are valid for the call.
+        let (message, areas) = unsafe { (str(end.message), raw::records(end.areas)) };
+        let places = if end.status == status::OK {
+            Ok(TrimPlaces {
+                areas: areas.copied().collect(),
+                unread_players: end.unread_players,
+            })
+        } else {
+            Err(Error::new(ErrorCode::from_status(end.status), message))
+        };
+        let done = done.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let ctx = Ctx::new(ctx);
+        report("the places of a world", done.map(|f| f(&ctx, places)))
     })
 }
 

@@ -32,7 +32,12 @@ load.on::<event::BlockBreak>()
 - **Nested events**: by default a handler does not run for an event the plugin's own call
   caused on the same thread; `nested()` lets it. The server logs the first such event of a kind, in
   case the plugin expected it. A plugin that wants none of them says so with `skip_own()` (events
-  1.84), and nothing is logged.
+  1.84), and nothing is logged. Since events 1.111 `skip_own()` also covers calls that had to wait:
+  an entity spawned in a handler joins the world after that handler, a command can go on in
+  another world, a teleport into another world waits for its chunks (`move_to`, `move_to_world`), and
+  the `break_block` action of a player runs at its next tick. Without `skip_own()` the events of such later calls reach the handler.
+- **Who spawned it**: `EntitySpawn` names the plugin in `e.plugin()` (events 1.111), empty when no
+  plugin did it.
 - **Later**: through the C ABI (`events.subscribe`, `soulshale.events` 1.14) a handler can also
   be added while the plugin is enabled, from any thread; the next event of its kind reaches it.
   The Rust SDK does it for events of other plugins:
@@ -393,6 +398,31 @@ load.on::<event::PlayerChat>().handle(|_, ctx, e| {
 })?;
 ```
 
+### Messages of commands
+
+`/me`, `/say`, `/msg` (also as `/tell` and `/w`) and `/teammsg` (`/tm`) fire `event::CommandMessage` instead,
+also when `/execute`, a function, the console or a command block runs them. `e.player()` is the player
+the command runs as, nil for anything else. `e.set_message(..)` replaces the message. Since events 1.112
+`e.cancel()` stops it: nobody gets it, its sender does not see "You whisper to ..." either, and the log
+does not have it.
+
+```rust
+load.on::<event::CommandMessage>().handle(|this, ctx, e| {
+    if this.muted(e.player()) {
+        e.cancel();
+        ctx.player(e.player()).send("You are muted.")?;
+    }
+    Ok(())
+})?;
+```
+
+- **The command** ends with the result 0 and without an error. So tell the player why.
+- **Older servers** before events 1.112 send the message all the same. They refuse a native plugin built
+  for 1.112.
+- **Java plugins** do not stop a message with this event: as on Paper, cancelling
+  `AsyncChatCommandDecorateEvent` only keeps the message as it was typed. Your handler does not see that
+  cancellation.
+
 ### Handlers that wait
 
 A chat handler that asks a database or a web service holds up every world while it waits. Let it run
@@ -414,7 +444,8 @@ load.on::<event::PlayerChat>().beside_ticks().handle(|_, _, e| {
 - **Order:** the messages of one player stay in order, and its signed messages of commands
   (`/msg`, `/say`) wait behind them. Different players do not wait for each other.
 - **Items and other values:** the server keeps the world for you while your calls follow each other
-  within 0.2 ms, 10 ms in all. After a longer pause it goes on. **So do not read an item, wait for
+  within 0.2 ms. After a longer pause it goes on. After 10 ms in all it goes on as well, but not between
+  an item you read and your write of it: it waits up to 20 ms more for your next read of an item. **So do not read an item, wait for
   something and set it then**: a player who drops the item in between keeps it twice, or loses what was
   picked up. One call that does it all, such as `give`, is always safe. For anything else run a task on the player
   (`scheduler::run_on(Owner::of_entity(player), 0, ..)`).

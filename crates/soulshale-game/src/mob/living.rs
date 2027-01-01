@@ -22,8 +22,10 @@ use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::physics::{self, Blocks};
 use super::{Tick, combat, goals, kinds, nav};
+use crate::effect::attribute::Attribute;
 use crate::output::Effect;
 use crate::rules::Rule;
+use crate::state::Entities;
 use crate::state::damage::DamageSource;
 use crate::survival::blocks::{Landing, is_in_wall};
 mod wear;
@@ -91,6 +93,7 @@ fn mob_tick(t: &mut Tick<'_, '_>) {
     // `Entity.baseTick`: `computeSpeed`.
     let pos = t.pos();
     let m = t.mob();
+    let first = m.last_known_pos.is_none();
     m.known_speed = pos - m.last_known_pos.unwrap_or(pos);
     m.last_known_pos = Some(pos);
     kinds::before_tick(t);
@@ -122,8 +125,8 @@ fn mob_tick(t: &mut Tick<'_, '_>) {
         }
     }
     // `detectEquipmentUpdates`.
-    super::fam::undead::cubes::detect_equipment(t);
-    super::equipment::detect_updates(t);
+    super::fam::undead::cubes::detect_equipment(t, first);
+    super::equipment::detect_updates(t, first);
     if !t.exists() {
         return;
     }
@@ -253,7 +256,12 @@ fn base_tick(t: &mut Tick<'_, '_>) {
     if t.mob_ref().is_alive() {
         let eye = Vec3::new(t.pos().x, t.eye_y(), t.pos().z);
         let width = t.core().dims().width;
-        if is_in_wall(t.env.blocks, t.env.facts, eye, width) {
+        let open = super::around::open(t, &crate::contact_blocks::eye_box(eye, width));
+        debug_assert!(
+            !open || !is_in_wall(t.env.blocks, t.env.facts, eye, width),
+            "a wall where a mob remembers none"
+        );
+        if !open && is_in_wall(t.env.blocks, t.env.facts, eye, width) {
             let source = DamageSource::of(t.env.types.in_wall);
             hurt_self(t, source, 1.0);
         }
@@ -347,7 +355,7 @@ fn tick_air(t: &mut Tick<'_, '_>) {
     } else {
         m_air(t).saturating_add(4).min(max_air)
     };
-    let bubble = {
+    let bubble = eye_in_water && {
         let p = t.pos();
         t.env
             .facts
@@ -529,8 +537,16 @@ fn burn_undead(t: &mut Tick<'_, '_>) {
 /// `updateFrozenEffectMovementSpeedPenalty` in the mob's first `aiStep` creates its movement
 /// speed instance: the tracking sends it (`sendDirtyEntityData`), pairing from then on.
 fn speed_instance(t: &mut Tick<'_, '_>) {
-    t.core_mut().set_flags(EntityFlags::SPEED_INSTANCE, true);
-    t.cx.speed_instances.push(t.id);
+    let Entities {
+        store,
+        mob_attributes,
+        ..
+    } = &mut *t.ents;
+    if let Some(mut entity) = store.get_mut(t.id) {
+        entity.set_flags(EntityFlags::SPEED_INSTANCE, true);
+        let speed = [Attribute::MOVEMENT_SPEED];
+        crate::effect::living::note_attributes(mob_attributes, &mut entity, &speed);
+    }
 }
 
 /// `LivingEntity.aiStep` with `Mob.aiStep`'s additions.

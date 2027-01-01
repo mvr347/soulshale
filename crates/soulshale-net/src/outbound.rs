@@ -12,6 +12,7 @@ use crate::urgent::Urgent;
 
 mod session;
 mod tick_gate;
+mod turn;
 pub(crate) use session::Session;
 use soulshale_base::log_limit::LogLimit;
 use soulshale_multiversion::ClientboundHalf;
@@ -28,6 +29,7 @@ use std::time::Duration;
 pub use tick_gate::TickGate;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, mpsc};
+use turn::Turn;
 
 /// A message to a connection's writer.
 #[derive(Debug)]
@@ -961,6 +963,7 @@ impl Wire {
                         // Compressed once: the first connection's frame serves every one.
                         _ if p.frame_built(threshold).is_some() => p.frame_built(threshold),
                         Some(auto) => {
+                            let compressing = auto.compress();
                             if let Some((level, _permit)) = auto.level() {
                                 p.small_frame(threshold, |body| {
                                     timed_frame(
@@ -972,9 +975,14 @@ impl Wire {
                                     )
                                 })
                             } else {
-                                let base = auto.base();
+                                // The chunk packet cache holds one, this writer the other.
+                                let shared = Arc::strong_count(&p) > 2;
+                                let faster = auto.faster(&compressing, shared);
+                                let level = faster.unwrap_or(auto.base());
+                                let mut fast = faster.map(Codec::new);
+                                let codec = fast.as_mut().unwrap_or(codec);
                                 p.frame(threshold, |body| {
-                                    timed_frame(body, threshold, codec, auto, base)
+                                    timed_frame(body, threshold, codec, auto, level)
                                 })
                             }
                         }
@@ -1167,7 +1175,9 @@ pub(crate) async fn tcp_writer(
     let mut wire = Wire {
         encoder: FrameEncoder::new(),
         codec: Codec::new(levels.base),
-        auto: levels.auto.map(|slow| AutoLevel::new(levels.base, slow)),
+        auto: levels
+            .auto
+            .map(|threads| AutoLevel::new(levels.base, threads)),
         buf: Vec::with_capacity(KEPT_BUFFER),
         adapter: None,
         play: false,
@@ -1181,8 +1191,9 @@ pub(crate) async fn tcp_writer(
     };
     let mut tap = OutTap::new(tap, peer);
     let mut open = true;
-    // A full buffer was written with messages left in the queue.
+    // The buffer was written with messages left in the queue: it was full or the turn over.
     let mut more = false;
+    let mut turn = Turn::new();
     let mut detach = None;
     // The buffers hold memory from a write since the last release.
     let mut holds = true;
@@ -1211,10 +1222,12 @@ pub(crate) async fn tcp_writer(
             break;
         };
         let ms = sent.now_ms();
+        turn.begin();
         let mut next = Some(first);
         more = false;
         while let Some(msg) = next.take() {
             let consumed = msg.queued();
+            turn.note(&msg);
             let (early, msg) = ordered(&mut tap, &rx.urgent, msg, &mut wire.codec);
             let consumed = early
                 .iter()
@@ -1242,7 +1255,7 @@ pub(crate) async fn tcp_writer(
             if !open {
                 break;
             }
-            if wire.buf.len() < 256 * 1024 {
+            if turn.goes_on().await && wire.buf.len() < 256 * 1024 {
                 next = rx.try_recv().ok();
             } else {
                 more = true;
@@ -1297,6 +1310,9 @@ pub(crate) async fn tcp_writer(
         }
         wire.encoder.trim(IDLE_BUFFER_MAX);
         rx.buffers.write.store(wire.heap_bytes(), Ordering::Relaxed);
+        if turn.over {
+            tokio::task::yield_now().await;
+        }
     }
     // A failed write leaves the stream in an unknown state: it ends instead.
     if let Some(to) = detach.filter(|_| rx.cause.text.get().is_none()) {

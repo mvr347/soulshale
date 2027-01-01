@@ -551,6 +551,34 @@ pub trait Owned {
     ) -> Option<abi::commands::CommandResult> {
         None
     }
+    /// What such a line may do to players once it runs.
+    fn command_touches(&self, _from: &abi::commands::Sender, _line: &str) -> crate::Touches {
+        crate::Touches::ALL
+    }
+    /// Runs what commands of other worlds left for this one; `WRONG_OWNER` on a view that is not
+    /// the whole world.
+    fn run_waiting_commands(&mut self) -> Result<()> {
+        Err(Error::wrong_owner())
+    }
+    /// The part of a `commands.run` line that `led` has in this world.
+    fn run_led(
+        &mut self,
+        _led: &Arc<crate::Led>,
+        _from: &abi::commands::Sender,
+        _line: &str,
+    ) -> Result<abi::commands::CommandResult> {
+        Err(self.missing_write())
+    }
+    /// [`Self::run_led`] in the world `at` once it has its turn there.
+    fn run_led_in(
+        &mut self,
+        _at: WorldHandle,
+        _led: &Arc<crate::Led>,
+        _from: &abi::commands::Sender,
+        _line: &str,
+    ) -> Result<()> {
+        Err(self.missing_write())
+    }
 }
 
 macro_rules! super_traits {
@@ -587,6 +615,35 @@ super_traits! {
 /// queued write that applies now the plugin that made it, also when it was turned off since.
 pub fn calling_plugin_id() -> Option<String> {
     calling_build().map(|build| build.id.clone())
+}
+
+/// [`calling_plugin_id`] without a copy; empty outside such a call.
+pub(crate) fn calling_plugin_name() -> &'static str {
+    calling_build().map_or("", |build| build.id.as_str())
+}
+
+/// The call of [`calling_plugin_id`], for a part of it that runs later: a command that goes on in
+/// another world, a teleport that waits for chunks.
+#[derive(Clone, Copy, Debug)]
+pub struct LaterCall(crate::context::Caller);
+
+impl LaterCall {
+    /// The call that runs now; `None` outside every call.
+    pub fn of_now() -> Option<LaterCall> {
+        crate::context::calling_callback().map(|caller| LaterCall(caller.queued()))
+    }
+
+    /// The call of a `[global]` function by `caller`; `None` for the server.
+    pub fn of(caller: &Caller<'_>) -> Option<LaterCall> {
+        let caller = crate::context::Caller::of(caller.plugin()?, 0);
+        Some(LaterCall(caller.queued()))
+    }
+
+    /// Runs `f` as a part of the call.
+    pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
+        let _calling = crate::context::Calling::new(Some(self.0));
+        f()
+    }
 }
 
 /// The number of the plugin of [`calling_plugin_id`] ([`Caller::plugin_number`]); `None` outside

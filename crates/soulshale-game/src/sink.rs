@@ -6,7 +6,7 @@ use soulshale_protocol::frame::{encode_body, for_each_body};
 use soulshale_protocol::packets::play::clientbound::Disconnect;
 use soulshale_protocol::tap::BatchMark;
 use soulshale_protocol::text::Component;
-use soulshale_protocol::{Packet, SharedPacket};
+use soulshale_protocol::{Packet, SharedGroup, SharedPacket};
 
 /// How a player's connection ended ([`PacketSink::ended`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +35,10 @@ pub trait PacketSink: Send + Sync {
     fn send_body(&self, body: Vec<u8>) -> bool;
     /// Queues a packet encoded once for many receivers.
     fn send_shared(&self, packet: &Arc<SharedPacket>) -> bool;
+    /// Queues packets that belong together as one entry. The default queues them one by one.
+    fn send_group(&self, group: &Arc<SharedGroup>) -> bool {
+        group.packets().iter().all(|p| self.send_shared(p))
+    }
     /// Whether the connection cannot take more now: its writer waits for the socket (the
     /// link is slower than what was sent) or much is queued for it already. Chunks are held back meanwhile, so the ones sent
     /// next are the nearest at that time. The default never is.
@@ -61,6 +65,15 @@ pub trait PacketSink: Send + Sync {
             Ok(open)
         });
         open
+    }
+
+    /// Queues `packets` small packets for many receivers at once: their `frames` for `threshold`
+    /// ([`soulshale_protocol::frame::small_frame`]), each of a body below 256 bytes and the
+    /// threshold. `false`: nothing was queued, the caller sends the packets one by one. The
+    /// default takes none.
+    fn send_small_frames(&self, frames: &[u8], packets: u32, threshold: Option<usize>) -> bool {
+        let _ = (frames, packets, threshold);
+        false
     }
 
     /// Queues an encoded packet body past the packet listeners of plugins (a packet a plugin

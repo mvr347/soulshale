@@ -6,9 +6,11 @@ use std::fmt::Write as _;
 
 use serde_json::{Map, Value, json};
 use soulshale_base::jcast;
+use soulshale_protocol::packets::common::ClientInfo;
 use soulshale_protocol::packets::play::serverbound::{
-    ContainerClick, ContainerClose, ContainerInput, DigAction, Hand, HashedStack, MoveFlags,
-    MovePlayerPosRot, PlayerActionPacket, Punch, SetCarriedItem, UseItem, UseItemOn,
+    ClientCommand, ClientCommandAction, ClientInformation, ContainerClick, ContainerClose,
+    ContainerInput, DigAction, Hand, HashedStack, MoveFlags, MovePlayerPosRot, PlayerAction,
+    PlayerActionPacket, PlayerCommand, Punch, SetCarriedItem, UseItem, UseItemOn,
 };
 use soulshale_protocol::types::BlockPos;
 use soulshale_protocol::{Packet, codec::Encode};
@@ -54,6 +56,10 @@ pub fn all() -> Vec<Scene> {
         vehicles(),
         projectiles(),
         players(),
+        decorations(),
+        displays(),
+        commands(),
+        arena(),
     ]
 }
 
@@ -156,6 +162,19 @@ impl Scene {
         self.actions
             .push(json!({"tick": tick, "op": "packet", "entity": player,
             "packet": P::NAME, "data": to_hex(&body)}));
+    }
+
+    /// A plugin tells `viewer` to see `entity` or not, or nothing any more; without a viewer it
+    /// sets the entity's default.
+    fn sight(&mut self, tick: u32, viewer: Option<&str>, entity: &str, sees: Option<bool>) {
+        self.actions.push(json!({"tick": tick, "op": "sight",
+            "viewer": viewer, "entity": entity, "sees": sees}));
+    }
+
+    /// The client `player` leaves (`leave`) or joins again (`rejoin`).
+    fn session(&mut self, tick: u32, op: &str, player: &str) {
+        self.actions
+            .push(json!({"tick": tick, "op": op, "entity": player}));
     }
 
     /// The player uses `item` in the air every `every` ticks, facing `yaw` and `pitch`, and
@@ -677,6 +696,178 @@ fn projectiles() -> Scene {
     s
 }
 
+/// 40 players on 14 by 14 blocks who fight with swords, maces, bows, tridents and shields,
+/// place and dig blocks, eat, throw potions and ender pearls, change armour, drop items and
+/// pick them up, and glide with rockets; totems save some, others die.
+fn arena() -> Scene {
+    const TICKS: u32 = 1200;
+    let mut s = Scene::new("arena", TICKS, 32);
+    s.set("difficulty", "normal");
+    s.rule("keep_inventory", "false");
+    s.walls([5, 5, 26, 26], 3, "stone");
+    let worn = "[enchantments={protection:3,unbreaking:1}]";
+    for i in 0..40 {
+        let (x, z) = (9 + i % 7 * 2, 9 + i / 7 * 2);
+        let name = format!("p{i}");
+        s.player(
+            &name,
+            f64::from(x) + 0.5,
+            f64::from(z) + 0.5,
+            &json!([
+                [5, "minecraft:golden_apple", 16],
+                [6, "minecraft:ender_pearl", 8],
+                [7, "minecraft:dirt", 64],
+                [9, "minecraft:arrow", 64]
+            ]),
+        );
+        let weapon = [
+            "diamond_sword[enchantments={sharpness:3,fire_aspect:1}]",
+            "mace",
+            "bow[enchantments={power:1}]",
+            "trident[enchantments={loyalty:3}]",
+            "iron_sword[enchantments={knockback:1}]",
+        ][jcast::index(i % 5)];
+        let hand = ["totem_of_undying", "shield"][jcast::index(i % 2)];
+        let chest = if i % 10 == 7 {
+            "elytra"
+        } else {
+            "diamond_chestplate"
+        };
+        for (slot, item) in [
+            ("hotbar.0", weapon.to_owned()),
+            ("hotbar.1", "firework_rocket 16".to_owned()),
+            (
+                "hotbar.4",
+                "splash_potion[potion_contents=strength,max_stack_size=16] 8".to_owned(),
+            ),
+            ("hotbar.8", format!("iron_chestplate{worn}")),
+            ("weapon.offhand", hand.to_owned()),
+            ("armor.head", format!("diamond_helmet{worn}")),
+            ("armor.chest", chest.to_owned()),
+            ("armor.feet", format!("iron_boots{worn}")),
+        ] {
+            s.setup(format!("item replace entity {name} {slot} with {item}"));
+        }
+        brawl(&mut s, &name, i, (x, z), TICKS);
+    }
+    s
+}
+
+/// The packets of fighter `name`, who steps around its place.
+fn brawl(s: &mut Scene, name: &str, i: i32, (x, z): (i32, i32), ticks: u32) {
+    const ROUND: u32 = 150;
+    let number = unsigned(i);
+    for tick in 5..ticks {
+        let round = (tick + number * 11) % ROUND;
+        let sequence = signed(tick);
+        let yaw = jcast::d2f(f64::from((tick * 7 + number * 40) % 360));
+        let step = f64::from((tick + number * 5) % 20);
+        let here = (
+            f64::from(x) + 0.5 + step.min(20.0 - step) * 0.1,
+            f64::from(z) + 0.5,
+        );
+        let glides = i % 10 == 7 && round > 110;
+        let y = f64::from(Y)
+            + if glides {
+                f64::from(round - 110) * 0.2
+            } else {
+                0.0
+            };
+        s.packet(
+            tick,
+            name,
+            &MovePlayerPosRot {
+                x: here.0,
+                y,
+                z: here.1,
+                y_rot: yaw,
+                x_rot: 10.0,
+                flags: MoveFlags {
+                    on_ground: !glides,
+                    horizontal_collision: false,
+                },
+            },
+        );
+        let slot = |slot| SetCarriedItem { slot };
+        let using = |hand, x_rot| UseItem {
+            hand,
+            sequence,
+            y_rot: yaw,
+            x_rot,
+        };
+        let block = BlockPos { x, y: Y, z: z + 1 };
+        let act = |action| PlayerActionPacket {
+            action,
+            pos: block,
+            direction: 1,
+            sequence,
+        };
+        match round {
+            0 => s.packet(tick, name, &slot(8)),
+            // The chestplate changes places with the one worn.
+            2 => s.packet(tick, name, &using(Hand::MainHand, 0.0)),
+            4 => s.packet(tick, name, &slot(7)),
+            5 => s.packet(tick, name, &act(DigAction::DropItem)),
+            6 => s.packet(
+                tick,
+                name,
+                &UseItemOn {
+                    hand: Hand::MainHand,
+                    pos: BlockPos { y: Y - 1, ..block },
+                    face: 1,
+                    cursor_x: 0.5,
+                    cursor_y: 1.0,
+                    cursor_z: 0.5,
+                    inside: false,
+                    world_border_hit: false,
+                    sequence,
+                },
+            ),
+            8 => s.packet(tick, name, &act(DigAction::StartDestroyBlock)),
+            28 => s.packet(tick, name, &act(DigAction::StopDestroyBlock)),
+            30 => s.packet(tick, name, &slot(5)),
+            31 => s.packet(tick, name, &using(Hand::MainHand, 0.0)),
+            66 => s.packet(tick, name, &slot(4)),
+            67 => s.packet(tick, name, &using(Hand::MainHand, 60.0)),
+            68 if i % 6 == 0 => s.packet(tick, name, &slot(6)),
+            69 if i % 6 == 0 => s.packet(tick, name, &using(Hand::MainHand, 20.0)),
+            70 => s.packet(tick, name, &slot(0)),
+            112 if glides => {
+                let action = PlayerAction::StartFallFlying;
+                s.packet(
+                    tick,
+                    name,
+                    &PlayerCommand {
+                        entity_id: 0,
+                        action,
+                        data: 0,
+                    },
+                );
+            }
+            114 if glides => s.packet(tick, name, &slot(1)),
+            116 if glides => s.packet(tick, name, &using(Hand::MainHand, 0.0)),
+            r @ 72..110 if matches!(i % 5, 2 | 3) => match (r - 72) % 19 {
+                0 => s.packet(tick, name, &using(Hand::MainHand, 0.0)),
+                15 => s.packet(tick, name, &act(DigAction::ReleaseUseItem)),
+                _ => {}
+            },
+            r @ 72..148 => match r % 12 {
+                0 => {
+                    let target = (i + 1 + signed(r / 12) % 3) % 40;
+                    s.actions
+                        .push(json!({"tick": tick, "op": "packet", "entity": name,
+                        "packet": "attack", "data": "00", "target": format!("p{target}")}));
+                    s.packet(tick, name, &Punch);
+                }
+                2 if i % 2 == 1 => s.packet(tick, name, &using(Hand::OffHand, 0.0)),
+                10 if i % 2 == 1 => s.packet(tick, name, &act(DigAction::ReleaseUseItem)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
 /// Ticks of the players' scene and of one round of a player's work.
 const PLAYER_TICKS: u32 = 2000;
 const ROUND: u32 = 120;
@@ -715,6 +906,385 @@ fn players() -> Scene {
         work(&mut s, &name, i, (x, z));
     }
     s.setup("effect give @a minecraft:regeneration infinite 2");
+    // A vanished player in the crowd, and one that half of the others do not see.
+    for i in (0..60).filter(|i| i % 10 != 3) {
+        let name = format!("p{i}");
+        if i != 21 {
+            s.sight(40, Some(&name), "p21", Some(false));
+        }
+        if i % 2 == 1 {
+            s.sight(60, Some(&name), "p8", Some(false));
+            s.sight(700 + unsigned(i), Some(&name), "p8", None);
+        }
+        if i % 4 == 1 && i != 21 {
+            s.sight(1000 + unsigned(i) * 5, Some(&name), "p21", Some(true));
+            s.sight(1400, Some(&name), "p21", Some(false));
+        }
+    }
+    s.sight(900, None, "p12", Some(false));
+    s.sight(1200, None, "p12", Some(true));
+    s
+}
+
+/// A spawn with armor stands, displays, signs and framed maps that mostly rest, and what
+/// disturbs them: animals, arrows, blocks that go, pistons, water, explosions and commands.
+fn decorations() -> Scene {
+    const STANDS: [&str; 6] = [
+        "{}",
+        "{NoGravity:1b,ShowArms:1b,Tags:[\"held\"]}",
+        "{Small:1b,equipment:{head:{id:\"carved_pumpkin\",count:1}}}",
+        "{Marker:1b,CustomNameVisible:1b,CustomName:\"Shop\"}",
+        "{NoGravity:1b,Invisible:1b,Invulnerable:1b}",
+        "{NoBasePlate:1b,equipment:{feet:{id:\"iron_boots\",count:1},\
+         mainhand:{id:\"stick\",count:1}}}",
+    ];
+    let mut s = Scene::new("decorations", 3000, 64);
+    for i in 0..300 {
+        let (x, z) = (2 + i % 20 * 3, 2 + i / 20 * 2);
+        let kind = STANDS[jcast::index(i % 6)];
+        // Some fall first, some stand in the air.
+        let y = Y + if i % 7 == 3 { 4 } else { 0 };
+        s.setup(format!("summon armor_stand {x}.5 {y} {z}.5 {kind}"));
+    }
+    s.fill([2, 40, 61, 40], 4, "stone");
+    for i in 0..240 {
+        let (x, y) = (2 + i % 60, Y + i / 60);
+        s.setup(format!(
+            "summon item_frame {x} {y} 41 {{Facing:3b,Item:{{id:\"filled_map\",count:1,\
+             components:{{map_id:{}}}}}}}",
+            i % 8
+        ));
+        s.setup(format!("setblock {x} {y} 39 oak_wall_sign[facing=north]"));
+    }
+    for i in 0..120 {
+        let (x, z) = (2 + i % 30 * 2, 44 + i / 30 * 2);
+        let kind = [
+            "block_display ~ ~ ~ {block_state:{Name:\"stone\"}}",
+            "item_display ~ ~ ~ {item:{id:\"diamond\",count:1}}",
+            "text_display ~ ~ ~ {text:\"Spawn\",billboard:\"center\"}",
+        ][jcast::index(i % 3)];
+        s.setup(format!(
+            "execute positioned {x}.5 {} {z}.5 run summon {kind}",
+            Y + 1
+        ));
+    }
+    s.crowd(&["cow", "chicken", "pig", "sheep"], 24, [4, 4, 58, 30]);
+    s.player(
+        "visitor",
+        31.5,
+        34.5,
+        &json!([[0, "minecraft:filled_map", 1]]),
+    );
+    // One thing after another happens somewhere between the stands.
+    for (n, tick) in (200..3000).step_by(40).enumerate() {
+        let n = i32::try_from(n).unwrap_or(0);
+        let (x, z) = (2 + n * 7 % 20 * 3, 2 + n * 3 % 15 * 2);
+        let near = format!("@e[type=armor_stand,limit=1,sort=nearest,x={x},y={Y},z={z}]");
+        let line = match n % 14 {
+            0 => format!("setblock {x} {} {z} air", Y - 1),
+            1 => format!("setblock {x} {Y} {z} water"),
+            2 => format!("summon arrow {x}.5 {} {z}.5", Y + 3),
+            3 => format!("tp {near} ~ ~2 ~"),
+            4 => format!("setblock {x} {Y} {z} stone"),
+            5 => format!("data merge entity {near} {{Motion:[0.3d,0.4d,0.0d]}}"),
+            6 => format!("effect give {near} levitation 2 0"),
+            7 => format!("summon tnt {x} {Y} {z} {{fuse:5}}"),
+            8 => format!("data merge entity {near} {{NoGravity:0b}}"),
+            9 => format!("damage {near} 1 player_attack by visitor"),
+            10 => format!("setblock {x} {Y} {z} lava"),
+            11 => format!("item replace entity {near} armor.head with diamond_helmet"),
+            12 => format!("summon minecart {x}.5 {Y} {z}.5"),
+            _ => format!("fill {x} {Y} {z} {x} {Y} {z} cobweb"),
+        };
+        s.command(tick, line);
+    }
+    s
+}
+
+/// A hub of 1,200 displays, frames and armor stands that rest, and twelve players that walk and
+/// look around in it, so that they come into sight and leave it; some displays move, ride, go
+/// and come back, and some players teleport, watch or leave for another dimension. Plugins hide
+/// and show a player and some of the displays ([`sights`]).
+fn displays() -> Scene {
+    const SIZE: i32 = HUB;
+    const TICKS: u32 = 1200;
+    let mut s = Scene::new("displays", TICKS, SIZE);
+    s.setup(format!("forceload add 0 0 {} {}", SIZE - 1, SIZE - 1));
+    for i in 0..1200 {
+        let (x, z) = hub_place(i);
+        let kind = match i % 8 {
+            0 => "item_display ~ ~ ~ {item:{id:\"diamond\",count:1}}",
+            1 | 2 => "text_display ~ ~ ~ {text:\"Shop\",billboard:\"center\"}",
+            3 => "armor_stand ~ ~ ~ {NoGravity:1b,Marker:1b}",
+            4 => "interaction ~ ~ ~ {width:1f,height:1f}",
+            _ => "block_display ~ ~ ~ {block_state:{Name:\"stone\"}}",
+        };
+        let kind = kind.replacen('{', &format!("{{UUID:[I;0,7,7,{i}],"), 1);
+        s.command(
+            2,
+            format!(
+                "execute positioned {x}.5 {} {z}.5 run summon {kind}",
+                Y + 2 + i % 3
+            ),
+        );
+    }
+    for i in 0..12 {
+        let name = format!("p{i}");
+        let (number, lane) = (unsigned(i), f64::from(6 + i * 12) + 0.5);
+        let at = |tick: u32| {
+            let step = signed((tick + number * 41) % 520);
+            6.5 + f64::from(if step < 260 { step } else { 520 - step }) * 0.5
+        };
+        // Half of them walk along x, the others along z; every third only looks around.
+        let place = |tick: u32| match i % 6 {
+            0 | 3 => (at(5), lane),
+            1 | 5 => (at(tick), lane),
+            _ => (lane, at(tick)),
+        };
+        let (x, z) = place(5);
+        s.player(&name, x, z, &json!([]));
+        for tick in 5..TICKS {
+            if HUB_AWAY
+                .iter()
+                .any(|(p, away)| *p == i && away.contains(&tick))
+            {
+                continue;
+            }
+            let (x, z) = place(tick);
+            let turn = f32::from(u8::try_from(tick % 90).unwrap_or(0));
+            s.packet(
+                tick,
+                &name,
+                &MovePlayerPosRot {
+                    x,
+                    y: f64::from(Y),
+                    z,
+                    y_rot: turn * 4.0 - 180.0,
+                    x_rot: turn / 3.0,
+                    flags: MoveFlags {
+                        on_ground: true,
+                        horizontal_collision: false,
+                    },
+                },
+            );
+        }
+    }
+    for (n, tick) in (100..TICKS).step_by(10).enumerate() {
+        let n = i32::try_from(n).unwrap_or(0);
+        let (x, z) = (n * 31 % SIZE, n * 17 % SIZE);
+        let near = |kind: &str| format!("@e[type={kind},limit=1,sort=nearest,x={x},y={Y},z={z}]");
+        let line = match n % 10 {
+            0 => format!("tp {} ~ ~1 ~", near("block_display")),
+            1 => format!("tp {} {z} {} {x}", near("text_display"), Y + 2),
+            2 => format!("kill {}", near("item_display")),
+            3 => format!(
+                "summon block_display {x} {} {z} {{block_state:{{Name:\"dirt\"}}}}",
+                Y + 1
+            ),
+            4 => format!(
+                "ride {} mount {}",
+                near("text_display"),
+                near("armor_stand")
+            ),
+            5 => format!("tp {} {z} {} {x}", near("armor_stand"), Y + 2),
+            6 => format!(
+                "data merge entity {} {{text:\"{n}\"}}",
+                near("text_display")
+            ),
+            7 => format!("tp p{} {z} {Y} {x}", n % 12),
+            8 => format!(
+                "gamemode {} p{}",
+                ["spectator", "survival"][jcast::index(n / 10 % 2)],
+                n / 20 % 12
+            ),
+            _ => format!(
+                "execute in minecraft:{} run tp p3 20.5 {Y} 20.5",
+                ["the_nether", "overworld"][jcast::index(n / 10 % 2)]
+            ),
+        };
+        s.command(tick, line);
+    }
+    sights(&mut s);
+    s
+}
+
+/// The blocks along a side of the hub.
+const HUB: i32 = 144;
+
+/// Where the display `i` stands: six groups close together, and the rest spread over the hub.
+fn hub_place(i: i32) -> (i32, i32) {
+    if i < 900 {
+        let (group, at) = (i / 150, i % 150);
+        (8 + group % 3 * 52 + at % 15, 20 + group / 3 * 76 + at / 15)
+    } else {
+        (i * 37 % HUB, i * 53 % HUB)
+    }
+}
+
+/// The players of the hub that are disconnected for a while.
+const HUB_AWAY: [(i32, std::ops::Range<u32>); 2] = [(9, 700..716), (0, 750..766)];
+
+/// What plugins hide and show in the hub: p0 from everybody, as a vanished admin; some displays
+/// from some players, one of them from so many that they are not looked up at once; others only
+/// shown to some. The vehicles and passengers among them move, and p0 and its viewers die, change
+/// worlds and their view distance, and reconnect.
+fn sights(s: &mut Scene) {
+    let hub = |i: i32| {
+        format!(
+            "uuid:{:x}",
+            (7_u128 << 64) | (7 << 32) | u128::from(unsigned(i))
+        )
+    };
+    let id = |i: i32| format!("00000000-0000-0007-0000-0007{:08x}", unsigned(i));
+    let vanish = |s: &mut Scene, tick: u32, from: &str| {
+        s.sight(tick, Some(from), "p0", Some(false));
+    };
+    for i in 1..12 {
+        vanish(s, 30, &format!("p{i}"));
+    }
+    // p1: 40, p2: 300 and p4: 900 displays; p6 only one, and a vehicle everybody misses.
+    for (viewer, count) in [("p1", 40), ("p2", 300), ("p4", 900), ("p6", 1)] {
+        for i in 0..count {
+            s.sight(31, Some(viewer), &hub(i * 7 % 1200), Some(false));
+        }
+    }
+    // Everything in some chunks from two players; p11 is near when it sees all of it again.
+    for i in (0..1200).filter(|&i| {
+        let (x, z) = hub_place(i);
+        x < 32 && (96..112).contains(&z)
+    }) {
+        s.sight(32, Some("p5"), &hub(i), Some(false));
+        s.sight(33, Some("p11"), &hub(i), Some(false));
+        s.sight(600, Some("p11"), &hub(i), None);
+        s.sight(900, Some("p5"), &hub(i), None);
+    }
+    // On a hidden vehicle, and hidden on one that shows.
+    s.command(40, format!("ride {} mount {}", id(5), id(6)));
+    s.command(40, format!("ride {} mount {}", id(13), id(14)));
+    for i in 1..12 {
+        s.sight(41, Some(&format!("p{i}")), &hub(6), Some(false));
+        s.sight(41, Some(&format!("p{i}")), &hub(13), Some(false));
+    }
+    for (tick, x, z) in [(560, 90, 90), (600, 20, 20), (620, 130, 30), (980, 60, 60)] {
+        s.command(tick, format!("tp {} {x} {} {z}", id(6), Y + 2));
+        s.command(tick + 5, format!("tp {} {z} {} {x}", id(14), Y + 2));
+    }
+    // Hidden from everybody by default, and shown to two players.
+    for n in 0..12 {
+        let i = 5 + n * 96;
+        s.sight(50, None, &hub(i), Some(false));
+        s.sight(60, Some("p1"), &hub(i), Some(true));
+        s.sight(60, Some("p7"), &hub(i), Some(true));
+        s.sight(880 + unsigned(n) * 2, None, &hub(i), Some(n % 2 == 0));
+    }
+    // One after another changes its mind, also about the admin; not p5 and p11, which
+    // have to miss everything in their chunks.
+    for (n, tick) in (70..1190).step_by(3).enumerate() {
+        let n = i32::try_from(n).unwrap_or(0);
+        let viewer = [1, 2, 4, 6, 7, 8, 10][jcast::index(n % 7)];
+        let sees = [Some(false), Some(true), None][jcast::index(n / 7 % 3)];
+        s.sight(tick, Some(&format!("p{viewer}")), &hub(n * 31 % 1200), sees);
+    }
+    for (tick, sees) in [(200, None), (230, Some(false)), (1100, Some(true))] {
+        s.sight(tick, Some("p5"), "p0", sees);
+    }
+    // The admin rides, and a player rides something hidden from the others.
+    s.command(500, format!("ride p0 mount {}", id(21)));
+    s.command(500, format!("ride p6 mount {}", id(29)));
+    for i in [1, 2, 4, 5, 7, 8] {
+        s.sight(510, Some(&format!("p{i}")), &hub(29), Some(false));
+    }
+    s.command(530, format!("tp {} 70 {} 70", id(21), Y + 2));
+    s.command(530, format!("tp {} 100 {} 40", id(29), Y + 2));
+    s.command(550, "ride p0 dismount");
+    s.command(550, "ride p6 dismount");
+    // p3 is in the Nether from 390 to 490.
+    let to = |world: &str| format!("execute in minecraft:{world} run tp p0 20.5 {Y} 20.5");
+    s.command(400, to("the_nether"));
+    s.command(440, to("overworld"));
+    for (name, tick, (x, z)) in [("p8", 250, (102.5, 40.5)), ("p0", 640, (20.5, 6.5))] {
+        s.command(tick, format!("kill {name}"));
+        let action = ClientCommandAction::PerformRespawn;
+        s.packet(tick + 10, name, &ClientCommand { action });
+        s.command(tick + 12, format!("tp {name} {x} {Y} {z}"));
+    }
+    for (i, away) in &HUB_AWAY {
+        let name = format!("p{i}");
+        s.session(away.start, "leave", &name);
+        s.session(away.end - 1, "rejoin", &name);
+    }
+    // A plugin hides the admin when somebody joins.
+    vanish(s, 715, "p9");
+    for i in (1..12).filter(|i| *i != 3) {
+        vanish(s, 765, &format!("p{i}"));
+    }
+    for (name, tick, view_distance) in [("p10", 800, 2), ("p1", 850, 2), ("p10", 900, 4)] {
+        let info = ClientInfo {
+            view_distance,
+            ..ClientInfo::default()
+        };
+        s.packet(tick, name, &ClientInformation(info));
+    }
+}
+
+/// What data packs run every tick: scores, selectors, conditions, data, effects and texts for
+/// twelve players and the animals around them, and repeating command blocks.
+fn commands() -> Scene {
+    const EVERY_TICK: [&str; 16] = [
+        "scoreboard players add @a clock 1",
+        "execute as @a[scores={clock=40..}] run scoreboard players set @s clock 0",
+        "execute as @a at @s if block ~ ~-1 ~ grass_block run scoreboard players add @s grass 1",
+        "execute as @e[type=cow] at @s if entity @a[distance=..12] run tag @s add seen",
+        "tag @e[type=cow,tag=seen,limit=3,sort=random] remove seen",
+        "execute as @a store result score @s health run data get entity @s Health",
+        "execute as @a at @s run particle flame ~ ~2 ~ 0.1 0.1 0.1 0 1",
+        "title @a[scores={clock=1}] actionbar {score:{name:\"@s\",objective:\"grass\"}}",
+        "execute if score p0 grass > p1 grass run scoreboard players operation p1 grass += p0 clock",
+        "data modify storage test:scene last set from entity @e[type=pig,limit=1,sort=nearest] Pos",
+        "execute store result storage test:scene count int 1 if entity @e[type=!player]",
+        "effect give @a[scores={clock=20}] speed 1 0 true",
+        "execute as @a[team=red] at @s unless entity @a[team=blue,distance=..5] run tag @s add free",
+        "tp @e[type=armor_stand,limit=1] ~ ~ ~ ~5 ~",
+        "execute as @e[type=pig] at @s run tp @s ^ ^ ^0.05",
+        "execute as @a[nbt={OnGround:1b},limit=4] run scoreboard players add total ground 1",
+    ];
+    let mut s = Scene::new("data-pack-commands", 1200, 48);
+    s.crowd(&["cow", "pig", "sheep"], 60, [2, 2, 44, 44]);
+    s.setup(format!("summon armor_stand 24.5 {Y} 24.5"));
+    for objective in ["clock", "grass", "ground"] {
+        s.setup(format!("scoreboard objectives add {objective} dummy"));
+    }
+    s.setup("scoreboard objectives add health dummy");
+    s.setup("scoreboard objectives setdisplay sidebar grass");
+    s.setup("team add red");
+    s.setup("team add blue");
+    for i in 0..12 {
+        let at = |n: i32| f64::from(6 + n * 11) + 0.5;
+        s.player(&format!("p{i}"), at(i % 4), at(i / 4), &json!([]));
+        let team = if i % 2 == 0 { "red" } else { "blue" };
+        s.setup(format!("team join {team} p{i}"));
+    }
+    for i in 0..40 {
+        let (x, z) = (2 + i % 20 * 2, 46 - i / 20 * 2);
+        s.setup(format!(
+            "setblock {x} {Y} {z} repeating_command_block{{auto:1b,\
+             Command:\"execute if entity @a[x={x},y={Y},z={z},distance=..{}]\"}}",
+            5 + i
+        ));
+    }
+    for tick in 5..s.ticks() {
+        for line in EVERY_TICK {
+            s.command(tick, line);
+        }
+        if tick % 100 == 0 {
+            s.command(tick, "give @a bread 3");
+            s.command(tick, "clear @a bread 2");
+            s.command(
+                tick,
+                "tellraw @a [{text:\"Round \"},{selector:\"@a[team=red]\"}]",
+            );
+        }
+    }
     s
 }
 

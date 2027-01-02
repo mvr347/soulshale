@@ -3,6 +3,7 @@
 //! ring of packed atomics: one store per packet, no allocation, written by the connection's
 //! writer and read when the connection ends.
 
+use crate::outbound::Out;
 use soulshale_platform::time::Instant;
 use soulshale_protocol::State;
 use soulshale_protocol::codec::Reader;
@@ -11,7 +12,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Entries kept (a power of two).
-const SLOTS: usize = 128;
+pub(crate) const SLOTS: usize = 128;
 const SLOT_MASK: usize = 127;
 /// Set in every written entry.
 const VALID: u64 = 1 << 63;
@@ -22,6 +23,15 @@ const SIZE_MASK: u64 = 0xFF_FFFF;
 const BATCH_FRAMES: usize = 8;
 /// Packet id that is unknown (compressed inside a batch) or above 254.
 const UNKNOWN_ID: u8 = 0xFF;
+
+/// How many packets a run of small ones holds, and a place in it from which on it has all those
+/// the log keeps: after `skipped` packets, which take `offset` bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RunTail {
+    pub(crate) packets: u32,
+    pub(crate) skipped: u32,
+    pub(crate) offset: u32,
+}
 
 /// Ring of the last packets written: time, connection state, packet id and size.
 #[derive(Debug)]
@@ -100,32 +110,33 @@ impl SentLog {
         let mut count = 0usize;
         let mut r = Reader::new(frames);
         for entry in &mut first {
-            if r.remaining() == 0 {
-                break;
-            }
-            let Some(frame) = r
-                .varint()
-                .ok()
-                .and_then(|len| usize::try_from(len).ok())
-                .and_then(|len| r.take(len).ok())
-            else {
+            let Some(frame) = next_frame(&mut r) else {
                 break;
             };
-            let mut f = Reader::new(frame);
-            let id = if compressed {
-                match f.varint() {
-                    Ok(0) => f.varint().ok(),
-                    _ => None,
-                }
-            } else {
-                f.varint().ok()
-            };
-            *entry = (id, frame.len());
+            *entry = (frame_id(frame, compressed), frame.len());
             count = count.wrapping_add(1);
         }
         let start = self.next.fetch_add(count, Ordering::Relaxed);
         for (&(id, size), index) in first.iter().take(count).zip(start..) {
             self.store(index, ms, id, size);
+        }
+    }
+
+    /// Records the frames of a run of small packets, like the same packets one by one: those
+    /// that would be overwritten again are only counted.
+    pub(crate) fn run(&self, ms: u64, frames: &[u8], compressed: bool, tail: RunTail) {
+        let count = usize::try_from(tail.packets).unwrap_or(usize::MAX);
+        let first = self.next.fetch_add(count, Ordering::Relaxed);
+        let offset = usize::try_from(tail.offset).unwrap_or(usize::MAX);
+        let mut r = Reader::new(frames.get(offset..).unwrap_or_default());
+        for k in usize::try_from(tail.skipped).unwrap_or(usize::MAX)..count {
+            let Some(frame) = next_frame(&mut r) else {
+                break;
+            };
+            if count.wrapping_sub(k) <= SLOTS {
+                let id = frame_id(frame, compressed);
+                self.store(first.wrapping_add(k), ms, id, frame.len());
+            }
         }
     }
 
@@ -194,6 +205,42 @@ impl SentLog {
     }
 }
 
+/// Notes a packet message in the connection's [`SentLog`] (before any version translation,
+/// so the names are this version's).
+pub(crate) fn record(sent: &SentLog, ms: u64, msg: &Out) {
+    match msg {
+        Out::Body(body) | Out::Untapped(body) => sent.body(ms, body),
+        Out::Shared(p) => sent.shared(ms, p.id(), p.len()),
+        Out::Group(group) => {
+            for p in group.packets() {
+                sent.shared(ms, p.id(), p.len());
+            }
+        }
+        Out::Batch(frames, threshold, _) => sent.frames(ms, frames, threshold.is_some()),
+        Out::Run(frames, threshold, tail) => sent.run(ms, frames, threshold.is_some(), *tail),
+        _ => {}
+    }
+}
+
+/// The next frame of `r` without its length; `None` at the end.
+#[inline]
+fn next_frame<'a>(r: &mut Reader<'a>) -> Option<&'a [u8]> {
+    if r.remaining() == 0 {
+        return None;
+    }
+    let len = usize::try_from(r.varint().ok()?).ok()?;
+    r.take(len).ok()
+}
+
+/// The packet id of a frame, unknown for one that is compressed.
+fn frame_id(frame: &[u8], compressed: bool) -> Option<i32> {
+    let mut f = Reader::new(frame);
+    if compressed && !matches!(f.varint(), Ok(0)) {
+        return None;
+    }
+    f.varint().ok()
+}
+
 fn entry_name(packed: u64) -> &'static str {
     let state = u8::try_from(packed.wrapping_shr(32) & 0xFF).unwrap_or(0);
     let id = u8::try_from(packed.wrapping_shr(24) & 0xFF).unwrap_or(UNKNOWN_ID);
@@ -260,6 +307,33 @@ mod tests {
         let dump = log.dump();
         assert!(dump.contains(ids::play::clientbound::NAMES[1]), "{dump}");
         assert!(dump.contains("compressed 5B"), "{dump}");
+    }
+
+    /// A run longer than the ring leaves the entries of its packets recorded one by one.
+    #[test]
+    fn a_run_is_recorded_like_its_packets() {
+        let (run, single) = (SentLog::new(), SentLog::new());
+        run.set_state(State::Play);
+        single.set_state(State::Play);
+        for packets in [3usize, 300] {
+            let mut frames = Vec::new();
+            let mut tail = RunTail::default();
+            for i in 0..packets {
+                let id = u8::try_from(i % 100).unwrap_or_default();
+                let body = vec![id; i % 200 + 1];
+                // Counted with the byte of a frame that is not compressed.
+                single.shared(0, Some(i32::from(id)), body.len() + 1);
+                if i == 150 {
+                    tail.skipped = 150;
+                    tail.offset = u32::try_from(frames.len()).unwrap_or_default();
+                }
+                soulshale_protocol::frame::small_frame(&body, true, &mut frames);
+            }
+            tail.packets = u32::try_from(packets).unwrap_or_default();
+            run.run(0, &frames, true, tail);
+            assert_eq!(run.written(), single.written());
+            assert_eq!(run.dump_at(0, SLOTS), single.dump_at(0, SLOTS));
+        }
     }
 
     #[test]

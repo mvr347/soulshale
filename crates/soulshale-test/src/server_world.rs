@@ -39,6 +39,7 @@ mod drops;
 mod folder;
 #[cfg(test)]
 mod mob_details_tests;
+mod plugin_ops;
 mod settle;
 mod stores;
 #[cfg(test)]
@@ -87,6 +88,12 @@ impl soulshale_game::player::PacketSink for Capture {
     fn send_shared(&self, packet: &Arc<soulshale_protocol::SharedPacket>) -> bool {
         self.push(packet.body().to_vec())
     }
+    fn send_small_frames(&self, frames: &[u8], _packets: u32, threshold: Option<usize>) -> bool {
+        soulshale_protocol::frame::for_each_body(frames, threshold, |body| {
+            Ok(self.push(body.to_vec()))
+        })
+        .is_ok()
+    }
     fn close(&self) {}
     fn is_closed(&self) -> bool {
         false
@@ -131,6 +138,8 @@ pub struct ServerWorld {
     /// The packet-level players (`"client": true`) by name, and whether their client
     /// reported the world loaded.
     client_players: Vec<(String, bool)>,
+    /// The client players as they joined, for [`ScenarioWorld::rejoin`].
+    joined: Vec<(EntitySpec, usize)>,
     /// Packets wait in the scenario players' queues (handled before the next action that is
     /// no packet, or in the next tick).
     queued: bool,
@@ -300,6 +309,7 @@ impl ServerWorld {
             pin_tick_count: spec.client_packets,
             use_echoes: Vec::new(),
             client_players: Vec::new(),
+            joined: Vec::new(),
             queued: false,
         };
         world.server.set_game_time(spec.game_time);
@@ -578,8 +588,13 @@ impl ServerWorld {
         self.players.push((spec.name.clone(), tx));
         if spec.client {
             self.client_players.push((spec.name.clone(), false));
+            if !self.joined.iter().any(|(s, _)| s.name == spec.name) {
+                self.joined.push((spec.clone(), index));
+            }
         }
-        self.names.push((uuid, spec.name.clone()));
+        if !self.names.iter().any(|(u, _)| *u == uuid) {
+            self.names.push((uuid, spec.name.clone()));
+        }
         let overworld = self.server.world(world).level_mut();
         let id = overworld
             .entities
@@ -732,7 +747,7 @@ impl ServerWorld {
             .map(|(_, tx)| tx)
             .ok_or("no packet queue")?;
         let seq = soulshale_platform::time::monotonic_nanos();
-        match tx.offer(Inbound { seq, packet }) {
+        match tx.offer(Inbound { seq, packet }, 0) {
             Offer::Queued => {}
             Offer::Closed => return Err(format!("packet queue of `{name}` closed")),
             Offer::Full(inbound) => {
@@ -1011,6 +1026,18 @@ impl ScenarioWorld for ServerWorld {
 
     fn join(&mut self, spec: &EntitySpec, index: usize) -> Result<(), String> {
         self.add_player(spec, index)
+    }
+
+    fn sight(&mut self, sight: &crate::scenario::SightOp) -> Result<(), String> {
+        self.set_sight(sight)
+    }
+
+    fn leave(&mut self, name: &str) -> Result<(), String> {
+        self.end_connection(name)
+    }
+
+    fn rejoin(&mut self, name: &str) -> Result<(), String> {
+        self.join_again(name)
     }
 
     fn level_rng(&mut self) -> Option<i64> {

@@ -677,10 +677,8 @@ pub(crate) fn recorder(
 ) -> Result<(String, PathBuf)> {
     if name == "." {
         println!("== building the recorder of this checkout");
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-        let mut cmd = Command::new(cargo);
-        cmd.current_dir(root)
-            .env("CARGO_TARGET_DIR", root.join("target"));
+        let mut cmd = crate::devenv::cargo(root);
+        cmd.env("CARGO_TARGET_DIR", root.join("target"));
         crate::devenv::run(cmd.args(RECORDER_BUILD))?;
         let built = root.join("target/release-fast/same");
         let file = dir.join(format!("recorder-{label}"));
@@ -766,16 +764,21 @@ fn side(
     })
 }
 
-/// Takes the server of `commit` from the machine's store of finished programs, where the command
-/// `soulshale-bin` offers one: it builds each commit once for every checkout, with the same cargo
-/// arguments as [`build_args`]. False without it, or when it has none to give.
+/// Takes the server or the recorder of `commit` from the machine's store of finished programs,
+/// where the command `soulshale-bin` offers one: it builds each commit once for every checkout,
+/// with the same cargo arguments as [`build_args`] and [`RECORDER_BUILD`]. False without it, or
+/// when it has none to give.
 fn kept(root: &Path, commit: &str, dest: &Path, target: Target) -> bool {
-    let Target::Server(profile) = target else {
-        return false;
+    let program = match target {
+        Target::Server(profile) => ["soulshale", "--profile", profile],
+        Target::Recorder => ["recorder", "--profile", "release-fast"],
+        Target::Micro(_) => return false,
     };
     let status = Command::new("soulshale-bin")
         .current_dir(root)
-        .args(["get", commit, "soulshale", "--profile", profile, "--to"])
+        .args(["get", commit])
+        .args(program)
+        .arg("--to")
         .arg(dest)
         .stdin(Stdio::null())
         .status();
@@ -830,10 +833,8 @@ fn build(root: &Path, commit: &str, dest: &Path, target: Target) -> Result<()> {
             return Ok(());
         }
     };
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     crate::devenv::run(
-        Command::new(cargo)
-            .current_dir(&tree)
+        crate::devenv::cargo(&tree)
             .env_remove("CARGO_TARGET_DIR")
             .args(args),
     )?;
@@ -1097,6 +1098,30 @@ fn metrics(kind: &str, result: &Value) -> Vec<(String, Option<f64>)> {
                 }
                 let failed = plugin["failed_percent"].as_f64();
                 out.push((format!("{n}: plugin writes failed {SHARE}"), failed));
+            }
+            // Crowds (`brawl`).
+            if let Some(threads) = s["server"]["thread_ms_per_tick"].as_object() {
+                out.push((format!("{n}: MSPT p99"), s["mspt"]["p99"].as_f64()));
+                let mean = s["server"]["rss_mean_mib"].as_f64();
+                out.push((format!("{n}: RSS MiB mean"), mean));
+                let all = threads.values().filter_map(Value::as_f64).sum();
+                out.push((format!("{n}: CPU ms per tick"), Some(all)));
+                for (name, label) in [("soulshale-net", "network"), ("World minecraft", "world")] {
+                    let ms = threads.get(name).and_then(Value::as_f64);
+                    out.push((format!("{n}: {label} thread ms per tick"), ms));
+                }
+                out.push((format!("{n}: TPS"), s["server"]["tps"].as_f64()));
+            }
+            // Steps that wait for the whole view of their bots.
+            if s["join"].is_object() {
+                for (label, value) in [
+                    ("CPU ms per join", &s["join"]["cpu_ms"]),
+                    ("KB per join", &s["join"]["kb"]),
+                    ("RSS MiB peak while joining", &s["join"]["peak_rss_mib"]),
+                    ("first chunk ms p50", &s["bots"]["join_ms_p50"]),
+                ] {
+                    out.push((format!("{n}: {label}"), value.as_f64()));
+                }
             }
             let chunks = s["bots"]["chunks_per_s"].as_f64();
             out.push((format!("{n}: chunks/s"), chunks));

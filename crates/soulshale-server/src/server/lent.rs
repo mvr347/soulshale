@@ -487,6 +487,28 @@ impl GlobalWorlds for LentWorlds<'_> {
         })
     }
 
+    fn with_entity_world(
+        &mut self,
+        entity: u128,
+        f: &mut dyn FnMut(&mut dyn soulshale_plugin_host::api::World) -> Status,
+    ) -> Status {
+        let subject =
+            soulshale_plugin_host::api::Subject::Entity(soulshale_abi::Uuid::from_u128(entity));
+        self.ending_commands(|worlds| {
+            (0..worlds.global.world.dimensions.len())
+                .find_map(|index| {
+                    worlds
+                        .visit_world_framed(index, |world, frame| {
+                            let mut world = PluginWorld(world, frame);
+                            soulshale_plugin_host::api::Owned::owns(&world, &subject)
+                                .then(|| f(&mut world))
+                        })
+                        .flatten()
+                })
+                .unwrap_or(status::NOT_FOUND)
+        })
+    }
+
     fn with_world_among(
         &mut self,
         world: u32,
@@ -791,9 +813,11 @@ impl LentWorlds<'_> {
                 cursor = new.map(|mut new| new.pop().unwrap_or_default());
                 allowed
             });
+            let global = Arc::clone(&self.global);
             self.idle(|worlds| {
                 worlds.with(index as usize, |world| {
                     shared_click::finish(world.level_mut(), player, closing, allowed, cursor);
+                    world.compared_menus(&global);
                 });
             });
         }

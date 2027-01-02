@@ -274,6 +274,8 @@ impl GameWorld {
         let mut ents = std::mem::take(&mut self.level.entities);
         let rested = if kind == ids::EXPERIENCE_ORB {
             soulshale_game::experience_orb::tick_resting(&self.level, &mut ents, id)
+        } else if kind == ids::ARMOR_STAND {
+            mob::tick_resting_stand(&self.level, &mut ents, id)
         } else {
             let despawn = self.mobs.settings.arrow_despawn_ticks;
             mob::is_arrow_kind(kind) && mob::tick_resting_arrow(&self.level, &mut ents, despawn, id)
@@ -532,17 +534,17 @@ impl GameWorld {
                 // The merge group comes from the level random (`tryMergeToExisting`).
                 self.level.award_experience_by(pos, amount, cause);
             }
-            if let Effect::DropItem {
-                dropper: _,
-                uuid,
-                random: item_random,
-                pos,
-                velocity,
-                y_rot,
-                pickup_delay,
-                stack,
-            } = effect
-            {
+            if let Effect::DropItem(drop) = effect {
+                let soulshale_game::survival::ItemDrop {
+                    dropper: _,
+                    uuid,
+                    random: item_random,
+                    pos,
+                    velocity,
+                    y_rot,
+                    pickup_delay,
+                    stack,
+                } = *drop;
                 self.level.entities.spawn_item(
                     None,
                     self.network_ids.next(),

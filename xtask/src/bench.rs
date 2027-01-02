@@ -32,6 +32,7 @@ use servers::{WORLD_SERVERS, target_of};
 
 mod chunks;
 mod earlier;
+mod everyday;
 mod first_join;
 mod gate;
 mod pins;
@@ -66,6 +67,9 @@ const RESULTS: &str = "benchmarks/results";
 const REMOTE_RESULTS: &str = "/opt/soulshale/bench/suite";
 /// History entries kept in `history.json` (one per run).
 const HISTORY_MAX: usize = 120;
+/// The status of a reference whose measurement was broken, in published results: its values are
+/// left out, so the other servers of the scenario are published without a comparison to it.
+const UNMEASURED: &str = "unmeasured";
 /// Corner of the build area of the command-built scenarios (x, y, z): high above the terrain.
 const AREA: (i32, i32, i32) = (512, 280, 512);
 /// The observer bot of the command-built scenarios (the first bot of `tools/loadbot`).
@@ -119,6 +123,8 @@ enum Kind {
         settle: u64,
         hold: u64,
     },
+    /// A short scene of everyday play, built by a data pack ([`everyday`]). Not in the report.
+    Everyday(fn() -> everyday::Scene),
 }
 
 struct Scenario {
@@ -536,6 +542,20 @@ const SCENARIOS: &[Scenario] = &[
             whole_view: true,
         },
     },
+    everyday::ARMOR_STANDS,
+    everyday::SIGNS_AND_MAPS,
+    everyday::DISPLAYS,
+    everyday::ACTION_BARS,
+    everyday::SIDEBAR,
+    everyday::PACK_EXECUTE,
+    everyday::INVENTORY_COMMANDS,
+    everyday::NBT_SELECTORS,
+    everyday::COMMAND_BLOCKS,
+    everyday::RESTING_HOPPERS,
+    everyday::ITEM_SORTER,
+    everyday::CRAFTERS,
+    everyday::WATER_RELEASE,
+    everyday::BUILDERS,
 ];
 
 struct Ctx<'a> {

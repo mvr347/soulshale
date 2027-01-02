@@ -112,6 +112,12 @@ thread_local! {
         const { [const { Cell::new((0, ChunkPos { x: 0, z: 0 })) }; STAMPED_LEN] };
 }
 
+/// The entry of `chunk` in [`STAMPED`].
+#[inline]
+fn stamped_slot(chunk: ChunkPos) -> usize {
+    (chunk.x.cast_unsigned() ^ chunk.z.cast_unsigned().wrapping_mul(5)) as usize % STAMPED_LEN
+}
+
 /// The cache of `TRACK` reads.
 #[allow(
     clippy::inline_always,
@@ -127,8 +133,9 @@ const MARK_EPOCH_BITS: u32 = 48;
 const MARK_EPOCH: u64 = (1 << MARK_EPOCH_BITS) - 1;
 
 /// The epoch of the last change by place, so work that depends on a few blocks can tell that
-/// they are as they were without reading them. Places share stamps: a table of fixed size
-/// (6 KiB), whatever the world holds.
+/// they are as they were without reading them. Places share stamps: tables of fixed size
+/// (6 KiB), and in a large world ([`LARGE_WORLD`]) larger ones instead, where the changes all
+/// over it would soon stand in every stamp.
 struct ChangeStamps {
     /// The last change that may have been anywhere.
     all: u64,
@@ -136,6 +143,19 @@ struct ChangeStamps {
     chunks: [u64; 256],
     /// The last block written in a section, by [`section_stamp`].
     sections: [u64; 512],
+    /// Used instead of the two tables once it is there.
+    large: Option<LargeStamps>,
+}
+
+/// Holders above which a world has [`LargeStamps`].
+const LARGE_WORLD: usize = 16384;
+
+/// The stamps of a large world (544 KiB).
+struct LargeStamps {
+    /// By [`large_stamp`].
+    chunks: Box<[u64]>,
+    /// By [`large_stamp`] and the low four bits of the section's Y.
+    sections: Box<[u64]>,
 }
 
 impl Default for ChangeStamps {
@@ -144,7 +164,51 @@ impl Default for ChangeStamps {
             all: 0,
             chunks: [0; 256],
             sections: [0; 512],
+            large: None,
         }
+    }
+}
+
+impl ChangeStamps {
+    /// Moves to the large tables. Everything counts as changed in `epoch`, the current one.
+    #[cold]
+    fn enlarge(&mut self, epoch: u64) {
+        self.large = Some(LargeStamps {
+            chunks: vec![0; 1 << 12].into_boxed_slice(),
+            sections: vec![0; 1 << 16].into_boxed_slice(),
+        });
+        self.all = epoch;
+    }
+
+    #[inline]
+    fn set_chunk(&mut self, chunk: ChunkPos, epoch: u64) {
+        match &mut self.large {
+            None => self.chunks[chunk_stamp(chunk)] = epoch,
+            Some(large) => large.chunks[large_stamp(chunk)] = epoch,
+        }
+    }
+
+    #[inline]
+    fn set_section(&mut self, chunk: ChunkPos, section_y: i32, epoch: u64) {
+        match &mut self.large {
+            None => self.sections[section_stamp(chunk, section_y)] = epoch,
+            Some(large) => large.sections[large_section_stamp(chunk, section_y)] = epoch,
+        }
+    }
+}
+
+impl LargeStamps {
+    /// [`Holders::unchanged_since`] by these tables; out of line, small worlds do without it.
+    #[inline(never)]
+    fn unchanged_since(&self, mark: u64, min: BlockPos, max: BlockPos) -> bool {
+        (min.x >> 4..=max.x >> 4).all(|x| {
+            (min.z >> 4..=max.z >> 4).all(|z| {
+                let chunk = ChunkPos::new(x, z);
+                self.chunks[large_stamp(chunk)] <= mark
+                    && (min.y >> 4..=max.y >> 4)
+                        .all(|y| self.sections[large_section_stamp(chunk, y)] <= mark)
+            })
+        })
     }
 }
 
@@ -159,6 +223,21 @@ fn chunk_stamp(chunk: ChunkPos) -> usize {
 #[inline]
 fn section_stamp(chunk: ChunkPos, section_y: i32) -> usize {
     ((chunk.x & 7) | ((chunk.z & 7) << 3) | ((section_y & 7) << 6)).cast_unsigned() as usize
+}
+
+/// The place of `chunk` in [`LargeStamps::chunks`]: chunks in the same square of 64 never share
+/// one. The other bits are mixed in, so that areas at regular distances do not meet.
+#[inline]
+fn large_stamp(chunk: ChunkPos) -> usize {
+    let (x, z) = (chunk.x.cast_unsigned(), chunk.z.cast_unsigned());
+    let far = (x >> 6).wrapping_mul(0x9E37_79B1) ^ (z >> 6).wrapping_mul(0x85EB_CA77);
+    (((x & 63) | ((z & 63) << 6)) ^ (far.wrapping_mul(0xC2B2_AE3D) >> 20)) as usize
+}
+
+/// The place of a section in [`LargeStamps::sections`].
+#[inline]
+fn large_section_stamp(chunk: ChunkPos, section_y: i32) -> usize {
+    large_stamp(chunk) | (((section_y & 15).cast_unsigned() as usize) << 12)
 }
 
 /// The holders by chunk position. Reads go through `Deref`; every mutable access goes through
@@ -226,7 +305,7 @@ impl Holders {
     #[inline]
     fn map_mut_of(&mut self, chunk: ChunkPos) -> &mut FxHashMap<ChunkPos, Holder> {
         self.epoch += 1;
-        self.stamps.chunks[chunk_stamp(chunk)] = self.epoch;
+        self.stamps.set_chunk(chunk, self.epoch);
         &mut self.map
     }
 
@@ -247,6 +326,9 @@ impl Holders {
         }
         let mark = mark & MARK_EPOCH;
         let stamps = &*self.stamps;
+        if let Some(large) = &stamps.large {
+            return stamps.all <= mark && large.unchanged_since(mark, min, max);
+        }
         stamps.all <= mark
             && (min.x >> 4..=max.x >> 4).all(|x| {
                 (min.z >> 4..=max.z >> 4).all(|z| {
@@ -261,7 +343,7 @@ impl Holders {
     /// The block at `pos` has another collision shape than before without a block change.
     pub(super) fn shape_changed(&mut self, pos: BlockPos) {
         // Marks taken before the next change count as older too.
-        self.stamps.sections[section_stamp(pos.chunk(), pos.y >> 4)] = self.epoch + 1;
+        (self.stamps).set_section(pos.chunk(), pos.y >> 4, self.epoch + 1);
     }
 
     /// [`Holders::map_mut`] for a block write into one chunk: the epoch moves on once the write
@@ -294,6 +376,9 @@ impl Holders {
             }
         }
         map.insert(pos, holder);
+        if self.map.len() > LARGE_WORLD && self.stamps.large.is_none() {
+            self.stamps.enlarge(self.epoch);
+        }
         old
     }
 
@@ -464,8 +549,7 @@ impl Holders {
     /// unloaded and loaded again within the purge may then miss its stamp.
     #[inline]
     pub(super) fn stamp_chunk(&self, chunk: ChunkPos, accessible_only: bool) {
-        let slot = (chunk.x.cast_unsigned() ^ chunk.z.cast_unsigned().wrapping_mul(5)) as usize
-            % STAMPED_LEN;
+        let slot = stamped_slot(chunk);
         if STAMPED.with(|s| s[slot].get()) != (self.tracked, chunk) {
             self.stamp_chunk_slow(chunk, slot, accessible_only);
         }
@@ -480,6 +564,25 @@ impl Holders {
             self.stamp(holder);
             STAMPED.with(|s| s[slot].set((self.tracked, chunk)));
         }
+    }
+
+    /// Whether a tracked read of `chunk` would change nothing: it has its stamp of this purge
+    /// already, or is not full at a level up to full. Remembers stamped chunks like
+    /// [`Holders::stamp_chunk`].
+    #[inline]
+    pub(super) fn stamped(&self, chunk: ChunkPos) -> bool {
+        let slot = stamped_slot(chunk);
+        if STAMPED.with(|s| s[slot].get()) == (self.tracked, chunk) {
+            return true;
+        }
+        let Some(holder) = self.map.get(&chunk).filter(|h| h.level <= FULL_LEVEL) else {
+            return true;
+        };
+        let stamped = holder.read.0.load(Ordering::Relaxed) == self.purge;
+        if stamped {
+            STAMPED.with(|s| s[slot].set((self.tracked, chunk)));
+        }
+        stamped
     }
 
     /// [`Holders::full_block`] through the recent sections ([`SectionCache::recent`]), then
@@ -548,7 +651,7 @@ impl WriteEpoch<'_> {
     pub(super) fn begin(self, chunk: ChunkPos, section_y: i32) -> CacheCarry {
         let from = *self.epoch;
         *self.epoch += 1;
-        self.stamps.sections[section_stamp(chunk, section_y)] = *self.epoch;
+        (self.stamps).set_section(chunk, section_y, *self.epoch);
         CacheCarry {
             id: self.id,
             tracked: self.tracked,
@@ -671,4 +774,40 @@ pub(super) fn level_block(
 pub(super) fn chunk_block(chunk: &soulshale_chunk::Chunk, pos: BlockPos) -> Option<BlockStateId> {
     let index = usize::try_from((pos.y >> 4) - chunk.min_section()).ok()?;
     (index < chunk.section_count()).then(|| level_block(chunk.section_blocks(index), pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A change shows in its own section whatever the size of the world, and in a large one
+    /// changes elsewhere leave nearly all other places alone.
+    #[test]
+    fn change_stamps_grow_with_the_world() {
+        let mut holders = Holders::new();
+        let here = BlockPos::new(8, 64, 8);
+        let first = holders.change_mark();
+        // 100 players 32 chunks apart.
+        let spots: Vec<BlockPos> = (0..100)
+            .map(|i| BlockPos::new(i % 10 * 512 + 8, 64, i / 10 * 512 + 8))
+            .collect();
+        for spot in &spots {
+            let at = spot.chunk();
+            for (x, z) in (-10..=10).flat_map(|x| (-10..=10).map(move |z| (x, z))) {
+                holders.insert(ChunkPos::new(at.x + x, at.z + z), Holder::default());
+            }
+        }
+        assert!(!holders.unchanged_since(first, here, here));
+
+        let mark = holders.change_mark();
+        assert!(spots.iter().all(|&s| holders.unchanged_since(mark, s, s)));
+        for (i, &spot) in spots.iter().enumerate() {
+            holders.shape_changed(spot);
+            assert!(!holders.unchanged_since(mark, spot, spot));
+            let spared = (spots[i + 1..].iter())
+                .filter(|&&s| holders.unchanged_since(mark, s, s))
+                .count();
+            assert!(spared * 10 >= (spots.len() - i - 1) * 9, "{i}: {spared}");
+        }
+    }
 }

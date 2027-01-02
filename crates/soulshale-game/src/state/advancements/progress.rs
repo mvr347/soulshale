@@ -84,6 +84,16 @@ pub(crate) struct InventoryCriteria {
     pub(crate) by_item: Vec<(u16, (u32, u16))>,
     /// Those that name a tag, by tag.
     pub(crate) by_tag: Vec<(String, Vec<(u32, u16)>)>,
+    /// Those of `by_tag` by the items in their tags.
+    pub(crate) tagged: std::sync::RwLock<Tagged>,
+}
+
+/// The criteria that name a tag by item id, sorted, worked out from `tags`. The weak reference
+/// keeps the address: other tags never have the same.
+#[derive(Debug, Default)]
+pub(crate) struct Tagged {
+    pub(crate) tags: std::sync::Weak<soulshale_datapack::Tags>,
+    pub(crate) by_item: Vec<(u16, (u32, u16))>,
 }
 
 /// The `recipe_unlocked` criteria (advancement, criterion) of the data packs by the recipe they
@@ -120,6 +130,9 @@ pub struct PlayerAdvancements {
     pub(crate) seen_inventory: Vec<ItemStack>,
     /// The container id of the menu that was open then.
     pub(crate) seen_menu: Option<i32>,
+    /// A packet of the player compared its menu (`broadcastChanges` of a click, `initMenu`):
+    /// the inventory's listener is due after its packets.
+    pub menu_compared: bool,
     /// Damage and deaths of the player whose triggers need the world's entities
     /// ([`super::view::resolve_combat`]).
     pub combat: Vec<crate::state::advancements::view::PendingCombat>,

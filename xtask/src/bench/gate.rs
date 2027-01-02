@@ -3,7 +3,7 @@
 
 use super::earlier::{Earlier, SpanLimits, Way, keyed, method_change, step_value, without_values};
 use super::{
-    BASE_RUNS, Better, RESULTS, SCENARIOS, baseline, comparison_base, judged, metrics_of,
+    BASE_RUNS, Better, RESULTS, SCENARIOS, baseline, comparison_base, everyday, judged, metrics_of,
     storm_invalid,
 };
 use super::{noise_floor, unreliable};
@@ -72,6 +72,16 @@ pub(super) fn number(v: &toml::Value) -> Option<f64> {
         v.as_integer()
             .and_then(|i| i32::try_from(i).ok())
             .map(f64::from)
+    })
+}
+
+/// The entry of a scenario in a table of the gate file; the everyday scenes without one share
+/// the entry `everyday`.
+fn own<'a>(table: &'a toml::Table, scenario: &str) -> Option<&'a toml::Value> {
+    table.get(scenario).or_else(|| {
+        table
+            .get("everyday")
+            .filter(|_| scenario.starts_with(everyday::PREFIX))
     })
 }
 
@@ -162,15 +172,13 @@ fn known_limits(table: &toml::Table) -> Result<Vec<KnownLimit>> {
 
 impl Limits {
     fn band(&self, scenario: &str) -> f64 {
-        self.scenario_band
-            .get(scenario)
+        own(&self.scenario_band, scenario)
             .and_then(number)
             .unwrap_or(self.band_percent)
     }
 
     fn regression(&self, scenario: &str) -> f64 {
-        self.scenario_regression
-            .get(scenario)
+        own(&self.scenario_regression, scenario)
             .and_then(number)
             .unwrap_or(self.regression_percent)
     }
@@ -197,8 +205,7 @@ impl Limits {
 
     /// The regression limit of one metric of a scenario, when it has its own.
     fn metric_regression(&self, scenario: &str, key: &str) -> Option<f64> {
-        self.metric_regression
-            .get(scenario)?
+        own(&self.metric_regression, scenario)?
             .as_table()?
             .get(key)
             .and_then(number)
@@ -517,6 +524,17 @@ fn result(
     let stopped = (reference && status == "failed")
         .then(|| stopped.as_object().map(|_| stopped))
         .flatten();
+    // The last step of a failed ramp, when the server itself dropped its players there.
+    let limit = r["steps"]
+        .as_array()
+        .and_then(|s| s.last())
+        .filter(|_| status == "failed")
+        .and_then(|s| Some((s, loadtest::server_limit(s, bots.0)?)));
+    let gave_up = limit
+        .as_ref()
+        .map(|(step, _)| *step)
+        .filter(|s| reference && s["server_stopped"] != true);
+    let stopped = stopped.or(gave_up);
     // A built scenario (redstone, farm) is load without steps: a reference stopped there was
     // recorded as an error with the stop's reason before `reference_stopped` covered it.
     let built = matches!(scenario.kind, super::Kind::Built { .. });
@@ -535,6 +553,8 @@ fn result(
         // A capacity scenario's limit (`failed at N players`) or an unsupported command is
         // normal outside 1c1g when the published run had the same.
         "failed" | "unsupported" if !small && old_status == Some(status) => {}
+        // Nothing to compare with: the published run did not measure this reference.
+        "failed" if old_status == Some(super::UNMEASURED) => println!("gate: {at}: {note}"),
         "failed" if let Some((step, why)) = known_stop => findings.push(format!(
             "{EXCEPTED}{at}: failed at {} players like the published run ({note}): {why}",
             step["target"]
@@ -565,38 +585,14 @@ fn result(
     if failed_bots(r) > 0 && failed_bots(old) == 0 && status != "failed" {
         findings.push(format!("{at}: {} bot logins failed", failed_bots(r)));
     }
-    let mut measured = r["steps"].as_array().map_or(&[][..], Vec::as_slice);
-    if let Some(stopped) = stopped.or(known_stop.map(|(step, _)| step)) {
-        let at = measured
-            .iter()
-            .position(|s| s["target"] == stopped["target"] && s["movement"] == stopped["movement"]);
-        measured = &measured[..at.unwrap_or(measured.len())];
-    }
-    if small
-        && let super::Kind::Players { steps, .. } | super::Kind::Weak { steps, .. } = &scenario.kind
-        && (measured.len() > steps.len()
-            || (stopped.is_none() && known_stop.is_none() && measured.len() != steps.len())
-            || measured
-                .iter()
-                .zip(*steps)
-                .any(|(s, &(n, movement, _))| s["target"] != n || s["movement"] != movement))
-    {
-        findings.push(format!("{at}: incomplete or unexpected 1c1g ramp"));
-    }
-    for step in measured {
-        if let Some(why) = loadtest::step_invalid(step, bots.0) {
-            let message = format!(
-                "{at}: step {} players is no measurement of the server and not \
-                 compared: {why}",
-                step["target"]
-            );
-            if small {
-                findings.push(message);
-            } else {
-                println!("gate: WARNING {message}");
-            }
-        }
-    }
+    ramp(
+        scenario,
+        &at,
+        r,
+        (stopped.or(known_stop.map(|(step, _)| step)), &limit),
+        bots.0,
+        findings,
+    );
     if name == "join-storm" {
         if let Some(why) = storm_invalid(r, bots.0) {
             if status == "ok"
@@ -660,6 +656,65 @@ fn result(
     }
 }
 
+/// The findings of the ramp of a result (`at`): on 1c1g its steps before the one where it
+/// `stopped` must be the planned ones, and each must have measured the server; `limit`: the last
+/// step and why the server did not carry it.
+fn ramp(
+    scenario: &super::Scenario,
+    at: &str,
+    r: &Value,
+    (stopped, limit): (Option<&Value>, &Option<(&Value, String)>),
+    bot_cpus: Option<f64>,
+    findings: &mut Vec<String>,
+) {
+    let small = r["limits"]["profile"] == "1c1g";
+    let mut measured = r["steps"].as_array().map_or(&[][..], Vec::as_slice);
+    if let Some(stopped) = stopped {
+        let at = measured
+            .iter()
+            .position(|s| s["target"] == stopped["target"] && s["movement"] == stopped["movement"]);
+        measured = &measured[..at.unwrap_or(measured.len())];
+    }
+    if small
+        && let super::Kind::Players { steps, .. } | super::Kind::Weak { steps, .. } = &scenario.kind
+        && (measured.len() > steps.len()
+            || (stopped.is_none() && measured.len() != steps.len())
+            || measured
+                .iter()
+                .zip(*steps)
+                .any(|(s, &(n, movement, _))| s["target"] != n || s["movement"] != movement))
+    {
+        findings.push(match limit {
+            Some((step, why)) => {
+                format!(
+                    "{at}: the 1c1g ramp ended at {} players: {why}",
+                    step["target"]
+                )
+            }
+            None => format!("{at}: incomplete or unexpected 1c1g ramp"),
+        });
+    }
+    for step in measured {
+        if let Some(why) = loadtest::step_invalid(step, bot_cpus) {
+            let message = match limit {
+                Some((last, why)) if std::ptr::eq(*last, step) => {
+                    format!("{at}: does not carry {} players: {why}", step["target"])
+                }
+                _ => format!(
+                    "{at}: step {} players is no measurement of the server and not \
+                     compared: {why}",
+                    step["target"]
+                ),
+            };
+            if small {
+                findings.push(message);
+            } else {
+                println!("gate: WARNING {message}");
+            }
+        }
+    }
+}
+
 /// Repeated runs that spread beyond `max_spread_percent`; excepted for a known limit (`spread`).
 fn spread(limits: &Limits, (name, server): (&str, &str), r: &Value) -> Option<String> {
     let spread = r["repeats"]["deviation_percent"].as_f64()?;
@@ -680,7 +735,7 @@ fn spread(limits: &Limits, (name, server): (&str, &str), r: &Value) -> Option<St
 /// medians the other rules judge hide a long tick of a single run. Scenarios without samples of
 /// every run (`weak_runs`) are judged by the recorded one.
 fn long_ticks(limits: &Limits, name: &str, server: &str, r: &Value) -> Option<String> {
-    let limit = limits.long_tick.get(name).and_then(number)?;
+    let limit = own(&limits.long_tick, name).and_then(number)?;
     if !server.starts_with("soulshale") {
         return None;
     }
@@ -1017,6 +1072,18 @@ fn incomplete_small_comparisons_block_publication() {
     r["reference_stopped"] =
         json!({"reason": "oom-kill", "target": 50, "movement": "straight:elytra"});
     assert_eq!(check_result("flight", &r), Vec::<String>::new());
+    // So is one that stalls and times its players out; one that lost them otherwise is not.
+    let mut stalled = r.clone();
+    stalled["reference_stopped"] = Value::Null;
+    stalled["steps"][1] = json!({"target": 50, "players": 9, "movement": "straight:elytra",
+        "mspt": {"max": 10897.6}, "errors": {"kicked: disconnect.timeout": 41}});
+    assert_eq!(check_result("flight", &stalled), Vec::<String>::new());
+    stalled["steps"][1]["mspt"]["max"] = json!(40.0);
+    assert!(
+        check_result("flight", &stalled)
+            .iter()
+            .any(|f| f.contains("is no measurement of the server"))
+    );
     r["steps"][0]["movement"] = json!("random");
     assert_eq!(check_result("flight", &r).len(), 1);
     let scenario = SCENARIOS.iter().find(|s| s.name == "flight").unwrap();
@@ -1299,4 +1366,35 @@ fn one_long_tick_in_any_repeated_run_is_red() {
         long_ticks(&limits, "paths", "soulshale-paper", &paths(510.6)),
         None
     );
+}
+
+#[test]
+fn everyday_scenes_share_their_limits() {
+    use serde_json::json;
+    let limits = limits(&crate::repo_root()).unwrap();
+    let result = |mean: f64, cpu: f64| json!({"status": "ok", "headline": mean, "cpu_percent": cpu, "mspt": {"p50": mean, "p95": mean, "max": 2.0 * mean}});
+    let name = everyday::ARMOR_STANDS.name;
+    let found = |mean: f64, cpu: f64| {
+        let run = json!({"date": "2", "scenarios": {name: {"results": {"soulshale-paper": result(mean, cpu)}}}});
+        let history = vec![
+            json!({"date": "1", "headline": {name: {"soulshale-paper": 6.0}},
+            "metrics": {name: {"soulshale-paper": {"mspt_p50": 6.0, "mspt_p95": 6.0, "cpu_percent": 20.0}}}}),
+        ];
+        let mut findings = Vec::new();
+        let earlier = Earlier::new(Vec::new(), &run);
+        regressions(
+            &limits,
+            &run,
+            (&history, &earlier),
+            Some(&[name]),
+            &mut findings,
+        );
+        findings
+    };
+    assert!(found(6.3, 21.0).is_empty(), "the usual scatter");
+    assert_eq!(found(9.0, 20.0).len(), 3, "mean, median and p95");
+    assert!(found(6.0, 30.0)[0].contains("server CPU 20 -> 30 %"));
+    let long = |max: f64| json!({"mspt": {"max": max}});
+    assert!(long_ticks(&limits, name, "soulshale-paper", &long(30.0)).is_none());
+    assert!(long_ticks(&limits, name, "soulshale-paper", &long(127.0)).is_some());
 }

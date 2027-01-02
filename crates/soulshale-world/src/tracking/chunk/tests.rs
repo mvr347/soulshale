@@ -93,6 +93,7 @@ fn parallel_checks_match_serial_order() {
                 chunk_pending: &pending,
                 moved_viewers: &moved,
                 shown: &|_, _| None,
+                each_shown: &|_, _, _| true,
                 update_scale: 1,
                 threads,
                 fork,
@@ -145,6 +146,7 @@ fn position_sync_flag_sends_absolute_position() {
             chunk_pending: &pending,
             moved_viewers: &[],
             shown: &|_, _| None,
+            each_shown: &|_, _, _| true,
             update_scale: 1,
             threads: 1,
             fork: &inline_fork,
@@ -194,6 +196,7 @@ fn movement_shares_the_trackers_viewer_list() {
             chunk_pending: &|_, _| false,
             moved_viewers: &[],
             shown: &|_, _| None,
+            each_shown: &|_, _, _| true,
             update_scale: 1,
             threads: 1,
             fork: &inline_fork,
@@ -277,6 +280,7 @@ fn data_without_viewers_is_noted_as_sent() {
             chunk_pending: &pending,
             moved_viewers: &[],
             shown: &|_, _| None,
+            each_shown: &|_, _, _| true,
             update_scale: 1,
             threads: 1,
             fork: &inline_fork,
@@ -330,7 +334,11 @@ fn checks_by_groups_match_the_checks_of_each_pair() {
     grouped.0.group_from = 1;
     let mut single = (ChunkTracker::new(settings), SeenBy::default());
     single.0.group_from = usize::MAX;
-    for round in 0..40u16 {
+    let mut sight = Sight::default();
+    for round in 0..60u16 {
+        if round > 20 {
+            sight.change(&mut store, &ids[..180], 260, round);
+        }
         // Every other round only small steps: nearly every group stays as it was.
         for (n, &id) in ids.iter().enumerate() {
             let Some(mut e) = store.get_mut(id) else {
@@ -347,7 +355,6 @@ fn checks_by_groups_match_the_checks_of_each_pair() {
                 let odd = next(&mut seed);
                 e.set_flags(EntityFlags::SPECTATOR, odd < 0.02);
                 e.set_flags(EntityFlags::HIDDEN_BY_DEFAULT, (0.02..0.04).contains(&odd));
-                e.set_flags(EntityFlags::VIEW_FILTERED, (0.04..0.08).contains(&odd));
             }
         }
         let viewers: Vec<Viewer> = (0u16..)
@@ -379,7 +386,8 @@ fn checks_by_groups_match_the_checks_of_each_pair() {
                 viewers: &viewers,
                 chunk_pending: &pending,
                 moved_viewers: &moved,
-                shown: &|_, uuid| (uuid % 3 == 0).then_some(uuid % 2 == 0),
+                shown: &|player, uuid| sight.shown(player, uuid),
+                each_shown: &|player, most, each| sight.each(player, most, each),
                 update_scale: 1,
                 threads: 1,
                 fork: &inline_fork,
@@ -399,4 +407,211 @@ fn checks_by_groups_match_the_checks_of_each_pair() {
         assert!(texts[0] == texts[1], "round {round} differs");
         store.clear_changes();
     }
+}
+
+/// Chunks with many entities passed over as a whole give the messages of the checks of each
+/// pair, in their order: while displays rest, move, get hidden, leave and come back, and while
+/// players walk, teleport, leave, change their view and wait for chunks.
+#[test]
+fn dense_chunks_match_the_checks_of_each_pair() {
+    let settings =
+        TrackerSettings::new(4, 100, &WorldRules::for_profile(Profile::Balanced).tracking);
+    let mut store = EntityStore::new();
+    let mut seed = 31u64;
+    let place = |seed: &mut u64| {
+        let (x, z) = (next(seed) * 176.0 - 88.0, next(seed) * 176.0 - 88.0);
+        Vec3::new(x, 64.0, z)
+    };
+    let mut network = 0u16;
+    let mut spawn = |store: &mut EntityStore, pos| {
+        let kind = match network {
+            0..12 => ids::PLAYER,
+            n if n % 9 == 0 => ids::COW,
+            n if n % 9 == 1 => ids::ITEM_FRAME,
+            _ => ids::BLOCK_DISPLAY,
+        };
+        network += 1;
+        let n = network;
+        let new = NewEntity::new(kind, NetworkId(i32::from(n)), u128::from(n), pos);
+        store.spawn(new, |_| u32::from(n))
+    };
+    let mut ids: Vec<EntityId> = (0..1500)
+        .map(|_| spawn(&mut store, place(&mut seed)))
+        .collect();
+    let mut dense = (ChunkTracker::new(settings.clone()), SeenBy::default());
+    (dense.0.dense.from, dense.0.dense.viewers_from) = (1, 1);
+    let mut single = (ChunkTracker::new(settings), SeenBy::default());
+    single.0.dense.viewers_from = usize::MAX;
+    let (mut passed, mut passed_told, mut sent) = (0, 0, 0);
+    let mut sight = Sight::default();
+    for round in 0..140u16 {
+        if round > 30 {
+            sight.change(&mut store, &ids[..12], 1500, round);
+        }
+        // Two displays with the UUID of another one for a while.
+        for n in [20, 21] {
+            let uuid = match round {
+                100 => 900,
+                110 => 5000 + n as u128,
+                _ => break,
+            };
+            store.set_uuid(ids[n], uuid);
+        }
+        for (n, &id) in ids.iter().enumerate() {
+            let odd = next(&mut seed);
+            let Some(mut e) = store.get_mut(id) else {
+                continue;
+            };
+            let pos = e.as_ref().pos();
+            if n < 12 {
+                let mut step = || next(&mut seed) * 0.6 - 0.3;
+                e.set_pos(pos + Vec3::new(step(), 0.0, step()));
+                if odd < 0.05 {
+                    e.set_pos(place(&mut seed));
+                }
+            } else if round % 4 == 3 && odd < 0.02 {
+                let near = Vec3::new(pos.x + 1.5, pos.y, pos.z);
+                e.set_pos(if odd < 0.01 { near } else { place(&mut seed) });
+            } else if round > 50 && odd > 0.995 {
+                let hidden = e.as_ref().flags().contains(EntityFlags::HIDDEN_BY_DEFAULT);
+                e.set_flags(EntityFlags::HIDDEN_BY_DEFAULT, !hidden);
+            }
+        }
+        if round % 6 == 5 {
+            for _ in 0..8 {
+                let at = 12 + jump(next(&mut seed), ids.len() - 12);
+                store.despawn(ids.swap_remove(at));
+                ids.push(spawn(&mut store, place(&mut seed)));
+            }
+        }
+        let viewers: Vec<Viewer> = (0u16..)
+            .zip(&ids[..12])
+            .filter(|(n, _)| (n + round / 8) % 9 != 0)
+            .map(|(n, &entity)| {
+                let pos = store.get(entity).map_or(Vec3::ZERO, |e| e.pos());
+                let view_center =
+                    ChunkPos::new((pos.x.floor() as i32) >> 4, (pos.z.floor() as i32) >> 4);
+                Viewer {
+                    entity,
+                    view_center,
+                    view_distance: if (round / 10 + n) % 3 == 0 { 2 } else { 4 },
+                    sent_radius: if (round / 5 + n) % 4 == 0 { 1 } else { 6 },
+                }
+            })
+            .collect();
+        let pending = |player: EntityId, chunk: ChunkPos| {
+            (index(player) + chunk.x.unsigned_abs() + u32::from(round / 3)).is_multiple_of(4)
+        };
+        let mut texts = Vec::new();
+        for (tracker, seen) in [&mut dense, &mut single] {
+            let input = TrackerInput {
+                entities: &store,
+                viewers: &viewers,
+                chunk_pending: &pending,
+                moved_viewers: &ids[..12],
+                shown: &|player, uuid| sight.shown(player, uuid),
+                each_shown: &|player, most, each| sight.each(player, most, each),
+                update_scale: 1,
+                threads: 1,
+                fork: &inline_fork,
+            };
+            let mut out = TrackerOutput::default();
+            tracker.update(&input, seen, &mut out);
+            for state in tracker.viewers.iter().flatten() {
+                let (mut told, mut left) = (ToldSets::default(), Vec::new());
+                let (dense, by_chunk) = (&tracker.dense, &tracker.by_chunk);
+                let square = (state.square.unwrap(), tracker.radius);
+                let (tracked, told) = (&tracker.tracked, &mut told);
+                dense::candidates(
+                    &input,
+                    tracked,
+                    by_chunk,
+                    (dense.viewers_from == 1).then_some(dense),
+                    state,
+                    square,
+                    told,
+                    &mut left,
+                );
+                let skipped = tracker.entity_map.len() - left.len();
+                if state.filtered {
+                    passed_told += skipped;
+                } else {
+                    passed += skipped;
+                }
+            }
+            sent += out.messages().len();
+            tracker.send_changes(&input, seen, &mut out);
+            let lists: Vec<_> = out
+                .messages()
+                .iter()
+                .map(|m| out.viewers_of(m, seen).to_vec())
+                .collect();
+            texts.push(format!("{out:?} {lists:?}"));
+        }
+        assert!(texts[0] == texts[1], "round {round} differs");
+        store.clear_changes();
+    }
+    assert!(
+        passed > 100_000 && passed_told > 100_000 && sent > 10_000,
+        "{passed} {passed_told} {sent}"
+    );
+}
+
+/// What plugins told the players, by player and UUID.
+#[derive(Default)]
+struct Sight(std::collections::BTreeMap<(EntityId, u128), bool>);
+
+impl Sight {
+    /// Some of the players are told about some of the `uuids`: nothing, a few, many, or about
+    /// nearly all; in some rounds a plugin goes and takes back everything.
+    fn change(&mut self, store: &mut EntityStore, players: &[EntityId], uuids: usize, round: u16) {
+        let mut seed = u64::from(round) + 5;
+        if round % 20 == 19 {
+            self.0.clear();
+        }
+        for (n, &player) in players.iter().enumerate() {
+            let changes = match n % 6 {
+                0 => 0,
+                1 | 2 => 1,
+                3 => 3,
+                4 => 20,
+                _ => 300,
+            };
+            for _ in 0..changes {
+                let uuid = jump(next(&mut seed), uuids) as u128 + 1;
+                if next(&mut seed) < 0.3 {
+                    self.0.remove(&(player, uuid));
+                } else {
+                    self.0.insert((player, uuid), next(&mut seed) < 0.5);
+                }
+            }
+            if let Some(mut e) = store.get_mut(player) {
+                let told = self.of(player).next().is_some();
+                e.set_flags(EntityFlags::VIEW_FILTERED, told);
+            }
+        }
+    }
+
+    fn of(&self, player: EntityId) -> impl Iterator<Item = (u128, bool)> + '_ {
+        let all = self.0.range((player, 0)..=(player, u128::MAX));
+        all.map(|(&(_, uuid), &seen)| (uuid, seen))
+    }
+
+    fn shown(&self, player: EntityId, uuid: u128) -> Option<bool> {
+        self.0.get(&(player, uuid)).copied()
+    }
+
+    fn each(&self, player: EntityId, most: usize, each: &mut dyn FnMut(u128, bool)) -> bool {
+        let few = self.of(player).count() <= most;
+        self.of(player)
+            .filter(|_| few)
+            .for_each(|(uuid, seen)| each(uuid, seen));
+        few
+    }
+}
+
+/// An index below `len` from a number in `0..1`.
+#[allow(clippy::cast_sign_loss, reason = "the number is not negative")]
+fn jump(at: f64, len: usize) -> usize {
+    ((at * 1e6) as usize) % len
 }

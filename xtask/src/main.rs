@@ -413,7 +413,7 @@ pub const USAGE: &str = "usage:
                        [--join-rate <per s>] [--chat <s>] [--chat-mix]
                        [--view-distance <n>] [--release] [--no-deploy] [--no-gate]
                        [--limits 4c8g|10c8g|3c6g|2c4g|1c1g] [--rule <key>=<value>]...
-                       [--fresh-players] [--fresh-world] [--binary <file>]
+                       [--fresh-players] [--fresh-world] [--binary <file>] [--bedrock <n>|<n>%]
                        [--plugin <dir> [--plugin-set <toml line>]...]...
                        [--bukkit <jar>]... [--layer <dir>] [--scenario plugin-writes]
       Scaling benchmark: tools/loadbot bots against soulshale@30901 (deployed from this
@@ -445,6 +445,12 @@ pub const USAGE: &str = "usage:
       check). --rule sets a rule of soulshale.toml for
       the Soulshale instance of this run (e.g. performance.parallel-chunk-ticks.enabled=true);
       such runs are experiments: no regression check, not kept as a baseline.
+      --bedrock makes the first n bots, or n % of them, Bedrock players (the movements random,
+      still, straight and spread); it sets the rules they need. Steps with random and spread
+      also report what a join costs until every bot has its view: server CPU ms and KB per player.
+      --movement brawl builds a platform (use --fresh-world) and hands out weapons, armour and
+      food: many players who fight, build and use items in one place; also reports the CPU ms per
+      tick of each server thread and the mean RSS.
       --binary deploys that server binary instead of building one (before/after comparisons).
       --plugin installs a plugin folder on soulshale@30901 for the run and removes it
       afterwards: plugin.toml, the library it names (from the folder, or built from the
@@ -484,8 +490,8 @@ pub const USAGE: &str = "usage:
       redstone contraption (93 observer clocks); --small: a small survival server instead (one
       explorer, two survival players, no farm, no redstone). Measures --minutes (default 20): MSPT
       p50/p95/p99/max, TPS, RSS (per minute too), CPU, chunks/s and chunk wait of the bots.
-      Writes target/loadtest-weak/<time>/result.json and server.log (with the phase profile
-      of two minutes in the middle under server/profiles/). --prebuilt <dir> builds nothing:
+      Writes target/loadtest-weak/<time>/result.json and server.log (with a phase profile
+      of 30 seconds, taken after the measured minutes, under server/profiles/). --prebuilt <dir> builds nothing:
       it runs <dir>/soulshale (or --binary) and <dir>/loadbot, results under
       <dir>/loadtest-weak/ (a machine without the checkout). Memory gate: the run fails when
       the overworld's view distance never reached --expect-view-distance (memory pressure,
@@ -503,7 +509,8 @@ pub const USAGE: &str = "usage:
       with the same settings and a new world each (`soulshale-bench` on the benchmark server
       set by SOULSHALE_BENCH_HOST). Player load from tools/loadbot
       there; command-built scenarios (redstone, mobs, farm, crowd, monsters, villagers, mobs-far,
-      items, hoppers, TNT, fluids, light) use console commands and one observer bot. A server
+      items, hoppers, TNT, fluids, light) use console commands and one observer bot; the everyday-*
+      scenes (data packs, decorations, storage; Soulshale only, not in the report) use a data pack. A server
       that lacks a
       command is reported as n/a. Writes target/bench/<time>/results.json and keeps the raw
       results under /opt/soulshale/bench/suite on the test server; --publish also updates

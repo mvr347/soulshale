@@ -524,12 +524,23 @@ pub fn for_each_body(
     threshold: Option<usize>,
     mut f: impl FnMut(&[u8]) -> Result<bool>,
 ) -> Result<()> {
-    let mut decoder = FrameDecoder::new();
-    decoder.set_limits(Limits::PLAY);
-    decoder.set_compression(threshold.and_then(|t| i32::try_from(t).ok()).unwrap_or(-1));
-    decoder.push(frames);
-    while let Some(body) = decoder.next_frame()? {
-        if !f(body)? {
+    let mut r = Reader::new(frames);
+    let mut codec: Option<(Codec, Vec<u8>)> = None;
+    while r.remaining() > 0 {
+        let len = usize::try_from(r.varint()?).map_err(|_| Error::BadFrame("frame length"))?;
+        let mut frame = Reader::new(r.take(len)?);
+        let data_len = match threshold {
+            Some(_) => usize::try_from(frame.varint()?).map_err(|_| Error::BadFrame("length"))?,
+            None => 0,
+        };
+        let go_on = if data_len == 0 {
+            f(frame.rest())?
+        } else {
+            let (codec, body) = codec.get_or_insert_with(Default::default);
+            codec.decompress(frame.rest(), data_len, body)?;
+            f(body)?
+        };
+        if !go_on {
             break;
         }
     }
@@ -610,6 +621,23 @@ fn encode_frame_with(
         }
     }
     Ok(())
+}
+
+/// The length of [`small_frame`] for a body of `len` bytes.
+pub fn small_frame_len(len: usize, compression: bool) -> usize {
+    let len = len.saturating_add(usize::from(compression));
+    varint_len(i32::try_from(len).unwrap_or(i32::MAX)).saturating_add(len)
+}
+
+/// Appends the frame of a body that is far below the longest frame and, with `compression`, also
+/// below its threshold: what [`encode_frame`] makes of it, without a codec.
+pub fn small_frame(body: &[u8], compression: bool, out: &mut Vec<u8>) {
+    let len = body.len().saturating_add(usize::from(compression));
+    write_varint(out, i32::try_from(len).unwrap_or(i32::MAX));
+    if compression {
+        out.push(0);
+    }
+    out.extend_from_slice(body);
 }
 
 fn check_frame(len: usize) -> Result<()> {

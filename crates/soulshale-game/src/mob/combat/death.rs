@@ -310,7 +310,11 @@ pub(super) fn die(
     carried::clear(ents, env, target, carried);
     spawn_death_drops(env, victim_uuid, killer_uuid, pos, drops, experience);
     create_wither_rose(level, ents, env, cx, (target, pos), credit);
-    let victim = if ents.store.detached(target) {
+    let detached = ents.store.detached(target);
+    if !detached {
+        crate::mob::fam::brainy::goat::end_jump_pose(level, ents, target);
+    }
+    let victim = if detached {
         None
     } else {
         ents.store.get_mut(target)
@@ -769,16 +773,17 @@ pub(super) fn spawn_items(env: &mut Env<'_>, pos: Vec3, drops: Vec<ItemStack>) {
     for stack in drops {
         // `spawnAtLocation`: an item entity with the default random motion.
         let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
-        env.out.push(Effect::DropItem {
-            dropper: None,
-            random: item_random,
-            uuid,
-            pos,
-            velocity,
-            y_rot,
-            pickup_delay: 10,
-            stack,
-        });
+        env.out
+            .push(Effect::DropItem(Box::new(crate::output::ItemDrop {
+                dropper: None,
+                random: item_random,
+                uuid,
+                pos,
+                velocity,
+                y_rot,
+                pickup_delay: 10,
+                stack,
+            })));
     }
 }
 
@@ -843,16 +848,17 @@ pub fn create_wither_rose(
         return;
     };
     let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
-    env.out.push(Effect::DropItem {
-        dropper: None,
-        random: item_random,
-        uuid,
-        pos,
-        velocity,
-        y_rot,
-        pickup_delay: 0,
-        stack: ItemStack::new(item, 1),
-    });
+    env.out
+        .push(Effect::DropItem(Box::new(crate::output::ItemDrop {
+            dropper: None,
+            random: item_random,
+            uuid,
+            pos,
+            velocity,
+            y_rot,
+            pickup_delay: 0,
+            stack: ItemStack::new(item, 1),
+        })));
 }
 
 /// `ExperienceOrb.award`: the world splits `amount` into orbs from the [`Effect::Experience`].

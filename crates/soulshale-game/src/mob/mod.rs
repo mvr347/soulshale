@@ -42,8 +42,10 @@ pub(crate) mod path;
 pub(crate) use crate::physics;
 pub(crate) mod projectile;
 pub(crate) mod randompos;
+pub(crate) mod resize;
 pub(crate) mod spawn;
 pub(crate) mod spawn_modifiers;
+pub(crate) mod stand_rest;
 pub(crate) mod state_modifiers;
 pub(crate) mod steps;
 pub(crate) mod structures;
@@ -115,7 +117,7 @@ pub use crowds::{rest as crowd_rest, stands_free as crowd_stands_free};
 pub use entity_nbt::{
     get_float as nbt_get_float, get_int as nbt_get_int, last_hurt_by_mob_uuid, load_base,
     load_persistent, modifier_tag as nbt_modifier, motion as nbt_motion, rotation as nbt_rotation,
-    save_full as nbt_save_full, vec3 as nbt_vec3,
+    save_full as nbt_save_full, save_keys as nbt_save_keys, vec3 as nbt_vec3,
 };
 pub use equipment::{save_equipment, tracking_update};
 pub use fam::brainy::armadillo::{is_scared as armadillo_is_scared, roll_out, roll_up};
@@ -213,6 +215,7 @@ pub use spawn::{
     due_categories, install_table, prepare_mob, spawn_generation_animals, tick as spawn_tick,
     tick_tiled,
 };
+pub use stand_rest::{forget_blocks_around, is_still, tick_resting_stand};
 pub use state_modifiers::SPRINTING;
 pub use structures::{StructureIndex, chunk_structures};
 pub use tame::{
@@ -840,17 +843,19 @@ pub fn eye_height(mob: &MobData) -> f64 {
 }
 
 fn unscaled_eye_height(mob: &MobData) -> f64 {
-    if let Some(eye) = fam::mount::camel::eye_height(mob) {
+    let own = fam::mount::camel::eye_height(mob).or_else(|| fam::brainy::sniffer::eye_height(mob));
+    if let Some(eye) = own {
         return f64::from(eye);
     }
+    let pose_scale = fam::brainy::goat::pose_scale(mob).unwrap_or(1.0);
     if mob.baby
         && let Some((_, _, eye)) = kinds::baby_dimensions(mob.kind)
     {
-        return f64::from(eye);
+        return f64::from(eye * pose_scale);
     }
     let info = mob.kind.type_id().info();
     let scale = fam::size_scale(mob).unwrap_or(if mob.baby { 0.5 } else { 1.0 });
-    f64::from(info.eye_height * scale)
+    f64::from(info.eye_height * scale * pose_scale)
 }
 
 /// Adds a mob to the entities (`addFreshEntity` without `finalizeSpawn`).
@@ -1051,6 +1056,7 @@ fn tick_inner(
         return;
     }
     nav::take_moved_path(&mut t);
+    let before = stand_rest::Before::of(&t);
     // `commonTick`.
     let m = t.mob();
     if m.invulnerable_time > 0 {
@@ -1079,6 +1085,7 @@ fn tick_inner(
             t.mob().y_body_rot = body;
         }
     }
+    before.after(&mut t);
 }
 
 /// Whether mobs of `kind` are `PathfinderMob`s (every mob but the ghast, the slimes and

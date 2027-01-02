@@ -37,20 +37,24 @@ use serde_json::{Value, json};
 
 use crate::Result;
 pub(crate) use bukkit::Bukkit;
+use command::{command_latency, slow_commands};
 pub(crate) use cpu_loss::note as cpu_loss_note;
 pub(crate) use hardware::{count_cpus, hardware, set_bot_cpus};
 pub(crate) use load::{load_sample, load_window};
 pub(crate) use lock::{LOCK_HELD, Lock, overview as lock_overview};
 use plugins::{library_file, package_name, stage_plugin};
 use target_run::{prepare_and_ramp, run_settings, stop_target};
-pub(crate) use validity::{BOTS_SATURATED_PERCENT, max_players_under, step_invalid};
+pub(crate) use validity::{BOTS_SATURATED_PERCENT, max_players_under, server_limit, step_invalid};
 
+mod arena;
 mod bots;
 mod bukkit;
 mod charts;
 mod chunk_work;
+mod command;
 mod cpu_loss;
 mod hardware;
+mod joins;
 mod load;
 mod lock;
 mod monitor;
@@ -164,6 +168,8 @@ pub(crate) struct Options {
     pub(crate) plugins: Vec<PluginSpec>,
     /// Bukkit plugins (and a layer build) installed on `soulshale@30901` for the run.
     pub(crate) bukkit: bukkit::Bukkit,
+    /// Which bots are Bedrock players (the load bot's `--bedrock`).
+    pub(crate) bedrock: Option<String>,
     /// Delete the saved players of `soulshale@30901` first, so the bots start at the spawn.
     pub(crate) fresh_players: bool,
     /// Delete the server's world first (`soulshale-bench reset`): a new world, the shared seed.
@@ -208,6 +214,7 @@ fn parse(args: &[&str]) -> Result<Options> {
         binary: None,
         plugins: Vec::new(),
         bukkit: bukkit::Bukkit::default(),
+        bedrock: None,
         fresh_players: false,
         fresh_world: false,
         rules: Vec::new(),
@@ -260,6 +267,7 @@ fn parse(args: &[&str]) -> Result<Options> {
             }
             "--release" => o.profile = "release",
             "--limits" => value()?.clone_into(&mut o.limits),
+            "--bedrock" => o.bedrock = Some(value()?.to_owned()),
             "--fresh-players" => o.fresh_players = true,
             "--fresh-world" => o.fresh_world = true,
             "--binary" => o.binary = Some(PathBuf::from(value()?)),
@@ -299,6 +307,7 @@ fn parse(args: &[&str]) -> Result<Options> {
     }
     let rules = o.bukkit.check()?;
     o.rules.splice(0..0, rules);
+    joins::bedrock_rules(&mut o)?;
     if o.steps.is_empty() || o.steps.windows(2).any(|w| w[0] > w[1]) {
         return Err("--steps must not decrease".into());
     }
@@ -376,11 +385,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
     let mut specs = o.movements.clone();
     specs.dedup();
     for spec in &specs {
-        crate::devenv::run(Command::new(bin_dir.join("loadbot")).args([
-            "--movement",
-            spec,
-            "--check",
-        ]))?;
+        crate::devenv::run(
+            Command::new(bin_dir.join("loadbot"))
+                .args(["--movement", spec, "--check"])
+                .args(joins::bedrock_args(&o)),
+        )?;
     }
     let commit = git(root, &["rev-parse", "--short=12", "HEAD"])?;
     let dirty = !git(root, &["status", "--porcelain", "--untracked-files=no"])?.is_empty();
@@ -515,17 +524,6 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
     } else {
         Err(failures.join("\n"))
     }
-}
-
-/// Folia's tick threads (`threaded-regions.threads`): half the CPUs of the hardware profile,
-/// the other half for chunk workers, network and GC (its own default is 1 on 4 CPUs).
-fn folia_threads(limits: &Result<Value>) -> u64 {
-    let cpus = limits
-        .as_ref()
-        .ok()
-        .and_then(|l| l["cpus"].as_u64())
-        .unwrap_or(4);
-    (cpus / 2).max(1)
 }
 
 /// `cargo xtask loadtest report <run.json>...`: the Markdown table and chart of earlier runs,
@@ -747,6 +745,7 @@ impl Session {
                 &o.view_distance.to_string(),
             ])
             .args(o.chat_mix.then_some("--chat-mix"))
+            .args(joins::bedrock_args(o))
             .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -822,6 +821,10 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
             }
             session.bot(&format!("movement {spec}"))?;
         }
+        let arena = spec == arena::MOVEMENT;
+        if arena {
+            arena::prepare(session)?;
+        }
         if let Some((per_s, logins)) = rate {
             session.bot(&format!("rate {per_s} {logins}"))?;
         }
@@ -832,16 +835,22 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
         let waits = o.whole_view && whole_view::comes_to_rest(spec);
         let whole = if waits {
             let max = whole_view::WHOLE_VIEW_MAX;
-            session.wait_view(n, ramp_end, max, spec == "random")?
+            session.wait_view(n, ramp_end, max, !spec.starts_with("spread"))?
         } else {
             None
         };
+        if arena {
+            arena::begin(session, n)?;
+        }
         std::thread::sleep(o.settle);
         let chunks_start = chunk_work::now(&session.host, session.target, session.now());
         let plugin_start = bukkit::session_stats(o, session);
+        let threads = || arena.then(|| arena::threads(&session.host, session.target));
+        let threads_start = threads().flatten();
         let hold_start = session.now();
         std::thread::sleep(o.hold);
         let hold_end = session.now();
+        let threads_end = threads().flatten();
         let plugin_end = bukkit::session_stats(o, session);
         let chunks_end = chunk_work::now(&session.host, session.target, session.now());
         let mut step = {
@@ -854,6 +863,12 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
             }
             step
         };
+        if let (Some(a), Some(b)) = (&threads_start, &threads_end) {
+            let hz = session.data.lock().map_err(|_| "poisoned")?.clock_ticks;
+            let ticks = step["mspt"]["ticks"].as_u64().unwrap_or(0);
+            step["server"]["thread_ms_per_tick"] = arena::per_tick(a, b, hz, ticks);
+            step["server"]["tps"] = round(Some(ticks as f64 / (hold_end - hold_start)));
+        }
         if let (Some(a), Some(b)) = (&chunks_start, &chunks_end) {
             step["server"]["chunk_work"] = chunk_work::step(a, b);
             let d = session.data.lock().map_err(|_| "poisoned")?;
@@ -868,6 +883,9 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
         if waits {
             step["whole_view"] = json!(whole.is_some());
             step["whole_view_s"] = round(whole);
+            let loaded = whole.map(|s| ramp_end + s);
+            let d = session.data.lock().map_err(|_| "poisoned")?;
+            step["join"] = loaded.map_or(Value::Null, |at| joins::cost(&d, ramp_start, at));
         }
         step["ramp_s"] = round(Some(ramp_end - ramp_start));
         // The most bots online at any time of the step: what a step that broke off reached
@@ -935,54 +953,6 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
     Ok(steps)
 }
 
-/// How long the server took to answer a console command (`tick query`) under the step's load:
-/// `{seconds}`, or `{error}` when it did not answer within [`COMMAND_TIMEOUT_S`]. Soulshale's
-/// through its console (the answer's log line), the references' through RCON; the proxies and
-/// Pumpkin are not asked.
-fn command_latency(host: &str, target: Target) -> Value {
-    let regex = match target {
-        Target::Paper | Target::Vanilla | Target::Folia => "-",
-        // The translation key, or its English text when the server has the language data.
-        Target::Soulshale => "commands.tick.status|commands.tick.query|Target tick rate: ",
-        Target::Velocity | Target::SoulshaleProxy => return Value::Null,
-    };
-    let timeout = COMMAND_TIMEOUT_S.to_string();
-    match bench_json(
-        host,
-        &["timed", target.name(), &timeout, regex, "tick", "query"],
-    ) {
-        Ok(v) => json!({ "seconds": round(v["seconds"].as_f64()) }),
-        Err(e) => json!({ "error": e }),
-    }
-}
-
-/// The steps of `run` whose console command took longer than [`COMMAND_MAX_S`] or got no
-/// answer: admin commands have to stay usable under any load.
-fn slow_commands(run: &Value) -> Vec<String> {
-    let server = run["server"].as_str().unwrap_or_default();
-    let empty = Vec::new();
-    run["steps"]
-        .as_array()
-        .unwrap_or(&empty)
-        .iter()
-        .filter_map(|step| {
-            let command = &step["command"];
-            let problem = match command["seconds"].as_f64() {
-                Some(s) if s <= COMMAND_MAX_S => return None,
-                Some(s) => format!("took {s} s (at most {COMMAND_MAX_S} s)"),
-                None => format!(
-                    "got no answer: {}",
-                    command["error"].as_str().unwrap_or("not measured")
-                ),
-            };
-            Some(format!(
-                "{server} at {} players: the console command `tick query` {problem}",
-                step["target"]
-            ))
-        })
-        .collect()
-}
-
 /// The metrics of one step: server values over the hold window, join latencies over the
 /// whole step.
 fn aggregate(
@@ -1008,6 +978,7 @@ fn aggregate(
         (dt > 0.0).then(|| last.1[i].saturating_sub(first.1[i]) as f64 / dt * scale)
     };
     let rss_kib = stats.iter().map(|s| s.1[0]).max().unwrap_or(0);
+    let rss_mean = mean(&stats.iter().map(|s| s.1[0] as f64).collect::<Vec<_>>());
 
     let mspt = mspt::mspt(d, target, from, to);
 
@@ -1071,6 +1042,7 @@ fn aggregate(
         "mspt": mspt,
         "server": {
             "rss_mib": round(Some(rss_kib as f64 / 1024.0)),
+            "rss_mean_mib": round(rss_mean.map(|kib| kib / 1024.0)),
             "rss_per_player_kib": round((players > 0).then(|| rss_kib as f64 / players as f64)),
             "cpu_percent": round(rate(1, 100.0 / d.clock_ticks as f64)),
             // The bots connect over loopback, which the host counters (`S` lines) leave

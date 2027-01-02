@@ -30,6 +30,7 @@ use soulshale_abi::{self as abi, EventHeader};
 mod batched;
 mod chat;
 mod click;
+mod command_message;
 mod log_line;
 mod packs;
 #[rustfmt::skip]
@@ -46,6 +47,7 @@ mod structures;
 
 pub use batched::Batched;
 pub use chat::{ChatRender, ChatRenderFn};
+pub use command_message::{MessageCommand, MessageRecipients};
 pub use kinds::*;
 pub use kinds_block::*;
 pub use kinds_world::*;
@@ -93,7 +95,8 @@ pub trait Event<'a>: Sized {
         self.header().cancelled != 0
     }
 
-    /// Cancels it (where its kind is cancellable).
+    /// Cancels it (where its kind is cancellable). Views of events that can never be cancelled
+    /// have a deprecated `cancel` and `set_cancelled` of their own, so the compiler warns.
     fn cancel(&mut self) {
         self.set_cancelled(true);
     }

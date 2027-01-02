@@ -12,6 +12,7 @@ use soulshale_chunk::slots::{
 };
 
 use crate::chunks::{ChunkSettings, ChunkSlots, Chunks, Executor};
+use crate::ticks::TickPriority;
 
 /// Empty chunks, every step a no-op.
 pub(super) struct Blank(pub(super) WorldInfo);
@@ -715,7 +716,7 @@ fn a_save_with_light_waits_for_it_without_blocking() {
     change(&mut chunks);
     let before = chunks.relights().computed;
     let (done, saved) = std::sync::mpsc::channel();
-    chunks.save_with_light();
+    chunks.save_with_light(false);
     chunks.when_saved(Box::new(move |ok| done.send(ok).unwrap()));
     chunks.autosave_step(second);
     let left: Vec<ChunkPos> = chunks
@@ -773,7 +774,7 @@ fn a_save_that_waits_for_light_takes_unfinished_chunks_last() {
     chunks.relight.push(pos, BlockPos::new(1, 1, 1));
     let unfinished = unfinished(&chunks);
     let (done, saved) = std::sync::mpsc::channel();
-    chunks.save_with_light();
+    chunks.save_with_light(false);
     chunks.when_saved(Box::new(move |ok| done.send(ok).unwrap()));
     let second = std::time::Duration::from_secs(1);
     chunks.autosave_step(second);
@@ -800,6 +801,145 @@ fn a_save_that_waits_for_light_takes_unfinished_chunks_last() {
             .is_some_and(super::system::ProtoHolder::unsaved)
     };
     assert!(unfinished.iter().all(stored));
+}
+
+/// The round of a `save-all flush` with a joint save point after it leaves the chunks to that
+/// point whose ticks are about to run: each chunk is handed to storage once, as it is at the
+/// point. Without one after it the round takes all of them, and so does the next one should the
+/// point never come.
+#[test]
+fn a_save_writes_chunks_with_due_ticks_once() {
+    let second = std::time::Duration::from_secs(1);
+    let (mut chunks, pool) = world();
+    chunks.add_ticket(ChunkPos::new(0, 0), 29);
+    chunks.add_simulation_ticket(ChunkPos::new(0, 0), 29);
+    settle(&mut chunks, &pool, -1..=1, -1..=1);
+    while chunks.steps_in_flight() {
+        pool.run(usize::MAX);
+        chunks.tick();
+    }
+    let all: Vec<ChunkPos> = (-1..=1).map(|x| ChunkPos::new(x, 0)).collect();
+    for &pos in &all {
+        chunks.set_entities_loaded(pos, true);
+        assert!(chunks.is_block_ticking(pos));
+    }
+    let at = |pos: ChunkPos| BlockPos::new(pos.x * 16, 1, 0);
+    let finish = |chunks: &mut Chunks| {
+        for _ in 0..10 {
+            pool.run(usize::MAX);
+            chunks.autosave_step(second);
+            chunks.tick();
+        }
+        assert!(!chunks.save_round_running());
+    };
+    let saved = |chunks: &mut Chunks| {
+        let mut saved = chunks.track_saved(true).unwrap_or_default();
+        saved.retain(|pos| all.contains(pos));
+        saved.sort_unstable_by_key(|pos| pos.x);
+        saved
+    };
+    chunks.save_with_light(false);
+    finish(&mut chunks);
+    saved(&mut chunks);
+
+    // Due soon, due much later, and no tick but another change.
+    let change = |chunks: &mut Chunks| {
+        let (min, max) = (BlockPos::new(-16, 0, 0), BlockPos::new(31, 15, 15));
+        chunks.fluid_ticks.clear_area(min, max);
+        chunks.schedule_fluid_tick(at(all[0]), 1, 5, TickPriority::NORMAL);
+        chunks.schedule_fluid_tick(at(all[1]), 1, 5000, TickPriority::NORMAL);
+        chunks.set_inhabited_time(all[2], 7);
+    };
+    change(&mut chunks);
+    chunks.save_with_light(true);
+    finish(&mut chunks);
+    assert_eq!(saved(&mut chunks), all[1..]);
+    assert!(chunks.holders.get(&all[0]).unwrap().unsaved() && chunks.save_state().0 > 0);
+    chunks.begin_group(&|n, job| (0..n).for_each(job));
+    assert_eq!(saved(&mut chunks), all[..1]);
+    chunks.finish_group();
+    finish(&mut chunks);
+    assert!(
+        all.iter()
+            .all(|pos| !chunks.holders.get(pos).unwrap().unsaved())
+    );
+
+    for point_follows in [false, true] {
+        change(&mut chunks);
+        chunks.save_with_light(point_follows);
+        finish(&mut chunks);
+        if point_follows {
+            assert_eq!(saved(&mut chunks), all[1..]);
+            chunks.start_save_round(None);
+            finish(&mut chunks);
+            assert_eq!(saved(&mut chunks), all[..1]);
+        } else {
+            assert_eq!(saved(&mut chunks), all);
+        }
+    }
+}
+
+/// The rounds ahead of a joint save point take a chunk with a clock in it once, then again in the
+/// last of them, so the point captures no more than what changed since. Every version is in the
+/// point, also without that last round, and the next point starts over.
+#[test]
+fn a_clock_is_saved_once_before_the_last_round_ahead_of_a_save_point() {
+    let second = std::time::Duration::from_secs(1);
+    let (mut chunks, pool) = world();
+    chunks.add_ticket(ChunkPos::new(0, 0), 29);
+    settle(&mut chunks, &pool, -1..=1, -1..=1);
+    while chunks.steps_in_flight() {
+        pool.run(usize::MAX);
+        chunks.tick();
+    }
+    let (clock, still) = (ChunkPos::new(0, 0), ChunkPos::new(1, 0));
+    let saved = |chunks: &mut Chunks| {
+        let mut saved = chunks.track_saved(true).unwrap_or_default();
+        saved.retain(|pos| [clock, still].contains(pos));
+        saved
+    };
+    let point = |chunks: &mut Chunks| {
+        chunks.begin_group(&|n, job| (0..n).for_each(job));
+        let taken = saved(chunks);
+        assert!(!chunks.holders.get(&clock).unwrap().unsaved());
+        chunks.finish_group();
+        pool.run(usize::MAX);
+        chunks.tick();
+        taken
+    };
+    let mut pulses = 0;
+    let mut pulse = |chunks: &mut Chunks| {
+        pulses += 1;
+        let at = BlockPos::new(pulses % 16, 1 + pulses / 16, 0);
+        chunks.schedule_block_tick(at, 1, 2, TickPriority::NORMAL);
+    };
+    let mut round = |chunks: &mut Chunks, last: bool| {
+        pulse(chunks);
+        chunks.start_save_round_full_first(last);
+        for _ in 0..3 {
+            chunks.autosave_step(second);
+            pool.run(usize::MAX);
+            chunks.tick();
+        }
+        assert!(!chunks.save_round_running());
+        saved(chunks)
+    };
+    saved(&mut chunks);
+    point(&mut chunks);
+    for last_round in [true, false, true] {
+        assert!(chunks.set_inhabited_time(still, 7));
+        assert_eq!(round(&mut chunks, false).len(), 2);
+        for _ in 0..4 {
+            assert_eq!(round(&mut chunks, false), []);
+            assert!(chunks.holders.get(&clock).unwrap().unsaved() && chunks.save_state().0 > 0);
+        }
+        if last_round {
+            assert_eq!(round(&mut chunks, true), [clock]);
+            assert_eq!(point(&mut chunks), []);
+        } else {
+            assert_eq!(point(&mut chunks), [clock]);
+        }
+    }
 }
 
 /// Empty chunks that note the order of their features steps.

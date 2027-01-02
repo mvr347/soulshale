@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use soulshale_game::player::{Ended, PacketSink};
 use soulshale_net::{Cut, Injector, Latency, Outbound};
-use soulshale_protocol::SharedPacket;
 use soulshale_protocol::frame::for_each_body;
 use soulshale_protocol::packets::play::clientbound::Disconnect;
 use soulshale_protocol::tap::{BatchMark, packet_id};
 use soulshale_protocol::text::Component;
+use soulshale_protocol::{SharedGroup, SharedPacket};
 
 /// A network connection as the game's packet sink.
 pub(crate) struct NetSink {
@@ -88,6 +88,16 @@ impl PacketSink for NetSink {
         self.out.send_shared(packet)
     }
 
+    fn send_group(&self, group: &Arc<SharedGroup>) -> bool {
+        if !self.playing.load(AtomicOrdering::Acquire) {
+            return !self.out.is_closed();
+        }
+        if cfg!(debug_assertions) && !group.packets().iter().all(|p| self_check(p.body())) {
+            return group.packets().iter().all(|p| self.send_shared(p));
+        }
+        self.out.send_group(group)
+    }
+
     fn send_batch(&self, frames: Vec<u8>, threshold: Option<usize>, mark: BatchMark) -> bool {
         if !self.playing.load(AtomicOrdering::Acquire) {
             return !self.out.is_closed();
@@ -111,6 +121,25 @@ impl PacketSink for NetSink {
             }
         }
         self.out.send_batch(frames, threshold, mark)
+    }
+
+    fn send_small_frames(&self, frames: &[u8], packets: u32, threshold: Option<usize>) -> bool {
+        if !self.playing.load(AtomicOrdering::Acquire) {
+            return true;
+        }
+        if cfg!(debug_assertions) {
+            let mut valid = true;
+            let _ = for_each_body(frames, threshold, |body| {
+                valid = self_check(body);
+                Ok(valid)
+            });
+            if !valid {
+                return false;
+            }
+        }
+        self.out
+            .send_small_frames(frames, packets, threshold)
+            .is_some()
     }
 
     fn is_congested(&self) -> bool {

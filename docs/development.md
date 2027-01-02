@@ -248,6 +248,17 @@ the change three ways, each with its 95 % interval:
 | at equal chunk data | The same with the MiB of loaded chunk data taken out (analysis of covariance); usually the most exact from three rounds on, wide with two |
 | at equal chunk count | The same with the number of loaded chunks taken out; for changes to how chunks are stored, which the column before leaves out |
 
+`cargo xtask loadtest --bedrock 100` (or `--bedrock 25%`) makes bots Bedrock players; it also works after
+the `--` of `ab`. They know the movements `random`, `still`, `straight` and `spread`. Steps with `random` and
+`spread` also show what a join costs until every bot has all the chunks of its view: processor time and KB
+per player, and the highest RSS until then. Let Bedrock bots join slowly (`--join-rate 6`): they
+decompress everything they get, and bots that are too busy to answer get their data twice.
+
+`cargo xtask ab <A> <B> -- loadtest --movement brawl --steps 250,500 --settle 20 --fresh-world
+--fresh-players` measures a crowd: the bots fight, build, throw potions and change armour on one
+platform. It also shows the processor time per tick of the network thread and the world thread, and
+the mean memory of the window. The bots need two free cores for 500 players.
+
 On a virtual machine the host can take CPU time away for a few seconds, which makes ticks longer.
 `loadtest`, `bench` and `ab` watch this every second: a measurement window with seconds that lost
 more than 5 % of the CPU time is marked (`cpu_loss` next to its tick times), with the p99 and the
@@ -279,6 +290,32 @@ reads them from there). Nobody copies numbers by hand:
 | `benchmarks/results/latest.json` | The newest result of every scenario (each with its own date and commit). `software` of a server's result names what ran: `version` and `commit` of Soulshale, `version` of Vanilla, `version`, `build` and `channel` of Paper. |
 | `benchmarks/results/history.json` | One line per run: the numbers the regression check compares. |
 | `benchmarks/results/runs/<time>.json` | Every published run as measured, one line per scenario. |
+
+**Everyday scenes.** The `everyday-*` scenarios are short scenes (20 s measured, about 50 s each)
+of what players, plugins and data packs do on real servers. They run on Soulshale's `balanced`
+profile only, every night, and watch its own speed. They are no comparison with other servers, so
+`benchmarks/README.md` leaves them out; their values are in the JSON files like all others, and
+`benchmarks/gate.toml` holds their shared limits under `everyday`. Each one records the mean, the
+median, p95 and the longest tick, the CPU and the RAM of the server.
+
+| Scenario | Why it is measured |
+|---|---|
+| `everyday-armor-stands` | Decorated worlds and shops hold thousands of armor stands. They once cost more than half of the tick while nothing moved. |
+| `everyday-signs-and-maps` | Walls of signs and map art are in nearly every spawn and have to cost next to nothing at rest. |
+| `everyday-displays` | Holograms and decorations of plugins are display entities, which every player nearby tracks. |
+| `everyday-action-bars` | Many plugins and data packs send each player an own action bar in every tick. |
+| `everyday-sidebar` | Scoreboards, team suffixes and boss bars change all the time on most servers and cost network threads, not only the tick. |
+| `everyday-pack-execute` | Large data packs run hundreds of `execute` commands per tick. |
+| `everyday-inventory-commands` | Packs that count, take and give items for every player were the most expensive scene of all when they were first measured. |
+| `everyday-nbt-selectors` | Selectors with `nbt=` have to read whole entities; packs use them in every tick. |
+| `everyday-command-blocks` | Adventure maps and lobbies use repeating and chain command blocks, a path of their own beside functions. |
+| `everyday-resting-hoppers` | Most hoppers of a base have nothing to do. `hoppers` measures only busy ones. |
+| `everyday-item-sorter` | The storage hall players really build: filters, comparators and chests, a part at work and the rest waiting. |
+| `everyday-crafters` | Automatic crafting combines redstone, recipes and dropped items; no other scenario has crafters. |
+| `everyday-water-release` | Much water at once once stopped the server for over 100 ms. `fluids` has only 32 sources; here the longest tick counts. |
+| `everyday-builders` | The only scenario whose players place and break blocks. |
+
+Add a scene in `xtask/src/bench/everyday.rs` and to this table.
 
 Values that a server cannot measure are marked n/a (with the reason), broken runs error and
 servers that did not reach the load failed; nothing is filled in. A change counts as a
@@ -499,9 +536,24 @@ the scene, the tick, what differs and both values; the whole state of that tick 
 | `<scene>...` | Only these scenes (`crates/soulshale-test/src/same/scenes.rs`) |
 | `--profile <name,...>` | Profiles to run every scene in (default `vanilla,balanced`) |
 | `--threads <n>` | Threads of the tick phases (default 4) |
-| `--jobs <n>` | Scenes at a time (default half of the CPUs) |
+| `--jobs <n>` | Scenes at a time (default half of the CPUs, all of them when every run of A is recorded) |
 | `--runs <n>` | Every scene n times |
 | `--scenarios` | The parity scenarios of this checkout instead of the scenes, each with its own profile; `<scene>` is then a part of their names |
+| `--fresh` | Run A again although it is recorded |
+
+The scenes that differed in the last comparison of this checkout run first, then the longest.
+
+A complete run of A is recorded in `<cache>/same-recordings/` (see [Vanilla data](#vanilla-data)
+for `<cache>`), and the next comparison with the same base revision runs only B. A recording counts
+only for the same recorder program, scene file, data packs, snapshots, profile, threads and
+`SOULSHALE_*` variables; a damaged one is an error that names the file. In every comparison that
+uses recordings, A runs the shortest recorded scene again and has to repeat it. `--runs` and the
+comparison of a revision with itself ask whether runs repeat themselves and always run both sides;
+a file or `.` as A is never recorded. The recordings used last stay, up to 1 GiB
+(`SOULSHALE_RECORDINGS_MB`).
+
+Where the command `soulshale-bin` offers recorders, each commit's recorder is built once for all
+checkouts of the machine.
 
 Compared in every dimension and loaded chunk: blocks, light, scheduled ticks in the order they
 run, block entities, entities in the order they tick (position, motion, saved data, goals, path,

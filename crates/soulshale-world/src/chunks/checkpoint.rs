@@ -67,9 +67,10 @@ impl Chunks {
 
     /// [`Chunks::start_save_round`] ahead of a joint save point: the changed full chunks are
     /// captured first, ahead of chunks still being generated, which the point leaves to a
-    /// later round anyway ([`Chunks::begin_group`]); the point then captures fewer.
-    pub fn start_save_round_full_first(&mut self) {
-        if self.changed.is_empty() {
+    /// later round anyway ([`Chunks::begin_group`]); the point then captures fewer. Before the
+    /// `last` round ahead of the point a chunk is captured once ([`Chunks::waits_for_last`]).
+    pub fn start_save_round_full_first(&mut self, last: bool) {
+        if self.changed.is_empty() && self.save.waiting() == 0 {
             return;
         }
         let holders = &self.holders;
@@ -77,7 +78,7 @@ impl Chunks {
             .changed
             .drain(..)
             .partition(|pos| holders.contains_key(pos));
-        let retry = self.save.start_round_first(full, rest);
+        let retry = self.save.start_round_first(full, rest, last);
         self.retry_unloaded(retry);
     }
 
@@ -100,9 +101,12 @@ impl Chunks {
     /// computed and applied, which the ticks do not wait for, the others at once. The round takes
     /// up to half of each tick's remaining time and at least [`PROMPT_TIME`], as somebody waits
     /// for it.
-    pub fn save_with_light(&mut self) {
+    /// `cut_follows`: the caller takes a joint save point ([`Chunks::begin_group`]) once the round
+    /// is done, and the save is done with it. The round leaves the chunks to it that change until
+    /// then anyway ([`Chunks::ticks_soon`]), so that they are written once.
+    pub fn save_with_light(&mut self, cut_follows: bool) {
         self.start_save_round(None);
-        self.save.hurry();
+        self.save.hurry(cut_follows);
         self.with_system(|system, world| {
             system.await_light(&world.relight);
             world.save.await_light(!system.awaited_light_applied());
@@ -204,6 +208,10 @@ impl Chunks {
                 // A chunk still being generated would be written once more at the round's end.
                 if !lit && (system.awaited_light_reaches(pos) || system.goes_on(pos)) {
                     unlit.push(pos);
+                } else if (self.save.cut_follows() && self.ticks_soon(pos))
+                    || self.waits_for_last(pos)
+                {
+                    self.save.leave_for_later(pos);
                 } else if let Some(chunk) = self.capture(pos, system) {
                     batch.push(chunk);
                     captured += 1;
@@ -220,6 +228,25 @@ impl Chunks {
             self.save.put_back(unlit);
         }
         self.save.seal(self.tick);
+    }
+
+    /// Whether an unsaved full chunk has a scheduled tick about to run, which changes it: water
+    /// and lava of new terrain flow for many ticks.
+    fn ticks_soon(&self, pos: ChunkPos) -> bool {
+        let soon = self.game_time.saturating_add(ROUND_TICKS);
+        (self.holders.get(&pos)).is_some_and(Holder::unsaved)
+            && (self.fluid_ticks.due_by(pos, soon) || self.block_ticks.due_by(pos, soon))
+            && tick_check(&self.holders, &self.simulation, pos)
+    }
+
+    /// Whether a round ahead of a joint save point leaves a chunk to the last round before the
+    /// point: the point has a version of it already, which is not on the disk before the point
+    /// either, and a chunk with a clock or flowing water in it changes again after every round.
+    fn waits_for_last(&self, pos: ChunkPos) -> bool {
+        self.save.more_rounds_follow()
+            && self.save.waiting() < MAX_WAITING
+            && (self.holders.get(&pos))
+                .is_some_and(|holder| holder.unsaved() && holder.saved_for == self.save.next_cut())
     }
 
     /// Frees what can be built again: the generator's tables ([`ChunkGenerator::release_memory`],
@@ -367,6 +394,7 @@ impl Chunks {
             }
         });
         self.save.submit(&captured, true);
+        self.save.cut_taken();
         self.wait_until(|chunks, _| chunks.save.is_idle());
         self.save.finish_cut(self.tick);
     }
@@ -404,6 +432,7 @@ impl Chunks {
             }
         });
         self.save.submit_group(&captured);
+        self.save.cut_taken();
     }
 
     /// Commits the round of [`Chunks::begin_group`] once the fence is held, then starts a
@@ -478,7 +507,7 @@ impl Chunks {
     /// captured too with `round`, else their changes are dropped.
     pub fn settle_saves(&mut self, round: bool) {
         self.wait_for_fence();
-        if self.save.outstanding() {
+        if self.save.outstanding() || self.save.waiting() > 0 {
             self.while_blocked(|chunks| chunks.write_outstanding(round));
         }
     }
@@ -573,6 +602,15 @@ const LIGHT_WAIT: Duration = Duration::from_secs(2);
 /// The least time a round somebody waits for takes of a tick, also of one that is late: with
 /// [`PROMPT_CHUNKS`] alone, saving many chunks on a busy server took dozens of ticks.
 const PROMPT_TIME: Duration = Duration::from_millis(5);
+
+/// Game ticks a round somebody waits for takes at most for a few thousand chunks
+/// ([`Chunks::ticks_soon`]).
+const ROUND_TICKS: i64 = 40;
+
+/// Chunks that wait at most for the last round before a joint save point
+/// ([`Chunks::waits_for_last`]). Where the ticks leave that round no time the point captures them,
+/// which takes about a millisecond for so many.
+const MAX_WAITING: usize = 512;
 
 /// Chunks a round somebody waits for captures per tick even when the tick has no time left
 /// (about a third of a millisecond).

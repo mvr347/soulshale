@@ -11,12 +11,14 @@ use crate::sets::ServerboundPlay;
 /// A packet encoded once for many receivers (broadcasts, chunk packets, configuration data).
 /// Its compressed frame is built by the first writer that needs it and reused by all others
 /// with the same compression threshold. Clients of an older version (multi-version layer) get
-/// a translated body, likewise built once per version by the first writer that needs it (up to
-/// [`TRANSLATIONS`] versions; the slots are allocated by the first translation).
+/// a translation, likewise built once per version by the first writer that needs it (up to
+/// [`TRANSLATIONS`] versions; the slots are allocated by the first translation): only its
+/// compressed frame is kept, or the body of a packet too small to compress.
 ///
 /// A packet kept for long (a cached chunk packet) can be replaced by its [`compacted`] copy,
 /// which holds only the frame: its body is inflated from the frame by the first caller that
-/// needs it (another threshold, a translation, a packet listener) and kept from then on.
+/// needs it (another threshold, a packet listener) and kept from then on. Translations and
+/// smaller frames inflate it for themselves only.
 ///
 /// [`compacted`]: SharedPacket::compacted
 #[derive(Debug)]
@@ -40,16 +42,78 @@ pub struct SharedPacket {
     tapped: OnceLock<Box<crate::tap::Tapped>>,
 }
 
+/// Packets that many receivers get together and in this order (the spawn of an entity): one
+/// entry of a connection's queue instead of one per packet, and their frames are joined once by
+/// the first writer that needs them.
+#[derive(Debug)]
+pub struct SharedGroup {
+    packets: Box<[Arc<SharedPacket>]>,
+    /// The frames of all packets for a compression threshold; empty when one cannot be framed.
+    joined: OnceLock<(Option<usize>, Vec<u8>)>,
+}
+
+impl SharedGroup {
+    /// A group of `packets`.
+    pub fn new(packets: &[Arc<SharedPacket>]) -> Arc<Self> {
+        Arc::new(Self {
+            packets: packets.into(),
+            joined: OnceLock::new(),
+        })
+    }
+
+    /// The packets in order.
+    pub fn packets(&self) -> &[Arc<SharedPacket>] {
+        &self.packets
+    }
+
+    /// Length of the bodies together.
+    pub fn bytes(&self) -> usize {
+        self.packets
+            .iter()
+            .fold(0, |sum, p| sum.saturating_add(p.len()))
+    }
+
+    /// The frames of all packets in order, built with `encode` (appends the frame of a body,
+    /// `false`: it cannot be framed) by the first caller. `None` when they were built for another
+    /// threshold or one cannot be framed: the caller writes the packets one by one.
+    pub fn joined(
+        &self,
+        threshold: Option<usize>,
+        mut encode: impl FnMut(&[u8], &mut Vec<u8>) -> bool,
+    ) -> Option<&[u8]> {
+        let (t, frames) = self.joined.get_or_init(|| {
+            let mut frames = Vec::new();
+            if !self.packets.iter().all(|p| encode(p.body(), &mut frames)) {
+                frames = Vec::new();
+            }
+            frames.shrink_to_fit();
+            (threshold, frames)
+        });
+        (*t == threshold && !frames.is_empty()).then_some(frames.as_slice())
+    }
+}
+
 /// How many client versions one shared packet caches translations for.
 pub const TRANSLATIONS: usize = 12;
 
 type Translation = OnceLock<(i32, Option<Box<Translated>>)>;
 
-/// The body for clients of one version, and its frame once a writer built it.
+/// The packet for clients of one version, once translated by the first writer that needs it.
 #[derive(Debug)]
-struct Translated {
-    body: Box<[u8]>,
-    frame: OnceLock<(Option<usize>, Vec<u8>)>,
+enum Translated {
+    /// A body below the compression threshold: each writer frames it.
+    Body(Box<[u8]>),
+    /// The frame for this threshold; the body is not kept.
+    Frame(usize, Box<[u8]>),
+}
+
+/// What [`SharedPacket::translated`] gives a writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoded<'a> {
+    /// A body to frame.
+    Body(&'a [u8]),
+    /// A complete compressed frame.
+    Frame(&'a [u8]),
 }
 
 impl SharedPacket {
@@ -91,6 +155,20 @@ impl SharedPacket {
         })
     }
 
+    /// Calls `f` with the body. One that only the frame of a [`SharedPacket::compacted`] copy
+    /// holds is inflated for this and not kept.
+    fn with_body<T>(&self, f: impl FnOnce(&[u8]) -> T) -> T {
+        if let (None, Some((threshold, frame))) = (self.body.get(), self.frame.get()) {
+            let mut inflated = Vec::new();
+            let _ = crate::frame::for_each_body(frame, *threshold, |b| {
+                inflated.extend_from_slice(b);
+                Ok(false)
+            });
+            return f(&inflated);
+        }
+        f(self.body())
+    }
+
     /// Length of the body.
     pub fn len(&self) -> usize {
         self.len
@@ -103,7 +181,10 @@ impl SharedPacket {
         let translated = self.translated.get().map_or(0, |t| {
             t.iter()
                 .filter_map(|t| t.get().and_then(|(_, b)| b.as_ref()))
-                .map(|t| t.body.len().saturating_add(frame(&t.frame)))
+                .map(|t| match &**t {
+                    Translated::Body(body) => body.len(),
+                    Translated::Frame(_, frame) => frame.len(),
+                })
                 .fold(
                     size_of::<[Translation; TRANSLATIONS]>(),
                     usize::saturating_add,
@@ -230,20 +311,9 @@ impl SharedPacket {
         threshold: Option<usize>,
         build: impl FnOnce(&[u8]) -> Vec<u8>,
     ) -> Option<&[u8]> {
-        let (t, frame) = self.small.get_or_init(|| {
-            let frame = match (self.body.get(), self.frame.get()) {
-                (None, Some((at, frame))) => {
-                    let mut inflated = Vec::new();
-                    let _ = crate::frame::for_each_body(frame, *at, |b| {
-                        inflated.extend_from_slice(b);
-                        Ok(false)
-                    });
-                    build(&inflated)
-                }
-                _ => build(self.body()),
-            };
-            (threshold, frame)
-        });
+        let (t, frame) = self
+            .small
+            .get_or_init(|| (threshold, self.with_body(build)));
         (*t == threshold).then_some(frame.as_slice())
     }
 
@@ -265,55 +335,49 @@ impl SharedPacket {
             .map(|(_, frame)| frame.as_slice())
     }
 
-    /// The cached translation of the body for clients of protocol `version`, built with
-    /// `build` by the first caller (`None` = the packet is dropped for them). Returns `None`
-    /// when the cache is full with the translations for other versions.
+    /// The cached translation for clients of protocol `version` (`None` = the packet is dropped
+    /// for them): `translate` makes the body, `frame` its frame when the body reaches the
+    /// compression `threshold`, both only for the first caller. Returns `None` when the cache
+    /// is full with the translations for other versions or holds a frame for another threshold.
     pub fn translated(
         &self,
         version: i32,
-        build: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
-    ) -> Option<Option<&[u8]>> {
+        threshold: Option<usize>,
+        translate: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+        frame: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> Option<Option<Encoded<'_>>> {
         let slots = self
             .translated
             .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        let build = || {
+            let body = self.with_body(translate)?;
+            if let Some(threshold) = threshold.filter(|&at| body.len() >= at) {
+                let frame = frame(&body);
+                // Empty: a body that cannot be framed, left to the writer.
+                if !frame.is_empty() {
+                    let frame = frame.into_boxed_slice();
+                    return Some(Box::new(Translated::Frame(threshold, frame)));
+                }
+            }
+            Some(Box::new(Translated::Body(body.into_boxed_slice())))
+        };
         let mut build = Some(build);
         for slot in slots {
             // Only the caller that fills an empty slot builds, so a slot of another version
             // leaves `build` for the next one.
-            let (v, body) = slot.get_or_init(|| {
-                let body = build.take().and_then(|b| b(self.body()));
-                let translated = body.map(|body| {
-                    Box::new(Translated {
-                        body: body.into_boxed_slice(),
-                        frame: OnceLock::new(),
-                    })
-                });
-                (version, translated)
-            });
+            let (v, translated) =
+                slot.get_or_init(|| (version, build.take().and_then(|build| build())));
             if *v == version {
-                return Some(body.as_deref().map(|t| &*t.body));
+                return match translated.as_deref() {
+                    None => Some(None),
+                    Some(Translated::Body(body)) => Some(Some(Encoded::Body(body))),
+                    Some(Translated::Frame(at, frame)) => {
+                        (Some(*at) == threshold).then_some(Some(Encoded::Frame(frame)))
+                    }
+                };
             }
         }
         None
-    }
-
-    /// The frame of `body`, a translation [`SharedPacket::translated`] keeps, built with
-    /// `build` by the first writer that needs it. Returns `None` when `body` is not one of
-    /// them (translated for one connection only) or its frame has another threshold.
-    pub fn translated_frame(
-        &self,
-        body: &[u8],
-        threshold: Option<usize>,
-        build: impl FnOnce(&[u8]) -> Vec<u8>,
-    ) -> Option<&[u8]> {
-        let kept = self
-            .translated
-            .get()?
-            .iter()
-            .filter_map(|slot| slot.get()?.1.as_deref())
-            .find(|t| std::ptr::eq(&raw const *t.body, body))?;
-        let (t, frame) = kept.frame.get_or_init(|| (threshold, build(body)));
-        (*t == threshold).then_some(frame.as_slice())
     }
 }
 
@@ -345,9 +409,53 @@ pub fn inbound_queue(max: usize) -> (InboundSender, InboundReceiver) {
 #[derive(Debug, Default)]
 struct InboundState {
     packets: VecDeque<Inbound>,
+    /// The sizes of `packets`. Only the network side touches them.
+    sizes: WaitingBytes,
     position_dropped: bool,
     sender_gone: bool,
     receiver_gone: bool,
+}
+
+/// The bytes of the packets that wait in a queue, kept by the side that sends into it: the side
+/// that takes them has nothing to count.
+#[derive(Debug, Default)]
+pub struct WaitingBytes {
+    /// The sizes of the packets sent last, the newest at the back.
+    sizes: VecDeque<u32>,
+    sum: usize,
+}
+
+impl WaitingBytes {
+    /// A packet of `size` bytes was sent.
+    pub fn push(&mut self, size: usize) {
+        let size = u32::try_from(size).unwrap_or(u32::MAX);
+        self.sizes.push_back(size);
+        self.sum = self.sum.saturating_add(widen(size));
+    }
+
+    /// The bytes that wait while the queue holds `len` packets.
+    pub fn of(&mut self, len: usize) -> usize {
+        while self.sizes.len() > len {
+            let taken = self.sizes.pop_front().map_or(0, widen);
+            self.sum = self.sum.saturating_sub(taken);
+        }
+        if self.sizes.is_empty() && self.sizes.capacity() > IDLE_CAPACITY {
+            self.sizes = VecDeque::new();
+        }
+        self.sum
+    }
+}
+
+fn widen(size: u32) -> usize {
+    usize::try_from(size).unwrap_or(usize::MAX)
+}
+
+/// How much may wait in an [`inbound_queue`] before the network side reads no more of the
+/// connection (0 = no such limit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backpressure {
+    pub packets: usize,
+    pub bytes: usize,
 }
 
 /// Capacity an empty queue keeps after a burst; larger ones are released.
@@ -373,12 +481,21 @@ impl InboundSender {
     /// Queues a packet. Returns false (and drops it) if `max` packets wait or the receiver is
     /// gone.
     pub fn try_send(&self, inbound: Inbound) -> bool {
-        matches!(self.offer(inbound), Offer::Queued)
+        matches!(self.offer(inbound, 0), Offer::Queued)
     }
 
-    /// Queues a packet like [`Self::try_send`], but gives it back while `max` packets wait, so
-    /// the network side can wait for the world instead.
-    pub fn offer(&self, inbound: Inbound) -> Offer {
+    /// Whether as much waits as `limit` allows, and the world still takes it.
+    pub fn reaches(&self, limit: Backpressure) -> bool {
+        let mut queue = lock(&self.queue);
+        let len = queue.packets.len();
+        !queue.receiver_gone
+            && ((limit.packets > 0 && len >= limit.packets)
+                || (limit.bytes > 0 && queue.sizes.of(len) >= limit.bytes))
+    }
+
+    /// Queues a packet of `size` bytes like [`Self::try_send`], but gives it back while `max`
+    /// packets wait, so the network side can wait for the world instead.
+    pub fn offer(&self, inbound: Inbound, size: usize) -> Offer {
         let mut queue = lock(&self.queue);
         if queue.receiver_gone {
             Offer::Closed
@@ -395,6 +512,9 @@ impl InboundSender {
             {
                 queue.position_dropped = false;
             }
+            let len = queue.packets.len();
+            queue.sizes.of(len);
+            queue.sizes.push(size);
             queue.packets.push_back(inbound);
             Offer::Queued
         }
@@ -534,23 +654,42 @@ mod tests {
         }
     }
 
-    /// The clients of a version share the compressed translation; another version, a body
-    /// translated for one connection and another threshold get none of it.
+    /// The clients of a version share the compressed translation; another threshold gets none
+    /// of it, and small translations stay bodies.
     #[test]
     fn a_translation_is_compressed_once_per_version() {
         let packet = SharedPacket::new(vec![1; 600]);
-        let one = packet.translated(1, |_| Some(vec![2; 500])).unwrap();
-        let two = packet.translated(2, |_| Some(vec![3; 500])).unwrap();
-        let (one, two) = (one.unwrap(), two.unwrap());
-        let threshold = Some(256);
-        let frame = |body, name: u8| packet.translated_frame(body, threshold, |_| vec![name]);
-        assert_eq!(frame(one, 1), Some(&[1][..]));
-        assert_eq!(frame(two, 2), Some(&[2][..]));
-        let again = packet.translated(1, |_| unreachable!()).unwrap().unwrap();
-        assert_eq!(frame(again, 9), Some(&[1][..]));
-        let copy = one.to_vec();
-        assert_eq!(frame(&copy, 9), None);
-        assert_eq!(packet.translated_frame(one, None, |_| vec![9]), None);
+        let at = Some(256);
+        let one = packet.translated(1, at, |_| Some(vec![2; 500]), |_| vec![1]);
+        let two = packet.translated(2, at, |_| Some(vec![3; 200]), |_| unreachable!());
+        assert_eq!(one, Some(Some(Encoded::Frame(&[1]))));
+        assert_eq!(two, Some(Some(Encoded::Body(&[3; 200]))));
+        let dropped = packet.translated(3, at, |_| None, |_| unreachable!());
+        assert_eq!(dropped, Some(None));
+        let again = |at| packet.translated(1, at, |_| unreachable!(), |_| unreachable!());
+        assert_eq!(again(at), Some(Some(Encoded::Frame(&[1]))));
+        assert_eq!(again(None), None);
+    }
+
+    /// A translation of a compacted copy sees the whole body, and the copy stays compact.
+    #[test]
+    fn a_translation_does_not_keep_the_inflated_body() {
+        let body = vec![1; 600];
+        let packet = SharedPacket::new(body.clone());
+        packet.frame(Some(256), |body| {
+            let mut frame = Vec::new();
+            let mut codec = crate::compress::Codec::default();
+            crate::frame::encode_frame(body, Some(256), &mut codec, &mut frame).unwrap();
+            frame
+        });
+        let compacted = packet.compacted().unwrap();
+        let translate = |b: &[u8]| {
+            assert_eq!(b, body);
+            Some(vec![2; 500])
+        };
+        let frame = compacted.translated(1, Some(256), translate, |_| vec![1]);
+        assert_eq!(frame, Some(Some(Encoded::Frame(&[1]))));
+        assert!(compacted.body.get().is_none());
     }
 
     fn packet(seq: u64) -> Inbound {
@@ -612,6 +751,29 @@ mod tests {
         drop(taken);
         assert_eq!(rx.take(8, &mut out), Ok(()));
         assert_eq!(out.iter().map(|i| i.seq).collect::<Vec<_>>(), [2, 3, 4]);
+    }
+
+    /// The limits count what still waits, also after the world took some or put some back, and
+    /// hold nobody once the world dropped the queue.
+    #[test]
+    fn backpressure_counts_what_waits() {
+        let limit = |packets, bytes| Backpressure { packets, bytes };
+        let (tx, rx) = inbound_queue(16);
+        for (seq, size) in [(1, 5000), (2, 10), (3, 1000)] {
+            assert!(matches!(tx.offer(packet(seq), size), Offer::Queued));
+        }
+        assert!(tx.reaches(limit(3, 0)) && !tx.reaches(limit(4, 0)));
+        assert!(tx.reaches(limit(0, 6010)) && !tx.reaches(limit(0, 6011)));
+        assert!(!tx.reaches(limit(0, 0)), "0 = off");
+        let mut out = Vec::new();
+        assert_eq!(rx.take(2, &mut out), Ok(()));
+        assert!(tx.reaches(limit(0, 1000)) && !tx.reaches(limit(0, 1001)));
+        rx.put_back(out.drain(1..));
+        assert!(tx.reaches(limit(2, 0)) && !tx.reaches(limit(0, 1011)));
+        assert!(matches!(tx.offer(packet(4), 500), Offer::Queued));
+        assert!(tx.reaches(limit(0, 1500)));
+        drop(rx);
+        assert!(!tx.reaches(limit(1, 1)));
     }
 
     #[test]

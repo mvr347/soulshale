@@ -44,7 +44,7 @@ struct LevelWorld<'a> {
     /// The level's entities (they may be taken out of it meanwhile).
     entities: &'a soulshale_game::entities::Entities,
     dimension: &'a str,
-    tags: &'a RegistryTags,
+    tags: &'a std::sync::Arc<RegistryTags>,
     biomes: &'a [String],
     /// The structure data of the chunks the predicates looked at.
     structures: &'a RefCell<StructureIndex>,
@@ -78,6 +78,10 @@ impl World for LevelWorld<'_> {
             .get(registry)
             .and_then(|t| t.get(tag))
             .is_some_and(|e| e.iter().any(|e| e == id))
+    }
+
+    fn tags(&self) -> Option<&std::sync::Arc<RegistryTags>> {
+        Some(self.tags)
     }
 
     fn structure_at(&self, pos: BlockPos, structures: &IdSet) -> bool {
@@ -448,6 +452,29 @@ pub(crate) fn init_inventory_menu(
     settle_player(global, env, dimension, id);
 }
 
+/// The container listener of the menus the players' packets compared (`broadcastChanges` at the
+/// end of a click): their crafts and inventory changes, and what these complete, before the
+/// plugins' tasks.
+pub(crate) fn compared_menus(global: &Global, env: &mut Env<'_>, dimension: &str) {
+    let compared: Vec<EntityId> = (env.level.entities.all_players())
+        .filter(|(_, p)| p.advancements.menu_compared)
+        .map(|(id, _)| id)
+        .collect();
+    if compared.is_empty() {
+        return;
+    }
+    let data = env.level.game_data_arc().cloned();
+    for id in compared {
+        if let Some(player) = env.level.entities.player_mut(id) {
+            player.advancements.menu_compared = false;
+        }
+        if env.level.entities.store.get(id).is_some() {
+            inventory_checks_in(env.level, id, data.as_deref());
+            settle_player(global, env, dimension, id);
+        }
+    }
+}
+
 /// The triggers of the connection tick: those its packets fired (Vanilla runs them as the
 /// packet arrives) and `CriteriaTriggers.LOCATION` in the players' `doTick` (every 20 ticks of
 /// a player), after it moved them. What they complete is rewarded at once, their progress
@@ -681,7 +708,7 @@ const PLAYERS_PER_PART: usize = 64;
 struct Checks<'a> {
     global: &'a Global,
     dimension: &'a str,
-    tags: &'a RegistryTags,
+    tags: &'a std::sync::Arc<RegistryTags>,
     biomes: &'a [String],
     spectators: &'a [EntityId],
 }

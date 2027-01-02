@@ -591,6 +591,7 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "next_entity_id",
             "frozen_ticks_to_run",
             "ban_entries",
+            "access_entries",
             "utc_offset",
             "uptime",
             "pause_when_empty",
@@ -702,7 +703,7 @@ pub(crate) const fn changes(table: &str, function: &str) -> bool {
     !listed(NO_CHANGE, table, function) || listed(CHANGES, table, function)
 }
 
-pub(super) const fn listed(list: &[(&str, &[&str])], table: &str, function: &str) -> bool {
+pub(crate) const fn listed(list: &[(&str, &[&str])], table: &str, function: &str) -> bool {
     let mut i = 0;
     while i < list.len() {
         if same(list[i].0, table) {

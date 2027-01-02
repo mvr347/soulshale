@@ -1,10 +1,13 @@
 //! The blocks of the noise step written by columns of bits ([`NoiseColumns`]).
 
+use std::sync::Arc;
+
 use soulshale_base::jcast;
 use soulshale_chunk::{HeightmapKind, facts};
 use soulshale_data::block::BlockState;
 
 use super::ProtoChunk;
+use super::heights::narrow;
 use crate::noise_columns::{BlockKind, NoiseColumns};
 
 impl ProtoChunk {
@@ -18,14 +21,10 @@ impl ProtoChunk {
             [HeightmapKind::WorldSurfaceWg, HeightmapKind::OceanFloorWg]
                 .map(|kind| kind.matches(flags))
         };
-        let empty = |kind: HeightmapKind| {
-            let heights = &self.heightmaps[kind.id() as usize];
-            heights.iter().all(|&height| height == self.min_y)
-        };
         !self.terrain_done
             && (self.columns.as_ref()).is_some_and(|dense| dense.non_air.iter().all(|&n| n == 0))
-            && empty(HeightmapKind::WorldSurfaceWg)
-            && empty(HeightmapKind::OceanFloorWg)
+            && self.is_flat(HeightmapKind::WorldSurfaceWg)
+            && self.is_flat(HeightmapKind::OceanFloorWg)
             && BlockKind::of(solid) == BlockKind::Solid
             && matches(solid) == [true, true]
             && fluids.iter().all(|&fluid| {
@@ -59,6 +58,10 @@ impl ProtoChunk {
         let Some(dense) = &mut self.columns else {
             return;
         };
+        let heights = Arc::make_mut(&mut self.heightmaps);
+        let mut set = |kind: HeightmapKind, column: usize, height| {
+            heights[kind.id() as usize][column] = narrow(height);
+        };
         for column in 0..256 {
             let states = &mut dense.states[column * dense.height..][..dense.height];
             let (mut surface, mut floor) = (min_y, min_y);
@@ -72,8 +75,8 @@ impl ProtoChunk {
                     states[rows].fill(solid.0);
                 }
             }
-            self.heightmaps[HeightmapKind::WorldSurfaceWg.id() as usize][column] = surface;
-            self.heightmaps[HeightmapKind::OceanFloorWg.id() as usize][column] = floor;
+            set(HeightmapKind::WorldSurfaceWg, column, surface);
+            set(HeightmapKind::OceanFloorWg, column, floor);
             let words = columns.solid(column).iter().zip(columns.fluid(column));
             for (sections, (solid, fluid)) in dense.non_air.chunks_mut(4).zip(words) {
                 let mut filled = solid | fluid;

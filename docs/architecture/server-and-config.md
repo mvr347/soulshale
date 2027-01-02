@@ -185,7 +185,8 @@ the embedder's defaults through `Config::adapt_default`, values it fixes by assi
   generated hold nothing
   players left; the cut leaves them to a budgeted save round after it. In the half interval
   before a cut, budgeted save rounds capture the changed full chunks first, so the cut only
-  captures what changed since; their records join the group like any earlier record. The writer syncs and
+  captures what changed since; their records join the group like any earlier record. A chunk that changes
+  again waits for the last of these rounds ([journal cut](journal-cut.md)). The writer syncs and
   publishes the checksummed log before applying targets and retires it after all commits.
   Startup repeats interrupted installs before opening storage.
 - A save of everything (autosave, `save-all`, backup) queues the scoreboard, command storage and
@@ -261,7 +262,9 @@ the embedder's defaults through `Config::adapt_default`, values it fixes by assi
   host call that does not return, the worlds stay with it and keep the last save.
 - After the last save `PluginHost::after_last_save` (`last_save.rs`) runs what plugins asked for with its
   result: before the backup and the handover to a new process, each plugin on a thread of its own, all
-  within 10 s. The host answers those threads only the log. From the last save on
+  within 10 s. The host answers those threads only the log and the reads of players' saved records
+  (`ANSWERED`): the closed `PlayerDataStore` reads the files without a queue and gives the last state or an
+  error (`player_data/last.rs`). From the last save on
   `PlayerDataStore` refuses changes of offline players (`player_data/offline.rs`): they would be lost.
 - A plugin's player data store is called by the storage writer on a thread of its own
   (`player_data/bounded.rs`). At a stop a call that takes more than 20 s counts as failed, and no

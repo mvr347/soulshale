@@ -37,6 +37,10 @@ Examples, each about one topic, are in [`examples/`](../examples): `hello` (the 
 plugin), `commands`, `protect`, `shop-menu`, `world-edit`, `npc`, `generator`, `packets`,
 `anticheat`, `service`, `shop-api` and `shop-client` (functions other plugins call) and `c-plugin`.
 
+**Let owners change your plugin in the browser:** offer your settings and contents as pages for
+[SoulPanel](https://editor.soulshale.org). Native, WebAssembly and Java plugins can all do this. It is
+optional, and your plugin runs the same without it. How it works: [Pages for a panel](https://github.com/hthoene/SoulKit/blob/main/docs/panel.md).
+
 To share a plugin, see [Publishing your plugin](#publishing-your-plugin).
 
 ## A first plugin
@@ -47,7 +51,7 @@ plugin and as a [WebAssembly plugin](#webassembly-plugins), from the same code.
 1. Install [Rust](https://rustup.rs), [git](https://git-scm.com) and the tool:
 
    ```sh
-   cargo install --locked --git https://github.com/hthoene/soulshale-wasm --tag v0.1.9 soulshale-wasm-pack
+   cargo install --locked --git https://github.com/hthoene/soulshale-wasm --tag v0.1.10 soulshale-wasm-pack
    ```
 
    `--tag` names the tool that fits this Soulshale version. When you update your server, run the
